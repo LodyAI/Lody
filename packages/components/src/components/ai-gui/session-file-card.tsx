@@ -1,5 +1,5 @@
 import { cn } from '@lody/views/lib/cn';
-import { type ReactNode } from 'react';
+import { type MouseEvent, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
 import { AlertCircle, Clock, Download, Eye, Play } from 'lucide-react';
@@ -316,7 +316,7 @@ export function SessionFileCardLayout({
   isInteractive?: boolean;
   isMuted?: boolean;
   failed?: boolean;
-  onClick?: () => void;
+  onClick?: (event: MouseEvent<HTMLButtonElement>) => void;
   /**
    * Hide the trailing action until the card is hovered or focused. Defaults to
    * the card being interactive: a status glyph (spinner, clock) stays visible.

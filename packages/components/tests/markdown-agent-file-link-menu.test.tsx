@@ -6,6 +6,7 @@ import { Copy, ExternalLink, FolderOpen } from 'lucide-react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AgentFileLinkContextMenuItemsContext,
+  AgentFileLinkModifierClickContext,
   MarkdownRenderer,
 } from '../src/components/ai-gui/markdown-renderer';
 import {
@@ -159,6 +160,45 @@ describe('markdown-agent-file-link-menu', () => {
       expect(container?.querySelector('li')?.textContent).toBe(
         'ledger/submit.ts posts the ledger entry'
       );
+    });
+
+    it('delegates modifier-clicks on file:/// links and Codex file cards before built-in preview', async () => {
+      const href = 'file:///Users/dev/project/report.pdf';
+      const sheet = '/Users/dev/project/sheet.xlsx';
+      const text = `[report.pdf](${href})\n\n:codex-file-citation{path="${sheet}"}`;
+      const preview = vi.fn();
+      const handled: string[] = [];
+      await act(async () =>
+        root?.render(
+          <AgentFileLinkModifierClickContext.Provider
+            value={(path, event) => {
+              if (!event.metaKey || event.shiftKey) return false;
+              handled.push(path);
+              return true;
+            }}
+          >
+            <MarkdownRenderer text={text} onAgentFileLinkClick={preview} />
+          </AgentFileLinkModifierClickContext.Provider>
+        )
+      );
+      const file = `button[title="${href}"]`;
+      const card = 'button[aria-label="sheet.xlsx"]';
+      const click = (selector: string, metaKey = false) => {
+        const event = new MouseEvent('click', { bubbles: true, cancelable: true, metaKey });
+        container!.querySelector(selector)!.dispatchEvent(event);
+      };
+      await act(async () => click(file));
+      expect(preview).toHaveBeenCalledWith(href);
+      expect(handled).toEqual([]);
+      await act(async () => {
+        click(file, true);
+        click(card, true);
+      });
+      expect(handled).toEqual([href, sheet]);
+      expect(preview).toHaveBeenCalledTimes(1);
+      await act(async () => click(card));
+      expect(preview).toHaveBeenCalledTimes(2);
+      expect(preview).toHaveBeenLastCalledWith(sheet);
     });
   });
 

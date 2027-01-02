@@ -42,8 +42,9 @@ same-machine Electron session; it is never joined onto the workspace root. The F
 side-panel More menu expose that identity as two copy rows — Copy relative path
 always, and Copy absolute path only once the machine path is known. Remote
 sessions never open a path on the
-viewer's machine. Clicking the assistant link itself only opens the preview;
-opening the OS application requires a separate user click.
+viewer's machine. Plain left-clicking the assistant link opens the preview;
+opening an OS application requires either the binary notice/context menu or the
+desktop modifier-click gesture described below.
 
 Session and mobile project file previews offer native video controls for WebM,
 MP4/M4V, MOV, and OGV when the browser can decode the file. Playback is inline on
@@ -99,6 +100,17 @@ and unresolved-local contexts offer Copy Path only.
 Each rendered conversation surface resolves that capability from its own Session.
 An opened, child, or side Session never inherits its opener's workspace, machine,
 or native file actions.
+
+For a local Electron session, Cmd+Click (macOS) or Ctrl+Click (Windows/Linux)
+uses the saved General preference: system default app, selected editor or built-in
+preview. The default remains open for review in #5320. Extra modifiers, other
+clients, readonly shares and remote sessions keep the built-in preview.
+In multi-repo sessions (`projectRun`), including children with a known parent run,
+relative links stay in preview and the menu offers only Copy Path. Neither action
+joins them to the main workspace root. Both block remote UNC shares and Windows
+device paths but allow local WSL2 paths under `\\wsl.localhost\<distro>\` or
+`\\wsl$\<distro>\`. Default-app opens strip line/column suffixes and retain
+Electron's runnable-file and realpath checks.
 
 Native mobile offers Share file in the binary notice and file menu. It exports
 the complete authorized preview bytes into an isolated app-cache file and opens

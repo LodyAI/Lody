@@ -56,7 +56,10 @@ import {
   setWindowWarmupEnabled
 } from '../../window-warm-service'
 import { setMenuLanguage } from '../../menu'
-import { resolveOpenableLocalPath } from '../../services/local-file-open-policy'
+import {
+  resolveSymlinkSafePath,
+  resolveOpenableLocalPath
+} from '../../services/local-file-open-policy'
 import { localFileActionError } from '../../services/local-file-action-error'
 import { normalizeLocalAbsoluteActionPath } from '../../services/local-path-launcher-core'
 import {
@@ -685,7 +688,9 @@ export class AppIpc extends ProductWindowIpcService {
       return { revealed: false as const, error: 'invalid_path' }
     }
     try {
-      await access(targetPath)
+      const safePath = await resolveSymlinkSafePath(targetPath)
+      if (!safePath) return { revealed: false as const, error: 'invalid_path' }
+      await access(safePath)
     } catch (error) {
       return { revealed: false as const, error: localFileActionError(error) }
     }
@@ -724,7 +729,18 @@ export class AppIpc extends ProductWindowIpcService {
     if (!parsed.success) {
       return { launched: false as const, error: 'invalid_payload' }
     }
-    const input = resolvePathLauncher(parsed.data)
+    const normalized = normalizeLocalAbsoluteActionPath(parsed.data.targetPath, process.platform, {
+      trim: false
+    })
+    if (!normalized) return { launched: false as const, error: 'invalid_path' }
+    let targetPath: string | null
+    try {
+      targetPath = await resolveSymlinkSafePath(normalized)
+    } catch (error) {
+      return { launched: false as const, error: localFileActionError(error) }
+    }
+    if (!targetPath) return { launched: false as const, error: 'invalid_path' }
+    const input = resolvePathLauncher({ ...parsed.data, targetPath })
     return input
       ? await launchLocalPath(input)
       : { launched: false as const, error: 'unknown_launcher' }

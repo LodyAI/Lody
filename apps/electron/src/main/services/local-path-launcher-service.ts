@@ -6,6 +6,7 @@ import { createMainSettingsStore } from '../settings-store'
 import { translateMenu } from '../menu'
 import {
   buildPathLauncherLaunchInput,
+  isNetworkOrDevicePath,
   validateCustomPathLauncherCommandTemplate,
   type BuiltinPathLauncherId
 } from '@lody/shared/path-launchers'
@@ -320,10 +321,11 @@ const builtinIds = new Set([
 ])
 
 export function resolvePathLauncher(request: PathLauncherRequest): LaunchLocalPathInput | null {
+  if (isNetworkOrDevicePath(request.targetPath)) return null
   const targetPath = normalizeLocalAbsoluteActionPath(request.targetPath, process.platform, {
     trim: false
   })
-  if (!targetPath) return null
+  if (!targetPath || isNetworkOrDevicePath(targetPath)) return null
   if (builtinIds.has(request.launcherId)) {
     if (request.launcherId === 'xcode' && process.platform !== 'darwin') return null
     if (request.launcherId === 'ghostty' && !['darwin', 'linux'].includes(process.platform))

@@ -21,10 +21,12 @@ import {
   botModeBetaEnabledAtom,
   developerModeEnabledAtom,
   hiddenSidebarNavItemsAtom,
+  localFileLinkModifierActionAtom,
 } from '../src/atoms/settings';
 import { ForceDesktopLayoutProvider, ForceMobileLayoutProvider } from '../src/hooks/use-mobile';
 import { initI18n } from '../src/i18n';
 import { setElectronIpcBridgeOverride } from '../src/lib/electron-ipc-client';
+import { toast } from '../src/lib/toast';
 import { settingContainerClass } from '../src/components/settings';
 import { PlatformContext } from '@lody/platform/react';
 import { LOCAL_PLATFORM_CAPABILITIES, type CloudApi, type PlatformProvider } from '@lody/platform';
@@ -459,6 +461,83 @@ describe('Preferences page', () => {
     expect(mobilePrsSwitch.getAttribute('aria-checked')).toBe('true');
     await act(async () => mobilePrsSwitch.click());
     expect(store.get(hiddenSidebarNavItemsAtom)).toEqual(['today', 'bot', 'prs']);
+  });
+
+  it('shows and persists the desktop local file link modifier preference per platform and hides it on Web', async () => {
+    const sel = '#local-file-link-modifier-action-select';
+    const key = 'lody-local-file-link-modifier-action';
+    await render(<GeneralSettingsComponent />);
+    expect(container!.querySelector(sel)).toBeNull();
+    await act(async () => root?.unmount());
+    container?.remove();
+
+    window.localStorage.setItem(key, JSON.stringify('invalid'));
+    vi.stubGlobal('__LODY_ELECTRON__', true);
+    vi.stubGlobal('__LODY_PLATFORM__', { os: 'darwin' });
+    const macStore = createStore();
+    await render(<GeneralSettingsComponent />, false, localPlatform, macStore);
+    expect(text()).toContain('Local file links (⌘+Click)');
+    const trigger = container!.querySelector<HTMLButtonElement>(sel)!;
+    expect(trigger.textContent).toContain('System default app');
+    expect(macStore.get(localFileLinkModifierActionAtom)).toBe('default-app');
+
+    const pointerClick = async (el: HTMLElement) => {
+      const init = { bubbles: true, cancelable: true, button: 0, detail: 1 };
+      await act(async () => {
+        for (const ev of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
+          el.dispatchEvent(new MouseEvent(ev, init));
+          if (ev === 'mousedown') el.focus();
+        }
+        el.click();
+        await Promise.resolve();
+      });
+    };
+    const choose = async (label: string) => {
+      await pointerClick(trigger);
+      const opt = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((n) =>
+        n.textContent?.includes(label)
+      );
+      if (!opt) throw new Error(`Missing option: ${label}`);
+      await pointerClick(opt);
+    };
+
+    for (const [label, expected] of [
+      ['Selected editor', 'editor'],
+      ['Built-in preview', 'built-in'],
+    ] as const) {
+      await choose(label);
+      expect(trigger.textContent).toContain(label);
+      expect(macStore.get(localFileLinkModifierActionAtom)).toBe(expected);
+      expect(window.localStorage.getItem(key)).toBe(JSON.stringify(expected));
+    }
+
+    // Storage QuotaExceededError rolls back to the previous persisted selection and reports a toast.
+    const toastErrorSpy = vi.spyOn(toast, 'error').mockImplementation(() => '' as never);
+    const setItemSpy = vi
+      .spyOn(Object.getPrototypeOf(window.localStorage), 'setItem')
+      .mockImplementation(() => {
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      });
+    try {
+      await choose('Selected editor');
+      expect(trigger.textContent).toContain('Built-in preview');
+      expect(macStore.get(localFileLinkModifierActionAtom)).toBe('built-in');
+      expect(toastErrorSpy).toHaveBeenCalledWith('Could not save this setting.');
+    } finally {
+      setItemSpy.mockRestore();
+      toastErrorSpy.mockRestore();
+    }
+
+    await act(async () => root?.unmount());
+    container?.remove();
+    vi.stubGlobal('__LODY_PLATFORM__', { os: 'win32' });
+    const winStore = createStore();
+    await render(<GeneralSettingsComponent />, false, localPlatform, winStore);
+    expect(text()).toContain('Local file links (Ctrl+Click)');
+    expect(container!.querySelector<HTMLButtonElement>(sel)!.textContent).toContain(
+      'Built-in preview'
+    );
+    expect(winStore.get(localFileLinkModifierActionAtom)).toBe('built-in');
   });
 
   it('displays the build-time Lody version instead of the Electron runtime version and reveals Runtime diagnostics in Developer mode', async () => {

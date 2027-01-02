@@ -20,6 +20,14 @@ export type PathLauncherOption =
 export type CustomPathLauncherTemplateValidation =
   | { ok: true }
   | { ok: false; reason: 'empty' | 'missing_path' | 'invalid_syntax' | 'path_in_command' };
+
+// Only the local WSL redirector with a real distro name is allowed a UNC root.
+const WSL_ROOT = /^[\\/]{2}wsl(?:\.localhost|\$)[\\/](?![. ]+(?:[\\/]|$))[^\\/%]+(?:[\\/]|$)/i;
+export function isNetworkOrDevicePath(targetPath: string): boolean {
+  const path = targetPath.trim();
+  return !path || (/^(?:[\\/]|%2f|%5c){2}/i.test(path) && !WSL_ROOT.test(path));
+}
+
 const PATH_LAUNCHER_PATH_PLACEHOLDER = '{path}';
 function normalizePlatform(platform?: string | null): PathLauncherPlatform {
   return platform === 'darwin' || platform === 'win32' || platform === 'linux'
