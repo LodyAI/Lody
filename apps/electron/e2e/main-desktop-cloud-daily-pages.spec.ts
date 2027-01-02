@@ -98,8 +98,8 @@ async function readAcpPromptStarts(logPath: string, marker: string): Promise<num
   for (const line of raw.split('\n')) {
     if (!line.trim()) continue
     try {
-      const ev = JSON.parse(line) as { event?: string; marker?: string }
-      if (ev.event === 'prompt-start' && ev.marker === marker) count += 1
+      const ev = JSON.parse(line) as { event?: string; marker?: string; mode?: string }
+      if (ev.event === 'prompt-start' && ev.marker === marker && ev.mode !== 'title') count += 1
     } catch {
       // ignore malformed line
     }
@@ -972,7 +972,8 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
       await expect(pathInput).toBeVisible({ timeout: 5000 })
       await pathInput.fill(extraProjectDir)
       await page!.keyboard.press('Enter')
-      await expect(pickerDialog.getByText(extraProjectDir, { exact: false }).first()).toBeVisible({
+      const extraFolderName = basename(extraProjectDir)
+      await expect(pickerDialog.getByText(extraFolderName, { exact: false }).first()).toBeVisible({
         timeout: 10000
       })
       await shot(page!, '03-projects-folder-selected')
