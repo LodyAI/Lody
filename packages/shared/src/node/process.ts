@@ -419,6 +419,7 @@ const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
 const PROCESS_TERMINATE = 0x0001;
 const PROCESS_SET_QUOTA = 0x0100;
+const SYNCHRONIZE = 0x00100000;
 const WAIT_OBJECT_0 = 0;
 const WAIT_TIMEOUT = 0x102;
 
@@ -547,7 +548,7 @@ const createKernel32JobApi = (koffi: KoffiModule): Kernel32JobApi => {
         )
       ),
     openProcess: (pid) =>
-      jobHandleValue(OpenProcess(PROCESS_TERMINATE | PROCESS_SET_QUOTA, 0, pid)),
+      jobHandleValue(OpenProcess(PROCESS_TERMINATE | PROCESS_SET_QUOTA | SYNCHRONIZE, 0, pid)),
     processExited: (process) => {
       const result = WaitForSingleObject(process, 0);
       if (result === WAIT_OBJECT_0) return true;
@@ -1435,10 +1436,7 @@ export const squashProcessFailure = <E>(cause: Cause.Cause<E>): unknown => {
 };
 
 /** Report a live-root Job Object setup failure and its bounded fallback. */
-const warnWindowsJobFallback = (
-  child: ChildProcess,
-  failure: unknown
-): Effect.Effect<void> => {
+const warnWindowsJobFallback = (child: ChildProcess, failure: unknown): Effect.Effect<void> => {
   const reason = formatErrorMessage(failure);
   const message = `Windows Job Object ownership is unavailable for process ${String(child.pid ?? '(not started)')} (${reason}); using the bounded taskkill tree instead`;
   return hasExited(child) ? Effect.logDebug(message) : Effect.logWarning(message);
