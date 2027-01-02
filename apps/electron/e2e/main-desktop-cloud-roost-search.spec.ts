@@ -86,10 +86,10 @@ async function searchPaletteForGroup(
     if (await searchBtn.isVisible().catch(() => false)) {
       await searchBtn.click()
     } else {
-      await page.keyboard.press('Control+k')
+      await page.keyboard.press('ControlOrMeta+k')
     }
     if (!(await paletteInput.isVisible({ timeout: 3000 }).catch(() => false))) {
-      await page.keyboard.press('Control+k')
+      await page.keyboard.press('ControlOrMeta+k')
     }
   }
   await expect(paletteInput).toBeVisible({ timeout: 10000 })

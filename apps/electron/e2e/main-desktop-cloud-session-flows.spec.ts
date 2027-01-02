@@ -281,7 +281,7 @@ async function runSessionFlowsSuite(mode: 'roost' | 'loro', testInfo: TestInfo) 
     // 4a. In-session search finds early message
     // ------------------------------------------------------------------
     await navigateToSession(d, page2, sessionId)
-    await page2.keyboard.press('Control+f')
+    await page2.keyboard.press('ControlOrMeta+f')
     let searchInput = page2.locator('input[aria-label="Find in session"]:visible').first()
     let inSessionSearchVisible = await searchInput
       .waitFor({ state: 'visible', timeout: 3000 })
@@ -340,7 +340,7 @@ async function runSessionFlowsSuite(mode: 'roost' | 'loro', testInfo: TestInfo) 
 
     // 4b. CommandPalette title search & content search
     await d.bridge('navigate', `/${d.workspaceSlug}/chat`)
-    await page2.keyboard.press('Control+k')
+    await page2.keyboard.press('ControlOrMeta+k')
     const paletteInput = page2
       .locator('[role="dialog"] input, input[placeholder*="Search"]')
       .first()
@@ -604,7 +604,7 @@ async function runSessionFlowsSuite(mode: 'roost' | 'loro', testInfo: TestInfo) 
     console.log(tag, 'projectName:', projectName, 'DONE')
   } catch (error) {
     failed = true
-    await d.saveFailureArtifacts(`session-flows-${mode}-failure`)
+    await d.saveFailureArtifacts(`session-flows-${mode}-failure`, error)
     throw error
   } finally {
     const { strayPids } = await d.dispose(failed)

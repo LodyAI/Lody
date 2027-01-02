@@ -633,7 +633,7 @@ async function runRecoverySuite(mode: 'roost' | 'loro', testInfo: TestInfo) {
     expect(d.pageErrors).toEqual([])
   } catch (error) {
     failed = true
-    await d.saveFailureArtifacts(`recovery-${mode}-failure`)
+    await d.saveFailureArtifacts(`recovery-${mode}-failure`, error)
     throw error
   } finally {
     const { strayPids } = await d.dispose(failed)
@@ -675,7 +675,7 @@ async function withRoostDesktop(
     })
   } catch (error) {
     failed = true
-    await d.saveFailureArtifacts('failed')
+    await d.saveFailureArtifacts('failed', error)
     throw error
   } finally {
     const { strayPids } = await d.dispose(failed)
@@ -874,7 +874,7 @@ test('transient visibility outage on cold start recovers automatically without l
     expect(d.consoleLines.filter((line) => line.includes('native_doc_read_denied'))).toEqual([])
   } catch (error) {
     failed = true
-    await d.saveFailureArtifacts('failure-visibility-outage')
+    await d.saveFailureArtifacts('failure-visibility-outage', error)
     throw error
   } finally {
     const { strayPids } = await d.dispose(failed)

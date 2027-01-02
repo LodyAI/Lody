@@ -414,6 +414,46 @@ export function resolveRustBinary(name: string): string {
   return fs.existsSync(releaseBin) ? releaseBin : debugBin;
 }
 
+const ISOLATED_DAEMON_INHERITED_ENV =
+  /^(?:path|pnpm_home|systemroot|windir|comspec|pathext|tmpdir|temp|tmp|lang|lc_all|term|display|xauthority|wayland_display|xdg_runtime_dir|ci|no_color|force_color|lody_acp_dist_dir|lody_cli_dist_dir)$/i;
+const ISOLATED_DAEMON_PROXY_ENV =
+  /^(?:http_proxy|https_proxy|all_proxy|no_proxy|node_use_env_proxy)$/i;
+
+export function buildIsolatedDaemonEnv(options: {
+  baseEnv?: NodeJS.ProcessEnv;
+  homeDir: string;
+  dataDir: string;
+  platform: 'local' | 'cloud';
+  hostPort: number;
+  extraEnv?: NodeJS.ProcessEnv;
+}): Record<string, string> {
+  const sourceEnv = options.baseEnv ?? process.env;
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(sourceEnv)) {
+    if (v === undefined) continue;
+    if (!ISOLATED_DAEMON_INHERITED_ENV.test(k) || ISOLATED_DAEMON_PROXY_ENV.test(k)) continue;
+    env[k] = v;
+  }
+  env.HOME = options.homeDir;
+  env.USERPROFILE = options.homeDir;
+  env.XDG_CACHE_HOME = path.join(options.homeDir, '.cache');
+  env.XDG_CONFIG_HOME = path.join(options.homeDir, '.config');
+  env.XDG_DATA_HOME = path.join(options.homeDir, '.local', 'share');
+  env.XDG_STATE_HOME = path.join(options.homeDir, '.local', 'state');
+  env.LODY_PLATFORM = options.platform;
+  env.LODY_DATA_DIR = options.dataDir;
+  env.LODY_E2E = '1';
+  env.LODY_DISABLE_SHELL_ENV = '1';
+  env.LODY_E2E_LOCAL_CLI_HOST_PORT = String(options.hostPort);
+  if (options.extraEnv) {
+    for (const [k, v] of Object.entries(options.extraEnv)) {
+      if (v === undefined) delete env[k];
+      else env[k] = v;
+    }
+  }
+  return env;
+}
+
 export async function startDaemon(options: StartDaemonOptions = {}): Promise<DaemonHandle> {
   const target = options.target ?? getParityTarget();
   const platform = options.platform ?? 'local';
@@ -435,21 +475,13 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
     }
 
     hostPort = await getFreePort();
-    env = {};
-    const preservedLodyEnv = new Set(['LODY_ACP_DIST_DIR', 'LODY_CLI_DIST_DIR']);
-    for (const [k, v] of Object.entries(process.env)) {
-      if (v === undefined) continue;
-      if ((k.startsWith('LODY_') && !preservedLodyEnv.has(k)) || k.startsWith('VITE_')) continue;
-      env[k] = v;
-    }
-    env.HOME = homeDir;
-    env.LODY_PLATFORM = platform;
-    env.LODY_DATA_DIR = dataDir;
-    env.LODY_E2E = '1';
-    env.LODY_E2E_LOCAL_CLI_HOST_PORT = String(hostPort);
-    if (options.extraEnv) {
-      Object.assign(env, options.extraEnv);
-    }
+    env = buildIsolatedDaemonEnv({
+      homeDir,
+      dataDir,
+      platform,
+      hostPort,
+      extraEnv: options.extraEnv,
+    });
 
     if (target === 'node') {
       const entry =

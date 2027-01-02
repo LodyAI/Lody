@@ -5,7 +5,13 @@ import { createServer as createNetServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { buildMergedTimeline, formatRerunCommand, waitForCondition } from './diagnostics.mts'
+import {
+  buildMergedTimeline,
+  escapePlaywrightGrep,
+  formatRerunCommand,
+  renderDiagnosisMarkdown,
+  waitForCondition
+} from './diagnostics.mts'
 import { evaluateCriticalPathCoverage, loadCriticalPathManifest } from './critical-paths.mts'
 import { assertMessageSendChannel, evaluateMessageSendChannel } from './channel-assertions.mts'
 import {
@@ -20,8 +26,10 @@ import {
   checkBackendLiveness,
   checkSystemResources,
   diffBuildArtifacts,
+  parseDarwinVmStatAvailableMb,
   snapshotBuildArtifacts
 } from './preflight.mts'
+import { buildIsolatedDaemonEnv } from '../../../cli-rs/parity-e2e/harness.mts'
 import { redactText, redactValue, sanitizeRequestPath } from './redact.mts'
 import { createSeededRng, deriveCaseSeed } from './rng.mts'
 
@@ -652,4 +660,124 @@ test('merged timeline parses turn_dispatch_step and classifies memory_pressure_b
   })
   assert.equal(memDiag.envFaultReason, 'memory_pressure_blocked')
   assert.ok(memDiag.summary.includes('ENV_FAULT: memory_pressure_blocked'))
+})
+
+test('formatRerunCommand escapes Playwright regex metacharacters so literal titles match', () => {
+  const titles = [
+    'remote daemon (roost): send, stream, stop, queue, attachment, and offline-to-online single delivery',
+    'main desktop cloud: interrupt-and-send (no-steer agent) cancels active turn and delivers new message to ACP',
+    'main desktop cloud queue drain: 20+ rounds of stop-then-queue and paused queue UI/resume across roost & loro'
+  ]
+  for (const title of titles) {
+    const escaped = escapePlaywrightGrep(title)
+    assert.ok(new RegExp(escaped).test(title), `escaped pattern must match literal title: ${title}`)
+    const cmd = formatRerunCommand({
+      seed: 'seed-mac',
+      backend: 'mock',
+      spec: 'main-desktop-cloud-multi.spec.ts',
+      grep: title,
+      appServerBin: '/bins/lody-app-server',
+      rustCliBin: '/bins/lody',
+      scriptedAcpBin: '/bins/lody-scripted-acp',
+      electronDir: '/app/electron',
+      commit: 'deadbeef'
+    })
+    const match = /'--grep' '([^']+)'/.exec(cmd)
+    assert.ok(match, `expected --grep arg in ${cmd}`)
+    assert.ok(
+      new RegExp(match[1]!).test(title),
+      `repro --grep pattern "${match[1]}" failed to match title "${title}"`
+    )
+  }
+})
+
+test('parseDarwinVmStatAvailableMb sums free, inactive, speculative, and purgeable pages', () => {
+  const sample = [
+    'Mach Virtual Memory Statistics: (page size of 16384 bytes)',
+    'Pages free:                                  100000.',
+    'Pages active:                                500000.',
+    'Pages inactive:                              200000.',
+    'Pages speculative:                             5000.',
+    'Pages purgeable:                              15000.',
+    'Pages wired down:                            300000.'
+  ].join('\n')
+  // (100000 + 200000 + 5000 + 15000) * 16384 / (1024 * 1024) = 5000 MB
+  assert.equal(parseDarwinVmStatAvailableMb(sample), 5000)
+  assert.equal(parseDarwinVmStatAvailableMb('not vm_stat output'), null)
+})
+
+test('merged timeline records failureError and does not falsely stall a turn after ui_reply_visible on the same session', () => {
+  const base = 1_700_000_000_000
+  const { diagnosis } = buildMergedTimeline({
+    referenceTsMs: base + 15_000,
+    failureError: 'Error: expect(paletteInput).toBeVisible() failed at session-ops.spec.ts:258',
+    uiEvents: [
+      {
+        tsMs: base + 100,
+        tsIso: new Date(base + 100).toISOString(),
+        source: 'ui',
+        stage: 'ui_send_click',
+        sessionId: 's-1',
+        marker: 'm-1'
+      },
+      {
+        tsMs: base + 600,
+        tsIso: new Date(base + 600).toISOString(),
+        source: 'ui',
+        stage: 'ui_reply_visible',
+        sessionId: 's-1',
+        marker: 'm-1'
+      }
+    ],
+    daemonLines: [
+      JSON.stringify({
+        timestamp: new Date(base + 250).toISOString(),
+        target: 'lody_runtime::kernel_action_exec',
+        message: 'turn_dispatch_step',
+        fields: { step: 'send_prompt_blocks_done', session_id: 's-1', turn_id: 'turn-1' }
+      })
+    ],
+    acpEvents: [
+      { ts_ms: base + 300, event: 'prompt-start', marker: 'm-1', session_id: 'acp-1' },
+      { ts_ms: base + 500, event: 'prompt-end', marker: 'm-1', session_id: 'acp-1' }
+    ]
+  })
+  assert.ok(diagnosis.failureError?.includes('session-ops.spec.ts:258'))
+  assert.ok(diagnosis.summary.includes('session-ops.spec.ts:258'))
+  assert.ok(!diagnosis.summary.includes('Last reached stage: "acp_prompt_send"'))
+  const md = renderDiagnosisMarkdown(diagnosis)
+  assert.ok(md.includes('## Failure Error'))
+  assert.ok(md.includes('session-ops.spec.ts:258'))
+})
+
+test('buildIsolatedDaemonEnv strips host AI provider keys and disables shell env capture', () => {
+  const env = buildIsolatedDaemonEnv({
+    baseEnv: {
+      PATH: '/usr/bin:/bin',
+      DEEPSEEK_API_KEY: 'sk-host-secret',
+      OPENAI_API_KEY: 'sk-openai-secret',
+      DSH_HOME: '/Users/dev/.dsh',
+      CODEX_HOME: '/Users/dev/.codex',
+      XDG_DATA_HOME: '/Users/dev/.local/share',
+      HTTP_PROXY: 'http://127.0.0.1:8888',
+      LODY_DATA_DIR: '/Users/dev/.lody',
+      LODY_ACP_DIST_DIR: '/repo/dist'
+    },
+    homeDir: '/tmp/le2-test/h',
+    dataDir: '/tmp/le2-test/d',
+    platform: 'cloud',
+    hostPort: 45123,
+    extraEnv: { LODY_AUTH_URL: 'http://127.0.0.1:18443' }
+  })
+  assert.equal(env.DEEPSEEK_API_KEY, undefined)
+  assert.equal(env.OPENAI_API_KEY, undefined)
+  assert.equal(env.DSH_HOME, undefined)
+  assert.equal(env.CODEX_HOME, undefined)
+  assert.equal(env.HTTP_PROXY, undefined)
+  assert.equal(env.LODY_DISABLE_SHELL_ENV, '1')
+  assert.equal(env.HOME, '/tmp/le2-test/h')
+  assert.equal(env.LODY_DATA_DIR, '/tmp/le2-test/d')
+  assert.equal(env.XDG_DATA_HOME, '/tmp/le2-test/h/.local/share')
+  assert.equal(env.LODY_ACP_DIST_DIR, '/repo/dist')
+  assert.equal(env.LODY_AUTH_URL, 'http://127.0.0.1:18443')
 })

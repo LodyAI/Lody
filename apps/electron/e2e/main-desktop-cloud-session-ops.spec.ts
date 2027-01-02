@@ -251,7 +251,7 @@ test('main desktop cloud session ops: startup health, model switch, draft restar
     await composer2.fill('')
 
     // 5. Search (CommandPalette) finds the Roost session by title.
-    await page2.keyboard.press('Control+k')
+    await page2.keyboard.press('ControlOrMeta+k')
     const paletteInput = page2
       .locator('[role="dialog"] input, input[placeholder*="Search"]')
       .first()
@@ -325,7 +325,7 @@ test('main desktop cloud session ops: startup health, model switch, draft restar
     expect(d.pageErrors).toEqual([])
   } catch (error) {
     failed = true
-    await d.saveFailureArtifacts('session-ops-failure')
+    await d.saveFailureArtifacts('session-ops-failure', error)
     throw error
   } finally {
     const { strayPids } = await d.dispose(failed)

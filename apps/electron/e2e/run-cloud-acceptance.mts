@@ -139,6 +139,7 @@ const replayFaultsPath = values['replay-faults'] ? resolve(values['replay-faults
 interface PlaywrightSpecResult {
   ok: boolean
   status: string
+  errorMessage?: string
 }
 
 interface PlaywrightJsonReport {
@@ -147,7 +148,11 @@ interface PlaywrightJsonReport {
       title: string
       file?: string
       tests?: Array<{
-        results?: Array<{ status: string }>
+        results?: Array<{
+          status: string
+          error?: { message?: string; stack?: string }
+          errors?: Array<{ message?: string; stack?: string }>
+        }>
       }>
     }>
     suites?: PlaywrightJsonReport['suites']
@@ -161,7 +166,15 @@ function collectSpecs(
   for (const suite of suites ?? []) {
     for (const spec of suite.specs ?? []) {
       const results = (spec.tests ?? []).flatMap((t) =>
-        (t.results ?? []).map((r) => ({ ok: r.status === 'passed', status: r.status }))
+        (t.results ?? []).map((r) => {
+          const err = r.error ?? r.errors?.[0]
+          const errorMessage = err?.stack || err?.message
+          return {
+            ok: r.status === 'passed',
+            status: r.status,
+            ...(errorMessage ? { errorMessage } : {})
+          }
+        })
       )
       out.push({ title: spec.title, results })
     }
@@ -400,7 +413,8 @@ if (runDesktop && detectedBuildMode !== 'unknown') {
       return {
         file,
         required,
-        actual: required === 'local' && localElectronDir ? detectedLocalBuildMode : detectedBuildMode
+        actual:
+          required === 'local' && localElectronDir ? detectedLocalBuildMode : detectedBuildMode
       }
     })
     .filter((m) => m.required !== m.actual)
@@ -465,7 +479,7 @@ if (runDesktop) {
         LODY_E2E_APP_DIR: specElectronDir,
         PLAYWRIGHT_JSON_OUTPUT_FILE: reportPath,
         ...(replayFaultsPath ? { LODY_ACCEPTANCE_REPLAY_FAULTS: replayFaultsPath } : {}),
-        ...(values['show-window'] ? { LODY_E2E_SHOW_WINDOW: '1' } : {})
+        LODY_E2E_SHOW_WINDOW: values['show-window'] ? '1' : '0'
       }
 
       const useXvfb = process.platform === 'linux' && !process.env.DISPLAY
@@ -560,9 +574,16 @@ if (runDesktop) {
             }
             if (!existsSync(join(caseDir, 'diagnosis.md'))) {
               const statuses = spec.results.map((r) => r.status).join(', ')
+              const errorText = spec.results
+                .map((r) => r.errorMessage)
+                .filter((m): m is string => Boolean(m))
+                .join('\n\n')
+              const errorSection = errorText
+                ? `\n## Failure Error\n\n\`\`\`text\n${errorText}\n\`\`\`\n`
+                : ''
               writeFileSync(
                 join(caseDir, 'diagnosis.md'),
-                `# Failure Diagnosis (Runner Fallback)\n\n- Case: ${spec.title}\n- Playwright statuses: ${statuses || 'unknown'}\n- Note: Test body did not complete in-process archiving (e.g. hard timeout or worker termination).\n\n## Repro Command\n\n\`\`\`bash\n${entry.rerunCommand}\n\`\`\`\n`,
+                `# Failure Diagnosis (Runner Fallback)\n\n- Case: ${spec.title}\n- Playwright statuses: ${statuses || 'unknown'}\n- Note: Test body did not complete in-process archiving (e.g. hard timeout, worker termination, or unmigrated spec).\n${errorSection}\n## Repro Command\n\n\`\`\`bash\n${entry.rerunCommand}\n\`\`\`\n`,
                 'utf8'
               )
             }

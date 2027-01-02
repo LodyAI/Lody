@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createReadStream, existsSync, readdirSync, statfsSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
@@ -127,6 +128,37 @@ export function diffBuildArtifacts(
   return { missingBefore, missingAfter, changed }
 }
 
+export function parseDarwinVmStatAvailableMb(output: string): number | null {
+  const pageSizeMatch = /page size of (\d+) bytes/i.exec(output)
+  if (!pageSizeMatch) return null
+  const pageSize = Number(pageSizeMatch[1])
+  if (!Number.isFinite(pageSize) || pageSize <= 0) return null
+  const readPages = (label: string): number | null => {
+    const match = new RegExp(`^${label}:\\s+(\\d+)\\.?$`, 'm').exec(output)
+    return match ? Number(match[1]) : null
+  }
+  const free = readPages('Pages free')
+  const inactive = readPages('Pages inactive')
+  if (free === null || inactive === null) return null
+  const speculative = readPages('Pages speculative') ?? 0
+  const purgeable = readPages('Pages purgeable') ?? 0
+  return Math.round(((free + inactive + speculative + purgeable) * pageSize) / (1024 * 1024))
+}
+
+function getAvailableMemMb(): number {
+  const fallback = Math.round(freemem() / (1024 * 1024))
+  if (process.platform === 'darwin') {
+    try {
+      const out = execFileSync('vm_stat', { encoding: 'utf8', timeout: 2000 })
+      const available = parseDarwinVmStatAvailableMb(out)
+      if (available !== null && available > 0) return Math.max(fallback, available)
+    } catch {
+      // Fall back to os.freemem().
+    }
+  }
+  return fallback
+}
+
 export function checkSystemResources(params: {
   diskPath: string
   minFreeMemMb?: number
@@ -134,7 +166,7 @@ export function checkSystemResources(params: {
 }): ResourceCheckResult {
   const minFreeMemMb = params.minFreeMemMb ?? 2048
   const minFreeDiskMb = params.minFreeDiskMb ?? 2048
-  const freeMemMb = Math.round(freemem() / (1024 * 1024))
+  const freeMemMb = getAvailableMemMb()
   let freeDiskMb = 0
   const issues: string[] = []
   try {
