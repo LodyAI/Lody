@@ -2911,6 +2911,7 @@ pub async fn build_assembled_server_state(
         dispatch_config: crate::router::ConnectionDispatchConfig::default(),
         cas_bypass_threshold_bytes: CAS_BYPASS_THRESHOLD_BYTES,
         shutdown: ShutdownCoordinator::default(),
+        stable_unsynced_gate: Arc::new(tokio::sync::Semaphore::new(1)),
         owned_in_process_repo_client,
         owned_engine_hub,
         storage_lease,

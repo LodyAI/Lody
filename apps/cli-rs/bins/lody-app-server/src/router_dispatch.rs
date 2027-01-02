@@ -1973,11 +1973,54 @@ impl ReadySessionContext {
             .filter(|id| !id.trim().is_empty())
             .ok_or_else(|| PortError::new(PortErrorKind::Forbidden, "authentication required"))?;
         let data_dir = self.server.data_dir.clone();
-        let report = tokio::task::spawn_blocking(move || {
-            lody_engine::stable_unsynced::scan_stable_unsynced(&data_dir, &ws, &user_id)
-        })
-        .await
-        .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?;
+        let cache_dir = data_dir.join("run").join("stable-unsynced-scan-cache-v1");
+        let cancel = Arc::new(AtomicBool::new(self.business_cancel.is_cancelled()));
+        struct CancelOnDrop(Arc<AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
+        let gate = Arc::clone(&self.server.stable_unsynced_gate);
+        let permit = tokio::select! {
+            _ = self.business_cancel.cancelled() => {
+                let data = serde_json::to_value(
+                    lody_engine::stable_unsynced::StableUnsyncedReport::cancelled(ws, user_id),
+                )
+                .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?;
+                return Ok(ClientReply::Json {
+                    schema_version: 1,
+                    data,
+                });
+            }
+            res = gate.acquire_owned() => res
+                .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?,
+        };
+        let scan_cancel = Arc::clone(&cancel);
+        let ws_bg = ws.clone();
+        let user_bg = user_id.clone();
+        let mut handle = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            lody_engine::stable_unsynced::scan_stable_unsynced_with_options(
+                &data_dir,
+                &ws_bg,
+                &user_bg,
+                lody_engine::stable_unsynced::ScanOptions {
+                    cache_dir: Some(cache_dir),
+                    temp_root: None,
+                    cancel: Some(scan_cancel),
+                },
+            )
+        });
+        let report = tokio::select! {
+            res = &mut handle => res
+                .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?,
+            _ = self.business_cancel.cancelled() => {
+                cancel.store(true, Ordering::Relaxed);
+                lody_engine::stable_unsynced::StableUnsyncedReport::cancelled(ws, user_id)
+            }
+        };
         let data = serde_json::to_value(report)
             .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?;
         Ok(ClientReply::Json {

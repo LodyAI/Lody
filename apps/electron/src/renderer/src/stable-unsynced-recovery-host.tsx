@@ -96,10 +96,13 @@ export function StableUnsyncedRecoveryHost() {
       if (!active) return
       const merged = mergeStableUnsyncedSources(report, pendingInputs, roostReplica)
       if (!merged.shouldShow) {
-        if (merged.sourceErrors.length > 0) {
+        const notableErrors = merged.sourceErrors.filter(
+          (err) => err.code !== 'cancelled' && err.code !== 'in_use'
+        )
+        if (notableErrors.length > 0) {
           console.warn('[stable-unsynced-recovery] source read errors with no recoverable items', {
             workspaceId,
-            errors: merged.sourceErrors.map((err) => ({ source: err.source, code: err.code }))
+            errors: notableErrors.map((err) => ({ source: err.source, code: err.code }))
           })
         }
         setResult(null)

@@ -241,6 +241,25 @@ async fn run_command() -> ExitCode {
                 host_env.loro_max_heap_mb,
                 lody_runtime::machine_monitor::effective_host_memory_bytes(),
             );
+            if let Err(err) = std::thread::Builder::new()
+                .name("lody-stale-scan-sweep".to_owned())
+                .spawn(|| {
+                    let removed = lody_engine::stable_unsynced::cleanup_stale_scan_temp_dirs(
+                        &std::env::temp_dir(),
+                    );
+                    if removed > 0 {
+                        lody_telemetry::tracing::debug!(
+                            removed,
+                            "cleaned stale stable-unsynced scan temp directories"
+                        );
+                    }
+                })
+            {
+                lody_telemetry::tracing::debug!(
+                    error = %err,
+                    "failed to spawn stale scan temp sweep thread"
+                );
+            }
             let app_env = AppServerEnv::from_process();
             let effective_data_dir = data_dir.unwrap_or(host_env.data_dir.clone());
             let locks_dir = host_env.locks_dir(&effective_data_dir);

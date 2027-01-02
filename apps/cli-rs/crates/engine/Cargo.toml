@@ -29,5 +29,8 @@ tokio.workspace = true
 url.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
 [lints]
 workspace = true

@@ -321,6 +321,9 @@ pub struct AppServerState {
     pub dispatch_config: ConnectionDispatchConfig,
     pub cas_bypass_threshold_bytes: usize,
     pub shutdown: ShutdownCoordinator,
+    /// Serializes background recovery scans so duplicate startup calls do not
+    /// pile up blocking threads.
+    pub(crate) stable_unsynced_gate: Arc<tokio::sync::Semaphore>,
     /// In-process `RepoClient` created by assembly; closed during shutdown so the duplex server task exits.
     pub(crate) owned_in_process_repo_client: Option<Arc<loro_repo_client::RepoClient>>,
     /// Owned `LoroEngineHub` created by assembly; suspended during shutdown to release `loro/files.lock`.

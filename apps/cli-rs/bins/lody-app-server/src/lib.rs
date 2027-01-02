@@ -198,6 +198,7 @@ pub fn build_server_state_with_data_dir_and_ports(
         dispatch_config: ConnectionDispatchConfig::default(),
         cas_bypass_threshold_bytes: CAS_BYPASS_THRESHOLD_BYTES,
         shutdown: ShutdownCoordinator::default(),
+        stable_unsynced_gate: Arc::new(tokio::sync::Semaphore::new(1)),
         owned_in_process_repo_client: None,
         owned_engine_hub: None,
         storage_lease: None,

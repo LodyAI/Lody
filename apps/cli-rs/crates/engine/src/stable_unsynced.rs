@@ -4,45 +4,68 @@
 //!
 //! Invariants:
 //! - Never writes, migrates, creates, or takes locks on any file in `data_dir`.
-//!   SQLite sources are copied byte-for-byte into a private temp directory
-//!   (rejecting symlinks and non-regular files) with before/after metadata
-//!   checks so even WAL `-shm` or 0-byte `-wal` files are never created in
-//!   `data_dir`.
+//!   - When a SQLite source has no non-empty `-wal` sidecar, opens it directly
+//!     via `file://...?mode=ro&immutable=1` (zero copies, zero locks, zero
+//!     `-shm`/`-wal` sidecars in `data_dir`) with before/after source stamps.
+//!   - When a SQLite source has a non-empty `-wal` sidecar, reads it directly
+//!     via the pure-Rust read-only [`wal_reader::WalOverlayDb`] (zero full-DB
+//!     copies, zero temp disk, zero locks, zero `-shm`/`-wal` sidecars, reads
+//!     committed WAL frames faithfully) with before/after source stamps.
+//! - Uses cheap metadata pre-filtering and Next-owned source/per-doc fingerprint
+//!   caching (`ScanOptions::cache_dir`, never written into `loro-repo/` or
+//!   `roost-history.sqlite3`) so unchanged restarts do zero DB reads and changed
+//!   DBs avoid decoding already-synced documents.
+//! - Supports cooperative cancellation and provably-owned temp-dir cleanup
+//!   (`lody-stable-unsynced-scan-` prefix + verified `.owner.json` PID marker).
 //! - Never decrypts or reads encrypted workspaces; any encryption marker or
 //!   corrupt `workspace_mode_pins.json` fails closed.
 //! - Never leaks items belonging to another account or with unverifiable
 //!   ownership.
 //! - Isolates corruption per source and per session document/stream.
 
+mod wal_reader;
+
 use crate::session_read::{loro_value_to_json, visit_session_meta_snapshot};
 use chrono::DateTime;
 use flock::{Flock, FormatConfig};
 use loro::{LoroDoc, PeerID, VersionVector};
-use loro_roost::storage::{SqliteStorage, Storage};
+use loro_roost::storage::{Row as RoostRow, Storage, Transaction as RoostTransaction};
 use loro_roost::sync::coverage::{COVERAGE_SPACE, closed_key, coverage_key};
 use loro_roost::sync::registry::{RemoteRecord, RemoteRegistry};
 use loro_roost::{
-    Event, IndexKey, Origin, OwnerId, Store, StoreOptions, SystemClock, TurnId, TurnReadResult,
+    Event, IndexKey, Origin, OwnerId, Store, StoreOptions, SystemClock, TurnHeaderResult, TurnId,
+    TurnReadResult,
 };
-use rusqlite::{Connection, OpenFlags};
+use parking_lot::Mutex;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
-use tempfile::TempDir;
+use url::Url;
+use wal_reader::{RoostPage, SqlValue, WalOverlayDb, roost_decode_value, roost_page_cache_limit};
 
 pub const SOURCE_LORO: &str = "loro";
 pub const SOURCE_ROOST: &str = "roost";
 pub const SYNC_STATE_UNSYNCED: &str = "unsynced";
 pub const SYNC_STATE_UNKNOWN: &str = "unknown";
 
+pub const TEMP_DIR_PREFIX: &str = "lody-stable-unsynced-scan-";
+const TEMP_OWNER_MARKER: &str = ".owner.json";
+const TEMP_OWNER_MAGIC: &str = "lody-stable-unsynced-scan-v1";
+const SCAN_CACHE_VERSION: u32 = 1;
+
 const ROOST_FILE: &str = "roost-history.sqlite3";
 const ROOST_EVENT_PAGE: usize = 256;
 const MAX_SNAPSHOT_RETRIES: usize = 2;
+const SQLITE_READ_CACHE_KIB: i64 = 8192;
+const MAX_OWNER_MARKER_BYTES: u64 = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -135,6 +158,10 @@ impl StableSourceResult {
         }
     }
 
+    fn cancelled() -> Self {
+        Self::error("cancelled", "Scan cancelled".to_owned())
+    }
+
     fn finalize(mut self) -> Self {
         self.status = if self.error.is_some() {
             StableSourceStatus::Error
@@ -162,16 +189,114 @@ pub struct StableUnsyncedReport {
     pub sources: StableUnsyncedSources,
 }
 
+impl StableUnsyncedReport {
+    pub fn cancelled(workspace_id: String, account_id: String) -> Self {
+        Self {
+            workspace_id,
+            account_id,
+            sources: StableUnsyncedSources {
+                loro: StableSourceResult::cancelled(),
+                roost: StableSourceResult::cancelled(),
+            },
+        }
+    }
+}
+
+/// Optional runtime controls for [`scan_stable_unsynced_with_options`].
+#[derive(Clone, Debug, Default)]
+pub struct ScanOptions {
+    /// Next-owned directory for scan fingerprint cache files.
+    /// Must NOT point into `loro-repo/` or overlap stable files.
+    pub cache_dir: Option<PathBuf>,
+    /// Optional temp root swept for provably stale directories left by killed scans.
+    pub temp_root: Option<PathBuf>,
+    /// Cooperative cancellation flag polled between docs, streams, pages, and retries.
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+/// Diagnostic counters collected during a scan (used for tests and measurements).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScanStats {
+    pub loro_cache_hit: bool,
+    pub roost_cache_hit: bool,
+    pub loro_docs_total: usize,
+    pub loro_docs_cached: usize,
+    pub loro_docs_meta_checked: usize,
+    pub loro_docs_decoded: usize,
+    pub loro_used_wal_overlay: bool,
+    pub roost_turns_seen: usize,
+    pub roost_turns_skipped_covered: usize,
+    pub roost_turns_decoded: usize,
+    pub roost_used_wal_overlay: bool,
+    pub wal_overlay_bytes_read: u64,
+    pub cancelled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct TempOwnerMarker {
+    magic: String,
+    pid: u32,
+    nonce: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct FileStamp {
+    len: u64,
+    modified_ns: u128,
+    #[serde(default)]
+    dev: u64,
+    #[serde(default)]
+    ino: u64,
+    #[serde(default)]
+    header_counters: Option<[u8; 12]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SourceStamp {
+    db: FileStamp,
+    wal: Option<FileStamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct DocFingerprint {
+    updated_at: Option<i64>,
+    snapshot_digest: Option<String>,
+    snapshot_len: u64,
+    update_count: u64,
+    max_update_id: Option<i64>,
+    cursor_key: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CachedDocOutcome {
+    fingerprint: DocFingerprint,
+    items: Vec<StableUnsyncedItem>,
+    warnings: Vec<StableSourceWarning>,
+    skipped_other_account: usize,
+    skipped_unverified_account: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct CachedSourceEntry {
+    stamp: SourceStamp,
+    result: StableSourceResult,
+    #[serde(default)]
+    loro_docs: BTreeMap<String, CachedDocOutcome>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ScanCacheFile {
+    version: u32,
+    workspace_id: String,
+    account_id: String,
+    loro: Option<CachedSourceEntry>,
+    roost: Option<CachedSourceEntry>,
+}
+
 #[derive(Default)]
 struct SessionMetaInfo {
     title: Option<String>,
     owner_user_id: Option<String>,
-}
-
-#[derive(PartialEq, Eq)]
-struct FileStamp {
-    len: u64,
-    modified_ns: u128,
 }
 
 enum EncryptionCheck {
@@ -180,10 +305,43 @@ enum EncryptionCheck {
     PinCorrupt(String),
 }
 
-enum SnapshotOutcome {
+enum SourceOpenOutcome<T> {
     Absent,
-    Copied(PathBuf),
+    Ready(T),
     Failed { code: &'static str, detail: String },
+}
+
+#[derive(Clone, Debug, Default)]
+struct DocRowMeta {
+    has_snapshot: bool,
+    updated_at: Option<i64>,
+    snapshot_digest: Option<String>,
+    snapshot_len: u64,
+    update_count: u64,
+    max_update_id: Option<i64>,
+}
+
+#[derive(Clone)]
+enum CursorLookup {
+    Confirmed { vv: VersionVector, key: String },
+    Corrupt(String),
+    NoneWithOtherCursors,
+    NoneNoCursors,
+}
+
+impl CursorLookup {
+    fn cache_key(&self) -> String {
+        match self {
+            Self::Confirmed { key, .. } => format!("ok:{key}"),
+            Self::Corrupt(detail) => format!("corrupt:{detail}"),
+            Self::NoneWithOtherCursors => "none_other".to_owned(),
+            Self::NoneNoCursors => "none".to_owned(),
+        }
+    }
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Relaxed))
 }
 
 /// Validates a workspace identifier before using it in any path lookup.
@@ -199,6 +357,85 @@ pub fn is_valid_recovery_workspace_id(workspace_id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
+/// Checks whether a process ID is currently alive.
+/// On non-Unix platforms, conservatively returns `true` so cleanup never removes
+/// directories whose owner liveness cannot be proved.
+fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let Some(raw) = i32::try_from(pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        else {
+            return false;
+        };
+        match rustix::process::test_kill_process(raw) {
+            Ok(()) => true,
+            Err(err) => err == rustix::io::Errno::PERM,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Removes ONLY provably stale directories created by this feature (prefix
+/// [`TEMP_DIR_PREFIX`] and a verified `.owner.json` marker whose PID is dead).
+/// Never follows symlinks and never deletes current-process or unverified directories.
+pub fn cleanup_stale_scan_temp_dirs(temp_root: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(temp_root) else {
+        return 0;
+    };
+    let my_pid = std::process::id();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if !name.starts_with(TEMP_DIR_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            continue;
+        }
+        let marker_path = path.join(TEMP_OWNER_MARKER);
+        let Ok(marker_meta) = fs::symlink_metadata(&marker_path) else {
+            continue;
+        };
+        if marker_meta.file_type().is_symlink()
+            || !marker_meta.file_type().is_file()
+            || marker_meta.len() > MAX_OWNER_MARKER_BYTES
+        {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&marker_path) else {
+            continue;
+        };
+        let Ok(marker) = serde_json::from_slice::<TempOwnerMarker>(&bytes) else {
+            continue;
+        };
+        if marker.magic != TEMP_OWNER_MAGIC || marker.pid == 0 || marker.nonce.trim().is_empty() {
+            continue;
+        }
+        if marker.pid == my_pid || is_process_alive(marker.pid) {
+            continue;
+        }
+        if fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Scans `data_dir` strictly read-only for unsynced plaintext content belonging
 /// to `(workspace_id, current_user_id)` across `loro-repo/<ws>/repo.sqlite3` and
 /// `roost-history.sqlite3`.
@@ -207,73 +444,267 @@ pub fn scan_stable_unsynced(
     workspace_id: &str,
     current_user_id: &str,
 ) -> StableUnsyncedReport {
+    scan_stable_unsynced_with_options(
+        data_dir,
+        workspace_id,
+        current_user_id,
+        ScanOptions::default(),
+    )
+}
+
+/// Like [`scan_stable_unsynced`], with optional fingerprint cache, stale temp
+/// cleanup root, and cooperative cancellation.
+pub fn scan_stable_unsynced_with_options(
+    data_dir: &Path,
+    workspace_id: &str,
+    current_user_id: &str,
+    options: ScanOptions,
+) -> StableUnsyncedReport {
+    scan_stable_unsynced_with_stats(data_dir, workspace_id, current_user_id, options).0
+}
+
+/// Like [`scan_stable_unsynced_with_options`], also returning [`ScanStats`].
+pub fn scan_stable_unsynced_with_stats(
+    data_dir: &Path,
+    workspace_id: &str,
+    current_user_id: &str,
+    options: ScanOptions,
+) -> (StableUnsyncedReport, ScanStats) {
+    let mut stats = ScanStats::default();
+    let cancel = options.cancel.as_deref();
     let make_report = |loro, roost| StableUnsyncedReport {
         workspace_id: workspace_id.to_owned(),
         account_id: current_user_id.to_owned(),
         sources: StableUnsyncedSources { loro, roost },
     };
+
+    if let Some(ref temp_root) = options.temp_root {
+        let removed = cleanup_stale_scan_temp_dirs(temp_root);
+        if removed > 0 {
+            lody_telemetry::tracing::debug!(
+                removed,
+                "cleaned stale stable-unsynced scan temp directories"
+            );
+        }
+    }
+
+    if is_cancelled(cancel) {
+        stats.cancelled = true;
+        return (
+            make_report(
+                StableSourceResult::cancelled(),
+                StableSourceResult::cancelled(),
+            ),
+            stats,
+        );
+    }
+
     if !is_valid_recovery_workspace_id(workspace_id) || current_user_id.trim().is_empty() {
-        return make_report(
-            StableSourceResult::error("invalid_scope", "Invalid workspace or account".to_owned()),
-            StableSourceResult::error("invalid_scope", "Invalid workspace or account".to_owned()),
+        return (
+            make_report(
+                StableSourceResult::error(
+                    "invalid_scope",
+                    "Invalid workspace or account".to_owned(),
+                ),
+                StableSourceResult::error(
+                    "invalid_scope",
+                    "Invalid workspace or account".to_owned(),
+                ),
+            ),
+            stats,
         );
     }
 
     match check_workspace_encryption(data_dir, workspace_id) {
         EncryptionCheck::Encrypted => {
-            return make_report(
-                StableSourceResult::skipped_encrypted(),
-                StableSourceResult::skipped_encrypted(),
+            return (
+                make_report(
+                    StableSourceResult::skipped_encrypted(),
+                    StableSourceResult::skipped_encrypted(),
+                ),
+                stats,
             );
         }
         EncryptionCheck::PinCorrupt(detail) => {
-            return make_report(
-                StableSourceResult::error("encryption_pin_corrupt", detail.clone()),
-                StableSourceResult::error("encryption_pin_corrupt", detail),
+            return (
+                make_report(
+                    StableSourceResult::error("encryption_pin_corrupt", detail.clone()),
+                    StableSourceResult::error("encryption_pin_corrupt", detail),
+                ),
+                stats,
             );
         }
         EncryptionCheck::Plaintext => {}
     }
 
-    let Ok(scratch) = TempDir::new() else {
-        let detail = "Could not create temporary read snapshot directory".to_owned();
-        return make_report(
-            StableSourceResult::error("unreadable", detail.clone()),
-            StableSourceResult::error("unreadable", detail),
-        );
-    };
+    let cache_path = options
+        .cache_dir
+        .as_deref()
+        .map(|dir| scan_cache_path(dir, workspace_id, current_user_id));
+    let existing_cache = cache_path
+        .as_deref()
+        .and_then(|p| load_scan_cache(p, workspace_id, current_user_id));
 
-    let (loro, meta_map) =
-        scan_loro_source(data_dir, workspace_id, current_user_id, scratch.path());
-    let roost = scan_roost_source(
+    let (loro, meta_map, next_loro_cache) = scan_loro_source(
+        data_dir,
+        workspace_id,
+        current_user_id,
+        existing_cache.as_ref().and_then(|c| c.loro.as_ref()),
+        cancel,
+        &mut stats,
+    );
+
+    if is_cancelled(cancel) {
+        stats.cancelled = true;
+        return (make_report(loro, StableSourceResult::cancelled()), stats);
+    }
+
+    let (roost, next_roost_cache) = scan_roost_source(
         data_dir,
         workspace_id,
         current_user_id,
         &meta_map,
-        scratch.path(),
+        existing_cache.as_ref().and_then(|c| c.roost.as_ref()),
+        options.cancel.clone(),
+        &mut stats,
     );
-    make_report(loro, roost)
+
+    if !stats.cancelled
+        && !is_cancelled(cancel)
+        && let Some(ref path) = cache_path
+    {
+        let should_persist = |r: &StableSourceResult| {
+            r.error
+                .as_ref()
+                .is_none_or(|e| e.code != "cancelled" && e.code != "in_use")
+        };
+        if should_persist(&loro) && should_persist(&roost) {
+            let cache_data = ScanCacheFile {
+                version: SCAN_CACHE_VERSION,
+                workspace_id: workspace_id.to_owned(),
+                account_id: current_user_id.to_owned(),
+                loro: next_loro_cache,
+                roost: next_roost_cache,
+            };
+            save_scan_cache(path, &cache_data);
+        }
+    }
+
+    (make_report(loro, roost), stats)
 }
 
-fn read_file_stamp(path: &Path) -> Option<FileStamp> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(_) => return None,
+fn scan_cache_path(cache_dir: &Path, workspace_id: &str, account_id: &str) -> PathBuf {
+    let mut hasher = Sha256::new();
+    hasher.update(workspace_id.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(account_id.as_bytes());
+    let key = hex::encode(hasher.finalize());
+    cache_dir.join(format!("{key}.json"))
+}
+
+fn load_scan_cache(path: &Path, workspace_id: &str, account_id: &str) -> Option<ScanCacheFile> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let cache: ScanCacheFile = serde_json::from_slice(&bytes).ok()?;
+    if cache.version != SCAN_CACHE_VERSION
+        || cache.workspace_id != workspace_id
+        || cache.account_id != account_id
+    {
+        return None;
+    }
+    Some(cache)
+}
+
+fn save_scan_cache(path: &Path, cache: &ScanCacheFile) {
+    let Some(parent) = path.parent() else {
+        return;
     };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(cache) else {
+        return;
+    };
+    static CACHE_NONCE: AtomicU64 = AtomicU64::new(0);
+    let nonce = CACHE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".cache-{}-{nonce}.tmp", std::process::id()));
+    if fs::write(&tmp, &bytes).is_ok() {
+        if let Err(err) = fs::rename(&tmp, path) {
+            lody_telemetry::tracing::debug!(error = %err, "scan cache rename failed");
+            if let Err(rm_err) = fs::remove_file(&tmp) {
+                lody_telemetry::tracing::debug!(error = %rm_err, "scan cache temp cleanup failed");
+            }
+        }
+    } else if let Err(rm_err) = fs::remove_file(&tmp)
+        && rm_err.kind() != io::ErrorKind::NotFound
+    {
+        lody_telemetry::tracing::debug!(error = %rm_err, "scan cache temp cleanup failed");
+    }
+}
+
+fn read_db_header_counters(path: &Path) -> Option<[u8; 12]> {
+    let mut f = File::open(path).ok()?;
+    let mut buf = [0u8; 100];
+    f.seek(SeekFrom::Start(0)).ok()?;
+    f.read_exact(&mut buf).ok()?;
+    let mut out = [0u8; 12];
+    // SQLite file_change_counter (24..28), schema_cookie (40..44), version_valid_for (92..96).
+    out[0..4].copy_from_slice(&buf[24..28]);
+    out[4..8].copy_from_slice(&buf[40..44]);
+    out[8..12].copy_from_slice(&buf[92..96]);
+    Some(out)
+}
+
+fn read_file_stamp(path: &Path, read_sqlite_header: bool) -> Option<FileStamp> {
+    let meta = fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() {
         return None;
     }
-    let modified_ns = match meta.modified() {
-        Ok(t) => match t.duration_since(UNIX_EPOCH) {
-            Ok(d) => d.as_nanos(),
-            Err(_) => 0,
-        },
-        Err(_) => 0,
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (dev, ino) = (0, 0);
+    let header_counters = if read_sqlite_header && meta.len() >= 100 {
+        read_db_header_counters(path)
+    } else {
+        None
     };
     Some(FileStamp {
         len: meta.len(),
         modified_ns,
+        dev,
+        ino,
+        header_counters,
     })
+}
+
+fn wal_path_for(source_db: &Path) -> PathBuf {
+    let mut wal_os = source_db.as_os_str().to_owned();
+    wal_os.push("-wal");
+    PathBuf::from(wal_os)
+}
+
+fn read_source_stamp(source_db: &Path) -> Option<SourceStamp> {
+    let db = read_file_stamp(source_db, true)?;
+    let wal = read_file_stamp(&wal_path_for(source_db), false);
+    Some(SourceStamp { db, wal })
 }
 
 fn is_symlink_error(path: &Path) -> bool {
@@ -299,106 +730,59 @@ fn check_ancestor_symlink(path: &Path, stop_at: &Path) -> bool {
     false
 }
 
-fn copy_regular_file(src: &Path, dst: &Path) -> io::Result<()> {
-    let mut input = File::open(src)?;
-    let mut output = File::create(dst)?;
-    let _copied = io::copy(&mut input, &mut output)?;
-    Ok(())
-}
-
-fn snapshot_sqlite_to_temp(
-    data_dir: &Path,
-    source_db: &Path,
-    scratch: &Path,
-    temp_name: &str,
-) -> SnapshotOutcome {
+fn validate_source_paths(data_dir: &Path, source_db: &Path) -> SourceOpenOutcome<PathBuf> {
     if check_ancestor_symlink(source_db, data_dir) {
-        return SnapshotOutcome::Failed {
+        return SourceOpenOutcome::Failed {
             code: "symlink_rejected",
             detail: "Refusing to follow symlinked directory".to_owned(),
         };
     }
     match fs::symlink_metadata(source_db) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return SnapshotOutcome::Absent,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return SourceOpenOutcome::Absent,
         Err(err) => {
-            return SnapshotOutcome::Failed {
+            return SourceOpenOutcome::Failed {
                 code: "unreadable",
                 detail: err.to_string(),
             };
         }
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return SnapshotOutcome::Failed {
+                return SourceOpenOutcome::Failed {
                     code: "symlink_rejected",
                     detail: "Source database is not a regular file".to_owned(),
                 };
             }
         }
     }
-
-    let mut wal_os = source_db.as_os_str().to_owned();
-    wal_os.push("-wal");
-    let source_wal = PathBuf::from(wal_os);
-    if is_symlink_error(&source_wal) {
-        return SnapshotOutcome::Failed {
+    let wal_path = wal_path_for(source_db);
+    if is_symlink_error(&wal_path) {
+        return SourceOpenOutcome::Failed {
             code: "symlink_rejected",
             detail: "Source WAL file is a symlink or non-regular file".to_owned(),
         };
     }
-
-    let dst_db = scratch.join(temp_name);
-    let mut dst_wal_os = dst_db.as_os_str().to_owned();
-    dst_wal_os.push("-wal");
-    let dst_wal = PathBuf::from(dst_wal_os);
-
-    for _attempt in 0..MAX_SNAPSHOT_RETRIES {
-        let before_db = read_file_stamp(source_db);
-        let before_wal = read_file_stamp(&source_wal);
-        if before_db.is_none() {
-            return SnapshotOutcome::Absent;
-        }
-        remove_temp_sqlite(&dst_db);
-        if let Err(err) = copy_regular_file(source_db, &dst_db) {
-            remove_temp_sqlite(&dst_db);
-            return SnapshotOutcome::Failed {
-                code: "unreadable",
-                detail: err.to_string(),
-            };
-        }
-        if let Some(ref wal_stamp) = before_wal
-            && wal_stamp.len > 0
-            && let Err(err) = copy_regular_file(&source_wal, &dst_wal)
-        {
-            remove_temp_sqlite(&dst_db);
-            return SnapshotOutcome::Failed {
-                code: "unreadable",
-                detail: err.to_string(),
-            };
-        }
-        let after_db = read_file_stamp(source_db);
-        let after_wal = read_file_stamp(&source_wal);
-        if before_db == after_db && before_wal == after_wal {
-            return SnapshotOutcome::Copied(dst_db);
-        }
-    }
-
-    remove_temp_sqlite(&dst_db);
-    SnapshotOutcome::Failed {
-        code: "in_use",
-        detail: "Database changed continuously during read snapshot".to_owned(),
-    }
+    SourceOpenOutcome::Ready(wal_path)
 }
 
-fn remove_temp_sqlite(path: &Path) {
-    for suffix in ["", "-wal", "-shm"] {
-        let mut p = path.as_os_str().to_owned();
-        p.push(suffix);
-        if let Err(err) = fs::remove_file(&p)
-            && err.kind() != io::ErrorKind::NotFound
-        {
-            lody_telemetry::tracing::debug!(error = %err, "temp snapshot cleanup failed");
-        }
+fn open_immutable_sqlite(source_db: &Path) -> Result<Connection, String> {
+    let abs = if source_db.is_absolute() {
+        source_db.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(err_text)?.join(source_db)
+    };
+    let mut url = Url::from_file_path(&abs)
+        .map_err(|_| "Could not encode SQLite path as file URI".to_owned())?;
+    url.set_query(Some("mode=ro&immutable=1"));
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(url.as_str(), flags).map_err(err_text)?;
+    if let Err(err) = conn.execute_batch(&format!(
+        "PRAGMA cache_size = -{SQLITE_READ_CACHE_KIB}; PRAGMA mmap_size = 0;"
+    )) {
+        lody_telemetry::tracing::debug!(error = %err, "sqlite read-only pragma update failed");
     }
+    Ok(conn)
 }
 
 fn check_workspace_encryption(data_dir: &Path, workspace_id: &str) -> EncryptionCheck {
@@ -498,33 +882,27 @@ fn check_workspace_encryption(data_dir: &Path, workspace_id: &str) -> Encryption
 }
 
 fn table_exists(conn: &Connection, name: &str) -> bool {
-    match conn.query_row(
+    conn.query_row(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
         [name],
         |_row| Ok(()),
-    ) {
-        Ok(()) => true,
-        Err(_) => false,
-    }
+    )
+    .is_ok()
 }
 
-fn load_meta_sessions(conn: &Connection) -> HashMap<String, SessionMetaInfo> {
-    let mut map = HashMap::new();
-    if !table_exists(conn, "meta_snapshot") && !table_exists(conn, "meta_updates") {
-        return map;
-    }
-    let query = "SELECT snapshot FROM (
-        SELECT 0 AS part, id, snapshot FROM meta_snapshot
-        UNION ALL
-        SELECT 1 AS part, id, update_data AS snapshot FROM meta_updates
-    ) ORDER BY part, id";
-    let blobs: Vec<Vec<u8>> = match conn.prepare(query).and_then(|mut stmt| {
-        stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?
-            .collect::<Result<Vec<_>, _>>()
-    }) {
-        Ok(rows) => rows,
-        Err(_) => return map,
+fn table_has_column(conn: &Connection, table: &str, col: &str) -> bool {
+    let sql = format!("PRAGMA table_info({table})");
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return false;
     };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(1)) else {
+        return false;
+    };
+    rows.flatten().any(|name| name == col)
+}
+
+fn build_meta_map_from_blobs(blobs: Vec<Vec<u8>>) -> HashMap<String, SessionMetaInfo> {
+    let mut map = HashMap::new();
     if blobs.is_empty() {
         return map;
     }
@@ -566,6 +944,72 @@ fn load_meta_sessions(conn: &Connection) -> HashMap<String, SessionMetaInfo> {
         );
     });
     map
+}
+
+fn load_meta_sessions_sqlite(conn: &Connection) -> HashMap<String, SessionMetaInfo> {
+    let has_snap = table_exists(conn, "meta_snapshot");
+    let has_upd = table_exists(conn, "meta_updates");
+    if !has_snap && !has_upd {
+        return HashMap::new();
+    }
+    let mut blobs = Vec::new();
+    if has_snap
+        && let Ok(mut stmt) = conn.prepare("SELECT snapshot FROM meta_snapshot ORDER BY id ASC")
+        && let Ok(rows) = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))
+    {
+        blobs.extend(rows.flatten());
+    }
+    if has_upd
+        && let Ok(mut stmt) = conn.prepare("SELECT update_data FROM meta_updates ORDER BY id ASC")
+        && let Ok(rows) = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))
+    {
+        blobs.extend(rows.flatten());
+    }
+    build_meta_map_from_blobs(blobs)
+}
+
+fn load_meta_sessions_wal(
+    db: &mut WalOverlayDb,
+    cancel: Option<&AtomicBool>,
+) -> HashMap<String, SessionMetaInfo> {
+    let mut parts: Vec<(u8, i64, Vec<u8>)> = Vec::new();
+    if let Some(schema) = db.table("meta_snapshot").cloned() {
+        let id_col = schema.columns.iter().position(|c| c == "id");
+        let snap_col = schema.columns.iter().position(|c| c == "snapshot");
+        if let Some(sc) = snap_col
+            && let Err(err) = db.scan_table("meta_snapshot", cancel, |rowid, cols| {
+                let id = id_col
+                    .and_then(|i| cols.get(i).and_then(SqlValue::as_i64))
+                    .unwrap_or(rowid);
+                if let Some(blob) = cols.into_iter().nth(sc).and_then(SqlValue::into_blob) {
+                    parts.push((0, id, blob));
+                }
+                Ok(true)
+            })
+        {
+            lody_telemetry::tracing::debug!(error = %err, "wal meta_snapshot read failed");
+        }
+    }
+    if let Some(schema) = db.table("meta_updates").cloned() {
+        let id_col = schema.columns.iter().position(|c| c == "id");
+        let upd_col = schema.columns.iter().position(|c| c == "update_data");
+        if let Some(uc) = upd_col
+            && let Err(err) = db.scan_table("meta_updates", cancel, |rowid, cols| {
+                let id = id_col
+                    .and_then(|i| cols.get(i).and_then(SqlValue::as_i64))
+                    .unwrap_or(rowid);
+                if let Some(blob) = cols.into_iter().nth(uc).and_then(SqlValue::into_blob) {
+                    parts.push((1, id, blob));
+                }
+                Ok(true)
+            })
+        {
+            lody_telemetry::tracing::debug!(error = %err, "wal meta_updates read failed");
+        }
+    }
+    parts.sort_by_key(|(part, id, _)| (*part, *id));
+    let blobs = parts.into_iter().map(|(_, _, b)| b).collect();
+    build_meta_map_from_blobs(blobs)
 }
 
 fn parse_timestamp_ms(val: Option<&Value>) -> Option<u64> {
@@ -687,1258 +1131,1098 @@ fn doc_history_entries(doc: &LoroDoc) -> Vec<Value> {
     }
 }
 
-enum CursorLookup {
-    Confirmed(VersionVector),
-    Corrupt(String),
-    NoneWithOtherCursors,
-    NoneNoCursors,
-}
-
-fn lookup_loro_cursor(
-    conn: &Connection,
-    doc_id: &str,
-    has_any_remote_cursors: bool,
-) -> CursorLookup {
-    if !table_exists(conn, "doc_cursor_urls") || !table_exists(conn, "remote_cursors") {
-        return CursorLookup::NoneNoCursors;
+fn build_cursor_map(
+    doc_urls: Vec<(String, String)>,
+    remote_cursors: HashMap<String, (String, i64)>,
+) -> (HashMap<String, CursorLookup>, bool) {
+    let has_any = !remote_cursors.is_empty();
+    let mut urls_by_doc: HashMap<String, Vec<String>> = HashMap::new();
+    for (doc_id, url) in doc_urls {
+        urls_by_doc.entry(doc_id).or_default().push(url);
     }
-    let urls: Vec<String> =
-        match conn.prepare("SELECT stream_url FROM doc_cursor_urls WHERE doc_id = ?1") {
-            Ok(mut stmt) => match stmt.query_map([doc_id], |row| row.get::<_, String>(0)) {
-                Ok(iter) => iter.flatten().collect(),
-                Err(err) => return CursorLookup::Corrupt(err.to_string()),
-            },
-            Err(err) => return CursorLookup::Corrupt(err.to_string()),
-        };
-    if urls.is_empty() {
-        return if has_any_remote_cursors {
+    let mut out = HashMap::with_capacity(urls_by_doc.len());
+    for (doc_id, urls) in urls_by_doc {
+        let mut best: Option<(i64, VersionVector, String)> = None;
+        let mut last_err: Option<String> = None;
+        for url in urls {
+            match remote_cursors.get(&url) {
+                Some((vv_json, updated_at)) => match parse_version_vector(vv_json) {
+                    Ok(vv) => {
+                        if best.as_ref().is_none_or(|(ts, _, _)| *updated_at > *ts) {
+                            best = Some((*updated_at, vv, vv_json.clone()));
+                        }
+                    }
+                    Err(err) => last_err = Some(err),
+                },
+                None => {
+                    last_err = Some("cursor url missing remote_cursors row".to_owned());
+                }
+            }
+        }
+        let lookup = if let Some((_, vv, key)) = best {
+            CursorLookup::Confirmed { vv, key }
+        } else if let Some(err) = last_err {
+            CursorLookup::Corrupt(err)
+        } else if has_any {
             CursorLookup::NoneWithOtherCursors
         } else {
             CursorLookup::NoneNoCursors
         };
+        out.insert(doc_id, lookup);
     }
+    (out, has_any)
+}
 
-    let mut best: Option<(i64, VersionVector)> = None;
-    let mut last_err: Option<String> = None;
-    for url in urls {
-        let row = conn.query_row(
-            "SELECT server_lower_bound_version, updated_at_ms FROM remote_cursors WHERE stream_url = ?1",
-            [&url],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-        );
-        match row {
-            Ok((vv_json, updated_at)) => match parse_version_vector(&vv_json) {
-                Ok(vv) => {
-                    if best.as_ref().is_none_or(|(ts, _)| updated_at > *ts) {
-                        best = Some((updated_at, vv));
-                    }
-                }
-                Err(err) => last_err = Some(err),
-            },
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
-                last_err = Some("cursor url missing remote_cursors row".to_owned());
-            }
-            Err(err) => last_err = Some(err.to_string()),
+fn resolve_cursor_for_doc(
+    cursor_map: &HashMap<String, CursorLookup>,
+    doc_id: &str,
+    has_any_remote_cursors: bool,
+) -> CursorLookup {
+    if let Some(lookup) = cursor_map.get(doc_id) {
+        return lookup.clone();
+    }
+    if has_any_remote_cursors {
+        CursorLookup::NoneWithOtherCursors
+    } else {
+        CursorLookup::NoneNoCursors
+    }
+}
+
+/// Exact metadata-only version-vector pre-check using `LoroDoc::decode_import_blob_meta`.
+/// Returns `Ok(true)` ONLY when every blob's metadata decoded cleanly AND
+/// `confirmed_vv` covers every blob's `partial_end_vv`.
+fn blobs_covered_by_cursor_meta(
+    confirmed_vv: &VersionVector,
+    snapshot: Option<&[u8]>,
+    updates: &[Vec<u8>],
+) -> bool {
+    if let Some(snap) = snapshot {
+        let Ok(meta) = LoroDoc::decode_import_blob_meta(snap, false) else {
+            return false;
+        };
+        if !vv_covers(confirmed_vv, &meta.partial_end_vv) {
+            return false;
         }
     }
-    if let Some((_, vv)) = best {
-        return CursorLookup::Confirmed(vv);
+    for upd in updates {
+        let Ok(meta) = LoroDoc::decode_import_blob_meta(upd, false) else {
+            return false;
+        };
+        if !vv_covers(confirmed_vv, &meta.partial_end_vv) {
+            return false;
+        }
     }
-    match last_err {
-        Some(err) => CursorLookup::Corrupt(err),
-        None => CursorLookup::NoneWithOtherCursors,
+    true
+}
+
+fn process_loro_doc_blobs(
+    session_id: &str,
+    snapshot: Option<Vec<u8>>,
+    updates: Vec<Vec<u8>>,
+    cursor: &CursorLookup,
+    fingerprint: DocFingerprint,
+    session_meta: Option<&SessionMetaInfo>,
+    current_user_id: &str,
+    stats: &mut ScanStats,
+) -> CachedDocOutcome {
+    let mut outcome = CachedDocOutcome {
+        fingerprint,
+        items: Vec::new(),
+        warnings: Vec::new(),
+        skipped_other_account: 0,
+        skipped_unverified_account: 0,
+    };
+
+    // Fast path: callers already ran `blobs_covered_by_cursor_meta` when checking whether
+    // Flock session metadata needed to be loaded.
+    stats.loro_docs_decoded += 1;
+    let doc = LoroDoc::new();
+    let mut import_err: Option<String> = None;
+    if let Some(snap) = snapshot
+        && let Err(err) = doc.import(&snap)
+    {
+        import_err = Some(err.to_string());
     }
+    if import_err.is_none() {
+        for upd in updates {
+            if let Err(err) = doc.import(&upd) {
+                import_err = Some(err.to_string());
+                break;
+            }
+        }
+    }
+    if let Some(detail) = import_err {
+        outcome.warnings.push(StableSourceWarning {
+            code: "corrupt_doc".to_owned(),
+            session_id: Some(session_id.to_owned()),
+            detail,
+        });
+        return outcome;
+    }
+
+    let current_vv = doc.state_vv();
+    let (confirmed_ids, sync_state): (HashSet<String>, &'static str) = match cursor {
+        CursorLookup::Confirmed {
+            vv: confirmed_vv, ..
+        } => {
+            if vv_covers(confirmed_vv, &current_vv) {
+                return outcome;
+            }
+            let frontiers = doc.vv_to_frontiers(confirmed_vv);
+            match doc.fork_at(&frontiers) {
+                Ok(base_doc) => {
+                    let ids = doc_history_entries(&base_doc)
+                        .into_iter()
+                        .filter_map(|e| e.get("id").and_then(Value::as_str).map(ToOwned::to_owned))
+                        .collect();
+                    (ids, SYNC_STATE_UNSYNCED)
+                }
+                Err(err) => {
+                    outcome.warnings.push(StableSourceWarning {
+                        code: "corrupt_cursor".to_owned(),
+                        session_id: Some(session_id.to_owned()),
+                        detail: err.to_string(),
+                    });
+                    (HashSet::new(), SYNC_STATE_UNKNOWN)
+                }
+            }
+        }
+        CursorLookup::Corrupt(detail) => {
+            outcome.warnings.push(StableSourceWarning {
+                code: "corrupt_cursor".to_owned(),
+                session_id: Some(session_id.to_owned()),
+                detail: detail.clone(),
+            });
+            (HashSet::new(), SYNC_STATE_UNKNOWN)
+        }
+        CursorLookup::NoneWithOtherCursors => (HashSet::new(), SYNC_STATE_UNSYNCED),
+        CursorLookup::NoneNoCursors => {
+            outcome.warnings.push(StableSourceWarning {
+                code: "no_sync_cursor".to_owned(),
+                session_id: Some(session_id.to_owned()),
+                detail: "No sync cursor available to confirm upload status".to_owned(),
+            });
+            (HashSet::new(), SYNC_STATE_UNKNOWN)
+        }
+    };
+
+    for entry in doc_history_entries(&doc) {
+        let Some(entry_id) = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if confirmed_ids.contains(entry_id) || entry_is_encrypted(&entry) {
+            continue;
+        }
+        if !check_entry_account(
+            &entry,
+            session_meta,
+            current_user_id,
+            &mut outcome.skipped_other_account,
+            &mut outcome.skipped_unverified_account,
+        ) {
+            continue;
+        }
+        let text = extract_entry_text(&entry);
+        if text.trim().is_empty() {
+            continue;
+        }
+        outcome.items.push(StableUnsyncedItem {
+            source: SOURCE_LORO.to_owned(),
+            session_id: session_id.to_owned(),
+            session_title: session_meta.and_then(|m| m.title.clone()),
+            entry_id: entry_id.to_owned(),
+            role: entry
+                .get("role")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            timestamp_ms: parse_timestamp_ms(
+                entry.get("timestamp").or_else(|| entry.get("createdAt")),
+            ),
+            text,
+            sync_state: sync_state.to_owned(),
+        });
+    }
+
+    outcome
+}
+
+fn assemble_loro_result(doc_cache: &BTreeMap<String, CachedDocOutcome>) -> StableSourceResult {
+    let mut result = StableSourceResult::absent();
+    for outcome in doc_cache.values() {
+        result.items.extend(outcome.items.iter().cloned());
+        result.warnings.extend(outcome.warnings.iter().cloned());
+        result.skipped_other_account += outcome.skipped_other_account;
+        result.skipped_unverified_account += outcome.skipped_unverified_account;
+    }
+    result.finalize()
+}
+
+fn scan_loro_sqlite_once(
+    source_db: &Path,
+    current_user_id: &str,
+    cached_docs: Option<&BTreeMap<String, CachedDocOutcome>>,
+    cancel: Option<&AtomicBool>,
+    stats: &mut ScanStats,
+) -> Result<
+    (
+        StableSourceResult,
+        HashMap<String, SessionMetaInfo>,
+        BTreeMap<String, CachedDocOutcome>,
+    ),
+    (&'static str, String),
+> {
+    let conn = open_immutable_sqlite(source_db).map_err(|e| ("corrupt", e))?;
+    let has_docs = table_exists(&conn, "docs");
+    let has_updates = table_exists(&conn, "doc_updates");
+    if !has_docs && !has_updates {
+        if let Err(err) = conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_r| Ok(())) {
+            return Err(("corrupt", err.to_string()));
+        }
+        let meta_map = load_meta_sessions_sqlite(&conn);
+        return Ok((
+            StableSourceResult::absent().finalize(),
+            meta_map,
+            BTreeMap::new(),
+        ));
+    }
+
+    // 1. Load tiny cursor tables once.
+    let (cursor_map, has_any_remote_cursors) =
+        if table_exists(&conn, "doc_cursor_urls") && table_exists(&conn, "remote_cursors") {
+            let doc_urls = conn
+                .prepare("SELECT doc_id, stream_url FROM doc_cursor_urls")
+                .and_then(|mut s| {
+                    s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .map_err(|e| ("corrupt", e.to_string()))?;
+            let remote_rows = conn
+            .prepare(
+                "SELECT stream_url, server_lower_bound_version, updated_at_ms FROM remote_cursors",
+            )
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        (r.get::<_, String>(1)?, r.get::<_, i64>(2)?),
+                    ))
+                })?
+                .collect::<Result<HashMap<_, _>, _>>()
+            })
+            .map_err(|e| ("corrupt", e.to_string()))?;
+            build_cursor_map(doc_urls, remote_rows)
+        } else {
+            (HashMap::new(), false)
+        };
+
+    if is_cancelled(cancel) {
+        stats.cancelled = true;
+        return Err(("cancelled", "Scan cancelled".to_owned()));
+    }
+
+    // 2. Collect doc_updates aggregates once (tiny index scan).
+    let mut updates_agg: BTreeMap<String, (u64, Option<i64>)> = BTreeMap::new();
+    if has_updates {
+        let mut stmt = conn
+            .prepare(
+                "SELECT doc_id, COUNT(*), MAX(id) FROM doc_updates WHERE doc_id LIKE 'session-%' GROUP BY doc_id",
+            )
+            .map_err(|e| ("corrupt", e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1).unwrap_or(0).max(0) as u64,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
+            })
+            .map_err(|e| ("corrupt", e.to_string()))?;
+        for row in rows {
+            if is_cancelled(cancel) {
+                stats.cancelled = true;
+                return Err(("cancelled", "Scan cancelled".to_owned()));
+            }
+            let (doc_id, count, max_id) = row.map_err(|e| ("corrupt", e.to_string()))?;
+            updates_agg.insert(doc_id, (count, max_id));
+        }
+    }
+
+    let mut next_doc_cache: BTreeMap<String, CachedDocOutcome> = BTreeMap::new();
+    let mut loaded_meta: Option<HashMap<String, SessionMetaInfo>> = None;
+    let is_cold = cached_docs.is_none_or(BTreeMap::is_empty);
+
+    if is_cold && has_docs {
+        // Cold scan: stream `docs` ONCE in physical column order (doc_id, snapshot, updated_at,
+        // snapshot_digest) so SQLite does not re-walk snapshot overflow chains per column.
+        let has_digest = table_has_column(&conn, "docs", "snapshot_digest");
+        let sql = if has_digest {
+            "SELECT doc_id, snapshot, updated_at, snapshot_digest FROM docs WHERE doc_id LIKE 'session-%'"
+        } else {
+            "SELECT doc_id, snapshot, updated_at, NULL FROM docs WHERE doc_id LIKE 'session-%'"
+        };
+        let mut stmt = conn.prepare(sql).map_err(|e| ("corrupt", e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .map_err(|e| ("corrupt", e.to_string()))?;
+
+        let mut seen_doc_ids = HashSet::new();
+        for row in rows {
+            if is_cancelled(cancel) {
+                stats.cancelled = true;
+                return Err(("cancelled", "Scan cancelled".to_owned()));
+            }
+            let (doc_id, snap, updated_at, snapshot_digest) =
+                row.map_err(|e| ("corrupt", e.to_string()))?;
+            let Some(session_id) = doc_id.strip_prefix("session-").filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            seen_doc_ids.insert(doc_id.clone());
+            stats.loro_docs_total += 1;
+            let (update_count, max_update_id) =
+                updates_agg.get(&doc_id).copied().unwrap_or((0, None));
+            let cursor = resolve_cursor_for_doc(&cursor_map, &doc_id, has_any_remote_cursors);
+            let fingerprint = DocFingerprint {
+                updated_at,
+                snapshot_digest,
+                snapshot_len: snap.len() as u64,
+                update_count,
+                max_update_id,
+                cursor_key: cursor.cache_key(),
+            };
+
+            let mut updates = Vec::new();
+            let mut import_err: Option<String> = None;
+            if update_count > 0 && has_updates {
+                match conn
+                    .prepare_cached(
+                        "SELECT update_data FROM doc_updates WHERE doc_id = ?1 ORDER BY id ASC",
+                    )
+                    .and_then(|mut s| {
+                        s.query_map([&doc_id], |r| r.get::<_, Vec<u8>>(0))?
+                            .collect::<Result<Vec<_>, _>>()
+                    }) {
+                    Ok(list) => updates = list,
+                    Err(err) => import_err = Some(err.to_string()),
+                }
+            }
+            if let Some(detail) = import_err {
+                let sid = session_id.to_owned();
+                next_doc_cache.insert(
+                    doc_id,
+                    CachedDocOutcome {
+                        fingerprint,
+                        items: Vec::new(),
+                        warnings: vec![StableSourceWarning {
+                            code: "corrupt_doc".to_owned(),
+                            session_id: Some(sid),
+                            detail,
+                        }],
+                        skipped_other_account: 0,
+                        skipped_unverified_account: 0,
+                    },
+                );
+                continue;
+            }
+            if let CursorLookup::Confirmed {
+                vv: confirmed_vv, ..
+            } = &cursor
+            {
+                stats.loro_docs_meta_checked += 1;
+                if blobs_covered_by_cursor_meta(confirmed_vv, Some(&snap), &updates) {
+                    next_doc_cache.insert(
+                        doc_id,
+                        CachedDocOutcome {
+                            fingerprint,
+                            items: Vec::new(),
+                            warnings: Vec::new(),
+                            skipped_other_account: 0,
+                            skipped_unverified_account: 0,
+                        },
+                    );
+                    continue;
+                }
+            }
+            let meta_map = loaded_meta.get_or_insert_with(|| load_meta_sessions_sqlite(&conn));
+            let outcome = process_loro_doc_blobs(
+                session_id,
+                Some(snap),
+                updates,
+                &cursor,
+                fingerprint,
+                meta_map.get(session_id),
+                current_user_id,
+                stats,
+            );
+            next_doc_cache.insert(doc_id, outcome);
+        }
+
+        // Handle update-only docs with no snapshot row in `docs`.
+        for (doc_id, (update_count, max_update_id)) in updates_agg {
+            if seen_doc_ids.contains(&doc_id) {
+                continue;
+            }
+            if is_cancelled(cancel) {
+                stats.cancelled = true;
+                return Err(("cancelled", "Scan cancelled".to_owned()));
+            }
+            let Some(session_id) = doc_id.strip_prefix("session-").filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            stats.loro_docs_total += 1;
+            let cursor = resolve_cursor_for_doc(&cursor_map, &doc_id, has_any_remote_cursors);
+            let fingerprint = DocFingerprint {
+                updated_at: None,
+                snapshot_digest: None,
+                snapshot_len: 0,
+                update_count,
+                max_update_id,
+                cursor_key: cursor.cache_key(),
+            };
+            let updates = conn
+                .prepare_cached(
+                    "SELECT update_data FROM doc_updates WHERE doc_id = ?1 ORDER BY id ASC",
+                )
+                .and_then(|mut s| {
+                    s.query_map([&doc_id], |r| r.get::<_, Vec<u8>>(0))?
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .map_err(|e| ("corrupt", e.to_string()))?;
+            if let CursorLookup::Confirmed {
+                vv: confirmed_vv, ..
+            } = &cursor
+            {
+                stats.loro_docs_meta_checked += 1;
+                if blobs_covered_by_cursor_meta(confirmed_vv, None, &updates) {
+                    next_doc_cache.insert(
+                        doc_id,
+                        CachedDocOutcome {
+                            fingerprint,
+                            items: Vec::new(),
+                            warnings: Vec::new(),
+                            skipped_other_account: 0,
+                            skipped_unverified_account: 0,
+                        },
+                    );
+                    continue;
+                }
+            }
+            let meta_map = loaded_meta.get_or_insert_with(|| load_meta_sessions_sqlite(&conn));
+            let outcome = process_loro_doc_blobs(
+                session_id,
+                None,
+                updates,
+                &cursor,
+                fingerprint,
+                meta_map.get(session_id),
+                current_user_id,
+                stats,
+            );
+            next_doc_cache.insert(doc_id, outcome);
+        }
+
+        let result = assemble_loro_result(&next_doc_cache);
+        let meta_map = loaded_meta.unwrap_or_else(|| {
+            if !result.items.is_empty() {
+                load_meta_sessions_sqlite(&conn)
+            } else {
+                HashMap::new()
+            }
+        });
+        return Ok((result, meta_map, next_doc_cache));
+    }
+
+    // Incremental scan: read metadata only first to reuse unchanged per-doc cache entries.
+    let mut meta_rows: BTreeMap<String, DocRowMeta> = BTreeMap::new();
+    if has_docs {
+        let has_digest = table_has_column(&conn, "docs", "snapshot_digest");
+        let sql = if has_digest {
+            "SELECT doc_id, updated_at, snapshot_digest, LENGTH(snapshot) FROM docs WHERE doc_id LIKE 'session-%'"
+        } else {
+            "SELECT doc_id, updated_at, NULL, LENGTH(snapshot) FROM docs WHERE doc_id LIKE 'session-%'"
+        };
+        let mut stmt = conn.prepare(sql).map_err(|e| ("corrupt", e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3).unwrap_or(0).max(0) as u64,
+                ))
+            })
+            .map_err(|e| ("corrupt", e.to_string()))?;
+        for row in rows {
+            if is_cancelled(cancel) {
+                stats.cancelled = true;
+                return Err(("cancelled", "Scan cancelled".to_owned()));
+            }
+            let (doc_id, updated_at, snapshot_digest, snapshot_len) =
+                row.map_err(|e| ("corrupt", e.to_string()))?;
+            let entry = meta_rows.entry(doc_id).or_default();
+            entry.has_snapshot = true;
+            entry.updated_at = updated_at;
+            entry.snapshot_digest = snapshot_digest;
+            entry.snapshot_len = snapshot_len;
+        }
+    }
+
+    for (doc_id, (count, max_id)) in updates_agg {
+        let entry = meta_rows.entry(doc_id).or_default();
+        entry.update_count = count;
+        entry.max_update_id = max_id;
+    }
+
+    stats.loro_docs_total = meta_rows.len();
+
+    for (doc_id, row_meta) in meta_rows {
+        if is_cancelled(cancel) {
+            stats.cancelled = true;
+            return Err(("cancelled", "Scan cancelled".to_owned()));
+        }
+        let Some(session_id) = doc_id.strip_prefix("session-").filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let cursor = resolve_cursor_for_doc(&cursor_map, &doc_id, has_any_remote_cursors);
+        let fingerprint = DocFingerprint {
+            updated_at: row_meta.updated_at,
+            snapshot_digest: row_meta.snapshot_digest,
+            snapshot_len: row_meta.snapshot_len,
+            update_count: row_meta.update_count,
+            max_update_id: row_meta.max_update_id,
+            cursor_key: cursor.cache_key(),
+        };
+
+        if let Some(prev) = cached_docs.and_then(|m| m.get(&doc_id))
+            && prev.fingerprint == fingerprint
+        {
+            stats.loro_docs_cached += 1;
+            next_doc_cache.insert(doc_id, prev.clone());
+            continue;
+        }
+
+        let mut snapshot = None;
+        let mut import_err: Option<String> = None;
+        if row_meta.has_snapshot && has_docs {
+            match conn
+                .query_row(
+                    "SELECT snapshot FROM docs WHERE doc_id = ?1",
+                    [&doc_id],
+                    |r| r.get::<_, Vec<u8>>(0),
+                )
+                .optional()
+            {
+                Ok(blob) => snapshot = blob,
+                Err(err) => import_err = Some(err.to_string()),
+            }
+        }
+        let mut updates = Vec::new();
+        if import_err.is_none() && row_meta.update_count > 0 && has_updates {
+            match conn
+                .prepare("SELECT update_data FROM doc_updates WHERE doc_id = ?1 ORDER BY id ASC")
+                .and_then(|mut s| {
+                    s.query_map([&doc_id], |r| r.get::<_, Vec<u8>>(0))?
+                        .collect::<Result<Vec<_>, _>>()
+                }) {
+                Ok(list) => updates = list,
+                Err(err) => import_err = Some(err.to_string()),
+            }
+        }
+
+        if let Some(detail) = import_err {
+            let sid = session_id.to_owned();
+            next_doc_cache.insert(
+                doc_id,
+                CachedDocOutcome {
+                    fingerprint,
+                    items: Vec::new(),
+                    warnings: vec![StableSourceWarning {
+                        code: "corrupt_doc".to_owned(),
+                        session_id: Some(sid),
+                        detail,
+                    }],
+                    skipped_other_account: 0,
+                    skipped_unverified_account: 0,
+                },
+            );
+            continue;
+        }
+
+        // Fast metadata check avoids loading Flock session meta when synced.
+        if let CursorLookup::Confirmed {
+            vv: confirmed_vv, ..
+        } = &cursor
+        {
+            stats.loro_docs_meta_checked += 1;
+            if blobs_covered_by_cursor_meta(confirmed_vv, snapshot.as_deref(), &updates) {
+                next_doc_cache.insert(
+                    doc_id,
+                    CachedDocOutcome {
+                        fingerprint,
+                        items: Vec::new(),
+                        warnings: Vec::new(),
+                        skipped_other_account: 0,
+                        skipped_unverified_account: 0,
+                    },
+                );
+                continue;
+            }
+        }
+
+        let meta_map = loaded_meta.get_or_insert_with(|| load_meta_sessions_sqlite(&conn));
+        let outcome = process_loro_doc_blobs(
+            session_id,
+            snapshot,
+            updates,
+            &cursor,
+            fingerprint,
+            meta_map.get(session_id),
+            current_user_id,
+            stats,
+        );
+        next_doc_cache.insert(doc_id, outcome);
+    }
+
+    let result = assemble_loro_result(&next_doc_cache);
+    let meta_map = loaded_meta.unwrap_or_else(|| {
+        if !result.items.is_empty() {
+            load_meta_sessions_sqlite(&conn)
+        } else {
+            HashMap::new()
+        }
+    });
+    Ok((result, meta_map, next_doc_cache))
+}
+
+fn scan_loro_wal_once(
+    source_db: &Path,
+    wal_path: &Path,
+    current_user_id: &str,
+    cached_docs: Option<&BTreeMap<String, CachedDocOutcome>>,
+    cancel: Option<&AtomicBool>,
+    stats: &mut ScanStats,
+) -> Result<
+    (
+        StableSourceResult,
+        HashMap<String, SessionMetaInfo>,
+        BTreeMap<String, CachedDocOutcome>,
+    ),
+    (&'static str, String),
+> {
+    stats.loro_used_wal_overlay = true;
+    let mut db = WalOverlayDb::open(source_db, wal_path, cancel).map_err(|e| {
+        if e == "cancelled" {
+            stats.cancelled = true;
+            ("cancelled", e)
+        } else {
+            ("corrupt", e)
+        }
+    })?;
+    let res = scan_loro_wal_inner(&mut db, current_user_id, cached_docs, cancel, stats);
+    stats.wal_overlay_bytes_read += db.bytes_read;
+    res
+}
+
+fn scan_loro_wal_inner(
+    db: &mut WalOverlayDb,
+    current_user_id: &str,
+    cached_docs: Option<&BTreeMap<String, CachedDocOutcome>>,
+    cancel: Option<&AtomicBool>,
+    stats: &mut ScanStats,
+) -> Result<
+    (
+        StableSourceResult,
+        HashMap<String, SessionMetaInfo>,
+        BTreeMap<String, CachedDocOutcome>,
+    ),
+    (&'static str, String),
+> {
+    let map_wal_err = |e: String, stats: &mut ScanStats| -> (&'static str, String) {
+        if e == "cancelled" {
+            stats.cancelled = true;
+            ("cancelled", e)
+        } else {
+            ("corrupt", e)
+        }
+    };
+
+    let has_docs = db.table_exists("docs");
+    let has_updates = db.table_exists("doc_updates");
+    if !has_docs && !has_updates {
+        let meta_map = load_meta_sessions_wal(db, cancel);
+        return Ok((
+            StableSourceResult::absent().finalize(),
+            meta_map,
+            BTreeMap::new(),
+        ));
+    }
+
+    // 1. Load tiny cursor tables once.
+    let (cursor_map, has_any_remote_cursors) = if let (Some(url_schema), Some(cur_schema)) = (
+        db.table("doc_cursor_urls").cloned(),
+        db.table("remote_cursors").cloned(),
+    ) {
+        let doc_id_col = url_schema.columns.iter().position(|c| c == "doc_id");
+        let url_col = url_schema.columns.iter().position(|c| c == "stream_url");
+        let mut doc_urls = Vec::new();
+        if let (Some(dc), Some(uc)) = (doc_id_col, url_col) {
+            db.scan_table("doc_cursor_urls", cancel, |_, cols| {
+                if let (Some(d), Some(u)) = (
+                    cols.get(dc).and_then(SqlValue::as_text),
+                    cols.get(uc).and_then(SqlValue::as_text),
+                ) {
+                    doc_urls.push((d.to_owned(), u.to_owned()));
+                }
+                Ok(true)
+            })
+            .map_err(|e| map_wal_err(e, stats))?;
+        }
+        let r_url_col = cur_schema.columns.iter().position(|c| c == "stream_url");
+        let r_vv_col = cur_schema
+            .columns
+            .iter()
+            .position(|c| c == "server_lower_bound_version");
+        let r_ts_col = cur_schema.columns.iter().position(|c| c == "updated_at_ms");
+        let mut remote_rows = HashMap::new();
+        if let (Some(uc), Some(vc), Some(tc)) = (r_url_col, r_vv_col, r_ts_col) {
+            db.scan_table("remote_cursors", cancel, |_, cols| {
+                if let (Some(u), Some(v), Some(ts)) = (
+                    cols.get(uc).and_then(SqlValue::as_text),
+                    cols.get(vc).and_then(SqlValue::as_text),
+                    cols.get(tc).and_then(SqlValue::as_i64),
+                ) {
+                    remote_rows.insert(u.to_owned(), (v.to_owned(), ts));
+                }
+                Ok(true)
+            })
+            .map_err(|e| map_wal_err(e, stats))?;
+        }
+        build_cursor_map(doc_urls, remote_rows)
+    } else {
+        (HashMap::new(), false)
+    };
+
+    // 2. Collect per-doc metadata without keeping all blobs in memory.
+    let mut meta_rows: BTreeMap<String, DocRowMeta> = BTreeMap::new();
+    let docs_schema = db.table("docs").cloned();
+    if let Some(ref schema) = docs_schema {
+        let doc_id_col = schema
+            .columns
+            .iter()
+            .position(|c| c == "doc_id")
+            .ok_or_else(|| ("corrupt", "docs missing doc_id".to_owned()))?;
+        let snap_col = schema
+            .columns
+            .iter()
+            .position(|c| c == "snapshot")
+            .ok_or_else(|| ("corrupt", "docs missing snapshot".to_owned()))?;
+        let upd_col = schema.columns.iter().position(|c| c == "updated_at");
+        let dig_col = schema.columns.iter().position(|c| c == "snapshot_digest");
+        let rows = db
+            .scan_table_projected_doc_meta("docs", doc_id_col, snap_col, upd_col, dig_col, cancel)
+            .map_err(|e| map_wal_err(e, stats))?;
+        for (doc_id, updated_at, digest, snap_len) in rows {
+            let entry = meta_rows.entry(doc_id).or_default();
+            entry.has_snapshot = true;
+            entry.updated_at = updated_at;
+            entry.snapshot_digest = digest;
+            entry.snapshot_len = snap_len as u64;
+        }
+    }
+
+    let updates_schema = db.table("doc_updates").cloned();
+    if let Some(ref schema) = updates_schema {
+        let id_col = schema.columns.iter().position(|c| c == "id");
+        let doc_id_col = schema
+            .columns
+            .iter()
+            .position(|c| c == "doc_id")
+            .ok_or_else(|| ("corrupt", "doc_updates missing doc_id".to_owned()))?;
+        db.scan_table("doc_updates", cancel, |rowid, cols| {
+            let Some(doc_id) = cols.get(doc_id_col).and_then(SqlValue::as_text) else {
+                return Ok(true);
+            };
+            if !doc_id.starts_with("session-") {
+                return Ok(true);
+            }
+            let id = id_col
+                .and_then(|i| cols.get(i).and_then(SqlValue::as_i64))
+                .unwrap_or(rowid);
+            let entry = meta_rows.entry(doc_id.to_owned()).or_default();
+            entry.update_count += 1;
+            entry.max_update_id = Some(entry.max_update_id.map_or(id, |m| m.max(id)));
+            Ok(true)
+        })
+        .map_err(|e| map_wal_err(e, stats))?;
+    }
+
+    stats.loro_docs_total = meta_rows.len();
+
+    // Determine which docs need blob reads (cache misses).
+    let mut next_doc_cache: BTreeMap<String, CachedDocOutcome> = BTreeMap::new();
+    let mut pending_docs: BTreeMap<String, (DocFingerprint, CursorLookup)> = BTreeMap::new();
+
+    for (doc_id, row_meta) in meta_rows {
+        if !doc_id
+            .strip_prefix("session-")
+            .is_some_and(|s| !s.is_empty())
+        {
+            continue;
+        }
+        let cursor = resolve_cursor_for_doc(&cursor_map, &doc_id, has_any_remote_cursors);
+        let fingerprint = DocFingerprint {
+            updated_at: row_meta.updated_at,
+            snapshot_digest: row_meta.snapshot_digest,
+            snapshot_len: row_meta.snapshot_len,
+            update_count: row_meta.update_count,
+            max_update_id: row_meta.max_update_id,
+            cursor_key: cursor.cache_key(),
+        };
+        if let Some(prev) = cached_docs.and_then(|m| m.get(&doc_id))
+            && prev.fingerprint == fingerprint
+        {
+            stats.loro_docs_cached += 1;
+            next_doc_cache.insert(doc_id, prev.clone());
+        } else {
+            pending_docs.insert(doc_id, (fingerprint, cursor));
+        }
+    }
+
+    if !pending_docs.is_empty() {
+        // Fetch blobs for all cache-missed docs in ONE pass per table (avoiding N * DB scans).
+        let mut snapshots: HashMap<String, Vec<u8>> = HashMap::new();
+        if let Some(ref schema) = docs_schema {
+            let doc_id_col = schema
+                .columns
+                .iter()
+                .position(|c| c == "doc_id")
+                .ok_or_else(|| ("corrupt", "docs missing doc_id".to_owned()))?;
+            let snap_col = schema
+                .columns
+                .iter()
+                .position(|c| c == "snapshot")
+                .ok_or_else(|| ("corrupt", "docs missing snapshot".to_owned()))?;
+            db.scan_table("docs", cancel, |_, cols| {
+                let Some(doc_id) = cols.get(doc_id_col).and_then(SqlValue::as_text) else {
+                    return Ok(true);
+                };
+                if pending_docs.contains_key(doc_id) {
+                    let key = doc_id.to_owned();
+                    if let Some(blob) = cols.into_iter().nth(snap_col).and_then(SqlValue::into_blob)
+                    {
+                        snapshots.insert(key, blob);
+                    }
+                }
+                Ok(true)
+            })
+            .map_err(|e| map_wal_err(e, stats))?;
+        }
+
+        let mut updates_map: HashMap<String, Vec<(i64, Vec<u8>)>> = HashMap::new();
+        if let Some(ref schema) = updates_schema {
+            let id_col = schema.columns.iter().position(|c| c == "id");
+            let doc_id_col = schema
+                .columns
+                .iter()
+                .position(|c| c == "doc_id")
+                .ok_or_else(|| ("corrupt", "doc_updates missing doc_id".to_owned()))?;
+            let upd_col = schema
+                .columns
+                .iter()
+                .position(|c| c == "update_data")
+                .ok_or_else(|| ("corrupt", "doc_updates missing update_data".to_owned()))?;
+            db.scan_table("doc_updates", cancel, |rowid, cols| {
+                let Some(doc_id) = cols.get(doc_id_col).and_then(SqlValue::as_text) else {
+                    return Ok(true);
+                };
+                if pending_docs.contains_key(doc_id) {
+                    let key = doc_id.to_owned();
+                    let id = id_col
+                        .and_then(|i| cols.get(i).and_then(SqlValue::as_i64))
+                        .unwrap_or(rowid);
+                    if let Some(blob) = cols.into_iter().nth(upd_col).and_then(SqlValue::into_blob)
+                    {
+                        updates_map.entry(key).or_default().push((id, blob));
+                    }
+                }
+                Ok(true)
+            })
+            .map_err(|e| map_wal_err(e, stats))?;
+        }
+
+        let mut loaded_meta: Option<HashMap<String, SessionMetaInfo>> = None;
+        for (doc_id, (fingerprint, cursor)) in pending_docs {
+            if is_cancelled(cancel) {
+                stats.cancelled = true;
+                return Err(("cancelled", "Scan cancelled".to_owned()));
+            }
+            let Some(session_id) = doc_id.strip_prefix("session-").filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let snapshot = snapshots.remove(&doc_id);
+            let mut updates_sorted = updates_map.remove(&doc_id).unwrap_or_default();
+            updates_sorted.sort_by_key(|(id, _)| *id);
+            let updates: Vec<Vec<u8>> = updates_sorted.into_iter().map(|(_, b)| b).collect();
+
+            if let CursorLookup::Confirmed {
+                vv: confirmed_vv, ..
+            } = &cursor
+            {
+                stats.loro_docs_meta_checked += 1;
+                if blobs_covered_by_cursor_meta(confirmed_vv, snapshot.as_deref(), &updates) {
+                    next_doc_cache.insert(
+                        doc_id,
+                        CachedDocOutcome {
+                            fingerprint,
+                            items: Vec::new(),
+                            warnings: Vec::new(),
+                            skipped_other_account: 0,
+                            skipped_unverified_account: 0,
+                        },
+                    );
+                    continue;
+                }
+            }
+
+            let meta_map = loaded_meta.get_or_insert_with(|| load_meta_sessions_wal(db, cancel));
+            let outcome = process_loro_doc_blobs(
+                session_id,
+                snapshot,
+                updates,
+                &cursor,
+                fingerprint,
+                meta_map.get(session_id),
+                current_user_id,
+                stats,
+            );
+            next_doc_cache.insert(doc_id, outcome);
+        }
+
+        let result = assemble_loro_result(&next_doc_cache);
+        let meta_map = loaded_meta.unwrap_or_default();
+        return Ok((result, meta_map, next_doc_cache));
+    }
+
+    let result = assemble_loro_result(&next_doc_cache);
+    Ok((result, HashMap::new(), next_doc_cache))
 }
 
 fn scan_loro_source(
     data_dir: &Path,
     workspace_id: &str,
     current_user_id: &str,
-    scratch: &Path,
-) -> (StableSourceResult, HashMap<String, SessionMetaInfo>) {
+    cached: Option<&CachedSourceEntry>,
+    cancel: Option<&AtomicBool>,
+    stats: &mut ScanStats,
+) -> (
+    StableSourceResult,
+    HashMap<String, SessionMetaInfo>,
+    Option<CachedSourceEntry>,
+) {
     let source_db = data_dir
         .join("loro-repo")
         .join(workspace_id)
         .join("repo.sqlite3");
-    let copied_db =
-        match snapshot_sqlite_to_temp(data_dir, &source_db, scratch, "loro-repo.sqlite3") {
-            SnapshotOutcome::Absent => return (StableSourceResult::absent(), HashMap::new()),
-            SnapshotOutcome::Failed { code, detail } => {
-                return (StableSourceResult::error(code, detail), HashMap::new());
-            }
-            SnapshotOutcome::Copied(path) => path,
-        };
-
-    let conn = match Connection::open_with_flags(&copied_db, OpenFlags::SQLITE_OPEN_READ_ONLY) {
-        Ok(c) => c,
-        Err(err) => {
+    let wal_path = match validate_source_paths(data_dir, &source_db) {
+        SourceOpenOutcome::Absent => return (StableSourceResult::absent(), HashMap::new(), None),
+        SourceOpenOutcome::Failed { code, detail } => {
             return (
-                StableSourceResult::error("corrupt", err.to_string()),
+                StableSourceResult::error(code, detail),
                 HashMap::new(),
+                None,
             );
         }
+        SourceOpenOutcome::Ready(p) => p,
     };
 
-    let meta_map = load_meta_sessions(&conn);
-    let mut result = StableSourceResult::absent();
-
-    if !table_exists(&conn, "docs") && !table_exists(&conn, "doc_updates") {
-        if let Err(err) = conn.query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |_r| Ok(())) {
-            return (
-                StableSourceResult::error("corrupt", err.to_string()),
-                meta_map,
-            );
+    for _attempt in 0..MAX_SNAPSHOT_RETRIES {
+        if is_cancelled(cancel) {
+            stats.cancelled = true;
+            return (StableSourceResult::cancelled(), HashMap::new(), None);
         }
-        return (result.finalize(), meta_map);
-    }
-
-    let has_any_remote_cursors = table_exists(&conn, "remote_cursors")
-        && conn
-            .query_row("SELECT EXISTS(SELECT 1 FROM remote_cursors)", [], |r| {
-                r.get::<_, bool>(0)
-            })
-            .unwrap_or_default();
-
-    let doc_ids: BTreeSet<String> = {
-        let mut ids = BTreeSet::new();
-        for table in ["docs", "doc_updates"] {
-            if !table_exists(&conn, table) {
-                continue;
-            }
-            let sql = format!("SELECT DISTINCT doc_id FROM {table} WHERE doc_id LIKE 'session-%'");
-            let Ok(mut stmt) = conn.prepare(&sql) else {
-                result.error = Some(StableSourceError {
-                    code: "corrupt".to_owned(),
-                    detail: format!("Could not query {table}"),
-                });
-                return (result.finalize(), meta_map);
-            };
-            let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) else {
-                result.error = Some(StableSourceError {
-                    code: "corrupt".to_owned(),
-                    detail: format!("Could not read {table}"),
-                });
-                return (result.finalize(), meta_map);
-            };
-            for id in rows.flatten() {
-                ids.insert(id);
-            }
-        }
-        ids
-    };
-
-    for doc_id in doc_ids {
-        let session_id = match doc_id.strip_prefix("session-") {
-            Some(sid) if !sid.is_empty() => sid,
-            _ => continue,
+        let Some(before_stamp) = read_source_stamp(&source_db) else {
+            return (StableSourceResult::absent(), HashMap::new(), None);
         };
-        let session_meta = meta_map.get(session_id);
-        let doc = LoroDoc::new();
-        let mut import_err: Option<String> = None;
 
-        if table_exists(&conn, "docs") {
-            match conn.query_row(
-                "SELECT snapshot FROM docs WHERE doc_id = ?1",
-                [&doc_id],
-                |r| r.get::<_, Vec<u8>>(0),
-            ) {
-                Ok(snap) => {
-                    if let Err(err) = doc.import(&snap) {
-                        import_err = Some(err.to_string());
-                    }
-                }
-                Err(rusqlite::Error::QueryReturnedNoRows) => {}
-                Err(err) => import_err = Some(err.to_string()),
-            }
-        }
-        if import_err.is_none() && table_exists(&conn, "doc_updates") {
-            match conn
-                .prepare("SELECT update_data FROM doc_updates WHERE doc_id = ?1 ORDER BY id ASC")
-            {
-                Ok(mut stmt) => match stmt.query_map([&doc_id], |r| r.get::<_, Vec<u8>>(0)) {
-                    Ok(rows) => {
-                        for row in rows {
-                            match row {
-                                Ok(bytes) => {
-                                    if let Err(err) = doc.import(&bytes) {
-                                        import_err = Some(err.to_string());
-                                        break;
-                                    }
-                                }
-                                Err(err) => {
-                                    import_err = Some(err.to_string());
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => import_err = Some(err.to_string()),
-                },
-                Err(err) => import_err = Some(err.to_string()),
-            }
+        // Source-level cache hit: zero DB opens, zero bytes read, zero docs decoded.
+        if let Some(prev) = cached
+            && prev.stamp == before_stamp
+            && prev.result.error.is_none()
+        {
+            stats.loro_cache_hit = true;
+            return (prev.result.clone(), HashMap::new(), Some(prev.clone()));
         }
 
-        if let Some(detail) = import_err {
-            result.warnings.push(StableSourceWarning {
-                code: "corrupt_doc".to_owned(),
-                session_id: Some(session_id.to_owned()),
-                detail,
-            });
+        let wal_dirty = before_stamp.wal.as_ref().is_some_and(|w| w.len > 0);
+        let outcome = if wal_dirty {
+            scan_loro_wal_once(
+                &source_db,
+                &wal_path,
+                current_user_id,
+                cached.map(|c| &c.loro_docs),
+                cancel,
+                stats,
+            )
+        } else {
+            scan_loro_sqlite_once(
+                &source_db,
+                current_user_id,
+                cached.map(|c| &c.loro_docs),
+                cancel,
+                stats,
+            )
+        };
+
+        let after_stamp = read_source_stamp(&source_db);
+        if after_stamp.as_ref() != Some(&before_stamp) {
             continue;
         }
 
-        let current_vv = doc.state_vv();
-        let (confirmed_ids, sync_state): (HashSet<String>, &'static str) =
-            match lookup_loro_cursor(&conn, &doc_id, has_any_remote_cursors) {
-                CursorLookup::Confirmed(confirmed_vv) => {
-                    if vv_covers(&confirmed_vv, &current_vv) {
-                        continue;
-                    }
-                    let frontiers = doc.vv_to_frontiers(&confirmed_vv);
-                    match doc.fork_at(&frontiers) {
-                        Ok(base_doc) => {
-                            let ids = doc_history_entries(&base_doc)
-                                .into_iter()
-                                .filter_map(|e| {
-                                    e.get("id").and_then(Value::as_str).map(ToOwned::to_owned)
-                                })
-                                .collect();
-                            (ids, SYNC_STATE_UNSYNCED)
-                        }
-                        Err(err) => {
-                            result.warnings.push(StableSourceWarning {
-                                code: "corrupt_cursor".to_owned(),
-                                session_id: Some(session_id.to_owned()),
-                                detail: err.to_string(),
-                            });
-                            (HashSet::new(), SYNC_STATE_UNKNOWN)
-                        }
-                    }
-                }
-                CursorLookup::Corrupt(detail) => {
-                    result.warnings.push(StableSourceWarning {
-                        code: "corrupt_cursor".to_owned(),
-                        session_id: Some(session_id.to_owned()),
-                        detail,
-                    });
-                    (HashSet::new(), SYNC_STATE_UNKNOWN)
-                }
-                CursorLookup::NoneWithOtherCursors => (HashSet::new(), SYNC_STATE_UNSYNCED),
-                CursorLookup::NoneNoCursors => {
-                    result.warnings.push(StableSourceWarning {
-                        code: "no_sync_cursor".to_owned(),
-                        session_id: Some(session_id.to_owned()),
-                        detail: "No sync cursor available to confirm upload status".to_owned(),
-                    });
-                    (HashSet::new(), SYNC_STATE_UNKNOWN)
-                }
-            };
-
-        for entry in doc_history_entries(&doc) {
-            let Some(entry_id) = entry
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            if confirmed_ids.contains(entry_id) || entry_is_encrypted(&entry) {
-                continue;
-            }
-            if !check_entry_account(
-                &entry,
-                session_meta,
-                current_user_id,
-                &mut result.skipped_other_account,
-                &mut result.skipped_unverified_account,
-            ) {
-                continue;
-            }
-            let text = extract_entry_text(&entry);
-            if text.trim().is_empty() {
-                continue;
-            }
-            result.items.push(StableUnsyncedItem {
-                source: SOURCE_LORO.to_owned(),
-                session_id: session_id.to_owned(),
-                session_title: session_meta.and_then(|m| m.title.clone()),
-                entry_id: entry_id.to_owned(),
-                role: entry
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-                timestamp_ms: parse_timestamp_ms(
-                    entry.get("timestamp").or_else(|| entry.get("createdAt")),
-                ),
-                text,
-                sync_state: sync_state.to_owned(),
-            });
-        }
-    }
-
-    (result.finalize(), meta_map)
-}
-
-fn parse_roost_space_session(name: &str, prefix: &str) -> Option<String> {
-    let (length, rest) = name.split_once(':')?;
-    let len: usize = length.parse().ok()?;
-    if rest.as_bytes().get(len) != Some(&b':') {
-        return None;
-    }
-    let session = rest.get(..len)?.strip_prefix(prefix)?;
-    (!session.is_empty() && !session.contains(':')).then(|| session.to_owned())
-}
-
-fn retains_outbox(storage: &Arc<dyn Storage>) -> Result<bool, String> {
-    let mut retain = StoreOptions::default().retain_outbox;
-    storage
-        .transact(false, &mut |tx| {
-            match tx.get("roost_store_config", b"retain_outbox")? {
-                Some(value) if value == [0] => retain = false,
-                Some(value) if value == [1] => retain = true,
-                Some(_) => {
-                    return Err(loro_roost::Error::Storage(
-                        "corrupt outbox retention configuration".into(),
-                    ));
-                }
-                None => {}
-            }
-            Ok(())
-        })
-        .map_err(err_text)?;
-    Ok(retain)
-}
-
-fn resolve_active_roost_stream(store: &Store, root: &str) -> Result<String, String> {
-    let mut current = root.to_owned();
-    let mut seen = BTreeSet::new();
-    let next_prefix = format!("{root}:generation:");
-    loop {
-        if !seen.insert(current.clone()) {
-            return Err("generation cycle".to_owned());
-        }
-        let stream = store.stream(&current).map_err(err_text)?;
-        let next_key = IndexKey {
-            table: "lody_history_generation_v1".into(),
-            key: b"next".to_vec(),
-        };
-        let pointer = stream.read_index(&[next_key]).map_err(err_text)?.remove(0);
-        let Some(pointer) = pointer else {
-            return Ok(current);
-        };
-        let turn_id = TurnId::from_slice(&pointer).map_err(err_text)?;
-        let TurnReadResult::Found(turn) = stream.read_turn(turn_id).map_err(err_text)? else {
-            return Err("incomplete generation pointer".to_owned());
-        };
-        if turn.sealed.is_none() || !turn.body_verified || !turn.hash_verified {
-            return Err("unverified generation pointer".to_owned());
-        }
-        let Some(next) = turn.content["next"]
-            .as_str()
-            .filter(|n| n.starts_with(&next_prefix))
-        else {
-            return Err("invalid generation pointer".to_owned());
-        };
-        current = next.to_owned();
-    }
-}
-
-fn is_roost_turn_covered(
-    storage: &Arc<dyn Storage>,
-    remotes: &[RemoteRecord],
-    stream_id: &str,
-    turn_id: TurnId,
-    next_seq: u64,
-) -> Result<bool, String> {
-    let mut covered = false;
-    storage
-        .transact(false, &mut |tx| {
-            for remote in remotes {
-                let scope = loro_roost::sync::coverage::CoverageScope {
-                    remote: remote.id,
-                    generation: remote.generation.clone(),
-                    stream: stream_id.to_owned(),
+        return match outcome {
+            Ok((result, meta_map, doc_cache)) => {
+                let entry = CachedSourceEntry {
+                    stamp: before_stamp,
+                    result: result.clone(),
+                    loro_docs: doc_cache,
                 };
-                if let Ok(ck) = closed_key(&scope, turn_id)
-                    && tx.get(COVERAGE_SPACE, &ck)?.is_some()
-                {
-                    covered = true;
-                    return Ok(());
-                }
-                if let Ok(cov_k) = coverage_key(&scope, turn_id)
-                    && let Some(bytes) = tx.get(COVERAGE_SPACE, &cov_k)?
-                    && bytes.len() > 1
-                    && let Some(&tag) = bytes.first()
-                    && matches!(tag, 1..=3)
-                    && let Ok(val) = serde_json::from_slice::<Value>(&bytes[1..])
-                    && let Some(prefix_len) = val.get("prefix_len").and_then(Value::as_u64)
-                    && prefix_len >= next_seq
-                {
-                    covered = true;
-                    return Ok(());
-                }
+                (result, meta_map, Some(entry))
             }
-            Ok(())
-        })
-        .map_err(err_text)?;
-    Ok(covered)
-}
-
-fn scan_roost_source(
-    data_dir: &Path,
-    workspace_id: &str,
-    current_user_id: &str,
-    meta_map: &HashMap<String, SessionMetaInfo>,
-    scratch: &Path,
-) -> StableSourceResult {
-    let source_db = data_dir.join(ROOST_FILE);
-    let copied_db =
-        match snapshot_sqlite_to_temp(data_dir, &source_db, scratch, "roost-scan.sqlite3") {
-            SnapshotOutcome::Absent => return StableSourceResult::absent(),
-            SnapshotOutcome::Failed { code, detail } => {
-                return StableSourceResult::error(code, detail);
-            }
-            SnapshotOutcome::Copied(path) => path,
+            Err((code, detail)) => (
+                StableSourceResult::error(code, detail),
+                HashMap::new(),
+                None,
+            ),
         };
-
-    let prefix = format!("{workspace_id}:sh:");
-    let sessions: BTreeSet<String> = {
-        let ro_conn =
-            match Connection::open_with_flags(&copied_db, OpenFlags::SQLITE_OPEN_READ_ONLY) {
-                Ok(c) => c,
-                Err(err) => return StableSourceResult::error("corrupt", err.to_string()),
-            };
-        if !table_exists(&ro_conn, "roost_spaces") {
-            return StableSourceResult::error("corrupt", "Missing roost_spaces table".to_owned());
-        }
-        match ro_conn
-            .prepare("SELECT name FROM roost_spaces")
-            .and_then(|mut s| {
-                s.query_map([], |row| row.get::<_, String>(0))?
-                    .collect::<Result<Vec<_>, _>>()
-            }) {
-            Ok(names) => names
-                .iter()
-                .filter_map(|name| parse_roost_space_session(name, &prefix))
-                .collect(),
-            Err(err) => return StableSourceResult::error("corrupt", err.to_string()),
-        }
-    };
-
-    if sessions.is_empty() {
-        return StableSourceResult::absent().finalize();
     }
 
-    let storage: Arc<dyn Storage> = match SqliteStorage::open(&copied_db) {
-        Ok(s) => Arc::new(s),
-        Err(err) => return StableSourceResult::error("corrupt", err.to_string()),
-    };
-    let retain_outbox = match retains_outbox(&storage) {
-        Ok(r) => r,
-        Err(err) => return StableSourceResult::error("corrupt", err),
-    };
-    let options = StoreOptions {
-        retain_outbox,
-        ..StoreOptions::default()
-    };
-    let store = match Store::open_with_options(
-        Arc::clone(&storage),
-        Arc::new(|_: &str, _: &OwnerId| true),
-        Arc::new(SystemClock),
-        4,
-        options,
-    ) {
-        Ok(s) => s,
-        Err(err) => return StableSourceResult::error("corrupt", err.to_string()),
-    };
-
-    let all_remotes = RemoteRegistry::new(Arc::clone(&storage))
-        .list()
-        .unwrap_or_default();
-    let has_any_remote = !all_remotes.is_empty();
-    let mut result = StableSourceResult::absent();
-
-    for session_id in sessions {
-        let root_stream = format!("{workspace_id}:sh:{session_id}");
-        let active_stream_id = match resolve_active_roost_stream(&store, &root_stream) {
-            Ok(id) => id,
-            Err(detail) => {
-                result.warnings.push(StableSourceWarning {
-                    code: "corrupt_stream".to_owned(),
-                    session_id: Some(session_id),
-                    detail,
-                });
-                continue;
-            }
-        };
-        let stream = match store.stream(&active_stream_id) {
-            Ok(s) => s,
-            Err(err) => {
-                result.warnings.push(StableSourceWarning {
-                    code: "corrupt_stream".to_owned(),
-                    session_id: Some(session_id),
-                    detail: err.to_string(),
-                });
-                continue;
-            }
-        };
-
-        let matching_remotes: Vec<RemoteRecord> = all_remotes
-            .iter()
-            .filter(|r| r.endpoint.stream == active_stream_id || r.endpoint.stream == root_stream)
-            .cloned()
-            .collect();
-
-        let mut cursor = 0u64;
-        let mut seen_turns = HashSet::new();
-        let mut local_turns = Vec::new();
-        let mut scan_err: Option<String> = None;
-        loop {
-            match stream.events_after(cursor, ROOST_EVENT_PAGE) {
-                Ok(events) => {
-                    if events.is_empty() {
-                        break;
-                    }
-                    let count = events.len();
-                    for record in events {
-                        cursor = record.cursor;
-                        if let Event::Changed {
-                            update,
-                            origin: Origin::Local,
-                        } = record.event
-                            && seen_turns.insert(update.turn_id)
-                        {
-                            local_turns.push(update.turn_id);
-                        }
-                    }
-                    if count < ROOST_EVENT_PAGE {
-                        break;
-                    }
-                }
-                Err(err) => {
-                    scan_err = Some(err.to_string());
-                    break;
-                }
-            }
-        }
-        if let Some(detail) = scan_err {
-            result.warnings.push(StableSourceWarning {
-                code: "corrupt_stream".to_owned(),
-                session_id: Some(session_id.clone()),
-                detail,
-            });
-            continue;
-        }
-
-        let session_meta = meta_map.get(&session_id);
-        for turn_id in local_turns {
-            let turn = match stream.read_turn(turn_id) {
-                Ok(TurnReadResult::Found(t)) => t,
-                Ok(_) => continue,
-                Err(err) => {
-                    result.warnings.push(StableSourceWarning {
-                        code: "corrupt_turn".to_owned(),
-                        session_id: Some(session_id.clone()),
-                        detail: err.to_string(),
-                    });
-                    continue;
-                }
-            };
-
-            let sync_state = if !matching_remotes.is_empty() {
-                match is_roost_turn_covered(
-                    &storage,
-                    &matching_remotes,
-                    &active_stream_id,
-                    turn_id,
-                    turn.next_seq,
-                ) {
-                    Ok(true) => continue,
-                    Ok(false) => SYNC_STATE_UNSYNCED,
-                    Err(detail) => {
-                        result.warnings.push(StableSourceWarning {
-                            code: "corrupt_coverage".to_owned(),
-                            session_id: Some(session_id.clone()),
-                            detail,
-                        });
-                        SYNC_STATE_UNKNOWN
-                    }
-                }
-            } else if has_any_remote {
-                SYNC_STATE_UNSYNCED
-            } else {
-                SYNC_STATE_UNKNOWN
-            };
-
-            let Some(meta_obj) = turn.content.get("lodyHistory").and_then(Value::as_object) else {
-                continue;
-            };
-            if meta_obj.get("kind").and_then(Value::as_str) != Some("message") {
-                continue;
-            }
-            let Some(content) = turn.content.get("content") else {
-                continue;
-            };
-            if entry_is_encrypted(content) {
-                continue;
-            }
-            if !check_entry_account(
-                content,
-                session_meta,
-                current_user_id,
-                &mut result.skipped_other_account,
-                &mut result.skipped_unverified_account,
-            ) {
-                continue;
-            }
-            let text = extract_entry_text(content);
-            if text.trim().is_empty() {
-                continue;
-            }
-            let entry_id = content
-                .get("id")
-                .or_else(|| meta_obj.get("businessId"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| hex::encode(turn_id.as_bytes()));
-
-            result.items.push(StableUnsyncedItem {
-                source: SOURCE_ROOST.to_owned(),
-                session_id: session_id.clone(),
-                session_title: session_meta.and_then(|m| m.title.clone()),
-                entry_id,
-                role: content
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-                timestamp_ms: parse_timestamp_ms(
-                    content
-                        .get("timestamp")
-                        .or_else(|| content.get("createdAt")),
-                ),
-                text,
-                sync_state: sync_state.to_owned(),
-            });
-        }
-    }
-
-    drop(store);
-    drop(storage);
-    result.finalize()
+    (
+        StableSourceResult::error(
+            "in_use",
+            "Database changed continuously during read scan".to_owned(),
+        ),
+        HashMap::new(),
+        None,
+    )
 }
+
+// ---------------------------------------------------------------------------
+// Read-only Roost Storage adapter (works over both immutable SQLite & WalOverlayDb)
+// ---------------------------------------------------------------------------
+
+mod roost_ro;
+use roost_ro::scan_roost_source;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use flock::{Flock, FormatConfig};
-    use loro::{LoroDoc, LoroValue};
-    use loro_roost::storage::{SqliteStorage, Storage};
-    use loro_roost::sync::coverage::{CoverageScope, CoverageStore};
-    use loro_roost::sync::registry::{
-        EndpointConfig, Generation, GenerationSource, RemoteRegistry,
-    };
-    use loro_roost::{Identity, OwnerId, Store, StoreOptions, SystemClock};
-    use rusqlite::{Connection, params};
-    use serde_json::{Value, json};
-    use sha2::{Digest, Sha256};
-    use std::collections::{BTreeMap, HashMap};
-    use std::fs;
-    use std::sync::Arc;
-    use tempfile::TempDir;
-
-    const WS: &str = "ws_cloud_test_01";
-    const ACCOUNT_A: &str = "user_alice";
-    const ACCOUNT_B: &str = "user_bob";
-
-    fn snapshot_tree_hashes(root: &Path) -> BTreeMap<String, String> {
-        let mut out = BTreeMap::new();
-        let mut stack = vec![root.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let rel = path
-                    .strip_prefix(root)
-                    .expect("rel")
-                    .to_string_lossy()
-                    .into_owned();
-                let meta = fs::symlink_metadata(&path).expect("metadata");
-                if meta.file_type().is_symlink() {
-                    let target = fs::read_link(&path).expect("read_link");
-                    out.insert(rel, format!("symlink:{}", target.display()));
-                } else if meta.is_dir() {
-                    out.insert(rel, "dir".to_owned());
-                    stack.push(path);
-                } else {
-                    let bytes = fs::read(&path).expect("read file");
-                    let digest = hex::encode(Sha256::digest(&bytes));
-                    out.insert(rel, digest);
-                }
-            }
-        }
-        out
-    }
-
-    fn init_loro_repo_db(data_dir: &Path, ws: &str) -> (std::path::PathBuf, Connection) {
-        let dir = data_dir.join("loro-repo").join(ws);
-        fs::create_dir_all(&dir).expect("mkdir loro-repo");
-        let db_path = dir.join("repo.sqlite3");
-        let conn = Connection::open(&db_path).expect("open loro db");
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             CREATE TABLE docs (
-               doc_id TEXT PRIMARY KEY,
-               snapshot BLOB NOT NULL,
-               updated_at INTEGER NOT NULL,
-               snapshot_digest TEXT
-             );
-             CREATE TABLE doc_updates (
-               id INTEGER PRIMARY KEY AUTOINCREMENT,
-               doc_id TEXT NOT NULL,
-               update_data BLOB NOT NULL,
-               created_at INTEGER NOT NULL
-             );
-             CREATE TABLE meta_snapshot (
-               id INTEGER PRIMARY KEY,
-               snapshot BLOB NOT NULL,
-               updated_at INTEGER NOT NULL,
-               snapshot_digest TEXT
-             );
-             CREATE TABLE meta_updates (
-               id INTEGER PRIMARY KEY AUTOINCREMENT,
-               update_data BLOB NOT NULL,
-               created_at INTEGER NOT NULL
-             );
-             CREATE TABLE doc_cursor_urls (
-               doc_id TEXT NOT NULL,
-               stream_url TEXT NOT NULL,
-               PRIMARY KEY (doc_id, stream_url)
-             );
-             CREATE TABLE remote_cursors (
-               stream_url TEXT PRIMARY KEY,
-               next_offset TEXT NOT NULL,
-               server_lower_bound_version TEXT NOT NULL,
-               updated_at_ms INTEGER NOT NULL
-             );",
-        )
-        .expect("init schema");
-        (db_path, conn)
-    }
-
-    fn make_entry(id: &str, role: &str, user_id: Option<&str>, text: &str, ts: i64) -> LoroValue {
-        let mut map = HashMap::new();
-        map.insert("id".to_owned(), LoroValue::String(id.into()));
-        map.insert("role".to_owned(), LoroValue::String(role.into()));
-        if let Some(uid) = user_id {
-            map.insert("userId".to_owned(), LoroValue::String(uid.into()));
-        }
-        map.insert("timestamp".to_owned(), LoroValue::I64(ts));
-        let mut item = HashMap::new();
-        item.insert("type".to_owned(), LoroValue::String("text".into()));
-        item.insert("text".to_owned(), LoroValue::String(text.into()));
-        map.insert(
-            "items".to_owned(),
-            LoroValue::List(vec![LoroValue::Map(item.into())].into()),
-        );
-        LoroValue::Map(map.into())
-    }
-
-    fn write_meta_session(conn: &Connection, sessions: &[(&str, &str, &str)]) {
-        let mut flock = Flock::create(FormatConfig::v1(), "test-peer").expect("flock");
-        for (sid, title, user_id) in sessions {
-            let room = format!("session-{sid}");
-            flock
-                .put(vec![json!("e"), json!(room)], json!(true), Some(1000))
-                .expect("put e");
-            flock
-                .put(
-                    vec![json!("m"), json!(room), json!("title")],
-                    json!(title),
-                    Some(1000),
-                )
-                .expect("put title");
-            flock
-                .put(
-                    vec![json!("m"), json!(room), json!("userId")],
-                    json!(user_id),
-                    Some(1000),
-                )
-                .expect("put userId");
-        }
-        let bytes = flock.export_file_bytes().expect("export flock").to_vec();
-        conn.execute(
-            "INSERT INTO meta_snapshot (id, snapshot, updated_at) VALUES (1, ?1, 1000)",
-            params![bytes],
-        )
-        .expect("insert meta");
-    }
-
-    fn vv_to_json(vv: &loro::VersionVector) -> String {
-        let mut map = serde_json::Map::new();
-        for (peer, counter) in vv.iter() {
-            map.insert(peer.to_string(), json!(counter));
-        }
-        Value::Object(map).to_string()
-    }
-
-    fn write_roost_fixture(
-        data_dir: &Path,
-        ws: &str,
-        configure: impl FnOnce(&Store, &Arc<dyn Storage>),
-    ) -> std::path::PathBuf {
-        let db_path = data_dir.join("roost-history.sqlite3");
-        let storage: Arc<dyn Storage> =
-            Arc::new(SqliteStorage::open(&db_path).expect("open roost sqlite"));
-        let store = Store::open_with_options(
-            Arc::clone(&storage),
-            Arc::new(|_: &str, _: &OwnerId| true),
-            Arc::new(SystemClock),
-            4,
-            StoreOptions::default(),
-        )
-        .expect("open roost store");
-        configure(&store, &storage);
-        drop(store);
-        drop(storage);
-        let _ = ws;
-        db_path
-    }
-
-    fn roost_user_envelope(id: &str, user_id: Option<&str>, text: &str, ts: i64) -> Value {
-        let mut content = json!({
-            "id": id,
-            "role": "user",
-            "timestamp": ts,
-            "items": [{ "type": "text", "text": text }],
-        });
-        if let Some(uid) = user_id {
-            content["userId"] = json!(uid);
-        }
-        json!({
-            "lodyHistory": {
-                "version": "1",
-                "kind": "message",
-                "businessId": id,
-                "segmentId": "primary",
-            },
-            "content": content,
-            "attachments": [],
-        })
-    }
-
-    fn create_and_seal_roost_turn(
-        stream: &loro_roost::StreamHandle,
-        identity: Identity,
-        content: Value,
-    ) -> (loro_roost::TurnId, u32) {
-        let writer = stream.writer(identity).expect("writer");
-        let commit = writer.create(vec![], content).expect("create turn");
-        let turn_id = commit.updates[0].turn_id;
-        let _ = writer.seal(turn_id, 1).expect("seal turn");
-        (turn_id, 2)
-    }
-
-    #[test]
-    fn absent_data_dir_reports_absent_without_creating_files() {
-        let tmp = TempDir::new().expect("tempdir");
-        let before = snapshot_tree_hashes(tmp.path());
-        let report = scan_stable_unsynced(tmp.path(), WS, ACCOUNT_A);
-        let after = snapshot_tree_hashes(tmp.path());
-
-        assert_eq!(before, after);
-        assert_eq!(report.sources.loro.status, StableSourceStatus::Absent);
-        assert_eq!(report.sources.roost.status, StableSourceStatus::Absent);
-        assert!(report.sources.loro.items.is_empty());
-        assert!(report.sources.roost.items.is_empty());
-    }
-
-    #[test]
-    fn loro_synced_unsynced_unknown_and_account_filtering() {
-        let tmp = TempDir::new().expect("tempdir");
-        let (_, conn) = init_loro_repo_db(tmp.path(), WS);
-        write_meta_session(
-            &conn,
-            &[
-                ("sess_synced", "Synced Chat", ACCOUNT_A),
-                ("sess_offline", "Offline Chat", ACCOUNT_A),
-                ("sess_other", "Bob Chat", ACCOUNT_B),
-                ("sess_nocursor", "Unknown Chat", ACCOUNT_A),
-            ],
-        );
-
-        {
-            let doc = LoroDoc::new();
-            doc.set_peer_id(101).expect("peer");
-            doc.get_list("history")
-                .push(make_entry(
-                    "u_s1",
-                    "user",
-                    Some(ACCOUNT_A),
-                    "already synced",
-                    1_700_000_001_000,
-                ))
-                .expect("push");
-            let snap = doc.export(loro::ExportMode::Snapshot).expect("snap");
-            let url = format!("https://streams.test/ds/b/{WS}:s:sess_synced");
-            conn.execute(
-                "INSERT INTO docs (doc_id, snapshot, updated_at) VALUES (?1, ?2, 1000)",
-                params!["session-sess_synced", snap],
-            )
-            .expect("doc");
-            conn.execute(
-                "INSERT INTO doc_cursor_urls (doc_id, stream_url) VALUES (?1, ?2)",
-                params!["session-sess_synced", url],
-            )
-            .expect("cursor url");
-            conn.execute(
-                "INSERT INTO remote_cursors (stream_url, next_offset, server_lower_bound_version, updated_at_ms) VALUES (?1, '10', ?2, 2000)",
-                params![url, vv_to_json(&doc.state_vv())],
-            )
-            .expect("remote cursor");
-        }
-
-        {
-            let doc = LoroDoc::new();
-            doc.set_peer_id(102).expect("peer");
-            doc.get_list("history")
-                .push(make_entry(
-                    "u_o1",
-                    "user",
-                    Some(ACCOUNT_A),
-                    "synced prefix",
-                    1_700_000_002_000,
-                ))
-                .expect("push1");
-            let confirmed_vv = doc.state_vv();
-            let snap = doc.export(loro::ExportMode::Snapshot).expect("snap");
-            doc.get_list("history")
-                .push(make_entry(
-                    "u_o2",
-                    "user",
-                    Some(ACCOUNT_A),
-                    "offline unsynced draft",
-                    1_700_000_003_000,
-                ))
-                .expect("push2");
-            doc.get_list("history")
-                .push(make_entry(
-                    "u_o3",
-                    "user",
-                    Some(ACCOUNT_B),
-                    "bobs secret message",
-                    1_700_000_004_000,
-                ))
-                .expect("push3");
-            let upd = doc
-                .export(loro::ExportMode::updates(&confirmed_vv))
-                .expect("upd");
-            let url = format!("https://streams.test/ds/b/{WS}:s:sess_offline");
-            conn.execute(
-                "INSERT INTO docs (doc_id, snapshot, updated_at) VALUES (?1, ?2, 1000)",
-                params!["session-sess_offline", snap],
-            )
-            .expect("doc");
-            conn.execute(
-                "INSERT INTO doc_updates (doc_id, update_data, created_at) VALUES (?1, ?2, 2000)",
-                params!["session-sess_offline", upd],
-            )
-            .expect("upd");
-            conn.execute(
-                "INSERT INTO doc_cursor_urls (doc_id, stream_url) VALUES (?1, ?2)",
-                params!["session-sess_offline", url],
-            )
-            .expect("cursor url");
-            conn.execute(
-                "INSERT INTO remote_cursors (stream_url, next_offset, server_lower_bound_version, updated_at_ms) VALUES (?1, '5', ?2, 2000)",
-                params![url, vv_to_json(&confirmed_vv)],
-            )
-            .expect("remote cursor");
-        }
-
-        {
-            let doc = LoroDoc::new();
-            doc.set_peer_id(103).expect("peer");
-            doc.get_list("history")
-                .push(make_entry(
-                    "u_b1",
-                    "user",
-                    Some(ACCOUNT_B),
-                    "bob private chat",
-                    1_700_000_005_000,
-                ))
-                .expect("push");
-            let snap = doc.export(loro::ExportMode::Snapshot).expect("snap");
-            conn.execute(
-                "INSERT INTO docs (doc_id, snapshot, updated_at) VALUES (?1, ?2, 1000)",
-                params!["session-sess_other", snap],
-            )
-            .expect("doc");
-        }
-
-        {
-            let doc = LoroDoc::new();
-            doc.set_peer_id(104).expect("peer");
-            doc.get_list("history")
-                .push(make_entry(
-                    "u_c1",
-                    "user",
-                    Some(ACCOUNT_A),
-                    "cursor broken text",
-                    1_700_000_006_000,
-                ))
-                .expect("push");
-            let snap = doc.export(loro::ExportMode::Snapshot).expect("snap");
-            let url = format!("https://streams.test/ds/b/{WS}:s:sess_nocursor");
-            conn.execute(
-                "INSERT INTO docs (doc_id, snapshot, updated_at) VALUES (?1, ?2, 1000)",
-                params!["session-sess_nocursor", snap],
-            )
-            .expect("doc");
-            conn.execute(
-                "INSERT INTO doc_cursor_urls (doc_id, stream_url) VALUES (?1, ?2)",
-                params!["session-sess_nocursor", url],
-            )
-            .expect("cursor url");
-            conn.execute(
-                "INSERT INTO remote_cursors (stream_url, next_offset, server_lower_bound_version, updated_at_ms) VALUES (?1, '1', '{bad json', 2000)",
-                params![url],
-            )
-            .expect("bad cursor");
-        }
-
-        conn.execute(
-            "INSERT INTO docs (doc_id, snapshot, updated_at) VALUES ('session-sess_corrupt', X'DEADBEEF', 1000)",
-            [],
-        )
-        .expect("corrupt doc");
-
-        let before = snapshot_tree_hashes(tmp.path());
-        let report = scan_stable_unsynced(tmp.path(), WS, ACCOUNT_A);
-        let after = snapshot_tree_hashes(tmp.path());
-
-        assert_eq!(
-            before, after,
-            "scan must never modify or create files in data_dir"
-        );
-        assert_eq!(report.sources.loro.status, StableSourceStatus::Found);
-        assert_eq!(report.sources.loro.skipped_other_account, 2);
-
-        let offline = report
-            .sources
-            .loro
-            .items
-            .iter()
-            .find(|i| i.entry_id == "u_o2")
-            .expect("offline item found");
-        assert_eq!(offline.session_id, "sess_offline");
-        assert_eq!(offline.session_title.as_deref(), Some("Offline Chat"));
-        assert_eq!(offline.text, "offline unsynced draft");
-        assert_eq!(offline.timestamp_ms, Some(1_700_000_003_000));
-        assert_eq!(offline.sync_state, SYNC_STATE_UNSYNCED);
-
-        let unknown = report
-            .sources
-            .loro
-            .items
-            .iter()
-            .find(|i| i.entry_id == "u_c1")
-            .expect("corrupt-cursor item reported as unknown");
-        assert_eq!(unknown.sync_state, SYNC_STATE_UNKNOWN);
-
-        assert!(
-            !report
-                .sources
-                .loro
-                .items
-                .iter()
-                .any(|i| i.entry_id == "u_s1" || i.entry_id == "u_o1"),
-            "already synced entries must never be reported"
-        );
-        assert!(
-            !report
-                .sources
-                .loro
-                .items
-                .iter()
-                .any(|i| i.entry_id == "u_o3" || i.entry_id == "u_b1"),
-            "other account entries must never leak"
-        );
-        assert!(
-            report
-                .sources
-                .loro
-                .warnings
-                .iter()
-                .any(|w| w.code == "corrupt_doc" && w.session_id.as_deref() == Some("sess_corrupt"))
-        );
-        drop(conn);
-    }
-
-    #[test]
-    fn roost_synced_unsynced_other_account_and_hash_invariance() {
-        let tmp = TempDir::new().expect("tempdir");
-        let identity = Identity::generate();
-        let generation = Generation {
-            bytes: vec![0, 1],
-            source: GenerationSource::AppMarker,
-        };
-        let stream_id = format!("{WS}:sh:rs_main");
-        write_roost_fixture(tmp.path(), WS, |store, storage| {
-            let registry = RemoteRegistry::new(Arc::clone(storage));
-            let remote_id = registry
-                .register(
-                    "default",
-                    EndpointConfig {
-                        url: "https://streams.test".to_owned(),
-                        stream: stream_id.clone(),
-                    },
-                    generation.clone(),
-                )
-                .expect("register remote");
-            let scope = CoverageScope {
-                remote: remote_id,
-                generation,
-                stream: stream_id.clone(),
-            };
-            let stream = store.stream(&stream_id).expect("stream");
-            let (synced_turn, synced_next_seq) = create_and_seal_roost_turn(
-                &stream,
-                identity.clone(),
-                roost_user_envelope(
-                    "r_synced",
-                    Some(ACCOUNT_A),
-                    "roost already uploaded",
-                    1_700_000_010_000,
-                ),
-            );
-            let coverage = CoverageStore::new(Arc::clone(storage));
-            for seq in 0..synced_next_seq {
-                let is_seal = seq + 1 == synced_next_seq;
-                coverage
-                    .mark_present(&scope, synced_turn, seq, [seq as u8; 32], is_seal, &[])
-                    .expect("mark synced");
-            }
-            let _ = create_and_seal_roost_turn(
-                &stream,
-                identity.clone(),
-                roost_user_envelope(
-                    "r_unsynced",
-                    Some(ACCOUNT_A),
-                    "roost offline message",
-                    1_700_000_011_000,
-                ),
-            );
-            let _ = create_and_seal_roost_turn(
-                &stream,
-                identity,
-                roost_user_envelope(
-                    "r_bob",
-                    Some(ACCOUNT_B),
-                    "roost bob private",
-                    1_700_000_012_000,
-                ),
-            );
-        });
-
-        let before = snapshot_tree_hashes(tmp.path());
-        let report = scan_stable_unsynced(tmp.path(), WS, ACCOUNT_A);
-        let after = snapshot_tree_hashes(tmp.path());
-
-        assert_eq!(before, after, "roost scan must never mutate data_dir");
-        assert_eq!(report.sources.roost.status, StableSourceStatus::Found);
-        assert_eq!(report.sources.roost.skipped_other_account, 1);
-        assert_eq!(report.sources.roost.items.len(), 1);
-        let item = &report.sources.roost.items[0];
-        assert_eq!(item.session_id, "rs_main");
-        assert_eq!(item.entry_id, "r_unsynced");
-        assert_eq!(item.text, "roost offline message");
-        assert_eq!(item.timestamp_ms, Some(1_700_000_011_000));
-        assert_eq!(item.sync_state, SYNC_STATE_UNSYNCED);
-    }
-
-    #[test]
-    fn encrypted_workspace_is_skipped_and_corrupt_source_is_isolated() {
-        {
-            let tmp = TempDir::new().expect("tempdir");
-            let (_, _conn) = init_loro_repo_db(tmp.path(), WS);
-            fs::write(
-                tmp.path().join("workspace_mode_pins.json"),
-                serde_json::to_vec(&json!({
-                    "version": 1,
-                    "pins": { WS: { "mode": "e2ee" } }
-                }))
-                .expect("json"),
-            )
-            .expect("write pins");
-            let report = scan_stable_unsynced(tmp.path(), WS, ACCOUNT_A);
-            assert_eq!(
-                report.sources.loro.status,
-                StableSourceStatus::SkippedEncrypted
-            );
-            assert_eq!(
-                report.sources.roost.status,
-                StableSourceStatus::SkippedEncrypted
-            );
-        }
-
-        {
-            let tmp = TempDir::new().expect("tempdir");
-            let loro_dir = tmp.path().join("loro-repo").join(WS);
-            fs::create_dir_all(&loro_dir).expect("mkdir");
-            fs::write(loro_dir.join("repo.sqlite3"), b"not a sqlite database").expect("garbage");
-
-            let identity = Identity::generate();
-            let stream_id = format!("{WS}:sh:rs_ok");
-            write_roost_fixture(tmp.path(), WS, |store, _storage| {
-                let stream = store.stream(&stream_id).expect("stream");
-                let _ = create_and_seal_roost_turn(
-                    &stream,
-                    identity,
-                    roost_user_envelope(
-                        "r_ok",
-                        Some(ACCOUNT_A),
-                        "survived corrupt loro",
-                        1_700_000_020_000,
-                    ),
-                );
-            });
-
-            let before = snapshot_tree_hashes(tmp.path());
-            let report = scan_stable_unsynced(tmp.path(), WS, ACCOUNT_A);
-            let after = snapshot_tree_hashes(tmp.path());
-
-            assert_eq!(before, after);
-            assert_eq!(report.sources.loro.status, StableSourceStatus::Error);
-            assert_eq!(report.sources.roost.status, StableSourceStatus::Found);
-            assert_eq!(report.sources.roost.items[0].entry_id, "r_ok");
-            assert_eq!(report.sources.roost.items[0].sync_state, SYNC_STATE_UNKNOWN);
-        }
-
-        #[cfg(unix)]
-        {
-            let tmp = TempDir::new().expect("tempdir");
-            let outside = TempDir::new().expect("outside");
-            let (_, _outside_conn) = init_loro_repo_db(outside.path(), WS);
-            let loro_dir = tmp.path().join("loro-repo").join(WS);
-            fs::create_dir_all(&loro_dir).expect("mkdir");
-            std::os::unix::fs::symlink(
-                outside
-                    .path()
-                    .join("loro-repo")
-                    .join(WS)
-                    .join("repo.sqlite3"),
-                loro_dir.join("repo.sqlite3"),
-            )
-            .expect("symlink");
-            let report = scan_stable_unsynced(tmp.path(), WS, ACCOUNT_A);
-            assert_eq!(report.sources.loro.status, StableSourceStatus::Error);
-            assert_eq!(
-                report.sources.loro.error.as_ref().map(|e| e.code.as_str()),
-                Some("symlink_rejected")
-            );
-        }
-    }
-}
+#[path = "stable_unsynced/tests.rs"]
+mod tests;
