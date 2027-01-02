@@ -71,6 +71,8 @@ const styles = stylex.create({
   decisions: {
     flexShrink: 0,
     flexWrap: { default: 'wrap', '@media (max-width: 480px)': 'nowrap' },
+    // Small links beside a main answer share its middle. A phone's stack keeps full width.
+    alignItems: { default: 'center', '@media (max-width: 480px)': 'stretch' },
   },
 });
 

@@ -28,7 +28,7 @@ const ACCOUNT = 'story-lin';
 const refusal = (code: string) => Object.assign(new Error(`e2ee_${code}`), { code });
 
 type HostProps = {
-  /** Where the person is: phones scan, computers show and take typed codes, or scan too. */
+  /** Where the person is: phones scan, computers show codes, and scan or take typed ones. */
   on: 'computer' | 'phone';
   /** A new device that announced itself. */
   asks?: 'phone' | 'computer';
@@ -311,7 +311,7 @@ export const SeveralWait: Story = {
 
 /** On a computer the code is typed or pasted. */
 export const ComputerAsks: Story = { args: { asks: 'computer' } };
-/** A camera is there, so scanning is offered beside typing. */
+/** A camera is there, so scanning comes first, as on a phone. */
 export const ComputerAsksWithCamera: Story = {
   args: { asks: 'computer' },
   beforeEach: () => syntheticCamera(''),

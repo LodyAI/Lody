@@ -184,7 +184,10 @@ describe('instant QR join and form-factor pairing', () => {
     const original = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
     Object.defineProperty(navigator, 'mediaDevices', {
       configurable: true,
-      value: { getUserMedia: async () => ({}) },
+      value: {
+        getUserMedia: async () => ({}),
+        enumerateDevices: async () => [{ kind: 'videoinput' }],
+      },
     });
     return () => {
       if (original) Object.defineProperty(navigator, 'mediaDevices', original);
@@ -568,7 +571,7 @@ describe('instant QR join and form-factor pairing', () => {
     }
   });
 
-  it('on a computer starts with typing and can scan the new computer’s code instead', async () => {
+  it('on a computer with a camera offers to scan the new computer’s code, or to type it', async () => {
     const restoreCamera = withCamera();
     const scanned = `lody://pair/${CODE.replace(/-/g, '')}`;
     const checked: [string, string][] = [];
@@ -595,15 +598,10 @@ describe('instant QR join and form-factor pairing', () => {
         )
       );
       await flush();
-      // It opened by itself, so neither the camera nor the focus is taken.
+      // The question opened by itself, so the camera waits for the person.
       expect(qr.scan).toBeNull();
-      expect(find('e2ee-approval-code')).not.toBeNull();
-      expect(document.activeElement).not.toBe(find('e2ee-approval-code'));
-      await press('e2ee-approval-scan-start');
-      expect(find('e2ee-approval-scan')).not.toBeNull();
-      expect(document.body.textContent).toContain('e2ee.letIn.neverScan');
+      expect(document.body.textContent).toContain('e2ee.letIn.scanTo');
       await press('e2ee-approval-type');
-      expect(find('e2ee-approval-scan')).toBeNull();
       expect(find('e2ee-approval-code')).not.toBeNull();
       await press('e2ee-approval-scan-start');
       await act(async () => qr.scan!(scanned));

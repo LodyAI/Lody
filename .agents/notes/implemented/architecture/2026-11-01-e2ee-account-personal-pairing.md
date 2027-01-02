@@ -335,9 +335,9 @@ Runtime tests in `packages/e2ee-client/test/account-pairing.test.ts` and compone
 
 ## A computer scans another computer (2027-01-02)
 
-Typing 28 characters was the only way between two computers. The owner was offered a camera scan, or other ways that need a new protocol, and chose the scan. A computer whose browser has a camera interface now offers **Scan QR code** beside typing a new computer's code. This replaces the earlier rule that computers only show codes. The scanned text goes through the same `verifyAutomaticPairingCode` or `inspectAccountPairing` check as a typed one, so the protocol and the separate Allow step are unchanged.
+Typing 28 characters was the only way between two computers. The owner was offered a camera scan, or other ways that need a new protocol, and chose the scan. A computer with a camera now opens on **Scan QR code**, with typing beside it, as a phone does. This replaces the earlier rule that computers only show codes. The scanned text goes through the same `verifyAutomaticPairingCode` or `inspectAccountPairing` check as a typed one, so the protocol and the separate Allow step are unchanged.
 
-Typing stays first, because the question opens by itself and must not ask for the camera unprompted. A phone's code and the app's code on the same computer are still typed. A new computer never scans to join. The preview is mirrored on a computer, since its camera faces the person. Whether a camera exists is known only once it opens; without one, or without permission, the same step offers another try and typing. Real webcams and the packaged app are unverified.
+The new computer's page leads with its QR code, so a first screen that asked for the text code sent the person to look for another button. The question opens by itself, so the camera starts only when the person asks for it. A computer without a camera starts with typing; listing devices tells that without a permission. A phone's code and the app's code on the same computer are still typed. A new computer never scans to join. The preview is mirrored on a computer, since its camera faces the person. Without permission, the same step offers another try and typing. Real webcams and the packaged app are unverified.
 
 ## Adding a phone from a computer (2026-12-10)
 

@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@lody/ui/button';
 import { E2eeCameraScanView } from './e2ee-camera-scan-view';
@@ -10,14 +10,12 @@ import { useCodeCamera } from './use-code-camera';
 export type DeviceCodeMode = 'ask' | 'scan' | 'type';
 
 /**
- * Asks for the code the other device shows. A phone points its camera at it first; a
- * computer starts with typing or pasting it. A wrong code is answered here, with the camera
- * still on.
+ * Asks for the code the other device shows. A device with a camera points it there, everything
+ * else types or pastes it. A wrong code is answered here, with the camera still on.
  */
 export function E2eeDeviceCodeStep({
   mode,
   onMode,
-  handheld = false,
   scan,
   typed,
   code,
@@ -31,8 +29,6 @@ export function E2eeDeviceCodeStep({
 }: {
   mode: DeviceCodeMode;
   onMode: (mode: DeviceCodeMode) => void;
-  /** It asked before the camera opened, so Back has somewhere to go. */
-  handheld?: boolean;
   /** Before the camera opens, and what to say about a code that is none of Lody's. Absent
    * where the code can only be typed. */
   scan?: { title: string; text?: string; guide?: ReactNode; note?: string; notLody: string };
@@ -59,11 +55,8 @@ export function E2eeDeviceCodeStep({
 }) {
   const { t } = useTranslation();
   const camera = useCodeCamera(mode === 'scan', busy, onCode);
-  /** The person chose typing here, so the field may take the focus. */
-  const [switched, setSwitched] = useState(false);
   const go = (next: DeviceCodeMode) => {
     camera.reset();
-    setSwitched(true);
     onMode(next);
   };
   const again = onAgain && !busy && (
@@ -76,7 +69,7 @@ export function E2eeDeviceCodeStep({
     return (
       <E2eeTypeCodeView
         dialog
-        autoFocus={switched || typed.autoFocus}
+        autoFocus={typed.autoFocus}
         title={typed.title}
         text={typed.text}
         codeTestId="e2ee-approval-code"
@@ -108,11 +101,9 @@ export function E2eeDeviceCodeStep({
         onAgain={onAgain}
         againTestId="e2ee-approval-again"
         leadingLinks={
-          handheld && (
-            <Button variant="ghost" size="small" onClick={() => go('ask')}>
-              {t('common.back')}
-            </Button>
-          )
+          <Button variant="ghost" size="small" onClick={() => go('ask')}>
+            {t('common.back')}
+          </Button>
         }
       />
     );

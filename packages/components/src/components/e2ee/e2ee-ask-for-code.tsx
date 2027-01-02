@@ -28,14 +28,14 @@ export function E2eeAskForCode({
   /** The person chose to install the app, rather than bringing its code here. */
   getApp?: boolean;
   handheld: boolean;
-  /** The camera can read the code, except the app's on this very phone. */
+  /** The camera can read the code, except the app's on this very device. */
   canScan: boolean;
   /** `links` has the button that shows a phone this device's code instead. */
   canShowCode: boolean;
   /** What to open on that device. */
   workspaceName: string;
   email: string;
-} & Omit<ComponentProps<typeof E2eeDeviceCodeStep>, 'scan' | 'typed' | 'action' | 'handheld'>) {
+} & Omit<ComponentProps<typeof E2eeDeviceCodeStep>, 'scan' | 'typed' | 'action'>) {
   const { t } = useTranslation();
   if (purpose === 'app') {
     const place = handheld ? 'phone' : 'computer';
@@ -91,7 +91,6 @@ export function E2eeAskForCode({
     return (
       <E2eeDeviceCodeStep
         {...step}
-        handheld={handheld}
         scan={
           canScan
             ? {
@@ -113,7 +112,7 @@ export function E2eeAskForCode({
             />
           ),
           // Switching from a QR code or camera is explicit. An unsolicited input must not steal focus.
-          autoFocus: (handheld && canScan) || (phone && canShowCode),
+          autoFocus: canScan || (phone && canShowCode),
         }}
       />
     );
@@ -121,7 +120,6 @@ export function E2eeAskForCode({
   return (
     <E2eeDeviceCodeStep
       {...step}
-      handheld={handheld}
       scan={
         canScan
           ? {

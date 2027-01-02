@@ -19,6 +19,7 @@ import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { formatE2eeApprovalTime, useRequestedDeviceName } from '@/components/e2ee/e2ee-device-note';
 import { useDeviceLetInToast } from '@/hooks/use-device-let-in-toast';
 import { useKnowsPhone } from '@/hooks/use-knows-phone';
+import { useHasCamera } from '@/hooks/use-has-camera';
 import { useIsHandheldScanner, useIsMobile } from '@/hooks/use-mobile';
 import { useNameList } from '@/hooks/use-name-list';
 import { useSmoothPanelHeight } from '@/hooks/use-smooth-panel-height';
@@ -76,7 +77,7 @@ type View =
   | { kind: 'choose'; request: string; workspaceName: string }
   /** A new code of this device, or the `kept` question of the phone that used the last one. */
   | ({ kind: 'show'; kept?: boolean } & Announced)
-  | ({ kind: 'enter'; purpose: CodePurpose; mode: DeviceCodeMode; getApp?: boolean } & Announced);
+  | ({ kind: 'enter'; purpose: CodePurpose; mode?: DeviceCodeMode; getApp?: boolean } & Announced);
 
 /** A request the host verified under the code the person entered here. */
 type Asked = {
@@ -208,10 +209,10 @@ export function E2eeAutomaticPairingInboxHost({
     );
   const workspace = useAtomValue(activeWorkspaceRuntimeAtom);
   const handheld = useIsHandheldScanner();
-  const canScan = cameraSupported();
-  /** A computer has the keyboard at hand, so there the camera is the other way. */
-  const scansFirst = handheld && canScan;
-  const firstMode: DeviceCodeMode = scansFirst ? 'ask' : 'type';
+  const hasCamera = useHasCamera();
+  // Many computers have no camera, and those start with typing.
+  const canScan = handheld ? cameraSupported() : hasCamera;
+  const firstMode: DeviceCodeMode = canScan ? 'ask' : 'type';
   const canShowCode = canAddPhone(runtime);
   const canTakeCode = Boolean(runtime?.inspectAccountPairing && runtime.approveAccountPairing);
   const letsIn = opens.length > 0 && canTakeCode;
@@ -277,9 +278,9 @@ export function E2eeAutomaticPairingInboxHost({
     turn({ open: true, view: next, answer: null });
   };
   const askForCode = (purpose: CodePurpose) =>
-    show({ kind: 'enter', purpose, mode: purpose === 'app' ? 'type' : firstMode });
+    show({ kind: 'enter', purpose, mode: purpose === 'app' ? 'type' : undefined });
   /** A mobile browser can't tell whether the requesting app is on this same phone. */
-  const openRequest = (row: E2eeAutomaticPairingReview, mode: DeviceCodeMode = firstMode) => {
+  const openRequest = (row: E2eeAutomaticPairingReview, mode?: DeviceCodeMode) => {
     const announced = { request: row.id, workspaceName: row.workspaceName };
     const phone = namesPhone(row.deviceName);
     show(
@@ -765,13 +766,13 @@ export function E2eeAutomaticPairingInboxHost({
           ...device,
           checked,
           review: () => review(id),
-          ...(scansFirst && !checked && !device.phone
+          ...(canScan && !checked && !device.phone
             ? { scan: () => review(id, 'scan'), type: () => review(id, 'type') }
             : {}),
           ...(refusable ? { refuse: () => refuseWaiting(id) } : {}),
         } satisfies E2eeWaitingDevice,
       })),
-    [scansFirst, devices, refuseWaiting, review]
+    [canScan, devices, refuseWaiting, review]
   );
   const requestsUi = useMemo((): E2eeDeviceRequestsUi => {
     const next = waitingDevices.find((item) => !item.asking);
@@ -871,11 +872,15 @@ export function E2eeAutomaticPairingInboxHost({
           canShowCode={canShowCode}
           workspaceName={workspaceName ?? home}
           email={email}
-          mode={view.mode}
+          mode={view.mode ?? firstMode}
           onMode={(mode) => turn({ view: { ...view, mode } })}
           canScan={canScan && (handheld || purpose === 'computer')}
           code={entered.text}
-          onEdit={(value) => edit(subject, { text: value, error: undefined })}
+          onEdit={(value) => {
+            edit(subject, { text: value, error: undefined });
+            // A camera found by now no longer takes the field away.
+            if (!view.mode) turn({ view: { ...view, mode: 'type' } });
+          }}
           onCode={(code) => void check(code)}
           onAgain={entered.error?.again ? () => void check(entered.error?.again ?? '') : undefined}
           busy={entered.checking ?? false}
@@ -885,8 +890,7 @@ export function E2eeAutomaticPairingInboxHost({
               {request ? (
                 <E2eeNamedButton
                   variant="ghost"
-                  // The size of what stands beside it: scanning, or this device's own code.
-                  size={purpose === 'computer' ? 'small' : 'medium'}
+                  size="medium"
                   data-testid="e2ee-approval-not-mine"
                   onClick={() => void refuse(purpose, request)}
                 >

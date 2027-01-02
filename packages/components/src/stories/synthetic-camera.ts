@@ -27,7 +27,7 @@ export function syntheticCamera(sees: string | null) {
   };
   Object.defineProperty(navigator, 'mediaDevices', {
     configurable: true,
-    value: { getUserMedia },
+    value: { getUserMedia, enumerateDevices: async () => [{ kind: 'videoinput' }] },
   });
   return () => {
     Reflect.deleteProperty(navigator, 'mediaDevices');

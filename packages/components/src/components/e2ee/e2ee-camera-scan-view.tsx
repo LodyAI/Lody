@@ -80,10 +80,8 @@ export function E2eeCameraScanView({
             : 'e2ee.letIn.camera.computer.point'
       )}
       text={
-        blocked
-          ? t(handheld ? `e2ee.letIn.camera.${state}` : `e2ee.letIn.camera.computer.${state}`)
-          : // A phone said so before the camera opened.
-            !handheld && t('e2ee.letIn.neverScan')
+        blocked &&
+        t(handheld ? `e2ee.letIn.camera.${state}` : `e2ee.letIn.camera.computer.${state}`)
       }
       actions={
         blocked && (
