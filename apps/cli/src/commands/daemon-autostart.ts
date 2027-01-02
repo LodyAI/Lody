@@ -26,12 +26,111 @@ export async function runInstallCommand(
   if (result.stderr) process.stderr.write(result.stderr);
 }
 
-async function runInstallCommandText(command: string, args: readonly string[]): Promise<string> {
+async function runInstallCommandText(
+  command: string,
+  args: readonly string[],
+  timeout = 30000
+): Promise<string> {
   const result = await runCommandTextLegacy(
-    { command, args, timeout: 30000, maxOutputBytes: 64 * 1024, check: 'exit-0' },
+    { command, args, timeout, maxOutputBytes: 64 * 1024, check: 'exit-0' },
     toShared()
   );
   return result.stdout;
+}
+
+type LinuxLingerStatus = 'enabled' | 'disabled' | 'unknown';
+const LINGER_WARNING_PREFIX = 'Warning: ';
+
+const safeLinuxUser = (value?: string | null): string | null => {
+  const trimmed = value?.trim();
+  return trimmed &&
+    !trimmed.startsWith('-') &&
+    trimmed !== '.' &&
+    trimmed !== '..' &&
+    /^[A-Za-z0-9._-]+$/.test(trimmed)
+    ? trimmed
+    : null;
+};
+
+const currentLinuxUser = (): string | null => {
+  try {
+    return safeLinuxUser(userInfo().username);
+  } catch {
+    return null;
+  }
+};
+
+const lingerHint = (status: LinuxLingerStatus, username: string | null): string | null => {
+  if (status === 'enabled') return null;
+  const cmd = `sudo loginctl enable-linger ${username ?? '"$USER"'}`;
+  return status === 'disabled'
+    ? `User lingering is disabled (Linger=no): systemd --user may stop Lody after logout and will not start it at boot before login. Run \`${cmd}\` (or without sudo if polkit allows) to keep this user service running as your user (not root).`
+    : `Headless persistence after logout and unattended boot requires user lingering (run \`${cmd}\`; runs as your user, not root).`;
+};
+
+export function extractAutostartLingerWarning(message: string): string | null {
+  const line = message.split('\n').find((entry) => entry.startsWith(LINGER_WARNING_PREFIX));
+  return line ? line.slice(LINGER_WARNING_PREFIX.length) : null;
+}
+
+async function inspectLinuxUserLinger(options: {
+  username?: string | null;
+  lingerDirectory?: string;
+  runText?: (command: string, args: readonly string[]) => Promise<string>;
+}): Promise<{ status: LinuxLingerStatus; username: string | null }> {
+  const username =
+    options.username !== undefined ? safeLinuxUser(options.username) : currentLinuxUser();
+  const runText =
+    options.runText ?? ((command, args) => runInstallCommandText(command, args, 3000));
+  try {
+    const args = username
+      ? ['show-user', username, '--property=Linger', '--value']
+      : ['show-user', '--property=Linger', '--value'];
+    const value = (await runText('loginctl', args)).trim().toLowerCase();
+    if (value === 'yes' || value === 'no') {
+      return { status: value === 'yes' ? 'enabled' : 'disabled', username };
+    }
+  } catch {
+    // Fall back to systemd-logind's state directory.
+  }
+  if (!username) return { status: 'unknown', username };
+  const dir = options.lingerDirectory ?? '/var/lib/systemd/linger';
+  const isFile = await fs.stat(path.join(dir, username)).then(
+    (stat) => stat.isFile(),
+    () => false
+  );
+  if (isFile) return { status: 'enabled', username };
+  const isDir = await fs.stat(dir).then(
+    (stat) => stat.isDirectory(),
+    () => false
+  );
+  return { status: isDir ? 'disabled' : 'unknown', username };
+}
+
+/** Returns a warning when this Linux non-root profile has a systemd user unit and Linger=no. */
+export async function inspectDaemonLinuxLingerWarning(options: {
+  dataDir: string;
+  platform?: NodeJS.Platform;
+  home?: string;
+  systemdDirectory?: string;
+  system?: boolean;
+  username?: string | null;
+  lingerDirectory?: string;
+  runText?: (command: string, args: readonly string[]) => Promise<string>;
+}): Promise<string | null> {
+  const platform = options.platform ?? process.platform;
+  const system = options.system ?? (!options.home && process.getuid?.() === 0);
+  if (platform !== 'linux' || system) return null;
+  const id = createHash('sha256').update(options.dataDir).digest('hex').slice(0, 12);
+  const dir =
+    options.systemdDirectory ?? path.join(options.home ?? homedir(), '.config', 'systemd', 'user');
+  const exists = await fs.lstat(path.join(dir, `lody-daemon-${id}.service`)).then(
+    (stat) => stat.isFile(),
+    () => false
+  );
+  if (!exists) return null;
+  const { status, username } = await inspectLinuxUserLinger(options);
+  return status === 'disabled' ? lingerHint('disabled', username) : null;
 }
 
 const xml = (value: string) =>
@@ -74,8 +173,11 @@ type AutostartTarget = {
   platform?: NodeJS.Platform;
   home?: string;
   systemdDirectory?: string;
+  system?: boolean;
+  username?: string | null;
+  lingerDirectory?: string;
   run?: Run;
-  /** Windows task queries that report an outcome on stdout. */
+  /** Queries (Windows scheduled tasks, Linux loginctl) that report an outcome on stdout. */
   runText?: (command: string, args: readonly string[]) => Promise<string>;
 };
 
@@ -89,7 +191,7 @@ function autostartDefinition(options: AutostartTarget) {
   const id = createHash('sha256').update(dataDir).digest('hex').slice(0, 12);
   const name = `lody-daemon-${id}`;
   // A root install uses a boot service; regular users keep their own definition.
-  const system = !options.home && process.getuid?.() === 0;
+  const system = options.system ?? (!options.home && process.getuid?.() === 0);
   if (platform === 'darwin') {
     return {
       kind: 'launchd' as const,
@@ -169,9 +271,14 @@ export async function registerDaemonAutostart(options: AutostartTarget): Promise
     await publishOwnedFile(file, definition.content);
     await run('systemctl', [...flags, 'daemon-reload']);
     await run('systemctl', [...flags, 'enable', `${name}.service`]);
-    return definition.system
-      ? `Boot autostart registered: ${file}`
-      : `Login autostart registered: ${file}. Headless persistence after logout requires user lingering.`;
+    if (definition.system) return `Boot autostart registered: ${file}`;
+    const { status, username } = await inspectLinuxUserLinger(options);
+    if (status === 'enabled')
+      return `Login autostart registered: ${file} (user lingering enabled).`;
+    const hint = lingerHint(status, username);
+    return status === 'disabled'
+      ? `Login autostart registered: ${file}.\n${LINGER_WARNING_PREFIX}${hint}`
+      : `Login autostart registered: ${file}. ${hint}`;
   }
   const { name, marker, executable, argumentsText } = definition;
   const script = `$ErrorActionPreference='Stop'

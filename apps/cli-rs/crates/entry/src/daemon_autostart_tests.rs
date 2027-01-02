@@ -2,8 +2,10 @@
 mod tests {
     use crate::daemon_autostart::{
         AutostartCommandRunner, AutostartDefinition, AutostartInspection, AutostartPlatform,
-        AutostartRemoval, AutostartTarget, autostart_definition, inspect_daemon_autostart,
-        register_daemon_autostart, resolve_autostart_program_path, unregister_daemon_autostart,
+        AutostartRemoval, AutostartTarget, LinuxLingerStatus, autostart_definition,
+        execute_daemon_autostart_command_with_runner, inspect_daemon_autostart,
+        inspect_linux_user_systemd_linger, register_daemon_autostart,
+        resolve_autostart_program_path, unregister_daemon_autostart,
     };
     use lody_ports::{PortError, PortErrorKind, PortResult};
     use parking_lot::Mutex;
@@ -15,11 +17,17 @@ mod tests {
         calls: Mutex<Vec<(String, Vec<String>)>>,
         fail_on: Mutex<Option<String>>,
         stdout_override: Mutex<Option<String>>,
+        loginctl_out: Mutex<Option<Result<String, String>>>,
     }
 
     impl AutostartCommandRunner for RecordingRunner {
         fn run_checked(&self, command: &str, args: &[String]) -> PortResult<String> {
             self.calls.lock().push((command.to_string(), args.to_vec()));
+            if command == "loginctl"
+                && let Some(res) = self.loginctl_out.lock().clone()
+            {
+                return res.map_err(|msg| PortError::new(PortErrorKind::Unavailable, msg));
+            }
             if self.fail_on.lock().as_deref() == Some(command) {
                 return Err(PortError::new(PortErrorKind::Unavailable, "injected fail"));
             }
@@ -39,6 +47,8 @@ mod tests {
             system: false,
             system_root: None,
             uid: 501,
+            username: Some("alice".to_string()),
+            linger_directory: None,
         };
         let runner = RecordingRunner::default();
         let msg = register_daemon_autostart(&target, &runner).expect("register darwin");
@@ -108,10 +118,13 @@ mod tests {
             system: false,
             system_root: None,
             uid: 1000,
+            username: Some("dmc".to_string()),
+            linger_directory: Some(dir.path().join("linger")),
         };
         let runner = RecordingRunner::default();
+        *runner.loginctl_out.lock() = Some(Ok("no\n".to_string()));
         let msg = register_daemon_autostart(&target, &runner).expect("register linux");
-        assert!(msg.contains("Headless persistence after logout requires user lingering."));
+        assert!(msg.contains("sudo loginctl enable-linger dmc") && msg.contains("not root"));
 
         let AutostartDefinition::Systemd { file, name, .. } =
             autostart_definition(&target).expect("def")
@@ -124,13 +137,41 @@ mod tests {
         assert!(content.contains("WantedBy=default.target"));
 
         let calls = runner.calls.lock().clone();
-        assert_eq!(calls.len(), 3);
+        assert_eq!(calls.len(), 4);
         assert_eq!(calls[0].0, "systemctl");
         assert_eq!(calls[1].1, vec!["--user", "daemon-reload"]);
         assert_eq!(
             calls[2].1,
             vec!["--user", "enable", &format!("{name}.service")]
         );
+        assert_eq!(calls[3].0, "loginctl");
+
+        // Status warns when Linger=no and falls back to /var/lib/systemd/linger when loginctl fails.
+        let (_, warns) = execute_daemon_autostart_command_with_runner(
+            crate::DaemonAutostartAction::Status,
+            &target,
+            &runner,
+            false,
+        )
+        .expect("status");
+        assert_eq!(warns.len(), 1);
+        assert!(warns[0].contains("sudo loginctl enable-linger dmc"));
+        let linger_dir = dir.path().join("linger");
+        fs::create_dir_all(&linger_dir).expect("mkdir linger");
+        *runner.loginctl_out.lock() = Some(Err("no loginctl".to_string()));
+        assert_eq!(
+            inspect_linux_user_systemd_linger(&target, &runner).map(|(s, _)| s),
+            Some(LinuxLingerStatus::Disabled)
+        );
+        fs::write(linger_dir.join("dmc"), b"").expect("marker");
+        let (_, quiet) = execute_daemon_autostart_command_with_runner(
+            crate::DaemonAutostartAction::Status,
+            &target,
+            &runner,
+            false,
+        )
+        .expect("status enabled");
+        assert!(quiet.is_empty());
 
         // Even if systemctl fails during uninstall, the owned unit file is still removed with warnings.
         *runner.fail_on.lock() = Some("systemctl".to_string());
@@ -153,6 +194,8 @@ mod tests {
             system: false,
             system_root: None,
             uid: 1000,
+            username: Some("u".to_string()),
+            linger_directory: None,
         };
         assert!(autostart_definition(&target).is_err());
 
@@ -209,10 +252,13 @@ mod tests {
             system: false,
             system_root: None,
             uid: 1000,
+            username: Some("dmc".to_string()),
+            linger_directory: None,
         };
         let runner = RecordingRunner::default();
+        *runner.loginctl_out.lock() = Some(Ok("yes\n".to_string()));
         let res = register_daemon_autostart(&target, &runner).expect("register");
-        assert!(!res.is_empty());
+        assert!(res.contains("user lingering enabled"));
 
         let mode = fs::metadata(&existing_dir)
             .expect("metadata")

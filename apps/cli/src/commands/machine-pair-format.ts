@@ -22,6 +22,7 @@ export type PairingSuccessInput = {
   waitingForKey?: boolean;
   retryingAfterError?: boolean;
   autostart?: 'enabled' | 'unavailable' | 'not-official';
+  lingerWarning?: string;
   pathHint?: string;
   color?: boolean;
 };
@@ -278,6 +279,9 @@ export function formatPairingSuccess(input: PairingSuccessInput): string {
     lines.push(
       formatKeyValueRow(c, 'Autostart', 'Not configured', "(run 'lody daemon start' after reboot)")
     );
+  }
+  if (input.lingerWarning) {
+    lines.push(formatKeyValueRow(c, 'Linger', c.yellow(sanitizeTerminalText(input.lingerWarning))));
   }
   lines.push(formatKeyValueRow(c, 'Manage', 'lody daemon status | logs | stop'));
   if (input.pathHint) {

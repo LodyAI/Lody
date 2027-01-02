@@ -4,7 +4,7 @@ import {
 } from '@lody/shared/node/local-cli-host-lease';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { resolvePublishedManagedService } from '@/lib/managed-daemon-release';
-import { registerDaemonAutostart } from './daemon-autostart';
+import { extractAutostartLingerWarning, registerDaemonAutostart } from './daemon-autostart';
 import { describeHost } from './daemon-install';
 import {
   formatPairingErrorBlock,
@@ -134,10 +134,15 @@ export async function startPairedWorkspaceService(
   }
 
   let autostart: 'enabled' | 'unavailable' | 'not-official';
+  let lingerWarning: string | undefined;
   const service = ports.publishedService();
   if (service) {
     try {
-      await ports.registerAutostart(service);
+      const registered = await ports.registerAutostart(service);
+      lingerWarning =
+        typeof registered === 'string'
+          ? (extractAutostartLingerWarning(registered) ?? undefined)
+          : undefined;
       autostart = 'enabled';
     } catch {
       autostart = 'unavailable';
@@ -183,6 +188,7 @@ export async function startPairedWorkspaceService(
       waitingForKey: options.waitingForKey,
       retryingAfterError: options.retryingAfterError,
       autostart,
+      lingerWarning,
       pathHint: options.pathHint,
       color,
     })

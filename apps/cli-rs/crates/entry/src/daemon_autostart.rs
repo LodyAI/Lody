@@ -32,6 +32,14 @@ impl AutostartPlatform {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinuxLingerStatus {
+    Enabled,
+    Disabled,
+    Unknown,
+}
+
 #[derive(Debug, Clone)]
 pub struct AutostartTarget {
     pub service: PathBuf,
@@ -42,6 +50,8 @@ pub struct AutostartTarget {
     pub system: bool,
     pub system_root: Option<String>,
     pub uid: u32,
+    pub username: Option<String>,
+    pub linger_directory: Option<PathBuf>,
 }
 
 impl AutostartTarget {
@@ -67,6 +77,8 @@ impl AutostartTarget {
             system,
             system_root: None,
             uid,
+            username: lody_env::current_username(),
+            linger_directory: None,
         })
     }
 }
@@ -201,6 +213,105 @@ fn encoded_powershell_args(script: &str) -> Vec<String> {
 fn profile_id(data_dir: &str) -> String {
     let digest = Sha256::digest(data_dir.as_bytes());
     hex::encode(digest)[..12].to_string()
+}
+
+fn safe_linux_user(value: Option<&str>) -> Option<&str> {
+    let trimmed = value?.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.starts_with('-')
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn linux_linger_hint(status: LinuxLingerStatus, username: Option<&str>) -> Option<String> {
+    let target = safe_linux_user(username).unwrap_or("\"$USER\"");
+    let cmd = format!("sudo loginctl enable-linger {target}");
+    match status {
+        LinuxLingerStatus::Enabled => None,
+        LinuxLingerStatus::Disabled => Some(format!(
+            "User lingering is disabled (Linger=no): systemd --user may stop Lody after logout and will not start it at boot before login. Run `{cmd}` (or without sudo if polkit allows) to keep this user service running as your user (not root)."
+        )),
+        LinuxLingerStatus::Unknown => Some(format!(
+            "Headless persistence after logout and unattended boot requires user lingering (run `{cmd}`; runs as your user, not root)."
+        )),
+    }
+}
+
+/// Read-only check of systemd user lingering for non-root Linux accounts.
+pub fn inspect_linux_user_linger(
+    target: &AutostartTarget,
+    runner: &dyn AutostartCommandRunner,
+) -> Option<LinuxLingerStatus> {
+    if target.platform != AutostartPlatform::Linux || target.system {
+        return None;
+    }
+    let user = safe_linux_user(target.username.as_deref());
+    let mut args = vec!["show-user".to_string()];
+    if let Some(u) = user {
+        args.push(u.to_string());
+    }
+    args.extend(["--property=Linger".to_string(), "--value".to_string()]);
+    if let Ok(out) = runner.run_checked("loginctl", &args) {
+        match out.trim().to_ascii_lowercase().as_str() {
+            "yes" => return Some(LinuxLingerStatus::Enabled),
+            "no" => return Some(LinuxLingerStatus::Disabled),
+            _ => {}
+        }
+    }
+    let Some(u) = user else {
+        return Some(LinuxLingerStatus::Unknown);
+    };
+    let dir = target
+        .linger_directory
+        .as_deref()
+        .unwrap_or_else(|| Path::new("/var/lib/systemd/linger"));
+    if fs::metadata(dir.join(u)).is_ok_and(|m| m.is_file()) {
+        return Some(LinuxLingerStatus::Enabled);
+    }
+    Some(if fs::metadata(dir).is_ok_and(|m| m.is_dir()) {
+        LinuxLingerStatus::Disabled
+    } else {
+        LinuxLingerStatus::Unknown
+    })
+}
+
+/// Inspects a Linux non-root profile's `systemd --user` unit and returns `(linger, warning)` when present.
+pub fn inspect_linux_user_systemd_linger(
+    target: &AutostartTarget,
+    runner: &dyn AutostartCommandRunner,
+) -> Option<(LinuxLingerStatus, Option<String>)> {
+    if target.platform != AutostartPlatform::Linux || target.system || target.uid == 0 {
+        return None;
+    }
+    let id = profile_id(&target.data_dir.to_string_lossy());
+    let dir = target
+        .systemd_directory
+        .clone()
+        .unwrap_or_else(|| target.home.join(".config").join("systemd").join("user"));
+    if !fs::symlink_metadata(dir.join(format!("lody-daemon-{id}.service")))
+        .is_ok_and(|m| m.is_file())
+    {
+        return None;
+    }
+    let status = inspect_linux_user_linger(target, runner)?;
+    let warning = (status == LinuxLingerStatus::Disabled)
+        .then(|| linux_linger_hint(status, target.username.as_deref()))
+        .flatten();
+    Some((status, warning))
+}
+
+pub fn inspect_current_host_linux_linger(
+    data_dir: &Path,
+) -> Option<(LinuxLingerStatus, Option<String>)> {
+    let target = AutostartTarget::for_current_host(PathBuf::new(), data_dir.to_path_buf()).ok()?;
+    inspect_linux_user_systemd_linger(&target, &SystemAutostartRunner)
 }
 
 /// Computes the exact service definition for `target`, matching TS `autostartDefinition`
@@ -498,10 +609,24 @@ pub fn register_daemon_autostart(
             if system {
                 Ok(format!("Boot autostart registered: {}", file.display()))
             } else {
-                Ok(format!(
-                    "Login autostart registered: {}. Headless persistence after logout requires user lingering.",
-                    file.display()
-                ))
+                let linger =
+                    inspect_linux_user_linger(target, runner).unwrap_or(LinuxLingerStatus::Unknown);
+                match linger {
+                    LinuxLingerStatus::Enabled => Ok(format!(
+                        "Login autostart registered: {} (user lingering enabled).",
+                        file.display()
+                    )),
+                    LinuxLingerStatus::Disabled => Ok(format!(
+                        "Login autostart registered: {}.\nWarning: {}",
+                        file.display(),
+                        linux_linger_hint(linger, target.username.as_deref()).unwrap_or_default()
+                    )),
+                    LinuxLingerStatus::Unknown => Ok(format!(
+                        "Login autostart registered: {}. {}",
+                        file.display(),
+                        linux_linger_hint(linger, target.username.as_deref()).unwrap_or_default()
+                    )),
+                }
             }
         }
         AutostartDefinition::ScheduledTask {
@@ -765,28 +890,29 @@ fn check_owned_file_for_removal(
     Ok(None)
 }
 
-/// Runs a `lody daemon autostart` / `install` / `uninstall` action and returns
-/// `(stdout_line, stderr_warnings)` for the binary entrypoint to print.
-pub fn execute_daemon_autostart_command(
+/// Runs a `lody daemon autostart` action with an injected runner.
+pub fn execute_daemon_autostart_command_with_runner(
     action: crate::DaemonAutostartAction,
-    service: PathBuf,
-    data_dir: PathBuf,
+    target: &AutostartTarget,
+    runner: &dyn AutostartCommandRunner,
     json: bool,
 ) -> PortResult<(String, Vec<String>)> {
-    let target = AutostartTarget::for_current_host(service, data_dir)?;
-    let runner = SystemAutostartRunner;
     match action {
         crate::DaemonAutostartAction::Install => {
             #[derive(Serialize)]
             struct InstalledOut<'a> {
                 status: &'static str,
                 message: &'a str,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                linger_warning: Option<&'a str>,
             }
-            let msg = register_daemon_autostart(&target, &runner)?;
+            let msg = register_daemon_autostart(target, runner)?;
+            let linger_warning = msg.lines().find_map(|line| line.strip_prefix("Warning: "));
             let out = if json {
                 serde_json::to_string(&InstalledOut {
                     status: "installed",
                     message: &msg,
+                    linger_warning,
                 })
                 .unwrap_or_default()
             } else {
@@ -795,10 +921,12 @@ pub fn execute_daemon_autostart_command(
             Ok((out, Vec::new()))
         }
         crate::DaemonAutostartAction::Uninstall => {
-            let removal = unregister_daemon_autostart(&target, &runner)?;
+            let removal = unregister_daemon_autostart(target, runner)?;
             if json {
-                let out = serde_json::to_string(&removal).unwrap_or_default();
-                return Ok((out, Vec::new()));
+                return Ok((
+                    serde_json::to_string(&removal).unwrap_or_default(),
+                    Vec::new(),
+                ));
             }
             match removal {
                 AutostartRemoval::Removed {
@@ -816,9 +944,38 @@ pub fn execute_daemon_autostart_command(
             }
         }
         crate::DaemonAutostartAction::Status => {
-            let status = inspect_daemon_autostart(&target, &runner)?;
+            let status = inspect_daemon_autostart(target, runner)?;
+            let (linger, linger_warning) = match &status {
+                AutostartInspection::Installed { .. } | AutostartInspection::Modified { .. } => {
+                    let st = inspect_linux_user_linger(target, runner);
+                    let warn = (st == Some(LinuxLingerStatus::Disabled))
+                        .then(|| {
+                            linux_linger_hint(
+                                LinuxLingerStatus::Disabled,
+                                target.username.as_deref(),
+                            )
+                        })
+                        .flatten();
+                    (st, warn)
+                }
+                AutostartInspection::Absent { .. } => (None, None),
+            };
             if json {
-                let out = serde_json::to_string(&status).unwrap_or_default();
+                #[derive(Serialize)]
+                struct StatusOut<'a> {
+                    #[serde(flatten)]
+                    inspection: &'a AutostartInspection,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    linger: Option<LinuxLingerStatus>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    linger_warning: Option<&'a str>,
+                }
+                let out = serde_json::to_string(&StatusOut {
+                    inspection: &status,
+                    linger,
+                    linger_warning: linger_warning.as_deref(),
+                })
+                .unwrap_or_default();
                 return Ok((out, Vec::new()));
             }
             let out = match status {
@@ -834,7 +991,19 @@ pub fn execute_daemon_autostart_command(
                     ..
                 } => format!("Modified: {description} ({reason})"),
             };
-            Ok((out, Vec::new()))
+            Ok((out, linger_warning.into_iter().collect()))
         }
     }
+}
+
+/// Runs a `lody daemon autostart` / `install` / `uninstall` action and returns
+/// `(stdout_line, stderr_warnings)` for the binary entrypoint to print.
+pub fn execute_daemon_autostart_command(
+    action: crate::DaemonAutostartAction,
+    service: PathBuf,
+    data_dir: PathBuf,
+    json: bool,
+) -> PortResult<(String, Vec<String>)> {
+    let target = AutostartTarget::for_current_host(service, data_dir)?;
+    execute_daemon_autostart_command_with_runner(action, &target, &SystemAutostartRunner, json)
 }

@@ -389,6 +389,14 @@ pub fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+pub fn current_username() -> Option<String> {
+    std::env::var(keys::USER)
+        .or_else(|_| std::env::var(keys::USERNAME))
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
 pub fn process_env_map() -> BTreeMap<String, String> {
     std::env::vars().collect()
 }
