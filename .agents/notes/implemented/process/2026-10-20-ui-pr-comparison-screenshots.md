@@ -35,9 +35,10 @@ transcripts remain prohibited. Reviewers receive accessible safe artifacts, not
 local-only paths.
 
 The attachment clarification keeps PR-only captures in temporary or ignored paths,
-out of Git history. GitHub CLI supports `gh pr create --attach` and
-`gh pr edit --attach`; matching local Markdown image references in the complete body file are rewritten
-to uploaded attachment URLs. The guide includes a command for a before/after pair.
+out of Git history. GitHub CLI's `--attach` requires repository push access.
+The CLI rewrites matching local
+Markdown image references in the complete body file to uploaded attachment URLs.
+The guide includes a command for a before/after pair.
 
 Authors decide whether to include screenshots and may omit them without
 explanation. Existing required template headings and the structural-view

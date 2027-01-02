@@ -150,8 +150,10 @@ original alongside it. Follow the repository's prohibition on captured user or
 agent transcripts.
 
 Keep PR-only screenshots in temporary or ignored paths and out of Git commits.
-Upload safe images as GitHub attachments with `gh pr create --attach` or
-`gh pr edit --attach`.
+Use `gh pr create --attach` or `gh pr edit --attach` to upload safe images if you
+have push access to the repository, which GitHub CLI
+[requires for attachments](https://docs.github.com/en/github-cli/github-cli/attaching-files-with-github-cli).
+If attachment upload is unavailable, screenshots may be omitted without explanation.
 For an existing PR, keep its complete body in `/tmp/pr-body.md` and put
 `![Before](/tmp/before.png)` and `![After](/tmp/after.png)` in its Before / After
 table, then upload the referenced files:

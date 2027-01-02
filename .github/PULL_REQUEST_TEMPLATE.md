@@ -52,7 +52,8 @@ For UI changes, consider adding labeled Before/After screenshots of the actual U
 Agents: capture the baseline and final result during the implementation loop when
 practical, using synthetic data and comparable viewport, theme, and UI state.
 Inspect both images for private content before uploading.
-Upload with GitHub CLI (`gh pr create --attach` or `gh pr edit --attach`).
+GitHub CLI attachments (`gh pr create --attach` or `gh pr edit --attach`)
+require push access to the repository.
 Keep PR-only screenshots in temporary or ignored paths, out of commits.
 Screenshots are encouraged, not mandatory; authors may omit them without explanation.
 This recommendation adds no automated check.
