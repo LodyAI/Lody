@@ -371,7 +371,7 @@ export class WorkflowSharing {
       let action: RowAction;
       if (row && row.state === 'pending') {
         if (current === undefined) action = 'restore';
-        else if (local === row.baseline) action = 'unchanged';
+        else if (local === row.baseline) action = remote === row.baseline ? 'unchanged' : 'update';
         else if (local === row.pendingFrom) action = 'update';
         else action = 'conflict';
       } else if (row?.state === 'removed') {
@@ -592,6 +592,18 @@ export class WorkflowSharing {
         let row = receipt.rows.find((entry) => entry.path === planned.path);
         const writeWith = async (target: ReceiptRow, current: unknown, action: RowAction) => {
           if (!resource) throw Error('Missing recipe resource');
+          if (
+            target.state === 'pending' &&
+            target.kind === 'schedule' &&
+            current !== undefined &&
+            !(await this.schedules.list()).some((entry) => entry.scheduleId === target.id)
+          ) {
+            await this.finishInterruptedWrite(target);
+          }
+          const wasAdopted =
+            action === 'adopt' ||
+            (action !== 'add' && (target.state === 'adopted' || Boolean(target.adopted)));
+          if (wasAdopted) target.adopted = true;
           if (!receipt.rows.includes(target)) receipt.rows.push(target);
           const projection = await this.project({
             recipe,
@@ -612,7 +624,7 @@ export class WorkflowSharing {
           if (!stored) throw Error('Written resource could not be read back');
           target.baseline = await this.digestOf(target.kind, stored);
           delete target.pendingFrom;
-          target.state = action === 'adopt' ? 'adopted' : 'created';
+          target.state = wasAdopted ? 'adopted' : 'created';
           this.save(receipt!);
         };
 
@@ -643,8 +655,10 @@ export class WorkflowSharing {
                 state: 'pending' as const,
               };
               target.id = crypto.randomUUID();
+              delete target.adopted;
               delete target.baseline;
               delete target.pendingFrom;
+              target.state = 'pending';
               if (!receipt.rows.includes(target)) receipt.rows.push(target);
               await writeWith(target, undefined, 'add');
             }
@@ -654,6 +668,7 @@ export class WorkflowSharing {
             if (row) {
               row.id = planned.id ?? row.id;
               row.baseline = planned.remote;
+              row.adopted = true;
               row.state = 'adopted';
             } else {
               row = {
@@ -662,6 +677,7 @@ export class WorkflowSharing {
                 kind: planned.kind,
                 rolePath: resource?.rolePath,
                 baseline: planned.remote,
+                adopted: true,
                 state: 'adopted',
               };
               receipt.rows.push(row);
@@ -721,7 +737,7 @@ export class WorkflowSharing {
             if (!row) break;
             if (row.state === 'pending') {
               await this.finishInterruptedWrite(row);
-              row.state = 'created';
+              row.state = row.adopted ? 'adopted' : 'created';
               delete row.pendingFrom;
               row.baseline = planned.remote;
               this.save(receipt);
@@ -824,6 +840,11 @@ export class WorkflowSharing {
       this.save(receipt);
       return;
     }
+    if (row.state === 'adopted' || row.adopted) {
+      row.state = 'preserved';
+      this.save(receipt);
+      return;
+    }
     if (
       (await this.digestOf(row.kind, current)) !== row.baseline ||
       (row.kind === 'role' &&
@@ -858,8 +879,16 @@ export class WorkflowSharing {
       void uploadWorkspaceCatalog(this.runtime);
     } else if (row.kind === 'prompt') {
       const entry = this.shortcuts.getSnapshot().entries.find((value) => value.id === row.id);
-      if (!entry || entry.ownerUserId !== this.userId)
-        throw Error('Prompt is not owned by this account');
+      if (!entry) {
+        row.state = 'removed';
+        this.save(receipt);
+        return;
+      }
+      if (entry.ownerUserId !== this.userId) {
+        row.state = 'preserved';
+        this.save(receipt);
+        return;
+      }
       if (entry.revision !== (current as { revision: string }).revision) {
         row.state = 'preserved';
         this.save(receipt);
@@ -879,10 +908,22 @@ export class WorkflowSharing {
           })
         );
       } catch (error) {
-        if (!(error instanceof ScheduleChangedError)) throw error;
-        row.state = 'preserved';
-        this.save(receipt);
-        return;
+        if (error instanceof Error && error.message === 'Schedule not found') {
+          row.state = 'removed';
+          this.save(receipt);
+          return;
+        }
+        if (
+          error instanceof ScheduleChangedError ||
+          (error instanceof Error &&
+            (error.message === 'Only the Schedule owner can delete it' ||
+              error.message === 'Only the Schedule owner can change it'))
+        ) {
+          row.state = 'preserved';
+          this.save(receipt);
+          return;
+        }
+        throw error;
       }
     }
     row.state = 'removed';

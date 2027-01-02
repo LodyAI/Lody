@@ -156,7 +156,7 @@
   "workflow.update": "Update from folder",
   "workflow.export": "Export current resources",
   "workflow.remove": "Remove workflow",
-  "workflow.removeHelp": "Remove only resources this workflow installed or recognized, and only while they are unchanged. Anything you edited is kept.",
+  "workflow.removeHelp": "Remove only unchanged resources created by this workflow. Pre-existing and edited resources are kept.",
   "workflow.confirmRemove": "Confirm removal",
   "workflow.exportRow": "Export a workflow",
   "workflow.exportHelp": "Exports contain current resource text, not credentials, machine IDs or runtime state. Review prompt text before sharing; text may contain information you entered yourself.",

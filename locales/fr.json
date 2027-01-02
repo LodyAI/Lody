@@ -8310,7 +8310,7 @@
   "workflow.update": "Mettre à jour depuis le dossier",
   "workflow.export": "Exporter les ressources actuelles",
   "workflow.remove": "Retirer le workflow",
-  "workflow.removeHelp": "Retire uniquement les ressources que ce workflow a créées ou reconnues, et seulement si elles sont inchangées. Tout ce que vous avez modifié est conservé.",
+  "workflow.removeHelp": "Retire uniquement les ressources inchangées créées par ce workflow. Les ressources préexistantes et modifiées sont conservées.",
   "workflow.confirmRemove": "Confirmer le retrait",
   "workflow.exportRow": "Exporter un workflow",
   "workflow.exportHelp": "Les exports contiennent le texte actuel des ressources, pas les identifiants, les IDs de machine ni l'état d'exécution. Relisez le texte des prompts avant de partager : il peut contenir des informations que vous avez saisies.",

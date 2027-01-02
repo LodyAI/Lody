@@ -515,3 +515,360 @@ it('recognizes its own resources after the installation record was lost', async 
     await repo.destroy();
   }
 });
+
+it('preserves adopted pre-existing roles, prompts, and schedules when removing an imported workflow', async () => {
+  const {
+    getWorkspaceFlockDocId,
+    normalizeAgentRole,
+    readWorkspaceAgentRolesFromFlock,
+    serializeAgentRoleRow,
+    workspaceFlockKeys,
+  } = await import('@lody/shared');
+  const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
+  const workspaceId = 'workflow-adopted-preserve' as WorkspaceId;
+  const repo = await LoroRepo.create({});
+  const shortcuts = new PromptShortcutRuntime(
+    await LocalShortcutStore.open({ repo, workspaceId, userId: 'owner' })
+  );
+  const runtime = {
+    workspaceId,
+    repo,
+    contentMode: 'plaintext',
+    withScheduleStore: async (_id: string, run: () => Promise<unknown>) => run(),
+    writer: {
+      flockRowUpdate: async (id: string, key: string[], update: (value: unknown) => unknown) => {
+        const handle = await repo.openFlockDoc(id);
+        return handle.flock.txn(() => {
+          const value = update(handle.flock.get(key));
+          if (value === undefined) return false;
+          handle.flock.set(key, value as never);
+          return true;
+        });
+      },
+    },
+  } as unknown as WorkspaceRuntime;
+  const service = new WorkflowSharing(runtime, 'owner', shortcuts);
+  const schedules = new ScheduleRepository(repo, workspaceId);
+  const binding = { machineId: 'machine', agentConfigId: 'agent', timeZone: 'UTC' };
+  try {
+    const preRole = normalizeAgentRole({
+      v: 1,
+      id: 'pre-existing-role',
+      ownerUserId: 'owner',
+      visibility: 'private',
+      name: 'Reviewer',
+      description: 'Existing role',
+      machineId: 'machine',
+      agentConfigId: 'agent',
+      runConfig: {},
+      promptPrefix: 'Role v1.',
+      revision: 1,
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    if (!preRole) throw Error('Failed to create pre-existing role fixture');
+    const flockHandle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+    flockHandle.flock.txn(() => {
+      flockHandle.flock.set(
+        workspaceFlockKeys.agentRole(preRole.id as import('@lody/shared').AgentRoleId),
+        serializeAgentRoleRow(preRole) as never
+      );
+    });
+
+    await shortcuts.save({
+      base: null,
+      bodyDocId: 'pre-existing-prompt',
+      value: {
+        v: 1,
+        id: 'pre-existing-prompt',
+        workspaceId,
+        ownerUserId: 'owner',
+        name: 'Quick check',
+        description: 'Existing prompt',
+        slug: 'quick-check',
+        prompt: 'Prompt v1.',
+        mentions: [],
+        scope: {},
+        revision: 'rev-1',
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    });
+
+    await schedules.save({
+      scheduleId: 'pre-existing-schedule',
+      actorId: 'owner',
+      now: 1000,
+      activationId: 'pre-existing-schedule',
+      activityId: 'create-pre-existing-schedule',
+      create: true,
+      initialEnabled: true,
+      draft: {
+        title: 'Nightly check',
+        prompt: 'Schedule v1.',
+        machineId: 'machine',
+        agent: { agentConfigId: 'agent' },
+        trigger: { kind: 'interval', everyMs: 60000, anchorAt: '2026-01-01T00:00:00.000Z' },
+        misfirePolicy: { kind: 'skip' },
+        overlapPolicy: 'skip',
+        retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86400000 },
+      },
+    });
+
+    const makeRecipe = (version: 'v1' | 'v2') =>
+      parseRecipe(
+        new Map([
+          [
+            'README.md',
+            '---\ntitle: Adopted suite\ndescription: Synthetic workflow fixture\nauthors: [{name: Example}]\nlanguages: [en]\nresources: [role.yaml, prompt.yaml, schedule.yaml, created.yaml]\n---\n',
+          ],
+          [
+            'role.yaml',
+            'schemaVersion: 1\nkind: role\nname: Reviewer\ndescription: Existing role\npromptFile: role.md\n',
+          ],
+          ['role.md', `Role ${version}.`],
+          [
+            'prompt.yaml',
+            'schemaVersion: 1\nkind: prompt\nname: Quick check\ndescription: Existing prompt\nslug: quick-check\npromptFile: prompt.md\n',
+          ],
+          ['prompt.md', `Prompt ${version}.`],
+          [
+            'schedule.yaml',
+            'schemaVersion: 1\nkind: schedule\nname: Nightly check\npromptFile: schedule.md\ntrigger:\n  kind: interval\n  everyMs: 60000\n',
+          ],
+          ['schedule.md', `Schedule ${version}.`],
+          [
+            'created.yaml',
+            'schemaVersion: 1\nkind: prompt\nname: Workflow owned\nslug: workflow-owned\npromptFile: created.md\n',
+          ],
+          ['created.md', `Created ${version}.`],
+        ]),
+        'adopted-suite'
+      );
+
+    const v1 = await makeRecipe('v1');
+    const preview = await service.preview(v1, binding);
+    expect(preview.rows.map((row) => [row.path, row.action])).toEqual([
+      ['role.yaml', 'adopt'],
+      ['prompt.yaml', 'adopt'],
+      ['schedule.yaml', 'adopt'],
+      ['created.yaml', 'add'],
+    ]);
+
+    const installed = await service.apply(v1, binding);
+    expect(
+      installed.rows.map((row) => ({ path: row.path, state: row.state, adopted: row.adopted }))
+    ).toEqual([
+      { path: 'role.yaml', state: 'adopted', adopted: true },
+      { path: 'prompt.yaml', state: 'adopted', adopted: true },
+      { path: 'created.yaml', state: 'created', adopted: undefined },
+      { path: 'schedule.yaml', state: 'adopted', adopted: true },
+    ]);
+
+    const v2 = await makeRecipe('v2');
+    const updated = await service.apply(v2, binding);
+    expect(
+      updated.rows.map((row) => ({ path: row.path, state: row.state, adopted: row.adopted }))
+    ).toEqual([
+      { path: 'role.yaml', state: 'adopted', adopted: true },
+      { path: 'prompt.yaml', state: 'adopted', adopted: true },
+      { path: 'created.yaml', state: 'created', adopted: undefined },
+      { path: 'schedule.yaml', state: 'adopted', adopted: true },
+    ]);
+
+    await service.remove(updated.id);
+    const saved = service.list().find((entry) => entry.id === updated.id);
+    expect(saved?.rows.map((row) => [row.path, row.state])).toEqual([
+      ['role.yaml', 'preserved'],
+      ['prompt.yaml', 'preserved'],
+      ['created.yaml', 'removed'],
+      ['schedule.yaml', 'preserved'],
+    ]);
+
+    const remainingRoles = readWorkspaceAgentRolesFromFlock(flockHandle.flock);
+    expect(remainingRoles.map((role) => [role.id, role.promptPrefix])).toEqual([
+      ['pre-existing-role', 'Role v2.'],
+    ]);
+    expect(shortcuts.getSnapshot().entries.map((entry) => entry.slug)).toEqual(['quick-check']);
+    const remainingSchedule = await schedules.read('pre-existing-schedule');
+    expect(remainingSchedule?.prompt).toBe('Schedule v2.');
+    expect(remainingSchedule?.definition.enabled).toBe(true);
+  } finally {
+    await shortcuts.dispose();
+    await repo.destroy();
+  }
+});
+
+it('completes removal without throwing when an adopted prompt shortcut is owned by another member', async () => {
+  const workspaceId = 'workflow-teammate-prompt';
+  const repo = await LoroRepo.create({});
+  const remote = {
+    acquire: async () => ({
+      join: async () => {},
+      sync: async () => {},
+      release: async () => {},
+    }),
+    dispose: async () => {},
+  };
+  const teammateShortcuts = new PromptShortcutRuntime(
+    await LocalShortcutStore.open({ repo, workspaceId, userId: 'teammate' }),
+    remote
+  );
+  const ownerShortcuts = new PromptShortcutRuntime(
+    await LocalShortcutStore.open({ repo, workspaceId, userId: 'owner' }),
+    remote
+  );
+  await teammateShortcuts.start();
+  await ownerShortcuts.start();
+  const service = new WorkflowSharing(
+    {
+      workspaceId,
+      repo,
+      contentMode: 'plaintext',
+    } as unknown as WorkspaceRuntime,
+    'owner',
+    ownerShortcuts
+  );
+  const binding = { machineId: 'machine', agentConfigId: 'agent', timeZone: 'UTC' };
+  try {
+    await teammateShortcuts.save({
+      base: null,
+      bodyDocId: 'teammate-prompt',
+      value: {
+        v: 1,
+        id: 'teammate-prompt',
+        workspaceId,
+        ownerUserId: 'teammate',
+        name: 'Shared review',
+        slug: 'shared-review',
+        prompt: 'Team review instructions.',
+        mentions: [],
+        scope: {},
+        revision: 'team-rev-1',
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    });
+    await teammateShortcuts.flush();
+    expect(
+      ownerShortcuts.getSnapshot().entries.find((entry) => entry.id === 'teammate-prompt')
+        ?.ownerUserId
+    ).toBe('teammate');
+
+    const recipe = await parseRecipe(
+      new Map([
+        [
+          'README.md',
+          '---\ntitle: Team workflow\ndescription: Synthetic workflow fixture\nauthors: [{name: Example}]\nlanguages: [en]\nresources: [shared.yaml, owned.yaml]\n---\n',
+        ],
+        [
+          'shared.yaml',
+          'schemaVersion: 1\nkind: prompt\nname: Shared review\nslug: shared-review\npromptFile: shared.md\n',
+        ],
+        ['shared.md', 'Team review instructions.'],
+        [
+          'owned.yaml',
+          'schemaVersion: 1\nkind: prompt\nname: Owned helper\nslug: owned-helper\npromptFile: owned.md\n',
+        ],
+        ['owned.md', 'Owner helper instructions.'],
+      ]),
+      'team-workflow'
+    );
+
+    const receipt = await service.apply(recipe, binding);
+    expect(receipt.rows.map((row) => [row.path, row.state])).toEqual([
+      ['shared.yaml', 'adopted'],
+      ['owned.yaml', 'created'],
+    ]);
+    expect(ownerShortcuts.getSnapshot().entries).toHaveLength(2);
+
+    await expect(service.remove(receipt.id)).resolves.toBeUndefined();
+    const afterRemove = service.list().find((entry) => entry.id === receipt.id);
+    expect(afterRemove?.rows.map((row) => [row.path, row.state])).toEqual([
+      ['shared.yaml', 'preserved'],
+      ['owned.yaml', 'removed'],
+    ]);
+    expect(ownerShortcuts.getSnapshot().entries.map((entry) => entry.id)).toEqual([
+      'teammate-prompt',
+    ]);
+
+    const key = `lody:workflow-sharing:${encodeURIComponent(workspaceId)}:${encodeURIComponent('owner')}`;
+    const stored = JSON.parse(localStorage.getItem(key) ?? '[]') as Array<{
+      id: string;
+      rows: Array<{ path: string; state: string; adopted?: boolean }>;
+    }>;
+    delete stored[0]!.rows[0]!.adopted;
+    stored[0]!.rows[0]!.state = 'created';
+    localStorage.setItem(key, JSON.stringify(stored));
+
+    await expect(service.remove(receipt.id)).resolves.toBeUndefined();
+    expect(service.list()[0]?.rows[0]?.state).toBe('preserved');
+    expect(ownerShortcuts.getSnapshot().entries.map((entry) => entry.id)).toEqual([
+      'teammate-prompt',
+    ]);
+  } finally {
+    await ownerShortcuts.dispose();
+    await teammateShortcuts.dispose();
+    await repo.destroy();
+  }
+});
+
+it('applies upstream v2 update when recovering an interrupted pending v1 write', async () => {
+  const workspaceId = 'workflow-pending-v2';
+  const repo = await LoroRepo.create({});
+  const shortcuts = new PromptShortcutRuntime(
+    await LocalShortcutStore.open({ repo, workspaceId, userId: 'owner' })
+  );
+  const service = new WorkflowSharing(
+    {
+      workspaceId,
+      repo,
+      contentMode: 'plaintext',
+    } as unknown as WorkspaceRuntime,
+    'owner',
+    shortcuts
+  );
+  const binding = { machineId: 'machine', agentConfigId: 'agent', timeZone: 'UTC' };
+  try {
+    const v1 = await parseRecipe(reviewFiles('alpha v1', null), 'review');
+    const v2 = await parseRecipe(reviewFiles('alpha v2', null), 'review');
+
+    const originalWrite = localStorage.setItem.bind(localStorage);
+    let interrupt = true;
+    localStorage.setItem = (key, value) => {
+      if (interrupt && value.includes('"state":"created"')) {
+        interrupt = false;
+        throw Error('synthetic receipt interruption after v1 write');
+      }
+      originalWrite(key, value);
+    };
+
+    await expect(service.apply(v1, binding)).rejects.toThrow(
+      'synthetic receipt interruption after v1 write'
+    );
+    expect(service.list()[0]?.rows[0]?.state).toBe('pending');
+    const entryAfterV1 = shortcuts.getSnapshot().entries.find((entry) => entry.slug === 'alpha');
+    if (!entryAfterV1) throw Error('Expected v1 prompt to be written before receipt crash');
+    expect((await shortcuts.read(entryAfterV1)).prompt).toBe('alpha v1');
+
+    const plan = await service.preview(v2, binding);
+    expect(plan.rows[0]?.action).toBe('update');
+
+    const recovered = await service.apply(v2, binding);
+    expect(recovered.rows[0]?.state).toBe('created');
+    expect(recovered.revision).toBe(v2.revision);
+
+    const entryAfterV2 = shortcuts.getSnapshot().entries.find((entry) => entry.slug === 'alpha');
+    if (!entryAfterV2) throw Error('Expected v2 prompt to exist');
+    expect((await shortcuts.read(entryAfterV2)).prompt).toBe('alpha v2');
+    expect(await service.inspect(recovered.id)).toEqual([
+      { path: 'alpha.yaml', kind: 'prompt', name: 'Alpha', state: 'unchanged' },
+    ]);
+
+    await service.remove(recovered.id);
+    expect(shortcuts.getSnapshot().entries).toHaveLength(0);
+  } finally {
+    await shortcuts.dispose();
+    await repo.destroy();
+  }
+});

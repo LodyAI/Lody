@@ -8309,7 +8309,7 @@
   "workflow.update": "폴더에서 업데이트",
   "workflow.export": "현재 리소스 내보내기",
   "workflow.remove": "워크플로 제거",
-  "workflow.removeHelp": "이 워크플로가 만들거나 인식한 리소스 중 변경되지 않은 것만 제거합니다. 수정한 항목은 유지됩니다.",
+  "workflow.removeHelp": "이 워크플로가 만든 변경되지 않은 리소스만 제거합니다. 기존 리소스와 수정한 리소스는 유지됩니다.",
   "workflow.confirmRemove": "제거 확인",
   "workflow.exportRow": "워크플로 내보내기",
   "workflow.exportHelp": "내보내기에는 현재 리소스 본문이 포함되며 자격 증명, 머신 ID, 실행 상태는 포함되지 않습니다. 공유 전에 프롬프트 본문을 확인하세요. 직접 입력한 정보가 들어 있을 수 있습니다.",

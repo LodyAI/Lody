@@ -8310,7 +8310,7 @@
   "workflow.update": "Actualizar desde carpeta",
   "workflow.export": "Exportar recursos actuales",
   "workflow.remove": "Quitar flujo de trabajo",
-  "workflow.removeHelp": "Quita solo los recursos que este flujo creó o reconoció y que siguen sin cambios. Todo lo que hayas editado se conserva.",
+  "workflow.removeHelp": "Quita solo los recursos sin cambios creados por este flujo. Los recursos preexistentes y los editados se conservan.",
   "workflow.confirmRemove": "Confirmar eliminación",
   "workflow.exportRow": "Exportar un flujo de trabajo",
   "workflow.exportHelp": "Las exportaciones contienen el texto actual de los recursos, no credenciales, IDs de máquina ni estado de ejecución. Revisa el texto de los prompts antes de compartir; puede incluir información que escribiste tú.",
