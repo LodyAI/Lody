@@ -2,6 +2,7 @@ import {
   buildManagedPreviewViewerUrl,
   isQuickTunnelViewerUrl,
   removePreviewQueryParamFromSearch,
+  setPreviewQueryParamInUrl,
   type PreviewConnection,
   type PreviewTarget,
 } from '@lody/shared';
@@ -58,9 +59,9 @@ export const buildManagedViewerUrlForLogicalUrl = (
 ): string => {
   const viewer = new URL(viewerUrl);
   const logical = new URL(logicalUrl);
-  const next = new URL(`${logical.pathname}${logical.search}${logical.hash}`, viewer);
+  let next = new URL(`${viewer.origin}${logical.pathname}${logical.search}${logical.hash}`);
   for (const [name, value] of viewer.searchParams) {
-    if (isManagedCapabilityParam(name)) next.searchParams.set(name, value);
+    if (isManagedCapabilityParam(name)) next = setPreviewQueryParamInUrl(next, name, value);
   }
   return next.toString();
 };

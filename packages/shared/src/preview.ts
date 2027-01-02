@@ -255,7 +255,7 @@ export const buildManagedPreviewViewerUrl = (
   target: PreviewTarget
 ): URL => {
   const gateway = typeof publicUrl === 'string' ? new URL(publicUrl) : publicUrl;
-  let viewer = new URL(target.path ?? '/', gateway.origin);
+  let viewer = new URL(`${gateway.origin}${target.path ?? '/'}`);
   gateway.searchParams.forEach((value, name) => {
     viewer = setPreviewQueryParamInUrl(viewer, name, value);
   });
