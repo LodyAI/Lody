@@ -248,7 +248,7 @@ impl LocalFsStore {
         ledger: &RevisionLedger,
         path: &VolumePath,
         abs: &Path,
-        condition: WriteCondition,
+        condition: &WriteCondition,
     ) -> CloudFsResult<Revision> {
         let current_rev = match tokio::fs::symlink_metadata(abs).await {
             Ok(meta) => {
@@ -309,6 +309,7 @@ impl LocalFsStore {
             path: path.clone(),
             size_bytes,
             revision: Some(next_revision),
+            etag: None,
             updated_at_ms: Some(now_ms),
             sha256: Some(sha),
         })
@@ -335,6 +336,7 @@ impl FsStore for LocalFsStore {
                 kind: FileKind::Directory,
                 size_bytes: 0,
                 revision: None,
+                etag: None,
                 updated_at_ms: Some(mtime_ms),
                 sha256: None,
                 tags: BTreeMap::new(),
@@ -349,6 +351,7 @@ impl FsStore for LocalFsStore {
             kind: FileKind::File,
             size_bytes: meta.len(),
             revision: Some(rec.map_or(Revision::INITIAL, |r| r.revision)),
+            etag: None,
             updated_at_ms: Some(rec.map_or(mtime_ms, |r| r.updated_at_ms)),
             // `stat()` does not read file bytes from disk, so leave `sha256` unset rather than
             // returning a potentially stale ledger digest.
@@ -439,6 +442,7 @@ impl FsStore for LocalFsStore {
                 kind: FileKind::File,
                 size_bytes: bytes.len() as u64,
                 revision: Some(rec.revision),
+                etag: None,
                 updated_at_ms: Some(rec.updated_at_ms),
                 sha256: Some(rec.sha256),
                 tags: rec.tags,
@@ -483,7 +487,7 @@ impl FsStore for LocalFsStore {
         let mut ledger = self.ledger.lock().await;
         let abs = self.resolve_contained(path).await?;
         let next_revision =
-            Self::evaluate_write_precondition(&ledger, path, &abs, opts.condition).await?;
+            Self::evaluate_write_precondition(&ledger, path, &abs, &opts.condition).await?;
         self.ensure_parent_dirs(path).await?;
         write_atomic_file(&abs, &data).await?;
         let sha = sha256_hex(&data);
@@ -509,7 +513,7 @@ impl FsStore for LocalFsStore {
         let mut ledger = self.ledger.lock().await;
         let abs = self.resolve_contained(path).await?;
         let next_revision =
-            Self::evaluate_write_precondition(&ledger, path, &abs, opts.condition).await?;
+            Self::evaluate_write_precondition(&ledger, path, &abs, &opts.condition).await?;
         self.ensure_parent_dirs(path).await?;
         let sha = write_stream_atomic_file(&abs, stream, size_bytes, path.as_str()).await?;
         Self::commit_write(&mut ledger, path, next_revision, size_bytes, sha, opts).await

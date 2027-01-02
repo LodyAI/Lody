@@ -35,7 +35,7 @@ impl TiDbFsStore {
         let init_req = WireUploadInitiateV2Request {
             path: full_path.to_remote_absolute(),
             total_size,
-            expected_revision: opts.condition.to_wire_expected_revision(),
+            expected_revision: opts.condition.to_wire_expected_revision()?,
             description: opts.description,
         };
         let init_url = format!("{}/v2/uploads/initiate", self.base_url_str());
@@ -101,6 +101,7 @@ impl TiDbFsStore {
             path: rel_path.clone(),
             size_bytes,
             revision: body.revision.and_then(Revision::from_i64),
+            etag: None,
             updated_at_ms: None,
             // Server does not return a server-computed SHA-256 on v2 upload complete.
             sha256: None,
