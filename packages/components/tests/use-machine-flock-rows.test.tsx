@@ -2241,8 +2241,13 @@ describe('Machine Flock Phase 0 optimizations', () => {
     const workspaceId = 'ws-canonical-mf-rebind' as WorkspaceId;
     const machineId = 'machine-canon-rebind' as MachineId;
     const callbacks: Array<(event: any) => void> = [];
+    let failNextOpen = false;
     const watchMachineFlock = vi.fn(
       async (_machineId: string, _families: unknown, onEvent: (event: any) => void) => {
+        if (failNextOpen) {
+          failNextOpen = false;
+          throw new Error('busy');
+        }
         callbacks.push(onEvent);
         const idx = callbacks.length;
         onEvent({
@@ -2316,12 +2321,21 @@ describe('Machine Flock Phase 0 optimizations', () => {
       expect(watchMachineFlock).toHaveBeenCalledTimes(2);
       expect(snapshots.at(-1)?.[dotlodyKey]?.value).toBe('/rebound-2/.lody');
 
+      // A reopen that fails while the backend is busy keeps retrying until it recovers.
+      failNextOpen = true;
+      await act(async () => {
+        callbacks[1]!({ kind: 'closed', reason: 'scope_rebound' });
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(snapshots.at(-1)?.[dotlodyKey]?.value).toBe('/rebound-3/.lody');
+      const opens = watchMachineFlock.mock.calls.length;
+
       // Confirmed invalidated stops permanently without reopening.
       await act(async () => {
-        callbacks[1]!({ kind: 'invalidated', scopeId: 11, reason: 'unauthorized' });
+        callbacks[2]!({ kind: 'invalidated', scopeId: 11, reason: 'unauthorized' });
         await vi.advanceTimersByTimeAsync(20_000);
       });
-      expect(watchMachineFlock).toHaveBeenCalledTimes(2);
+      expect(watchMachineFlock).toHaveBeenCalledTimes(opens);
       unmountCurrentRoot();
     } finally {
       setCanonicalWorkspaceTransportProvider(null);

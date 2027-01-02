@@ -1509,6 +1509,30 @@ export function useMachineFlockRowsByMachineIdsState(
               /\bunauthorized\b|\bforbidden\b|\boutside the window scope\b|\brevoked\b/i.test(
                 reason
               );
+            const isPermanentOpenError = (error: unknown) => {
+              const code =
+                error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
+              return (
+                code === 'unauthorized' ||
+                code === 'forbidden' ||
+                isCanonicalUnsupportedError(error) ||
+                (error instanceof Error && isUnauthorizedReason(error.message))
+              );
+            };
+            const scheduleCanonicalReopen = (immediate = false): void => {
+              const attempt = immediate
+                ? 0
+                : Math.min(canonicalRetryAttempt, canonicalRetryDelays.length - 1);
+              canonicalRetryAttempt += 1;
+              canonicalRetryTimer = setTimeout(() => {
+                canonicalRetryTimer = null;
+                void openCanonicalWatch().catch((error: unknown) => {
+                  if (!isCurrent()) return;
+                  if (readLocal) markLocalLoad('failed');
+                  if (!isPermanentOpenError(error)) scheduleCanonicalReopen();
+                });
+              }, canonicalRetryDelays[attempt]);
+            };
             const openCanonicalWatch = async (): Promise<void> => {
               if (!isCurrent()) return;
               clearCanonicalRetry();
@@ -1543,19 +1567,7 @@ export function useMachineFlockRowsByMachineIdsState(
                         if (readLocal) markLocalLoad('failed');
                         break;
                       }
-                      const delay =
-                        event.reason === 'scope_rebound'
-                          ? canonicalRetryDelays[0]
-                          : canonicalRetryDelays[
-                              Math.min(canonicalRetryAttempt, canonicalRetryDelays.length - 1)
-                            ]!;
-                      canonicalRetryAttempt += 1;
-                      canonicalRetryTimer = setTimeout(() => {
-                        canonicalRetryTimer = null;
-                        void openCanonicalWatch().catch(() => {
-                          if (isCurrent() && readLocal) markLocalLoad('failed');
-                        });
-                      }, delay);
+                      scheduleCanonicalReopen(event.reason === 'scope_rebound');
                       break;
                     }
                     case 'invalidated':
