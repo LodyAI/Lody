@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, vi } from 'vitest';
+import { resetPluginRuntimeForTests } from '../src/plugins/reset-for-tests';
 
 // Tests own and unmount their React roots. Restore browser/process test doubles
 // after those local teardown hooks, without resetting the reusable module graph.
@@ -43,6 +44,7 @@ afterEach(() => {
     document.documentElement.removeAttribute('style');
     window.history.replaceState(null, '', '/');
   }
+  resetPluginRuntimeForTests();
 });
 
 afterAll(() => {

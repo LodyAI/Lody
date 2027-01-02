@@ -352,6 +352,14 @@ export function resetBuiltinClientPluginConfigCache(): void {
   builtinClientConfigListeners.forEach((fn) => fn());
 }
 
+export function resetBuiltinPluginCachesForTests(): void {
+  overridesByWorkspaceCache = null;
+  clientConfigByWorkspaceCache = null;
+  migratedLegacyConfigKeys.clear();
+  builtinEnablementListeners.clear();
+  builtinClientConfigListeners.clear();
+}
+
 export function builtinClientCatalog(
   workspaceId: string,
   machineId: string,

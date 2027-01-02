@@ -27,6 +27,13 @@ function select(value?: Palette) {
   for (const fn of listeners) fn();
 }
 export const resetPluginPalette = () => select();
+export function resetPluginAppearanceForTests(): void {
+  palettes.clear();
+  select();
+  if (typeof document !== 'undefined') {
+    document.head?.querySelectorAll('style[data-lody-plugin]').forEach((node) => node.remove());
+  }
+}
 type Key = { workspaceId: string; sourceKey: string; pluginId: string };
 export function activatePluginTheme(key: Key, id: string) {
   const palette = palettes.get(themePaletteKey(key, id));

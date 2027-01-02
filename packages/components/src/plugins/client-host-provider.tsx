@@ -249,6 +249,20 @@ export function getWorkspacePluginStore(
   return stores.get(workspaceId);
 }
 
+export function resetWorkspacePluginStoresForTests(): void {
+  const owners = [...activeOwners.values()];
+  const orphanStores = [...stores.values()];
+  activeOwners.clear();
+  stores.clear();
+  for (const owner of owners) {
+    owner.store.dispose();
+    void owner.close().catch(() => {});
+  }
+  for (const store of orphanStores) {
+    store.dispose();
+  }
+}
+
 export class WorkspaceClientPlugins {
   private readonly host = new ClientPluginHost();
   readonly store: WorkspacePluginRuntimeStore;
