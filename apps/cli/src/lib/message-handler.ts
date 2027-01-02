@@ -505,6 +505,7 @@ import {
   type BotCollabAttachmentPort,
 } from '@/bot/bot-collab-attachments';
 import { BotRuntimeService } from '@/bot/bot-runtime-service';
+import { BotTurnController } from '@/bot/bot-turn-controller';
 import { patchSessionBotMarkerFresh } from '@/bot/bot-catalog';
 import { BotDomainCardService } from '@/bot/bot-domain-card-service';
 import { MemoryRepoService } from '@/memory';
@@ -1384,6 +1385,7 @@ export class MessageHandler {
   private sessionEditAndResendService: SessionEditAndResendService;
   private operationCoordinator: LodyOperationCoordinator;
   private botRuntime: BotRuntimeService;
+  private readonly botTurnController = new BotTurnController();
   private botDomainCards: BotDomainCardService;
   private memoryRepos: MemoryRepoService;
   private turnPostProcessingService: TurnPostProcessingService;
@@ -3610,16 +3612,11 @@ export class MessageHandler {
         authoredInputBlocks: args.authoredInputBlocks,
       }),
     ]);
-    const {
-      replyContextHeader,
-      projectFactsDeltaHeader,
-      botMentionsHeader,
-      groupChatContextHeader,
-    } = botPromptHeaders;
+    const { replyContextHeader, botMentionsHeader, groupChatContextHeader, turnGuidanceHeader } =
+      botPromptHeaders;
     const prefixParts = [
       ...(senderHeader ? [senderHeader] : []),
       ...(groupChatContextHeader ? [groupChatContextHeader] : []),
-      ...(projectFactsDeltaHeader ? [projectFactsDeltaHeader] : []),
       ...(replyContextHeader ? [replyContextHeader] : []),
       ...(botMentionsHeader ? [botMentionsHeader] : []),
       ...commentRefTexts,
@@ -3730,6 +3727,9 @@ export class MessageHandler {
           if (tailSlice.trim().length > 0) {
             promptBlocks.push({ type: 'text', text: tailSlice });
           }
+          if (turnGuidanceHeader) {
+            promptBlocks.push({ type: 'text', text: turnGuidanceHeader });
+          }
           if (promptBlocks.length === 0) {
             throw new Error('Prompt content is empty');
           }
@@ -3755,6 +3755,13 @@ export class MessageHandler {
       promptBlocks.push({
         type: 'text',
         text: textPrompt,
+      });
+    }
+
+    if (turnGuidanceHeader) {
+      promptBlocks.push({
+        type: 'text',
+        text: turnGuidanceHeader,
       });
     }
 
@@ -4827,6 +4834,22 @@ export class MessageHandler {
           { noticeId: `turn-cancelled-by-agent:${turnId}` }
         );
       },
+      botTurnController: this.botTurnController,
+      recordBotSilentTurnWarning: async (sessionId, turnId, continuations) => {
+        if (
+          this.deletedSessionIds.has(sessionId) ||
+          this.sessionManager.isArchiveInFlight(sessionId)
+        )
+          return;
+        await this.recordAgentWarning(
+          sessionId,
+          {
+            message: `Bot ended the turn without sending a visible reply or calling lody_bot_stop after ${continuations} reminder(s).`,
+            source: 'botSilentTurn',
+          },
+          { noticeId: `bot-silent-turn:${turnId}` }
+        );
+      },
       maybeGenerateAndStoreSessionTitle: async (
         sessionId,
         cliType,
@@ -5743,6 +5766,7 @@ export class MessageHandler {
       userId: this.userId,
       workspaceDocument: this.workspaceDocument,
       operationCoordinator: this.operationCoordinator,
+      turnController: this.botTurnController,
       logger: this.logger,
       hasLocalActiveTurn: (sessionId) =>
         this.executionService.getExecutionSnapshot(sessionId).hasActiveTurn,
@@ -9534,6 +9558,7 @@ export class MessageHandler {
           readActiveAssistantTurnId: (sessionId) => this.store.getTurnId(sessionId),
           resolveUserDisplayName: (userId) => this.sessionUserResolver.resolveDisplayName(userId),
           ...(this.botRuntime.getTriggers() ? { botTriggers: this.botRuntime.getTriggers() } : {}),
+          botTurnControl: this.botTurnController,
           memoryRepos: this.memoryRepos,
           readSessionMemoryBinding: (sessionId) =>
             this.sessionManager.getSession(sessionId)?.getMemoryBinding?.(),
@@ -9564,6 +9589,7 @@ export class MessageHandler {
           readActiveAssistantTurnId: (sessionId) => this.store.getTurnId(sessionId),
           resolveUserDisplayName: (userId) => this.sessionUserResolver.resolveDisplayName(userId),
           ...(this.botRuntime.getTriggers() ? { botTriggers: this.botRuntime.getTriggers() } : {}),
+          botTurnControl: this.botTurnController,
           memoryRepos: this.memoryRepos,
           readSessionMemoryBinding: (sessionId) =>
             this.sessionManager.getSession(sessionId)?.getMemoryBinding?.(),

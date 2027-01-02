@@ -8,6 +8,7 @@ import {
 import type { BotToolsExposure } from '@/mcp/lody-mcp-http-protocol';
 
 export const BOT_SEND_MESSAGE_TOOL_NAME = 'lody_bot_send_message';
+export const BOT_STOP_TOOL_NAME = 'lody_bot_stop';
 export const BOT_SET_STATUS_TOOL_NAME = 'lody_bot_set_status';
 export const BOT_REACT_TOOL_NAME = 'lody_bot_react';
 export const BOT_INBOX_TOOL_NAME = 'lody_bot_inbox';
@@ -54,18 +55,21 @@ export const COLLAB_REQUEST_ALLOWED_MCP_TOOLS: ReadonlySet<string> = new Set([
 
 const BACKGROUND_BOT_TOOLS: ReadonlySet<string> = new Set([
   BOT_SEND_MESSAGE_TOOL_NAME,
+  BOT_STOP_TOOL_NAME,
   BOT_INBOX_TOOL_NAME,
   BOT_PROMISE_TOOL_NAME,
 ]);
 
 const MEMBER_BOT_TOOLS: ReadonlySet<string> = new Set([
   BOT_SEND_MESSAGE_TOOL_NAME,
+  BOT_STOP_TOOL_NAME,
   BOT_SET_STATUS_TOOL_NAME,
   BOT_REACT_TOOL_NAME,
 ]);
 
 const OWNER_SPECIALIST_BOT_TOOLS: ReadonlySet<string> = new Set([
   BOT_SEND_MESSAGE_TOOL_NAME,
+  BOT_STOP_TOOL_NAME,
   BOT_SET_STATUS_TOOL_NAME,
   BOT_REACT_TOOL_NAME,
   BOT_INBOX_TOOL_NAME,
@@ -81,6 +85,7 @@ const OWNER_SPECIALIST_BOT_TOOLS: ReadonlySet<string> = new Set([
 
 const OWNER_PRIMARY_BOT_TOOLS: ReadonlySet<string> = new Set([
   BOT_SEND_MESSAGE_TOOL_NAME,
+  BOT_STOP_TOOL_NAME,
   BOT_SET_STATUS_TOOL_NAME,
   BOT_REACT_TOOL_NAME,
   BOT_INBOX_TOOL_NAME,

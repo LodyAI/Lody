@@ -96,6 +96,7 @@ import {
   BOT_REQUEST_TOOL_NAME,
   BOT_SEND_MESSAGE_TOOL_NAME,
   BOT_SET_STATUS_TOOL_NAME,
+  BOT_STOP_TOOL_NAME,
   BOT_TRIGGER_TOOL_NAME,
 } from '@/bot/bot-tools-policy';
 import { listAliveSessionMetas } from '@/lib/command-runtime';
@@ -626,6 +627,17 @@ const BotSetStatusInputSchema = z
       .describe(
         'Short single-line working status shown in the coordinator conversation while working.'
       ),
+  })
+  .strict();
+
+const BotStopInputSchema = z
+  .object({
+    reason: z
+      .string()
+      .trim()
+      .max(500)
+      .optional()
+      .describe('Optional internal reason for stopping; never shown to the user.'),
   })
   .strict();
 
@@ -1533,9 +1545,15 @@ export function registerBotTools(deps: BotToolsDeps): void {
           .catch(() => {});
       }
       const totalActionCount = normalizedCard?.actions.length ?? 0;
+      const botTurnEnd = output.sleep
+        ? ('sleep' as const)
+        : output.blockOnUser
+          ? ('blocking_message' as const)
+          : undefined;
       return jsonTextResult({
         ok: true,
         messageId,
+        ...(botTurnEnd ? { botTurnEnd } : { botTurnProgress: true }),
         ...(inboxCardId ? { inboxCardId } : {}),
         ...(replyTo ? { threadId: replyTo.threadRootId } : {}),
         ...(images ? { imageCount: images.length } : {}),
@@ -1551,7 +1569,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
         summary: 'Send a visible Bot message with optional attachments or an interactive card.',
         title: 'Send message to user',
         description:
-          'Send Markdown to the current chat or configured trigger destinations. Ordinary assistant text stays hidden. Attach images, videos or documents via "image:<id>", "file:<id>" or workspace paths. A card offers actions for a decision or handoff. Ready to call without lody_help.',
+          'Send Markdown to the current chat or configured trigger destinations. Plain assistant text stays hidden and cannot end a turn. Set blockOnUser=true when handing the floor back, blockOnUser=false for a non-blocking acknowledgment or progress update while work continues (then call lody_bot_stop when nothing remains), or sleep=true to sleep after delivery. Attach images, videos or documents via "image:<id>", "file:<id>" or workspace paths. Ready to call without lody_help.',
         inputSchema: BotSendMessageInputSchema,
         exemptFromHelp: true,
       },
@@ -1575,6 +1593,31 @@ export function registerBotTools(deps: BotToolsDeps): void {
         }
       }
     );
+
+    if (isToolAllowed(BOT_STOP_TOOL_NAME)) {
+      registerSessionTool(
+        BOT_STOP_TOOL_NAME,
+        {
+          summary: 'End the current Bot turn silently when nothing further needs to be sent.',
+          title: 'End Bot turn silently',
+          description:
+            'Explicitly end the current Bot turn when there is nothing further to tell the user (for example after acknowledging and dispatching work with lody_bot_send_message(blockOnUser=false), reacting to a one-way note, or finishing a quiet background/trigger run). Emit no trailing text after calling this. Ready to call directly without lody_help.',
+          inputSchema: BotStopInputSchema,
+          exemptFromHelp: true,
+        },
+        async () => {
+          try {
+            await resolveBotToolContext({
+              toolName: BOT_STOP_TOOL_NAME,
+              requireBotSession: true,
+            });
+            return jsonTextResult({ ok: true, botTurnEnd: 'stop' });
+          } catch (error) {
+            return mcpErrorResult(error);
+          }
+        }
+      );
+    }
 
     if (isToolAllowed(BOT_SET_STATUS_TOOL_NAME) || isToolAllowed(BOT_REACT_TOOL_NAME)) {
       registerSessionTool(
@@ -1602,7 +1645,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
           summary: 'Add a lightweight emoji reaction (e.g. 🫡 or 👌) onto the user message bubble.',
           title: 'React to user message',
           description:
-            'Attach a compact Slack/Feishu-style emoji reaction (default "🫡", or e.g. "👌", "👍") onto the user message bubble in this coordinator conversation. Use this for lightweight acknowledgements instead of sending a redundant confirmation chat bubble. Ready to call directly without lody_help.',
+            'Attach a compact Slack/Feishu-style emoji reaction (default "🫡", or e.g. "👌", "👍") onto the user message bubble in this coordinator conversation for lightweight one-way acknowledgments (such as "thanks" or "ok"). Reactions do not replace lody_bot_send_message when the user expects a reply or starts work, and do not end the turn on their own (call lody_bot_stop when nothing else is owed). Ready to call directly without lody_help.',
           inputSchema: BotReactInputSchema,
           exemptFromHelp: true,
         },
@@ -1777,7 +1820,12 @@ export function registerBotTools(deps: BotToolsDeps): void {
                 ? { turnId: context.daemon.readActiveAssistantTurnId(context.sessionId) }
                 : {}),
             });
-            return jsonTextResult({ ok: true, questionId: question.id, question });
+            return jsonTextResult({
+              ok: true,
+              botTurnEnd: 'blocking_message',
+              questionId: question.id,
+              question,
+            });
           } catch (error) {
             return mcpErrorResult(error);
           }

@@ -86,6 +86,23 @@ export async function executeDaemonSessionTool(
   }
   const handler = getHandlers().get(name);
   if (!handler) throw new Error(`Unsupported daemon Session tool: ${name}`);
+  const activeTurnId = daemon.readActiveAssistantTurnId?.(context.sessionId);
+  const turnControl =
+    exposure !== 'none' && exposure !== 'collab_request' ? daemon.botTurnControl : undefined;
+  if (turnControl && activeTurnId) {
+    const gate = turnControl.checkToolGate(context.sessionId, activeTurnId, name, args);
+    if (!gate.allow) {
+      return SessionToolResultSchema.parse({
+        type: 'session/tool-result',
+        isError: true,
+        content: [{ type: 'text', text: gate.reason }],
+      });
+    }
+  }
+  const capturedInputEpoch =
+    turnControl && activeTurnId
+      ? turnControl.captureInputEpoch(context.sessionId, activeTurnId)
+      : undefined;
   const frozenContext: McpSessionContext = {
     ...context,
     frozenInvocation: {
@@ -97,5 +114,15 @@ export async function executeDaemonSessionTool(
     },
   };
   const result = await runWithMcpSessionContext(frozenContext, () => handler(args));
+  if (turnControl && activeTurnId) {
+    turnControl.recordToolOutcome(
+      context.sessionId,
+      activeTurnId,
+      capturedInputEpoch,
+      name,
+      args,
+      result
+    );
+  }
   return SessionToolResultSchema.parse({ type: 'session/tool-result', ...result });
 }

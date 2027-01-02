@@ -34,7 +34,7 @@ function createNoopLogger(): Logger {
 }
 
 describe('BotRuntimeService.resolveTurnPromptHeaders', () => {
-  it('skips reply-context and project-facts-delta prompt headers for background trigger context sessions', async () => {
+  it('skips reply-context and turn-guidance prompt headers for background trigger context sessions', async () => {
     const workspaceId = 'workspace-1' as WorkspaceId;
     const machineId = 'machine-1' as MachineId;
     const triggerCtxId = 'trigger-ctx-headers' as SessionId;
@@ -47,7 +47,6 @@ describe('BotRuntimeService.resolveTurnPromptHeaders', () => {
       isArchived: false,
     } as SessionMeta;
 
-    let cursorStoreAccessed = false;
     const workspaceDocument = {
       repo: {
         getDocMeta: async (room: string) =>
@@ -59,12 +58,7 @@ describe('BotRuntimeService.resolveTurnPromptHeaders', () => {
       machineId,
       workspaceId,
       workspaceDocument,
-      operationCoordinator: {
-        getBotCursorStore: () => {
-          cursorStoreAccessed = true;
-          return undefined;
-        },
-      } as never,
+      operationCoordinator: {} as never,
       logger: createNoopLogger(),
       hasLocalActiveTurn: () => false,
       enqueueSessionCheck: () => {},
@@ -76,7 +70,6 @@ describe('BotRuntimeService.resolveTurnPromptHeaders', () => {
       userTurnId: 'trigger-turn-1',
     });
     expect(headers).toEqual({});
-    expect(cursorStoreAccessed).toBe(false);
   });
 });
 

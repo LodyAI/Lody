@@ -817,11 +817,10 @@ export interface BotCoordinatorWorkContext {
 }
 
 /**
- * Single-pass coordinator work context reader for Watchdog, `<project_facts_delta>`,
- * and `bot.workItems` watches: resolves the verified `WorkspaceBot` once, derives
- * its authoritative `BotChildSessionScope` (failing closed to `owner_only` when
- * the Bot row is missing, unverified, or unreadable), and reads the matching
- * WorkItems store.
+ * Single-pass coordinator work context reader for Watchdog and `bot.workItems`
+ * watches: resolves the verified `WorkspaceBot` once, derives its authoritative
+ * `BotChildSessionScope` (failing closed to `owner_only` when the Bot row is
+ * missing, unverified, or unreadable), and reads the matching WorkItems store.
  */
 export async function readBotCoordinatorWorkContext(
   manager: Pick<LoroDocumentManager, 'repo' | 'getOrCreateSessionDoc'>,

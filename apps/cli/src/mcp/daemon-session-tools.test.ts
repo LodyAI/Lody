@@ -54,6 +54,7 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import { bindTestPresenceApplication } from '../../tests/presence-application-fixture';
+import { BotTurnController } from '@/bot/bot-turn-controller';
 import { resolveWorkspaceOrThrow, withWorkspaceManager } from '@/lib/command-runtime';
 import * as workspaceApi from '@/lib/workspace';
 import * as commandRuntime from '@/lib/command-runtime';
@@ -3368,6 +3369,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
           include: [],
           exclude: [
             'lody_bot_send_message',
+            'lody_bot_stop',
             'lody_bot_set_status',
             'lody_bot_react',
             'lody_bot_inbox',
@@ -3384,6 +3386,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
           exposure: 'owner_primary',
           include: [
             'lody_bot_send_message',
+            'lody_bot_stop',
             'lody_bot_set_status',
             'lody_bot_react',
             'lody_bot_inbox',
@@ -3403,6 +3406,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
           exposure: 'owner_specialist',
           include: [
             'lody_bot_send_message',
+            'lody_bot_stop',
             'lody_bot_set_status',
             'lody_bot_react',
             'lody_bot_inbox',
@@ -3419,7 +3423,12 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         },
         {
           exposure: 'member',
-          include: ['lody_bot_send_message', 'lody_bot_set_status', 'lody_bot_react'],
+          include: [
+            'lody_bot_send_message',
+            'lody_bot_stop',
+            'lody_bot_set_status',
+            'lody_bot_react',
+          ],
           exclude: [
             'lody_bot_inbox',
             'lody_bot_question',
@@ -3433,7 +3442,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         },
         {
           exposure: 'trigger',
-          include: ['lody_bot_send_message', 'lody_bot_inbox', 'lody_bot_promise'],
+          include: ['lody_bot_send_message', 'lody_bot_stop', 'lody_bot_inbox', 'lody_bot_promise'],
           exclude: [
             'lody_bot_set_status',
             'lody_bot_react',
@@ -3449,6 +3458,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
           exposure: 'channel',
           include: [
             'lody_bot_send_message',
+            'lody_bot_stop',
             'lody_bot_inbox',
             'lody_bot_promise',
             'lody_session_create',
@@ -3558,6 +3568,77 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         emoji: '🫡',
         createdAt: expect.any(Number),
       });
+    });
+
+    it('enforces turn-end gate across daemon MCP calls for blockOnUser, lody_bot_stop, and steer reopen', async () => {
+      const { backend, withTurn } = await enableCoordinator();
+      await backend.openAssistantTurn({
+        turnId: 'coord-turn-gate',
+        userTurnId: 'user-gate-turn',
+        timestamp: new Date(1_700_000_000_000).toISOString(),
+      });
+      const turnController = new BotTurnController();
+      turnController.beginTurn(sessionId, 'coord-turn-gate', { coordinator: true });
+      const gatedDaemon: DaemonWorkspace = {
+        ...withTurn('coord-turn-gate'),
+        botTurnControl: turnController,
+      };
+
+      // Non-blocking progress message succeeds with botTurnProgress and leaves tools unlocked.
+      const progressRes = await call(
+        'lody_bot_send_message',
+        { markdown: 'On it, dispatching now.', blockOnUser: false },
+        gatedDaemon
+      );
+      expect(progressRes.isError).not.toBe(true);
+      expect(JSON.parse((progressRes.content[0] as { text: string }).text)).toMatchObject({
+        ok: true,
+        botTurnProgress: true,
+      });
+      expect(
+        (await call('lody_bot_set_status', { status: 'Dispatching…' }, gatedDaemon)).isError
+      ).not.toBe(true);
+
+      // Blocking message succeeds with botTurnEnd='blocking_message' and locks ALL further tools.
+      const blockingRes = await call(
+        'lody_bot_send_message',
+        { markdown: 'Ready for your review.', blockOnUser: true, userActionRequired: 'Review fix' },
+        gatedDaemon
+      );
+      expect(blockingRes.isError).not.toBe(true);
+      expect(JSON.parse((blockingRes.content[0] as { text: string }).text)).toMatchObject({
+        ok: true,
+        botTurnEnd: 'blocking_message',
+      });
+
+      const duplicateSend = await call(
+        'lody_bot_send_message',
+        { markdown: 'Duplicate bubble', blockOnUser: true },
+        gatedDaemon
+      );
+      expect(duplicateSend.isError).toBe(true);
+      expect((duplicateSend.content[0] as { text: string }).text).toContain('turn already ended');
+
+      const blockedStop = await call('lody_bot_stop', {}, gatedDaemon);
+      expect(blockedStop.isError).toBe(true);
+      expect((blockedStop.content[0] as { text: string }).text).toContain('turn already ended');
+
+      // Fresh steer input reopens the gate; lody_bot_stop then ends the turn cleanly and relocks.
+      turnController.onFreshInputAccepted(sessionId, 'coord-turn-gate');
+      const stopRes = await call('lody_bot_stop', { reason: 'done' }, gatedDaemon);
+      expect(stopRes.isError).not.toBe(true);
+      expect(JSON.parse((stopRes.content[0] as { text: string }).text)).toEqual({
+        ok: true,
+        botTurnEnd: 'stop',
+      });
+
+      const postStopStatus = await call(
+        'lody_bot_set_status',
+        { status: 'Still going' },
+        gatedDaemon
+      );
+      expect(postStopStatus.isError).toBe(true);
+      expect((postStopStatus.content[0] as { text: string }).text).toContain('turn already ended');
     });
 
     it('resolves reply headers, inherits or switches thread roots, and normalizes action cards', async () => {

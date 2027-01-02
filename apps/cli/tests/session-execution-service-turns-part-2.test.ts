@@ -40,6 +40,7 @@ import {
   internalPolicy,
   upgradeCapacityPolicies,
 } from '../src/automations/policies/session';
+import { BOT_TURN_PLAIN_TEXT_NUDGE, BotTurnController } from '../src/bot/bot-turn-controller';
 import {
   observeSessionTurnLegacy,
   reconcileSessionTurnsLegacy,
@@ -5058,6 +5059,89 @@ describe('Operation Inbox execution boundary', () => {
       );
       await vi.waitFor(() => expect(wakeCalls).toHaveLength(3));
       expect(wakeCalls[2]).toMatchObject({ machineId: cloudMachine2Id });
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('nudges a silent Bot turn on the same live ACP session until the Bot replies or stops', async () => {
+    const botTurnController = new BotTurnController();
+    const recordBotSilentTurnWarning = vi.fn(async () => {});
+    const promptCalls: ContentBlock[][] = [];
+    const sessionId = 'session-bot-nudge-recover' as SessionId;
+    const f = inboxExecutionFixture(
+      async (blocks) => {
+        promptCalls.push(blocks);
+        if (promptCalls.length === 2) {
+          botTurnController.recordToolOutcome(
+            sessionId,
+            'assistant:human-input',
+            botTurnController.captureInputEpoch(sessionId, 'assistant:human-input'),
+            'lody_bot_send_message',
+            { markdown: 'On it.', blockOnUser: true },
+            {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({ ok: true, botTurnEnd: 'blocking_message' }),
+                },
+              ],
+            }
+          );
+        }
+        return { stopReason: 'end_turn' };
+      },
+      undefined,
+      undefined,
+      sessionId
+    );
+    f.deps.botTurnController = botTurnController;
+    f.deps.recordBotSilentTurnWarning = recordBotSilentTurnWarning;
+    Object.assign(f.session, { getExposeBotTools: () => 'owner_primary' as const });
+    try {
+      await f.accept();
+      await f.service.continueSession(f.message, {});
+      expect(promptCalls).toHaveLength(2);
+      expect(promptCalls[1]).toEqual([{ type: 'text', text: BOT_TURN_PLAIN_TEXT_NUDGE }]);
+      expect(recordBotSilentTurnWarning).not.toHaveBeenCalled();
+      expect(
+        botTurnController.checkToolGate(sessionId, 'assistant:human-input', 'lody_session_list', {})
+      ).toEqual({ allow: true });
+    } finally {
+      await f.close();
+    }
+  });
+
+  it('caps silent Bot nudges at 2 and emits a visible warning when the Bot never calls send_message or stop', async () => {
+    const botTurnController = new BotTurnController();
+    const recordBotSilentTurnWarning = vi.fn(async () => {});
+    const promptCalls: ContentBlock[][] = [];
+    const sessionId = 'session-bot-nudge-exhaust' as SessionId;
+    const f = inboxExecutionFixture(
+      async (blocks) => {
+        promptCalls.push(blocks);
+        return { stopReason: 'end_turn' };
+      },
+      undefined,
+      undefined,
+      sessionId
+    );
+    f.deps.botTurnController = botTurnController;
+    f.deps.recordBotSilentTurnWarning = recordBotSilentTurnWarning;
+    Object.assign(f.session, { getExposeBotTools: () => 'owner_primary' as const });
+    try {
+      await f.accept();
+      await f.service.continueSession(f.message, {});
+      // 1 initial prompt + 2 nudges = 3 total prompt calls.
+      expect(promptCalls).toHaveLength(3);
+      expect(promptCalls[1]).toEqual([{ type: 'text', text: BOT_TURN_PLAIN_TEXT_NUDGE }]);
+      expect(promptCalls[2]).toEqual([{ type: 'text', text: BOT_TURN_PLAIN_TEXT_NUDGE }]);
+      expect(recordBotSilentTurnWarning).toHaveBeenCalledTimes(1);
+      expect(recordBotSilentTurnWarning).toHaveBeenCalledWith(
+        sessionId,
+        'assistant:human-input',
+        2
+      );
     } finally {
       await f.close();
     }

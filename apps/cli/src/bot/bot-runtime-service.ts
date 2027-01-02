@@ -5,6 +5,7 @@ import {
   isBotBackgroundContextSession,
   isBotSession,
   isFreshLodyPresenceState,
+  readMessageAuthor,
   type MachineId,
   type SessionId,
   type SessionInputBlock,
@@ -19,10 +20,6 @@ import type { BotCollabRequestService } from './bot-collab-request-service';
 import { enqueueBotSessionTurn } from './bot-turn-enqueue';
 import { classifyMachinePresence } from '@/commands/session-machine-presence';
 import { listAliveSessionMetas } from '@/lib/command-runtime';
-import {
-  extractChildDirectTailSummary,
-  resolveBotProjectFactsDelta,
-} from '@/bot/bot-project-delta';
 import { resolveBotMentionsPromptHeader } from '@/bot/bot-mention-context';
 import { resolveGroupChatContextHeader } from '@/bot/bot-group-chat-context';
 import { resolveBotPromptReplyHeader } from '@/bot/bot-reply-context';
@@ -37,12 +34,44 @@ import { createSessionBackend } from '@/session/session-backend';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
 import { isBotRuntimeAgentAllowed, readBotCoordinatorWorkContext } from './bot-catalog';
+import { BOT_HUMAN_TURN_GUIDANCE, BotTurnController } from './bot-turn-controller';
+
+const DAEMON_WAKE_TURN_PREFIXES = [
+  'botWatchdog:',
+  'bot-watchdog:',
+  'botInboxResolve:',
+  'botQuestionAnswer:',
+  'botTrigger:',
+  'botPromise:',
+  'botChildWatch:',
+  'botCollabWake:',
+  'operation-batch:',
+  'automation:',
+] as const;
+
+/**
+ * Identifies whether `userTurnId` represents a direct human chat turn rather
+ * than a daemon wake, delegated agent turn, or external/system event.
+ */
+export function isDirectHumanBotTurnId(
+  userTurnId: string | undefined,
+  authorKind?: string
+): boolean {
+  if (!userTurnId) return false;
+  if (DAEMON_WAKE_TURN_PREFIXES.some((prefix) => userTurnId.startsWith(prefix))) {
+    return false;
+  }
+  if (authorKind === 'agent' || authorKind === 'external' || authorKind === 'system') {
+    return false;
+  }
+  return true;
+}
 
 interface BotTurnPromptHeaders {
   readonly replyContextHeader?: string;
-  readonly projectFactsDeltaHeader?: string;
   readonly botMentionsHeader?: string;
   readonly groupChatContextHeader?: string;
+  readonly turnGuidanceHeader?: string;
 }
 
 interface BotRuntimeServiceDeps {
@@ -55,6 +84,7 @@ interface BotRuntimeServiceDeps {
   readonly hasLocalActiveTurn: (sessionId: SessionId) => boolean;
   readonly enqueueSessionCheck: (sessionId: SessionId) => void;
   readonly resolveUserDisplayName?: (userId: string) => Promise<string | undefined>;
+  readonly turnController?: BotTurnController;
 }
 
 /**
@@ -74,10 +104,12 @@ export class BotRuntimeService {
   private inboxSweep?: BotInboxSweep;
   private triggerService?: BotTriggerService;
   private collabRequestService?: BotCollabRequestService;
+  private readonly turnController: BotTurnController;
   private readonly groupChatMembersBySession = new Map<SessionId, readonly string[]>();
 
   constructor(deps: BotRuntimeServiceDeps) {
     this.deps = deps;
+    this.turnController = deps.turnController ?? new BotTurnController();
     if (deps.userId) {
       this.inboxSweep = new BotInboxSweep({
         workspaceId: deps.workspaceId,
@@ -187,6 +219,10 @@ export class BotRuntimeService {
     return this.collabRequestService;
   }
 
+  getTurnController(): BotTurnController {
+    return this.turnController;
+  }
+
   async onTurnOutcome(input: BotTriggerTurnOutcomeInput): Promise<void> {
     if (this.triggerService) {
       try {
@@ -243,13 +279,10 @@ export class BotRuntimeService {
     const hasMentionsInput = Boolean(inputBlocks && inputBlocks.length > 0);
     if (!userTurnId && !hasMentionsInput) return {};
     const ownMeta = await this.readAliveSessionMeta(sessionId);
-    const [replyContextHeader, projectFactsDeltaHeader, botMentionsHeader, groupChatContextHeader] =
+    const [replyContextHeader, botMentionsHeader, groupChatContextHeader, turnGuidanceHeader] =
       await Promise.all([
         userTurnId
           ? this.readReplyContextHeader(workspaceId, sessionId, userTurnId, ownMeta)
-          : undefined,
-        userTurnId
-          ? this.readProjectFactsDeltaHeader(workspaceId, sessionId, userTurnId, ownMeta)
           : undefined,
         inputBlocks && hasMentionsInput
           ? this.readBotMentionsHeader({
@@ -270,13 +303,44 @@ export class BotRuntimeService {
           previousMembersBySession: this.groupChatMembersBySession,
           resolveUserDisplayName: this.deps.resolveUserDisplayName,
         }).catch(() => undefined),
+        userTurnId ? this.readTurnGuidanceHeader(sessionId, userTurnId, ownMeta) : undefined,
       ]);
     return {
       ...(replyContextHeader ? { replyContextHeader } : {}),
-      ...(projectFactsDeltaHeader ? { projectFactsDeltaHeader } : {}),
       ...(botMentionsHeader ? { botMentionsHeader } : {}),
       ...(groupChatContextHeader ? { groupChatContextHeader } : {}),
+      ...(turnGuidanceHeader ? { turnGuidanceHeader } : {}),
     };
+  }
+
+  private async readTurnGuidanceHeader(
+    sessionId: SessionId,
+    userTurnId: string,
+    ownMeta: SessionMeta | undefined
+  ): Promise<string | undefined> {
+    try {
+      if (!isBotSession(ownMeta) || isBotBackgroundContextSession(ownMeta)) {
+        return undefined;
+      }
+      if (!isDirectHumanBotTurnId(userTurnId)) {
+        return undefined;
+      }
+      const sessionDoc = await this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId);
+      const backend = await createSessionBackend(sessionDoc, ownMeta);
+      const input = await backend.history.readTurn(userTurnId);
+      if (input.state === 'ready' && input.turn.role === 'user') {
+        const author = readMessageAuthor(input.turn.author);
+        if (!isDirectHumanBotTurnId(userTurnId, author?.kind)) {
+          return undefined;
+        }
+      }
+      return BOT_HUMAN_TURN_GUIDANCE;
+    } catch (error) {
+      this.deps.logger.debug(
+        `[${sessionId}] Omitting Bot turn guidance for ${userTurnId}: ${formatErrorMessage(error)}`
+      );
+      return undefined;
+    }
   }
 
   private async readBotMentionsHeader(args: {
@@ -337,57 +401,6 @@ export class BotRuntimeService {
     } catch (error) {
       this.deps.logger.warn(
         `[${sessionId}] Omitting reply context for ${userTurnId}: ${formatErrorMessage(error)}`
-      );
-      return undefined;
-    }
-  }
-
-  private async readProjectFactsDeltaHeader(
-    workspaceId: WorkspaceId,
-    sessionId: SessionId,
-    userTurnId: string,
-    ownMeta: SessionMeta | undefined
-  ): Promise<string | undefined> {
-    try {
-      if (!isBotSession(ownMeta) || isBotBackgroundContextSession(ownMeta) || !ownMeta?.userId) {
-        return undefined;
-      }
-      const cursorStore = this.deps.operationCoordinator.getBotCursorStore();
-      if (!cursorStore) return undefined;
-      const [aliveSessions, coordinatorContext] = await Promise.all([
-        listAliveSessionMetas(this.deps.workspaceDocument),
-        readBotCoordinatorWorkContext(this.deps.workspaceDocument, workspaceId, ownMeta),
-      ]);
-      return await resolveBotProjectFactsDelta({
-        workspaceId,
-        coordinatorSessionId: sessionId,
-        coordinatorBotId: coordinatorContext.botId,
-        childScope: coordinatorContext.childScope,
-        userTurnId,
-        allSessionMetas: aliveSessions.map((entry) => entry.meta),
-        rawWorkItems: coordinatorContext.workItems,
-        cursorStore,
-        readChildTail: async (childSessionId, previousLatestUserMsgId) => {
-          const childMeta = await this.readAliveSessionMeta(childSessionId);
-          const remoteTimeout =
-            childMeta?.machineId && childMeta.machineId !== this.deps.machineId ? 800 : 0;
-          return await this.deps.workspaceDocument.readSessionDocTransiently(
-            childSessionId,
-            async (childDoc) => {
-              const childBackend = await createSessionBackend(childDoc, childMeta);
-              return await extractChildDirectTailSummary({
-                history: childBackend.history,
-                coordinatorSessionId: sessionId,
-                previousLatestUserMsgId,
-              });
-            },
-            { remoteSyncTimeoutMs: remoteTimeout }
-          );
-        },
-      });
-    } catch (error) {
-      this.deps.logger.warn(
-        `[${sessionId}] Omitting project facts delta for ${userTurnId}: ${formatErrorMessage(error)}`
       );
       return undefined;
     }
