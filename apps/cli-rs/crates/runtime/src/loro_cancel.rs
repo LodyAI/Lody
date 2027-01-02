@@ -313,9 +313,25 @@ pub(crate) async fn resolve_doc_cancel_async(
     if ctrl.cancel_request_id.is_none() {
         return DocCancelResolution::Ignore;
     }
-    let meta =
-        dp_lookup_owned_session_meta(data_plane, workspace_id, session_id, machine_id.clone())
-            .await;
+    let meta = match dp_lookup_owned_session_meta(
+        data_plane,
+        workspace_id.clone(),
+        session_id.clone(),
+        machine_id.clone(),
+    )
+    .await
+    {
+        Ok(meta) => meta,
+        Err(err) => {
+            lody_telemetry::tracing::warn!(
+                workspace_id = %workspace_id.0,
+                session_id = %session_id,
+                error = %err,
+                "failed reading session meta while resolving doc cancel"
+            );
+            return DocCancelResolution::Ignore;
+        }
+    };
     resolve_doc_cancel_action(ctrl, meta.as_ref(), &machine_id)
 }
 
