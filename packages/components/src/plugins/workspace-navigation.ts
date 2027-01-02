@@ -22,18 +22,97 @@ import type { InstallationKey } from './client-host';
 import { useLayoutEffect, useRef } from 'react';
 import type { DraftItem } from '@lody/plugin-sdk/client';
 
-const composers = new Map<string, (item: DraftItem) => void>();
+export class DraftComposerRegistry {
+  private readonly composers = new Map<string, (item: DraftItem) => void>();
+  private owner: object | null = null;
+
+  bindOwner(owner: object): void {
+    this.owner = owner;
+  }
+
+  hasOwner(): boolean {
+    return this.owner !== null;
+  }
+
+  isEmpty(): boolean {
+    return this.composers.size === 0;
+  }
+
+  register(sessionId: string, append: (item: DraftItem) => void, onEmpty?: () => void): () => void {
+    this.composers.set(sessionId, append);
+    return () => {
+      if (this.composers.get(sessionId) === append) {
+        this.composers.delete(sessionId);
+        if (this.composers.size === 0) onEmpty?.();
+      }
+    };
+  }
+
+  get(sessionId: string): ((item: DraftItem) => void) | undefined {
+    return this.composers.get(sessionId);
+  }
+
+  dispose(): void {
+    this.composers.clear();
+    this.owner = null;
+  }
+}
+
+const registries = new Map<string, DraftComposerRegistry>();
+
+export function acquireWorkspaceDraftComposerRegistry(
+  workspaceId: string,
+  owner: object
+): DraftComposerRegistry {
+  const existing = registries.get(workspaceId);
+  if (existing && !existing.hasOwner()) {
+    existing.bindOwner(owner);
+    return existing;
+  }
+  const registry = new DraftComposerRegistry();
+  registry.bindOwner(owner);
+  registries.set(workspaceId, registry);
+  return registry;
+}
+
+export function releaseWorkspaceDraftComposerRegistry(
+  workspaceId: string,
+  registry: DraftComposerRegistry
+): void {
+  if (registries.get(workspaceId) === registry) {
+    registries.delete(workspaceId);
+  }
+  registry.dispose();
+}
+
+export function getWorkspaceDraftComposerRegistry(workspaceId: string): DraftComposerRegistry {
+  let registry = registries.get(workspaceId);
+  if (!registry) {
+    registry = new DraftComposerRegistry();
+    registries.set(workspaceId, registry);
+  }
+  return registry;
+}
+
+export function peekWorkspaceDraftComposerRegistry(
+  workspaceId: string
+): DraftComposerRegistry | undefined {
+  return registries.get(workspaceId);
+}
+
 export function registerPluginDraftComposer(
   workspaceId: string,
   sessionId: string,
   append: (item: DraftItem) => void
 ) {
-  const key = JSON.stringify([workspaceId, sessionId]);
-  composers.set(key, append);
-  return () => {
-    if (composers.get(key) === append) composers.delete(key);
-  };
+  const registry = getWorkspaceDraftComposerRegistry(workspaceId);
+  return registry.register(sessionId, append, () => {
+    if (!registry.hasOwner() && registry.isEmpty() && registries.get(workspaceId) === registry) {
+      registries.delete(workspaceId);
+    }
+  });
 }
+
 export function useWorkspaceNavigation(
   workspaceId: string,
   machineId: string,
@@ -45,9 +124,10 @@ export function useWorkspaceNavigation(
     isMobile = useIsMobile();
   const { allActiveSessions: sessions, visibleMachineIds } = useVisibleSessionMetas();
   const { archivedSessions } = useVisibleArchivedSessionMetas();
-  const visible = useRef<
-    readonly { id: string; machineId: string; parentSessionId?: string }[]
-  >([...sessions, ...archivedSessions]);
+  const visible = useRef<readonly { id: string; machineId: string; parentSessionId?: string }[]>([
+    ...sessions,
+    ...archivedSessions,
+  ]);
   const machines = useRef(visibleMachineIds);
   useLayoutEffect(() => {
     visible.current = [...sessions, ...archivedSessions];
@@ -121,7 +201,7 @@ export function useWorkspaceNavigation(
     },
     appendDraft(ref: SessionRef, item: DraftItem) {
       check(ref);
-      const append = composers.get(JSON.stringify([workspaceId, ref.sessionId]));
+      const append = peekWorkspaceDraftComposerRegistry(workspaceId)?.get(ref.sessionId);
       if (append) append(item);
       else appendUnmountedSessionDraft(workspaceId, ref.sessionId as SessionId, item);
     },

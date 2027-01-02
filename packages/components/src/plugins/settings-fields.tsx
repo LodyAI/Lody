@@ -32,6 +32,7 @@ import {
   WorkspaceClientPluginsContext,
   type ClientCatalogInstallation,
 } from './client-host-provider';
+import { configTargetKey, installationSlotKey, type InstallationSlotKey } from './identity';
 
 const noSubscribe = () => () => {};
 const zero = () => 0;
@@ -258,19 +259,107 @@ type CachedSettingsFieldsSlot = {
   bindings: Pick<ClientHostBindings, 'PluginConfigForm' | 'PluginSecretField'>;
 };
 
-const settingsFieldsSlotCache = new Map<string, CachedSettingsFieldsSlot>();
+export class SettingsFieldsSlotRegistry {
+  private readonly cache = new Map<InstallationSlotKey, CachedSettingsFieldsSlot>();
+  private owner: object | null = null;
+
+  bindOwner(owner: object): void {
+    this.owner = owner;
+  }
+
+  hasOwner(): boolean {
+    return this.owner !== null;
+  }
+
+  get(key: InstallationSlotKey): CachedSettingsFieldsSlot | undefined {
+    return this.cache.get(key);
+  }
+
+  set(key: InstallationSlotKey, slot: CachedSettingsFieldsSlot): void {
+    if (this.cache.size >= 64) {
+      const oldestKey = this.cache.keys().next().value;
+      if (oldestKey !== undefined) this.cache.delete(oldestKey);
+    }
+    this.cache.set(key, slot);
+  }
+
+  delete(key: InstallationSlotKey): void {
+    this.cache.delete(key);
+  }
+
+  isEmpty(): boolean {
+    return this.cache.size === 0;
+  }
+
+  dispose(): void {
+    this.cache.clear();
+    this.owner = null;
+  }
+}
+
+const slotRegistries = new Map<string, SettingsFieldsSlotRegistry>();
+
+export function acquireWorkspaceSettingsFieldsRegistry(
+  workspaceId: string,
+  owner: object
+): SettingsFieldsSlotRegistry {
+  const existing = slotRegistries.get(workspaceId);
+  if (existing && !existing.hasOwner()) {
+    existing.bindOwner(owner);
+    return existing;
+  }
+  const registry = new SettingsFieldsSlotRegistry();
+  registry.bindOwner(owner);
+  slotRegistries.set(workspaceId, registry);
+  return registry;
+}
+
+export function releaseWorkspaceSettingsFieldsRegistry(
+  workspaceId: string,
+  registry: SettingsFieldsSlotRegistry
+): void {
+  if (slotRegistries.get(workspaceId) === registry) {
+    slotRegistries.delete(workspaceId);
+  }
+  registry.dispose();
+}
+
+function getWorkspaceSettingsFieldsRegistry(workspaceId: string): SettingsFieldsSlotRegistry {
+  let registry = slotRegistries.get(workspaceId);
+  if (!registry) {
+    registry = new SettingsFieldsSlotRegistry();
+    slotRegistries.set(workspaceId, registry);
+  }
+  return registry;
+}
 
 export function settingsFields(
   initialEntry: ClientCatalogInstallation,
   initialSignal: AbortSignal,
   initialResolveMachine: (id: string) => ClientCatalogInstallation
 ): Pick<ClientHostBindings, 'PluginConfigForm' | 'PluginSecretField'> {
-  const slotKey = JSON.stringify([
-    initialEntry.workspaceId,
-    initialEntry.sourceKey,
-    initialEntry.pluginId,
-  ]);
-  const existing = settingsFieldsSlotCache.get(slotKey);
+  const slotRegistry = getWorkspaceSettingsFieldsRegistry(initialEntry.workspaceId);
+  const slotKey = installationSlotKey({
+    workspaceId: initialEntry.workspaceId,
+    sourceKey: initialEntry.sourceKey ?? 'workspace',
+    pluginId: initialEntry.pluginId ?? '',
+  });
+  initialSignal.addEventListener(
+    'abort',
+    () => {
+      if (!slotRegistry.hasOwner()) {
+        slotRegistry.delete(slotKey);
+        if (
+          slotRegistry.isEmpty() &&
+          slotRegistries.get(initialEntry.workspaceId) === slotRegistry
+        ) {
+          slotRegistries.delete(initialEntry.workspaceId);
+        }
+      }
+    },
+    { once: true }
+  );
+  const existing = slotRegistry.get(slotKey);
   if (existing) {
     existing.state.entry = initialEntry;
     existing.state.signal = initialSignal;
@@ -339,7 +428,7 @@ export function settingsFields(
     onSaved,
     destination,
   }: PluginSecretFieldProps & { destination?: ClientCatalogInstallation }) {
-    const { entry, signal } = hostState;
+    const { entry: baseEntry, signal } = hostState;
     const { t } = useTranslation();
     const featureOwner = useWorkspaceClientPlugins();
     const contextOwner = useContext(WorkspaceClientPluginsContext);
@@ -349,6 +438,7 @@ export function settingsFields(
       owner?.snapshot ?? zero,
       owner?.snapshot ?? zero
     );
+    const entry = owner?.findInstallation(baseEntry.sourceKey, baseEntry.pluginId) ?? baseEntry;
     const open = useContext(SecretEditor);
     const [savedState, setSavedState] = useState<{
       machineId: string;
@@ -418,7 +508,7 @@ export function settingsFields(
   }
 
   function ConfigFormBody({ target, scope, fields }: PluginConfigFormProps) {
-    const { entry, signal } = hostState;
+    const { entry: baseEntry, signal } = hostState;
     const { t } = useTranslation();
     const featureOwner = useWorkspaceClientPlugins();
     const contextOwner = useContext(WorkspaceClientPluginsContext);
@@ -428,6 +518,7 @@ export function settingsFields(
       owner?.snapshot ?? zero,
       owner?.snapshot ?? zero
     );
+    const entry = owner?.findInstallation(baseEntry.sourceKey, baseEntry.pluginId) ?? baseEntry;
     const [busy, setBusy] = useState(false),
       [error, setError] = useState(false),
       [validationError, setValidationError] = useState<string | null>(null),
@@ -543,7 +634,9 @@ export function settingsFields(
       try {
         signal.throwIfAborted();
         const dest =
-          scope !== 'project' && 'machineId' in target ? lookup(target.machineId) : entry;
+          scope !== 'project' && 'machineId' in target
+            ? lookup(target.machineId)
+            : (owner?.findInstallation(baseEntry.sourceKey, baseEntry.pluginId) ?? baseEntry);
         if (scope === 'project') {
           if (!projectId || !('machineId' in target) || !dest.configureProject)
             throw Error('Project configuration unavailable');
@@ -629,19 +722,15 @@ export function settingsFields(
         (scope === 'project' && !('projectId' in target))
       )
         throw Error('Invalid configuration target');
-      const targetKey = JSON.stringify([
+      const targetKey = configTargetKey(
         scope,
         target.workspaceId,
         'machineId' in target ? target.machineId : '',
-        'projectId' in target ? target.projectId : '',
-      ]);
+        'projectId' in target ? target.projectId : ''
+      );
       return <ConfigFormBody key={targetKey} {...props} />;
     },
   };
-  if (settingsFieldsSlotCache.size >= 64) {
-    const oldestKey = settingsFieldsSlotCache.keys().next().value;
-    if (oldestKey !== undefined) settingsFieldsSlotCache.delete(oldestKey);
-  }
-  settingsFieldsSlotCache.set(slotKey, { state: hostState, bindings: slotBindings });
+  slotRegistry.set(slotKey, { state: hostState, bindings: slotBindings });
   return slotBindings;
 }

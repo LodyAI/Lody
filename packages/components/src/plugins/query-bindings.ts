@@ -7,6 +7,7 @@ import type {
   ReadonlyJsonValue,
 } from '@lody/plugin-sdk/client';
 import type { PluginQueryRegistry } from './query-registry';
+import { pluginQueryTargetKey } from './identity';
 
 type Target = ScopeTarget<MachinePluginScope>;
 /**
@@ -36,11 +37,12 @@ export interface PluginCallPort {
   ): Promise<unknown>;
 }
 function targetKey(target: Target) {
-  return JSON.stringify([
-    target.workspaceId,
-    target.machineId,
-    'sessionId' in target ? target.sessionId : 'projectId' in target ? target.projectId : null,
-  ]);
+  return pluginQueryTargetKey({
+    workspaceId: target.workspaceId,
+    machineId: target.machineId,
+    sessionId: 'sessionId' in target ? target.sessionId : undefined,
+    projectId: 'projectId' in target ? target.projectId : undefined,
+  });
 }
 export function createPluginQueryBindings(
   registry: PluginQueryRegistry,

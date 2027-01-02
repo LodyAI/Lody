@@ -6,6 +6,7 @@ import {
 import { readStoredProjectPluginValues } from '@lody/shared/plugins/project-config';
 import type { createWorkspaceMachineRpcFacade } from '../providers/workspace-machine-rpc-facade';
 import type { ClientCatalogInstallation } from './client-host-provider';
+import { canonicalJsonKey, workflowBindingKey } from './identity';
 import type { PluginCallPort } from './query-bindings';
 import { z } from 'zod';
 
@@ -70,7 +71,7 @@ export async function readPluginCatalog(
       response.transport === 'encrypted' &&
       machine.owner
         ? {
-            workflowBinding: JSON.stringify([
+            workflowBinding: workflowBindingKey([
               workspaceId,
               target,
               pluginId,
@@ -153,7 +154,11 @@ export async function readPluginCatalog(
       pluginId,
       machineId: target,
       sourceKey: `machine:${target}`,
-      configurationKey: JSON.stringify([row.manifest, row.inspection?.preferences, projectValues]),
+      configurationKey: canonicalJsonKey([
+        row.manifest,
+        row.inspection?.preferences,
+        projectValues,
+      ]),
       digest: row.clientDigest ?? '',
       invalidations: row.invalidations ?? 0,
       enabled: row.enabled,

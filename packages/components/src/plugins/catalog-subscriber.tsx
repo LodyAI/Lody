@@ -1,8 +1,5 @@
 import {
   builtinClientCatalog,
-  hasBuiltinClientScopedConfig,
-  isBuiltinClientPluginEnabled,
-  readBuiltinClientPluginConfig,
   subscribeBuiltinClientPluginConfig,
   subscribeBuiltinClientPluginEnabled,
 } from './builtins/catalog';
@@ -45,11 +42,12 @@ import {
   useWorkspaceAgentRoles,
   useAgentRoleAvailability,
 } from '../hooks/use-workspace-agent-roles';
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { activeWorkspaceRuntimeAtom } from '../atoms/runtime';
 import { useOnlineMachines } from '../hooks/use-online-machines';
 import { useWorkspaceLocalAccountId } from '../lib/e2ee-account';
+import { sameCatalogMachines } from './identity';
 import { readPluginCatalog, type CatalogMachine } from './workspace-catalog';
 import { useWorkspaceClientPlugins } from './client-host-provider';
 import { createWorkspacePluginRegistry } from './workspace-plugin-registry';
@@ -380,23 +378,25 @@ export function PluginCatalogSubscriber() {
     configs,
     machines,
   ]);
-  const identity = JSON.stringify(
-    machines
-      .map((m) => ({
-        machineId: m.id,
-        owner: !!account && account === m.ownerUserId,
-      }))
-      .sort((a, b) => a.machineId.localeCompare(b.machineId))
+  const nextTargets = useMemo<readonly CatalogMachine[]>(
+    () =>
+      machines
+        .map((m) => ({
+          machineId: m.id,
+          owner: !!account && account === m.ownerUserId,
+        }))
+        .sort((a, b) => a.machineId.localeCompare(b.machineId)),
+    [machines, account]
   );
-  const targets = useMemo(() => JSON.parse(identity) as CatalogMachine[], [identity]);
+  const targetsRef = useRef<readonly CatalogMachine[]>(nextTargets);
+  if (!sameCatalogMachines(targetsRef.current, nextTargets)) {
+    targetsRef.current = nextTargets;
+  }
+  const targets = targetsRef.current;
   useEffect(() => {
     if (!owner || !runtime || runtime.workspaceId !== owner.workspaceId) return;
     owner.setOnlineMachines(targets.map((t) => t.machineId));
-    const entries = builtinClientCatalog(
-      runtime.workspaceId,
-      targets[0]?.machineId ?? 'workspace',
-      (entry) => createWorkspacePluginRegistry(entry, reads, owner)
-    );
+    const defaultMachineId = targets[0]?.machineId ?? 'workspace';
     let active = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const snapshots = new Map<string, Awaited<ReturnType<typeof readPluginCatalog>>>();
@@ -405,15 +405,9 @@ export function PluginCatalogSubscriber() {
       if (!active) return;
       try {
         owner!.setLocalOnlyMachines([...localOnly]);
-        for (const entry of entries) {
-          if (hasBuiltinClientScopedConfig(entry.dev.manifest)) {
-            entry.clientPreferences = readBuiltinClientPluginConfig(
-              runtime.workspaceId,
-              entry.dev.manifest
-            );
-          }
-          entry.enabled = isBuiltinClientPluginEnabled(runtime.workspaceId, entry.pluginId);
-        }
+        const entries = builtinClientCatalog(runtime!.workspaceId, defaultMachineId, (entry) =>
+          createWorkspacePluginRegistry(entry, reads, owner!)
+        );
         await owner!.update([...entries, ...snapshots.values()].flat());
         if (active) owner!.finishCatalogPoll();
       } catch (error) {
