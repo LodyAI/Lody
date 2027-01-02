@@ -305,7 +305,7 @@ ${LOCALIZED_LLMS_LOCALES.map(
 ## External Links
 
 - [GitHub](https://github.com/LodyAI/Lody) - Open-source CLI and local desktop.
-- [Discord](https://discord.gg/E8mZtMu38s) - Community and support.
+- [Discord](https://discord.com/invite/E8mZtMu38s) - Community and support.
 - [X](https://x.com/lody_ai) - Product updates.
 - [Loro](https://loro.dev) - Local-first technology used by Lody.
 - [ACP Registry](https://agentclientprotocol.com/get-started/registry) - Compatible coding-agent runtimes.

@@ -629,7 +629,7 @@ export function landingJsonLd(locale: LandingSeoLocale) {
     sameAs: [
       'https://github.com/LodyAI/Lody',
       'https://x.com/lody_ai',
-      'https://discord.gg/E8mZtMu38s',
+      'https://discord.com/invite/E8mZtMu38s',
       'https://www.npmjs.com/package/lody',
       'https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528',
       'https://play.google.com/store/apps/details?id=ai.lody.android',
