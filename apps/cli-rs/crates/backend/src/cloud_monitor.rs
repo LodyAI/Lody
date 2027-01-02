@@ -132,6 +132,7 @@ impl CloudMachineMonitor {
                 0x4D4F_4E5F_5353_4531,
                 &[&monitor.machine_id, &ws],
             ));
+            let mut reconnect_rx = link.subscribe_reconnect();
             loop {
                 if link.cancel.is_cancelled() || link.auth.is_revoked() {
                     return;
@@ -159,7 +160,14 @@ impl CloudMachineMonitor {
                         let now_mono = monitor.clock.now_monotonic_ms().as_u64();
                         let delay = backoff.on_connection_closed(None, now_mono, retry_after);
                         tokio::select! {
+                            biased;
                             _ = link.cancel.cancelled() => return,
+                            changed = reconnect_rx.changed() => {
+                                if changed.is_err() || link.cancel.is_cancelled() || link.auth.is_revoked() {
+                                    return;
+                                }
+                                backoff.reset();
+                            }
                             _ = tokio::time::sleep(delay) => {}
                         }
                         continue;
@@ -180,12 +188,12 @@ impl CloudMachineMonitor {
                 let ws_ev = ws.clone();
                 let link_ev = Arc::clone(&link);
                 let ref_ev = Arc::clone(&refresher);
-                let res = monitor
-                    .streams
-                    .open_sse_once(
+                let attempt_cancel = link.cancel.child_token();
+                let res = {
+                    let sse_fut = monitor.streams.open_sse_once(
                         &sse_url,
                         snap.token.expose_secret(),
-                        &link.cancel,
+                        &attempt_cancel,
                         move || {
                             auth_open.mark_auth_healthy(used_gen);
                             *est_ref.lock() = Some(clock_open.now_monotonic_ms().as_u64());
@@ -205,8 +213,23 @@ impl CloudMachineMonitor {
                                 Ok(())
                             }
                         },
-                    )
-                    .await;
+                    );
+                    tokio::select! {
+                        biased;
+                        res = sse_fut => Some(res),
+                        changed = reconnect_rx.changed() => {
+                            attempt_cancel.cancel();
+                            if changed.is_err() || link.cancel.is_cancelled() || link.auth.is_revoked() {
+                                return;
+                            }
+                            backoff.reset();
+                            None
+                        }
+                    }
+                };
+                let Some(res) = res else {
+                    continue;
+                };
 
                 if link.cancel.is_cancelled() {
                     return;
@@ -263,7 +286,14 @@ impl CloudMachineMonitor {
                 };
                 if !delay.is_zero() {
                     tokio::select! {
+                        biased;
                         _ = link.cancel.cancelled() => return,
+                        changed = reconnect_rx.changed() => {
+                            if changed.is_err() || link.cancel.is_cancelled() || link.auth.is_revoked() {
+                                return;
+                            }
+                            backoff.reset();
+                        }
                         _ = tokio::time::sleep(delay) => {}
                     }
                 }

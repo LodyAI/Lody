@@ -68,7 +68,7 @@ pub(crate) struct AttachedWorkspace {
 
 /// Explicit lifecycle state machine for [`LodyClientRuntime`].
 #[derive(Default)]
-enum RuntimePhase {
+pub(crate) enum RuntimePhase {
     #[default]
     Stopped,
     Running {
@@ -258,11 +258,11 @@ pub struct LodyClientRuntime {
     auth_provider: Arc<LodyAuthTokenProvider>,
     event_bus: Arc<ClientEventBus>,
     doc_bridge: Arc<LodyExternalDocBridge>,
-    catalog_sync: Arc<CatalogSyncHub>,
-    session_sync: Arc<SessionSyncHub>,
+    pub(crate) catalog_sync: Arc<CatalogSyncHub>,
+    pub(crate) session_sync: Arc<SessionSyncHub>,
     role_policies: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceRolePolicy>>>,
     default_role_policy: Arc<RwLock<WorkspaceRolePolicy>>,
-    state: Arc<Mutex<RuntimePhase>>,
+    pub(crate) state: Arc<Mutex<RuntimePhase>>,
     provider_auth_flows: ProviderAuthFlows,
     local_edits: broadcast::Sender<(WorkspaceId, DataPlaneRoom)>,
     /// Per-workspace locks so concurrent callers for the same workspace share one connect while
@@ -2133,6 +2133,10 @@ impl LodyClientPort for LodyClientRuntime {
 
     fn e2ee_engine(&self) -> Option<&dyn ClientE2eeEngine> {
         Some(self.e2ee_engine.as_ref())
+    }
+
+    fn reconnect_cloud_now(&self) {
+        self.reconnect_cloud_now_impl();
     }
 }
 

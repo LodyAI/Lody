@@ -461,32 +461,63 @@ impl RoostWatchers {
             0x524F_4F53_5453_5345,
             &[&self.machine_id, ws, session_id],
         ));
+        let mut reconnect_rx = link.subscribe_reconnect();
         loop {
+            if link.cancel.is_cancelled() || link.auth.is_revoked() {
+                return;
+            }
             let opened = self.clock.now_monotonic_ms().as_u64();
-            let ended = match self.pull(link, session_id).await {
-                Ok(()) => {
-                    running.first_pull.send_replace(Some(Ok(())));
-                    let on_change = || self.emit_session_changed(ws, session_id);
-                    link.rooms
-                        .watch(&history_room(session_id), &on_change)
-                        .await
+            let attempt = tokio::select! {
+                biased;
+                changed = reconnect_rx.changed() => {
+                    if changed.is_err() || link.cancel.is_cancelled() || link.auth.is_revoked() {
+                        return;
+                    }
+                    backoff.reset();
+                    continue;
                 }
-                Err(err)
-                    if err.disposition.is_auth_revoked()
-                        || matches!(
-                            err.kind,
-                            PortErrorKind::Forbidden | PortErrorKind::CapabilityUnavailable
-                        ) =>
-                {
-                    running.first_pull.send_replace(Some(Err(err)));
-                    return;
-                }
-                Err(err) => Err(err),
+                res = async {
+                    match self.pull(link, session_id).await {
+                        Ok(()) => {
+                            running.first_pull.send_replace(Some(Ok(())));
+                            let on_change = || self.emit_session_changed(ws, session_id);
+                            Some(
+                                link.rooms
+                                    .watch(&history_room(session_id), &on_change)
+                                    .await,
+                            )
+                        }
+                        Err(err)
+                            if err.disposition.is_auth_revoked()
+                                || matches!(
+                                    err.kind,
+                                    PortErrorKind::Forbidden | PortErrorKind::CapabilityUnavailable
+                                ) =>
+                        {
+                            running.first_pull.send_replace(Some(Err(err)));
+                            None
+                        }
+                        Err(err) => Some(Err(err)),
+                    }
+                } => res,
+            };
+            let Some(ended) = attempt else {
+                return;
             };
             let now = self.clock.now_monotonic_ms().as_u64();
             let retry_after = ended.as_ref().err().and_then(PortError::retry_after_ms);
             let established = ended.is_ok().then_some(opened);
-            tokio::time::sleep(backoff.on_connection_closed(established, now, retry_after)).await;
+            let delay = backoff.on_connection_closed(established, now, retry_after);
+            tokio::select! {
+                biased;
+                changed = reconnect_rx.changed() => {
+                    if changed.is_err() || link.cancel.is_cancelled() || link.auth.is_revoked() {
+                        return;
+                    }
+                    backoff.reset();
+                }
+                () = tokio::time::sleep(delay) => {}
+            }
         }
     }
 

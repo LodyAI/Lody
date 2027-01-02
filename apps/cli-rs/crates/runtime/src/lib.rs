@@ -286,6 +286,8 @@ type FallbackDispatchLockMap =
 pub type ProviderSetupChecker =
     Arc<dyn Fn(&WorkspaceId, &Value) -> PortResult<Value> + Send + Sync>;
 
+pub type CloudReconnectHook = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Clone)]
 pub struct DaemonRuntime {
     machine_monitor: Arc<machine_monitor::HostMachineMonitorSampler>,
@@ -301,6 +303,7 @@ pub struct DaemonRuntime {
     data_plane_slot: Arc<RwLock<Option<Arc<dyn DataPlaneSyncPort>>>>,
     push_sink_slot: Arc<RwLock<Option<Arc<dyn lody_ports::DataPlanePushSink>>>>,
     remote_sync_handle: Arc<RwLock<Option<Arc<dyn lody_ports::RemoteSyncHandle>>>>,
+    cloud_reconnect_hook: Arc<RwLock<Option<CloudReconnectHook>>>,
     pub(crate) remote_retry_state: Arc<mcp_remote_dispatch::RemoteRetryCoordinator>,
     store_mirror_sink: Arc<DaemonStoreMirrorSink>,
     store_mirror_sub: Arc<parking_lot::Mutex<Option<lody_agent::StoreMirrorSubscription>>>,
@@ -455,6 +458,7 @@ impl DaemonRuntime {
             push_sink_slot,
             provider_quota_updates: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
             remote_sync_handle: Arc::new(RwLock::new(None)),
+            cloud_reconnect_hook: Arc::new(RwLock::new(None)),
             remote_retry_state: Arc::new(mcp_remote_dispatch::RemoteRetryCoordinator::default()),
             store_mirror_sink,
             store_mirror_sub: Arc::new(parking_lot::Mutex::new(None)),
@@ -517,6 +521,21 @@ impl DaemonRuntime {
     pub fn set_schedules_disabled(&self, disabled: bool) {
         self.schedules_disabled_override
             .store(disabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Registers a host-level callback invoked alongside daemon cloud reconnect on OS wake.
+    pub fn set_cloud_reconnect_hook(&self, hook: Option<CloudReconnectHook>) {
+        *self.cloud_reconnect_hook.write() = hook;
+    }
+
+    /// Wakes workspace supervisors, marks Tonbo activity, and immediately reconnects active
+    /// daemon cloud sync channels with reset backoffs.
+    pub fn trigger_daemon_cloud_reconnect(&self) {
+        wake_resume::trigger_daemon_cloud_reconnect(
+            &self.workspaces,
+            &self.tonbo_hold,
+            &self.remote_sync_handle,
+        );
     }
 
     /// Immediately purges and zeroizes all in-memory managed GitHub poll tokens
@@ -2435,6 +2454,7 @@ impl DaemonRuntime {
         *self.store_mirror_sub.lock() = None;
         *self.push_sink_slot.write() = None;
         *self.remote_sync_handle.write() = None;
+        *self.cloud_reconnect_hook.write() = None;
         *self.local_e2ee_control.write() = None;
         *self.data_plane_slot.write() = None;
         self.roost_history.clear_push_sink();

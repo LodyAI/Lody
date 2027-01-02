@@ -735,6 +735,7 @@ impl lody_entry::DeferredRemoteSyncResolver for EmbeddedDeferredRemoteSyncResolv
                 desktop_host_managed: self.desktop_host_managed,
                 storage_lease_mode: StorageLeaseMode::OnlineHost,
                 use_storage_lease: false,
+                cloud_reconnect_hook: None,
                 preacquired_storage_lease: None,
                 in_memory_hub: None,
                 sorbet_control: None,

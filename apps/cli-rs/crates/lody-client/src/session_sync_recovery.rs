@@ -1811,6 +1811,14 @@ impl SessionSyncHub {
         }
     }
 
+    pub(crate) fn reconnect_all(&self) {
+        let coords: Vec<Arc<WorkspaceSessionCoordinator>> =
+            self.workspaces.lock().values().cloned().collect();
+        for coord in coords {
+            coord.reconnect_workspace();
+        }
+    }
+
     pub(crate) fn detach_workspace(&self, workspace_id: &WorkspaceId) {
         let removed = self.workspaces.lock().remove(workspace_id);
         if let Some(coord) = removed {

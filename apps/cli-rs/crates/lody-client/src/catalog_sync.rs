@@ -1861,9 +1861,12 @@ impl WorkspaceCatalogCoordinator {
                                         let wait_ms = deadline_ms.saturating_sub(
                                             meta_coord.clock.now_monotonic_ms().as_u64(),
                                         );
-                                        tokio::select! {
-                                            () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
-                                            () = meta_coord.recovery_wake.notified() => {}
+                                        let woke_early = tokio::select! {
+                                            () = tokio::time::sleep(Duration::from_millis(wait_ms)) => false,
+                                            () = meta_coord.recovery_wake.notified() => true,
+                                        };
+                                        if woke_early {
+                                            recovery_backoff_ms = META_RECOVERY_INITIAL_BACKOFF_MS;
                                         }
                                     }
                                     None => std::future::pending::<()>().await,
@@ -2703,6 +2706,16 @@ impl CatalogSyncHub {
         workspace_id: &WorkspaceId,
     ) -> Option<Arc<WorkspaceCatalogCoordinator>> {
         self.workspaces.lock().get(workspace_id).cloned()
+    }
+
+    pub(crate) fn reconnect_all(&self) {
+        let coords: Vec<Arc<WorkspaceCatalogCoordinator>> =
+            self.workspaces.lock().values().cloned().collect();
+        for coord in coords {
+            if coord.remote_configured.load(Ordering::Acquire) {
+                coord.recovery_wake.notify_one();
+            }
+        }
     }
 
     pub(crate) fn detach_workspace(&self, workspace_id: &WorkspaceId) {

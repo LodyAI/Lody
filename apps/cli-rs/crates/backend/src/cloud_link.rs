@@ -578,6 +578,10 @@ impl StreamBackoff {
         self.attempt
     }
 
+    pub fn reset(&mut self) {
+        self.attempt = 0;
+    }
+
     pub fn current_cap_ms(&self) -> u64 {
         let factor = 1u64.checked_shl(self.attempt.min(16)).unwrap_or(u64::MAX);
         self.base_ms.saturating_mul(factor).min(self.max_ms)
@@ -683,6 +687,7 @@ pub struct WorkspaceCloudLink {
     /// Open exactly as long as `cancel` is not cancelled.
     pub rooms: Arc<dyn WorkspaceRooms>,
     tasks: TaskTracker,
+    reconnect_tx: tokio::sync::watch::Sender<u64>,
     // A queue marker covers one successful control-document pull on this link.
     pub(crate) queue_bootstraps: RwLock<std::collections::BTreeMap<String, u64>>,
     pub(crate) queue_pulls: tokio::sync::Semaphore,
@@ -714,6 +719,7 @@ impl WorkspaceCloudLink {
             ended.cancelled().await;
             open_rooms.close();
         });
+        let (reconnect_tx, _) = tokio::sync::watch::channel(0u64);
         Arc::new(Self {
             workspace_id: ws,
             link_id,
@@ -721,9 +727,23 @@ impl WorkspaceCloudLink {
             cancel,
             rooms,
             tasks: TaskTracker::new(),
+            reconnect_tx,
             queue_bootstraps: RwLock::default(),
             queue_pulls: tokio::sync::Semaphore::new(4),
         })
+    }
+
+    /// Signals active workspace sync/SSE/RPC streams to break stale connections, reset retry
+    /// backoffs, and reconnect immediately. Ignored once cancelled or auth-revoked.
+    pub fn notify_reconnect(&self) {
+        if self.cancel.is_cancelled() || self.auth.is_revoked() {
+            return;
+        }
+        self.reconnect_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    pub fn subscribe_reconnect(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.reconnect_tx.subscribe()
     }
 
     pub fn spawn<F>(&self, f: F)

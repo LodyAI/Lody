@@ -3110,3 +3110,99 @@ async fn item54_session_observers_retry_storage_protocol_errors_replace_dead_han
     drop(repo.close().await);
     srv_task.abort();
 }
+
+#[tokio::test]
+async fn item57_session_sync_reconnect_resets_backoff_and_skips_halted_or_refused_sessions() {
+    use lody_ports::VirtualClock;
+    use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
+
+    let (client_io, _server_io) = tokio::io::duplex(64 * 1024);
+    let repo = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let ws = WorkspaceId("ws-item57-client".into());
+    let ns = repo.namespace(&ws.0, NamespaceConfig::default());
+    let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let bus = Arc::new(ClientEventBus::new(Arc::clone(&clock), 16));
+    let (roles, default_role) = default_role_policies();
+    let hub = SessionSyncHub::new(clock, bus, plaintext_stub_for(&ws), roles, default_role);
+    let coord = hub.ensure_workspace(&ws, ns, None, true);
+    let s_active = SessionId("s-active".into());
+    let s_refused = SessionId("s-refused".into());
+    let s_halted = SessionId("s-halted".into());
+    {
+        let mut store = coord.store.lock();
+        let active = store
+            .sessions
+            .entry(s_active.clone())
+            .or_insert_with(|| TrackedSession::new(1, None, None, false));
+        active.recovery_backoff_step = 5;
+        active.roost_sync_state.phase = "retrying".to_string();
+
+        let refused = store
+            .sessions
+            .entry(s_refused.clone())
+            .or_insert_with(|| TrackedSession::new(2, None, None, false));
+        refused.recovery_backoff_step = 4;
+        refused.roost_sync_state.phase = "refused".to_string();
+
+        let halted = store
+            .sessions
+            .entry(s_halted.clone())
+            .or_insert_with(|| TrackedSession::new(3, None, None, false));
+        halted.recovery_backoff_step = 3;
+        halted.e2ee_halted = true;
+    }
+
+    hub.reconnect_all();
+
+    {
+        let store = coord.store.lock();
+        assert_eq!(
+            store.sessions.get(&s_active).unwrap().recovery_backoff_step,
+            0,
+            "active retrying session backoff must reset to 0 on reconnect"
+        );
+        assert_eq!(
+            store
+                .sessions
+                .get(&s_refused)
+                .unwrap()
+                .recovery_backoff_step,
+            4,
+            "refused (403) session must not be reset/retried by reconnect"
+        );
+        assert_eq!(
+            store.sessions.get(&s_halted).unwrap().recovery_backoff_step,
+            3,
+            "E2EE-halted session must not be reset/retried by reconnect"
+        );
+    }
+
+    // Reverse logout check: after halt_for_logout, reconnect_all must not reset backoff.
+    coord.halt_for_logout();
+    {
+        let mut store = coord.store.lock();
+        store
+            .sessions
+            .get_mut(&s_active)
+            .unwrap()
+            .recovery_backoff_step = 5;
+    }
+    hub.reconnect_all();
+    assert_eq!(
+        coord
+            .store
+            .lock()
+            .sessions
+            .get(&s_active)
+            .unwrap()
+            .recovery_backoff_step,
+        5,
+        "logged-out workspace must never be reconnected"
+    );
+
+    hub.stop_all();
+    drop(repo.close().await);
+}

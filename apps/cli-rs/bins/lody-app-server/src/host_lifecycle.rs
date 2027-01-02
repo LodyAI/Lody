@@ -83,6 +83,16 @@ pub(crate) fn forbidden() -> PortError {
     )
 }
 
+/// Unified immediate cloud reconnect hook shared by OS wake (`wake_resume`),
+/// `runtime/resume`, and `runtime/networkChanged` transitioning to online.
+/// Never starts an offline Agent subsystem or weakens auth/permission gates.
+pub(crate) fn trigger_cloud_reconnect_now(server: &AppServerState) {
+    if let Some(runtime) = server.agent_subsystem.active_runtime() {
+        runtime.trigger_daemon_cloud_reconnect();
+    }
+    server.ports.client_port.reconnect_cloud_now();
+}
+
 fn timeout() -> PortError {
     PortError::new(PortErrorKind::Timeout, "runtime transition timed out")
 }
@@ -280,20 +290,27 @@ impl HostLifecycle {
         let mut result = match method {
             METHOD_RUNTIME_NETWORK_CHANGED => {
                 let NetworkChangedParams { version, online } = parse(params)?;
-                let mut state = self.state.lock();
-                if state.intent.epoch != epoch {
-                    return Err(conflict());
-                }
-                advance(&mut state.intent.network, version)?;
-                // Connectivity is a hint only. Never infer account or network
-                // authorization from an OS signal, nor start an offline Agent.
-                if state.intent.online != Some(online) {
-                    state.intent.online = Some(online);
-                    lody_telemetry::tracing::debug!(
-                        online,
-                        version,
-                        "host connectivity hint changed"
-                    );
+                let became_online = {
+                    let mut state = self.state.lock();
+                    if state.intent.epoch != epoch {
+                        return Err(conflict());
+                    }
+                    advance(&mut state.intent.network, version)?;
+                    // Connectivity is a hint only. Never infer account or network
+                    // authorization from an OS signal, nor start an offline Agent.
+                    let changed = state.intent.online != Some(online);
+                    if changed {
+                        state.intent.online = Some(online);
+                        lody_telemetry::tracing::debug!(
+                            online,
+                            version,
+                            "host connectivity hint changed"
+                        );
+                    }
+                    changed && online
+                };
+                if became_online {
+                    trigger_cloud_reconnect_now(server);
                 }
                 json!({"version":version, "accepted":true})
             }
@@ -319,7 +336,9 @@ impl HostLifecycle {
                 let _transition = server.shutdown.lock_shutdown_transition().await;
                 self.verify(server, epoch)?;
                 self.reserve_storage(epoch, seq)?;
-                if self.resume(server, epoch).await? {
+                let resumed = self.resume(server, epoch).await?;
+                trigger_cloud_reconnect_now(server);
+                if resumed {
                     json!({"seq":seq, "resumed":true, "identityVerified":true,
                         "permissionsVerified":true, "observationsVerified":true})
                 } else {

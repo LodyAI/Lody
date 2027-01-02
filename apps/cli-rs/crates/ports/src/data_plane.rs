@@ -2840,6 +2840,12 @@ pub trait RemoteSyncHandle: DataPlanePushSink {
         false
     }
 
+    /// Immediately reconnects active cloud sync channels and resets retry backoffs after
+    /// OS sleep/wake or network recovery without weakening auth/permission gates.
+    fn reconnect_cloud_now(&self) -> bool {
+        false
+    }
+
     /// Three-state ephemeral presence status for `machine_id` within `workspace_id`.
     fn machine_presence(&self, _workspace_id: &str, _machine_id: &str) -> RemoteMachinePresence {
         RemoteMachinePresence::Unknown

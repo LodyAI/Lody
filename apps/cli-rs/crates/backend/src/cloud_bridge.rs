@@ -745,8 +745,16 @@ impl CloudCoordinator {
                 0x5345_5353_424F_4F54,
                 &[&coord.ctx.machine_id, &ws_owned, &session_id],
             ));
+            let mut reconnect_rx = link_task.subscribe_reconnect();
             let mut idle_retries = 0usize;
             loop {
+                if watcher.cancel.is_cancelled()
+                    || link_task.cancel.is_cancelled()
+                    || link_task.auth.is_revoked()
+                {
+                    coord.release_watcher_on_exit(&ws_owned, &session_id, &watcher);
+                    return;
+                }
                 let result = {
                     // Only a live pull uses capacity. Retry-After can outlast another session's lease.
                     let _permit = if watcher.queue_probe.is_some() {
@@ -757,7 +765,30 @@ impl CloudCoordinator {
                     } else {
                         None
                     };
-                    coord.pull_room(&link_task, &room).await
+                    tokio::select! {
+                        biased;
+                        _ = watcher.cancel.cancelled() => {
+                            coord.release_watcher_on_exit(&ws_owned, &session_id, &watcher);
+                            return;
+                        }
+                        _ = link_task.cancel.cancelled() => {
+                            coord.release_watcher_on_exit(&ws_owned, &session_id, &watcher);
+                            return;
+                        }
+                        changed = reconnect_rx.changed() => {
+                            if changed.is_err()
+                                || watcher.cancel.is_cancelled()
+                                || link_task.cancel.is_cancelled()
+                                || link_task.auth.is_revoked()
+                            {
+                                coord.release_watcher_on_exit(&ws_owned, &session_id, &watcher);
+                                return;
+                            }
+                            backoff.reset();
+                            continue;
+                        }
+                        res = coord.pull_room(&link_task, &room) => res,
+                    }
                 };
                 match result {
                     Ok(()) => {
@@ -815,6 +846,7 @@ impl CloudCoordinator {
                             "session document bootstrap failed transiently; retrying"
                         );
                         tokio::select! {
+                            biased;
                             _ = watcher.cancel.cancelled() => {
                                 coord.release_watcher_on_exit(&ws_owned, &session_id, &watcher);
                                 return;
@@ -822,6 +854,17 @@ impl CloudCoordinator {
                             _ = link_task.cancel.cancelled() => {
                                 coord.release_watcher_on_exit(&ws_owned, &session_id, &watcher);
                                 return;
+                            }
+                            changed = reconnect_rx.changed() => {
+                                if changed.is_err()
+                                    || watcher.cancel.is_cancelled()
+                                    || link_task.cancel.is_cancelled()
+                                    || link_task.auth.is_revoked()
+                                {
+                                    coord.release_watcher_on_exit(&ws_owned, &session_id, &watcher);
+                                    return;
+                                }
+                                backoff.reset();
                             }
                             _ = tokio::time::sleep(delay) => {}
                         }
@@ -1101,6 +1144,7 @@ impl CloudCoordinator {
                 &[&sse_coord.ctx.machine_id, &sse_link.workspace_id],
             ));
             let mut slow_backoff = recovery::SlowRecoveryBackoff::new();
+            let mut reconnect_rx = sse_link.subscribe_reconnect();
             loop {
                 if sse_link.cancel.is_cancelled() || sse_link.auth.is_revoked() {
                     return;
@@ -1128,7 +1172,15 @@ impl CloudCoordinator {
                         let now_mono = sse_coord.ctx.clock.now_monotonic_ms().as_u64();
                         let delay = backoff.on_connection_closed(None, now_mono, retry_after);
                         tokio::select! {
+                            biased;
                             _ = sse_link.cancel.cancelled() => return,
+                            changed = reconnect_rx.changed() => {
+                                if changed.is_err() || sse_link.cancel.is_cancelled() || sse_link.auth.is_revoked() {
+                                    return;
+                                }
+                                backoff.reset();
+                                slow_backoff.reset();
+                            }
                             _ = tokio::time::sleep(delay) => {}
                         }
                         continue;
@@ -1147,12 +1199,12 @@ impl CloudCoordinator {
 
                 let pres_coord = Arc::clone(&sse_coord);
                 let pres_ws = sse_link.workspace_id.clone();
-                let res = sse_coord
-                    .streams
-                    .open_sse_once(
+                let attempt_cancel = sse_link.cancel.child_token();
+                let res = {
+                    let sse_fut = sse_coord.streams.open_sse_once(
                         &sse_url,
                         snap.token.expose_secret(),
-                        &sse_link.cancel,
+                        &attempt_cancel,
                         move || {
                             auth_open.mark_auth_healthy(used_gen);
                             *est_ref.lock() = Some(clock_open.now_monotonic_ms().as_u64());
@@ -1161,8 +1213,24 @@ impl CloudCoordinator {
                             pres_coord.handle_presence_sse_event(&pres_ws, &ev);
                             async { Ok(()) }
                         },
-                    )
-                    .await;
+                    );
+                    tokio::select! {
+                        biased;
+                        res = sse_fut => Some(res),
+                        changed = reconnect_rx.changed() => {
+                            attempt_cancel.cancel();
+                            if changed.is_err() || sse_link.cancel.is_cancelled() || sse_link.auth.is_revoked() {
+                                return;
+                            }
+                            backoff.reset();
+                            slow_backoff.reset();
+                            None
+                        }
+                    }
+                };
+                let Some(res) = res else {
+                    continue;
+                };
 
                 if sse_link.cancel.is_cancelled() {
                     return;
@@ -1225,7 +1293,15 @@ impl CloudCoordinator {
                 };
                 if !delay.is_zero() {
                     tokio::select! {
+                        biased;
                         _ = sse_link.cancel.cancelled() => return,
+                        changed = reconnect_rx.changed() => {
+                            if changed.is_err() || sse_link.cancel.is_cancelled() || sse_link.auth.is_revoked() {
+                                return;
+                            }
+                            backoff.reset();
+                            slow_backoff.reset();
+                        }
                         _ = tokio::time::sleep(delay) => {}
                     }
                 }

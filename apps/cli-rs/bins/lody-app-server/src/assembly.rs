@@ -281,6 +281,8 @@ pub struct DaemonSubsystemConfig {
     /// Set when the workspace client shares this daemon's engine, and so owns its cloud remotes.
     #[cfg(feature = "connected")]
     pub engine_rooms: Option<Arc<dyn lody_core::EngineRooms>>,
+    /// Host-level callback fired alongside daemon cloud reconnect when OS sleep/wake is detected.
+    pub cloud_reconnect_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Pre-acquired storage lease owned by the outer `lody-app-server` process so
     /// `LocalDaemonSubsystemFactory` never re-acquires `storage.lock`.
     /// Declared after `in_memory_hub` so the hub (`loro/files.lock`) drops before the lease.
@@ -317,6 +319,7 @@ impl DaemonSubsystemConfig {
             convex_control: None,
             #[cfg(feature = "connected")]
             engine_rooms: None,
+            cloud_reconnect_hook: None,
             preacquired_storage_lease: None,
         }
     }
@@ -535,6 +538,7 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
             e2ee_remote_control_enabled: effective_e2ee_remote_control,
         )?;
         let (_machine_id, runtime, _service, engine_hub) = host.into_parts();
+        runtime.set_cloud_reconnect_hook(self.config.cloud_reconnect_hook.clone());
         let mut guard = InFlightDaemonGuard::new(Arc::clone(&runtime));
 
         #[cfg(feature = "connected")]
@@ -2006,6 +2010,7 @@ pub(super) fn make_profile_lookup_config(
         backend: None,
         convex_control: None,
         engine_rooms: None,
+        cloud_reconnect_hook: None,
         preacquired_storage_lease: None,
     }
 }
@@ -2837,6 +2842,12 @@ pub async fn build_assembled_server_state(
             })
     };
     let client_port: Arc<dyn LodyClientPort> = client_runtime;
+    let client_for_wake = Arc::downgrade(&client_port);
+    daemon_config.cloud_reconnect_hook = Some(Arc::new(move || {
+        if let Some(port) = client_for_wake.upgrade() {
+            port.reconnect_cloud_now();
+        }
+    }));
     let host_control = Arc::new(
         DefaultHostControlPort::new(config.data_dir.clone(), Arc::clone(&client_port))
             .with_profile(resolved_profile)

@@ -901,6 +901,7 @@ impl CloudCoordinator {
                                 if changed.is_err() {
                                     return;
                                 }
+                                backoff.reset();
                             }
                         }
                     }

@@ -100,6 +100,10 @@ impl DataPlaneSyncPort for TrackingSyncPort {
         Ok(Some("cHJlc2VuY2U=".to_string()))
     }
 
+    fn roost_is_plaintext_sync_allowed(&self, _workspace_id: &WorkspaceId) -> PortResult<bool> {
+        Ok(true)
+    }
+
     fn control_machine_agents(
         &self,
         _workspace_id: &WorkspaceId,
@@ -2872,4 +2876,273 @@ async fn item55_unobserved_session_gives_up_after_three_transient_bootstrap_fail
     );
 
     link.wait_closed().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn item57_reconnect_cloud_now_breaks_active_watch_resets_backoff_and_respects_revocation() {
+    use crate::cloud_bridge::SessionWatcherDemand;
+    use crate::cloud_link::{SecretString, TokenSnapshot};
+    use crate::roost_watchers::RoostSessionDemand;
+    use lody_ports::PortError;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sync_port = Arc::new(TrackingSyncPort::default());
+
+    let backoff_room = DataPlaneRoom::Doc {
+        doc_id: "session-s-backoff".to_string(),
+    };
+    let roost_room = DataPlaneRoom::RoostStream {
+        session_id: "s-roost-wake".to_string(),
+    };
+    let revoked_room = DataPlaneRoom::Doc {
+        doc_id: "session-s-revoked-wake".to_string(),
+    };
+    let removed_room = DataPlaneRoom::Doc {
+        doc_id: "session-s-removed-wake".to_string(),
+    };
+
+    // Script 4 transient failures with huge 30s retry_after delays so waiting for backoff
+    // naturally would take >120s, whereas reconnect_cloud_now must wake immediately & reset backoff.
+    sync_port.rooms.script_pulls(
+        "ws_wake",
+        backoff_room.clone(),
+        [
+            Err(PortError::retryable("offline 1", Some(30_000))),
+            Err(PortError::retryable("offline 2", Some(30_000))),
+            Err(PortError::retryable("offline 3", Some(30_000))),
+            Err(PortError::retryable("offline 4", Some(30_000))),
+            Ok(()),
+        ],
+    );
+    sync_port.rooms.script_pulls(
+        "ws_revoked",
+        revoked_room.clone(),
+        [
+            Err(PortError::retryable("before revoke", Some(30_000))),
+            Ok(()),
+        ],
+    );
+    sync_port.rooms.script_pulls(
+        "ws_removed",
+        removed_room.clone(),
+        [
+            Err(PortError::retryable("before remove", Some(30_000))),
+            Ok(()),
+        ],
+    );
+
+    let (coord, handle) = make_coordinator(
+        "https://127.0.0.1:1",
+        tmp.path(),
+        "synthetic",
+        &["ws_wake", "ws_revoked", "ws_removed"],
+        Arc::clone(&sync_port),
+    );
+    let make_snap = || TokenSnapshot {
+        token: SecretString::new("synthetic"),
+        gateway_base_url: "https://127.0.0.1:1".into(),
+        generation: 1,
+        exp_ms: u64::MAX,
+    };
+    let wake_link = coord.get_or_create_workspace_link("ws_wake", make_snap());
+    let revoked_link = coord.get_or_create_workspace_link("ws_revoked", make_snap());
+    let removed_link = coord.get_or_create_workspace_link("ws_removed", make_snap());
+
+    // 1. Live Meta room watch hanging on an existing watch stream.
+    let meta_cancel = wake_link.cancel.child_token();
+    coord.spawn_room_watch(
+        Arc::clone(&wake_link),
+        meta_cancel.clone(),
+        DataPlaneRoom::Meta,
+        None,
+    );
+    // 2. Observed session stuck in 30s bootstrap backoff.
+    let backoff_watcher = coord
+        .request_session_watcher(
+            Arc::clone(&wake_link),
+            "s-backoff".to_string(),
+            SessionWatcherDemand::RetainObserver,
+        )
+        .expect("backoff watcher");
+    // 3. Roost room watch hanging on an existing watch stream.
+    coord.roost.request_session_sync(
+        Arc::clone(&wake_link),
+        "s-roost-wake".to_string(),
+        RoostSessionDemand::RetainObserver,
+    );
+    // 4. Revoked & removed workspaces for permission boundary reverse checks.
+    let revoked_watcher = coord
+        .request_session_watcher(
+            Arc::clone(&revoked_link),
+            "s-revoked-wake".to_string(),
+            SessionWatcherDemand::RetainObserver,
+        )
+        .expect("revoked watcher");
+    let removed_watcher = coord
+        .request_session_watcher(
+            Arc::clone(&removed_link),
+            "s-removed-wake".to_string(),
+            SessionWatcherDemand::RetainObserver,
+        )
+        .expect("removed watcher");
+
+    sync_port
+        .rooms
+        .wait_for(|log| {
+            log.watched
+                .iter()
+                .any(|(w, r)| w == "ws_wake" && r == &DataPlaneRoom::Meta)
+                && log
+                    .watched
+                    .iter()
+                    .any(|(w, r)| w == "ws_wake" && r == &roost_room)
+                && log
+                    .pulled
+                    .iter()
+                    .any(|(w, r)| w == "ws_wake" && r == &backoff_room)
+                && log
+                    .pulled
+                    .iter()
+                    .any(|(w, r)| w == "ws_revoked" && r == &revoked_room)
+                && log
+                    .pulled
+                    .iter()
+                    .any(|(w, r)| w == "ws_removed" && r == &removed_room)
+        })
+        .await;
+
+    let count_watched = |ws: &str, room: &DataPlaneRoom| {
+        sync_port
+            .rooms
+            .log()
+            .watched
+            .iter()
+            .filter(|(w, r)| w == ws && r == room)
+            .count()
+    };
+    let count_pulls = |ws: &str, room: &DataPlaneRoom| {
+        sync_port
+            .rooms
+            .log()
+            .pulled
+            .iter()
+            .filter(|(w, r)| w == ws && r == room)
+            .count()
+    };
+
+    assert_eq!(count_watched("ws_wake", &DataPlaneRoom::Meta), 1);
+    assert_eq!(count_watched("ws_wake", &roost_room), 1);
+    assert_eq!(count_pulls("ws_wake", &backoff_room), 1);
+    assert_eq!(count_pulls("ws_revoked", &revoked_room), 1);
+    assert_eq!(count_pulls("ws_removed", &removed_room), 1);
+
+    // Revoke ws_revoked and remove ws_removed BEFORE reconnecting.
+    revoked_link.auth.revoke("device revoked");
+    coord.remove_workspace("ws_removed");
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+
+    // Trigger immediate reconnect: active Meta & Roost watches must break & re-watch immediately
+    // (within 50ms virtual time, NOT waiting for timeout), and sleeping 30s backoff must wake now!
+    assert!(
+        handle.reconnect_cloud_now(),
+        "reconnect_cloud_now must report active coordinator"
+    );
+    tokio::time::advance(Duration::from_millis(50)).await;
+    sync_port
+        .rooms
+        .wait_for(|log| {
+            log.watched
+                .iter()
+                .filter(|(w, r)| w == "ws_wake" && r == &DataPlaneRoom::Meta)
+                .count()
+                >= 2
+                && log
+                    .watched
+                    .iter()
+                    .filter(|(w, r)| w == "ws_wake" && r == &roost_room)
+                    .count()
+                    >= 2
+                && log
+                    .pulled
+                    .iter()
+                    .filter(|(w, r)| w == "ws_wake" && r == &backoff_room)
+                    .count()
+                    >= 2
+        })
+        .await;
+    assert!(
+        count_watched("ws_wake", &DataPlaneRoom::Meta) >= 2,
+        "Meta watch must break and reconnect immediately on reconnect_cloud_now, got {}",
+        count_watched("ws_wake", &DataPlaneRoom::Meta)
+    );
+    assert!(
+        count_watched("ws_wake", &roost_room) >= 2,
+        "Roost watch must break and reconnect immediately on reconnect_cloud_now, got {}",
+        count_watched("ws_wake", &roost_room)
+    );
+    assert_eq!(
+        count_pulls("ws_wake", &backoff_room),
+        2,
+        "sleeping 30s session bootstrap must wake immediately on reconnect_cloud_now"
+    );
+
+    // Drive remaining 3 transient failures with reconnect_cloud_now — total virtual time < 500ms.
+    for expected in 3..=5 {
+        assert!(handle.reconnect_cloud_now());
+        tokio::time::advance(Duration::from_millis(50)).await;
+        for _ in 0..15 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            count_pulls("ws_wake", &backoff_room),
+            expected,
+            "each reconnect_cloud_now must reset backoff and retry immediately"
+        );
+    }
+    assert!(
+        matches!(backoff_watcher.boot_signal.0.lock().as_ref(), Some(Ok(()))),
+        "observed session must reach Ok after reconnect-driven retries"
+    );
+
+    // Permission reverse checks: revoked & removed workspaces must NEVER reconnect!
+    assert!(revoked_watcher.cancel.is_cancelled());
+    assert!(removed_watcher.cancel.is_cancelled());
+    assert_eq!(
+        count_pulls("ws_revoked", &revoked_room),
+        1,
+        "revoked workspace must never reconnect on reconnect_cloud_now"
+    );
+    assert_eq!(
+        count_pulls("ws_removed", &removed_room),
+        1,
+        "removed workspace must never reconnect on reconnect_cloud_now"
+    );
+
+    // Account logout / auth_revoked reverse check: once logged out, reconnect_cloud_now must not
+    // reconnect any previously active workspace.
+    let meta_before_logout = count_watched("ws_wake", &DataPlaneRoom::Meta);
+    coord.auth_revoked.store(true, Ordering::SeqCst);
+    coord.handle_auth_revoked();
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    let _ = handle.reconnect_cloud_now();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    for _ in 0..15 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        count_watched("ws_wake", &DataPlaneRoom::Meta),
+        meta_before_logout,
+        "logged-out/auth_revoked coordinator must never reconnect workspaces"
+    );
+
+    wake_link.shutdown();
+    revoked_link.shutdown();
+    removed_link.shutdown();
+    wake_link.wait_closed().await;
+    revoked_link.wait_closed().await;
+    removed_link.wait_closed().await;
 }

@@ -100,8 +100,29 @@ impl CloudCoordinator {
             &[&self.ctx.machine_id, ws, &format!("{room:?}")],
         ));
         let mut slow_backoff = super::recovery::SlowRecoveryBackoff::new();
+        let mut reconnect_rx = link.subscribe_reconnect();
         loop {
-            let Err(err) = self.pull_room(link, room).await else {
+            if link.cancel.is_cancelled() || link.auth.is_revoked() {
+                return false;
+            }
+            let pull_res = tokio::select! {
+                biased;
+                () = link.cancel.cancelled() => return false,
+                changed = reconnect_rx.changed() => {
+                    if changed.is_err()
+                        || link.cancel.is_cancelled()
+                        || link.auth.is_revoked()
+                        || self.check_remote_pulls_allowed(ws).is_err()
+                    {
+                        return false;
+                    }
+                    backoff.reset();
+                    slow_backoff.reset();
+                    continue;
+                }
+                res = self.pull_room(link, room) => res,
+            };
+            let Err(err) = pull_res else {
                 return true;
             };
             let keys_not_ready = err.kind == PortErrorKind::CapabilityUnavailable
@@ -122,7 +143,22 @@ impl CloudCoordinator {
                 error = %err,
                 "first pull failed; retrying"
             );
-            tokio::time::sleep(delay).await;
+            tokio::select! {
+                biased;
+                () = link.cancel.cancelled() => return false,
+                changed = reconnect_rx.changed() => {
+                    if changed.is_err()
+                        || link.cancel.is_cancelled()
+                        || link.auth.is_revoked()
+                        || self.check_remote_pulls_allowed(ws).is_err()
+                    {
+                        return false;
+                    }
+                    backoff.reset();
+                    slow_backoff.reset();
+                }
+                () = tokio::time::sleep(delay) => {}
+            }
         }
     }
 
@@ -179,33 +215,85 @@ impl CloudCoordinator {
             0x454E_4749_4E45_5359,
             &[&self.ctx.machine_id, &ws.0, &format!("{room:?}")],
         ));
+        let mut reconnect_rx = link.subscribe_reconnect();
         loop {
-            if link.auth.is_revoked() || self.check_remote_pulls_allowed(&ws.0).is_err() {
+            if link.cancel.is_cancelled()
+                || link.auth.is_revoked()
+                || self.check_remote_pulls_allowed(&ws.0).is_err()
+            {
                 return;
             }
             let started = self.ctx.clock.now_monotonic_ms().as_u64();
-            let ended = match self.confirm_synced(link, &ws, room, &sync_guard).await {
-                Ok(()) => self.follow_room(link, room).await,
-                Err(err) => Err(err),
+            let forced_reconnect = tokio::select! {
+                biased;
+                changed = reconnect_rx.changed() => {
+                    if changed.is_err()
+                        || link.cancel.is_cancelled()
+                        || link.auth.is_revoked()
+                        || self.check_remote_pulls_allowed(&ws.0).is_err()
+                    {
+                        return;
+                    }
+                    true
+                }
+                ended = async {
+                    match self.confirm_synced(link, &ws, room, &sync_guard).await {
+                        Ok(()) => self.follow_room(link, room).await,
+                        Err(err) => Err(err),
+                    }
+                } => {
+                    let retry_after = ended.as_ref().err().and_then(|err| err.retry_after_ms());
+                    if let Some(guard) = sync_guard.as_mut()
+                        && let Some(expected) = guard.gen_token
+                    {
+                        let Some(next) = self.advance_remote_room_sync_generation(
+                            link,
+                            stream_cancel,
+                            &ws.0,
+                            room,
+                            expected,
+                        ) else {
+                            return;
+                        };
+                        guard.set(next);
+                    }
+                    let now = self.ctx.clock.now_monotonic_ms().as_u64();
+                    let established = ended.is_ok().then_some(started);
+                    let delay = backoff.on_connection_closed(established, now, retry_after);
+                    tokio::select! {
+                        biased;
+                        changed = reconnect_rx.changed() => {
+                            if changed.is_err()
+                                || link.cancel.is_cancelled()
+                                || link.auth.is_revoked()
+                                || self.check_remote_pulls_allowed(&ws.0).is_err()
+                            {
+                                return;
+                            }
+                            backoff.reset();
+                        }
+                        () = tokio::time::sleep(delay) => {}
+                    }
+                    false
+                }
             };
-            let retry_after = ended.as_ref().err().and_then(|err| err.retry_after_ms());
-            if let Some(guard) = sync_guard.as_mut()
-                && let Some(expected) = guard.gen_token
-            {
-                let Some(next) = self.advance_remote_room_sync_generation(
-                    link,
-                    stream_cancel,
-                    &ws.0,
-                    room,
-                    expected,
-                ) else {
-                    return;
-                };
-                guard.set(next);
+            if forced_reconnect {
+                if let Some(guard) = sync_guard.as_mut()
+                    && let Some(expected) = guard.gen_token
+                {
+                    let Some(next) = self.advance_remote_room_sync_generation(
+                        link,
+                        stream_cancel,
+                        &ws.0,
+                        room,
+                        expected,
+                    ) else {
+                        return;
+                    };
+                    guard.set(next);
+                }
+                backoff.reset();
             }
-            let now = self.ctx.clock.now_monotonic_ms().as_u64();
-            let established = ended.is_ok().then_some(started);
-            tokio::time::sleep(backoff.on_connection_closed(established, now, retry_after)).await;
         }
     }
 

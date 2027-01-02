@@ -1250,10 +1250,19 @@ impl CloudCoordinator {
             let mut logins=super::provider::Logins::default();
             let mut receiver=Receiver::default();
             owner.spawn_setup_worker(&link,Arc::clone(&receiver.wake));
+            let mut reconnect_rx = link.subscribe_reconnect();
             let mut delay = 1;
             loop {
                 tokio::select! {
+                    biased;
                     _=link.cancel.cancelled()=>return,
+                    changed = reconnect_rx.changed() => {
+                        if changed.is_err() || link.cancel.is_cancelled() || link.auth.is_revoked() {
+                            return;
+                        }
+                        delay = 1;
+                        continue;
+                    }
                     result=owner.agent_poll(&link,&probes,&mut logins,&mut receiver)=>{
                         match result {
                             AgentPollOutcome::Ok => { delay = 1; continue; }
@@ -1272,10 +1281,18 @@ impl CloudCoordinator {
                                 }
                                 lody_telemetry::tracing::warn!(op="agent_config.listen","Agent configuration channel unavailable");
                                 tokio::select!{
+                                    biased;
                                     _=link.cancel.cancelled()=>return,
-                                    _=tokio::time::sleep(Duration::from_secs(delay))=>{}
+                                    changed = reconnect_rx.changed() => {
+                                        if changed.is_err() || link.cancel.is_cancelled() || link.auth.is_revoked() {
+                                            return;
+                                        }
+                                        delay = 1;
+                                    }
+                                    _=tokio::time::sleep(Duration::from_secs(delay))=>{
+                                        delay=(delay*2).min(30);
+                                    }
                                 }
-                                delay=(delay*2).min(30);
                             }
                         }
                     }

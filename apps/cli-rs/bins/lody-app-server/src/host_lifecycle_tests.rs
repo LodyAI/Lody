@@ -330,3 +330,162 @@ async fn real_pause_resume_requires_both_stores_and_continuous_local_authority()
     server.shutdown_storage().await;
     assert_eq!(hub.storage_lifecycle_state(), StorageLifecycleState::Closed);
 }
+
+#[tokio::test]
+async fn item57_resume_and_network_online_invoke_same_cloud_reconnect_hook_and_respect_boundaries()
+{
+    use lody_app::ApplicationService;
+    use lody_ports::{DataPlanePushSink, DataPlaneRoom, RemoteSyncHandle};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingRemoteSync {
+        reconnects: AtomicUsize,
+    }
+    impl DataPlanePushSink for CountingRemoteSync {
+        fn notify_room_updated(&self, _workspace_id: &str, _room: DataPlaneRoom) {}
+        fn push_session_presence(
+            &self,
+            _workspace_id: &str,
+            _session_id: &str,
+            _status: Option<Value>,
+        ) {
+        }
+    }
+    impl RemoteSyncHandle for CountingRemoteSync {
+        fn shutdown(&self) {}
+        fn reconnect_cloud_now(&self) -> bool {
+            self.reconnects.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let server = server(&tmp).await;
+    let mut host = Peer::host(&server, "host-item57").await;
+
+    // 1. With agent subsystem disabled, going online must NOT start the offline agent subsystem.
+    assert!(!server.agent_subsystem.is_enabled());
+    let online_while_disabled = host
+        .call(
+            "runtime/networkChanged",
+            json!({"version": 1, "online": true}),
+        )
+        .await;
+    assert_eq!(online_while_disabled["result"]["accepted"], true);
+    assert!(
+        !server.agent_subsystem.is_enabled(),
+        "networkChanged(online=true) must never enable an offline agent subsystem"
+    );
+
+    // 2. Start the client daemon and agent subsystem, then attach a recording RemoteSyncHandle
+    // to verify all three paths (networkChanged->online, runtime/resume, and OS wake) trigger the
+    // same reconnect hook.
+    let daemon = host.rpc("daemon/start", json!({})).await;
+    assert!(
+        daemon.get("error").is_none(),
+        "daemon/start should succeed: {daemon}"
+    );
+    let started = host.call("agent/start", json!({"seq": 1})).await;
+    assert!(
+        started.get("error").is_none(),
+        "agent/start should succeed: {started}"
+    );
+    let runtime = server
+        .agent_subsystem
+        .active_runtime()
+        .expect("active daemon runtime");
+    let sync_handle = Arc::new(CountingRemoteSync {
+        reconnects: AtomicUsize::new(0),
+    });
+    ApplicationService::set_remote_sync_handle(
+        runtime.as_ref(),
+        Arc::clone(&sync_handle) as Arc<dyn RemoteSyncHandle>,
+    );
+
+    // Offline transition must NOT trigger reconnect.
+    let offline = host
+        .call(
+            "runtime/networkChanged",
+            json!({"version": 2, "online": false}),
+        )
+        .await;
+    assert_eq!(offline["result"]["accepted"], true);
+    assert_eq!(
+        sync_handle.reconnects.load(Ordering::SeqCst),
+        0,
+        "going offline must not trigger cloud reconnect"
+    );
+
+    // Transitioning back online MUST trigger the cloud reconnect hook.
+    let back_online = host
+        .call(
+            "runtime/networkChanged",
+            json!({"version": 3, "online": true}),
+        )
+        .await;
+    assert_eq!(back_online["result"]["accepted"], true);
+    assert_eq!(
+        sync_handle.reconnects.load(Ordering::SeqCst),
+        1,
+        "networkChanged transitioning to online must trigger cloud reconnect"
+    );
+
+    // Redundant online hint (already online) must not churn live connections.
+    let redundant_online = host
+        .call(
+            "runtime/networkChanged",
+            json!({"version": 4, "online": true}),
+        )
+        .await;
+    assert_eq!(redundant_online["result"]["accepted"], true);
+    assert_eq!(
+        sync_handle.reconnects.load(Ordering::SeqCst),
+        1,
+        "redundant online hint must not needlessly drop healthy connections"
+    );
+
+    // runtime/resume (even when alreadyRunning after OS wake) MUST trigger the same hook.
+    let resume = host.call("runtime/resume", json!({"seq": 1})).await;
+    assert_eq!(resume["result"]["alreadyRunning"], true);
+    assert_eq!(
+        sync_handle.reconnects.load(Ordering::SeqCst),
+        2,
+        "runtime/resume must trigger cloud reconnect"
+    );
+
+    // Permission reverse check: UiClient and stale epoch cannot trigger reconnect.
+    let (ui_token, _) = server.tokens.mint_ui_token(
+        server.ports.ids.as_ref(),
+        server.ports.clock.as_ref(),
+        None,
+        None,
+    );
+    let mut ui = Peer::open(&server, "ui-unauth", ClientRole::UiClient, &ui_token, true).await;
+    let denied_net = ui
+        .rpc(
+            "runtime/networkChanged",
+            host.params(
+                "runtime/networkChanged",
+                json!({"version": 5, "online": true}),
+            ),
+        )
+        .await;
+    assert_eq!(denied_net["error"]["code"], error_codes::FORBIDDEN);
+    let denied_resume = ui
+        .rpc(
+            "runtime/resume",
+            host.params("runtime/resume", json!({"seq": 2})),
+        )
+        .await;
+    assert_eq!(denied_resume["error"]["code"], error_codes::FORBIDDEN);
+    assert_eq!(
+        sync_handle.reconnects.load(Ordering::SeqCst),
+        2,
+        "unauthorized peers must never trigger reconnect"
+    );
+
+    drop(ui);
+    drop(host);
+    server.agent_subsystem.shutdown().await;
+    server.shutdown_storage().await;
+}

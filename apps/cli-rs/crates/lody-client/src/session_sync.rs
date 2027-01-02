@@ -353,6 +353,39 @@ impl WorkspaceSessionCoordinator {
         }
     }
 
+    /// Resets per-session recovery backoff and schedules immediate catch-up for active
+    /// non-halted, non-refused cloud sessions after sleep/wake or network recovery.
+    pub(crate) fn reconnect_workspace(self: &Arc<Self>) {
+        if !self.remote_configured.load(Ordering::Acquire) || self.is_workspace_receive_halted() {
+            return;
+        }
+        let to_recover: Vec<SessionId> = {
+            let mut store = self.store.lock();
+            if store.workspace_e2ee_halt.is_some() {
+                return;
+            }
+            let mut ready = Vec::new();
+            for (sid, st) in &mut store.sessions {
+                if st.e2ee_halted || st.roost_sync_state.phase == "refused" {
+                    continue;
+                }
+                st.recovery_backoff_step = 0;
+                if st.roost_sync_state.phase == "retrying" || !st.synced {
+                    ready.push(sid.clone());
+                }
+            }
+            ready
+        };
+        if to_recover.is_empty() {
+            return;
+        }
+        self.clear_session_refresh_waiters();
+        let cancel = self.current_namespace_cancel();
+        for sid in to_recover {
+            self.spawn_recovery_task(sid, Duration::ZERO, cancel.clone());
+        }
+    }
+
     pub(crate) fn schedule_pending_dispatch_retry(self: &Arc<Self>, sid: &SessionId) {
         if !self.remote_configured.load(Ordering::Acquire) {
             return;

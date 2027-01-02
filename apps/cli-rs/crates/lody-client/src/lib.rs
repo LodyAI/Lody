@@ -42,6 +42,7 @@ pub(crate) mod roost_index_client;
 mod roost_turns;
 mod rpc;
 pub mod runtime;
+mod runtime_reconnect;
 mod runtime_rpc_method;
 mod session_sync;
 mod session_sync_recovery;

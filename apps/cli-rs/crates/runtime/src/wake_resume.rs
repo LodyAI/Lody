@@ -1,7 +1,7 @@
-use crate::DaemonRuntime;
 use crate::tonbo_hold::TonboHoldManager;
 use crate::workspace::FleetWorkspaceTable;
-use lody_ports::ClockPort;
+use crate::{CloudReconnectHook, DaemonRuntime};
+use lody_ports::{ClockPort, RemoteSyncHandle};
 use parking_lot::RwLock;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -80,16 +80,36 @@ pub(crate) fn read_tonbo_wake_generation(marker_path: &Path) -> Option<u64> {
     val.get("wake_gen").and_then(serde_json::Value::as_u64)
 }
 
-pub(crate) fn trigger_wake_reconnect(
+pub(crate) fn trigger_daemon_cloud_reconnect(
     workspaces: &Arc<RwLock<FleetWorkspaceTable>>,
     tonbo_hold: &Arc<TonboHoldManager>,
+    remote_sync_handle: &Arc<RwLock<Option<Arc<dyn RemoteSyncHandle>>>>,
 ) {
-    lody_telemetry::tracing::info!("system wake/resume detected; waking workspace supervisors");
+    let reconnected = remote_sync_handle
+        .read()
+        .clone()
+        .is_some_and(|handle| handle.reconnect_cloud_now());
+    lody_telemetry::tracing::info!(
+        reconnected,
+        "system wake/resume detected; waking workspace supervisors and cloud sync"
+    );
     let wakes = workspaces.read().supervisor_wakes();
     for wake in wakes {
         wake.notify_one();
     }
     tonbo_hold.mark_activity("system-wake");
+}
+
+pub(crate) fn trigger_wake_reconnect(
+    workspaces: &Arc<RwLock<FleetWorkspaceTable>>,
+    tonbo_hold: &Arc<TonboHoldManager>,
+    remote_sync_handle: &Arc<RwLock<Option<Arc<dyn RemoteSyncHandle>>>>,
+    cloud_reconnect_hook: &Arc<RwLock<Option<CloudReconnectHook>>>,
+) {
+    trigger_daemon_cloud_reconnect(workspaces, tonbo_hold, remote_sync_handle);
+    if let Some(hook) = cloud_reconnect_hook.read().clone() {
+        hook();
+    }
 }
 
 impl DaemonRuntime {
@@ -117,6 +137,8 @@ impl DaemonRuntime {
         }
         let workspaces = Arc::clone(&self.workspaces);
         let tonbo_hold = Arc::clone(&self.tonbo_hold);
+        let remote_sync_handle = Arc::clone(&self.remote_sync_handle);
+        let cloud_reconnect_hook = Arc::clone(&self.cloud_reconnect_hook);
         let cancel = self.root_cancel.clone();
         let clock: Arc<dyn ClockPort> = Arc::clone(&self.deps.clock);
         let watch_tonbo = cfg!(target_os = "linux") && lody_env::is_managed_cloud_host();
@@ -129,6 +151,8 @@ impl DaemonRuntime {
         let make_loop = move |cancel: tokio_util::sync::CancellationToken| {
             let workspaces = Arc::clone(&workspaces);
             let tonbo_hold = Arc::clone(&tonbo_hold);
+            let remote_sync_handle = Arc::clone(&remote_sync_handle);
+            let cloud_reconnect_hook = Arc::clone(&cloud_reconnect_hook);
             let clock = Arc::clone(&clock);
             async move {
                 let mut sleep_detector = SleepWakeDetector::new(DEFAULT_SLEEP_JUMP_THRESHOLD_MS);
@@ -152,7 +176,12 @@ impl DaemonRuntime {
                                 woke = true;
                             }
                             if woke {
-                                trigger_wake_reconnect(&workspaces, &tonbo_hold);
+                                trigger_wake_reconnect(
+                                    &workspaces,
+                                    &tonbo_hold,
+                                    &remote_sync_handle,
+                                    &cloud_reconnect_hook,
+                                );
                             }
                         }
                     }

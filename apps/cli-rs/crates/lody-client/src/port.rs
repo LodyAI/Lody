@@ -320,4 +320,8 @@ pub trait LodyClientPort: Send + Sync {
     fn e2ee_engine(&self) -> Option<&dyn ClientE2eeEngine> {
         None
     }
+
+    /// Triggers an immediate cloud reconnect and resets recovery backoffs for active
+    /// authorized workspaces after sleep/wake or network recovery.
+    fn reconnect_cloud_now(&self) {}
 }

@@ -874,6 +874,27 @@ impl CloudCoordinator {
         true
     }
 
+    pub(super) fn reconnect_cloud_now_internal(&self) -> bool {
+        if !self.trigger_cloud_recheck_internal() {
+            return false;
+        }
+        if self.auth_revoked.load(Ordering::SeqCst) {
+            return true;
+        }
+        let links: Vec<std::sync::Arc<crate::cloud_link::WorkspaceCloudLink>> =
+            self.workspace_links.lock().values().cloned().collect();
+        for link in links {
+            if link.cancel.is_cancelled() || link.auth.is_revoked() {
+                continue;
+            }
+            if self.check_remote_pulls_allowed(&link.workspace_id).is_err() {
+                continue;
+            }
+            link.notify_reconnect();
+        }
+        true
+    }
+
     pub(super) fn spawn_missing_workspace_bootstraps(self: &std::sync::Arc<Self>) {
         if self.auth_revoked.load(Ordering::SeqCst) || self.root_cancel.is_cancelled() {
             return;

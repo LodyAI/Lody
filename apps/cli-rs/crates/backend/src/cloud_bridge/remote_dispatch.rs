@@ -373,6 +373,18 @@ impl RemoteSyncHandle for super::CloudSyncHandle {
         true
     }
 
+    fn reconnect_cloud_now(&self) -> bool {
+        if !self.coordinator.reconnect_cloud_now_internal() {
+            return false;
+        }
+        let coord = Arc::clone(&self.coordinator);
+        let _enter = self.rt.enter();
+        lody_task_scope::spawn_named("backend.reconnect_cloud_bootstraps", async move {
+            coord.spawn_missing_workspace_bootstraps();
+        });
+        true
+    }
+
     fn machine_presence(&self, workspace_id: &str, machine_id: &str) -> RemoteMachinePresence {
         self.coordinator
             .read_machine_presence(workspace_id, machine_id)
