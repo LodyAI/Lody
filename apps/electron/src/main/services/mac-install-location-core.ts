@@ -22,9 +22,7 @@ export interface OfferMoveToApplicationsOptions {
   whenReady: () => Promise<void>
   prepareLanguage: () => Promise<void>
   translate: (key: string, vars?: Record<string, string | number>) => string
-  showMessageBox: (
-    options: InstallLocationMessageBoxOptions
-  ) => Promise<{ response: number }>
+  showMessageBox: (options: InstallLocationMessageBoxOptions) => Promise<{ response: number }>
   showMessageBoxSync: (options: InstallLocationMessageBoxOptions) => number
   moveToApplicationsFolder: (options: {
     conflictHandler: (conflictType: string) => boolean
@@ -83,10 +81,7 @@ export async function offerMoveToApplications(
       appName: productName,
       path: bundlePath
     }),
-    buttons: [
-      t('desktop.installLocation.move.confirm'),
-      t('desktop.installLocation.move.later')
-    ],
+    buttons: [t('desktop.installLocation.move.confirm'), t('desktop.installLocation.move.later')],
     defaultId: 0,
     cancelId: 1
   })

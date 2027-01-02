@@ -64,10 +64,22 @@ test('applicationBundlePath resolves only packaged macOS app executables', () =>
 
 test('isInApplicationsDirectory accepts only system and user Applications', () => {
   assert.equal(isInApplicationsDirectory('/Applications/Lody.app', '/Users/tester'), true)
-  assert.equal(isInApplicationsDirectory('/Users/tester/Applications/Lody Nightly.app', '/Users/tester'), true)
-  assert.equal(isInApplicationsDirectory('/Volumes/Lody 0.127.0-arm64/Lody.app', '/Users/tester'), false)
-  assert.equal(isInApplicationsDirectory('/Users/tester/Downloads/Lody.app', '/Users/tester'), false)
-  assert.equal(isInApplicationsDirectory('/Volumes/MyDisk/Applications/Lody.app', '/Users/tester'), false)
+  assert.equal(
+    isInApplicationsDirectory('/Users/tester/Applications/Lody Nightly.app', '/Users/tester'),
+    true
+  )
+  assert.equal(
+    isInApplicationsDirectory('/Volumes/Lody 0.127.0-arm64/Lody.app', '/Users/tester'),
+    false
+  )
+  assert.equal(
+    isInApplicationsDirectory('/Users/tester/Downloads/Lody.app', '/Users/tester'),
+    false
+  )
+  assert.equal(
+    isInApplicationsDirectory('/Volumes/MyDisk/Applications/Lody.app', '/Users/tester'),
+    false
+  )
 })
 
 test('skips the prompt when relocation does not apply', async () => {
@@ -77,7 +89,10 @@ test('skips the prompt when relocation does not apply', async () => {
     { e2e: true },
     { executablePath: '/usr/local/bin/node' },
     { executablePath: '/Applications/Lody.app/Contents/MacOS/Lody' },
-    { homeDir: '/Users/tester', executablePath: '/Users/tester/Applications/Lody.app/Contents/MacOS/Lody' }
+    {
+      homeDir: '/Users/tester',
+      executablePath: '/Users/tester/Applications/Lody.app/Contents/MacOS/Lody'
+    }
   ]
   for (const overrides of cases) {
     const { options, state } = fixture(overrides)
@@ -102,10 +117,7 @@ test('offers the move with the current bundle path and continues when deferred',
   assert.equal(state.moveCalls, 0)
   assert.equal(state.messageBoxes.length, 1)
   const box = state.messageBoxes[0]
-  assert.equal(
-    box.message,
-    'desktop.installLocation.move.message:{"appName":"Lody"}'
-  )
+  assert.equal(box.message, 'desktop.installLocation.move.message:{"appName":"Lody"}')
   assert.deepEqual(box.buttons, [
     'desktop.installLocation.move.confirm',
     'desktop.installLocation.move.later'
