@@ -179,10 +179,10 @@ pub fn select_due_targets_fairly(
             if selected.len() >= max_batch {
                 break;
             }
-            let idx = cursor_per_lane.get_mut(lane).expect("lane cursor");
-            if *idx < queue.len() {
-                selected.push(queue[*idx].1.to_string());
-                *idx += 1;
+            let idx = cursor_per_lane.entry(lane).or_insert(0);
+            if let Some(entry) = queue.get(*idx) {
+                selected.push(entry.1.to_string());
+                *idx = idx.saturating_add(1);
                 progressed = true;
             }
         }

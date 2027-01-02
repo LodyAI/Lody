@@ -793,7 +793,7 @@ async fn build_index_batch_changes(
     let mut unique_turn_ids = Vec::new();
     let mut seen_turn_ids = HashSet::new();
     for item in events {
-        let change = &item["change"];
+        let change = item.get("change").unwrap_or(&serde_json::Value::Null);
         match change.get("kind").and_then(Value::as_str) {
             Some("changed") => {
                 let Some(tid) = change

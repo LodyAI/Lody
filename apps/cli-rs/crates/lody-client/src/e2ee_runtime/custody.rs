@@ -119,10 +119,14 @@ impl E2eeBackend for LocalOnlyOfflineBackend {
         }
         let max_take = if limit == 0 { 128 } else { limit as usize };
         let end = records.len().min(start.saturating_add(max_take));
-        let events = (start..end)
-            .map(|idx| LedgerEventRecord {
-                seq: (idx + 1) as u64,
-                signed_event_cbor: records[idx].clone(),
+        let events = records
+            .get(start..end)
+            .unwrap_or(&[])
+            .iter()
+            .enumerate()
+            .map(|(off, rec)| LedgerEventRecord {
+                seq: start.saturating_add(off).saturating_add(1) as u64,
+                signed_event_cbor: rec.clone(),
             })
             .collect();
         Ok(LedgerPage {
@@ -952,7 +956,8 @@ pub(super) async fn deliver_machine_epoch_key(
     // Each sealing differs, and the mailbox refuses a different one under a used id,
     // so admitting again after a lost reply needs an id of its own.
     id_hasher.update(frame_hex.as_bytes());
-    let mailbox_id = hex::encode(&id_hasher.finalize()[..16]);
+    let id_digest = id_hasher.finalize();
+    let mailbox_id = hex::encode(id_digest.get(..16).unwrap_or(id_digest.as_slice()));
     let receipt = cloud
         .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMailboxPut {
             workspace_id: workspace_id.0.clone(),
@@ -962,7 +967,7 @@ pub(super) async fn deliver_machine_epoch_key(
             include_receipt: true,
         })
         .await?;
-    if receipt["frameHex"] != frame_hex {
+    if receipt.get("frameHex").unwrap_or(&serde_json::Value::Null) != &frame_hex {
         return Err(receipt_err());
     }
     Ok(())

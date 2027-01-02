@@ -243,21 +243,29 @@ fn map_queue_enqueue_rpc_error(input_id: &str, err: PortError) -> PortResult<Sen
 }
 
 fn parse_queue_enqueue_reply(sid: &str, input_id: &str, reply: &Value) -> SendTurnResult {
-    let envelope_ok = reply["type"] == "session/queue-operation_response"
-        && reply["sessionId"] == sid
-        && reply["receipt"].is_object();
+    let envelope_ok = reply.get("type").unwrap_or(&serde_json::Value::Null)
+        == "session/queue-operation_response"
+        && reply.get("sessionId").unwrap_or(&serde_json::Value::Null) == sid
+        && reply
+            .get("receipt")
+            .is_some_and(serde_json::Value::is_object);
     if envelope_ok {
-        let receipt = &reply["receipt"];
-        if receipt["state"] == "accepted" {
+        let receipt = reply.get("receipt").unwrap_or(&serde_json::Value::Null);
+        if receipt.get("state").unwrap_or(&serde_json::Value::Null) == "accepted" {
             return SendTurnResult::Queued {
                 id: input_id.to_owned(),
-                revision_id: receipt["revisionId"].as_str().map(ToOwned::to_owned),
+                revision_id: receipt
+                    .get("revisionId")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned),
             };
         }
-        if receipt["state"] == "rejected" {
+        if receipt.get("state").unwrap_or(&serde_json::Value::Null) == "rejected" {
             return SendTurnResult::NotSent {
                 id: Some(input_id.to_owned()),
-                reason: receipt["outcome"]
+                reason: receipt
+                    .get("outcome")
+                    .unwrap_or(&serde_json::Value::Null)
                     .as_str()
                     .unwrap_or("queue_rejected")
                     .to_owned(),
@@ -828,9 +836,10 @@ impl DesktopWindow {
                 .await;
         match result {
             Ok(reply) => {
-                let confirmed = reply["type"] == "session/cancel_response"
-                    && reply["sessionId"] == sid.0
-                    && reply["success"] == true;
+                let confirmed = reply.get("type").unwrap_or(&serde_json::Value::Null)
+                    == "session/cancel_response"
+                    && reply.get("sessionId").unwrap_or(&serde_json::Value::Null) == &sid.0
+                    && reply.get("success").unwrap_or(&serde_json::Value::Null) == true;
                 if confirmed {
                     self.pause_plaintext_cloud_mq_after_stop(ws, sid, user)
                         .await;
@@ -1079,7 +1088,7 @@ impl DesktopWindow {
                 else {
                     return Ok(false);
                 };
-                let Some(active_id) = row_key(&mq[active_pos]) else {
+                let Some(active_id) = mq.get(active_pos).and_then(row_key) else {
                     return Ok(false);
                 };
                 ordered.retain(|id| id != &active_id);
@@ -1144,9 +1153,16 @@ impl DesktopWindow {
                             err
                         }
                     })?;
-                    let cancelled = cancel_reply["type"] == "session/cancel_response"
-                        && cancel_reply["sessionId"] == sid.0
-                        && cancel_reply["success"] == true;
+                    let cancelled = cancel_reply.get("type").unwrap_or(&serde_json::Value::Null)
+                        == "session/cancel_response"
+                        && cancel_reply
+                            .get("sessionId")
+                            .unwrap_or(&serde_json::Value::Null)
+                            == &sid.0
+                        && cancel_reply
+                            .get("success")
+                            .unwrap_or(&serde_json::Value::Null)
+                            == true;
                     if !cancelled {
                         return Ok(false);
                     }

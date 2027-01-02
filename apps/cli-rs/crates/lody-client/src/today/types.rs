@@ -42,13 +42,13 @@ impl TodayDate {
         if value.len() != TODAY_DATE_LENGTH || !value.is_ascii() {
             return None;
         }
-        let bytes = value.as_bytes();
-        if bytes[4] != b'-' || bytes[7] != b'-' {
+        let bytes: [u8; TODAY_DATE_LENGTH] = value.as_bytes().try_into().ok()?;
+        let [y0, y1, y2, y3, b'-', m0, m1, b'-', d0, d1] = bytes else {
             return None;
-        }
-        if !bytes[..4].iter().all(u8::is_ascii_digit)
-            || !bytes[5..7].iter().all(u8::is_ascii_digit)
-            || !bytes[8..10].iter().all(u8::is_ascii_digit)
+        };
+        if ![y0, y1, y2, y3, m0, m1, d0, d1]
+            .iter()
+            .all(u8::is_ascii_digit)
         {
             return None;
         }

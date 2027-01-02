@@ -198,7 +198,12 @@ pub(crate) fn validate_destination_target(
             ScheduleDestination::ExistingSession { .. } => {
                 Ok(DestinationTargetCheck::Unavailable("SESSION_UNAVAILABLE"))
             }
-            ScheduleDestination::NewSession => unreachable!(),
+            ScheduleDestination::NewSession => {
+                lody_telemetry::tracing::error!(
+                    "unexpected NewSession destination during target check"
+                );
+                Ok(DestinationTargetCheck::Unavailable("SESSION_UNAVAILABLE"))
+            }
         };
     };
 

@@ -570,10 +570,12 @@ async fn commit_inner(
                 ],
             )
             .await?;
-            parent_id_for_check =
-                slot_or_legacy_field(&probe_parent[0], &probe_parent[1], "parentSessionId")
-                    .and_then(|v| v.as_str().map(str::trim).map(ToOwned::to_owned))
-                    .filter(|s| !s.is_empty());
+            let (Some(p0), Some(p1)) = (probe_parent.first(), probe_parent.get(1)) else {
+                return Ok(not_committed("missing parent meta selector slots"));
+            };
+            parent_id_for_check = slot_or_legacy_field(p0, p1, "parentSessionId")
+                .and_then(|v| v.as_str().map(str::trim).map(ToOwned::to_owned))
+                .filter(|s| !s.is_empty());
 
             for field in ["userId", "parentSessionId", "machineId", "project"] {
                 loop_selectors.push(FlockReadSelector::Key {
@@ -614,7 +616,10 @@ async fn commit_inner(
             Err(err) => return Ok(not_committed(&err.to_string())),
         };
 
-        let ops = command.ops_for(&results[..base_selector_len])?;
+        let Some(base_results) = results.get(..base_selector_len) else {
+            return Ok(not_committed("missing meta selector base results"));
+        };
+        let ops = command.ops_for(base_results)?;
         if ops.is_empty() {
             let revision = shared.as_ref().map_or(0, |s| s.current_revision());
             return Ok(json!({ "outcome": "committed", "revision": revision }));
@@ -625,43 +630,38 @@ async fn commit_inner(
                 .strip_prefix("session-")
                 .unwrap_or(doc_id.as_str())
                 .to_owned();
-            let legacy_slot = &results[base_selector_len + 4];
-            let actual_parent = slot_or_legacy_field(
-                &results[base_selector_len + 1],
-                legacy_slot,
-                "parentSessionId",
-            )
-            .and_then(|v| v.as_str().map(str::trim).map(ToOwned::to_owned))
-            .filter(|s| !s.is_empty());
+            let slot_at = |offset: usize| results.get(base_selector_len.saturating_add(offset));
+            let (Some(s0), Some(s1), Some(s2), Some(s3), Some(legacy_slot)) =
+                (slot_at(0), slot_at(1), slot_at(2), slot_at(3), slot_at(4))
+            else {
+                return Ok(not_committed("missing gated meta selector slots"));
+            };
+            let actual_parent = slot_or_legacy_field(s1, legacy_slot, "parentSessionId")
+                .and_then(|v| v.as_str().map(str::trim).map(ToOwned::to_owned))
+                .filter(|s| !s.is_empty());
             if actual_parent != parent_id_for_check {
                 continue;
             }
             let record = crate::rpc::session_delete::session_record_from_slots(
                 session_id,
-                slot_or_legacy_field(&results[base_selector_len], legacy_slot, "userId"),
-                slot_or_legacy_field(
-                    &results[base_selector_len + 1],
-                    legacy_slot,
-                    "parentSessionId",
-                ),
-                slot_or_legacy_field(&results[base_selector_len + 2], legacy_slot, "machineId"),
-                slot_or_legacy_field(&results[base_selector_len + 3], legacy_slot, "project"),
+                slot_or_legacy_field(s0, legacy_slot, "userId"),
+                slot_or_legacy_field(s1, legacy_slot, "parentSessionId"),
+                slot_or_legacy_field(s2, legacy_slot, "machineId"),
+                slot_or_legacy_field(s3, legacy_slot, "project"),
             );
             let mut parents_by_id = HashMap::new();
             if let Some(ref pid) = parent_id_for_check
-                && crate::rpc::session_delete::live_slot_json(&results[base_selector_len + 5])
+                && slot_at(5)
+                    .and_then(|rows| crate::rpc::session_delete::live_slot_json(rows))
                     .and_then(|v| v.as_bool())
                     == Some(true)
+                && let (Some(p_user), Some(p_legacy)) = (slot_at(6), slot_at(7))
             {
                 parents_by_id.insert(
                     pid.clone(),
                     crate::rpc::session_delete::session_record_from_slots(
                         pid.clone(),
-                        slot_or_legacy_field(
-                            &results[base_selector_len + 6],
-                            &results[base_selector_len + 7],
-                            "userId",
-                        ),
+                        slot_or_legacy_field(p_user, p_legacy, "userId"),
                         None,
                         None,
                         None,

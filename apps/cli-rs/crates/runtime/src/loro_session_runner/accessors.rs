@@ -1689,7 +1689,20 @@ impl LoroSessionRunner {
                 }
             }
             let _cleanup = TaskCleanup { tasks, task_id };
-            fut.await;
+            if let Err(payload) =
+                futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(fut)).await
+            {
+                let reason = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("non-string panic payload");
+                lody_telemetry::tracing::error!(
+                    task_id,
+                    reason,
+                    "tracked runtime background task panicked"
+                );
+            }
         });
         map.insert(task_id, join);
     }

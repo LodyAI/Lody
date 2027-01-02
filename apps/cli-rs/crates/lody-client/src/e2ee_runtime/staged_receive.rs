@@ -146,8 +146,9 @@ impl LoroE2eeRuntimeEngine {
             }
         }
         let envelope_cbor = mine?;
+        let digest = Sha256::digest(&envelope_cbor);
         Some(EnvelopeRecord {
-            id: hex::encode(&Sha256::digest(&envelope_cbor)[..16]),
+            id: hex::encode(digest.get(..16)?),
             epoch: snap.epoch,
             envelope_cbor,
         })

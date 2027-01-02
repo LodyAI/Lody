@@ -33,10 +33,17 @@ use lody_app_protocol::{
     RequestId, RunnerInvocationScope, ServerHandshakeInfo, ServerShutdownParams, WireFrameKind,
     WirePriority, authorize_role_method, error_codes,
 };
+use lody_app_protocol::{
+    METHOD_AGENT_STATUS, METHOD_DOC_READ, METHOD_LEDGER_AUDIT, METHOD_LEDGER_COMPARE,
+    METHOD_MACHINE_PING, METHOD_MACHINE_SAMPLE, METHOD_MCP_LIST_TOOLS,
+    METHOD_PREVIEW_ENDPOINT_STATUS, METHOD_PROVIDER_PROBE,
+};
 #[cfg(feature = "desktop-next")]
 use lody_app_protocol::{
     METHOD_CALL_CANCEL, METHOD_VIEW_ACK, METHOD_VIEW_READ, METHOD_VIEW_WATCH, METHOD_WATCH_CLOSE,
 };
+#[cfg(not(feature = "desktop-next"))]
+use lody_app_protocol::{METHOD_VIEW_READ, METHOD_VIEW_WATCH};
 use lody_ports::{ClockPort, PortError, PortErrorKind};
 use lody_runtime::{TaskScope, TaskSpawner};
 use lody_telemetry::ErrorClass;
@@ -602,6 +609,11 @@ impl ConnectionSession {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn spawn_bounded_work_for_test(&self, work: PendingRequestWork) {
+        self.spawn_bounded_work(work);
+    }
+
     fn spawn_bounded_work(&self, work: PendingRequestWork) {
         if self.torn_down || self.disconnected {
             return;
@@ -628,9 +640,10 @@ impl ConnectionSession {
             && ctx.role == ClientRole::DesktopHost
             && lody_app_protocol::is_next_host_method(method)
         {
+            let fallback = work.panic_fallback();
             self.server.shutdown.spawner().spawn(async move {
                 let _permit = permit;
-                work.execute().await;
+                run_work_with_panic_fallback(fallback, Box::pin(work.execute())).await;
             });
             return;
         }
@@ -641,25 +654,29 @@ impl ConnectionSession {
         let lane = work.lane();
         let business_cancel = self.business_cancel.clone();
         let host_preempted = work.context().host_preempted.clone();
+        let fallback = work.panic_fallback();
         scope.spawner().spawn(async move {
             let _permit = permit;
             let work_fut = Box::pin(work.execute());
-            match (lane, host_preempted) {
-                (DispatchLane::Business, Some(preempted)) => {
-                    business_cancel
-                        .run_until_cancelled(preempted.run_until_cancelled(work_fut))
-                        .await;
+            let exec_fut = async move {
+                match (lane, host_preempted) {
+                    (DispatchLane::Business, Some(preempted)) => {
+                        business_cancel
+                            .run_until_cancelled(preempted.run_until_cancelled(work_fut))
+                            .await;
+                    }
+                    (DispatchLane::Business, None) => {
+                        business_cancel.run_until_cancelled(work_fut).await;
+                    }
+                    (DispatchLane::Control, Some(preempted)) => {
+                        preempted.run_until_cancelled(work_fut).await;
+                    }
+                    (DispatchLane::Control, None) => {
+                        work_fut.await;
+                    }
                 }
-                (DispatchLane::Business, None) => {
-                    business_cancel.run_until_cancelled(work_fut).await;
-                }
-                (DispatchLane::Control, Some(preempted)) => {
-                    preempted.run_until_cancelled(work_fut).await;
-                }
-                (DispatchLane::Control, None) => {
-                    work_fut.await;
-                }
-            }
+            };
+            run_work_with_panic_fallback(fallback, exec_fut).await;
         });
     }
 
@@ -1560,6 +1577,54 @@ impl ConnectionSession {
 impl Drop for ConnectionSession {
     fn drop(&mut self) {
         self.teardown();
+    }
+}
+
+pub(crate) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string panic payload")
+}
+
+/// Explicitly allowlisted read-only methods. Everything else (writes,
+/// `client/execute`, `machine/rpc`, binary frames, unknown methods) fails
+/// closed to `Unconfirmed` on panic so clients never auto-resend mutations.
+pub(crate) fn is_read_only_method(method: &str) -> bool {
+    matches!(
+        method,
+        METHOD_VIEW_READ
+            | METHOD_VIEW_WATCH
+            | METHOD_DAEMON_STATUS
+            | METHOD_DAEMON_DEBUG_SNAPSHOT
+            | METHOD_AGENT_STATUS
+            | METHOD_DOC_READ
+            | METHOD_LEDGER_AUDIT
+            | METHOD_LEDGER_COMPARE
+            | METHOD_MACHINE_PING
+            | METHOD_MACHINE_SAMPLE
+            | METHOD_PROVIDER_PROBE
+            | METHOD_PREVIEW_ENDPOINT_STATUS
+            | METHOD_MCP_LIST_TOOLS
+    )
+}
+
+async fn run_work_with_panic_fallback<F>(
+    fallback: Option<crate::router_dispatch::RequestPanicFallback>,
+    fut: F,
+) where
+    F: std::future::Future<Output = ()>,
+{
+    if let Err(payload) =
+        futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(fut)).await
+    {
+        let reason = panic_payload_message(&*payload);
+        if let Some(fb) = fallback {
+            fb.send(reason);
+        } else {
+            lody_telemetry::tracing::error!(reason, "request task panicked without reply target");
+        }
     }
 }
 

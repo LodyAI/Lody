@@ -24,10 +24,10 @@ pub(super) fn stale() -> PortError {
 }
 
 pub(super) fn check_response(value: &Value) -> PortResult<()> {
-    if value["status"] == "ok" {
+    if value.get("status").unwrap_or(&serde_json::Value::Null) == "ok" {
         return Ok(());
     }
-    match value["code"].as_str() {
+    match value.get("code").and_then(serde_json::Value::as_str) {
         Some("permission_denied" | "forbidden") => Err(PortError::new(
             PortErrorKind::Forbidden,
             "permission_denied",
@@ -56,15 +56,24 @@ pub(super) fn root_path(path: &str) -> (&str, &str) {
 // Meta only selects candidate roots. The host authorizes each page independently.
 pub(super) fn project_roots(run: Option<&Value>, machine: &str) -> Vec<String> {
     let mut roots = vec!["main".to_owned()];
-    if let Some(members) = run.and_then(|v| v["members"].as_object()) {
+    if let Some(members) = run.and_then(|v| v.get("members").and_then(serde_json::Value::as_object))
+    {
         for (id, member) in members {
-            let src = &member["src"];
+            let src = member.get("src").unwrap_or(&serde_json::Value::Null);
             let root = format!("member:{id}");
-            if matches!(member["access"].as_str(), Some("additional" | "link"))
-                && member["placement"]["kind"] == "root"
-                && src["kind"] == "local"
-                && src["machineId"] == machine
-                && src["localProjectId"]
+            if matches!(
+                member.get("access").and_then(serde_json::Value::as_str),
+                Some("additional" | "link")
+            ) && member
+                .get("placement")
+                .and_then(|v| v.get("kind"))
+                .unwrap_or(&serde_json::Value::Null)
+                == "root"
+                && src.get("kind").unwrap_or(&serde_json::Value::Null) == "local"
+                && src.get("machineId").unwrap_or(&serde_json::Value::Null) == machine
+                && src
+                    .get("localProjectId")
+                    .unwrap_or(&serde_json::Value::Null)
                     .as_str()
                     .is_some_and(|id| !id.trim().is_empty())
                 && lody_ports::code_collab::is_valid_v3_root_id(&root)
@@ -72,7 +81,9 @@ pub(super) fn project_roots(run: Option<&Value>, machine: &str) -> Vec<String> {
                 roots.push(root);
             }
         }
-        roots[1..].sort_unstable();
+        if let Some(rest) = roots.get_mut(1..) {
+            rest.sort_unstable();
+        }
     }
     roots
 }
@@ -89,7 +100,12 @@ impl Mounts {
             let Some(id) = root.strip_prefix("member:") else {
                 continue;
             };
-            let Some(path) = run.and_then(|v| v["members"][id]["path"].as_str()) else {
+            let Some(path) = run
+                .and_then(|v| v.get("members"))
+                .and_then(|m| m.get(id))
+                .and_then(|m| m.get("path"))
+                .and_then(Value::as_str)
+            else {
                 continue;
             };
             if !lody_ports::is_valid_v3_diff_rel_path(path)
@@ -104,7 +120,10 @@ impl Mounts {
             mounts.push((path.to_owned(), root.clone()));
         }
         mounts.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-        if mounts.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        if mounts
+            .windows(2)
+            .any(|pair| matches!(pair, [a, b] if a.0 == b.0))
+        {
             return Err(invalid());
         }
         Ok(Self(mounts))
@@ -192,10 +211,19 @@ impl V3Context {
         if !encrypted {
             return Ok(None);
         }
-        let snapshot = &meta["codeCollabV3E2eeContext"];
+        let snapshot = meta
+            .get("codeCollabV3E2eeContext")
+            .unwrap_or(&serde_json::Value::Null);
         let has = |key: &str| {
-            meta["protocolCapabilities"][key].as_u64() == Some(1)
-                && snapshot["capabilities"][key].as_u64() == Some(1)
+            meta.get("protocolCapabilities")
+                .and_then(|m| m.get(key))
+                .and_then(Value::as_u64)
+                == Some(1)
+                && snapshot
+                    .get("capabilities")
+                    .and_then(|c| c.get(key))
+                    .and_then(Value::as_u64)
+                    == Some(1)
         };
         let files = has("codeCollabV3E2eeFiles");
         let browse = files || has("codeCollabV3E2eeBrowse");
@@ -204,7 +232,9 @@ impl V3Context {
         if !browse && !diff_list {
             return Ok(None);
         }
-        let instance = snapshot["hostInstance"]
+        let instance = snapshot
+            .get("hostInstance")
+            .unwrap_or(&serde_json::Value::Null)
             .as_str()
             .filter(|s| {
                 s.len() == 32
@@ -212,7 +242,9 @@ impl V3Context {
                         .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
             })
             .ok_or_else(invalid)?;
-        let generation = snapshot["capabilityGeneration"]
+        let generation = snapshot
+            .get("capabilityGeneration")
+            .unwrap_or(&serde_json::Value::Null)
             .as_u64()
             .filter(|v| (1..=9_007_199_254_740_991).contains(v))
             .ok_or_else(invalid)?;
@@ -286,7 +318,8 @@ impl<'a> Binding<'a> {
             if Some(raw) == previous {
                 return Err(stale());
             }
-            page["nextCursor"] = json!(self.seal(raw)?);
+            let sealed = self.seal(raw)?;
+            crate::util::json_set(&mut page, "nextCursor", json!(sealed))?;
         }
         Ok(page)
     }
@@ -373,7 +406,10 @@ impl MobileDiff<'_> {
         };
         if let Some(files) = page.get_mut("files").and_then(Value::as_array_mut) {
             for file in files {
-                let raw = file["path"].as_str().ok_or_else(invalid)?;
+                let raw = file
+                    .get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(invalid)?;
                 file["path"] = json!(self.target.mounts.display(raw));
             }
         }

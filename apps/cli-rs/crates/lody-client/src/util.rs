@@ -160,3 +160,31 @@ pub(crate) fn open_guarded_namespace_for_engine(
         )),
     }
 }
+
+/// Inserts `value` under `key` in a JSON object, failing explicitly with `Internal` if `target`
+/// is not an object.
+pub(crate) fn json_set(
+    target: &mut serde_json::Value,
+    key: &str,
+    value: serde_json::Value,
+) -> PortResult<()> {
+    let Some(obj) = target.as_object_mut() else {
+        lody_telemetry::tracing::error!(key, "attempted to set field on non-object JSON value");
+        return Err(PortError::new(
+            PortErrorKind::Internal,
+            "expected JSON object",
+        ));
+    };
+    obj.insert(key.to_owned(), value);
+    Ok(())
+}
+
+/// Returns `value[key]`, or `&Value::Null` when missing or non-object (panic-free `Index<&str>`).
+pub(crate) fn json_get<'a>(value: &'a serde_json::Value, key: &str) -> &'a serde_json::Value {
+    value.get(key).unwrap_or(&serde_json::Value::Null)
+}
+
+/// Returns `value[key].as_str()` without panicking.
+pub(crate) fn json_str<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(serde_json::Value::as_str)
+}

@@ -335,7 +335,10 @@ fn resolve_configured_lody_git_identity(
                 ))
             }
         }
-        GitCommitIdentityMode::Custom => unreachable!(),
+        GitCommitIdentityMode::Custom => {
+            lody_telemetry::tracing::error!("unexpected Custom git commit identity mode");
+            None
+        }
     }
 }
 

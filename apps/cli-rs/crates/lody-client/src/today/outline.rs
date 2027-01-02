@@ -872,7 +872,9 @@ impl TodayOutline {
     }
 
     fn indent_run(&self, nodes: &[TreeID]) -> PortResult<bool> {
-        let first = nodes[0];
+        let Some(&first) = nodes.first() else {
+            return Ok(false);
+        };
         let idx = self.index_of(first);
         if idx == 0 {
             return Ok(false);
@@ -897,9 +899,10 @@ impl TodayOutline {
         };
         if let Some(within_str) = within
             && let Ok(within_tid) = TreeID::try_from(within_str)
-            && runs
-                .iter()
-                .any(|run| self.parent_of(run[0]) == Some(within_tid))
+            && runs.iter().any(|run| {
+                run.first()
+                    .is_some_and(|&r| self.parent_of(r) == Some(within_tid))
+            })
         {
             return Ok(false);
         }
@@ -916,7 +919,7 @@ impl TodayOutline {
     }
 
     fn outdent_run(&self, nodes: &[TreeID]) -> PortResult<bool> {
-        let Some(parent) = self.parent_of(nodes[0]) else {
+        let Some(parent) = nodes.first().and_then(|&n| self.parent_of(n)) else {
             return Ok(false);
         };
         let Some(&last) = nodes.last() else {
@@ -941,7 +944,9 @@ impl TodayOutline {
         let Some(nodes) = self.single_run(ids) else {
             return Ok(false);
         };
-        let first = nodes[0];
+        let Some(&first) = nodes.first() else {
+            return Ok(false);
+        };
         let idx = self.index_of(first);
         if idx == 0 {
             return Ok(false);
@@ -971,7 +976,10 @@ impl TodayOutline {
         let Some(&next) = siblings.get(idx + 1) else {
             return Ok(false);
         };
-        self.tree.mov_before(next, nodes[0]).map_err(map_loro_err)?;
+        let Some(&first) = nodes.first() else {
+            return Ok(false);
+        };
+        self.tree.mov_before(next, first).map_err(map_loro_err)?;
         self.commit();
         Ok(true)
     }
@@ -1156,7 +1164,9 @@ impl TodayOutline {
         };
         let before_end = first_index.unwrap_or(0);
         let after_start = first_index.map_or(0, |i| i.saturating_add(1));
-        let survivor = visible[..before_end]
+        let survivor = visible
+            .get(..before_end)
+            .unwrap_or(&[])
             .iter()
             .rev()
             .copied()
@@ -1367,8 +1377,9 @@ impl TodayOutline {
                 let Some(text) = text_of(&self.tree, tid) else {
                     return Ok(None);
                 };
-                let head = &fragments[0];
-                let rest = &fragments[1..];
+                let Some((head, rest)) = fragments.split_first() else {
+                    return Ok(None);
+                };
                 let clamped_offset = (*offset).min(text.len_utf16());
 
                 if fragments.len() == 1 && head.children.is_empty() {
@@ -1850,13 +1861,14 @@ fn table_rich(tree: &LoroTree, tid: TreeID) -> Option<TodayRichText> {
 
 /// The table node whose structure a diff at `path` touches (`outline/<node>/table/...`).
 fn table_owner(path: &[(ContainerID, loro::Index)]) -> Option<TreeID> {
-    path.windows(2)
-        .find_map(|pair| match (&pair[0].1, &pair[1].1) {
-            (loro::Index::Node(tid), loro::Index::Key(key)) if key.as_str() == TODAY_TABLE_KEY => {
-                Some(*tid)
-            }
-            _ => None,
-        })
+    path.windows(2).find_map(|pair| match pair {
+        [(_, loro::Index::Node(tid)), (_, loro::Index::Key(key))]
+            if key.as_str() == TODAY_TABLE_KEY =>
+        {
+            Some(*tid)
+        }
+        _ => None,
+    })
 }
 
 fn doc_fold(tree: &LoroTree, tid: TreeID) -> bool {

@@ -268,7 +268,9 @@ impl LoroE2eeRuntimeEngine {
 
     async fn internal_sign_turn(&self, params: &Value) -> PortResult<Value> {
         let ws = self.encrypted_workspace(params)?;
-        let input_config = &params["inputConfig"];
+        let input_config = params
+            .get("inputConfig")
+            .unwrap_or(&serde_json::Value::Null);
         if !lody_core::is_member_signable_input(input_config) {
             return Err(invalid("e2ee_member_input_unsignable"));
         }
@@ -290,8 +292,12 @@ impl LoroE2eeRuntimeEngine {
 
     async fn internal_sign_permission(&self, params: &Value) -> PortResult<Value> {
         let ws = self.encrypted_workspace(params)?;
-        let prompt = permission_prompt_binding(&params["item"])?;
-        let content = permission_response_content(&params["outcome"], &prompt)?;
+        let prompt =
+            permission_prompt_binding(params.get("item").unwrap_or(&serde_json::Value::Null))?;
+        let content = permission_response_content(
+            params.get("outcome").unwrap_or(&serde_json::Value::Null),
+            &prompt,
+        )?;
         let intent = self
             .sign_execution_intent(
                 &ws,

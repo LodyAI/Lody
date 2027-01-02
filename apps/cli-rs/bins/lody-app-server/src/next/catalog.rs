@@ -274,8 +274,9 @@ fn sensitive_option_key(id: &str) -> bool {
         .iter()
         .any(|word| lower.contains(word))
         || lower.match_indices("api").any(|(idx, _)| {
-            let rest = &lower[idx + 3..];
-            rest.starts_with("key") || rest.get(1..).is_some_and(|r| r.starts_with("key"))
+            lower.get(idx.saturating_add(3)..).is_some_and(|rest| {
+                rest.starts_with("key") || rest.get(1..).is_some_and(|r| r.starts_with("key"))
+            })
         })
 }
 

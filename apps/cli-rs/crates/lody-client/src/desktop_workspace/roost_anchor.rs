@@ -110,8 +110,14 @@ async fn pick_live_primary(roost: &RoostHandle, group: &McBizIndex) -> PortResul
             ));
         }
         let batch_len = end.min(ANCHOR_SUPP_BATCH).min(remaining);
-        let start = end - batch_len;
-        let batch: Vec<String> = candidates[start..end].iter().rev().cloned().collect();
+        let start = end.saturating_sub(batch_len);
+        let batch: Vec<String> = candidates
+            .get(start..end)
+            .unwrap_or(&[])
+            .iter()
+            .rev()
+            .cloned()
+            .collect();
         let suppressed = next_suppressed(roost, &batch).await.map_err(map_read_err)?;
         probed = probed.saturating_add(batch.len());
         if let Some(winner) = batch.into_iter().find(|tid| !suppressed.contains(tid)) {

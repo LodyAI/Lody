@@ -11,7 +11,7 @@ use lody_ports::{
 };
 use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 impl DaemonRuntime {
@@ -75,6 +75,46 @@ impl DaemonRuntime {
                 "receipt": receipt
             }))
         })
+    }
+}
+
+type PendingHandoffKey = (String, String, String);
+
+/// A handoff that is waiting for the session lock. It only clears the marker it
+/// set itself: once released, the marker may belong to a newer waiter.
+struct PendingHandoff {
+    pending: Arc<parking_lot::Mutex<std::collections::BTreeSet<PendingHandoffKey>>>,
+    key: PendingHandoffKey,
+    held: bool,
+}
+
+impl PendingHandoff {
+    fn held(
+        pending: &Arc<parking_lot::Mutex<std::collections::BTreeSet<PendingHandoffKey>>>,
+        key: PendingHandoffKey,
+    ) -> Self {
+        Self {
+            pending: Arc::clone(pending),
+            key,
+            held: true,
+        }
+    }
+
+    fn release(&mut self) {
+        if std::mem::take(&mut self.held) {
+            self.pending.lock().remove(&self.key);
+        }
+    }
+
+    fn try_hold(&mut self) -> bool {
+        self.held = self.pending.lock().insert(self.key.clone());
+        self.held
+    }
+}
+
+impl Drop for PendingHandoff {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -376,6 +416,7 @@ impl LoroSessionRunner {
         }
         let runner = self.clone();
         let ws = ws.clone();
+        let mut pending = PendingHandoff::held(&self.pending_handoffs, key.clone());
         self.spawn_tracked_task(&tokio::runtime::Handle::current(), async move {
             let (_, sid, user) = &key;
             let lock = runner.steer_lock_for(&ws, sid);
@@ -383,14 +424,11 @@ impl LoroSessionRunner {
                 let guard = match initial.take() {
                     Some(guard) => guard,
                     None => tokio::select! {
-                        () = runner.shutdown_token.cancelled() => {
-                            runner.pending_handoffs.lock().remove(&key);
-                            return;
-                        }
+                        () = runner.shutdown_token.cancelled() => return,
                         guard = lock.clone().lock_owned() => guard,
                     },
                 };
-                runner.pending_handoffs.lock().remove(&key);
+                pending.release();
                 match runner.drive_queue(&ws, sid, user, false, guard).await {
                     Err(err) => {
                         lody_telemetry::tracing::warn!(kind=?err.kind, session_id=sid, "input handoff deferred");
@@ -402,7 +440,7 @@ impl LoroSessionRunner {
                 // One sync can deliver multiple claims. Yield the lock between
                 // inputs so an edit or a competing wake gets a fair turn.
                 if runner.observed_active_turn_id(&ws, sid).is_none()
-                    || !runner.pending_handoffs.lock().insert(key.clone())
+                    || !pending.try_hold()
                 {
                     break;
                 }
@@ -720,5 +758,31 @@ impl LoroSessionRunner {
             self.queue_step(ws, sid, &user, QueueStep::Cancel { target, preserve })?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pending_handoff_tests {
+    use super::*;
+
+    #[test]
+    fn a_finished_handoff_keeps_the_marker_of_a_newer_waiter() {
+        let pending = Arc::new(parking_lot::Mutex::new(std::collections::BTreeSet::new()));
+        let key = ("ws".to_owned(), "s".to_owned(), "u".to_owned());
+
+        assert!(pending.lock().insert(key.clone()));
+        let mut first = PendingHandoff::held(&pending, key.clone());
+        first.release();
+        assert!(
+            pending.lock().insert(key.clone()),
+            "a newer waiter can queue"
+        );
+        let second = PendingHandoff::held(&pending, key.clone());
+        assert!(!first.try_hold());
+        drop(first);
+        assert!(pending.lock().contains(&key));
+
+        drop(second);
+        assert!(pending.lock().is_empty());
     }
 }

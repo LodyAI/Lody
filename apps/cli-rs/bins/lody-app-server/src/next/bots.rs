@@ -242,12 +242,9 @@ fn bounded_list_len(val: Option<&Value>) -> usize {
 
 fn parse_bot_owner_from_id(bot_id: &str) -> Option<ParsedBotOwner<'_>> {
     if let Some(rest) = bot_id.strip_prefix("bot:primary:") {
-        let sep = rest.find(':')?;
-        if sep == 0 || sep >= rest.len() - 1 {
-            return None;
-        }
-        let ws = rest[..sep].trim();
-        let owner = rest[sep + 1..].trim();
+        let (ws, owner) = rest.split_once(':')?;
+        let ws = ws.trim();
+        let owner = owner.trim();
         if ws.is_empty() || owner.is_empty() {
             return None;
         }
@@ -257,12 +254,9 @@ fn parse_bot_owner_from_id(bot_id: &str) -> Option<ParsedBotOwner<'_>> {
         });
     }
     if let Some(rest) = bot_id.strip_prefix("bot:specialist:") {
-        let sep = rest.rfind(':')?;
-        if sep == 0 || sep >= rest.len() - 1 {
-            return None;
-        }
-        let owner = rest[..sep].trim();
-        let nonce = rest[sep + 1..].trim();
+        let (owner, nonce) = rest.rsplit_once(':')?;
+        let owner = owner.trim();
+        let nonce = nonce.trim();
         if owner.is_empty() || nonce.is_empty() {
             return None;
         }

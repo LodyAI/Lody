@@ -35,7 +35,8 @@ fn anchor(key: &str, tid: TreeID) -> String {
     hash.update(key);
     hash.update([0]);
     hash.update(tid.to_string());
-    hex::encode(&hash.finalize()[..16])
+    let digest = hash.finalize();
+    hex::encode(digest.get(..16).unwrap_or(digest.as_slice()))
 }
 
 struct Node {
@@ -124,11 +125,11 @@ impl Index {
                     return Err(unavailable());
                 };
                 plain &= attributes.is_none_or(|a| a.is_empty());
-                let mut end = insert.len().min(MAX_TEXT - text.len());
+                let mut end = insert.len().min(MAX_TEXT.saturating_sub(text.len()));
                 while !insert.is_char_boundary(end) {
-                    end -= 1;
+                    end = end.saturating_sub(1);
                 }
-                text.push_str(&insert[..end]);
+                text.push_str(insert.get(..end).unwrap_or(""));
                 if end < insert.len() {
                     truncated = true;
                     break;
@@ -177,7 +178,7 @@ impl Index {
         };
         let mut items = Vec::with_capacity(limit);
         let mut size = 0usize;
-        for node in self.nodes[start..].iter().take(limit) {
+        for node in self.nodes.get(start..).unwrap_or(&[]).iter().take(limit) {
             let row = self.row(node)?;
             size += serde_json::to_vec(&row).map_err(|_| unavailable())?.len();
             if size > PAGE_BYTES {
@@ -194,7 +195,7 @@ impl Index {
     }
 
     fn target(&self, tree: &LoroTree, anchor: &str) -> PortResult<(Row, LoroMap)> {
-        let node = &self.nodes[self.position(anchor)?];
+        let node = self.nodes.get(self.position(anchor)?).ok_or_else(stale)?;
         let row = self.row(node)?;
         if !row.editable {
             return Err(invalid());
@@ -233,8 +234,13 @@ impl Index {
                 let from = offset(&row.text, start)?;
                 let to = offset(&row.text, end)?;
                 if from > to
-                    || row.text[from..to] == text
-                    || row.text.len() - (to - from) + text.len() > MAX_TEXT
+                    || row.text.get(from..to) == Some(text.as_str())
+                    || row
+                        .text
+                        .len()
+                        .saturating_sub(to - from)
+                        .saturating_add(text.len())
+                        > MAX_TEXT
                 {
                     return Err(invalid());
                 }

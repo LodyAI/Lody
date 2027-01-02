@@ -30,6 +30,13 @@ fn recovery_parsers_and_rp_id_contracts() {
     let u = "lody://e2ee/pair?x=1&code=xyz";
     assert_eq!(strip_pairing_uri_prefix(u), "xyz");
     assert_eq!(strip_pairing_uri_prefix("raw"), "raw");
+    // Multi-byte UTF-8 straddling ASCII prefix byte length must not panic.
+    let utf8_boundary = "lody://pai\u{00e9}/abc";
+    assert_eq!(strip_pairing_uri_prefix(utf8_boundary), utf8_boundary);
+    assert_eq!(
+        strip_pairing_uri_prefix("lody://e2ee/pai\u{4e2d}"),
+        "lody://e2ee/pai\u{4e2d}"
+    );
     let rp = rp_id_from_locator("HTTPS://Lody.Example:8443/v").unwrap();
     assert_eq!(rp, "lody.example");
     assert!(rp_id_from_locator("not-a-url").is_err());

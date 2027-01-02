@@ -10,6 +10,14 @@ use std::collections::BTreeSet;
 use std::io::Read;
 use std::sync::Arc;
 
+use crate::util::{json_get, json_set, json_str};
+fn field_str<'a>(map: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
+    map.get(key).and_then(Value::as_str)
+}
+fn meta_str<'a>(map: &'a std::collections::BTreeMap<String, Value>, key: &str) -> Option<&'a str> {
+    map.get(key).and_then(Value::as_str)
+}
+
 use lody_core::SessionSharePublishRequest;
 use lody_mobile_projection::{
     CatalogLabels, ConversationMarkdownParams, ConversationMarkdownResult,
@@ -71,9 +79,7 @@ async fn load_session_and_machine_meta_cas(
             ));
         }
         let meta = lody_mobile_projection::doc_fields_from_meta(&rows, &room);
-        let Some(mid) = meta
-            .get("machineId")
-            .and_then(Value::as_str)
+        let Some(mid) = field_str(&meta, "machineId")
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
@@ -109,11 +115,11 @@ fn capability_matches_filter(cap: &Value, p: &MentionCatalogParams) -> bool {
     let cli_ok = p
         .cli_type
         .as_deref()
-        .is_none_or(|cli| cap.get("cliType").and_then(Value::as_str) == Some(cli));
+        .is_none_or(|cli| json_str(cap, "cliType") == Some(cli));
     let agent_ok = p
         .agent_type
         .as_deref()
-        .is_none_or(|agent| cap.get("agentType").and_then(Value::as_str) == Some(agent));
+        .is_none_or(|agent| json_str(cap, "agentType") == Some(agent));
     cli_ok && agent_ok
 }
 
@@ -330,20 +336,9 @@ pub(super) async fn handle_mention_catalog(
                     }
                     let id = id.as_str()?;
                     let role = row.value.as_ref()?;
-                    let name = role
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or(id)
-                        .to_string();
-                    let desc = role
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let emoji = role
-                        .get("emoji")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned);
+                    let name = json_str(role, "name").unwrap_or(id).to_string();
+                    let desc = json_str(role, "description").unwrap_or("").to_string();
+                    let emoji = json_str(role, "emoji").map(ToOwned::to_owned);
                     Some(MentionCatalogItem {
                         path: id.to_string(),
                         name: name.clone(),
@@ -414,26 +409,33 @@ pub(super) async fn handle_mention_catalog(
             .await?;
             let mut scope = json!({ "machineId": p.machine_id });
             if let Some(local) = &local_project_id {
-                scope["project"] =
-                    json!({ "kind": "local", "id": local, "machineId": p.machine_id });
+                json_set(
+                    &mut scope,
+                    "project",
+                    json!({ "kind": "local", "id": local, "machineId": p.machine_id }),
+                )?;
             } else if let Some(repo) = p
                 .project_id
                 .as_deref()
                 .and_then(|id| id.strip_prefix("github:"))
             {
-                scope["project"] = json!({ "kind": "github", "repository": repo });
+                json_set(
+                    &mut scope,
+                    "project",
+                    json!({ "kind": "github", "repository": repo }),
+                )?;
             }
             if let (Some(cli), Some(agent)) = (&p.cli_type, &p.agent_type) {
-                scope["providerKey"] = json!(format!("{cli}:{agent}"));
+                json_set(&mut scope, "providerKey", json!(format!("{cli}:{agent}")))?;
             }
             let mut seen_insert_texts = BTreeSet::new();
-            let mut items: Vec<Value> = list["entries"]
+            let mut items: Vec<Value> = json_get(&list, "entries")
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter(|entry| shortcut_in_scope(&entry["scope"], &scope))
+                .filter(|entry| shortcut_in_scope(json_get(entry, "scope"), &scope))
                 .filter_map(|entry| {
-                    let slug = entry["slug"].as_str().map(str::trim).unwrap_or_default();
+                    let slug = json_str(entry, "slug").map(str::trim).unwrap_or_default();
                     if slug.is_empty() {
                         return None;
                     }
@@ -441,36 +443,31 @@ pub(super) async fn handle_mention_catalog(
                     seen_insert_texts.insert(insert_text.clone());
                     Some(json!({
                         "kind": "cmd",
-                        "path": entry["id"],
+                        "path": json_get(entry, "id"),
                         "name": insert_text,
-                        "subtitle": entry["name"].as_str().unwrap_or_default(),
+                        "subtitle": json_str(entry, "name").unwrap_or_default(),
                         "insertText": insert_text,
-                        "revision": entry["revision"],
+                        "revision": json_get(entry, "revision"),
                     }))
                 })
                 .collect();
 
             for cmd in resolve_available_commands(runtime, &ws, &p).await {
-                let Some(raw_name) = cmd.get("name").and_then(Value::as_str) else {
+                let Some(clean_name) = json_str(&cmd, "name")
+                    .map(|s| s.trim().trim_start_matches('/'))
+                    .filter(|s| !s.is_empty())
+                else {
                     continue;
                 };
-                let clean_name = raw_name.trim().trim_start_matches('/');
-                if clean_name.is_empty() {
-                    continue;
-                }
                 let insert_text = format!("/{clean_name}");
                 if !seen_insert_texts.insert(insert_text.clone()) {
                     continue;
                 }
-                let subtitle = cmd
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
                 items.push(json!({
                     "kind": "cmd",
                     "path": insert_text,
                     "name": clean_name,
-                    "subtitle": subtitle,
+                    "subtitle": json_str(&cmd, "description").unwrap_or_default(),
                     "insertText": insert_text,
                 }));
             }
@@ -481,7 +478,9 @@ pub(super) async fn handle_mention_catalog(
                 return Ok(json!({"items":[],"incomplete":true,"truncated":false}));
             };
             let request = |mut req: Value| {
-                req["requestedByUserId"] = json!(p.user_id);
+                if let Some(obj) = req.as_object_mut() {
+                    obj.insert("requestedByUserId".to_owned(), json!(p.user_id));
+                }
                 super::project_control(runtime, &ws, &mid, req)
             };
             if matches!(p.category, MentionCatalogCategory::File) {
@@ -491,14 +490,17 @@ pub(super) async fn handle_mention_catalog(
                 let reply =
                     request(json!({ "type": "local-project/list-files", "localProjectId": pid }))
                         .await?;
-                let items: Vec<Value> = reply["paths"]
+                let items: Vec<Value> = json_get(&reply, "paths")
                     .as_array()
                     .into_iter()
                     .flatten()
                     .filter_map(Value::as_str)
                     .map(|path| json!({"path":path,"name":path.rsplit('/').next(),"kind":"file","subtitle":path}))
                     .collect();
-                let truncated = reply["truncated"].as_bool().unwrap_or(false);
+                let truncated = reply
+                    .get("truncated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 return Ok(json!({"items":items,"incomplete":false,"truncated":truncated}));
             }
             let (skills, incomplete, truncated) =
@@ -531,19 +533,19 @@ fn local_project_of(machine_id: Option<&str>, project_id: Option<&str>) -> Optio
 /// Web `resolveShortcutAvailability`: a saved project, machine or provider scope
 /// lists the shortcut only where the composer matches it.
 fn shortcut_in_scope(saved: &Value, scope: &Value) -> bool {
-    let saved_project = &saved["project"];
+    let saved_project = json_get(saved, "project");
     if saved_project.is_object() {
-        let want = &scope["project"];
-        let same = match saved_project["kind"].as_str() {
+        let want = json_get(scope, "project");
+        let same = match json_str(saved_project, "kind") {
             Some("local") => {
-                want["kind"] == "local"
-                    && want["id"] == saved_project["id"]
-                    && want["machineId"] == saved_project["machineId"]
+                json_get(want, "kind") == "local"
+                    && json_get(want, "id") == json_get(saved_project, "id")
+                    && json_get(want, "machineId") == json_get(saved_project, "machineId")
             }
             Some("github") => {
-                want["kind"] == "github"
-                    && want["repository"].as_str().map(str::to_ascii_lowercase)
-                        == saved_project["repository"]
+                json_get(want, "kind") == "github"
+                    && json_str(want, "repository").map(str::to_ascii_lowercase)
+                        == json_get(saved_project, "repository")
                             .as_str()
                             .map(str::to_ascii_lowercase)
             }
@@ -553,10 +555,13 @@ fn shortcut_in_scope(saved: &Value, scope: &Value) -> bool {
             return false;
         }
     }
-    if !saved["machineId"].is_null() && saved["machineId"] != scope["machineId"] {
+    if !saved.get("machineId").is_none_or(Value::is_null)
+        && json_get(saved, "machineId") != json_get(scope, "machineId")
+    {
         return false;
     }
-    saved["providerKey"].is_null() || saved["providerKey"] == scope["providerKey"]
+    saved.get("providerKey").is_none_or(Value::is_null)
+        || json_get(saved, "providerKey") == json_get(scope, "providerKey")
 }
 
 async fn shortcut_entries(runtime: &LodyClientRuntime, ws: &WorkspaceId) -> PortResult<Vec<Value>> {
@@ -580,11 +585,14 @@ async fn shortcut_entries(runtime: &LodyClientRuntime, ws: &WorkspaceId) -> Port
             "deletedPromptShortcut" | "deleted" if !row.is_null() => {
                 deleted.insert(id.clone());
             }
-            "promptShortcut" if row["kind"] == "deleted" => {
+            "promptShortcut" if json_get(&row, "kind") == "deleted" => {
                 deleted.insert(id.clone());
             }
-            "promptShortcut" if row["kind"] == "active" => {
-                entries.insert(id.clone(), row["entry"].take());
+            "promptShortcut" if json_get(&row, "kind") == "active" => {
+                entries.insert(
+                    id.clone(),
+                    row.get_mut("entry").map(Value::take).unwrap_or(Value::Null),
+                );
             }
             // Preserve previously saved mobile-only entries until they are migrated.
             "entry" => {
@@ -597,15 +605,20 @@ async fn shortcut_entries(runtime: &LodyClientRuntime, ws: &WorkspaceId) -> Port
         .into_iter()
         .filter_map(|(id, entry)| {
             (!deleted.contains(&id)
-                && entry["id"] == id
-                && entry["workspaceId"] == ws.0
+                && json_get(&entry, "id") == &id
+                && json_get(&entry, "workspaceId") == &ws.0
                 && ["slug", "revision", "bodyDocId", "name"]
                     .iter()
-                    .all(|field| entry[field].as_str().is_some_and(|v| !v.is_empty())))
+                    .all(|field| {
+                        entry
+                            .get(field)
+                            .and_then(Value::as_str)
+                            .is_some_and(|v| !v.is_empty())
+                    }))
             .then_some(entry)
         })
         .collect::<Vec<_>>();
-    entries.sort_by(|a, b| a["slug"].as_str().cmp(&b["slug"].as_str()));
+    entries.sort_by(|a, b| json_str(a, "slug").cmp(&b.get("slug").and_then(Value::as_str)));
     Ok(entries)
 }
 
@@ -619,7 +632,7 @@ async fn read_shortcut(
 ) -> PortResult<Value> {
     let doc = ns.doc(shortcut_body_doc_id(ws, body), None);
     let (_, root) = read_session_doc_root(&doc, mode).await?;
-    let shortcut = if let Some(revisions) = root["revisions"].as_object() {
+    let shortcut = if let Some(revisions) = root.get("revisions").and_then(Value::as_object) {
         // A concurrent save must not silently substitute another revision.
         let conflict = || PortError::new(PortErrorKind::Conflict, "shortcut_revision_conflict");
         let mut pending = vec![revision];
@@ -630,7 +643,7 @@ async fn read_shortcut(
             }
             let parents = revisions
                 .get(key)
-                .and_then(|r| r["parents"].as_array())
+                .and_then(|r| r.get("parents").and_then(Value::as_array))
                 .ok_or_else(conflict)?;
             for parent in parents {
                 let parent = parent.as_str().ok_or_else(conflict)?;
@@ -643,11 +656,16 @@ async fn read_shortcut(
         if seen.len() != revisions.len() {
             return Err(conflict());
         }
-        &root["contents"][revision]
+        root.get("contents")
+            .and_then(|c| c.get(revision))
+            .unwrap_or(&Value::Null)
     } else {
         &root
     };
-    if shortcut["workspaceId"] != ws.0 || shortcut["id"] != id || shortcut["revision"] != revision {
+    if json_get(shortcut, "workspaceId") != &ws.0
+        || json_get(shortcut, "id") != id
+        || json_get(shortcut, "revision") != revision
+    {
         return Err(PortError::new(
             PortErrorKind::NotFound,
             "shortcut_revision_unavailable",
@@ -695,14 +713,14 @@ pub(super) async fn handle_prompt_shortcuts(
             let entry = shortcut_entries(runtime, &ws)
                 .await?
                 .into_iter()
-                .find(|entry| entry["id"] == id)
+                .find(|entry| json_get(entry, "id") == &id)
                 .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "shortcut_not_found"))?;
             read_shortcut(
                 &ns,
                 &ws,
                 &id,
-                entry["revision"].as_str().unwrap_or_default(),
-                entry["bodyDocId"].as_str().unwrap_or_default(),
+                json_str(&entry, "revision").unwrap_or_default(),
+                json_str(&entry, "bodyDocId").unwrap_or_default(),
                 read_mode(runtime),
             )
             .await
@@ -789,13 +807,14 @@ async fn save_prompt_shortcut(
         dependency_summary: value.mentions.iter().map(|m| m.target.clone()).collect(),
     };
     let entries = shortcut_entries(runtime, ws).await?;
-    if entries
-        .iter()
-        .any(|e| e["id"] != value.id.as_str() && e["slug"] == value.slug.as_str())
-    {
+    if entries.iter().any(|e| {
+        json_get(e, "id") != value.id.as_str() && json_get(e, "slug") == value.slug.as_str()
+    }) {
         return Err(invalid());
     }
-    let existing = entries.iter().find(|e| e["id"] == value.id.as_str());
+    let existing = entries
+        .iter()
+        .find(|e| json_get(e, "id") == value.id.as_str());
     let value_json = serde_json::to_value(&value)
         .map_err(|e| PortError::new(PortErrorKind::Internal, format!("encode shortcut: {e}")))?;
 
@@ -808,10 +827,19 @@ async fn save_prompt_shortcut(
         Err(err) if err.kind == PortErrorKind::NotFound => json!({}),
         Err(err) => return Err(err),
     };
-    let revisions = root["revisions"].as_object().cloned().unwrap_or_default();
+    let revisions = root
+        .get("revisions")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
     let parents: BTreeSet<&str> = revisions
         .values()
-        .flat_map(|r| r["parents"].as_array().into_iter().flatten())
+        .flat_map(|r| {
+            r.get("parents")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+        })
         .filter_map(Value::as_str)
         .collect();
     let heads: Vec<&str> = revisions
@@ -820,7 +848,12 @@ async fn save_prompt_shortcut(
         .filter(|r| !parents.contains(r))
         .collect();
     if heads == [value.revision.as_str()] {
-        if root["contents"][&value.revision] != value_json {
+        if root
+            .get("contents")
+            .and_then(|c| c.get(&value.revision))
+            .unwrap_or(&Value::Null)
+            != &value_json
+        {
             return Err(changed());
         }
     } else {
@@ -904,7 +937,7 @@ pub(super) async fn handle_conversation_markdown(
     if let Some(ref target) = p.through_message_id {
         let Some(end_idx) = history
             .iter()
-            .position(|entry| entry.get("id").and_then(Value::as_str) == Some(target.as_str()))
+            .position(|entry| json_str(entry, "id") == Some(target.as_str()))
         else {
             return Err(PortError::new(
                 PortErrorKind::NotFound,
@@ -919,16 +952,14 @@ pub(super) async fn handle_conversation_markdown(
     }
 
     let mut md = String::new();
-    if let Some(title) = meta_fields
-        .get("title")
-        .and_then(Value::as_str)
+    if let Some(title) = meta_str(&meta_fields, "title")
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
         md.push_str(&format!("# {title}\n\n"));
     }
     for entry in &sliced {
-        let role = entry.get("role").and_then(Value::as_str).unwrap_or("user");
+        let role = json_str(entry, "role").unwrap_or("user");
         let label = p
             .participants
             .get(role)
@@ -938,15 +969,13 @@ pub(super) async fn handle_conversation_markdown(
             .get("items")
             .and_then(Value::as_array)
             .or_else(|| entry.get("content").and_then(Value::as_array));
-        let text = entry
-            .get("text")
-            .and_then(Value::as_str)
+        let text = json_str(entry, "text")
             .map(ToOwned::to_owned)
             .or_else(|| {
                 content_items
                     .map(|arr| {
                         arr.iter()
-                            .filter_map(|it| it.get("text").and_then(Value::as_str))
+                            .filter_map(|it| json_str(it, "text"))
                             .collect::<Vec<_>>()
                             .join("\n")
                     })
@@ -963,7 +992,7 @@ pub(super) async fn handle_conversation_markdown(
         md.push_str(&format!("## {label}\n\n{cleaned}\n\n"));
     }
     if let Some(last) = sliced.last()
-        && last.get("role").and_then(Value::as_str) == Some("assistant")
+        && json_str(last, "role") == Some("assistant")
         && last.get("finished").and_then(Value::as_bool) != Some(true)
         && !p.incomplete_notice.is_empty()
     {
@@ -992,8 +1021,8 @@ fn share_entry_text(entry: &Value) -> String {
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|item| item.get("type").and_then(Value::as_str) == Some("text"))
-        .filter_map(|item| item.get("text").and_then(Value::as_str))
+        .filter(|item| json_str(item, "type") == Some("text"))
+        .filter_map(|item| json_str(item, "text"))
         .filter(|t| !t.trim().is_empty())
         .collect();
     if !parts.is_empty() {
@@ -1059,11 +1088,11 @@ pub(super) async fn handle_conversation_share_messages(
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|item| item.get("userTurnId").and_then(Value::as_str))
+        .filter_map(|item| json_str(item, "userTurnId"))
         .collect();
     let mut messages = Vec::new();
     for (idx, entry) in history.iter().enumerate() {
-        let role = match entry.get("role").and_then(Value::as_str) {
+        let role = match json_str(entry, "role") {
             Some("assistant") => ConversationShareMessageRole::Assistant,
             Some("user") => ConversationShareMessageRole::User,
             _ => continue,
@@ -1081,7 +1110,7 @@ pub(super) async fn handle_conversation_share_messages(
         let text = share_entry_text(entry);
         let estimated_tokens = ((text.len() as f64) / 4.0).ceil();
         messages.push(ConversationShareMessage {
-            id: entry["id"]
+            id: json_get(entry, "id")
                 .as_str()
                 .map(ToOwned::to_owned)
                 .unwrap_or_else(|| format!("msg-{idx}")),
@@ -1095,7 +1124,7 @@ pub(super) async fn handle_conversation_share_messages(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned),
-            user_turn_id: entry["userTurnId"].as_str().map(ToOwned::to_owned),
+            user_turn_id: json_str(entry, "userTurnId").map(ToOwned::to_owned),
         });
     }
     if messages.is_empty() {
@@ -1108,22 +1137,10 @@ pub(super) async fn handle_conversation_share_messages(
     encode_result(
         "conversationShareMessages",
         ConversationShareMessagesResult::Ready {
-            title: meta_fields
-                .get("title")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            created_at: meta_fields
-                .get("createdAt")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            cli_type: meta_fields
-                .get("cliType")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            agent_type: meta_fields
-                .get("agentType")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
+            title: meta_str(&meta_fields, "title").map(ToOwned::to_owned),
+            created_at: meta_str(&meta_fields, "createdAt").map(ToOwned::to_owned),
+            cli_type: meta_str(&meta_fields, "cliType").map(ToOwned::to_owned),
+            agent_type: meta_str(&meta_fields, "agentType").map(ToOwned::to_owned),
             agent_name: None,
             messages,
         },
@@ -1325,15 +1342,13 @@ pub(super) async fn handle_session_workspace_path(
             }
         })?;
     let meta = lody_mobile_projection::doc_fields_from_meta(&rows, &room);
-    let machine_id = meta
-        .get("machineId")
-        .and_then(Value::as_str)
+    let machine_id = field_str(&meta, "machineId")
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let project = meta.get("project");
     let local_id = project
-        .filter(|pr| pr.get("kind").and_then(Value::as_str) == Some("local"))
-        .and_then(|pr| pr.get("localProjectId").and_then(Value::as_str))
+        .filter(|pr| json_str(pr, "kind") == Some("local"))
+        .and_then(|pr| json_str(pr, "localProjectId"))
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
@@ -1369,23 +1384,23 @@ pub(super) async fn handle_session_workspace_path(
             && let Ok(v) =
                 json_from_wire_value(loro_repo_client::loro_repo_types::WireValue(lp.value))
         {
-            local_root = v["rootPath"].as_str().map(ToOwned::to_owned);
+            local_root = json_str(&v, "rootPath").map(ToOwned::to_owned);
         }
     }
 
     let repo_full = project
         .and_then(|pr| {
-            if pr.get("kind").and_then(Value::as_str) == Some("github") {
-                pr.get("repoFullName").and_then(Value::as_str)
+            if json_str(pr, "kind") == Some("github") {
+                json_str(pr, "repoFullName")
             } else {
-                pr.get("githubRepoFullName").and_then(Value::as_str)
+                json_str(pr, "githubRepoFullName")
             }
         })
-        .or_else(|| meta.get("repoFullName").and_then(Value::as_str));
+        .or_else(|| field_str(&meta, "repoFullName"));
 
     let path = resolve_session_workspace_path(
         &p.session_id,
-        meta.get("parentSessionId").and_then(Value::as_str),
+        field_str(&meta, "parentSessionId"),
         meta.get("isWorktree").and_then(Value::as_bool) == Some(true),
         dotlody_path.as_deref(),
         local_root.as_deref(),
@@ -1441,7 +1456,7 @@ pub(super) async fn handle_unlink_pull_request(
         if let Some(links) = fields.get("prLinks").and_then(Value::as_array) {
             let filtered: Vec<Value> = links
                 .iter()
-                .filter(|item| item.get("url").and_then(Value::as_str) != Some(target_url))
+                .filter(|item| json_str(item, "url") != Some(target_url))
                 .cloned()
                 .collect();
             if filtered.len() != links.len() {
@@ -1454,7 +1469,7 @@ pub(super) async fn handle_unlink_pull_request(
                 );
             }
         }
-        if fields.get("prUrl").and_then(Value::as_str) == Some(target_url) {
+        if meta_str(&fields, "prUrl") == Some(target_url) {
             ops.push(
                 loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field(
                     &doc_id,
@@ -1494,7 +1509,7 @@ fn github_pull_request_key(raw: &str) -> Option<String> {
     let rest = rest
         .get(..8)
         .filter(|scheme| scheme.eq_ignore_ascii_case("https://"))
-        .map(|_| &rest[8..])?;
+        .and_then(|_| rest.get(8..))?;
     let (host, path) = rest.split_once('/')?;
     if !host.split(':').next()?.eq_ignore_ascii_case("github.com") {
         return None;
@@ -1568,9 +1583,7 @@ async fn resolve_file_target(
             }
         })?;
     let fields = lody_mobile_projection::doc_fields_from_meta(&rows, &room);
-    let machine_id = fields
-        .get("machineId")
-        .and_then(Value::as_str)
+    let machine_id = field_str(&fields, "machineId")
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
@@ -1580,17 +1593,14 @@ async fn resolve_file_target(
             )
         })?
         .to_string();
-    let owner_session_id = fields
-        .get("parentSessionId")
-        .and_then(Value::as_str)
+    let owner_session_id = field_str(&fields, "parentSessionId")
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(trimmed_sid)
         .to_string();
     let local_project_id = fields.get("project").and_then(|p| {
-        if p.get("kind").and_then(Value::as_str) == Some("local") {
-            p.get("localProjectId")
-                .and_then(Value::as_str)
+        if json_str(p, "kind") == Some("local") {
+            json_str(p, "localProjectId")
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
@@ -1621,7 +1631,7 @@ async fn resolve_file_target(
             &machine_room,
         ))
     };
-    let caps = &meta["protocolCapabilities"];
+    let caps = json_get(&meta, "protocolCapabilities");
     let user_id = runtime.resolved_user_id().await;
     let plain_reads = runtime.plain_reads.lock().clone();
     let plain_read = match (plain_reads.as_ref(), encrypted) {
@@ -1670,8 +1680,11 @@ async fn resolve_file_target(
         user_id,
         plain_read,
         v3,
-        diff_blobs: caps["codeCollabDiffBlobs"].as_u64() == Some(1),
-        on_demand: caps["codeCollabOnDemandQueries"].as_u64() == Some(1),
+        diff_blobs: caps.get("codeCollabDiffBlobs").and_then(Value::as_u64) == Some(1),
+        on_demand: caps
+            .get("codeCollabOnDemandQueries")
+            .and_then(Value::as_u64)
+            == Some(1),
         workspace_id: ws,
         machine_id,
         owner_session_id,
@@ -1693,8 +1706,8 @@ where
     F: FnMut(ResolvedFileTarget) -> Fut,
     Fut: std::future::Future<Output = PortResult<Value>>,
 {
-    let attempts = if can_retry_context_mismatch { 2 } else { 1 };
-    for attempt in 0..attempts {
+    let mut retried = false;
+    loop {
         let target = resolve_file_target(runtime, effective_workspace.clone(), session_id).await?;
         let mismatch = target
             .plain_read
@@ -1703,17 +1716,17 @@ where
         match run(target).await {
             Ok(value) => return Ok(value),
             Err(_)
-                if attempt + 1 < attempts
+                if can_retry_context_mismatch
+                    && !retried
                     && mismatch.as_ref().is_some_and(|flag| {
                         flag.swap(false, std::sync::atomic::Ordering::SeqCst)
                     }) =>
             {
-                continue;
+                retried = true;
             }
             Err(err) => return Err(err),
         }
     }
-    unreachable!()
 }
 
 async fn forward_file_rpc(
@@ -1779,14 +1792,14 @@ async fn read_machine_protocol_capability(
         Err(_) => return 0,
     };
     for (_canon, (key, val)) in scan.rows {
-        if key.len() == 2
-            && key[0].as_str() == Some("protocolCapabilities")
-            && key[1].as_str() == Some(cap_name)
+        if let [k0, k1] = key.as_slice()
+            && k0.as_str() == Some("protocolCapabilities")
+            && k1.as_str() == Some(cap_name)
         {
             return val.as_u64().unwrap_or(0);
         }
-        if key.len() == 1
-            && key[0].as_str() == Some("protocolCapabilities")
+        if let [k0] = key.as_slice()
+            && k0.as_str() == Some("protocolCapabilities")
             && let Some(v) = val.get(cap_name).and_then(Value::as_u64)
         {
             return v;
@@ -1819,10 +1832,10 @@ async fn meta_protocol_capability(
 }
 
 fn decode_encoded_text(val: &Value) -> PortResult<String> {
-    match val.get("encoding").and_then(Value::as_str) {
-        Some("plain") | Some("utf8-plain") => Ok(val["text"].as_str().unwrap_or("").to_string()),
+    match json_str(val, "encoding") {
+        Some("plain") | Some("utf8-plain") => Ok(json_str(val, "text").unwrap_or("").to_string()),
         Some("base64") => {
-            let b64 = val["data"].as_str().unwrap_or("");
+            let b64 = json_str(val, "data").unwrap_or("");
             let bytes = STANDARD.decode(b64).map_err(|err| {
                 PortError::new(
                     PortErrorKind::Internal,
@@ -1832,7 +1845,7 @@ fn decode_encoded_text(val: &Value) -> PortResult<String> {
             Ok(String::from_utf8_lossy(&bytes).into_owned())
         }
         Some("gzip-base64") | Some("utf8-gzip-base64") => {
-            let b64 = val["data"].as_str().unwrap_or("");
+            let b64 = json_str(val, "data").unwrap_or("");
             let compressed = STANDARD.decode(b64).map_err(|err| {
                 PortError::new(
                     PortErrorKind::Internal,
@@ -1855,10 +1868,10 @@ fn decode_encoded_text(val: &Value) -> PortResult<String> {
 }
 
 fn decode_diff_side(snapshot: &Value) -> PortResult<DiffSide> {
-    match snapshot.get("kind").and_then(Value::as_str) {
+    match json_str(snapshot, "kind") {
         Some("text") => Ok(DiffSide {
             kind: DiffSideKind::Text,
-            text: Some(decode_encoded_text(&snapshot["text"])?),
+            text: Some(decode_encoded_text(json_get(snapshot, "text"))?),
         }),
         Some("missing") => Ok(DiffSide {
             kind: DiffSideKind::Missing,
@@ -1885,8 +1898,8 @@ fn parse_sorted_entries(raw: &Value) -> Vec<DirectoryListingEntry> {
         .map(|arr| {
             arr.iter()
                 .filter_map(|item| {
-                    let name = item.get("name").and_then(Value::as_str)?.to_string();
-                    let kind = match item.get("type").and_then(Value::as_str)? {
+                    let name = json_str(item, "name")?.to_string();
+                    let kind = match json_str(item, "type")? {
                         "directory" => DirectoryListingEntryType::Directory,
                         "file" => DirectoryListingEntryType::File,
                         _ => return None,
@@ -1966,18 +1979,21 @@ pub(super) async fn handle_list_dir(
                         }),
                     )
                     .await?;
-                    if resp.get("status").and_then(Value::as_str) == Some("ok") {
+                    if json_str(&resp, "status") == Some("ok") {
                         return encode_result(
                             "listDir",
                             DirectoryListing {
                                 next_cursor: None,
                                 coverage: None,
-                                entries: parse_sorted_entries(&resp["entries"]),
-                                truncated: resp["truncated"].as_bool().unwrap_or(false),
+                                entries: parse_sorted_entries(json_get(&resp, "entries")),
+                                truncated: resp
+                                    .get("truncated")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
                             },
                         );
                     }
-                    let code = resp.get("code").and_then(Value::as_str).unwrap_or("");
+                    let code = json_str(&resp, "code").unwrap_or("");
                     if code != "unsupported_protocol" {
                         return Err(PortError::new(
                             PortErrorKind::Unavailable,
@@ -2011,8 +2027,11 @@ pub(super) async fn handle_list_dir(
                         DirectoryListing {
                             next_cursor: None,
                             coverage: None,
-                            entries: parse_sorted_entries(&resp["entries"]),
-                            truncated: resp["truncated"].as_bool().unwrap_or(false),
+                            entries: parse_sorted_entries(json_get(&resp, "entries")),
+                            truncated: resp
+                                .get("truncated")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
                         },
                     );
                 }
@@ -2031,21 +2050,23 @@ pub(super) async fn handle_list_dir(
                     }),
                 )
                 .await?;
-                if resp.get("status").and_then(Value::as_str) == Some("ok") {
+                if json_str(&resp, "status") == Some("ok") {
                     encode_result(
                         "listDir",
                         DirectoryListing {
                             next_cursor: None,
                             coverage: None,
-                            entries: parse_sorted_entries(&resp["entries"]),
-                            truncated: resp["truncated"].as_bool().unwrap_or(false),
+                            entries: parse_sorted_entries(json_get(&resp, "entries")),
+                            truncated: resp
+                                .get("truncated")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
                         },
                     )
                 } else {
                     Err(PortError::new(
                         PortErrorKind::Unavailable,
-                        resp.get("code")
-                            .and_then(Value::as_str)
+                        json_str(&resp, "code")
                             .unwrap_or("project_unavailable")
                             .to_string(),
                     ))
@@ -2090,7 +2111,7 @@ pub(super) async fn handle_read_file(
                     obj.insert("maxBytes".to_string(), json!(READ_FILE_MAX_BYTES));
                 }
                 let resp = forward_file_rpc(runtime, &target, "file/preview", rpc_params).await?;
-                let status = resp.get("status").and_then(Value::as_str).unwrap_or("");
+                let status = json_str(&resp, "status").unwrap_or("");
                 let resp_path = validated_path;
 
                 if status != "ok" {
@@ -2098,14 +2119,14 @@ pub(super) async fn handle_read_file(
                         "readFile",
                         FileContent::Error {
                             path: resp_path,
-                            code: resp["code"].as_str().unwrap_or("read_failed").to_string(),
-                            message: resp["message"].as_str().map(ToOwned::to_owned),
+                            code: json_str(&resp, "code").unwrap_or("read_failed").to_string(),
+                            message: json_str(&resp, "message").map(ToOwned::to_owned),
                         },
                     );
                 }
 
-                let bytes = resp["sizeBytes"].as_u64().unwrap_or(0) as usize;
-                let kind_str = resp.get("kind").and_then(Value::as_str).unwrap_or("text");
+                let bytes = resp.get("sizeBytes").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let kind_str = json_str(&resp, "kind").unwrap_or("text");
                 if kind_str == "binary" {
                     return encode_result(
                         "readFile",
@@ -2113,13 +2134,17 @@ pub(super) async fn handle_read_file(
                             path: resp_path,
                             kind: FileContentKind::Binary,
                             text: None,
-                            base64: resp["content"]["data"].as_str().map(ToOwned::to_owned),
-                            mime_type: resp["mimeType"].as_str().map(ToOwned::to_owned),
+                            base64: resp
+                                .get("content")
+                                .and_then(|v| v.get("data"))
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned),
+                            mime_type: json_str(&resp, "mimeType").map(ToOwned::to_owned),
                             bytes,
                         },
                     );
                 }
-                let text = decode_encoded_text(&resp["content"])?;
+                let text = decode_encoded_text(json_get(&resp, "content"))?;
                 encode_result(
                     "readFile",
                     FileContent::Ok {
@@ -2127,7 +2152,7 @@ pub(super) async fn handle_read_file(
                         kind: FileContentKind::Text,
                         text: Some(text),
                         base64: None,
-                        mime_type: resp["mimeType"].as_str().map(ToOwned::to_owned),
+                        mime_type: json_str(&resp, "mimeType").map(ToOwned::to_owned),
                         bytes,
                     },
                 )
@@ -2193,12 +2218,12 @@ pub(super) async fn handle_read_file_chunk(
                 }
                 let resp =
                     forward_file_rpc(runtime, &target, "file/download-chunk", rpc_params).await?;
-                if resp.get("status").and_then(Value::as_str) != Some("ok") {
+                if json_str(&resp, "status") != Some("ok") {
                     return encode_result(
                         "readFileChunk",
                         FileChunk::Error {
                             path: validated_path,
-                            code: resp["code"].as_str().unwrap_or("read_failed").to_string(),
+                            code: json_str(&resp, "code").unwrap_or("read_failed").to_string(),
                         },
                     );
                 }
@@ -2206,10 +2231,13 @@ pub(super) async fn handle_read_file_chunk(
                     "readFileChunk",
                     FileChunk::Ok {
                         path: validated_path,
-                        revision: resp["revision"].as_str().unwrap_or("").to_string(),
-                        size_bytes: resp["sizeBytes"].as_u64().unwrap_or(0),
-                        offset: resp["offset"].as_u64().unwrap_or(p.offset),
-                        data: resp["data"].as_str().unwrap_or("").to_string(),
+                        revision: json_str(&resp, "revision").unwrap_or("").to_string(),
+                        size_bytes: resp.get("sizeBytes").and_then(Value::as_u64).unwrap_or(0),
+                        offset: resp
+                            .get("offset")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(p.offset),
+                        data: json_str(&resp, "data").unwrap_or("").to_string(),
                     },
                 )
             }
@@ -2328,14 +2356,16 @@ pub(super) async fn handle_turn_diff(
 
 fn to_diff_result(resp: &Value, base: DiffBase, fallback_path: &str) -> PortResult<Value> {
     let path = fallback_path.to_owned();
-    if resp.get("status").and_then(Value::as_str) != Some("ok") {
+    if json_str(resp, "status") != Some("ok") {
         return encode_result(
             "diffResult",
             DiffResult::Unavailable {
                 base,
                 path,
-                reason: resp["reason"].as_str().unwrap_or("unavailable").to_string(),
-                message: resp["message"].as_str().map(ToOwned::to_owned),
+                reason: json_str(resp, "reason")
+                    .unwrap_or("unavailable")
+                    .to_string(),
+                message: json_str(resp, "message").map(ToOwned::to_owned),
             },
         );
     }
@@ -2346,8 +2376,8 @@ fn to_diff_result(resp: &Value, base: DiffBase, fallback_path: &str) -> PortResu
             coverage: None,
             base,
             path,
-            old: decode_diff_side(&resp["oldSnapshot"])?,
-            new: decode_diff_side(&resp["newSnapshot"])?,
+            old: decode_diff_side(json_get(resp, "oldSnapshot"))?,
+            new: decode_diff_side(json_get(resp, "newSnapshot"))?,
             add: resp.get("add").and_then(Value::as_u64),
             del: resp.get("del").and_then(Value::as_u64),
         },
@@ -2399,31 +2429,39 @@ pub(super) async fn handle_workspace_changes(
                     rpc_params,
                 )
                 .await?;
-                if resp.get("status").and_then(Value::as_str) != Some("ok") {
+                if json_str(&resp, "status") != Some("ok") {
                     return encode_result(
                         "workspaceChanges",
                         WorkspaceChanges::Unavailable {
-                            reason: resp["reason"].as_str().unwrap_or("unavailable").to_string(),
-                            message: resp["message"].as_str().map(ToOwned::to_owned),
+                            reason: json_str(&resp, "reason")
+                                .unwrap_or("unavailable")
+                                .to_string(),
+                            message: json_str(&resp, "message").map(ToOwned::to_owned),
                         },
                     );
                 }
-                let base = resp["base"].as_str().unwrap_or("HEAD").to_string();
-                let mut files: Vec<WorkspaceChangesFileItem> = resp["entries"]
+                let base = json_str(&resp, "base").unwrap_or("HEAD").to_string();
+                let mut files: Vec<WorkspaceChangesFileItem> = json_get(&resp, "entries")
                     .as_array()
                     .map(|arr| {
                         arr.iter()
-                            .filter(|e| {
-                                e.get("status").and_then(Value::as_str) != Some("unavailable")
-                            })
+                            .filter(|e| json_str(e, "status") != Some("unavailable"))
                             .filter_map(|e| {
                                 let raw = manifest::display_path(e.get("path")?.as_str()?)?;
                                 let path = target.mounts.display(&raw);
-                                let kind = if e.get("status").and_then(Value::as_str) == Some("ok")
-                                {
-                                    if e["oldSnapshot"]["kind"].as_str() == Some("missing") {
+                                let kind = if json_str(e, "status") == Some("ok") {
+                                    if e.get("oldSnapshot")
+                                        .and_then(|v| v.get("kind"))
+                                        .and_then(Value::as_str)
+                                        == Some("missing")
+                                    {
                                         Some(WorkspaceChangesFileKind::Added)
-                                    } else if e["newSnapshot"]["kind"].as_str() == Some("missing") {
+                                    } else if e
+                                        .get("newSnapshot")
+                                        .and_then(|v| v.get("kind"))
+                                        .and_then(Value::as_str)
+                                        == Some("missing")
+                                    {
                                         Some(WorkspaceChangesFileKind::Deleted)
                                     } else {
                                         Some(WorkspaceChangesFileKind::Modified)
@@ -2518,12 +2556,15 @@ pub(super) async fn expand_turn_references(
             let Some(skill) = skills.iter().find(|s| s.token == name) else {
                 continue;
             };
-            if text[end..].trim_start().starts_with("[Skill Path](") {
+            if text
+                .get(end..)
+                .is_some_and(|tail| tail.trim_start().starts_with("[Skill Path]("))
+            {
                 continue;
             }
             skill_prompt(skill)
         } else if let Some(slug) = token.strip_prefix("/shortcut:") {
-            let mut found = shortcuts.iter().filter(|e| e["slug"] == slug);
+            let mut found = shortcuts.iter().filter(|e| json_get(e, "slug") == slug);
             let (Some(entry), None) = (found.next(), found.next()) else {
                 return Err(unavailable("shortcut_unavailable"));
             };
@@ -2538,7 +2579,9 @@ pub(super) async fn expand_turn_references(
             )
             .await
             .map_err(|_| unavailable("shortcut_unavailable"))?;
-            read["shortcut"]["prompt"]
+            read.get("shortcut")
+                .and_then(|v| v.get("prompt"))
+                .unwrap_or(&Value::Null)
                 .as_str()
                 .filter(|p| !p.trim().is_empty())
                 .ok_or_else(|| unavailable("shortcut_unavailable"))?
@@ -2571,9 +2614,7 @@ pub(super) async fn expand_turn_references(
             };
             let name = match snap.as_ref().and_then(|snap| {
                 snap.workspace_rows.iter().find_map(|row| {
-                    (row.key.len() == 2
-                        && row.key[0].as_str() == Some("agentRole")
-                        && row.key[1].as_str() == Some(id))
+                    matches!(row.key.as_slice(), [k0, k1] if k0.as_str() == Some("agentRole") && k1.as_str() == Some(id))
                     .then(|| {
                         row.value
                             .as_ref()?
@@ -2601,11 +2642,15 @@ pub(super) async fn expand_turn_references(
         } else {
             continue;
         };
-        out.push_str(&text[cursor..start]);
+        if let Some(chunk) = text.get(cursor..start) {
+            out.push_str(chunk);
+        }
         out.push_str(&replacement);
         cursor = end;
     }
-    out.push_str(&text[cursor..]);
+    if let Some(tail) = text.get(cursor..) {
+        out.push_str(tail);
+    }
     Ok(out)
 }
 
@@ -2645,7 +2690,7 @@ fn reference_tokens(text: &str) -> Vec<(usize, usize, &str)> {
     }
     ranges
         .into_iter()
-        .map(|(s, e)| (s, e, &text[s..e]))
+        .filter_map(|(s, e)| text.get(s..e).map(|tok| (s, e, tok)))
         .filter(|(_, _, token)| is_reference(token))
         .collect()
 }
@@ -2668,7 +2713,9 @@ pub(super) async fn skill_mentions(
     local_project_id: Option<&str>,
 ) -> PortResult<(Vec<SkillMention>, bool, bool)> {
     let request = |mut req: Value| {
-        req["requestedByUserId"] = json!(user_id);
+        if let Some(obj) = req.as_object_mut() {
+            obj.insert("requestedByUserId".to_owned(), json!(user_id));
+        }
         super::project_control(runtime, ws, machine_id, req)
     };
     let global = request(json!({ "type": "local-project/list-global-skills" })).await;
@@ -2697,10 +2744,10 @@ pub(super) async fn skill_mentions(
     let mut truncated = false;
     let mut groups: Vec<&Value> = Vec::new();
     for reply in &good {
-        truncated |= reply["truncated"].as_bool().unwrap_or(false);
-        groups.extend(reply["groups"].as_array().into_iter().flatten());
+        truncated |= json_get(reply, "truncated") == true;
+        groups.extend(json_get(reply, "groups").as_array().into_iter().flatten());
     }
-    let rank = |g: &Value| match g["scope"].as_str() {
+    let rank = |g: &Value| match json_str(g, "scope") {
         Some("project") => 0,
         Some("global") => 1,
         Some("system") => 2,
@@ -2709,28 +2756,38 @@ pub(super) async fn skill_mentions(
     groups.sort_by(|a, b| {
         rank(a)
             .cmp(&rank(b))
-            .then_with(|| text_of(&a["dir"]).cmp(text_of(&b["dir"])))
+            .then_with(|| text_of(json_get(a, "dir")).cmp(text_of(json_get(b, "dir"))))
     });
     let mut items: Vec<SkillMention> = Vec::new();
     for group in groups {
-        truncated |= group["truncated"].as_bool().unwrap_or(false);
-        incomplete |= !group["error"].is_null();
-        for skill in group["skills"].as_array().into_iter().flatten() {
-            let path = if group["scope"] == "project" {
-                text_of(&skill["relativePath"])
+        truncated |= group
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        incomplete |= !group.get("error").is_none_or(Value::is_null);
+        for skill in group
+            .get("skills")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let path = if json_get(group, "scope") == "project" {
+                text_of(json_get(skill, "relativePath"))
             } else {
-                skill["absolutePath"]
+                json_get(skill, "absolutePath")
                     .as_str()
-                    .unwrap_or_else(|| text_of(&skill["relativePath"]))
+                    .unwrap_or_else(|| text_of(json_get(skill, "relativePath")))
             };
-            let name = text_of(&skill["name"]);
+            let name = text_of(json_get(skill, "name"));
             if path.is_empty() || name.is_empty() || !path.to_lowercase().ends_with("/skill.md") {
                 incomplete = true;
                 continue;
             }
             let trimmed = name.trim();
             let token = if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
-                let dir = &path[..path.len() - "/SKILL.md".len()];
+                let dir = path
+                    .get(..path.len().saturating_sub("/SKILL.md".len()))
+                    .unwrap_or(path);
                 dir.rsplit('/')
                     .find(|s| !s.is_empty())
                     .unwrap_or_default()
@@ -2743,10 +2800,10 @@ pub(super) async fn skill_mentions(
             if token.is_empty() || items.iter().any(|i| i.token == token) {
                 continue;
             }
-            let subtitle = skill["description"]
+            let subtitle = json_get(skill, "description")
                 .as_str()
                 .filter(|d| !d.is_empty())
-                .unwrap_or_else(|| text_of(&group["dir"]));
+                .unwrap_or_else(|| text_of(json_get(group, "dir")));
             items.push(SkillMention {
                 path: path.to_string(),
                 name: name.to_string(),
@@ -2858,12 +2915,17 @@ pub(crate) async fn session_mcp_selection(
             let from_session = mq
                 .iter()
                 .rev()
-                .map(|item| &item["acpSessionConfig"]["mcpServerIds"])
-                .chain(
-                    latest_user_turn
-                        .into_iter()
-                        .map(|entry| &entry["inputConfig"]["mcpServerIds"]),
-                )
+                .map(|item| {
+                    item.get("acpSessionConfig")
+                        .and_then(|v| v.get("mcpServerIds"))
+                        .unwrap_or(&Value::Null)
+                })
+                .chain(latest_user_turn.into_iter().map(|entry| {
+                    entry
+                        .get("inputConfig")
+                        .and_then(|v| v.get("mcpServerIds"))
+                        .unwrap_or(&Value::Null)
+                }))
                 .find_map(Value::as_array)
                 .map(|arr| {
                     arr.iter()
@@ -2885,28 +2947,30 @@ pub(crate) async fn session_mcp_selection(
     let mut ws_sync = sync_workspace_flock_rows(runtime, &ws, &ns, &coord, false).await?;
     let catalog = lody_mobile_projection::build_mcp_catalog(&ws_sync.rows, ws_sync.synced);
     let project = session_meta.get("project").cloned().unwrap_or(Value::Null);
-    let project_key = match project["kind"].as_str() {
+    let project_key = match json_str(&project, "kind") {
         Some("github") => Some(format!(
             "github:{}",
-            text_of(&project["repoFullName"]).trim().to_lowercase()
+            text_of(json_get(&project, "repoFullName"))
+                .trim()
+                .to_lowercase()
         ))
         .filter(|k| k.len() > "github:".len()),
         Some("local") => {
-            let machine = session_meta
-                .get("machineId")
-                .and_then(Value::as_str)
+            let machine = meta_str(session_meta, "machineId")
                 .unwrap_or_default()
                 .trim();
-            let local = text_of(&project["localProjectId"]).trim();
+            let local = text_of(json_get(&project, "localProjectId")).trim();
             (!machine.is_empty() && !local.is_empty()).then(|| format!("{machine}:local:{local}"))
         }
         _ => None,
     };
     let selected: Vec<String> = match (persisted, &project_key) {
         (Some(ids), _) => ids,
-        (None, Some(key)) if catalog.project_defaults.contains_key(key) => {
-            catalog.project_defaults[key].clone()
-        }
+        (None, Some(key)) if catalog.project_defaults.contains_key(key) => catalog
+            .project_defaults
+            .get(key)
+            .cloned()
+            .unwrap_or_default(),
         _ => catalog
             .servers
             .iter()

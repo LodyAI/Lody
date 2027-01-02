@@ -216,15 +216,18 @@ impl RealtimeJournalStorePort for InMemoryRealtimeJournalStore {
                 .unwrap_or(local_now_ms);
             state.observed_time_ms.insert(clock_key, accepted_now);
             if expires_at_ms <= accepted_now {
-                let stored = state.records.get(key).expect("request retained under lock");
+                let stored = state.records.get(key).ok_or_else(|| {
+                    lody_telemetry::tracing::error!("realtime journal record missing under lock");
+                    journal_error(PortErrorKind::Internal, "e2ee_realtime_record_missing")
+                })?;
                 return Ok(RealtimeClaimResult::Expired(to_record(stored)));
             }
         }
 
-        let stored = state
-            .records
-            .get_mut(key)
-            .expect("request retained under lock");
+        let stored = state.records.get_mut(key).ok_or_else(|| {
+            lody_telemetry::tracing::error!("realtime journal record missing under lock");
+            journal_error(PortErrorKind::Internal, "e2ee_realtime_record_missing")
+        })?;
         stored.state = StoredState::Started {
             claim_id: claim_id.clone(),
         };

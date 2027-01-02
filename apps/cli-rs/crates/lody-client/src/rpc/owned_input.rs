@@ -56,13 +56,27 @@ pub(super) fn offered(root: &Value, input: &str) -> bool {
 }
 
 fn legacy(root: &Value, input: &str) -> bool {
-    root["history"]
+    root.get("history")
+        .unwrap_or(&serde_json::Value::Null)
         .as_array()
-        .is_some_and(|entries| entries.iter().any(|e| e["id"] == input))
-        || root["mq"]
+        .is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|e| e.get("id").unwrap_or(&serde_json::Value::Null) == input)
+        })
+        || root
+            .get("mq")
+            .unwrap_or(&serde_json::Value::Null)
             .as_array()
-            .is_some_and(|rows| rows.iter().any(|r| r["userTurnId"] == input))
-        || root["humanInputReceipts"].get(input).is_some()
+            .is_some_and(|rows| {
+                rows.iter()
+                    .any(|r| r.get("userTurnId").unwrap_or(&serde_json::Value::Null) == input)
+            })
+        || root
+            .get("humanInputReceipts")
+            .unwrap_or(&serde_json::Value::Null)
+            .get(input)
+            .is_some()
 }
 
 impl Owner {
@@ -74,10 +88,10 @@ impl Owner {
             "workspaceId":self.workspace.0,"backend":self.backend()})
     }
     fn matches(&self, row: &Value) -> bool {
-        row["machineId"] == self.machine
-            && row["userId"] == self.user
-            && row["sessionId"] == self.session.0
-            && row["workspaceId"] == self.workspace.0
+        row.get("machineId").unwrap_or(&serde_json::Value::Null) == &self.machine
+            && row.get("userId").unwrap_or(&serde_json::Value::Null) == &self.user
+            && row.get("sessionId").unwrap_or(&serde_json::Value::Null) == &self.session.0
+            && row.get("workspaceId").unwrap_or(&serde_json::Value::Null) == &self.workspace.0
     }
     // Re-read machine and account scope on every invocation. A cached offer
     // remains binding even if the capability disappears during an upgrade.
@@ -180,7 +194,7 @@ impl Owner {
         }
         let req = self.request(op, command);
         let mut value = json!(req);
-        value["workspaceId"] = json!(self.workspace.0);
+        crate::util::json_set(&mut value, "workspaceId", json!(self.workspace.0))?;
         Ok(
             json!({"id":input,"state":"prepared","ownedRequest":sorted(value)?,
             "ownedRevision":format!("qr1:{}",self.fingerprint(&req)?)}),
@@ -234,7 +248,7 @@ impl Owner {
 
     fn check(&self, req: &QueueRequest, r: &Receipt) -> PortResult<()> {
         if r.operation_id != req.operation_id
-            || json!(req.command)["action"] != r.action
+            || json!(req.command).get("action").and_then(Value::as_str) != Some(r.action.as_str())
             || r.fingerprint != self.fingerprint(req)?
         {
             return Err(unconfirmed());
@@ -305,12 +319,14 @@ impl Owner {
             json!(req),
         )
         .await?;
-        if reply["type"] != "session/queue-operation_response"
-            || reply["sessionId"] != self.session.0
+        if reply.get("type").unwrap_or(&serde_json::Value::Null)
+            != "session/queue-operation_response"
+            || reply.get("sessionId").unwrap_or(&serde_json::Value::Null) != &self.session.0
         {
             return Err(unconfirmed());
         }
-        let receipt = Receipt::read(&reply["receipt"]).ok_or_else(unconfirmed)?;
+        let receipt = Receipt::read(reply.get("receipt").unwrap_or(&serde_json::Value::Null))
+            .ok_or_else(unconfirmed)?;
         self.check(req, &receipt)?;
         Ok(receipt)
     }
@@ -374,16 +390,26 @@ pub(super) async fn offer(
     body: QueueBody,
 ) -> PortResult<Option<Value>> {
     if offered(root, input)
-        || root["history"].as_array().is_some_and(|entries| {
-            entries
-                .iter()
-                .any(|e| e["id"] == input && e.get("queueRevisionId").is_some())
-        })
+        || root
+            .get("history")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|entries| {
+                entries.iter().any(|e| {
+                    e.get("id").unwrap_or(&serde_json::Value::Null) == input
+                        && e.get("queueRevisionId").is_some()
+                })
+            })
     {
         return Ok(Some(unknown(input)));
     }
-    let legacy_pending = root["mq"].as_array().is_some_and(|q| !q.is_empty());
-    let owned_pending = root["inputQueue"].as_array().is_some_and(|q| !q.is_empty());
+    let legacy_pending = root
+        .get("mq")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|q| !q.is_empty());
+    let owned_pending = root
+        .get("inputQueue")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|q| !q.is_empty());
     if legacy(root, input) {
         return Ok(None);
     }
@@ -394,20 +420,25 @@ pub(super) async fn offer(
     if owner.machine != machine || owner.user != user {
         return Err(changed());
     }
-    let history = root["history"]
+    let history = root
+        .get("history")
+        .unwrap_or(&serde_json::Value::Null)
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
     let remote = lody_mobile_projection::roost_history::reconstruct_roost_entries_with_options(
         roost, options,
     );
-    if remote
-        .iter()
-        .any(|e| e["id"] == input && e.get("queueRevisionId").is_some())
-    {
+    if remote.iter().any(|e| {
+        e.get("id").unwrap_or(&serde_json::Value::Null) == input
+            && e.get("queueRevisionId").is_some()
+    }) {
         return Ok(Some(unknown(input)));
     }
-    if remote.iter().any(|e| e["id"] == input) {
+    if remote
+        .iter()
+        .any(|e| e.get("id").unwrap_or(&serde_json::Value::Null) == input)
+    {
         return Ok(None);
     }
     let target = params
@@ -419,7 +450,11 @@ pub(super) async fn offer(
         && (params.queue == Some(true)
             || legacy_pending
             || owned_pending
-            || root["meta"]["queuePaused"] == true
+            || root
+                .get("meta")
+                .and_then(|v| v.get("queuePaused"))
+                .unwrap_or(&serde_json::Value::Null)
+                == true
             || super::turns_helpers::entries_have_in_flight(history, Some(input))
             || super::turns_helpers::entries_have_in_flight(&remote, Some(input)));
     let direct = owner.owns_input
@@ -435,8 +470,11 @@ pub(super) async fn offer(
 }
 
 pub(super) fn bound(params: &Value) -> bool {
-    params["readOnly"] == true
-        || params["repairDispatch"] == true
+    params.get("readOnly").unwrap_or(&serde_json::Value::Null) == true
+        || params
+            .get("repairDispatch")
+            .unwrap_or(&serde_json::Value::Null)
+            == true
         || [
             "ownedRequest",
             "ownedRevision",
@@ -459,7 +497,12 @@ impl Owner {
     // Any disagreement, including a malformed receipt, means inspect only.
     fn inspect_input(&self, root: &Value, req: &QueueRequest, input: &str) -> Option<State> {
         let op = req.operation_id.as_str();
-        if root["inputQueueReceipts"].get(op).is_none() {
+        if root
+            .get("inputQueueReceipts")
+            .unwrap_or(&serde_json::Value::Null)
+            .get(op)
+            .is_none()
+        {
             return offered(root, input).then_some(State::Pending);
         }
         let Some(receipt) = Receipt::lookup(root, op) else {
@@ -471,11 +514,17 @@ impl Owner {
         if receipt.action == "enqueue" {
             return Some(self.enqueue_state(root, input, &receipt));
         }
-        if root["inputQueueHeads"][input] != op
-            || !receipt
-                .revision_id
-                .as_ref()
-                .is_some_and(|rev| root["inputQueueClaims"][rev] == op)
+        if root
+            .get("inputQueueHeads")
+            .and_then(|h| h.get(input))
+            .unwrap_or(&Value::Null)
+            != op
+            || !receipt.revision_id.as_ref().is_some_and(|rev| {
+                root.get("inputQueueClaims")
+                    .and_then(|c| c.get(rev))
+                    .unwrap_or(&Value::Null)
+                    == op
+            })
         {
             return Some(State::Pending);
         }
@@ -484,9 +533,9 @@ impl Owner {
 
     fn unclaimed(&self, root: &Value, input: &str, rev: &str) -> bool {
         host_queue(root).any(|row| {
-            row["userTurnId"] == input
-                && row["$cid"] == rev
-                && row["claim"].is_null()
+            row.get("userTurnId").unwrap_or(&serde_json::Value::Null) == input
+                && row.get("$cid").unwrap_or(&Value::Null) == rev
+                && row.get("claim").is_none_or(serde_json::Value::is_null)
                 && self.matches(&row)
         })
     }
@@ -495,7 +544,13 @@ impl Owner {
         let Some(rev) = r.revision_id.as_deref() else {
             return State::Pending;
         };
-        if root["inputQueueHeads"][input] == r.operation_id && self.unclaimed(root, input, rev) {
+        if root
+            .get("inputQueueHeads")
+            .and_then(|h| h.get(input))
+            .unwrap_or(&Value::Null)
+            == &r.operation_id
+            && self.unclaimed(root, input, rev)
+        {
             return State::Queued;
         }
         if Receipt::evidence(root, input, rev)
@@ -513,23 +568,32 @@ impl Owner {
         id: &str,
         entry: Option<&Value>,
     ) -> Option<State> {
-        let rev = options["queueSourceCid"].as_str()?;
-        let input = options["queueSourceId"].as_str()?;
-        let target = match &options["steerTarget"] {
+        let rev = options.get("queueSourceCid").and_then(Value::as_str)?;
+        let input = options.get("queueSourceId").and_then(Value::as_str)?;
+        let target = match options.get("steerTarget").unwrap_or(&Value::Null) {
             Value::Null => None,
             value => Some(value.as_str()?),
         };
         if !revision(rev)
-            || options["queueSourceRevision"] != rev[4..]
+            || rev.get(4..).is_none_or(|suffix| {
+                options.get("queueSourceRevision").and_then(Value::as_str) != Some(suffix)
+            })
             || (id != input && id != destination_id(input, true))
         {
             return None;
         }
-        if root["inputQueueClaims"].get(rev).is_none() {
+        if root
+            .get("inputQueueClaims")
+            .and_then(|c| c.get(rev))
+            .is_none()
+        {
             if entry.is_some() {
                 return None;
             }
-            let r = Receipt::lookup(root, options["queueOperationId"].as_str()?)?;
+            let r = Receipt::lookup(
+                root,
+                options.get("queueOperationId").and_then(Value::as_str)?,
+            )?;
             if r.state != "rejected"
                 || r.revision_id.as_deref() != Some(rev)
                 || r.action != if target.is_some() { "steer" } else { "send" }
@@ -542,7 +606,12 @@ impl Owner {
             {
                 return None;
             }
-            let head = Receipt::lookup(root, root["inputQueueHeads"][input].as_str()?)?;
+            let head = Receipt::lookup(
+                root,
+                root.get("inputQueueHeads")
+                    .and_then(|h| h.get(input))
+                    .and_then(Value::as_str)?,
+            )?;
             if head.state == "accepted"
                 && head.input_id.as_deref() == Some(input)
                 && matches!(head.action.as_str(), "enqueue" | "save" | "pause")
@@ -556,11 +625,11 @@ impl Owner {
         let r = Receipt::evidence(root, id, rev)?;
         let row = entry?;
         if r.input_id.as_deref() != Some(input)
-            || row["role"] != "user"
-            || row["userId"] != self.user
-            || row["id"] != id
-            || row["queueRevisionId"] != rev
-            || host_queue(root).any(|item| item["$cid"] == rev)
+            || row.get("role").unwrap_or(&Value::Null) != "user"
+            || row.get("userId").unwrap_or(&Value::Null) != &self.user
+            || row.get("id").unwrap_or(&Value::Null) != id
+            || row.get("queueRevisionId").unwrap_or(&Value::Null) != rev
+            || host_queue(root).any(|item| item.get("$cid").unwrap_or(&Value::Null) == rev)
         {
             return None;
         }
@@ -582,7 +651,12 @@ impl Owner {
         entry: Option<&Value>,
         read_only: bool,
     ) -> Value {
-        if root["inputQueueOffers"][input] != self.marker() {
+        if root
+            .get("inputQueueOffers")
+            .and_then(|o| o.get(input))
+            .unwrap_or(&Value::Null)
+            != &self.marker()
+        {
             return pending();
         }
         // Compatibility only: an old marker is not a recoverable command.
@@ -597,17 +671,21 @@ impl Owner {
             if state == State::Pending
                 || entry.is_some_and(|e| {
                     state != State::Settled
-                        || e["id"] != input
-                        || e["userId"] != self.user
-                        || e["role"] != "user"
-                        || e["queueRevisionId"].as_str() != r.revision_id.as_deref()
+                        || e.get("id").unwrap_or(&serde_json::Value::Null) != input
+                        || e.get("userId").unwrap_or(&serde_json::Value::Null) != &self.user
+                        || e.get("role").unwrap_or(&serde_json::Value::Null) != "user"
+                        || e.get("queueRevisionId").and_then(serde_json::Value::as_str)
+                            != r.revision_id.as_deref()
                 })
             {
                 return pending();
             }
             return json!({"state":state,"revisionId":r.revision_id});
         }
-        if entry.is_some() || host_queue(root).any(|row| row["userTurnId"] == input) {
+        if entry.is_some()
+            || host_queue(root)
+                .any(|row| row.get("userTurnId").unwrap_or(&serde_json::Value::Null) == input)
+        {
             return pending();
         }
         if !read_only {
@@ -644,10 +722,15 @@ pub(super) async fn inspect(
         return Ok(bound.then(pending));
     }
     if !bound && !offered(root, input) {
-        let versioned = root["history"].as_array().is_some_and(|rows| {
-            rows.iter()
-                .any(|v| v["id"] == input && v.get("queueRevisionId").is_some())
-        });
+        let versioned = root
+            .get("history")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|rows| {
+                rows.iter().any(|v| {
+                    v.get("id").unwrap_or(&serde_json::Value::Null) == input
+                        && v.get("queueRevisionId").is_some()
+                })
+            });
         return Ok(versioned.then(pending));
     }
     let user = require_user_id(runtime, None).await?;
@@ -665,23 +748,39 @@ pub(super) async fn inspect(
         roost: is_roost_session(meta),
         owns_input: false,
     });
-    let read_only = options["readOnly"] == true || !writable;
-    let target = options["steerTarget"].as_str();
-    if !options["ownedRequest"].is_null() || !options["ownedRevision"].is_null() {
-        if !options["queueSourceCid"].is_null() {
+    let read_only =
+        options.get("readOnly").unwrap_or(&serde_json::Value::Null) == true || !writable;
+    let target = options
+        .get("steerTarget")
+        .and_then(serde_json::Value::as_str);
+    if !options
+        .get("ownedRequest")
+        .is_none_or(serde_json::Value::is_null)
+        || !options
+            .get("ownedRevision")
+            .is_none_or(serde_json::Value::is_null)
+    {
+        if !options
+            .get("queueSourceCid")
+            .is_none_or(serde_json::Value::is_null)
+        {
             return Ok(Some(pending()));
         }
         let req = owner.read_input(
-            &options["ownedRequest"],
+            options
+                .get("ownedRequest")
+                .unwrap_or(&serde_json::Value::Null),
             input,
             target,
-            options["ownedRevision"].as_str(),
+            options
+                .get("ownedRevision")
+                .and_then(serde_json::Value::as_str),
         )?;
         let enqueue = matches!(req.command, QueueCommand::Enqueue { .. });
         if let Some(state) = owner.inspect_input(root, &req, input) {
             return Ok(Some(
                 if enqueue && matches!(state, State::Queued | State::Settled) {
-                    json!({"state":state,"revisionId":options["ownedRevision"]})
+                    json!({"state":state,"revisionId":options.get("ownedRevision").unwrap_or(&serde_json::Value::Null)})
                 } else {
                     json!({"state":state})
                 },
@@ -715,14 +814,24 @@ pub(super) async fn inspect(
         .map_err(|_| unconfirmed())?
         .map(|e| e.entry)
     } else {
-        root["history"]
+        root.get("history")
+            .unwrap_or(&serde_json::Value::Null)
             .as_array()
-            .and_then(|rows| rows.iter().find(|v| v["id"] == input))
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|v| v.get("id").unwrap_or(&serde_json::Value::Null) == input)
+            })
             .cloned()
     };
-    if !options["queueSourceCid"].is_null()
-        || !options["queueSourceId"].is_null()
-        || !options["queueSourceRevision"].is_null()
+    if !options
+        .get("queueSourceCid")
+        .is_none_or(serde_json::Value::is_null)
+        || !options
+            .get("queueSourceId")
+            .is_none_or(serde_json::Value::is_null)
+        || !options
+            .get("queueSourceRevision")
+            .is_none_or(serde_json::Value::is_null)
     {
         let state = owner
             .inspect_transfer(root, options, input, entry.as_ref())
@@ -737,11 +846,11 @@ pub(super) async fn inspect(
         ));
     }
     if let Some(e) = entry
-        && e["role"] == "user"
-        && e["userId"] == owner.user
+        && e.get("role").unwrap_or(&serde_json::Value::Null) == "user"
+        && e.get("userId").unwrap_or(&serde_json::Value::Null) == &owner.user
         && e.get("queueRevisionId").is_none()
         && matches!(
-            e["status"].as_str(),
+            e.get("status").and_then(serde_json::Value::as_str),
             Some("handled" | "failed" | "canceled")
         )
     {
@@ -759,17 +868,25 @@ fn rejection(reason: &str) -> Value {
     json!({"state":"rejected","reason":reason})
 }
 fn matched_destination(row: &Value, r: &Receipt) -> bool {
-    let Some(id) = row["userTurnId"].as_str() else {
+    let Some(id) = row.get("userTurnId").and_then(serde_json::Value::as_str) else {
         return false;
     };
-    let destination = destination_id(id, row["paused"] == true);
+    let destination = destination_id(
+        id,
+        row.get("paused").unwrap_or(&serde_json::Value::Null) == true,
+    );
     r.input_id.as_deref() == Some(id) && r.destination_id.as_ref() == Some(&destination)
 }
 fn operation_id(params: &Value) -> PortResult<String> {
-    if params["queueOperationId"].is_null() {
+    if params
+        .get("queueOperationId")
+        .is_none_or(serde_json::Value::is_null)
+    {
         return random_uuid_v4();
     }
-    params["queueOperationId"]
+    params
+        .get("queueOperationId")
+        .unwrap_or(&serde_json::Value::Null)
         .as_str()
         .filter(|s| identifier(s))
         .map(String::from)
@@ -814,13 +931,18 @@ pub(super) async fn manage(
     };
     let (_, root) = read_session_doc_root_strict(runtime, ns, ws, sid).await?;
     if let Manage::Reorder { ordered_ids, .. } = parsed {
-        let Some(expected) = params["expectedIds"]
+        let Some(expected) = params
+            .get("expectedIds")
+            .unwrap_or(&serde_json::Value::Null)
             .as_array()
             .filter(|ids| !ids.is_empty())
         else {
             return Ok(rejection("order_changed"));
         };
-        if root["mq"].as_array().is_some_and(|items| !items.is_empty())
+        if root
+            .get("mq")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|items| !items.is_empty())
             || !ordered_ids.iter().all(|v| revision(v))
             || !expected.iter().all(|v| v.as_str().is_some_and(revision))
         {
@@ -843,12 +965,16 @@ pub(super) async fn manage(
             .as_ref()
             .map_or_else(|_| queue_unknown(), queue_result));
     }
-    let revision_id = params["itemId"]
+    let revision_id = params
+        .get("itemId")
+        .unwrap_or(&serde_json::Value::Null)
         .as_str()
         .filter(|v| revision(v))
         .ok_or_else(changed)?
         .to_owned();
-    let Some(row) = host_queue(&root).find(|r| r["$cid"] == revision_id) else {
+    let Some(row) = host_queue(&root)
+        .find(|r| r.get("$cid").unwrap_or(&serde_json::Value::Null) == &revision_id)
+    else {
         return Ok(json!({"state":"gone"}));
     };
     if !owner.matches(&row) {
@@ -870,8 +996,12 @@ pub(super) async fn manage(
         } => {
             if *machine_id != owner.machine
                 || *user_id != owner.user
-                || params["queueSourceCid"] != revision_id
-                || params["queueSourceRevision"] != row["$queueRevision"]
+                || params
+                    .get("queueSourceCid")
+                    .unwrap_or(&serde_json::Value::Null)
+                    != &revision_id
+                || params.get("queueSourceRevision").unwrap_or(&Value::Null)
+                    != row.get("$queueRevision").unwrap_or(&Value::Null)
             {
                 return Ok(rejection("revision_changed"));
             }
@@ -907,7 +1037,11 @@ pub(super) async fn manage(
     // The native edit was checkpointed with this operation ID. Changing it
     // would detach the receipt from that draft on a lost or delayed reply.
     let op = match &command {
-        QueueCommand::Save { lease_id, .. } if params["queueOperationId"].is_null() => {
+        QueueCommand::Save { lease_id, .. }
+            if params
+                .get("queueOperationId")
+                .is_none_or(serde_json::Value::is_null) =>
+        {
             format!("save:{lease_id}")
         }
         QueueCommand::Send { .. } | QueueCommand::Save { .. } => operation_id(params)?,
@@ -917,7 +1051,9 @@ pub(super) async fn manage(
     let Ok(receipt) = owner.store(runtime, &req).await else {
         return Ok(queue_unknown());
     };
-    if receipt.state != "rejected" && receipt.input_id.as_deref() != row["userTurnId"].as_str() {
+    if receipt.state != "rejected"
+        && receipt.input_id.as_deref() != row.get("userTurnId").and_then(serde_json::Value::as_str)
+    {
         return Ok(queue_unknown());
     }
     if let Some(id) = lease
@@ -955,7 +1091,8 @@ pub(super) async fn steer(
     params: &Value,
 ) -> PortResult<Option<Value>> {
     let id = parsed.message_id.as_deref().unwrap_or("");
-    let owned = host_queue(root).find(|r| r["userTurnId"] == id);
+    let owned =
+        host_queue(root).find(|r| r.get("userTurnId").unwrap_or(&serde_json::Value::Null) == id);
     if !is_revision_operation(params) && owned.is_none() && !offered(root, id) {
         return Ok(None);
     }
@@ -968,13 +1105,19 @@ pub(super) async fn steer(
     };
     if parsed.machine_id != owner.machine
         || !owner.matches(&row)
-        || row["$cid"] != params["queueSourceCid"]
-        || row["$queueRevision"] != params["queueSourceRevision"]
+        || row.get("$cid").unwrap_or(&Value::Null)
+            != params.get("queueSourceCid").unwrap_or(&Value::Null)
+        || row.get("$queueRevision").unwrap_or(&Value::Null)
+            != params.get("queueSourceRevision").unwrap_or(&Value::Null)
         || !identifier(&parsed.turn_id)
     {
         return Ok(refused());
     }
-    let revision_id = row["$cid"].as_str().ok_or_else(changed)?.to_owned();
+    let revision_id = row
+        .get("$cid")
+        .and_then(Value::as_str)
+        .ok_or_else(changed)?
+        .to_owned();
     let expected_turn_id = parsed.turn_id.clone();
     let interrupt = parsed.interrupt == Some(true);
     let command = if interrupt {

@@ -206,8 +206,8 @@ impl Local {
             .runtime
             .control_machine_agent_config(&self.caller, &self.ws, request)
             .map_err(port)?;
-        if out["ok"] != true {
-            return Err(match out["code"].as_str() {
+        if out.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(match out.get("code").and_then(Value::as_str) {
                 Some("invalid") => Error::InvalidRequest,
                 Some("unavailable" | "conflict") => Error::Busy,
                 _ => Error::Unconfirmed,
@@ -409,7 +409,7 @@ impl Auth {
         }
         if active.as_ref().is_some_and(|l| {
             !matches!(
-                l.state.lock()["status"].as_str(),
+                l.state.lock().get("status").and_then(Value::as_str),
                 Some("verified" | "failed")
             )
         }) {

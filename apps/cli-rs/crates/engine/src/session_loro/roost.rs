@@ -2068,17 +2068,22 @@ fn choose_primary_segment_id(
     hasher.update(b"\0");
     hasher.update(entry.to_string().as_bytes());
     let digest_hex = hex::encode(hasher.finalize());
-    let base = format!("primary:{}", &digest_hex[..16]);
+    let base = format!("primary:{}", digest_hex.get(..16).unwrap_or(&digest_hex));
+    first_unused_segment_id(base, used)
+}
+
+fn first_unused_segment_id(base: String, used: &HashSet<String>) -> String {
     if !used.contains(&base) {
         return base;
     }
-    for attempt in 1usize.. {
+    let mut attempt = 1u64;
+    loop {
         let candidate = format!("{base}:{attempt}");
         if !used.contains(&candidate) {
             return candidate;
         }
+        attempt = attempt.saturating_add(1);
     }
-    unreachable!()
 }
 
 fn choose_state_segment_id(
@@ -2090,16 +2095,7 @@ fn choose_state_segment_id(
     let Some(used) = used_segments else {
         return base;
     };
-    if !used.contains(&base) {
-        return base;
-    }
-    for attempt in 1usize.. {
-        let candidate = format!("{base}:{attempt}");
-        if !used.contains(&candidate) {
-            return candidate;
-        }
-    }
-    unreachable!()
+    first_unused_segment_id(base, used)
 }
 
 fn execute_batch_raw(

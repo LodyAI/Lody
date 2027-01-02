@@ -149,9 +149,12 @@ fn find_case_insensitive_span(haystack: &str, needle_chars: &[char]) -> Option<(
         return None;
     }
     for (start, _) in haystack.char_indices() {
+        let Some(tail) = haystack.get(start..) else {
+            continue;
+        };
         let mut target_idx = 0usize;
         let mut matched_end = start;
-        for (rel_idx, ch) in haystack[start..].char_indices() {
+        for (rel_idx, ch) in tail.char_indices() {
             let char_end = start + rel_idx + ch.len_utf8();
             let mut matched_char = true;
             for lower in ch.to_lowercase() {
@@ -177,21 +180,34 @@ fn find_case_insensitive_span(haystack: &str, needle_chars: &[char]) -> Option<(
 }
 
 fn extract_snippet(text: &str, match_start: usize, match_end: usize) -> (String, usize, usize) {
-    let prefix_chars: Vec<usize> = text[..match_start].char_indices().map(|(i, _)| i).collect();
+    let safe_start = text.floor_char_boundary(match_start);
+    let safe_end = text.floor_char_boundary(match_end);
+    let prefix_chars: Vec<usize> = text
+        .get(..safe_start)
+        .unwrap_or("")
+        .char_indices()
+        .map(|(i, _)| i)
+        .collect();
     let snippet_start = if prefix_chars.len() > SNIPPET_BEFORE_CHARS {
-        prefix_chars[prefix_chars.len() - SNIPPET_BEFORE_CHARS]
+        prefix_chars
+            .get(prefix_chars.len() - SNIPPET_BEFORE_CHARS)
+            .copied()
+            .unwrap_or(0)
     } else {
         0
     };
-    let snippet_end = text[snippet_start..]
-        .char_indices()
-        .nth(SNIPPET_MAX_CHARS)
-        .map(|(rel, _)| snippet_start + rel)
+    let snippet_end = text
+        .get(snippet_start..)
+        .and_then(|s| s.char_indices().nth(SNIPPET_MAX_CHARS))
+        .map(|(rel, _)| snippet_start.saturating_add(rel))
         .unwrap_or(text.len())
-        .max(match_end.min(text.len()));
-    let snippet = text[snippet_start..snippet_end].to_string();
-    let rel_start = match_start.saturating_sub(snippet_start);
-    let rel_end = match_end.saturating_sub(snippet_start).min(snippet.len());
+        .max(safe_end.min(text.len()));
+    let snippet = text
+        .get(snippet_start..snippet_end)
+        .unwrap_or("")
+        .to_string();
+    let rel_start = safe_start.saturating_sub(snippet_start);
+    let rel_end = safe_end.saturating_sub(snippet_start).min(snippet.len());
     (snippet, rel_start, rel_end)
 }
 
@@ -273,11 +289,8 @@ fn trailing_char_slice(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
         return text;
     }
-    let mut start = text.len() - max_bytes;
-    while start < text.len() && !text.is_char_boundary(start) {
-        start += 1;
-    }
-    &text[start..]
+    let start = text.ceil_char_boundary(text.len().saturating_sub(max_bytes));
+    text.get(start..).unwrap_or("")
 }
 
 struct SearchConfig {

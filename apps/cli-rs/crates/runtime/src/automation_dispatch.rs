@@ -998,7 +998,12 @@ fn evaluate_cancelling_receipt_step(
             Ok(make_patch(mapped.0, mapped.1, mapped.2))
         }
         Ok(Some(InboxInputPresence::Pending | InboxInputPresence::InFlight)) => {
-            unreachable!("handled above")
+            lody_telemetry::tracing::error!("pending/in-flight inbox input reached late branch");
+            Ok(make_patch(
+                AutomationReceiptState::Cancelling,
+                receipt.reason.clone(),
+                Some(now_ms.saturating_add(SIGNING_RETRY_DELAY_MS)),
+            ))
         }
         Err(_) => Ok(make_patch(
             AutomationReceiptState::Cancelling,

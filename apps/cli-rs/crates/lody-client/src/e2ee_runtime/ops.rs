@@ -96,13 +96,13 @@ fn derive_invite_safety_number(key_package_json: &str) -> String {
     let mut groups = Vec::with_capacity(6);
     for i in 0..6 {
         let off = i * 4;
-        let n = u32::from_be_bytes([
-            digest[off],
-            digest[off + 1],
-            digest[off + 2],
-            digest[off + 3],
-        ]);
-        groups.push(format!("{:05}", n % 100_000));
+        let Some(chunk) = digest.get(off..off + 4) else {
+            break;
+        };
+        if let Ok(bytes) = <[u8; 4]>::try_from(chunk) {
+            let n = u32::from_be_bytes(bytes);
+            groups.push(format!("{:05}", n % 100_000));
+        }
     }
     groups.join(" ")
 }
@@ -159,8 +159,12 @@ impl LoroE2eeRuntimeEngine {
         // leading byte 0xff is outside canonical 1..=49 Crockford lengths.
         let mut out = [0u8; 32];
         out[0] = 0xff;
-        for (idx, byte) in account_id.as_bytes().iter().enumerate() {
-            out[1 + (idx % 31)] ^= *byte;
+        if let Some(tail) = out.get_mut(1..) {
+            for (idx, byte) in account_id.as_bytes().iter().enumerate() {
+                if let Some(slot) = tail.get_mut(idx % tail.len()) {
+                    *slot ^= *byte;
+                }
+            }
         }
         out
     }
@@ -538,8 +542,10 @@ pub(super) fn compute_join_request_mac(
 ) -> PortResult<String> {
     let secret_bytes = parse_link_secret_bytes(link_secret)?;
     type HmacSha256 = hmac::Hmac<sha2::Sha256>;
-    let mut mac = <HmacSha256 as HmacKeyInit>::new_from_slice(&secret_bytes)
-        .unwrap_or_else(|_| unreachable!("HMAC accepts 16-byte key"));
+    let mut mac = <HmacSha256 as HmacKeyInit>::new_from_slice(&secret_bytes).map_err(|_| {
+        lody_telemetry::tracing::error!("HMAC-SHA256 rejected 16-byte link secret");
+        PortError::new(PortErrorKind::Internal, "hmac_key_init_failed")
+    })?;
     let token_hash = Sha256::digest(token.as_bytes());
     let pkg_hash = Sha256::digest(key_package_hex.as_bytes());
     mac.update(MEMBER_LINK_MAC_DOMAIN.as_bytes());
@@ -869,10 +875,13 @@ fn check_member_join_reply(
     reply: &Value,
 ) -> PortResult<()> {
     if pending.workspace_id != ws.0
-        || reply["workspaceId"] != ws.0
-        || reply["accountId"] != pending.account_id
-        || reply["requestId"] != pending.request_id_hex
-        || reply["keyPackageHex"] != pending.key_package_json
+        || reply.get("workspaceId").unwrap_or(&serde_json::Value::Null) != &ws.0
+        || reply.get("accountId").unwrap_or(&serde_json::Value::Null) != &pending.account_id
+        || reply.get("requestId").unwrap_or(&serde_json::Value::Null) != &pending.request_id_hex
+        || reply
+            .get("keyPackageHex")
+            .unwrap_or(&serde_json::Value::Null)
+            != &pending.key_package_json
     {
         return Err(PortError::new(PortErrorKind::Conflict, "e2ee_conflict"));
     }
@@ -908,7 +917,10 @@ pub(super) async fn claim_pending_join_from_anchor(
         })
         .await?;
     check_member_join_reply(ws, &pending, &claim_reply)?;
-    let claim_state = claim_reply["state"].as_str().unwrap_or("");
+    let claim_state = claim_reply
+        .get("state")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
     if matches!(claim_state, "rejected" | "cancelled") {
         remove_pending_join_for_workspace(engine, &ws.0).await?;
         return Err(PortError::new(
@@ -934,10 +946,16 @@ pub(super) async fn claim_pending_join_from_anchor(
     let (ckpt_pos, ckpt_hash_hex) = match &recovery_anchor {
         Some((position, hash)) => (*position, hash.as_str()),
         None => (
-            pending.offer_json["checkpointPosition"]
+            pending
+                .offer_json
+                .get("checkpointPosition")
+                .unwrap_or(&serde_json::Value::Null)
                 .as_u64()
                 .unwrap_or(0),
-            pending.offer_json["checkpointHash"]
+            pending
+                .offer_json
+                .get("checkpointHash")
+                .unwrap_or(&serde_json::Value::Null)
                 .as_str()
                 .unwrap_or(&pending.genesis_hash),
         ),
@@ -1228,7 +1246,11 @@ async fn submit_and_finalize_pending_join(
 
     check_member_join_reply(ws, &pending_rec, &submitted)?;
     let request_id = pending_rec.request_id_hex.clone();
-    let status = submitted["state"].as_str().unwrap_or("pending").to_string();
+    let status = submitted
+        .get("state")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("pending")
+        .to_string();
 
     pending_rec.server_request_id = Some(request_id.clone());
     save_pending_join_for_workspace(engine, pending_rec.clone()).await?;
@@ -1315,7 +1337,10 @@ pub(super) async fn s5_invite_join(
                 saved,
             ))
             .await?;
-            if submitted_val["status"].as_str() == Some("committed")
+            if submitted_val
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                == Some("committed")
                 && let PendingJoinClaimOutcome::Committed(claimed) =
                     Box::pin(try_claim_and_unlock_pending_join(engine, &ws)).await?
             {
@@ -1368,13 +1393,13 @@ pub(super) async fn s5_invite_join(
                         token: token.clone(),
                     })
                     .await?;
-                if preview["status"].as_str() != Some("available") {
+                if preview.get("status").and_then(serde_json::Value::as_str) != Some("available") {
                     return Err(PortError::new(
                         PortErrorKind::NotFound,
                         "e2ee_invite_unavailable",
                     ));
                 }
-                let preview_offer = &preview["offer"];
+                let preview_offer = preview.get("offer").unwrap_or(&serde_json::Value::Null);
                 for pin in [
                     "workspaceId",
                     "genesisHash",
@@ -1415,7 +1440,7 @@ pub(super) async fn s5_invite_join(
                     token: token.clone(),
                 })
                 .await?;
-            if preview["status"].as_str() != Some("available") {
+            if preview.get("status").and_then(serde_json::Value::as_str) != Some("available") {
                 return Err(PortError::new(
                     PortErrorKind::NotFound,
                     "e2ee_invite_unavailable",
@@ -1432,11 +1457,15 @@ pub(super) async fn s5_invite_join(
                     )
                 })?;
             preview_genesis_rec_hex = Some(rec_hex.to_string());
-            preview["offer"].clone()
+            preview
+                .get("offer")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null)
         }
     };
     if let Some(ref explicit_ws) = p.workspace_id
-        && offer["workspaceId"].as_str() != Some(explicit_ws.as_str())
+        && offer.get("workspaceId").and_then(serde_json::Value::as_str)
+            != Some(explicit_ws.as_str())
     {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
@@ -1444,11 +1473,15 @@ pub(super) async fn s5_invite_join(
         ));
     }
 
-    let workspace_id = offer["workspaceId"]
+    let workspace_id = offer
+        .get("workspaceId")
+        .unwrap_or(&serde_json::Value::Null)
         .as_str()
         .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "offer missing workspaceId"))?
         .to_string();
-    let genesis_hash = offer["genesisHash"]
+    let genesis_hash = offer
+        .get("genesisHash")
+        .unwrap_or(&serde_json::Value::Null)
         .as_str()
         .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "offer missing genesisHash"))?
         .to_string();
@@ -1473,7 +1506,9 @@ pub(super) async fn s5_invite_join(
         ));
     }
 
-    let expires_at = offer["expiresAt"]
+    let expires_at = offer
+        .get("expiresAt")
+        .unwrap_or(&serde_json::Value::Null)
         .as_u64()
         .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "offer missing expiresAt"))?;
     let now_ms = engine.clock.now_epoch_ms().as_u64();
@@ -1579,7 +1614,10 @@ pub(super) async fn s5_invite_join(
     let credential_hash_bytes: [u8; 32] = Sha256::digest(credential_bytes.as_slice()).into();
     let cred_hash_hex = hex::encode(credential_hash_bytes);
 
-    let invite_mode = offer["mode"].as_str().unwrap_or("link");
+    let invite_mode = offer
+        .get("mode")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("link");
     let req_hash: [u8; 32] = if invite_mode == "email" {
         Sha256::digest(
             format!("lody-e2ee/member-join-request/email/v1\0{workspace_id}\0{token}").as_bytes(),
@@ -1593,7 +1631,9 @@ pub(super) async fn s5_invite_join(
         .into()
     };
     let mut request_id_bytes = [0u8; 16];
-    request_id_bytes.copy_from_slice(&req_hash[..16]);
+    if let Some(head) = req_hash.get(..16) {
+        request_id_bytes.copy_from_slice(head);
+    }
     let request_id_hex = hex::encode(request_id_bytes);
     let user_id = user_id_from_account(account_id)?;
 
@@ -1693,7 +1733,9 @@ async fn s5_invite_list_pending(
             credential: custody.credential_hex.clone(),
         })
         .await?;
-    let items = reply["items"]
+    let items = reply
+        .get("items")
+        .unwrap_or(&serde_json::Value::Null)
         .as_array()
         .or_else(|| reply.as_array())
         .cloned()
@@ -1702,16 +1744,32 @@ async fn s5_invite_list_pending(
     let mut requests = Vec::with_capacity(items.len());
 
     for item in items {
-        let request_id = item["requestId"]
+        let request_id = item
+            .get("requestId")
+            .unwrap_or(&serde_json::Value::Null)
             .as_str()
-            .or_else(|| item["id"].as_str())
+            .or_else(|| item.get("id").and_then(serde_json::Value::as_str))
             .unwrap_or("")
             .to_string();
-        let account_id = item["accountId"].as_str().unwrap_or("").to_string();
-        let pkg_raw = item["keyPackageHex"].as_str().unwrap_or("");
+        let account_id = item
+            .get("accountId")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let pkg_raw = item
+            .get("keyPackageHex")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
         let safety_number = decode_v2_member_key_package(pkg_raw)?.safety_number;
-        let token = item["offer"]["token"].as_str().unwrap_or("");
-        let mac_status = match (secrets.get(token), item["requestMac"].as_str()) {
+        let token = item
+            .get("offer")
+            .and_then(|v| v.get("token"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let mac_status = match (
+            secrets.get(token),
+            item.get("requestMac").and_then(serde_json::Value::as_str),
+        ) {
             (Some(saved), Some(mac)) => match compute_join_request_mac(
                 &saved.link_secret,
                 &p.workspace_id,
@@ -1730,13 +1788,27 @@ async fn s5_invite_list_pending(
         requests.push(E2eePendingJoinRequest {
             request_id,
             account_id,
-            member_name: item["applicantName"].as_str().map(ToOwned::to_owned),
-            member_email: item["applicantEmail"].as_str().map(ToOwned::to_owned),
+            member_name: item
+                .get("applicantName")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned),
+            member_email: item
+                .get("applicantEmail")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned),
             mac_status,
             safety_number,
-            created_at: item["createdAt"].as_i64().unwrap_or(0),
-            expires_at: item["expiresAt"].as_i64().unwrap_or(0),
-            member_limit_reached: item["memberLimitReached"].as_bool(),
+            created_at: item
+                .get("createdAt")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0),
+            expires_at: item
+                .get("expiresAt")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0),
+            member_limit_reached: item
+                .get("memberLimitReached")
+                .and_then(serde_json::Value::as_bool),
         });
     }
 
@@ -1809,7 +1881,8 @@ pub(super) async fn deliver_member_epoch_key(
     // Each sealing differs, and the mailbox refuses a different one under a used id,
     // so delivering again after a lost reply needs an id of its own.
     id_hasher.update(&frame);
-    let mailbox_id = hex::encode(&id_hasher.finalize()[..16]);
+    let id_digest = id_hasher.finalize();
+    let mailbox_id = hex::encode(id_digest.get(..16).unwrap_or(id_digest.as_slice()));
 
     let receipt = cloud
         .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMailboxPut {
@@ -1820,7 +1893,7 @@ pub(super) async fn deliver_member_epoch_key(
             include_receipt: true,
         })
         .await?;
-    if receipt["frameHex"] != hex::encode(&frame) {
+    if receipt.get("frameHex").unwrap_or(&serde_json::Value::Null) != &hex::encode(&frame) {
         return Err(PortError::new(
             PortErrorKind::Unavailable,
             "member mailbox delivery receipt frameHex mismatch",
@@ -1861,12 +1934,15 @@ async fn s5_invite_decide(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
             request_id: p.request_id.clone(),
         })
         .await?;
-    let pkg_raw = req_doc["keyPackageHex"].as_str().ok_or_else(|| {
-        PortError::new(
-            PortErrorKind::InvalidInput,
-            "join request missing keyPackageHex",
-        )
-    })?;
+    let pkg_raw = req_doc
+        .get("keyPackageHex")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                "join request missing keyPackageHex",
+            )
+        })?;
     let decoded_pkg = decode_v2_member_key_package(pkg_raw)?;
     if decoded_pkg.fields.genesis != custody.scope.group_id {
         return Err(PortError::new(
@@ -1888,14 +1964,21 @@ async fn s5_invite_decide(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
     }
 
     let secrets = load_merged_link_secrets(engine).await?;
-    let token = req_doc["offer"]["token"].as_str().unwrap_or("");
+    let token = req_doc
+        .get("offer")
+        .and_then(|v| v.get("token"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
     let mac_verified = if let Some(saved) = secrets.get(token) {
-        let actual_mac = req_doc["requestMac"].as_str().ok_or_else(|| {
-            PortError::new(
-                PortErrorKind::Forbidden,
-                "missing requestMac on link invite join request",
-            )
-        })?;
+        let actual_mac = req_doc
+            .get("requestMac")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Forbidden,
+                    "missing requestMac on link invite join request",
+                )
+            })?;
         let expected_mac = compute_join_request_mac(
             &saved.link_secret,
             &p.workspace_id,
@@ -1933,7 +2016,11 @@ async fn s5_invite_decide(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
         _ => {}
     }
 
-    let account_id = req_doc["accountId"].as_str().unwrap_or("").trim();
+    let account_id = req_doc
+        .get("accountId")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim();
     if !account_id.is_empty()
         && (user_id_from_account(account_id)? != decoded_pkg.fields.user_id
             || super::account_id_from_ledger_user_id(&decoded_pkg.fields.user_id).as_deref()
@@ -2030,7 +2117,10 @@ pub(super) async fn s5_invite_revoke(
         .lock()
         .await
         .remove(&invite_role_key(&p.workspace_id, &p.token));
-    let revoked = reply["revoked"].as_bool().unwrap_or(true);
+    let revoked = reply
+        .get("revoked")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
     encode_s5(
         "e2eeInviteRevoke",
         E2eeInviteRevokeResult { ok: true, revoked },
@@ -2044,21 +2134,33 @@ pub(super) fn parse_sharing_head(
         return (0, false, None, None, None);
     };
     let head_obj = if v.get("head").is_some_and(Value::is_object) {
-        &v["head"]
+        v.get("head").unwrap_or(&serde_json::Value::Null)
     } else {
         v
     };
-    let revision = head_obj["revision"].as_i64().unwrap_or(0);
-    let removed = head_obj["status"].as_str() == Some("removed");
-    let digest = head_obj["digest"].as_str().map(ToOwned::to_owned);
-    let expected_head = if head_obj["status"].is_string() {
+    let revision = head_obj
+        .get("revision")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    let removed = head_obj.get("status").and_then(serde_json::Value::as_str) == Some("removed");
+    let digest = head_obj
+        .get("digest")
+        .and_then(serde_json::Value::as_str)
+        .map(ToOwned::to_owned);
+    let expected_head = if head_obj
+        .get("status")
+        .is_some_and(serde_json::Value::is_string)
+    {
         Some(head_obj.clone())
     } else {
         None
     };
-    let inline_frame_hex = v["version"]["frameHex"]
+    let inline_frame_hex = v
+        .get("version")
+        .and_then(|v| v.get("frameHex"))
+        .unwrap_or(&serde_json::Value::Null)
         .as_str()
-        .or_else(|| v["frameHex"].as_str())
+        .or_else(|| v.get("frameHex").and_then(serde_json::Value::as_str))
         .map(ToOwned::to_owned);
     (revision, removed, digest, expected_head, inline_frame_hex)
 }
@@ -2112,8 +2214,9 @@ pub(super) async fn open_sharing_policy(
                 generation: scope.generation.clone(),
                 revision,
             })
-            .await?["frameHex"]
-            .as_str()
+            .await?
+            .get("frameHex")
+            .and_then(Value::as_str)
             .map(ToOwned::to_owned)
             .ok_or_else(|| {
                 PortError::new(
@@ -2433,12 +2536,17 @@ async fn s5_machine_sharing_update(
         })
         .await?;
 
-    let status = commit_reply["status"]
+    let status = commit_reply
+        .get("status")
+        .unwrap_or(&serde_json::Value::Null)
         .as_str()
         .unwrap_or("committed")
         .to_string();
     let committed = status == "committed";
-    let rev_out = commit_reply["version"]["revision"]
+    let rev_out = commit_reply
+        .get("version")
+        .and_then(|v| v.get("revision"))
+        .unwrap_or(&serde_json::Value::Null)
         .as_i64()
         .unwrap_or(next_revision as i64);
     encode_s5(
@@ -2472,28 +2580,34 @@ pub(super) async fn fetch_member_profiles(
         .cloned()
         .unwrap_or_default();
     for item in items {
-        let ws_match = item["id"].as_str() == Some(workspace_id)
-            || item["workspaceId"].as_str() == Some(workspace_id);
+        let ws_match = item.get("id").and_then(serde_json::Value::as_str) == Some(workspace_id)
+            || item.get("workspaceId").and_then(serde_json::Value::as_str) == Some(workspace_id);
         if !ws_match {
             continue;
         }
-        if let Some(arr) = item["members"].as_array() {
+        if let Some(arr) = item.get("members").and_then(serde_json::Value::as_array) {
             for entry in arr {
-                let user = &entry["user"];
-                let uid = entry["userId"]
+                let user = entry.get("user").unwrap_or(&serde_json::Value::Null);
+                let uid = entry
+                    .get("userId")
+                    .unwrap_or(&serde_json::Value::Null)
                     .as_str()
-                    .or_else(|| user["id"].as_str())
+                    .or_else(|| user.get("id").and_then(serde_json::Value::as_str))
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 let Some(uid) = uid else {
                     continue;
                 };
-                let name = user["name"]
+                let name = user
+                    .get("name")
+                    .unwrap_or(&serde_json::Value::Null)
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned);
-                let email = user["email"]
+                let email = user
+                    .get("email")
+                    .unwrap_or(&serde_json::Value::Null)
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -2516,11 +2630,13 @@ async fn s5_manage_list(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
         .await
         .map_err(|e| map_runtime_err(&e))?;
 
-    let own_device_id = rt
-        .device_id()
-        .await
-        .map(hex::encode)
-        .unwrap_or_else(|| state_val["deviceId"].as_str().unwrap_or("").to_string());
+    let own_device_id = rt.device_id().await.map(hex::encode).unwrap_or_else(|| {
+        state_val
+            .get("deviceId")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    });
     let genesis_hash = hex::encode(snap.genesis);
     let epoch = i64::from(snap.epoch);
     let safety_number = safety_number_from_hex(&own_device_id).unwrap_or_default();
@@ -2562,7 +2678,7 @@ async fn s5_manage_list(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
                     .filter(|m| !m.is_empty())
                 {
                     Some(mid) => mid.to_string(),
-                    None => format!("Device {}", &did_hex[..8.min(did_hex.len())]),
+                    None => format!("Device {}", did_hex.get(..8).unwrap_or(&did_hex)),
                 },
                 None,
             ),
@@ -2619,9 +2735,18 @@ async fn s5_manage_list(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
             .await
     {
         Some(E2eeMailboxDeliverySummary {
-            installed: batch["installed"].as_i64().unwrap_or(0),
-            pending: batch["pending"].as_i64().unwrap_or(0),
-            needs_repair: batch["needsRepair"].as_i64().unwrap_or(0),
+            installed: batch
+                .get("installed")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0),
+            pending: batch
+                .get("pending")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0),
+            needs_repair: batch
+                .get("needsRepair")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0),
         })
     } else {
         None

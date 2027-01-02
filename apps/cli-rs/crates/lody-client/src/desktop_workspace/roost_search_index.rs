@@ -156,7 +156,7 @@ fn split_query_terms(query: &str) -> Vec<String> {
 
 fn truncate_chars(s: &str, max_chars: usize) -> &str {
     match s.char_indices().nth(max_chars) {
-        Some((idx, _)) => &s[..idx],
+        Some((idx, _)) => s.get(..idx).unwrap_or(s),
         None => s,
     }
 }
@@ -306,31 +306,31 @@ pub(super) fn build_snippet(
         }
         match char_map.binary_search_by_key(&fb, |(f, _)| *f) {
             Ok(idx) => {
+                let Some((_, cur)) = char_map.get(idx).copied() else {
+                    return raw_text.len();
+                };
                 if is_end {
-                    let cur = char_map[idx].1;
-                    raw_text[cur..]
-                        .chars()
-                        .next()
-                        .map_or(raw_text.len(), |c| cur + c.len_utf8())
+                    raw_text
+                        .get(cur..)
+                        .and_then(|s| s.chars().next())
+                        .map_or(raw_text.len(), |c| cur.saturating_add(c.len_utf8()))
                 } else {
-                    char_map[idx].1
+                    cur
                 }
             }
             Err(idx) => {
                 if is_end {
-                    if idx == 0 {
-                        0
-                    } else {
-                        let cur = char_map[idx - 1].1;
-                        raw_text[cur..]
-                            .chars()
-                            .next()
-                            .map_or(raw_text.len(), |c| cur + c.len_utf8())
-                    }
-                } else if idx >= char_map.len() {
-                    raw_text.len()
+                    let Some(prev) = idx.checked_sub(1).and_then(|i| char_map.get(i).copied())
+                    else {
+                        return 0;
+                    };
+                    let cur = prev.1;
+                    raw_text
+                        .get(cur..)
+                        .and_then(|s| s.chars().next())
+                        .map_or(raw_text.len(), |c| cur.saturating_add(c.len_utf8()))
                 } else {
-                    char_map[idx].1
+                    char_map.get(idx).map_or(raw_text.len(), |(_, raw)| *raw)
                 }
             }
         }
@@ -342,9 +342,9 @@ pub(super) fn build_snippet(
             continue;
         }
         let mut from = 0;
-        while let Some(rel) = folded[from..].find(term.as_str()) {
-            let f_start = from + rel;
-            let f_end = f_start + term.len();
+        while let Some(rel) = folded.get(from..).and_then(|s| s.find(term.as_str())) {
+            let f_start = from.saturating_add(rel);
+            let f_end = f_start.saturating_add(term.len());
             let r_start = raw_byte_for_folded(f_start, false);
             let r_end = raw_byte_for_folded(f_end.saturating_sub(1), true);
             if r_end > r_start {
@@ -363,10 +363,14 @@ pub(super) fn build_snippet(
         (0, raw_text.len(), "", "")
     } else {
         let first_match_byte = raw_ranges.first().map_or(0, |(s, _)| *s);
-        let first_match_char = raw_text[..first_match_byte].chars().count();
+        let first_match_char = raw_text
+            .get(..first_match_byte)
+            .unwrap_or(raw_text)
+            .chars()
+            .count();
         let lead = max_chars / 3;
         let win_start_char = first_match_char.saturating_sub(lead);
-        let win_end_char = (win_start_char + max_chars).min(total_chars);
+        let win_end_char = win_start_char.saturating_add(max_chars).min(total_chars);
         let adjusted_start_char = win_end_char.saturating_sub(max_chars);
         let start_byte = raw_text
             .char_indices()
@@ -388,7 +392,7 @@ pub(super) fn build_snippet(
         )
     };
 
-    let core = &raw_text[win_start_byte..win_end_byte];
+    let core = raw_text.get(win_start_byte..win_end_byte).unwrap_or("");
     let normalized_core: String = core
         .chars()
         .map(|c| {
@@ -412,12 +416,20 @@ pub(super) fn build_snippet(
         if clipped_end <= clipped_start {
             continue;
         }
-        let u16_start = prefix_utf16
-            + raw_text[win_start_byte..clipped_start]
+        let u16_start = prefix_utf16.saturating_add(
+            raw_text
+                .get(win_start_byte..clipped_start)
+                .unwrap_or("")
                 .encode_utf16()
-                .count() as u32;
-        let u16_end =
-            prefix_utf16 + raw_text[win_start_byte..clipped_end].encode_utf16().count() as u32;
+                .count() as u32,
+        );
+        let u16_end = prefix_utf16.saturating_add(
+            raw_text
+                .get(win_start_byte..clipped_end)
+                .unwrap_or("")
+                .encode_utf16()
+                .count() as u32,
+        );
         if let Some(last) = highlights.last_mut()
             && u16_start <= last[1]
         {
@@ -1147,8 +1159,10 @@ async fn fetch_turns_strict(roost: &RoostHandle, turn_ids: &[String]) -> FetchTu
                     )
                 {
                     let mid = batch.len() / 2;
-                    let right = batch[mid..].to_vec();
-                    let left = batch[..mid].to_vec();
+                    let (left, right) = match batch.split_at_checked(mid) {
+                        Some((l, r)) => (l.to_vec(), r.to_vec()),
+                        None => return FetchTurnsOutcome::ReadError,
+                    };
                     stack.push(right);
                     stack.push(left);
                     continue;

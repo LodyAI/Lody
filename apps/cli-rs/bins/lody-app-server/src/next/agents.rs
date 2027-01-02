@@ -123,14 +123,8 @@ where
 }
 
 fn truncate_utf8(raw: &str, max_bytes: usize) -> String {
-    if raw.len() <= max_bytes {
-        return raw.to_string();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !raw.is_char_boundary(end) {
-        end -= 1;
-    }
-    raw[..end].to_string()
+    let end = raw.floor_char_boundary(max_bytes);
+    raw.get(..end).unwrap_or("").to_string()
 }
 
 fn validate_id(raw: &str, max_bytes: usize) -> Result<&str, Error> {
@@ -170,8 +164,9 @@ fn sensitive_option_id(id: &str) -> bool {
             .iter()
             .any(|word| lower.contains(word))
         || lower.match_indices("api").any(|(idx, _)| {
-            let rest = &lower[idx + 3..];
-            rest.starts_with("key") || rest.get(1..).is_some_and(|r| r.starts_with("key"))
+            lower.get(idx.saturating_add(3)..).is_some_and(|rest| {
+                rest.starts_with("key") || rest.get(1..).is_some_and(|r| r.starts_with("key"))
+            })
         })
 }
 
@@ -605,15 +600,18 @@ fn selection_view(
         for key in ["modelId", "modeId"] {
             if let Some(value) =
                 non_empty_trimmed(meta.get(key)).filter(|v| validate_id(v, MAX_ID_BYTES).is_ok())
+                && let Some(obj) = view.as_object_mut()
             {
-                view[key] = json!(value);
+                obj.insert(key.to_owned(), json!(value));
             }
         }
         if let (Some(cap), Some(raw)) = (cap, meta.get("configOptionValues")) {
-            let options = project_options(&cap["configOptions"]);
+            let options = project_options(cap.get("configOptions").unwrap_or(&Value::Null));
             let mut values = sanitize_option_values(raw);
             values.retain(|key, _| options.contains_key(key));
-            view["configOptionValues"] = Value::Object(values);
+            if let Some(obj) = view.as_object_mut() {
+                obj.insert("configOptionValues".to_owned(), Value::Object(values));
+            }
         }
     }
     Ok(view)
@@ -1030,9 +1028,14 @@ impl Host {
                                 read_cached_capability(hub.as_deref(), &ws, &machine_id, id)
                         {
                             row["hasCapabilities"] = json!(true);
-                            row["modelCount"] =
-                                json!(project_choices(&cap["models"], "modelId").len());
-                            if let Some(ts) = cap["fetchedAt"].as_u64() {
+                            row["modelCount"] = json!(
+                                project_choices(
+                                    cap.get("models").unwrap_or(&Value::Null),
+                                    "modelId"
+                                )
+                                .len()
+                            );
+                            if let Some(ts) = cap.get("fetchedAt").and_then(Value::as_u64) {
                                 row["capabilitiesFetchedAt"] = json!(ts);
                             }
                         }
@@ -1082,8 +1085,13 @@ impl Host {
                         cursor.as_deref(),
                         page_size,
                     );
-                    if let Some((sid, meta)) = context {
-                        page["selection"] = selection_view(&sid.0, &meta, &cfg, raw.as_ref())?;
+                    if let Some((sid, meta)) = context
+                        && let Some(obj) = page.as_object_mut()
+                    {
+                        obj.insert(
+                            "selection".to_owned(),
+                            selection_view(&sid.0, &meta, &cfg, raw.as_ref())?,
+                        );
                     }
                     Ok(page)
                 })

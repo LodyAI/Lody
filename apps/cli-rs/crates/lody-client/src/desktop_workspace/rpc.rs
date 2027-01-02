@@ -382,7 +382,14 @@ impl EncryptedRpcChannel {
         }
         let mut req = json!({ "rpcOnly": true });
         if let Some(rej) = rejected_token.filter(|s| !s.is_empty()) {
-            req["rejectedToken"] = json!(rej);
+            req.as_object_mut()
+                .ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::Internal,
+                        "streams token request must be a JSON object",
+                    )
+                })?
+                .insert("rejectedToken".to_owned(), json!(rej));
         }
         let raw = match e2ee_json(
             &runtime,

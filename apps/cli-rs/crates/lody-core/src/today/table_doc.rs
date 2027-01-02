@@ -440,7 +440,13 @@ pub fn edit_today_table(data: &LoroMap, edit: &TodayTableEdit) -> PortResult<boo
             }
             None => false,
         },
-        TodayTableEdit::Replace(_) => unreachable!("handled above"),
+        TodayTableEdit::Replace(_) => {
+            lody_telemetry::tracing::error!("unexpected TodayTableEdit::Replace after branch");
+            return Err(PortError::new(
+                PortErrorKind::Internal,
+                "unexpected table replace edit",
+            ));
+        }
     };
     write_projection(data)?;
     Ok(changed)

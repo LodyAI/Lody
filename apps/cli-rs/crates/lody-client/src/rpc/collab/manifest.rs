@@ -36,17 +36,20 @@ struct ListCursor {
 }
 
 fn parse_manifest(raw: Value, limit: usize, turn_id: Option<&str>) -> PortResult<Manifest> {
-    if raw["status"] == "error" {
+    if raw.get("status").unwrap_or(&serde_json::Value::Null) == "error" {
         check_response(&raw)?;
     }
-    if raw["status"] == "ok" {
+    if raw.get("status").unwrap_or(&serde_json::Value::Null) == "ok" {
         // The optional base is the only v1 evidence of a Turn's identity in the reply.
-        if let Some(base) = raw["base"].as_str()
+        if let Some(base) = raw.get("base").and_then(serde_json::Value::as_str)
             && base.strip_prefix("turn:") != turn_id
         {
             return Err(stale());
         }
-        let entries = raw["entries"].as_array().ok_or_else(invalid)?;
+        let entries = raw
+            .get("entries")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(invalid)?;
         // Serde would otherwise treat an omitted side as a legitimate deletion.
         if raw.get("nextCursor").is_none()
             || entries.len() > limit
@@ -72,21 +75,21 @@ pub(super) async fn load(req: &MobileDiff<'_>) -> PortResult<Value> {
         }
         let (root, relative) = req.target.mounts.resolve(path, false);
         if root != "main" {
-            params["rootId"] = json!(root);
+            crate::util::json_set(&mut params, "rootId", json!(root))?;
         }
-        params["path"] = json!(relative);
+        crate::util::json_set(&mut params, "path", json!(relative))?;
         1
     } else {
         if let Some(cursor) = &cursor {
-            params["cursor"] = json!(cursor.host);
+            crate::util::json_set(&mut params, "cursor", json!(cursor.host))?;
         }
         (req.limit as usize).min(CODE_COLLAB_DIFF_MANIFEST_PATHS)
     };
-    params["limit"] = json!(limit);
+    crate::util::json_set(&mut params, "limit", json!(limit))?;
     if let Some(turn_id) = req.turn_id {
-        params["turnId"] = json!(turn_id);
+        crate::util::json_set(&mut params, "turnId", json!(turn_id))?;
     } else if let Some(scope) = req.scope {
-        params["scope"] = json!(scope);
+        crate::util::json_set(&mut params, "scope", json!(scope))?;
     }
     let raw = forward_file_rpc(
         req.runtime,
@@ -99,8 +102,8 @@ pub(super) async fn load(req: &MobileDiff<'_>) -> PortResult<Value> {
         Manifest::Unavailable { reason } => {
             let mut reply = json!({"status":"unavailable","reason":reason});
             if let Some(path) = req.path {
-                reply["path"] = json!(path);
-                reply["base"] = json!(diff_base(req.turn_id));
+                crate::util::json_set(&mut reply, "path", json!(path))?;
+                crate::util::json_set(&mut reply, "base", json!(diff_base(req.turn_id)))?;
             }
             Ok(reply)
         }
@@ -180,18 +183,19 @@ fn changes(
         }
         let mut file = json!({"path":path});
         if let Some(add) = entry.add {
-            file["add"] = json!(add);
+            crate::util::json_set(&mut file, "add", json!(add))?;
         }
         if let Some(del) = entry.del {
-            file["del"] = json!(del);
+            crate::util::json_set(&mut file, "del", json!(del))?;
         }
         if entry.status == Status::Ok {
-            file["kind"] = json!(match (entry.base, entry.head) {
+            let kind = match (entry.base, entry.head) {
                 (None, Some(_)) => "added",
                 (Some(_), None) => "deleted",
                 (Some(_), Some(_)) => "modified",
                 (None, None) => return Err(invalid()),
-            });
+            };
+            crate::util::json_set(&mut file, "kind", json!(kind))?;
         } else if entry.status == Status::Unavailable {
             limited = true;
             continue;
@@ -207,11 +211,15 @@ fn changes(
     };
     let mut reply = json!({"status":"ok","base":base,"files":files,"coverage":coverage});
     if let Some(host) = next {
-        reply["nextCursor"] = json!(encode_cursor(&ListCursor {
-            host,
-            base,
-            limited
-        })?);
+        crate::util::json_set(
+            &mut reply,
+            "nextCursor",
+            json!(encode_cursor(&ListCursor {
+                host,
+                base,
+                limited
+            })?),
+        )?;
     }
     Ok(reply)
 }
@@ -220,10 +228,10 @@ async fn detail(req: &MobileDiff<'_>, path: &str, entry: &Entry) -> PortResult<V
     let base = diff_base(req.turn_id);
     let mut reply = json!({"status":"ok","path":path,"base":base,"coverage":"complete"});
     if let Some(add) = entry.add {
-        reply["add"] = json!(add);
+        crate::util::json_set(&mut reply, "add", json!(add))?;
     }
     if let Some(del) = entry.del {
-        reply["del"] = json!(del);
+        crate::util::json_set(&mut reply, "del", json!(del))?;
     }
     let placeholder = match entry.status {
         Status::Binary => Some("binary"),
@@ -249,13 +257,21 @@ async fn detail(req: &MobileDiff<'_>, path: &str, entry: &Entry) -> PortResult<V
         }
     };
     if let Some(kind) = placeholder {
-        reply["old"] = json!({"kind":kind});
-        reply["new"] = json!({"kind":kind});
-        reply["coverage"] = json!("limited");
+        crate::util::json_set(&mut reply, "old", json!({"kind":kind}))?;
+        crate::util::json_set(&mut reply, "new", json!({"kind":kind}))?;
+        crate::util::json_set(&mut reply, "coverage", json!("limited"))?;
     } else {
         let (root, _) = req.target.mounts.resolve(path, false);
-        reply["old"] = side(req, root, entry.base.as_ref()).await?;
-        reply["new"] = side(req, root, entry.head.as_ref()).await?;
+        crate::util::json_set(
+            &mut reply,
+            "old",
+            side(req, root, entry.base.as_ref()).await?,
+        )?;
+        crate::util::json_set(
+            &mut reply,
+            "new",
+            side(req, root, entry.head.as_ref()).await?,
+        )?;
     }
     Ok(reply)
 }
@@ -296,11 +312,11 @@ async fn side(
             "length":length
         });
         if root != "main" {
-            params["rootId"] = json!(root);
+            crate::util::json_set(&mut params, "rootId", json!(root))?;
         }
         let raw =
             forward_file_rpc(req.runtime, req.target, "code-collab/read-blob", params).await?;
-        if raw["status"] == "error" {
+        if raw.get("status").unwrap_or(&serde_json::Value::Null) == "error" {
             check_response(&raw)?;
         }
         let page = serde_json::from_value(raw).map_err(|_| invalid())?;

@@ -404,10 +404,10 @@ fn status_and_offline_install_use_musl_cache_slot_without_glibc_cross_contaminat
         "claude",
         linux_host("riscv64", true),
         None,
-        &|ev| events.lock().expect("events lock").push(ev),
+        &|ev| events.lock().push(ev),
     );
     assert!(!unsupported_out.success);
-    let events = events.into_inner().expect("events inner");
+    let events = events.into_inner();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].status, "unsupported-platform");
     assert_eq!(events[0].platform_arch.as_deref(), Some("linux-riscv64"));
@@ -509,7 +509,6 @@ fn managed_runtime_update_tracks_available_in_flight_failed_and_preserves_instal
     ));
     reg.entries
         .lock()
-        .expect("entries")
         .insert(key.clone(), slot);
     let in_flight = query_acp_binary_status_with_host(&reg, &install_root, "claude", host);
     assert_eq!(in_flight.status, "installed");
@@ -520,7 +519,7 @@ fn managed_runtime_update_tracks_available_in_flight_failed_and_preserves_instal
     assert_eq!(ru.target_version, manifest.version);
     assert_eq!(ru.phase, "downloading");
     assert_eq!(ru.percent, Some(42));
-    reg.entries.lock().expect("entries").remove(&key);
+    reg.entries.lock().remove(&key);
 
     // 5. Once current target version is installed, runtime_update is None.
     let entry = manifest

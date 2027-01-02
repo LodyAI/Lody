@@ -488,7 +488,9 @@ fn project_groups(
         if group.room.kind != RoomKind::LoroDoc || !is_native_session_doc_id(&group.room.id) {
             continue;
         }
-        let session_id = &group.room.id[SESSION_DOC_PREFIX.len()..];
+        let Some(session_id) = group.room.id.strip_prefix(SESSION_DOC_PREFIX) else {
+            continue;
+        };
         if !allowed_session_ids.contains(session_id) {
             continue;
         }

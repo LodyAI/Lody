@@ -399,13 +399,13 @@ impl SaveSessions {
         if !rec.binding.matches_owner(owner, session_id) {
             return Err(Error::Unauthorized);
         }
-        if let SavePhase::Staging { bytes, .. } = &rec.phase {
-            let bytes = *bytes;
-            inner.total_bytes = inner.total_bytes.saturating_sub(bytes);
-            inner.entries.remove(save_id);
-            return Ok(AbortAction::ClearedLocal);
-        }
         let (upload_id, expected) = match &rec.phase {
+            SavePhase::Staging { bytes, .. } => {
+                let bytes = *bytes;
+                inner.total_bytes = inner.total_bytes.saturating_sub(bytes);
+                inner.entries.remove(save_id);
+                return Ok(AbortAction::ClearedLocal);
+            }
             SavePhase::Committing {
                 upload_id,
                 expected,
@@ -414,7 +414,6 @@ impl SaveSessions {
                 upload_id,
                 expected,
             } => (upload_id.clone(), expected.clone()),
-            SavePhase::Staging { .. } => unreachable!(),
         };
         let binding = rec.binding.clone();
         // Retain the record in `Unknown` until a terminal abort or status receipt confirms completion.

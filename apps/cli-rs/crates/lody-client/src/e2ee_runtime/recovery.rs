@@ -314,7 +314,7 @@ impl LoroE2eeRuntimeEngine {
                 rt.add_recovery_passkey(&reg, &prf, label)
                     .await
                     .map_err(on_err)?;
-                resp["credentialId"] = json!(cred_id);
+                crate::util::json_set(&mut resp, "credentialId", json!(cred_id))?;
             }
             "workspace_entry" | "workspace_entry_replace" => {
                 let gen_opt = (kind != "workspace_entry")
@@ -326,12 +326,16 @@ impl LoroE2eeRuntimeEngine {
                     })
                     .transpose()?;
                 let sealed = seal_payload_genesis_rec(&rt, ws, self, payload, gen_opt).await?;
-                resp["entryId"] = json!(sealed.entry_id);
-                resp["sealedEntry"] = sealed_recovery_entry_json(&sealed);
+                crate::util::json_set(&mut resp, "entryId", json!(sealed.entry_id))?;
+                crate::util::json_set(
+                    &mut resp,
+                    "sealedEntry",
+                    sealed_recovery_entry_json(&sealed),
+                )?;
             }
             other => return Err(inv(format!("unsupported vault_add_slot kind '{other}'"))),
         }
-        resp["state"] = self.refresh_and_emit_status(ws).await?;
+        crate::util::json_set(&mut resp, "state", self.refresh_and_emit_status(ws).await?)?;
         Ok(resp)
     }
 
@@ -398,23 +402,25 @@ fn parse_kdf_params(payload: &Value) -> PortResult<Argon2idParams> {
     .err_inv("invalid kdfParams")
 }
 
-fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> PortResult<[u8; 32]> {
     type HmacSha256 = hmac::Hmac<sha2::Sha256>;
-    let hmac = |msg: &[u8]| {
-        let mut m = <HmacSha256 as HmacKeyInit>::new_from_slice(password)
-            .unwrap_or_else(|_| unreachable!("HMAC key"));
+    let hmac = |msg: &[u8]| -> PortResult<[u8; 32]> {
+        let mut m = <HmacSha256 as HmacKeyInit>::new_from_slice(password).map_err(|_| {
+            lody_telemetry::tracing::error!("HMAC-SHA256 rejected PBKDF2 key");
+            lody_ports::PortError::new(lody_ports::PortErrorKind::Internal, "hmac_key_init_failed")
+        })?;
         m.update(msg);
-        m.finalize().into_bytes()
+        Ok(m.finalize().into_bytes().into())
     };
     let mut blk = salt.to_vec();
     blk.extend_from_slice(&1u32.to_be_bytes());
-    let mut u = hmac(&blk);
+    let mut u = hmac(&blk)?;
     let mut t = u;
     for _ in 1..iterations {
-        u = hmac(&u);
+        u = hmac(&u)?;
         t.iter_mut().zip(u.iter()).for_each(|(d, s)| *d ^= *s);
     }
-    t.into()
+    Ok(t)
 }
 
 fn bundle_cipher(
@@ -424,11 +430,11 @@ fn bundle_cipher(
     password: &[u8],
     salt: &[u8],
     iterations: u32,
-) -> (Aes256Gcm, Vec<u8>) {
-    let key = Zeroizing::new(pbkdf2_hmac_sha256(password, salt, iterations));
-    let aad =
-        serde_json::to_vec(&("lody-e2ee-recovery-file/v2", ws_id, gh, dev_id)).unwrap_or_default();
-    (Aes256Gcm::new(key.as_ref().into()), aad)
+) -> PortResult<(Aes256Gcm, Vec<u8>)> {
+    let key = Zeroizing::new(pbkdf2_hmac_sha256(password, salt, iterations)?);
+    let aad = serde_json::to_vec(&("lody-e2ee-recovery-file/v2", ws_id, gh, dev_id))
+        .err_int("serialize recovery aad")?;
+    Ok((Aes256Gcm::new(key.as_ref().into()), aad))
 }
 
 pub(super) fn seal_recovery_bundle_json(
@@ -458,7 +464,7 @@ pub(super) fn seal_recovery_bundle_json(
         pw.as_bytes(),
         &salt,
         RECOVERY_PBKDF2_ITERATIONS,
-    );
+    )?;
     let pt = Zeroizing::new(serde_json::to_vec(payload).err_int("serialize recovery payload")?);
     let ct = cipher
         .encrypt(
@@ -484,15 +490,27 @@ pub(super) fn open_recovery_bundle_json(bundle_json: &str, password: &str) -> Po
     let bad = || inv("e2ee_invalid_recovery_bundle");
     let raw: Value = serde_json::from_str(bundle_json).map_err(|_| bad())?;
     let (ws_id, gh, dev_id) = (
-        raw["workspaceId"].as_str().ok_or_else(bad)?,
-        raw["genesisHash"].as_str().ok_or_else(bad)?,
-        raw["deviceId"].as_str().ok_or_else(bad)?,
+        raw.get("workspaceId")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(bad)?,
+        raw.get("genesisHash")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(bad)?,
+        raw.get("deviceId")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(bad)?,
     );
-    if raw["v"].as_u64() != Some(2) {
+    if raw.get("v").and_then(serde_json::Value::as_u64) != Some(2) {
         return Err(inv("e2ee_unsupported_recovery_bundle_version"));
     }
-    let kdf = raw["kdf"].as_object().ok_or_else(bad)?;
-    let cph = raw["cipher"].as_object().ok_or_else(bad)?;
+    let kdf = raw
+        .get("kdf")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(bad)?;
+    let cph = raw
+        .get("cipher")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(bad)?;
     let iterations = u32::try_from(
         kdf.get("iterations")
             .and_then(Value::as_u64)
@@ -525,7 +543,7 @@ pub(super) fn open_recovery_bundle_json(bundle_json: &str, password: &str) -> Po
         password.trim().as_bytes(),
         &salt,
         iterations,
-    );
+    )?;
     let plain = Zeroizing::new(
         cipher
             .decrypt(
@@ -553,8 +571,14 @@ pub(super) async fn s5_recovery(
                 &p.password.ok_inv("password is required")?,
             )?;
             ok_res(|r| {
-                r.workspace_id = opened["workspaceId"].as_str().map(ToOwned::to_owned);
-                r.genesis_hash = opened["genesisHash"].as_str().map(ToOwned::to_owned);
+                r.workspace_id = opened
+                    .get("workspaceId")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned);
+                r.genesis_hash = opened
+                    .get("genesisHash")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned);
                 r.summary = Some("verified".to_string());
             })
         }
@@ -634,8 +658,8 @@ fn parse_checkpoint_anchor(raw: &str) -> Option<(u64, [u8; 32], Option<[u8; 32]>
             None => None,
         };
         return Some((
-            v["position"].as_u64()?,
-            decode_hex_32(v["head"].as_str()?, "head").ok()?,
+            v.get("position").and_then(serde_json::Value::as_u64)?,
+            decode_hex_32(v.get("head").and_then(serde_json::Value::as_str)?, "head").ok()?,
             sd,
         ));
     }
@@ -650,14 +674,15 @@ fn parse_checkpoint_anchor(raw: &str) -> Option<(u64, [u8; 32], Option<[u8; 32]>
 fn strip_pairing_uri_prefix(raw: &str) -> String {
     let t = raw.trim();
     for p in ["lody://pair/", "lody://e2ee/pair?"] {
-        if t.len() >= p.len() && t[..p.len()].eq_ignore_ascii_case(p) {
+        let matched = t
+            .as_bytes()
+            .get(..p.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(p.as_bytes()));
+        if matched && let Some(rest) = t.get(p.len()..) {
             if !p.ends_with('?') {
-                return t[p.len()..].trim().to_string();
+                return rest.trim().to_string();
             }
-            if let Some(c) = t[p.len()..]
-                .split('&')
-                .find_map(|s| s.strip_prefix("code="))
-            {
+            if let Some(c) = rest.split('&').find_map(|s| s.strip_prefix("code=")) {
                 return c.trim().to_string();
             }
         }
@@ -889,19 +914,33 @@ async fn restore_workspace_from_v2_bundle(
     let opened = open_recovery_bundle_json(bundle_json, pw)?;
     let ws_id = explicit_ws
         .map(|w| w.0.clone())
-        .or_else(|| opened["workspaceId"].as_str().map(str::to_string))
+        .or_else(|| {
+            opened
+                .get("workspaceId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
         .ok_inv("workspaceId missing")?;
-    if opened["workspaceId"].as_str().is_some_and(|b| b != ws_id) {
+    if opened
+        .get("workspaceId")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|b| b != ws_id)
+    {
         return Err(forb("recovery bundle workspaceId mismatch"));
     }
-    let genesis_hash = opened["genesisHash"]
+    let genesis_hash = opened
+        .get("genesisHash")
+        .unwrap_or(&serde_json::Value::Null)
         .as_str()
         .ok_inv("genesisHash missing")?
         .to_string();
     let genesis =
         GenesisHash::parse_lowercase_hex(&genesis_hash).map_err(|_| inv("invalid genesisHash"))?;
     let gid = genesis.into_bytes();
-    let bundle_dev = opened["deviceId"].as_str().map(str::to_ascii_lowercase);
+    let bundle_dev = opened
+        .get("deviceId")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_ascii_lowercase);
     let ws = WorkspaceId(ws_id.clone());
 
     engine.check_pin_isolation(&ws, true)?;
@@ -1082,11 +1121,14 @@ async fn fetch_highest_mailbox_epoch(
                 .await?;
             for item in reply
                 .as_array()
-                .or_else(|| reply["items"].as_array())
+                .or_else(|| reply.get("items").and_then(serde_json::Value::as_array))
                 .into_iter()
                 .flatten()
             {
-                let Some(frame) = item["frameHex"].as_str().and_then(|s| hex::decode(s).ok())
+                let Some(frame) = item
+                    .get("frameHex")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|s| hex::decode(s).ok())
                 else {
                     continue;
                 };
@@ -1111,7 +1153,9 @@ async fn fetch_highest_mailbox_epoch(
                     return Ok(Some((rt_info.epoch, k)));
                 }
             }
-            let Some(next) = reply["next"]
+            let Some(next) = reply
+                .get("next")
+                .unwrap_or(&serde_json::Value::Null)
                 .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -1601,7 +1645,13 @@ async fn finalize_vault_backup(
             drop(engine.refresh_and_emit_status(ws).await?);
         }
     }
-    Ok((target_ws[0].clone(), backed_up))
+    let first_ws = target_ws.first().cloned().ok_or_else(|| {
+        lody_ports::PortError::new(
+            lody_ports::PortErrorKind::Internal,
+            "no target workspace for backup",
+        )
+    })?;
+    Ok((first_ws, backed_up))
 }
 
 async fn run_vault_setup_or_replace(

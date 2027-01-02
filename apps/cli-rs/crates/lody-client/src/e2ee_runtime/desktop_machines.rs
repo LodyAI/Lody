@@ -47,7 +47,12 @@ fn field<'a>(payload: &'a Value, key: &str) -> PortResult<&'a str> {
 
 /// One owner intent in the shape of `E2eeMachineSharingChange`.
 fn sharing_change(value: &Value) -> PortResult<MachineSharingChange> {
-    let shared = || value["sharedWithTeam"].as_bool().ok_or_else(invalid_input);
+    let shared = || {
+        value
+            .get("sharedWithTeam")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(invalid_input)
+    };
     match field(value, "kind")? {
         "machine" => Ok(MachineSharingChange::Machine {
             shared_with_team: shared()?,
@@ -57,14 +62,14 @@ fn sharing_change(value: &Value) -> PortResult<MachineSharingChange> {
             shared_with_team: shared()?,
         }),
         "session" => {
-            let audience = match &value["audience"] {
+            let audience = match value.get("audience").unwrap_or(&serde_json::Value::Null) {
                 Value::Null => None,
                 Value::String(team) if team == "team" => Some(MachineSharingAudience::Team),
                 member => Some(MachineSharingAudience::Member {
                     user_id: UserId(field(member, "userId")?.to_string()),
                 }),
             };
-            let shared = match &value["level"] {
+            let shared = match value.get("level").unwrap_or(&serde_json::Value::Null) {
                 Value::Null => false,
                 Value::String(level) if level == "read" => true,
                 _ => return Err(invalid_input()),
@@ -127,7 +132,9 @@ impl SharedMachine {
             "removed": self.removed,
         });
         if !(self.owned || shared_with_team && self.can_use_shared) {
-            view["deniedReason"] = json!("e2ee_machine_not_shared");
+            if let Some(obj) = view.as_object_mut() {
+                obj.insert("deniedReason".to_owned(), json!("e2ee_machine_not_shared"));
+            }
         }
         view
     }
@@ -336,7 +343,7 @@ impl LoroE2eeRuntimeEngine {
         let machine_id = field(payload, "machineId")?;
         let generation = field(payload, "generation")?;
         let request_id = field(payload, "requestId")?;
-        let change = sharing_change(&payload["change"])?;
+        let change = sharing_change(payload.get("change").unwrap_or(&serde_json::Value::Null))?;
         self.require_open_desktop_reader(ws).await?;
         let ws_lock = self.desktop_workspace_lock(ws);
         let _guard = ws_lock.lock().await;
@@ -408,7 +415,11 @@ impl LoroE2eeRuntimeEngine {
             .await;
         match committed {
             Ok(done) => {
-                let status = match done["status"].as_str().unwrap_or("committed") {
+                let status = match done
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("committed")
+                {
                     "committed" => "saved",
                     "removed" => "removed",
                     _ => "conflict",
@@ -447,7 +458,7 @@ impl LoroE2eeRuntimeEngine {
             self.resolve_desktop_runtime_for_command(ws, Some(gid))
                 .await?,
         );
-        params["workspaceId"] = json!(ws.0);
+        crate::util::json_set(&mut params, "workspaceId", json!(ws.0))?;
         Box::pin(self.s5_e2ee_machine_offer(params)).await
     }
 
@@ -473,16 +484,16 @@ impl LoroE2eeRuntimeEngine {
                 ws,
                 json!({
                     "operation": "create",
-                    "deploymentUrl": payload["deploymentUrl"],
-                    "ingressUrl": payload["ingressUrl"],
+                    "deploymentUrl": payload.get("deploymentUrl").unwrap_or(&serde_json::Value::Null),
+                    "ingressUrl": payload.get("ingressUrl").unwrap_or(&serde_json::Value::Null),
                 }),
             )
             .await?;
         let offer = field(&created, "offer")?;
         Ok(json!({
-            "pairingSessionId": created["offerId"],
+            "pairingSessionId": created.get("offerId").unwrap_or(&serde_json::Value::Null),
             "status": "pending",
-            "expiresAt": created["expiresAt"],
+            "expiresAt": created.get("expiresAt").unwrap_or(&serde_json::Value::Null),
             "material": null,
             "location": null,
             "payload": offer,
@@ -511,10 +522,10 @@ impl LoroE2eeRuntimeEngine {
             .await?;
         let mut view = json!({
             "pairingSessionId": session,
-            "status": relay["status"],
-            "expiresAt": relay["expiresAt"],
+            "status": relay.get("status").unwrap_or(&serde_json::Value::Null),
+            "expiresAt": relay.get("expiresAt").unwrap_or(&serde_json::Value::Null),
             "material": null,
-            "location": relay["location"],
+            "location": relay.get("location").unwrap_or(&serde_json::Value::Null),
             "summary": null,
         });
         // Only the process that created the command can check the machine's claim.
@@ -528,15 +539,31 @@ impl LoroE2eeRuntimeEngine {
         let Some(held) = held else {
             return Ok(view);
         };
-        match relay["status"].as_str() {
+        match relay.get("status").and_then(serde_json::Value::as_str) {
             Some("claimed") => {
                 let polled = self
                     .desktop_machine_offer(ws, json!({ "operation": "poll", "offerId": session }))
                     .await?;
-                view["macVerified"] = json!(polled["status"] == "claimed");
-                if polled["status"] == "claimed" {
-                    view["material"] = self.shown_machine_claim(session).await["material"].clone();
-                    view["summary"] = polled["confirmationSummary"].clone();
+                crate::util::json_set(
+                    &mut view,
+                    "macVerified",
+                    json!(polled.get("status").unwrap_or(&serde_json::Value::Null) == "claimed"),
+                )?;
+                if polled.get("status").unwrap_or(&serde_json::Value::Null) == "claimed" {
+                    let shown = self.shown_machine_claim(session).await;
+                    crate::util::json_set(
+                        &mut view,
+                        "material",
+                        shown.get("material").cloned().unwrap_or(Value::Null),
+                    )?;
+                    crate::util::json_set(
+                        &mut view,
+                        "summary",
+                        polled
+                            .get("confirmationSummary")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null),
+                    )?;
                 }
             }
             // Approving removes the offer, so one still held here means the approval stopped
@@ -549,17 +576,32 @@ impl LoroE2eeRuntimeEngine {
                     session,
                     &relay,
                 );
-                view["macVerified"] = json!(verified);
+                crate::util::json_set(&mut view, "macVerified", json!(verified))?;
                 if verified {
                     // The dialog offers to resume only before `ready`.
                     if state == "ready" {
-                        view["status"] = json!("admitted");
+                        crate::util::json_set(&mut view, "status", json!("admitted"))?;
                     }
-                    let target: LocalE2eePrepareResponseV2 =
-                        serde_json::from_value(relay["material"].clone())
-                            .map_err(|_| invalid_input())?;
-                    view["material"] = relay["material"].clone();
-                    view["summary"] = json!(remote_machine_summary_v2(&held.offer, &target)?);
+                    let target: LocalE2eePrepareResponseV2 = serde_json::from_value(
+                        relay
+                            .get("material")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null),
+                    )
+                    .map_err(|_| invalid_input())?;
+                    crate::util::json_set(
+                        &mut view,
+                        "material",
+                        relay
+                            .get("material")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null),
+                    )?;
+                    crate::util::json_set(
+                        &mut view,
+                        "summary",
+                        json!(remote_machine_summary_v2(&held.offer, &target)?),
+                    )?;
                 }
             }
             _ => {}
@@ -581,7 +623,10 @@ impl LoroE2eeRuntimeEngine {
         // A first admission needs the ledger's fixed-position records in place.
         drop(self.prepare_management_write(ws).await?);
         let claim = self.shown_machine_claim(session).await;
-        let machine_id = claim["material"]["machineId"]
+        let machine_id = claim
+            .get("material")
+            .and_then(|v| v.get("machineId"))
+            .unwrap_or(&serde_json::Value::Null)
             .as_str()
             .ok_or_else(|| PortError::new(PortErrorKind::Conflict, "e2ee_pairing_conflict"))?;
         let approved = self
@@ -595,7 +640,7 @@ impl LoroE2eeRuntimeEngine {
                 }),
             )
             .await?;
-        if approved["status"] != "approved" {
+        if approved.get("status").unwrap_or(&serde_json::Value::Null) != "approved" {
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
                 "e2ee_pairing_mac_invalid",
@@ -619,7 +664,7 @@ impl LoroE2eeRuntimeEngine {
         Ok(json!({
             "pairingSessionId": session,
             "status": "cancelled",
-            "expiresAt": cancelled["expiresAt"],
+            "expiresAt": cancelled.get("expiresAt").unwrap_or(&serde_json::Value::Null),
             "material": null,
             "location": null,
         }))

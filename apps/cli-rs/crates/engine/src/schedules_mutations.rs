@@ -1392,7 +1392,12 @@ impl EngineScheduleRepo {
                 ScheduleDestination::OwnSession { .. } => {
                     "This schedule's chat uses a different Agent; start a new chat to change it"
                 }
-                ScheduleDestination::NewSession => unreachable!(),
+                ScheduleDestination::NewSession => {
+                    lody_telemetry::tracing::error!(
+                        "unexpected NewSession destination with deleted target session"
+                    );
+                    "Choose one of your own chats on the target machine, driven by the same Agent"
+                }
             };
             return Err(PortError::new(PortErrorKind::InvalidInput, msg));
         }
@@ -1422,7 +1427,12 @@ impl EngineScheduleRepo {
                 ScheduleDestination::OwnSession { .. } => {
                     "This schedule's chat uses a different Agent; start a new chat to change it"
                 }
-                ScheduleDestination::NewSession => unreachable!(),
+                ScheduleDestination::NewSession => {
+                    lody_telemetry::tracing::error!(
+                        "unexpected NewSession destination with mismatched target session"
+                    );
+                    "Choose one of your own chats on the target machine, driven by the same Agent"
+                }
             };
             return Err(PortError::new(PortErrorKind::InvalidInput, msg));
         }

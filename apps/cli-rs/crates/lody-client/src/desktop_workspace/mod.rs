@@ -635,16 +635,48 @@ fn validate_id(id: &str, field: &str) -> PortResult<()> {
 
 /// `observationId` is always a UUID the window made.
 fn validate_uuid(id: &str) -> PortResult<()> {
-    let bytes = id.as_bytes();
-    let valid = bytes.len() == 36
-        && bytes[8] == b'-'
-        && bytes[13] == b'-'
-        && bytes[18] == b'-'
-        && bytes[23] == b'-'
-        && bytes
-            .iter()
-            .enumerate()
-            .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit());
+    let bytes: [u8; 36] = match id.as_bytes().try_into() {
+        Ok(b) => b,
+        Err(_) => {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "invalid observationId: expected UUID",
+            ));
+        }
+    };
+    let valid = matches!(
+        bytes,
+        [
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            b'-',
+            _,
+            _,
+            _,
+            _,
+            b'-',
+            _,
+            _,
+            _,
+            _,
+            b'-',
+            _,
+            _,
+            _,
+            _,
+            b'-',
+            ..
+        ]
+    ) && bytes
+        .iter()
+        .enumerate()
+        .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit());
     if !valid {
         return Err(PortError::new(
             PortErrorKind::InvalidInput,

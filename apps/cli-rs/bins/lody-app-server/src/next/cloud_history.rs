@@ -461,11 +461,19 @@ impl Directory {
         if !current.publishable(tail) {
             return Err(Error::Stale);
         }
+        let obj = result.as_object_mut().ok_or(Error::Unconfirmed)?;
         match step {
-            HistoryStep::Page(raw) => result["page"] = wire(current.projection.page(seek, raw)?)?,
+            HistoryStep::Page(raw) => {
+                obj.insert(
+                    "page".to_owned(),
+                    wire(current.projection.page(seek, raw)?)?,
+                );
+            }
             // Echo the verified opaque edge only. Do not advance the projection
             // or disclose the Roost cursor, the index header or intermediate rows.
-            HistoryStep::CatchingUp => result["catchingUp"] = wire(at)?,
+            HistoryStep::CatchingUp => {
+                obj.insert("catchingUp".to_owned(), wire(at)?);
+            }
         }
         check_size(&json!({"value":result}), budget)?;
         Ok(result)

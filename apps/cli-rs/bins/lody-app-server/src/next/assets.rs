@@ -25,7 +25,7 @@ use lody_app_protocol::next::{Error, Revision, SessionId, WorkspaceId};
 use lody_ports::attachments::is_safe_session_file_segment;
 use lody_ports::{
     ImageSniffOutcome, SESSION_FILE_PREVIEW_SNIFF_BYTES, SESSION_IMAGE_MAX_SIZE_BYTES,
-    SessionAttachmentPort, SessionImageMime,
+    SessionAttachmentPort, SessionImageMime, parse_image_dimensions,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -47,7 +47,6 @@ const MAX_CONCURRENT_ASSET_READS: usize = 4;
 const IMAGE_SNIFF_BYTES: usize = 64;
 /// Matches renderer `MAX_IMAGE_PIXELS` (~64 MiB RGBA) so bombs fail before decode.
 const MAX_IMAGE_PIXELS: u64 = 4096 * 4096;
-const MAX_JPEG_HEADER_SCAN_BYTES: usize = 64 * 1024;
 const READ_BUF_BYTES: usize = 16 * 1024;
 const MAX_TEXT_LEASES: usize = 4;
 const TEXT_LEASE_TTL_MS: u64 = 30_000;
@@ -354,7 +353,10 @@ fn compute_asset_id(sid: &SessionId, id: &str, version: Revision, index: usize) 
     hasher.update([0]);
     hasher.update((index as u64).to_le_bytes());
     let digest = hasher.finalize();
-    format!("{ASSET_ID_PREFIX}{}", hex::encode(&digest[..8]))
+    format!(
+        "{ASSET_ID_PREFIX}{}",
+        hex::encode(digest.get(..8).unwrap_or(digest.as_slice()))
+    )
 }
 
 fn validate_turn_id(id: &str) -> Result<(), Error> {
@@ -451,13 +453,9 @@ pub(super) fn extract_local_attachment_filename<'a>(
     if parts.contains(&"..") || parts.len() < 4 {
         return Err("unauthorized_source");
     }
-    let len = parts.len();
-    let (root, sid, dir, file) = (
-        parts[len - 4],
-        parts[len - 3],
-        parts[len - 2],
-        parts[len - 1],
-    );
+    let Some(&[root, sid, dir, file]) = parts.last_chunk::<4>() else {
+        return Err("unauthorized_source");
+    };
     if root != "session-files" || dir != "attachments" {
         return Err("unauthorized_source");
     }
@@ -467,8 +465,11 @@ pub(super) fn extract_local_attachment_filename<'a>(
     if !is_safe_session_file_segment(file) {
         return Err("unauthorized_source");
     }
-    let sep = raw_path.rfind(['/', '\\']).map(|i| i + 1).unwrap_or(0);
-    Ok(&raw_path[sep..])
+    let sep = raw_path
+        .rfind(['/', '\\'])
+        .map(|i| i.saturating_add(1))
+        .unwrap_or(0);
+    raw_path.get(sep..).ok_or("unauthorized_source")
 }
 
 fn extract_image_candidate(
@@ -741,9 +742,12 @@ fn read_prefix(file: &mut File, max_bytes: usize) -> Result<Vec<u8>, &'static st
     let mut buf = vec![0u8; max_bytes];
     let mut filled = 0usize;
     while filled < max_bytes {
-        match file.read(&mut buf[filled..]) {
+        let Some(dst) = buf.get_mut(filled..) else {
+            return Err("unauthorized_source");
+        };
+        match file.read(dst) {
             Ok(0) => break,
-            Ok(n) => filled += n,
+            Ok(n) => filled = filled.saturating_add(n),
             Err(_) => return Err("unauthorized_source"),
         }
     }
@@ -762,139 +766,13 @@ fn trimmed_utf8_prefix(bytes: &[u8]) -> &[u8] {
         return bytes;
     }
     for trim in 0..=3usize.min(bytes.len()) {
-        let candidate = &bytes[..bytes.len() - trim];
-        if std::str::from_utf8(candidate).is_ok() {
+        if let Some(candidate) = bytes.get(..bytes.len().saturating_sub(trim))
+            && std::str::from_utf8(candidate).is_ok()
+        {
             return candidate;
         }
     }
     bytes
-}
-
-fn read_jpeg_byte(file: &mut File, scanned: &mut usize) -> Result<u8, &'static str> {
-    if *scanned >= MAX_JPEG_HEADER_SCAN_BYTES {
-        return Err("unsupported_type");
-    }
-    let mut byte = [0u8; 1];
-    file.read_exact(&mut byte).map_err(|_| "unsupported_type")?;
-    *scanned += 1;
-    Ok(byte[0])
-}
-
-fn parse_jpeg_dimensions(file: &mut File) -> Result<(u32, u32), &'static str> {
-    file.seek(SeekFrom::Start(0))
-        .map_err(|_| "unsupported_type")?;
-    let mut soi = [0u8; 2];
-    file.read_exact(&mut soi).map_err(|_| "unsupported_type")?;
-    if soi != [0xff, 0xd8] {
-        return Err("unsupported_type");
-    }
-    let mut scanned = 2usize;
-    while scanned < MAX_JPEG_HEADER_SCAN_BYTES {
-        let mut marker = read_jpeg_byte(file, &mut scanned)?;
-        if marker != 0xff {
-            return Err("unsupported_type");
-        }
-        while marker == 0xff {
-            marker = read_jpeg_byte(file, &mut scanned)?;
-        }
-        match marker {
-            0x00 | 0xd9 | 0xda => return Err("unsupported_type"),
-            0x01 | 0xd0..=0xd8 => continue,
-            _ => {
-                let len_hi = read_jpeg_byte(file, &mut scanned)?;
-                let len_lo = read_jpeg_byte(file, &mut scanned)?;
-                let seg_len = u16::from_be_bytes([len_hi, len_lo]) as usize;
-                if seg_len < 2 {
-                    return Err("unsupported_type");
-                }
-                let payload_len = seg_len - 2;
-                if matches!(
-                    marker,
-                    0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf
-                ) {
-                    if payload_len < 5 {
-                        return Err("unsupported_type");
-                    }
-                    let mut sof = [0u8; 5];
-                    file.read_exact(&mut sof).map_err(|_| "unsupported_type")?;
-                    let height = u16::from_be_bytes([sof[1], sof[2]]) as u32;
-                    let width = u16::from_be_bytes([sof[3], sof[4]]) as u32;
-                    return Ok((width, height));
-                }
-                if scanned.saturating_add(payload_len) > MAX_JPEG_HEADER_SCAN_BYTES {
-                    return Err("unsupported_type");
-                }
-                file.seek(SeekFrom::Current(payload_len as i64))
-                    .map_err(|_| "unsupported_type")?;
-                scanned += payload_len;
-            }
-        }
-    }
-    Err("unsupported_type")
-}
-
-fn parse_image_dimensions(
-    file: &mut File,
-    mime: SessionImageMime,
-    prefix: &[u8],
-) -> Result<(u32, u32), &'static str> {
-    match mime {
-        SessionImageMime::Png => {
-            if prefix.len() < 24
-                || &prefix[..8] != b"\x89PNG\r\n\x1a\n"
-                || u32::from_be_bytes([prefix[8], prefix[9], prefix[10], prefix[11]]) != 13
-                || &prefix[12..16] != b"IHDR"
-            {
-                return Err("unsupported_type");
-            }
-            let width = u32::from_be_bytes([prefix[16], prefix[17], prefix[18], prefix[19]]);
-            let height = u32::from_be_bytes([prefix[20], prefix[21], prefix[22], prefix[23]]);
-            Ok((width, height))
-        }
-        SessionImageMime::Gif => {
-            if prefix.len() < 10 || !matches!(&prefix[..6], b"GIF87a" | b"GIF89a") {
-                return Err("unsupported_type");
-            }
-            let width = u16::from_le_bytes([prefix[6], prefix[7]]) as u32;
-            let height = u16::from_le_bytes([prefix[8], prefix[9]]) as u32;
-            Ok((width, height))
-        }
-        SessionImageMime::Webp => {
-            if prefix.len() < 25 || &prefix[..4] != b"RIFF" || &prefix[8..12] != b"WEBP" {
-                return Err("unsupported_type");
-            }
-            match &prefix[12..16] {
-                b"VP8X"
-                    if prefix.len() >= 30
-                        && u32::from_le_bytes([prefix[16], prefix[17], prefix[18], prefix[19]])
-                            >= 10 =>
-                {
-                    let width = 1
-                        + (prefix[24] as u32
-                            | (prefix[25] as u32) << 8
-                            | (prefix[26] as u32) << 16);
-                    let height = 1
-                        + (prefix[27] as u32
-                            | (prefix[28] as u32) << 8
-                            | (prefix[29] as u32) << 16);
-                    Ok((width, height))
-                }
-                b"VP8L" if prefix[20] == 0x2f => {
-                    let bits = u32::from_le_bytes([prefix[21], prefix[22], prefix[23], prefix[24]]);
-                    let width = (bits & 0x3fff) + 1;
-                    let height = ((bits >> 14) & 0x3fff) + 1;
-                    Ok((width, height))
-                }
-                b"VP8 " if prefix.len() >= 30 && prefix[23..26] == [0x9d, 0x01, 0x2a] => {
-                    let width = (u16::from_le_bytes([prefix[26], prefix[27]]) & 0x3fff) as u32;
-                    let height = (u16::from_le_bytes([prefix[28], prefix[29]]) & 0x3fff) as u32;
-                    Ok((width, height))
-                }
-                _ => Err("unsupported_type"),
-            }
-        }
-        SessionImageMime::Jpeg => parse_jpeg_dimensions(file),
-    }
 }
 
 fn read_and_validate_text_file(
@@ -921,7 +799,9 @@ fn read_and_validate_text_file(
         if total > size_bytes || total > MAX_TEXT_ASSET_BYTES {
             return Err("too_large");
         }
-        let chunk = &buf[..n];
+        let Some(chunk) = buf.get(..n) else {
+            return Err("invalid_metadata");
+        };
         if has_disallowed_text_control(chunk) {
             return Err("unsupported_type");
         }
@@ -931,9 +811,17 @@ fn read_and_validate_text_file(
         let slice = if carry_len == 0 {
             chunk
         } else {
-            combined[..carry_len].copy_from_slice(&carry[..carry_len]);
-            combined[carry_len..carry_len + n].copy_from_slice(chunk);
-            &combined[..carry_len + n]
+            let total_len = carry_len.checked_add(n).ok_or("invalid_metadata")?;
+            let (src, dst) = (
+                carry.get(..carry_len).ok_or("invalid_metadata")?,
+                combined.get_mut(..total_len).ok_or("invalid_metadata")?,
+            );
+            let (d0, d1) = dst
+                .split_at_mut_checked(carry_len)
+                .ok_or("invalid_metadata")?;
+            d0.copy_from_slice(src);
+            d1.copy_from_slice(chunk);
+            &*dst
         };
         match std::str::from_utf8(slice) {
             Ok(_) => {
@@ -944,12 +832,14 @@ fn read_and_validate_text_file(
                 if err.error_len().is_some() {
                     return Err("unsupported_type");
                 }
-                let rem = slice.len() - valid;
-                if rem > carry.len() {
+                let Some(tail) = slice.get(valid..) else {
                     return Err("unsupported_type");
-                }
-                let tail = &slice[valid..];
-                carry[..rem].copy_from_slice(tail);
+                };
+                let rem = tail.len();
+                let Some(carry_dst) = carry.get_mut(..rem) else {
+                    return Err("unsupported_type");
+                };
+                carry_dst.copy_from_slice(tail);
                 carry_len = rem;
             }
         }
@@ -1134,11 +1024,9 @@ pub(super) fn rewrite_asset_digests(
             let mut remaining = verified.size_bytes;
             while remaining > 0 {
                 let count = remaining.min(READ_BUF_BYTES as u64) as usize;
-                verified
-                    .file
-                    .read_exact(&mut buffer[..count])
-                    .map_err(|_| Error::Stale)?;
-                hash.update(&buffer[..count]);
+                let dst = buffer.get_mut(..count).ok_or(Error::Stale)?;
+                verified.file.read_exact(dst).map_err(|_| Error::Stale)?;
+                hash.update(&*dst);
                 remaining -= count as u64;
             }
             hash.finalize()
@@ -1295,9 +1183,11 @@ pub(super) fn read_asset_chunk_leased_with(
         if params.offset > total_bytes {
             return Err(Error::InvalidRequest);
         }
-        let start = params.offset as usize;
-        let to_read = (total_bytes - params.offset).min(params.length as u64) as usize;
-        let end = start + to_read;
+        let start = usize::try_from(params.offset).map_err(|_| Error::InvalidRequest)?;
+        let to_read =
+            (total_bytes.saturating_sub(params.offset)).min(params.length as u64) as usize;
+        let end = start.checked_add(to_read).ok_or(Error::InvalidRequest)?;
+        let chunk_bytes = snapshot.get(start..end).ok_or(Error::InvalidRequest)?;
         let more = (end as u64) < total_bytes;
         if let Some((key, table, now_ms)) = lease {
             let mut guard = table.lock();
@@ -1323,7 +1213,7 @@ pub(super) fn read_asset_chunk_leased_with(
             offset: params.offset,
             length: to_read,
             total_bytes,
-            base64: STANDARD.encode(&snapshot[start..end]),
+            base64: STANDARD.encode(chunk_bytes),
             more,
         });
     }

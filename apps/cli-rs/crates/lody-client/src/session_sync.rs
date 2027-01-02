@@ -373,7 +373,17 @@ impl WorkspaceSessionCoordinator {
         };
         let coord = Arc::clone(self);
         let mut set = self.recovery_tasks.lock();
-        while set.try_join_next().is_some() {}
+        while let Some(res) = set.try_join_next() {
+            if let Err(err) = res
+                && err.is_panic()
+            {
+                lody_telemetry::tracing::error!(
+                    workspace_id = %self.workspace_id.0,
+                    error = %err,
+                    "session recovery background task panicked"
+                );
+            }
+        }
         set.spawn(async move {
             let mut waiter_guard = RecoveryWaiterGuard::new(Arc::clone(&gate), waiter_token);
             if !delay.is_zero() {
@@ -769,7 +779,10 @@ impl WorkspaceSessionCoordinator {
 
         // Move the already serialized window into the outer event. Sending it
         // through serde_json::to_value again would copy every visible byte.
-        envelope.payload["session"] = Value::String(serialized);
+        envelope
+            .payload
+            .as_object_mut()?
+            .insert("session".to_owned(), Value::String(serialized));
         Some((envelope, edge_changed, Some(new_edge)))
     }
 

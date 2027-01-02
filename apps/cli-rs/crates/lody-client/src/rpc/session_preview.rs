@@ -62,16 +62,20 @@ pub(super) async fn handle_session_preview(
             let Some(target) = target else {
                 return Ok(json!({ "error": "unavailable" }));
             };
-            payload["target"] = target.clone();
-            payload["approval"] = json!({
-                "source": "browser_address",
-                "targetClass": "loopback",
-                "target": target,
-                "confirmedByUserId": p.user_id,
-                "confirmedAt": now_epoch_ms(runtime),
-            });
+            crate::util::json_set(&mut payload, "target", target.clone())?;
+            crate::util::json_set(
+                &mut payload,
+                "approval",
+                json!({
+                    "source": "browser_address",
+                    "targetClass": "loopback",
+                    "target": target,
+                    "confirmedByUserId": p.user_id,
+                    "confirmedAt": now_epoch_ms(runtime),
+                }),
+            )?;
             if p.restart == Some(true) {
-                payload["restart"] = json!(true);
+                crate::util::json_set(&mut payload, "restart", json!(true))?;
             }
             ("session/preview-create", target_path(&target))
         }
@@ -81,7 +85,7 @@ pub(super) async fn handle_session_preview(
         ),
         SessionPreviewAction::Revoke => {
             if p.stop_process == Some(true) {
-                payload["stopProcess"] = json!(true);
+                crate::util::json_set(&mut payload, "stopProcess", json!(true))?;
             }
             ("session/preview-revoke", None)
         }
@@ -132,7 +136,9 @@ fn loopback_target(v: &Value) -> Option<Value> {
     let mut out = json!({ "protocol": protocol, "host": host, "port": port });
     match v.get("path") {
         None | Some(Value::Null) => {}
-        Some(Value::String(path)) if path.starts_with('/') => out["path"] = json!(path),
+        Some(Value::String(path)) if path.starts_with('/') => {
+            out.as_object_mut()?.insert("path".to_owned(), json!(path));
+        }
         Some(_) => return None,
     }
     Some(out)

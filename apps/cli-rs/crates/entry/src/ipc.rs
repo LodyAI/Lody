@@ -1054,19 +1054,19 @@ async fn handle_session_control(
                 )
                     .into_response()
             } else {
-                let collected = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+                let collected = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
                 let collected_cb = Arc::clone(&collected);
                 let mid_cb = machine_id.clone();
                 let agent_for_task = agent_type.clone();
                 let res = tokio::task::spawn_blocking(move || {
                     let progress_cb = move |prog: AcpBinaryProgress| {
                         let val = format_acp_binary_progress_response(&mid_cb, &prog);
-                        collected_cb.lock().expect("progress lock").push(val);
+                        collected_cb.lock().push(val);
                     };
                     service.install_acp_binary(&caller, &agent_for_task, &progress_cb)
                 })
                 .await;
-                let mut responses = std::mem::take(&mut *collected.lock().expect("progress lock"));
+                let mut responses = std::mem::take(&mut *collected.lock());
                 match res {
                     Ok(Ok(outcome)) => {
                         responses.push(format_acp_binary_install_response(&machine_id, &outcome));
@@ -1174,18 +1174,18 @@ async fn handle_session_control(
                 )
                     .into_response()
             } else {
-                let collected = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+                let collected = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
                 let collected_cb = Arc::clone(&collected);
                 let mid_cb = machine_id.clone();
                 let res = tokio::task::spawn_blocking(move || {
                     let progress_cb = move |prog: AcpBinaryProgress| {
                         let val = format_acp_binary_progress_response(&mid_cb, &prog);
-                        collected_cb.lock().expect("progress lock").push(val);
+                        collected_cb.lock().push(val);
                     };
                     service.refresh_acp_capabilities(&caller, &req, &progress_cb)
                 })
                 .await;
-                let mut responses = std::mem::take(&mut *collected.lock().expect("progress lock"));
+                let mut responses = std::mem::take(&mut *collected.lock());
                 match res {
                     Ok(Ok(outcome)) => {
                         if let Some(dp) = dp_broadcaster {
@@ -1398,18 +1398,18 @@ async fn handle_session_control(
                 )
                     .into_response()
             } else {
-                let collected = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+                let collected = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
                 let collected_cb = Arc::clone(&collected);
                 let mid_cb = machine_id.clone();
                 let res = tokio::task::spawn_blocking(move || {
                     let progress_cb = move |prog: AcpAuthenticationProgress| {
                         let val = format_acp_authentication_progress(&mid_cb, &prog);
-                        collected_cb.lock().expect("progress lock").push(val);
+                        collected_cb.lock().push(val);
                     };
                     service.authenticate_acp(&caller, &req, &progress_cb)
                 })
                 .await;
-                let mut responses = std::mem::take(&mut *collected.lock().expect("progress lock"));
+                let mut responses = std::mem::take(&mut *collected.lock());
                 match res {
                     Ok(Ok(outcome)) => {
                         if outcome.capabilities_refreshed == Some(true)

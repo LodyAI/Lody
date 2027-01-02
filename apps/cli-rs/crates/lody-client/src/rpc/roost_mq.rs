@@ -1069,7 +1069,12 @@ fn plan_roost_mq_mutation(
             let Some(idx) = find_idx(item_id) else {
                 return Ok((vec![], ManageMessageQueueResultState::Gone, None, None));
             };
-            if mq[idx].get("isEditing").and_then(Value::as_bool) != Some(true) {
+            if mq
+                .get(idx)
+                .and_then(|item| item.get("isEditing"))
+                .and_then(Value::as_bool)
+                != Some(true)
+            {
                 return Ok((vec![], ManageMessageQueueResultState::Ok, None, None));
             }
             Ok((
@@ -1090,8 +1095,10 @@ fn plan_roost_mq_mutation(
             let Some(idx) = find_idx(item_id) else {
                 return Ok((vec![], ManageMessageQueueResultState::Gone, None, None));
             };
-            let existing = &mq[idx];
-            let original = &existing["acpSessionConfig"];
+            let Some(existing) = mq.get(idx) else {
+                return Ok((vec![], ManageMessageQueueResultState::Gone, None, None));
+            };
+            let original = existing.get("acpSessionConfig").unwrap_or(&Value::Null);
             let Value::Object(mut cfg) = normalize_roost_input_config(original, "", meta_fields)
             else {
                 return Err(PortError::new(

@@ -3,6 +3,7 @@ use lody_ports::{
     IdGeneratorPort, ManagedArtifactSource, PortError, PortErrorKind, PortResult,
     SequentialIdGenerator, VirtualClock, encode_uri_component,
 };
+use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,7 +11,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 const COMPLETE_MARKER: &str = ".lody-complete";
@@ -372,17 +373,9 @@ impl InFlightRegistry {
             "{}:{}:{}",
             archive.runtime_name, archive.version, archive.platform_arch
         );
-        let slot = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-            .cloned();
+        let slot = self.entries.lock().get(&key).cloned();
         if let Some(slot) = slot {
-            let st = slot
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let st = slot.0.lock();
             if !st.done {
                 return AcpRuntimeUpdate {
                     target_version: archive.version.clone(),
@@ -391,11 +384,7 @@ impl InFlightRegistry {
                 };
             }
         }
-        let failed = self
-            .failed_runtimes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(archive.runtime_name);
+        let failed = self.failed_runtimes.lock().contains(archive.runtime_name);
         AcpRuntimeUpdate {
             target_version: archive.version.clone(),
             phase: if failed { "failed" } else { "available" }.to_string(),
@@ -2036,7 +2025,7 @@ fn install_acp_binary_deduped_with_host(
     );
 
     let (slot, is_owner) = {
-        let mut map = registry.entries.lock().expect("in-flight lock");
+        let mut map = registry.entries.lock();
         if let Some(existing) = map.get(&key) {
             (Arc::clone(existing), false)
         } else {
@@ -2051,11 +2040,7 @@ fn install_acp_binary_deduped_with_host(
                 Condvar::new(),
             ));
             map.insert(key.clone(), Arc::clone(&created));
-            registry
-                .failed_runtimes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(archive.runtime_name);
+            registry.failed_runtimes.lock().remove(archive.runtime_name);
             (created, true)
         }
     };
@@ -2070,7 +2055,7 @@ fn install_acp_binary_deduped_with_host(
                 );
             });
         {
-            let mut st = slot.0.lock().expect("slot lock");
+            let mut st = slot.0.lock();
             if !st.done {
                 st.listeners.push(listener);
             }
@@ -2079,7 +2064,7 @@ fn install_acp_binary_deduped_with_host(
             while let Ok(ev) = rx.try_recv() {
                 on_progress(ev);
             }
-            let st = slot.0.lock().expect("slot lock");
+            let mut st = slot.0.lock();
             if st.done {
                 let outcome = st.outcome.clone().unwrap_or(AcpBinaryInstallOutcome {
                     agent_type: agent_type.to_string(),
@@ -2095,11 +2080,7 @@ fn install_acp_binary_deduped_with_host(
                 }
                 return outcome;
             }
-            drop(
-                slot.1
-                    .wait_timeout(st, Duration::from_millis(100))
-                    .expect("slot condvar"),
-            );
+            let _wait_res = slot.1.wait_for(&mut st, Duration::from_millis(100));
         }
     }
 
@@ -2112,7 +2093,7 @@ fn install_acp_binary_deduped_with_host(
             _ => None,
         };
         let listeners = {
-            let mut st = slot.0.lock().expect("slot lock");
+            let mut st = slot.0.lock();
             if let Some(phase) = next_phase {
                 st.phase = phase.to_string();
                 st.percent = ev.percent;
@@ -2143,11 +2124,7 @@ fn install_acp_binary_deduped_with_host(
         &emit,
     ) {
         Ok(ok) => {
-            registry
-                .failed_runtimes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(archive.runtime_name);
+            registry.failed_runtimes.lock().remove(archive.runtime_name);
             lody_telemetry::tracing::info!(
                 agent_type = agent_type,
                 version = %archive.version,
@@ -2159,7 +2136,6 @@ fn install_acp_binary_deduped_with_host(
             registry
                 .failed_runtimes
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(archive.runtime_name.to_string());
             lody_telemetry::tracing::warn!(
                 agent_type = agent_type,
@@ -2192,17 +2168,13 @@ fn install_acp_binary_deduped_with_host(
     };
 
     {
-        let mut st = slot.0.lock().expect("slot lock");
+        let mut st = slot.0.lock();
         st.done = true;
         st.outcome = Some(outcome.clone());
         st.listeners.clear();
         slot.1.notify_all();
     }
-    registry
-        .entries
-        .lock()
-        .expect("in-flight lock")
-        .remove(&key);
+    registry.entries.lock().remove(&key);
     outcome
 }
 

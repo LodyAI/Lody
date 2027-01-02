@@ -252,7 +252,7 @@ pub(crate) fn parse_simulator_preview_args(
             }
             cmd.insert("operationId".into(), op_id.into());
         }
-        _ => unreachable!(),
+        other => return Err(format!("Unsupported action: {other}")),
     }
 
     Ok((platform, Value::Object(cmd)))

@@ -88,7 +88,7 @@ pub(crate) struct Target {
 
 fn record<'a>(rows: &'a [FlockRow], kind: &str, id: &str) -> Option<&'a Value> {
     rows.iter()
-        .find(|r| r.key.len() == 2 && r.key[0] == kind && r.key[1] == id)
+        .find(|r| matches!(r.key.as_slice(), [k0, k1] if k0 == kind && k1 == id))
         .and_then(|r| r.value.as_ref())
 }
 
@@ -170,10 +170,7 @@ fn candidates(
                     .is_some_and(|id| id != local)
                 || registered.get("machineId").is_some_and(|id| id != machine)
                 || rows.iter().any(|r| {
-                    r.key.len() == 3
-                        && r.key[0] == "cmd"
-                        && r.key[1] == "deleteLocalProject"
-                        && r.key[2] == local
+                    matches!(r.key.as_slice(), [k0, k1, k2] if k0 == "cmd" && k1 == "deleteLocalProject" && k2 == local)
                         && r.value.is_some()
                 })
             {
@@ -550,7 +547,11 @@ impl Proof {
                 &format!("{}:local:{}", self.target.machine, self.target.project),
             )
             && fields.get("project").is_some_and(|project| {
-                project["kind"] == "local" && project["localProjectId"] == self.target.project
+                project.get("kind").unwrap_or(&serde_json::Value::Null) == "local"
+                    && project
+                        .get("localProjectId")
+                        .unwrap_or(&serde_json::Value::Null)
+                        == &self.target.project
             })
             && fields.get("parentSessionId").is_none_or(Value::is_null)
             && fields.get("isDeleted").is_none_or(|v| v == false)
@@ -581,8 +582,17 @@ impl Proof {
         }
         let doc = session_doc(ns, &self.session);
         let (_, root) = read_session_doc_root(&doc, ReadMode::LocalOnly).await?;
-        Ok(root["meta"]["sessionId"] == self.session.0
-            && root["humanInputReceipts"][self.input.as_str()]["userId"] == self.owner)
+        Ok(root
+            .get("meta")
+            .and_then(|v| v.get("sessionId"))
+            .unwrap_or(&serde_json::Value::Null)
+            == &self.session.0
+            && root
+                .get("humanInputReceipts")
+                .and_then(|r| r.get(self.input.as_str()))
+                .and_then(|r| r.get("userId"))
+                .unwrap_or(&Value::Null)
+                == &self.owner)
     }
 
     pub(crate) async fn receipt(&self, access: &Access<'_>) -> PortResult<bool> {

@@ -421,18 +421,19 @@ pub(in crate::session_loro) fn retry_roost_locked_write<T, F>(
 where
     F: FnMut() -> PortResult<T>,
 {
-    for attempt in 0..MAX_ROOST_CAS_RETRIES {
+    let mut attempt = 0usize;
+    loop {
         match op() {
             Ok(val) => return Ok(val),
             Err(err)
-                if attempt + 1 < MAX_ROOST_CAS_RETRIES && is_retryable_roost_port_err(&err) =>
+                if attempt.saturating_add(1) < MAX_ROOST_CAS_RETRIES
+                    && is_retryable_roost_port_err(&err) =>
             {
-                continue;
+                attempt = attempt.saturating_add(1);
             }
             Err(err) => return Err(err),
         }
     }
-    unreachable!()
 }
 
 pub(super) fn is_retryable_roost_port_err(err: &PortError) -> bool {

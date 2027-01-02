@@ -201,7 +201,7 @@ fn request_owner(method: &str, params: &mut Value) -> PortResult<Option<String>>
         return Err(remote_error(Some("invalid_request")));
     }
     hint.as_ref()
-        .unwrap_or(&params["sessionId"])
+        .unwrap_or(params.get("sessionId").unwrap_or(&serde_json::Value::Null))
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -582,7 +582,7 @@ impl StreamsRemoteMachineRpc {
                         }
                     };
                     let (responder, mut result) = if let Some(c) = crypto.as_mut() {
-                        if reply["id"] != c.id {
+                        if reply.get("id").unwrap_or(&serde_json::Value::Null) != &c.id {
                             continue;
                         }
                         let result = match c.open_classified(&reply) {
@@ -603,37 +603,54 @@ impl StreamsRemoteMachineRpc {
                         }
                         (hex::encode(c.peer), result)
                     } else {
-                        if reply["id"] != call.id {
+                        if reply.get("id").unwrap_or(&serde_json::Value::Null) != &call.id {
                             continue;
                         }
-                        if reply["machineId"] != call.mid.0
-                            || reply["rpcVersion"] != "1"
-                            || reply["jsonrpc"] != "2.0"
-                            || reply["method"] != call.method
+                        if reply.get("machineId").unwrap_or(&serde_json::Value::Null) != &call.mid.0
+                            || reply.get("rpcVersion").unwrap_or(&serde_json::Value::Null) != "1"
+                            || reply.get("jsonrpc").unwrap_or(&serde_json::Value::Null) != "2.0"
+                            || reply.get("method").unwrap_or(&serde_json::Value::Null)
+                                != &call.method
                             || reply.get("error").is_some() == reply.get("result").is_some()
                         {
                             return Err(invalid());
                         }
                         if let Some(error) = reply.get("error") {
-                            return Err(remote_error(error["code"].as_str()));
+                            return Err(remote_error(
+                                error.get("code").and_then(serde_json::Value::as_str),
+                            ));
                         }
                         let result = if let Some(owner) = &call.owner {
-                            OwnerCipher::new(owner)?.open(&reply["result"])?
+                            OwnerCipher::new(owner)?
+                                .open(reply.get("result").unwrap_or(&serde_json::Value::Null))?
                         } else {
-                            reply["result"].clone()
+                            reply
+                                .get("result")
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Null)
                         };
                         (String::new(), result)
                     };
                     if call.method == "local-project/control" {
-                        if result["ok"] != true {
-                            return Err(remote_error(result["code"].as_str()));
+                        if result.get("ok").unwrap_or(&serde_json::Value::Null) != true {
+                            return Err(remote_error(
+                                result.get("code").and_then(serde_json::Value::as_str),
+                            ));
                         }
-                        if result["type"] != call.params["request"]["type"]
+                        if result.get("type").unwrap_or(&serde_json::Value::Null)
+                            != call
+                                .params
+                                .get("request")
+                                .and_then(|v| v.get("type"))
+                                .unwrap_or(&serde_json::Value::Null)
                             || result.get("result").is_none()
                         {
                             return Err(invalid());
                         }
-                        result = result["result"].take();
+                        result = result
+                            .get_mut("result")
+                            .map(Value::take)
+                            .unwrap_or(Value::Null);
                     }
                     return Ok(RemoteFeatureRpcReply {
                         responder_device_id: responder,
@@ -735,7 +752,9 @@ impl RemoteMachineRpcPort for StreamsRemoteMachineRpc {
         if method == "session/cancel" {
             let cancel = params.as_object_mut().and_then(|p| p.remove("requestId"));
             if let Some(id) = cancel.filter(|v| v.is_string()) {
-                params["cancelId"] = id;
+                if let Some(obj) = params.as_object_mut() {
+                    obj.insert("cancelId".to_owned(), id);
+                }
             }
         }
         if method == "session/steer" && params.get("expectedTurnId").is_none() {
@@ -745,8 +764,8 @@ impl RemoteMachineRpcPort for StreamsRemoteMachineRpc {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| remote_error(Some("invalid_request")))?;
             let engine = self.engine.upgrade().ok_or_else(rejected)?;
-            *params = json!({"sessionId":params["sessionId"],"userTurnId":params["userTurnId"],
-                "expectedTurnId":target,"userId":params["userId"],"inputConfig":params["inputConfig"],
+            *params = json!({"sessionId":params.get("sessionId").unwrap_or(&serde_json::Value::Null),"userTurnId":params.get("userTurnId").unwrap_or(&serde_json::Value::Null),
+                "expectedTurnId":target,"userId":params.get("userId").unwrap_or(&serde_json::Value::Null),"inputConfig":params.get("inputConfig").unwrap_or(&serde_json::Value::Null),
                 "timestamp":engine.clock.now_iso_utc()});
         }
         call.owner = request_owner(method, params)?;
@@ -868,7 +887,10 @@ impl<'a> OwnerCipher<'a> {
                 "lody-code-collab-v2-bootstrap-content-{label}-v1\0lody-code-collab-v2-bootstrap-salt-v1\0{owner}"
             ))
         };
-        let key_id = format!("ccv2:{}", &hex::encode(derive("key-id"))[..24]);
+        let key_id = {
+            let full = hex::encode(derive("key-id"));
+            format!("ccv2:{}", full.get(..24).unwrap_or(&full))
+        };
         let aad = format!("lody-code-collab-v2-machine-rpc-payload-v1\0{owner}\0{key_id}\x001")
             .into_bytes();
         Ok(Self {
@@ -897,11 +919,11 @@ impl<'a> OwnerCipher<'a> {
         )
     }
     fn open(&self, v: &Value) -> PortResult<Value> {
-        if v["type"] != "code-collab-v2-content-envelope"
-            || v["algorithm"] != "AES-256-GCM"
-            || v["keyVersion"] != 1
-            || v["keyId"] != self.key_id
-            || v["ownerSessionId"] != self.owner
+        if v.get("type").unwrap_or(&serde_json::Value::Null) != "code-collab-v2-content-envelope"
+            || v.get("algorithm").unwrap_or(&serde_json::Value::Null) != "AES-256-GCM"
+            || v.get("keyVersion").unwrap_or(&serde_json::Value::Null) != 1
+            || v.get("keyId").unwrap_or(&serde_json::Value::Null) != &self.key_id
+            || v.get("ownerSessionId").unwrap_or(&serde_json::Value::Null) != &self.owner
         {
             return Err(rejected());
         }
@@ -1264,19 +1286,32 @@ pub(crate) mod e2ee_wire {
         )
         .map_err(|_| ResponseOpenFailure::CryptoBinding)?;
         let bytes = Zeroizing::new(plain);
-        if bytes.len() < 58 || bytes[0] != 0 {
+        let Some(head) = bytes.get(..58) else {
+            return Err(ResponseOpenFailure::FrameFormat);
+        };
+        if head.first() != Some(&0) {
             return Err(ResponseOpenFailure::FrameFormat);
         }
-        if &bytes[1..17] != req_id_bytes || &bytes[17..49] != request_digest {
+        if head.get(1..17) != Some(req_id_bytes.as_slice())
+            || head.get(17..49) != Some(request_digest.as_slice())
+        {
             return Err(ResponseOpenFailure::CryptoBinding);
         }
-        let kind = bytes[49];
-        let seq = u32::from_be_bytes([bytes[50], bytes[51], bytes[52], bytes[53]]);
-        let payload_len = u32::from_be_bytes([bytes[54], bytes[55], bytes[56], bytes[57]]) as usize;
-        if payload_len != bytes.len().saturating_sub(58) {
+        let Some(&kind) = head.get(49) else {
+            return Err(ResponseOpenFailure::FrameFormat);
+        };
+        let (Some(seq_bytes), Some(len_bytes)) = (
+            head.get(50..54).and_then(|s| s.try_into().ok()),
+            head.get(54..58).and_then(|s| s.try_into().ok()),
+        ) else {
+            return Err(ResponseOpenFailure::FrameFormat);
+        };
+        let seq = u32::from_be_bytes(seq_bytes);
+        let payload_len = u32::from_be_bytes(len_bytes) as usize;
+        let payload = bytes.get(58..).ok_or(ResponseOpenFailure::FrameFormat)?;
+        if payload_len != payload.len() {
             return Err(ResponseOpenFailure::FrameFormat);
         }
-        let payload = &bytes[58..];
         if kind == 2 {
             let (Some(&b0), Some(&b1)) = (payload.first(), payload.get(1)) else {
                 return Err(ResponseOpenFailure::FrameFormat);
@@ -1292,13 +1327,15 @@ pub(crate) mod e2ee_wire {
             let Ok(code) = std::str::from_utf8(code_bytes) else {
                 return Err(ResponseOpenFailure::FrameFormat);
             };
+            let msg_start = end.saturating_add(4);
             let msg_len = payload
-                .get(end..end + 4)
+                .get(end..msg_start)
                 .and_then(|s| s.try_into().ok())
                 .map(u32::from_be_bytes)
                 .unwrap_or(0) as usize;
-            let message = payload
-                .get(end + 4..end + 4 + msg_len)
+            let message = msg_start
+                .checked_add(msg_len)
+                .and_then(|msg_end| payload.get(msg_start..msg_end))
                 .and_then(|s| std::str::from_utf8(s).ok())
                 .unwrap_or(code);
             return Ok(OpenedResponseFrame::AuthenticatedError {
@@ -1328,12 +1365,21 @@ pub(crate) mod e2ee_wire {
             }
             return Ok(OpenedResponseFrame::DispatchAck(ack));
         }
-        if !matches!(kind, 0 | 1) || payload.len() < 8 {
+        if !matches!(kind, 0 | 1) {
             return Err(ResponseOpenFailure::FrameFormat);
         }
-        let total_pages = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
-        let total_bytes = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
-        let chunk = payload[8..].to_vec();
+        let Some((header, rest)) = payload.split_at_checked(8) else {
+            return Err(ResponseOpenFailure::FrameFormat);
+        };
+        let (Some(tp_bytes), Some(tb_bytes)) = (
+            header.get(..4).and_then(|s| s.try_into().ok()),
+            header.get(4..8).and_then(|s| s.try_into().ok()),
+        ) else {
+            return Err(ResponseOpenFailure::FrameFormat);
+        };
+        let total_pages = u32::from_be_bytes(tp_bytes);
+        let total_bytes = u32::from_be_bytes(tb_bytes);
+        let chunk = rest.to_vec();
         let seq_usize = seq as usize;
         let total_pages_usize = total_pages as usize;
         let total_bytes_usize = total_bytes as usize;
@@ -1351,6 +1397,9 @@ pub(crate) mod e2ee_wire {
             return Err(ResponseOpenFailure::FrameFormat);
         }
         if let Some(page_size) = expected_page_size {
+            if page_size == 0 {
+                return Err(ResponseOpenFailure::FrameFormat);
+            }
             let expected_page_len = total_bytes_usize
                 .checked_sub(seq_usize.saturating_mul(page_size))
                 .map(|rem| page_size.min(rem));
@@ -1662,11 +1711,11 @@ impl EncryptedCall {
                 .sign_rpc_intent(call.ws, &call.mid.0, &id, call.method, &params)
                 .await?
         {
-            params["e2eeIntent"] = json!(intent);
+            crate::util::json_set(&mut params, "e2eeIntent", json!(intent))?;
         }
         let mut request = json!({"workspaceId":call.ws.0,"machineId":call.mid.0,"method":call.method,"params":params});
         if let Some(owner) = &call.owner {
-            request["ownerSessionId"] = json!(owner);
+            crate::util::json_set(&mut request, "ownerSessionId", json!(owner))?;
         }
         let bytes = Zeroizing::new(
             serde_json::to_vec(&json!({"requestId":id,"request":request}))
@@ -1834,9 +1883,9 @@ impl EncryptedCall {
                 let Ok(mut value) = serde_json::from_slice::<Value>(&all) else {
                     return EncryptedOpenOutcome::UnauthenticatedOrMalformed;
                 };
-                if value["ok"] != true {
+                if value.get("ok").unwrap_or(&serde_json::Value::Null) != true {
                     return EncryptedOpenOutcome::AuthenticatedError(remote_error(
-                        value["code"].as_str(),
+                        value.get("code").and_then(serde_json::Value::as_str),
                     ));
                 }
                 match value.get_mut("result") {

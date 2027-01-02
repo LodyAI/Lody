@@ -1040,7 +1040,10 @@ impl MemoryProviderRegistry {
                     "nowledge-mem" => self.nowledge.probe().await,
                     "everme" => self.everme.probe().await,
                     "powercontext" => self.powercontext.probe(fresh).await,
-                    _ => unreachable!(),
+                    other => {
+                        lody_telemetry::tracing::error!(provider = %other, "unexpected memory provider id");
+                        return Err(format!("Unknown memory provider: {other}"));
+                    }
                 };
                 if status != MemoryProviderStatus::Ready {
                     return Ok(MemoryProviderResponse::bare(status));
@@ -1083,7 +1086,10 @@ impl MemoryProviderRegistry {
                         self.settled_reply(&pid, status).await
                     }
                     MemoryProviderRequest::List { .. } => self.settled_reply(&pid, status).await,
-                    _ => unreachable!(),
+                    _ => {
+                        lody_telemetry::tracing::error!(provider = %pid, "unexpected memory provider request");
+                        Err("Unsupported memory provider request".to_string())
+                    }
                 }
             }
         }

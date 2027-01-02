@@ -1195,7 +1195,7 @@ impl LoroE2eeRuntimeEngine {
                 let mut item =
                     json!({ "workspaceId": h.id, "name": h.name, "deviceId": hex::encode(dev_id) });
                 if admitted {
-                    item["admitted"] = json!(true);
+                    crate::util::json_set(&mut item, "admitted", json!(true))?;
                 }
                 workspaces.push(item);
             } else {
@@ -1422,7 +1422,7 @@ impl LoroE2eeRuntimeEngine {
         let hints = parse_hints(payload);
         let mut scope = ws_ids.clone();
         scope.sort();
-        if scope.is_empty() || scope.windows(2).any(|w| w[0] == w[1]) {
+        if scope.is_empty() || scope.windows(2).any(|w| matches!(w, [a, b] if a == b)) {
             return Err(err_inv());
         }
         {
@@ -1558,10 +1558,13 @@ impl LoroE2eeRuntimeEngine {
                 session.check(self).await?;
             }
             committed.sort_by_key(|c| c.gid);
+            let Some(first_committed) = committed.first() else {
+                return Err(err_inv());
+            };
             let app = PairingApprovalV2 {
                 request_digest: pairing_request_digest(&req)
                     .map_err(|_| err(PortErrorKind::Forbidden, "pairing-tampered"))?,
-                approver_device_id: committed[0].approver,
+                approver_device_id: first_committed.approver,
                 rows: committed
                     .iter()
                     .map(|c| PairingApprovalRowV2 {
@@ -1583,7 +1586,7 @@ impl LoroE2eeRuntimeEngine {
                     delivery: c.delivery.clone(),
                 })
                 .collect();
-            let first = WorkspaceId(committed[0].ws_id.clone());
+            let first = WorkspaceId(first_committed.ws_id.clone());
             let pub_req = AccountPairingPublishRequest {
                 lookup_id: lid.clone(),
                 approval_hex: hex::encode(&app_bytes),
@@ -1616,7 +1619,10 @@ impl LoroE2eeRuntimeEngine {
                                     include_receipt: true,
                                 })
                                 .await
-                                .is_ok_and(|receipt| receipt["frameHex"] == delivery.frame_hex)
+                                .is_ok_and(|receipt| {
+                                    receipt.get("frameHex").unwrap_or(&serde_json::Value::Null)
+                                        == &delivery.frame_hex
+                                })
                         } else {
                             false
                         };
@@ -1643,7 +1649,9 @@ impl LoroE2eeRuntimeEngine {
                 let outcome = outcomes.get(id).copied().unwrap_or("not-admitted");
                 let mut row = json!({ "workspaceId": id, "outcome": outcome });
                 if let Some(code) = error_codes.get(id).copied() {
-                    row["errorCode"] = json!(code);
+                    if let Some(obj) = row.as_object_mut() {
+                        obj.insert("errorCode".to_owned(), json!(code));
+                    }
                 }
                 row
             })

@@ -943,67 +943,61 @@ fn has_local_project(meta: &Map<String, Value>) -> bool {
 }
 
 fn utf8_prefix_bounded(raw: &str, max_bytes: usize) -> &str {
-    if raw.len() <= max_bytes {
-        return raw;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !raw.is_char_boundary(end) {
-        end -= 1;
-    }
-    &raw[..end]
+    let end = raw.floor_char_boundary(max_bytes);
+    raw.get(..end).unwrap_or("")
 }
 
 fn advance_past_partial_escape(raw: &str, mut start: usize) -> usize {
     let bytes = raw.as_bytes();
+    start = start.min(bytes.len());
     let lookback_start = start.saturating_sub(64);
-    let Some(rel_esc) = bytes[lookback_start..start]
-        .iter()
-        .rposition(|&b| b == 0x1b)
+    let Some(rel_esc) = bytes
+        .get(lookback_start..start)
+        .and_then(|slice| slice.iter().rposition(|&b| b == 0x1b))
     else {
         return start;
     };
-    let esc = lookback_start + rel_esc;
-    match bytes.get(esc + 1).copied() {
+    let esc = lookback_start.saturating_add(rel_esc);
+    let esc_params = esc.saturating_add(2);
+    match bytes.get(esc.saturating_add(1)).copied() {
         // Incomplete CSI sequence (`ESC [` ... final byte 0x40..=0x7e).
         Some(b'[') => {
-            if esc + 2 <= start
-                && bytes[esc + 2..start]
-                    .iter()
-                    .any(|&b| (0x40..=0x7e).contains(&b))
+            if bytes
+                .get(esc_params..start)
+                .is_some_and(|s| s.iter().any(|&b| (0x40..=0x7e).contains(&b)))
             {
                 return start;
             }
-            let mut cursor = start.max(esc + 2);
-            while cursor < bytes.len() && !(0x40..=0x7e).contains(&bytes[cursor]) {
-                cursor += 1;
+            let mut cursor = start.max(esc_params);
+            while let Some(&b) = bytes.get(cursor) {
+                if (0x40..=0x7e).contains(&b) {
+                    break;
+                }
+                cursor = cursor.saturating_add(1);
             }
-            if cursor < bytes.len() {
-                start = cursor + 1;
+            start = if cursor < bytes.len() {
+                cursor.saturating_add(1)
             } else {
-                start = bytes.len();
-            }
+                bytes.len()
+            };
         }
         // Incomplete OSC sequence (`ESC ]` ... BEL or `ESC \`).
         Some(b']') => {
-            let prefix = if esc + 2 <= start {
-                &bytes[esc + 2..start]
-            } else {
-                &[]
-            };
+            let prefix = bytes.get(esc_params..start).unwrap_or(&[]);
             if prefix.contains(&0x07) || prefix.windows(2).any(|w| w == b"\x1b\\") {
                 return start;
             }
-            let mut cursor = start.max(esc + 2);
-            while cursor < bytes.len() {
-                if bytes[cursor] == 0x07 {
-                    start = cursor + 1;
+            let mut cursor = start.max(esc_params);
+            while let Some(&b) = bytes.get(cursor) {
+                if b == 0x07 {
+                    start = cursor.saturating_add(1);
                     break;
                 }
-                if cursor + 1 < bytes.len() && bytes[cursor] == 0x1b && bytes[cursor + 1] == b'\\' {
-                    start = cursor + 2;
+                if b == 0x1b && bytes.get(cursor.saturating_add(1)) == Some(&b'\\') {
+                    start = cursor.saturating_add(2);
                     break;
                 }
-                cursor += 1;
+                cursor = cursor.saturating_add(1);
             }
             if cursor >= bytes.len() {
                 start = bytes.len();
@@ -1011,22 +1005,16 @@ fn advance_past_partial_escape(raw: &str, mut start: usize) -> usize {
         }
         _ => {}
     }
-    while start < raw.len() && !raw.is_char_boundary(start) {
-        start += 1;
-    }
-    start
+    raw.ceil_char_boundary(start.min(raw.len()))
 }
 
 fn utf8_tail_bounded(raw: &str, max_bytes: usize) -> (&str, bool) {
     if raw.len() <= max_bytes {
         return (raw, false);
     }
-    let mut start = raw.len().saturating_sub(max_bytes);
-    while start < raw.len() && !raw.is_char_boundary(start) {
-        start += 1;
-    }
+    let start = raw.ceil_char_boundary(raw.len().saturating_sub(max_bytes));
     let start = advance_past_partial_escape(raw, start);
-    (&raw[start..], true)
+    (raw.get(start..).unwrap_or(""), true)
 }
 
 fn split_utf8_chunks(mut raw: &str, max_bytes: usize) -> Vec<&str> {
@@ -1037,7 +1025,10 @@ fn split_utf8_chunks(mut raw: &str, max_bytes: usize) -> Vec<&str> {
             break;
         }
         out.push(head);
-        raw = &raw[head.len()..];
+        let Some(rest) = raw.get(head.len()..) else {
+            break;
+        };
+        raw = rest;
     }
     out
 }

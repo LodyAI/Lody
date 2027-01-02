@@ -694,7 +694,13 @@ impl RuntimeCodeCollabRpc {
                 req.common.if_revision.as_deref(),
                 budget,
             ),
-            CodeCollabV3QueryKind::File(_) => unreachable!("handled above"),
+            CodeCollabV3QueryKind::File(_) => {
+                lody_telemetry::tracing::error!("file query reached non-file v3 handler");
+                Err(lody_ports::PortError::new(
+                    lody_ports::PortErrorKind::Internal,
+                    "unexpected_v3_file_query",
+                ))
+            }
         }
     }
 
@@ -896,7 +902,7 @@ impl RuntimeCodeCollabRpc {
                     Ok((page, next_cursor)) => {
                         let approx = page.approx_bytes();
                         let resp = page.into_response();
-                        slot.materialized = Some(page_clone(&resp));
+                        slot.materialized = page_clone(&resp);
                         let action_clone = match &slot.action {
                             CursorAction::Dir(a) => CursorAction::Dir(Arc::clone(a)),
                             CursorAction::Search(a) => CursorAction::Search(Arc::clone(a)),
@@ -1572,18 +1578,19 @@ fn slice_check_snapshot(
     )
 }
 
-fn page_clone(resp: &CodeCollabV3QueryResponse) -> CachedQueryPage {
+fn page_clone(resp: &CodeCollabV3QueryResponse) -> Option<CachedQueryPage> {
     match resp {
-        CodeCollabV3QueryResponse::Dir(p) => CachedQueryPage::Dir(p.clone()),
-        CodeCollabV3QueryResponse::Search(p) => CachedQueryPage::Search(p.clone()),
-        CodeCollabV3QueryResponse::Check(p) => CachedQueryPage::Check(p.clone()),
+        CodeCollabV3QueryResponse::Dir(p) => Some(CachedQueryPage::Dir(p.clone())),
+        CodeCollabV3QueryResponse::Search(p) => Some(CachedQueryPage::Search(p.clone())),
+        CodeCollabV3QueryResponse::Check(p) => Some(CachedQueryPage::Check(p.clone())),
         CodeCollabV3QueryResponse::FileOk(_)
         | CodeCollabV3QueryResponse::FileUnchanged(_)
         | CodeCollabV3QueryResponse::LocateLineFound(_)
         | CodeCollabV3QueryResponse::LocateLineSeeking(_)
         | CodeCollabV3QueryResponse::Unchanged(_)
         | CodeCollabV3QueryResponse::Error(_) => {
-            unreachable!("only list ok pages are cached in CursorSlot")
+            lody_telemetry::tracing::error!("non-list v3 query response passed to page_clone");
+            None
         }
     }
 }

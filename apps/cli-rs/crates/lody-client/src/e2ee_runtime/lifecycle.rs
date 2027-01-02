@@ -507,7 +507,9 @@ impl LoroE2eeRuntimeEngine {
                 .is_none()
         {
             let state = self.refresh_and_emit_status(workspace_id).await?;
-            if state["phase"] == LEGACY_PHASE || state["phase"] == "awaiting_approval" {
+            if state.get("phase").unwrap_or(&serde_json::Value::Null) == LEGACY_PHASE
+                || state.get("phase").unwrap_or(&serde_json::Value::Null) == "awaiting_approval"
+            {
                 return Ok(Some(json!({
                     "workspaceId": workspace_id.0,
                     "locked": true,
@@ -1269,10 +1271,18 @@ impl LoroE2eeRuntimeEngine {
         else {
             return Err(refused());
         };
-        if payload["confirm"] != true || payload["genesisHash"] != genesis_hash {
+        if payload.get("confirm").unwrap_or(&serde_json::Value::Null) != true
+            || payload
+                .get("genesisHash")
+                .unwrap_or(&serde_json::Value::Null)
+                != &genesis_hash
+        {
             return Err(refused());
         }
-        let rev = payload["expectedRevision"].as_u64().ok_or_else(refused)?;
+        let rev = payload
+            .get("expectedRevision")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(refused)?;
         let gid = decode_hex_32(&genesis_hash, "genesisHash")?;
         let scope = self.custody_scope(gid);
         let store_error = |err| map_runtime_err(&RuntimeError::Store(err));
@@ -1318,9 +1328,12 @@ impl LoroE2eeRuntimeEngine {
             slots.remove(workspace_id);
         }
         let state = self.refresh_and_emit_status(workspace_id).await?;
-        if state["phase"] != "locked"
-            || state["persistedRevision"] != next
-            || state["genesisHash"] != genesis_hash
+        if state.get("phase").unwrap_or(&serde_json::Value::Null) != "locked"
+            || state
+                .get("persistedRevision")
+                .unwrap_or(&serde_json::Value::Null)
+                != next
+            || state.get("genesisHash").unwrap_or(&serde_json::Value::Null) != &genesis_hash
         {
             return Err(refused());
         }
@@ -1477,22 +1490,22 @@ pub(super) fn parse_key_bundle(payload: &Value) -> PortResult<KeyBundle> {
                 "keyBundleCborB64 must decode to 4-element CBOR array",
             ));
         };
-        if items.len() != 4 {
+        let [c0, c1, c2, c3] = items.as_slice() else {
             return Err(PortError::new(
                 PortErrorKind::InvalidInput,
                 "keyBundleCborB64 must have 4 elements",
             ));
-        }
-        let get_b = |idx: usize| -> PortResult<&[u8]> {
-            match &items[idx] {
+        };
+        fn get_b(item: &CborValue) -> PortResult<&[u8]> {
+            match item {
                 CborValue::Bytes(b) => Ok(b.as_slice()),
                 _ => Err(PortError::new(
                     PortErrorKind::InvalidInput,
                     "keyBundle CBOR element must be bytes",
                 )),
             }
-        };
-        return KeyBundle::from_parts(get_b(0)?, get_b(1)?, get_b(2)?, get_b(3)?)
+        }
+        return KeyBundle::from_parts(get_b(c0)?, get_b(c1)?, get_b(c2)?, get_b(c3)?)
             .map_err(|e| PortError::new(PortErrorKind::InvalidInput, e.to_string()));
     }
     let kb = payload.get("keyBundle").ok_or_else(|| {
@@ -1548,16 +1561,20 @@ impl LoroE2eeRuntimeEngine {
         let (their_version, their_head, their_digest) =
             if let Some(rest) = trimmed.strip_prefix("lody-ledger:1:") {
                 let parts: Vec<&str> = rest.split(':').collect();
-                if parts.len() != 3 {
+                let [ver_s, head_s, digest_s] = parts.as_slice() else {
                     return Err(PortError::new(
                         PortErrorKind::InvalidInput,
                         "invalid lody-ledger QR payload format",
                     ));
-                }
-                let ver = parts[0].parse::<u64>().map_err(|_| {
+                };
+                let ver = ver_s.parse::<u64>().map_err(|_| {
                     PortError::new(PortErrorKind::InvalidInput, "invalid version in QR payload")
                 })?;
-                (Some(ver), Some(parts[1].to_string()), parts[2].to_string())
+                (
+                    Some(ver),
+                    Some((*head_s).to_string()),
+                    (*digest_s).to_string(),
+                )
             } else {
                 let hex_only: String = trimmed.chars().filter(|c| c.is_ascii_hexdigit()).collect();
                 if hex_only.len() != 64 {

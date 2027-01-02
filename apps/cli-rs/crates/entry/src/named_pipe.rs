@@ -82,7 +82,10 @@ mod imp {
                 }
                 let connect_res = match self.current.as_ref() {
                     Some(active) => active.connect().await,
-                    None => unreachable!("current initialized above"),
+                    None => {
+                        let next = self.next_instance()?;
+                        self.current.insert(next).connect().await
+                    }
                 };
                 match connect_res {
                     Ok(()) => {

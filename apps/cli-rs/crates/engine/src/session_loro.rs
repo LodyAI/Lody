@@ -1474,7 +1474,11 @@ fn mutate_roost_session_entries_locked(
         | LoroSessionDocMutation::EnqueueMqMessage { .. }
         | LoroSessionDocMutation::WithdrawMqMessage { .. }
         | LoroSessionDocMutation::WithdrawUserDraft { .. } => {
-            unreachable!("queue mutations handled before session_doc_lock")
+            lody_telemetry::tracing::error!("queue mutation reached locked roost handler");
+            Err(PortError::new(
+                PortErrorKind::Internal,
+                "queue_mutation_wrong_path",
+            ))
         }
         LoroSessionDocMutation::AppendUserTurn {
             turn_id,
@@ -2241,7 +2245,11 @@ pub(crate) fn mutate_loro_session_doc(
         | LoroSessionDocMutation::EnqueueMqMessage { .. }
         | LoroSessionDocMutation::WithdrawMqMessage { .. }
         | LoroSessionDocMutation::WithdrawUserDraft { .. } => {
-            unreachable!("queue mutations handled above")
+            lody_telemetry::tracing::error!("queue mutation reached loro history handler");
+            return Err(PortError::new(
+                PortErrorKind::Internal,
+                "queue_mutation_wrong_path",
+            ));
         }
         LoroSessionDocMutation::AppendUserTurn {
             turn_id,

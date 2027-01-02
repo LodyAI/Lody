@@ -1,5 +1,21 @@
 #![recursion_limit = "256"]
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::indexing_slicing,
+        clippy::string_slice,
+        clippy::get_unwrap,
+        clippy::unwrap_in_result,
+        clippy::panic_in_result_fn,
+    )
+)]
 
 //! Lody shared client SDK contracts and runtime: lifecycle port, command/event
 //! surface, host custody bridge, raw-bytes external doc bridge, E2EE engine

@@ -665,7 +665,11 @@ pub(crate) fn run_authenticate_acp(
             };
             let Some(crate::managed_profile::ResolvedManagedProfile::Codex(ref codex)) = profile
             else {
-                unreachable!()
+                lody_telemetry::tracing::error!("codex profile missing after match guard");
+                return Err(lody_ports::PortError::new(
+                    lody_ports::PortErrorKind::Internal,
+                    "missing_codex_profile",
+                ));
             };
             runtime.authenticate_codex_api_key_interactive(
                 c_cfg,

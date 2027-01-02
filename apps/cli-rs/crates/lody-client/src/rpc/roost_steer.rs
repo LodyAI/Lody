@@ -435,17 +435,25 @@ fn roost_interrupt_target<'a>(
     }
     let machine_id = resolve_authoritative_roost_machine_id(meta_fields, &parsed.machine_id, true)?;
     let id = parsed.message_id.as_deref().unwrap_or_default().trim();
-    let (index, item) = root["mq"]
+    let (index, item) = root
+        .get("mq")
+        .unwrap_or(&serde_json::Value::Null)
         .as_array()
         .into_iter()
         .flatten()
         .enumerate()
         .find(|(_, item)| mq_item_matches_explicit_id(item, id))
         .ok_or("message_not_queued")?;
-    if item["isEditing"] == true || (index != 0 && item["paused"] != true) {
+    if item.get("isEditing").unwrap_or(&serde_json::Value::Null) == true
+        || (index != 0 && item.get("paused").unwrap_or(&serde_json::Value::Null) != true)
+    {
         return Err("message_not_first");
     }
-    if !item["acpSessionConfig"].is_object() || mq_item_turn_id(item).is_none() {
+    if !item
+        .get("acpSessionConfig")
+        .is_some_and(serde_json::Value::is_object)
+        || mq_item_turn_id(item).is_none()
+    {
         return Err("invalid_queue");
     }
     Ok((index, item, machine_id))
@@ -456,12 +464,15 @@ fn is_duplicate_mq_or_doc_history_target(
     self_idx: usize,
     candidate_id: &str,
 ) -> bool {
-    root["history"]
+    root.get("history")
+        .unwrap_or(&serde_json::Value::Null)
         .as_array()
         .into_iter()
         .flatten()
-        .any(|row| row["id"] == candidate_id)
-        || root["mq"]
+        .any(|row| row.get("id").unwrap_or(&serde_json::Value::Null) == candidate_id)
+        || root
+            .get("mq")
+            .unwrap_or(&serde_json::Value::Null)
             .as_array()
             .into_iter()
             .flatten()
@@ -694,11 +705,20 @@ pub(super) async fn steer_roost_interrupt(
                 break;
             };
             let cur_paused = cur_item.get("paused").and_then(Value::as_bool) == Some(true);
-            if cur_item["isEditing"] == true || (cur_idx != 0 && !cur_paused) {
+            if cur_item
+                .get("isEditing")
+                .unwrap_or(&serde_json::Value::Null)
+                == true
+                || (cur_idx != 0 && !cur_paused)
+            {
                 prep_abort_reason = Some("message_not_first".to_string());
                 break;
             }
-            if !cur_item["acpSessionConfig"].is_object() || mq_item_turn_id(cur_item).is_none() {
+            if !cur_item
+                .get("acpSessionConfig")
+                .is_some_and(serde_json::Value::is_object)
+                || mq_item_turn_id(cur_item).is_none()
+            {
                 prep_abort_reason = Some("invalid_queue".to_string());
                 break;
             }
@@ -799,7 +819,12 @@ pub(super) async fn steer_roost_interrupt(
                 &steer_msg_id,
                 json!({ "userId": user_id }),
             );
-            if fresh["meta"]["queuePaused"] == true {
+            if fresh
+                .get("meta")
+                .and_then(|v| v.get("queuePaused"))
+                .unwrap_or(&serde_json::Value::Null)
+                == true
+            {
                 ops.push(json!({
                     "op": "set",
                     "path": ["meta", "queuePaused"],
@@ -916,7 +941,12 @@ pub(super) async fn steer_roost_interrupt(
             else {
                 return Ok(not_applied("message_not_queued"));
             };
-            if cur_item["isEditing"] == true || cur_idx != 0 {
+            if cur_item
+                .get("isEditing")
+                .unwrap_or(&serde_json::Value::Null)
+                == true
+                || cur_idx != 0
+            {
                 return Ok(not_applied("message_not_first"));
             }
             if cur_item.get("paused").and_then(Value::as_bool) == Some(true)
@@ -946,7 +976,12 @@ pub(super) async fn steer_roost_interrupt(
                 return Ok(not_applied("steer_unconfirmed"));
             }
             let mut ops = Vec::new();
-            if fresh["meta"]["queuePaused"] == true {
+            if fresh
+                .get("meta")
+                .and_then(|v| v.get("queuePaused"))
+                .unwrap_or(&serde_json::Value::Null)
+                == true
+            {
                 ops.push(json!({
                     "op": "set",
                     "path": ["meta", "queuePaused"],
@@ -1096,9 +1131,10 @@ pub(super) async fn steer_roost_interrupt(
     );
     match tokio::time::timeout(std::time::Duration::from_secs(5), cancel).await {
         Ok(Ok(reply))
-            if reply["type"] == "session/cancel_response"
-                && reply["sessionId"] == sid.0
-                && reply["success"] == true =>
+            if reply.get("type").unwrap_or(&serde_json::Value::Null)
+                == "session/cancel_response"
+                && reply.get("sessionId").unwrap_or(&serde_json::Value::Null) == &sid.0
+                && reply.get("success").unwrap_or(&serde_json::Value::Null) == true =>
         {
             Ok(ControlTurnResult::Applied)
         }
@@ -1160,7 +1196,7 @@ pub(super) async fn steer_roost_queued_input(
     else {
         return Ok(not_applied("message_not_queued"));
     };
-    if item["isEditing"] == true {
+    if item.get("isEditing").unwrap_or(&serde_json::Value::Null) == true {
         return Ok(not_applied("message_not_queued"));
     }
     let base_id = mq_item_turn_id(item).unwrap_or(message_id);
@@ -1612,12 +1648,15 @@ pub(super) async fn steer_roost_queued_input(
 
     let result = match rpc_res {
         Ok(reply) => {
-            let applied = reply["applied"] == true;
-            if reply["type"] != "session/steer_response"
-                || reply["sessionId"] != sid.0
-                || reply["userTurnId"] != identity.turn_id
-                || !reply["applied"].is_boolean()
-                || applied != (reply["disposition"] == "applied")
+            let applied = reply.get("applied").unwrap_or(&serde_json::Value::Null) == true;
+            if reply.get("type").unwrap_or(&serde_json::Value::Null) != "session/steer_response"
+                || reply.get("sessionId").unwrap_or(&serde_json::Value::Null) != &sid.0
+                || reply.get("userTurnId").unwrap_or(&serde_json::Value::Null) != &identity.turn_id
+                || !reply
+                    .get("applied")
+                    .is_some_and(serde_json::Value::is_boolean)
+                || applied
+                    != (reply.get("disposition").unwrap_or(&serde_json::Value::Null) == "applied")
             {
                 mark_steer_unknown(session_coord, sid, &identity.turn_id, expected_turn_id);
                 drop(session_coord.refresh_session(sid, false, true).await);

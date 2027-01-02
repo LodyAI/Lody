@@ -428,24 +428,32 @@ impl KekCustody for HostBridgeKekAdapter {
 
         match tag {
             ENVELOPE_TAG_NATIVE_WRAP => {
-                if rest.len() < 4 + XCHACHA_NONCE_LEN + 32 + AEAD_TAG_LEN {
+                let Some((len_slice, after_len)) = rest.split_at_checked(4) else {
                     return Err(KekError::UnwrapFailed(
                         "truncated native-wrap KEK envelope".into(),
                     ));
-                }
-                let len_bytes: [u8; 4] = rest[..4]
+                };
+                let len_bytes: [u8; 4] = len_slice
                     .try_into()
                     .map_err(|_| KekError::UnwrapFailed("invalid length prefix".into()))?;
                 let wrapped_len = u32::from_be_bytes(len_bytes) as usize;
-                let after_len = &rest[4..];
-                if after_len.len() < wrapped_len + XCHACHA_NONCE_LEN + 32 + AEAD_TAG_LEN {
+                let min_tail = XCHACHA_NONCE_LEN
+                    .checked_add(32)
+                    .and_then(|n| n.checked_add(AEAD_TAG_LEN))
+                    .ok_or_else(|| KekError::UnwrapFailed("envelope length overflow".into()))?;
+                let Some((wrapped_kek, tail)) = after_len.split_at_checked(wrapped_len) else {
+                    return Err(KekError::UnwrapFailed(
+                        "truncated native-wrap ciphertext".into(),
+                    ));
+                };
+                if tail.len() < min_tail {
                     return Err(KekError::UnwrapFailed(
                         "truncated native-wrap ciphertext".into(),
                     ));
                 }
-                let wrapped_kek = &after_len[..wrapped_len];
-                let nonce = &after_len[wrapped_len..wrapped_len + XCHACHA_NONCE_LEN];
-                let ct = &after_len[wrapped_len + XCHACHA_NONCE_LEN..];
+                let Some((nonce, ct)) = tail.split_at_checked(XCHACHA_NONCE_LEN) else {
+                    return Err(KekError::UnwrapFailed("truncated native-wrap nonce".into()));
+                };
 
                 let unwrapped = port
                     .unwrap_kek(&self.namespace, key_id, wrapped_kek)
@@ -456,13 +464,20 @@ impl KekCustody for HostBridgeKekAdapter {
                 Self::open_dek_with_kek(kek.as_slice(), key_id, aad, nonce, ct)
             }
             ENVELOPE_TAG_STORE_KEK => {
-                if rest.len() < XCHACHA_NONCE_LEN + 32 + AEAD_TAG_LEN {
+                let min_tail = XCHACHA_NONCE_LEN
+                    .checked_add(32)
+                    .and_then(|n| n.checked_add(AEAD_TAG_LEN))
+                    .ok_or_else(|| KekError::UnwrapFailed("envelope length overflow".into()))?;
+                if rest.len() < min_tail {
                     return Err(KekError::UnwrapFailed(
                         "truncated store-kek envelope".into(),
                     ));
                 }
-                let nonce = &rest[..XCHACHA_NONCE_LEN];
-                let ct = &rest[XCHACHA_NONCE_LEN..];
+                let Some((nonce, ct)) = rest.split_at_checked(XCHACHA_NONCE_LEN) else {
+                    return Err(KekError::UnwrapFailed(
+                        "truncated store-kek envelope".into(),
+                    ));
+                };
                 let loaded = port
                     .load_kek(&self.namespace, key_id)
                     .await
@@ -585,5 +600,36 @@ mod tests {
         let blob = custody.wrap_kek("k1", b"aad", &dek).await.expect("wrap");
         let other_slot = custody.unwrap_kek("k2", b"aad", &blob).await;
         assert!(matches!(other_slot, Err(KekError::UnwrapFailed(_))));
+    }
+
+    #[tokio::test]
+    async fn host_kek_envelope_rejects_truncated_and_overflowing_frames_without_panic() {
+        let host = Arc::new(Host(HostKeys {
+            native_wrap: true,
+            ..HostKeys::default()
+        }));
+        let custody = HostBridgeKekAdapter::new(host, "srv/ws-aad", "lody-host-kek");
+        let mut overflow = vec![ENVELOPE_TAG_NATIVE_WRAP];
+        overflow.extend_from_slice(&u32::MAX.to_be_bytes());
+        overflow.extend_from_slice(&[0u8; 8]);
+        let malformed_inputs = [
+            vec![],
+            vec![ENVELOPE_TAG_NATIVE_WRAP],
+            vec![ENVELOPE_TAG_NATIVE_WRAP, 0, 0, 0, 4],
+            overflow,
+            vec![ENVELOPE_TAG_STORE_KEK],
+            vec![ENVELOPE_TAG_STORE_KEK, 1, 2, 3],
+            vec![0xff, 0, 0, 0],
+        ];
+        for bytes in malformed_inputs {
+            let blob = WrappedKekBlob {
+                provider_id: "lody-host-kek".into(),
+                ciphertext: bytes,
+            };
+            assert!(matches!(
+                custody.unwrap_kek("k1", b"aad", &blob).await,
+                Err(KekError::UnwrapFailed(_))
+            ));
+        }
     }
 }

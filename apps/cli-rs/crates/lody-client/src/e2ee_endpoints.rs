@@ -615,8 +615,8 @@ impl E2eeConvexEndpoint {
                 credential,
                 mut args,
             } => {
-                args["workspaceId"] = json!(workspace_id);
-                args["credential"] = json!(credential.as_str());
+                crate::util::json_set(&mut args, "workspaceId", json!(workspace_id))?;
+                crate::util::json_set(&mut args, "credential", json!(credential.as_str()))?;
                 args
             }
             Self::E2eeContentStreamsToken {

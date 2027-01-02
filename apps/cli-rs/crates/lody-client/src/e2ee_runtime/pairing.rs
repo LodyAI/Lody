@@ -1528,27 +1528,39 @@ impl LoroE2eeRuntimeEngine {
             .unwrap_or_default();
         let mut requests = Vec::with_capacity(items.len());
         for item in items {
-            let request_id = item["requestId"]
+            let request_id = item
+                .get("requestId")
+                .unwrap_or(&serde_json::Value::Null)
                 .as_str()
-                .or_else(|| item["lookupId"].as_str())
+                .or_else(|| item.get("lookupId").and_then(serde_json::Value::as_str))
                 .unwrap_or("")
                 .to_string();
-            let status = match item["status"].as_str() {
+            let status = match item.get("status").and_then(serde_json::Value::as_str) {
                 Some("approved") => E2eeAccountPairingPendingStatus::Approved,
                 Some("declined") => E2eeAccountPairingPendingStatus::Declined,
                 Some("expired") => E2eeAccountPairingPendingStatus::Expired,
                 _ => E2eeAccountPairingPendingStatus::Pending,
             };
-            let device_name = item["deviceName"]
+            let device_name = item
+                .get("deviceName")
+                .unwrap_or(&serde_json::Value::Null)
                 .as_str()
                 .unwrap_or("Unknown device")
                 .to_string();
-            let approximate_location = item["approximateLocation"].as_str().map(ToOwned::to_owned);
-            let requested_at = item["requestedAt"]
+            let approximate_location = item
+                .get("approximateLocation")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned);
+            let requested_at = item
+                .get("requestedAt")
+                .unwrap_or(&serde_json::Value::Null)
                 .as_i64()
-                .or_else(|| item["createdAt"].as_i64())
+                .or_else(|| item.get("createdAt").and_then(serde_json::Value::as_i64))
                 .unwrap_or(0);
-            let expires_at = item["expiresAt"].as_i64().unwrap_or(0);
+            let expires_at = item
+                .get("expiresAt")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
             requests.push(E2eeAccountPairingPendingSummary {
                 request_id,
                 status,
@@ -1991,11 +2003,21 @@ impl LoroE2eeRuntimeEngine {
                         pairing_session_id: offer_id.clone(),
                     })
                     .await?;
-                let status_str = reply["status"].as_str().unwrap_or("pending").to_string();
+                let status_str = reply
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("pending")
+                    .to_string();
                 let machine_id = extract_claimed_machine_id(&reply);
-                let machine_name = reply["machineName"].as_str().map(ToOwned::to_owned);
+                let machine_name = reply
+                    .get("machineName")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned);
                 let machine_location = extract_machine_location(&reply);
-                let expires_at = reply["expiresAt"].as_u64().or(Some(pending.expires_at));
+                let expires_at = reply
+                    .get("expiresAt")
+                    .and_then(serde_json::Value::as_u64)
+                    .or(Some(pending.expires_at));
 
                 // Strictly read-only: NEVER call `authorizeExisting` or set `autoApproved: true` during poll.
                 if status_str == "claimed" {
@@ -2022,14 +2044,22 @@ impl LoroE2eeRuntimeEngine {
                             },
                         );
                     }
-                    let target: LocalE2eePrepareResponseV2 =
-                        serde_json::from_value(reply["material"].clone()).map_err(|_| {
-                            PortError::new(PortErrorKind::Forbidden, "invalid machine claim")
-                        })?;
-                    let summary = remote_machine_summary_v2(&pending.offer, &target)?;
-                    let mac = reply["claimMac"].as_str().ok_or_else(|| {
-                        PortError::new(PortErrorKind::Forbidden, "missing claim MAC")
+                    let target: LocalE2eePrepareResponseV2 = serde_json::from_value(
+                        reply
+                            .get("material")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null),
+                    )
+                    .map_err(|_| {
+                        PortError::new(PortErrorKind::Forbidden, "invalid machine claim")
                     })?;
+                    let summary = remote_machine_summary_v2(&pending.offer, &target)?;
+                    let mac = reply
+                        .get("claimMac")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| {
+                            PortError::new(PortErrorKind::Forbidden, "missing claim MAC")
+                        })?;
                     let mut offers = self.pending_machine_offers.lock().await;
                     let current = offers
                         .get_mut(&offer_id)
@@ -2152,7 +2182,10 @@ impl LoroE2eeRuntimeEngine {
                         pairing_session_id: offer_id.clone(),
                     })
                     .await?;
-                let status_str = reply["status"].as_str().unwrap_or("pending");
+                let status_str = reply
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("pending");
                 // An admission that already started may finish after the command ran out.
                 let resuming = matches!(status_str, "admitting" | "admitted" | "ready");
                 if status_str != "claimed" && !resuming {
@@ -2161,8 +2194,14 @@ impl LoroE2eeRuntimeEngine {
                         format!("machine offer cannot be approved in status '{status_str}'"),
                     ));
                 }
-                let expires_at = reply["expiresAt"].as_u64().or(Some(pending.expires_at));
-                let machine_name = reply["machineName"].as_str().map(ToOwned::to_owned);
+                let expires_at = reply
+                    .get("expiresAt")
+                    .and_then(serde_json::Value::as_u64)
+                    .or(Some(pending.expires_at));
+                let machine_name = reply
+                    .get("machineName")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned);
                 let machine_location = extract_machine_location(&reply);
                 let inspected_machine_id = extract_claimed_machine_id(&reply);
                 let requested_machine_id = p
@@ -2212,10 +2251,13 @@ impl LoroE2eeRuntimeEngine {
                         },
                     );
                 }
-                let target: LocalE2eePrepareResponseV2 =
-                    serde_json::from_value(reply["material"].clone()).map_err(|_| {
-                        PortError::new(PortErrorKind::Forbidden, "invalid machine claim")
-                    })?;
+                let target: LocalE2eePrepareResponseV2 = serde_json::from_value(
+                    reply
+                        .get("material")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                )
+                .map_err(|_| PortError::new(PortErrorKind::Forbidden, "invalid machine claim"))?;
                 let summary = remote_machine_summary_v2(&pending.offer, &target)?;
                 if let Some(ref expected_summary) = p.confirmation_summary
                     && normalize_summary(expected_summary) != normalize_summary(&summary)
@@ -2249,7 +2291,8 @@ impl LoroE2eeRuntimeEngine {
                             displayed_mac,
                             displayed_summary,
                         } => {
-                            if Some(displayed_mac.as_str()) != reply["claimMac"].as_str()
+                            if Some(displayed_mac.as_str())
+                                != reply.get("claimMac").and_then(serde_json::Value::as_str)
                                 || displayed_summary != &summary
                             {
                                 return Err(PortError::new(
@@ -2419,7 +2462,10 @@ impl LoroE2eeRuntimeEngine {
                     pairing_session_id: session.to_string(),
                 })
                 .await?;
-            if !matches!(result["status"].as_str(), Some("admitted" | "ready")) {
+            if !matches!(
+                result.get("status").and_then(serde_json::Value::as_str),
+                Some("admitted" | "ready")
+            ) {
                 return Err(invalid_machine_admission());
             }
         } else {
@@ -2599,15 +2645,19 @@ async fn clear_requester_shows_state(
 fn normalize_pairing_code(raw: &str) -> String {
     let trimmed = raw.trim();
     for prefix in ["lody://pair/", "LODY://PAIR/", "lody://e2ee/pair?"] {
-        if trimmed.len() >= prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        let matched = trimmed
+            .as_bytes()
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()));
+        if matched && let Some(rest) = trimmed.get(prefix.len()..) {
             if prefix.ends_with('?') {
-                for part in trimmed[prefix.len()..].split('&') {
+                for part in rest.split('&') {
                     if let Some(code) = part.strip_prefix("code=") {
                         return code.trim().to_string();
                     }
                 }
             } else {
-                return trimmed[prefix.len()..].trim().to_string();
+                return rest.trim().to_string();
             }
         }
     }
@@ -2831,11 +2881,16 @@ async fn resolve_requester_pairing_context(
                     workspace_id: ws_id.to_string(),
                 })
                 .await
-                && let Some(genesis_hex) = desc["genesisHash"].as_str()
+                && let Some(genesis_hex) =
+                    desc.get("genesisHash").and_then(serde_json::Value::as_str)
                 && let Ok(gid) = decode_hex_32(genesis_hex, "genesisHash")
             {
-                let fallback = member_id_from_members_list(&desc, account_id.as_deref())
-                    .or_else(|| desc["membershipId"].as_str().and_then(parse_hex_16));
+                let fallback =
+                    member_id_from_members_list(&desc, account_id.as_deref()).or_else(|| {
+                        desc.get("membershipId")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(parse_hex_16)
+                    });
                 let ledger_res = if pinned_gid == Some(gid)
                     && let Some(snap) = verified_snap.clone()
                 {
