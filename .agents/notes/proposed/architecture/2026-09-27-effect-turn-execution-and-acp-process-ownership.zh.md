@@ -16,7 +16,7 @@ CLI 的 Turn 执行运行时与 ACP 子进程关停是近两个月生命周期�
 请求 fiber 和关闭作用域；停止原因是类型化值，所有等待都有上限并显式升级。交付遵循[迁移路线图](2026-09-27-effect-lifecycle-migration-roadmap.zh.md)的
 自底向上分层原则：先做平台层与进程叶子层，再做 ACP 连接、会话资源，Turn 层在其依赖的状态层
 完成后最后完成；不改变 Stop/steer 的用户语义、历史格式与 dispatch 指针规则。各阶段的预期收益
-尚未验证，Windows 进程树与"终止失败后是否隔离会话"两项需要人工决定。
+尚未验证；Windows 进程树已由 CLI 的 Job Object 解决，"终止失败后是否隔离会话"仍需要人工决定。
 
 ## 进程基础交付状态
 
@@ -445,8 +445,8 @@ SessionDocuments、SessionHistory、SessionPresence、CloudPort 的设计与 lor
 
 ## 待决问题（需要人工决定）
 
-1. **Windows 进程树**：只做"验证过的 `taskkill /T`"，还是引入 Job Object（需要原生模块或
-   辅助可执行文件，并影响打包）？PR1 默认只做前者。
+1. ~~**Windows 进程树**~~：已解决。CLI 用 koffi 驱动的 kill-on-close Job Object 持有符合条件的
+   Windows 进程树，taskkill 保留为温和关闭/回退路径（[进程树层](../../implemented/architecture/2026-09-27-effect-process-tree-layer.zh.md)）。
 2. **终止失败后的所有权**：保持 turn 持有直到原始请求结束（现状语义，L5 默认），还是隔离该
    会话资源、允许用新进程继续（行为变化，需要 Spec 草案）？
 3. ~~是否引入 `@effect/vitest`~~ 2026-10-09 修订：继承 `@effect/vitest` 4.0.2 和 Vitest 5.0.2，使用 v4 TestClock。

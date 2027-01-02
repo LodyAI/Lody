@@ -22,8 +22,8 @@ rule of the [migration roadmap](2026-09-27-effect-lifecycle-migration-roadmap.md
 process leaf first, then the ACP connection and the session resource. The turn layer finishes
 last, after the state layer it depends on. Stop/steer semantics, history format and dispatch
 pointer rules do not change. None of the expected benefits is measured yet, and two decisions —
-Windows process trees and whether to quarantine a session after failed termination — need
-human input.
+Windows process trees are resolved by the CLI Job Object; whether to quarantine a session
+after failed termination still needs human input.
 
 ## Problem and evidence
 
@@ -649,9 +649,9 @@ Before implementation, map each of these to a test. No phase may change them:
 
 ## Open questions (need human decisions)
 
-1. **Windows process trees.** Is a verified `taskkill /T` enough, or should Lody adopt Job
-   Objects? Job Objects need a native module or helper executable and affect packaging.
-   PR1 does only the former by default.
+1. ~~**Windows process trees.**~~ Resolved: the CLI owns eligible Windows trees with a
+   koffi-backed kill-on-close Job Object while taskkill stays the graceful/fallback path
+   ([process tree layer](../../implemented/architecture/2026-09-27-effect-process-tree-layer.md)).
 2. **Ownership after failed termination.** Should the turn keep ownership until the raw
    request ends (current semantics, and the L5 default)? Or should the session resource
    be quarantined so a new process can continue? The latter is a behaviour change and needs a

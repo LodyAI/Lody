@@ -3,6 +3,7 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import {
+  installEmbeddedKoffiBinding,
   installEmbeddedNodePtyBinding,
   installEmbeddedEsbuildBinary,
   installEmbeddedNativeRepoEngineBinding,
@@ -109,6 +110,7 @@ export async function syncCliDist({
     installSorbetTargetBinaries({ platform, arch })
     installEmbeddedSqliteBinding({ platform, arch })
     installEmbeddedNodePtyBinding({ platform, arch })
+    installEmbeddedKoffiBinding({ platform, arch })
     installEmbeddedEsbuildBinary({ platform, arch })
     installEmbeddedNativeRepoEngineBinding({ platform, arch })
     installEmbeddedRoostBinding({ platform, arch })

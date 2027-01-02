@@ -6,7 +6,12 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
 
-import { spawnIpcChild, type NodeProcessApi } from './process';
+import {
+  spawnIpcChild,
+  type NodeProcessApi,
+  type WindowsJobHandle,
+  type WindowsJobOwner,
+} from './process';
 
 type FakeProcess = {
   pid: number;
@@ -19,6 +24,14 @@ type FakeProcess = {
 };
 
 export type DeliveredSignal = { target: number; signal: NodeJS.Signals };
+
+/** One fake kill-on-close Job Object attached to a Windows root. */
+export type FakeWindowsJobRecord = {
+  readonly rootPid: number;
+  terminated: boolean;
+  closed: boolean;
+  activeQueries: number;
+};
 
 /**
  * A spawned child as the process layer sees it: lifecycle events, stdio, and
@@ -97,7 +110,20 @@ export class FakeProcessTable {
 
   readonly platform: NodeJS.Platform;
 
-  constructor(platform: NodeJS.Platform = 'linux') {
+  /** Fake kill-on-close jobs attached through `api.windowsJob`. */
+  readonly windowsJobs: FakeWindowsJobRecord[] = [];
+  /** When set, the next (and every) job attach throws this error. */
+  windowsJobAttachError: Error | undefined;
+  /** When set, every job termination throws this error. */
+  windowsJobTerminateError: Error | undefined;
+  /** When set, every job active-count query throws this error. */
+  windowsJobActiveError: Error | undefined;
+
+  private readonly windowsJobOwner: WindowsJobOwner = {
+    attach: (pid) => this.attachWindowsJob(pid),
+  };
+
+  constructor(platform: NodeJS.Platform = 'linux', options: { windowsJob?: boolean } = {}) {
     this.platform = platform;
     this.api = {
       platform,
@@ -113,6 +139,38 @@ export class FakeProcessTable {
               .filter((p) => p.pgid === pgid && (p.alive || p.zombie === true))
               .map((p) => ({ pid: p.pid, zombie: !p.alive }))
           : null,
+      ...(options.windowsJob === true ? { windowsJob: this.windowsJobOwner } : {}),
+    };
+  }
+
+  private attachWindowsJob(pid: number): WindowsJobHandle | undefined {
+    if (this.windowsJobAttachError) throw this.windowsJobAttachError;
+    const root = this.processes.get(pid);
+    if (!root?.alive) return undefined;
+    const record: FakeWindowsJobRecord = {
+      rootPid: pid,
+      terminated: false,
+      closed: false,
+      activeQueries: 0,
+    };
+    this.windowsJobs.push(record);
+    return {
+      activeProcesses: () => {
+        if (this.windowsJobActiveError) throw this.windowsJobActiveError;
+        record.activeQueries += 1;
+        return Array.from(this.processes.values()).filter((p) => p.alive && p.pgid === pid)
+          .length;
+      },
+      terminate: () => {
+        record.terminated = true;
+        if (this.windowsJobTerminateError) throw this.windowsJobTerminateError;
+        for (const member of Array.from(this.processes.values())) {
+          if (member.alive && member.pgid === pid) this.terminate(member, 'SIGKILL', null);
+        }
+      },
+      close: () => {
+        record.closed = true;
+      },
     };
   }
 

@@ -165,6 +165,7 @@
     "better-sqlite3": "catalog:",
     "esbuild": "^0.28.2",
     "ignore": "7.0.5",
+    "koffi": "3.3.7",
     "loro-crdt": "1.21.1",
     "tinypool": "^1.0.0",
     "typescript": "^5.9.3",

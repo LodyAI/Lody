@@ -63,6 +63,15 @@ record: [process tree layer](../../../../.agents/notes/implemented/architecture/
   never resolve a Windows command from the working directory.
 - Liveness covers the whole tree (process group, cgroup), not just the root.
   A group left with only zombies is gone; only an exact member scan proves it.
+- On Windows, eligible trees attach a kill-on-close Job Object through
+  `NodeProcessApi.windowsJob` (`windowsJobOwner` composes the koffi binding in the
+  CLI). A root exit terminates remaining job members; SIGKILL terminates the job
+  and keeps taskkill `/F` as the live-root fallback while SIGTERM stays
+  `taskkill /T`. Skip job ownership for `singleProcessOnly` (shared Sorbet
+  connector), `windowsDetached` daemons, and `preserveDescendantsOnSuccess`
+  command trees. A job setup failure warns and falls back to the bounded taskkill
+  tree; the raw child carries its job tree so legacy `terminateChildTreeLegacy`
+  callers terminate the same owner.
 - A command that exits on its own keeps what it deliberately left running; only
   a caller that stops waiting (timeout, interruption, output limit) ends the tree.
 - Scope owns process acquisition before configuration or other interruptible
@@ -70,8 +79,8 @@ record: [process tree layer](../../../../.agents/notes/implemented/architecture/
 - Subscribe to a child's events in the same synchronous step as the spawn
   (`SpawnSpec.onSpawned`, an `Effect.callback` register).
 - The Effect core has no Promise APIs, timers, `AbortController`s or mutable
-  module state; the facade section at the end of `process.ts` is the only
-  Promise door. Tests use `@effect/vitest` with `TestClock` and
+  lifecycle state (the Windows Job owner only memoizes its native binding); the
+  facade section at the end of `process.ts` is the only Promise door. Tests use `@effect/vitest` with `TestClock` and
   `process-testing.ts` (the fake process table); a real-process test waits on
   explicit readiness output, never on elapsed time.
 

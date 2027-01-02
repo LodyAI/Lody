@@ -784,31 +784,26 @@ function hasCompleteKoffiRuntime(dir, expectedVersion) {
   return KOFFI_RUNTIME_FILES.every((relPath) => fs.existsSync(path.join(dir, relPath)))
 }
 
-function stageSorbetWindowsKoffi({
+function stageWindowsKoffiRuntime({
+  destinationNodeModulesDir,
   arch,
-  sorbetRoot,
-  sorbetPkg,
-  sorbetSourceDir,
-  sourceRoot,
-  koffiSourceDir,
+  declaredVersion,
+  koffiSrcDir,
+  sourceLabel,
   fetchPackage
 }) {
-  const koffiSrcDir =
-    koffiSourceDir ??
-    (sorbetSourceDir ? resolveInstalledPackageDir('koffi', sorbetSourceDir) : undefined)
   if (!koffiSrcDir || !fs.existsSync(path.join(koffiSrcDir, 'package.json'))) {
-    throw new Error(`Missing koffi source package for @sorbetai/acp from ${sourceRoot}`)
+    throw new Error(`Missing koffi source package for ${sourceLabel}`)
   }
   const koffiPkg = JSON.parse(fs.readFileSync(path.join(koffiSrcDir, 'package.json'), 'utf8'))
-  const declaredKoffiVersion = sorbetPkg.dependencies?.koffi
   if (
     koffiPkg.name !== 'koffi' ||
-    (typeof declaredKoffiVersion === 'string' &&
-      /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u.test(declaredKoffiVersion) &&
-      koffiPkg.version !== declaredKoffiVersion)
+    (typeof declaredVersion === 'string' &&
+      /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u.test(declaredVersion) &&
+      koffiPkg.version !== declaredVersion)
   ) {
     throw new Error(
-      `Invalid koffi source package: expected koffi@${declaredKoffiVersion ?? koffiPkg.version}, found ${koffiPkg.name}@${koffiPkg.version}`
+      `Invalid koffi source package: expected koffi@${declaredVersion ?? koffiPkg.version}, found ${koffiPkg.name}@${koffiPkg.version}`
     )
   }
   const missingKoffiFiles = KOFFI_RUNTIME_FILES.filter(
@@ -827,8 +822,8 @@ function stageSorbetWindowsKoffi({
     throw new Error(`No koffi native binary package for win32-${arch}`)
   }
   const binRelPath = path.join(`win32_${arch}`, 'koffi.node')
-  const koffiDestDir = path.join(sorbetRoot, 'node_modules', 'koffi')
-  const koromixScopeDir = path.join(sorbetRoot, 'node_modules', '@koromix')
+  const koffiDestDir = path.join(destinationNodeModulesDir, 'koffi')
+  const koromixScopeDir = path.join(destinationNodeModulesDir, '@koromix')
   const binTargetDir = path.join(koromixScopeDir, binDirName)
   const binTargetManifestPath = path.join(binTargetDir, 'package.json')
   const binTargetEntryPath = path.join(binTargetDir, 'index.js')
@@ -890,6 +885,64 @@ function stageSorbetWindowsKoffi({
   } finally {
     downloaded?.cleanup()
   }
+}
+
+function stageSorbetWindowsKoffi({
+  arch,
+  sorbetRoot,
+  sorbetPkg,
+  sorbetSourceDir,
+  sourceRoot,
+  koffiSourceDir,
+  fetchPackage
+}) {
+  stageWindowsKoffiRuntime({
+    destinationNodeModulesDir: path.join(sorbetRoot, 'node_modules'),
+    arch,
+    declaredVersion: sorbetPkg.dependencies?.koffi,
+    koffiSrcDir:
+      koffiSourceDir ??
+      (sorbetSourceDir ? resolveInstalledPackageDir('koffi', sorbetSourceDir) : undefined),
+    sourceLabel: `@sorbetai/acp from ${sourceRoot}`,
+    fetchPackage
+  })
+}
+
+/**
+ * Stages the CLI's own win32 koffi runtime under `node_modules/koffi` for the
+ * kill-on-close Job Object. Non-win32 staging removes it: only the win32
+ * binding is needed, and `@sorbetai/acp` keeps its own nested copy.
+ */
+export function installEmbeddedKoffiBinding(
+  { platform, arch },
+  {
+    destinationNodeModulesDir = stagedNodeModulesDir,
+    sourceRoot = cliAppRoot,
+    koffiSourceDir,
+    fetchPackage = fetchNativeBinaryPackage
+  } = {}
+) {
+  if (platform !== 'win32') {
+    fs.rmSync(path.join(destinationNodeModulesDir, 'koffi'), { recursive: true, force: true })
+    fs.rmSync(path.join(destinationNodeModulesDir, '@koromix'), { recursive: true, force: true })
+    return
+  }
+  const cliPkg = JSON.parse(fs.readFileSync(path.join(sourceRoot, 'package.json'), 'utf8'))
+  const declaredVersion = cliPkg.dependencies?.koffi
+  if (
+    typeof declaredVersion !== 'string' ||
+    !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u.test(declaredVersion)
+  ) {
+    throw new Error(`CLI package must pin an exact koffi version, found ${String(declaredVersion)}`)
+  }
+  stageWindowsKoffiRuntime({
+    destinationNodeModulesDir,
+    arch,
+    declaredVersion,
+    koffiSrcDir: koffiSourceDir ?? resolveInstalledPackageDir('koffi', sourceRoot),
+    sourceLabel: `lody from ${sourceRoot}`,
+    fetchPackage
+  })
 }
 
 /** Stages target Sorbet connector, sandbox-runtime vendor binaries, and win32 koffi. */

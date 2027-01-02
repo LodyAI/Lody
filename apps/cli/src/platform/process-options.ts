@@ -4,6 +4,7 @@ import type { ChildProcessSpawner } from 'effect/process';
 import {
   nodeProcessLive,
   processLayer,
+  windowsJobOwner,
   type NodeProcess,
   type NodeProcessApi,
   type ProcessFacadeOptions,
@@ -27,6 +28,7 @@ export const toShared = (options: PlatformFacadeOptions = {}): ProcessFacadeOpti
   nodeProcess: options.nodeProcess ?? {
     ...nodeProcessLive,
     observeTree: observeManagedProcessTree,
+    windowsJob: windowsJobOwner,
   },
   signal: options.signal,
   loggerLayer: lodyLoggerLayer(options.logger ?? getLogger(), options.logPrefix),
@@ -42,4 +44,9 @@ export const withSpawn = (
   spawnImpl: NodeProcessApi['spawn'] | undefined,
   options: Omit<PlatformFacadeOptions, 'nodeProcess'> = {}
 ): PlatformFacadeOptions =>
-  spawnImpl ? { ...options, nodeProcess: { ...nodeProcessLive, spawn: spawnImpl } } : options;
+  spawnImpl
+    ? {
+        ...options,
+        nodeProcess: { ...nodeProcessLive, spawn: spawnImpl, windowsJob: windowsJobOwner },
+      }
+    : options;

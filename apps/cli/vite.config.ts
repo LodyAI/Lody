@@ -89,6 +89,8 @@ const explicitlyExternal = new Set([
   // other external runtime deps (apps/electron/scripts/cli-native-deps.mjs).
   'esbuild',
   'tinypool',
+  // Lazily required on Windows for the Job Object binding; never bundled.
+  'koffi',
 ]);
 
 // Packaging builds these process entry graphs sequentially so the CLI and ACP

@@ -2,13 +2,8 @@ import { lstat, readdir, readFile, readlink } from 'node:fs/promises';
 import { endianness } from 'node:os';
 import { Effect } from 'effect';
 import { isLoopbackPreviewHost, type PreviewTarget } from '@lody/shared';
-import {
-  NodeProcess,
-  pidTree,
-  processLayer,
-  runCommand,
-  terminateTree,
-} from '@lody/shared/node/process';
+import { NodeProcess, pidTree, runCommand, terminateTree } from '@lody/shared/node/process';
+import { platformLayer } from '@/platform/process-options';
 import type { Logger } from '@/utils/logger';
 
 const ALLOWED = /^(127\.0\.0\.1|::1|\[::1\]|localhost|\*|0\.0\.0\.0|::|\[::\])$/;
@@ -135,7 +130,7 @@ async function readLinuxProcParentPid(pid: number): Promise<number | null> {
   return Number.isSafeInteger(next) && next > 1 ? next : null;
 }
 const runFx = <A, E, R>(fx: Effect.Effect<A, E, R>, signal?: AbortSignal) =>
-  Effect.runPromise(Effect.provide(fx, processLayer({}) as never) as Effect.Effect<A, E>, {
+  Effect.runPromise(Effect.provide(fx, platformLayer({}) as never) as Effect.Effect<A, E>, {
     signal,
   });
 const execText = (command: string, args: string[], signal?: AbortSignal, timeout = 5_000) =>

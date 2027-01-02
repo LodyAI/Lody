@@ -241,6 +241,16 @@ export const createAcpClient = async (options: CreateAcpClientOptions) => {
  */
 const sorbetConnectorProcesses = new WeakSet<ChildProcess>();
 
+/** Sorbet's stdio connector may cold-start one shared detached service on Windows. */
+const isSorbetStdioConnector = (
+  cliType: AgentConfigCliType,
+  agentType: string,
+  args: readonly string[]
+): boolean =>
+  cliType === 'builtin' &&
+  agentType === 'sorbet' &&
+  args.some((arg) => arg.endsWith('stdio-cli.js'));
+
 const WINDOWS_STDIN_EOF_GRACE_MS = 1_500;
 
 function withoutPiExtensions(
@@ -361,6 +371,12 @@ export const spawnAcpProcess = (options: SpawnAcpProcessOptions): ChildProcess =
         stdio: ['pipe', 'pipe', 'pipe'],
       },
       processGroup: true,
+      // A kill-on-close Job Object would kill the shared service a Sorbet
+      // connector cold-started for its other sessions; EOF and root-PID-only
+      // fallback own this connector instead.
+      ...(isSorbetStdioConnector(options.cliType, options.agentType, args)
+        ? { singleProcessOnly: true }
+        : {}),
     },
     toShared(withSpawn(options.spawnImpl))
   ).child;
@@ -863,11 +879,7 @@ async function startLocalAcpProtocol<T>(
         args: spawnArgs,
         spawnImpl: options.spawnImpl,
       });
-      if (
-        options.cliType === 'builtin' &&
-        options.agentType === 'sorbet' &&
-        spawnArgs.some((arg) => arg.endsWith('stdio-cli.js'))
-      ) {
+      if (isSorbetStdioConnector(options.cliType, options.agentType, spawnArgs)) {
         sorbetConnectorProcesses.add(agentProcess);
       }
       preparedLaunch?.recordSpawnedPid(agentProcess.pid);

@@ -12,8 +12,8 @@ Independent process shutdown loops could hang, leave descendants alive or report
 failure as success. The process foundation now lives directly in shared and uses
 Effect v4 services, scopes and bounded termination. ACP agents and session
 containers consume that one implementation; other callers migrate in later
-stack layers. Windows orphan descendants still require Job Objects, and real
-Windows and cgroup hosts remain outside local verification.
+stack layers. Windows orphan descendants are owned by a CLI kill-on-close Job
+Object, and real Windows and cgroup hosts remain outside local verification.
 
 The native process API and container ownership in this record are refined by
 [the official process service decision](2026-10-09-effect-official-process-service.md).
@@ -45,6 +45,16 @@ waits within another bound. A surviving tree produces `TerminationFailed`.
 Finalizer waits use Clock-bounded polling, because interruption-based timeouts do
 not bound uninterruptible cleanup. Windows taskkill has a separate bounded
 wait, checks exit status, and does not signal an already-exited root.
+
+The CLI composes `windowsJobOwner` on `NodeProcessApi.windowsJob`: eligible
+Windows trees attach a kill-on-close Job Object after spawn, so a root exit or
+owner death ends descendants that `taskkill /T` can no longer reach. SIGKILL
+terminates the job and keeps the live-root taskkill `/F` fallback; SIGTERM
+stays taskkill `/T`. `singleProcessOnly` (the shared Sorbet connector),
+`windowsDetached` daemons and `preserveDescendantsOnSuccess` command trees stay
+outside job ownership. Job setup failure warns and falls back to the bounded
+taskkill tree, and the job's active-process count proves the tree empty before
+its handle closes.
 
 A failed spawn has no usable pid and must never signal pid 0. Windows bare
 commands resolve only from absolute PATH entries, excluding the repository cwd.
@@ -82,8 +92,10 @@ failed-spawn safety and an unrefed child's parent exiting naturally.
 
 The tests are local evidence. No real Windows host, Linux cgroup hierarchy or
 signed desktop installer has been tested. taskkill cannot retain descendants
-whose Windows parent has already exited; [#429](https://github.com/LodyAI/Lody/issues/429)
-remains partly addressed until the separate Job Object work.
+whose Windows parent has already exited; the CLI's Job Object ownership covers
+that path (fake process tables and a stubbed FFI binding cover attach, root-exit
+cleanup, fallback and exclusions), while real Windows kernel32 behavior remains
+unverified here.
 
 ## Remaining CLI consumers (#1069)
 

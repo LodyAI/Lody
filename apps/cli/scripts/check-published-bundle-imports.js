@@ -34,6 +34,9 @@ const requiredPublishedRuntimeDependencies = [
   // Kept external from the bundle (resolves its own entry/worker.js relative to its
   // package dir); the diff line-count worker pool requires it at runtime.
   'tinypool',
+  // Loaded lazily through createRequire on Windows to own spawned trees with a
+  // kill-on-close Job Object; never imported on other platforms.
+  'koffi',
 ];
 // @lydell/node-pty pins its per-platform binary packages to its own exact version, and
 // the Electron staging in apps/electron/scripts/cli-native-deps.mjs mirrors that package
@@ -47,6 +50,7 @@ const requiredPinnedPublishedRuntimeDependencies = new Map([
   ['@sorbetai/acp', '0.1.0-alpha.56'],
   ['@sorbetai/control', '0.1.0-alpha.56'],
   ['@loro-dev/roost-node', '0.5.0'],
+  ['koffi', '3.3.7'],
 ]);
 
 for (const block of dependencyBlocks) {

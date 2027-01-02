@@ -553,6 +553,7 @@ describe('session sandbox', () => {
       deps: {
         platform: table.platform,
         spawnProcess: table.api.spawn as unknown as typeof realSpawn,
+        windowsJob: table.api.windowsJob,
         configureExecutionProcess: vi.fn(async () => {}),
         killPid: table.api.kill,
       },
@@ -602,6 +603,32 @@ describe('session sandbox', () => {
       { target: root, signal: 'SIGKILL' },
     ]);
     expect(exits).toEqual([[null, 'SIGKILL']]);
+  });
+
+  it('terminates a Windows tree through its kill-on-close job after the root exited', async () => {
+    const table = new FakeProcessTable('win32', { windowsJob: true });
+    const sandbox = await createProcessTableSandbox(table);
+    const handle = await sandbox.spawn('lody.exe', ['claude-acp.js'], {
+      cwd: process.cwd(),
+      env: {},
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const root = handle.child.pid ?? -1;
+    const descendant = table.addDescendant(root);
+    // The root-exit kill fails first, leaving the descendant for the explicit
+    // terminate to reach through the job even though the root has exited.
+    table.windowsJobTerminateError = new Error('Access is denied');
+    table.exitOnItsOwn(root);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(table.isAlive(descendant)).toBe(true);
+    table.windowsJobTerminateError = undefined;
+
+    await handle.terminate(false);
+
+    expect(table.isAlive(descendant)).toBe(false);
+    expect(table.windowsJobs[0]?.terminated).toBe(true);
+    expect(table.windowsJobs[0]?.closed).toBe(true);
+    expect(table.spawned.filter((call) => call.command === 'taskkill')).toEqual([]);
   });
 
   it('buffers noop sandbox exits that happen while applying process resource profiles', async () => {
