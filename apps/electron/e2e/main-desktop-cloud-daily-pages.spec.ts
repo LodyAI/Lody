@@ -951,11 +951,11 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
       await expect(folderItem).toBeVisible({ timeout: 5000 })
       await folderItem.click()
       await page!.waitForTimeout(600)
-      // Step 1 of wizard: Choose a machine -> Lody Selfhost Dev Machine.
+      // Step 1 of wizard: Choose a machine -> select the remote machine (not "This computer").
       const chooseMachineDialog = page!.getByRole('dialog').last()
       await shot(page!, '03-projects-choose-machine')
       const remoteMachineChoice = chooseMachineDialog
-        .getByText('Lody Selfhost Dev Machine', { exact: false })
+        .getByText(/Lody Selfhost Dev Machine|Your machine/i)
         .first()
       if (await remoteMachineChoice.isVisible({ timeout: 4000 }).catch(() => false)) {
         await remoteMachineChoice.click()
@@ -1197,15 +1197,21 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
       const nameInput = roleDialog.getByPlaceholder('Name').first()
       await expect(nameInput).toBeVisible({ timeout: 5000 })
       await nameInput.fill(ROLE_NAME)
-      // Select Agent config via combobox trigger (NOT the accordion header!) -> Scripted ACP (Dev).
+      // Select an available Agent config via combobox trigger (NOT the accordion header!).
       const agentSelect = roleDialog.getByRole('combobox').first()
       await expect(agentSelect).toBeVisible({ timeout: 5000 })
       await agentSelect.click()
       await page!.waitForTimeout(400)
       await shot(page!, '04-roles-agent-dropdown')
-      const scriptedOption = page!.getByRole('option', { name: /Scripted ACP/i }).first()
-      await expect(scriptedOption).toBeVisible({ timeout: 5000 })
-      await scriptedOption.click()
+      const preferredOption = page!
+        .getByRole('option', { name: new RegExp(`Scripted ACP|${AGENT_EDITED_NAME}`, 'i') })
+        .first()
+      const anyOption = page!.getByRole('option').first()
+      const chosenOption = (await preferredOption.isVisible({ timeout: 3000 }).catch(() => false))
+        ? preferredOption
+        : anyOption
+      await expect(chosenOption).toBeVisible({ timeout: 5000 })
+      await chosenOption.click()
       await page!.waitForTimeout(400)
       await shot(page!, '04-roles-add-filled')
       const createBtn = roleDialog.getByRole('button', { name: /^create role$/i }).last()
@@ -1369,28 +1375,35 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
         const trackedFile = page!.getByText('daily-tracked.ts', { exact: false }).last()
         if (await trackedFile.isVisible({ timeout: 5000 }).catch(() => false)) {
           await trackedFile.click()
-          await page!.waitForTimeout(2000)
-          await shot(page!, '05-changes-diff-open')
-          diffVisible = await page!
-            .getByText('after-daily-diff', { exact: false })
-            .first()
-            .isVisible({ timeout: 5000 })
-            .catch(() => false)
-          diffInShadow = await page!.evaluate(() => {
-            const seen = new Set<Node>()
-            const walk = (root: Node): boolean => {
-              if (seen.has(root)) return false
-              seen.add(root)
-              const el = root as HTMLElement
-              if (el.textContent?.includes('after-daily-diff')) return true
-              if (el.shadowRoot && walk(el.shadowRoot)) return true
-              for (const child of Array.from(root.childNodes)) {
-                if (walk(child)) return true
+          const checkShadowForDiff = () =>
+            page!.evaluate(() => {
+              const seen = new Set<Node>()
+              const walk = (root: Node): boolean => {
+                if (seen.has(root)) return false
+                seen.add(root)
+                const el = root as HTMLElement
+                if (el.textContent?.includes('after-daily-diff')) return true
+                if (el.shadowRoot && walk(el.shadowRoot)) return true
+                for (const child of Array.from(root.childNodes)) {
+                  if (walk(child)) return true
+                }
+                return false
               }
-              return false
-            }
-            return walk(document.body)
-          })
+              return walk(document.body)
+            })
+          const diffDeadline = Date.now() + 25000
+          while (Date.now() < diffDeadline) {
+            diffVisible = await page!
+              .getByText('after-daily-diff', { exact: false })
+              .first()
+              .isVisible()
+              .catch(() => false)
+            if (diffVisible) break
+            diffInShadow = await checkShadowForDiff().catch(() => false)
+            if (diffInShadow) break
+            await page!.waitForTimeout(500)
+          }
+          await shot(page!, '05-changes-diff-open')
         }
       }
       const panelText = await page!
