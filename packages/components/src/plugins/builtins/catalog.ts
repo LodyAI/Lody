@@ -312,9 +312,7 @@ export function writeBuiltinClientPluginConfig(
       throw Error('Invalid client configuration field');
     }
     const isOptionalEmptyClear =
-      rawValue === '' &&
-      !field.required &&
-      (field.type === 'string' || field.type === 'number');
+      rawValue === '' && !field.required && (field.type === 'string' || field.type === 'number');
     if (rawValue === null || isOptionalEmptyClear) {
       const hasDefault = 'default' in field && field.default !== undefined;
       if (field.required && !hasDefault) {
@@ -377,7 +375,6 @@ export function builtinClientCatalog(
       digest: builtinDigest(manifest.id),
       enabled,
       dev: { workspaceId, machineId, manifest, owner: false },
-      readProject: () => ({}),
       registry: (...args) => registry(entry)(...args),
     };
     return entry;

@@ -2,7 +2,20 @@ import { assistantSource, activityEdits } from '../lib/assistant-item-index';
 import { displayRevision, type MessageContent } from '@lody/shared';
 import type { SessionRef, ObservedToolCall } from '@lody/plugin-sdk';
 import { clientDiagnostics } from './client-diagnostics';
-import { Fragment, useEffect, useSyncExternalStore, useState, type ReactNode } from 'react';
+import {
+  transcriptBlockSurfaceKey,
+  transcriptToolCallKey,
+  transcriptToolSurfaceKey,
+} from './identity';
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useSyncExternalStore,
+  useState,
+  type ReactNode,
+} from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ClientHostProvider,
@@ -15,24 +28,343 @@ import type { SurfaceFactory } from './workspace-plugin-registry';
 import { SurfaceErrorBoundary } from './surface-error-boundary';
 
 type Scope = Parameters<SurfaceFactory>[0];
-type Slot = { entry: Scope; id: string; priority: number; bindings: ClientHostBindings } & (
-  | { kind: 'block'; spec: Parameters<ClientPluginRegistry['messages']['renderBlock']>[0] }
+type BlockSlot = {
+  entry: Scope;
+  id: string;
+  priority: number;
+  bindings: ClientHostBindings;
+  kind: 'block';
+  spec: Parameters<ClientPluginRegistry['messages']['renderBlock']>[0];
+};
+type ToolSlot = {
+  entry: Scope;
+  id: string;
+  priority: number;
+  bindings: ClientHostBindings;
+} & (
   | { kind: 'match'; spec: Parameters<ClientPluginRegistry['tools']['matchRender']>[0] }
   | { kind: 'own'; render: (props: MatchedToolRenderProps) => ReactNode }
 );
-let slots: Slot[] = [];
-const listeners = new Set<() => void>();
-const notify = () => listeners.forEach((fn) => fn());
-const subscribe = (fn: () => void) => {
-  listeners.add(fn);
-  return () => {
-    listeners.delete(fn);
-  };
-};
-const snapshot = () => slots;
-export function useTranscriptSlots() {
-  return useSyncExternalStore(subscribe, snapshot, snapshot);
+type Slot = BlockSlot | ToolSlot;
+
+const EMPTY_BLOCKS: readonly BlockSlot[] = Object.freeze([]);
+const EMPTY_TOOLS: readonly ToolSlot[] = Object.freeze([]);
+const noUnsubscribe = () => {};
+
+function compareSlots(a: { priority: number; entry: Scope; id: string }, b: typeof a): number {
+  return (
+    b.priority - a.priority ||
+    (a.entry.pluginId < b.entry.pluginId
+      ? -1
+      : a.entry.pluginId > b.entry.pluginId
+        ? 1
+        : a.id < b.id
+          ? -1
+          : a.id > b.id
+            ? 1
+            : 0)
+  );
 }
+
+export class TranscriptSurfaceRegistry {
+  private blockSlots: readonly BlockSlot[] = EMPTY_BLOCKS;
+  private toolSlots: readonly ToolSlot[] = EMPTY_TOOLS;
+  private readonly blockListeners = new Set<() => void>();
+  private readonly toolListeners = new Set<() => void>();
+  private owner: object | null = null;
+
+  bindOwner(owner: object): void {
+    this.owner = owner;
+  }
+
+  hasOwner(): boolean {
+    return this.owner !== null;
+  }
+
+  isEmpty(): boolean {
+    return (
+      this.blockSlots.length === 0 &&
+      this.toolSlots.length === 0 &&
+      this.blockListeners.size === 0 &&
+      this.toolListeners.size === 0
+    );
+  }
+
+  getBlocks(): readonly BlockSlot[] {
+    return this.blockSlots;
+  }
+
+  getTools(): readonly ToolSlot[] {
+    return this.toolSlots;
+  }
+
+  subscribeBlocks(listener: () => void, onEmpty?: () => void): () => void {
+    this.blockListeners.add(listener);
+    return () => {
+      this.blockListeners.delete(listener);
+      if (this.isEmpty()) onEmpty?.();
+    };
+  }
+
+  subscribeTools(listener: () => void, onEmpty?: () => void): () => void {
+    this.toolListeners.add(listener);
+    return () => {
+      this.toolListeners.delete(listener);
+      if (this.isEmpty()) onEmpty?.();
+    };
+  }
+
+  createSurfaces(
+    entry: Scope,
+    signal: AbortSignal,
+    bindings: ClientHostBindings,
+    onEmpty?: () => void
+  ): {
+    tools: ClientPluginRegistry['tools'];
+    messages: Pick<ClientPluginRegistry['messages'], 'renderBlock'>;
+  } {
+    const ownedBlocks = new Set<BlockSlot>();
+    const ownedTools = new Set<ToolSlot>();
+
+    const addBlock = (slot: BlockSlot) => {
+      signal.throwIfAborted();
+      ownedBlocks.add(slot);
+      this.blockSlots = Object.freeze([...this.blockSlots, slot].sort(compareSlots));
+      this.blockListeners.forEach((fn) => fn());
+    };
+
+    const addTool = (slot: ToolSlot) => {
+      signal.throwIfAborted();
+      ownedTools.add(slot);
+      this.toolSlots = Object.freeze([...this.toolSlots, slot].sort(compareSlots));
+      this.toolListeners.forEach((fn) => fn());
+    };
+
+    signal.addEventListener(
+      'abort',
+      () => {
+        const hadBlocks = ownedBlocks.size > 0;
+        const hadTools = ownedTools.size > 0;
+        if (hadBlocks) {
+          const next = this.blockSlots.filter((s) => !ownedBlocks.has(s));
+          this.blockSlots = next.length === 0 ? EMPTY_BLOCKS : Object.freeze(next);
+          ownedBlocks.clear();
+          this.blockListeners.forEach((fn) => fn());
+        }
+        if (hadTools) {
+          const next = this.toolSlots.filter((s) => !ownedTools.has(s));
+          this.toolSlots = next.length === 0 ? EMPTY_TOOLS : Object.freeze(next);
+          ownedTools.clear();
+          this.toolListeners.forEach((fn) => fn());
+        }
+        if ((hadBlocks || hadTools) && this.isEmpty()) onEmpty?.();
+      },
+      { once: true }
+    );
+
+    return {
+      tools: {
+        render(tool, C) {
+          addTool({
+            entry,
+            bindings,
+            id: tool.id,
+            priority: Infinity,
+            kind: 'own',
+            render(p) {
+              const input = tool.input.safeParse(p.call.rawInput);
+              if (!input.success) {
+                clientDiagnostics.report(entry, 'invalid_tool_input', tool.id);
+                return null;
+              }
+              const props = { ...p, input: input.data, toolCallId: p.call.toolCallId };
+              if (p.call.status === 'running') return <C {...props} status="running" />;
+              if (p.call.status !== 'completed') return null;
+              const output = tool.output.safeParse(p.call.rawOutput);
+              if (!output.success) clientDiagnostics.report(entry, 'invalid_tool_output', tool.id);
+              return p.call.status === 'completed' && output.success ? (
+                <C {...props} status="completed" output={output.data} />
+              ) : null;
+            },
+          });
+        },
+        matchRender(spec) {
+          addTool({
+            entry,
+            bindings,
+            kind: 'match',
+            id: spec.id,
+            priority: spec.priority ?? 0,
+            spec,
+          });
+        },
+      },
+      messages: {
+        renderBlock(spec) {
+          addBlock({
+            entry,
+            bindings,
+            kind: 'block',
+            id: spec.id,
+            priority: spec.priority ?? 0,
+            spec,
+          });
+        },
+      },
+    };
+  }
+
+  dispose(): void {
+    const hadBlocks = this.blockSlots.length > 0;
+    const hadTools = this.toolSlots.length > 0;
+    this.blockSlots = EMPTY_BLOCKS;
+    this.toolSlots = EMPTY_TOOLS;
+    this.owner = null;
+    if (hadBlocks) this.blockListeners.forEach((fn) => fn());
+    if (hadTools) this.toolListeners.forEach((fn) => fn());
+    this.blockListeners.clear();
+    this.toolListeners.clear();
+  }
+}
+
+const registries = new Map<string, TranscriptSurfaceRegistry>();
+const epochListeners = new Map<string, Set<() => void>>();
+
+function notifyEpoch(workspaceId: string): void {
+  epochListeners.get(workspaceId)?.forEach((fn) => fn());
+}
+
+function evictTranscriptIfIdle(workspaceId: string, registry: TranscriptSurfaceRegistry): void {
+  if (!registry.hasOwner() && registry.isEmpty() && registries.get(workspaceId) === registry) {
+    registries.delete(workspaceId);
+  }
+}
+
+export function acquireWorkspaceTranscriptRegistry(
+  workspaceId: string,
+  owner: object
+): TranscriptSurfaceRegistry {
+  const existing = registries.get(workspaceId);
+  if (existing && !existing.hasOwner()) {
+    existing.bindOwner(owner);
+    return existing;
+  }
+  const registry = new TranscriptSurfaceRegistry();
+  registry.bindOwner(owner);
+  registries.set(workspaceId, registry);
+  notifyEpoch(workspaceId);
+  return registry;
+}
+
+export function releaseWorkspaceTranscriptRegistry(
+  workspaceId: string,
+  registry: TranscriptSurfaceRegistry
+): void {
+  const wasCurrent = registries.get(workspaceId) === registry;
+  if (wasCurrent) {
+    registries.delete(workspaceId);
+  }
+  registry.dispose();
+  if (wasCurrent) {
+    notifyEpoch(workspaceId);
+  }
+}
+
+export function getWorkspaceTranscriptRegistry(workspaceId: string): TranscriptSurfaceRegistry {
+  let registry = registries.get(workspaceId);
+  if (!registry) {
+    registry = new TranscriptSurfaceRegistry();
+    registries.set(workspaceId, registry);
+  }
+  return registry;
+}
+
+export function peekWorkspaceTranscriptRegistry(
+  workspaceId: string
+): TranscriptSurfaceRegistry | undefined {
+  return registries.get(workspaceId);
+}
+
+function useTranscriptBlockSlots(workspaceId: string | undefined): readonly BlockSlot[] {
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      if (!workspaceId) return noUnsubscribe;
+      const bind = (registry: TranscriptSurfaceRegistry) =>
+        registry.subscribeBlocks(listener, () => evictTranscriptIfIdle(workspaceId, registry));
+      let detach = bind(getWorkspaceTranscriptRegistry(workspaceId));
+      const onEpoch = () => {
+        detach();
+        const current = registries.get(workspaceId);
+        detach = current ? bind(current) : noUnsubscribe;
+        listener();
+      };
+      let set = epochListeners.get(workspaceId);
+      if (!set) {
+        set = new Set();
+        epochListeners.set(workspaceId, set);
+      }
+      set.add(onEpoch);
+      return () => {
+        detach();
+        const currentSet = epochListeners.get(workspaceId);
+        if (currentSet) {
+          currentSet.delete(onEpoch);
+          if (currentSet.size === 0) epochListeners.delete(workspaceId);
+        }
+      };
+    },
+    [workspaceId]
+  );
+  const read = useCallback(
+    () => (workspaceId ? (registries.get(workspaceId)?.getBlocks() ?? EMPTY_BLOCKS) : EMPTY_BLOCKS),
+    [workspaceId]
+  );
+  return useSyncExternalStore(subscribe, read, read);
+}
+
+function useTranscriptToolSlots(workspaceId: string | undefined): readonly ToolSlot[] {
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      if (!workspaceId) return noUnsubscribe;
+      const bind = (registry: TranscriptSurfaceRegistry) =>
+        registry.subscribeTools(listener, () => evictTranscriptIfIdle(workspaceId, registry));
+      let detach = bind(getWorkspaceTranscriptRegistry(workspaceId));
+      const onEpoch = () => {
+        detach();
+        const current = registries.get(workspaceId);
+        detach = current ? bind(current) : noUnsubscribe;
+        listener();
+      };
+      let set = epochListeners.get(workspaceId);
+      if (!set) {
+        set = new Set();
+        epochListeners.set(workspaceId, set);
+      }
+      set.add(onEpoch);
+      return () => {
+        detach();
+        const currentSet = epochListeners.get(workspaceId);
+        if (currentSet) {
+          currentSet.delete(onEpoch);
+          if (currentSet.size === 0) epochListeners.delete(workspaceId);
+        }
+      };
+    },
+    [workspaceId]
+  );
+  const read = useCallback(
+    () => (workspaceId ? (registries.get(workspaceId)?.getTools() ?? EMPTY_TOOLS) : EMPTY_TOOLS),
+    [workspaceId]
+  );
+  return useSyncExternalStore(subscribe, read, read);
+}
+
+export function useTranscriptSlots(workspaceId?: string): readonly Slot[] {
+  const blocks = useTranscriptBlockSlots(workspaceId);
+  const tools = useTranscriptToolSlots(workspaceId);
+  return useMemo(() => [...blocks, ...tools].sort(compareSlots), [blocks, tools]);
+}
+
 export function createTranscriptSurfaces(
   entry: Scope,
   signal: AbortSignal,
@@ -41,71 +373,12 @@ export function createTranscriptSurfaces(
   tools: ClientPluginRegistry['tools'];
   messages: Pick<ClientPluginRegistry['messages'], 'renderBlock'>;
 } {
-  const owned = new Set<Slot>();
-  const add = (slot: Slot) => {
-    signal.throwIfAborted();
-    owned.add(slot);
-    slots = [...slots, slot].sort(
-      (a, b) =>
-        b.priority - a.priority ||
-        (a.entry.pluginId < b.entry.pluginId
-          ? -1
-          : a.entry.pluginId > b.entry.pluginId
-            ? 1
-            : a.id < b.id
-              ? -1
-              : a.id > b.id
-                ? 1
-                : 0)
-    );
-    notify();
-  };
-  signal.addEventListener(
-    'abort',
-    () => {
-      slots = slots.filter((s) => !owned.has(s));
-      owned.clear();
-      notify();
-    },
-    { once: true }
+  const registry = getWorkspaceTranscriptRegistry(entry.workspaceId);
+  return registry.createSurfaces(entry, signal, bindings, () =>
+    evictTranscriptIfIdle(entry.workspaceId, registry)
   );
-  return {
-    tools: {
-      render(tool, C) {
-        add({
-          entry,
-          bindings,
-          id: tool.id,
-          priority: Infinity,
-          kind: 'own',
-          render(p) {
-            const input = tool.input.safeParse(p.call.rawInput);
-            if (!input.success) {
-              clientDiagnostics.report(entry, 'invalid_tool_input', tool.id);
-              return null;
-            }
-            const props = { ...p, input: input.data, toolCallId: p.call.toolCallId };
-            if (p.call.status === 'running') return <C {...props} status="running" />;
-            if (p.call.status !== 'completed') return null;
-            const output = tool.output.safeParse(p.call.rawOutput);
-            if (!output.success) clientDiagnostics.report(entry, 'invalid_tool_output', tool.id);
-            return p.call.status === 'completed' && output.success ? (
-              <C {...props} status="completed" output={output.data} />
-            ) : null;
-          },
-        });
-      },
-      matchRender(spec) {
-        add({ entry, bindings, kind: 'match', id: spec.id, priority: spec.priority ?? 0, spec });
-      },
-    },
-    messages: {
-      renderBlock(spec) {
-        add({ entry, bindings, kind: 'block', id: spec.id, priority: spec.priority ?? 0, spec });
-      },
-    },
-  };
 }
+
 export function TranscriptSurface({
   slot,
   raw,
@@ -137,6 +410,7 @@ export function TranscriptSurface({
     </>
   );
 }
+
 export function fences(text: string) {
   const parts: {
     start: number;
@@ -168,6 +442,7 @@ export function fences(text: string) {
   }
   return parts;
 }
+
 // Reuse only counts proven unchanged by the exact predecessor,
 // and only scan as far as a block renderer actually needs.
 const fencePrefixes = new WeakMap<readonly unknown[], number[]>();
@@ -194,13 +469,14 @@ function BlockContent({
   slot,
   props,
 }: {
-  slot: Extract<Slot, { kind: 'block' }>;
+  slot: BlockSlot;
   props: Omit<MessageBlockRenderProps, 'appendToDraft'>;
 }) {
   const nav = slot.bindings.useLody().drafts;
   const C = slot.spec.Component;
   return <C {...props} appendToDraft={(item) => nav.append(props.session, item)} />;
 }
+
 export function TranscriptMarkdown({
   target,
   text,
@@ -217,15 +493,13 @@ export function TranscriptMarkdown({
   render: (text: string, prose: boolean) => ReactNode;
 }) {
   const { t } = useTranslation();
-  const available = useTranscriptSlots().filter(
-    (s) => s.kind === 'block' && s.entry.workspaceId === target?.session.workspaceId
-  );
+  const available = useTranscriptBlockSlots(target?.session.workspaceId);
   if (!target || !available.length) return render(text, true);
   let last = 0;
   const nodes: ReactNode[] = [];
   for (const [offset, f] of fences(text).entries()) {
-    const slot = available.find((s) => s.kind === 'block' && s.spec.languages.includes(f.language));
-    if (slot?.kind !== 'block') continue;
+    const slot = available.find((s) => s.spec.languages.includes(f.language));
+    if (!slot) continue;
     const blockId = `${turnId}:block:${(typeof ordinal === 'function' ? ordinal() : ordinal) + offset}`;
     if (f.start > last)
       nodes.push(
@@ -234,13 +508,13 @@ export function TranscriptMarkdown({
     last = f.end;
     nodes.push(
       <TranscriptSurface
-        key={JSON.stringify([
+        key={transcriptBlockSurfaceKey(
           target.session.sessionId,
           blockId,
           slot.entry.pluginId,
           slot.id,
-          slot.entry.digest,
-        ])}
+          slot.entry.digest
+        )}
         slot={slot}
         raw={<pre>{text.slice(f.start, f.end)}</pre>}
         label={t('plugins.transcript.viewRawMarkdown', 'View Raw Markdown')}
@@ -265,6 +539,7 @@ export function TranscriptMarkdown({
     nodes.push(<Fragment key="tail">{render(text.slice(last), true)}</Fragment>);
   return nodes;
 }
+
 function ToolContent({
   slot,
   target,
@@ -272,7 +547,7 @@ function ToolContent({
   showRaw,
   raw,
 }: {
-  slot: Slot;
+  slot: ToolSlot;
   target: Target;
   call: ObservedToolCall;
   showRaw: () => void;
@@ -292,6 +567,7 @@ function ToolContent({
   }
   return raw;
 }
+
 export function TranscriptTool({
   target,
   call,
@@ -302,15 +578,14 @@ export function TranscriptTool({
   raw: ReactNode;
 }) {
   const { t } = useTranslation();
-  const slots = useTranscriptSlots();
+  const slots = useTranscriptToolSlots(target?.session.workspaceId);
   const [rawKey, setRaw] = useState('');
   const matches = slots.filter((s) => {
     if (!target) return false;
     if (
-      s.entry.workspaceId !== target.session.workspaceId ||
-      (s.kind === 'own' &&
-        s.entry.sourceKey !== 'workspace' &&
-        s.entry.dev.machineId !== target.session.machineId)
+      s.kind === 'own' &&
+      s.entry.sourceKey !== 'workspace' &&
+      s.entry.dev.machineId !== target.session.machineId
     )
       return false;
     if (s.kind === 'own') return call.toolName === `plugin__${s.entry.pluginId}__${s.id}`;
@@ -345,11 +620,11 @@ export function TranscriptTool({
     }
   }, [replacements, slot]);
   if (!target || !matches.length) return raw;
-  const key = JSON.stringify([
+  const key = transcriptToolCallKey(
     target.session.workspaceId,
     target.session.sessionId,
-    call.toolCallId,
-  ]);
+    call.toolCallId
+  );
   if (rawKey === key)
     return (
       <>
@@ -359,15 +634,15 @@ export function TranscriptTool({
         {raw}
       </>
     );
-  const content = (item: Slot, fallback: ReactNode) => (
+  const content = (item: ToolSlot, fallback: ReactNode) => (
     <SurfaceErrorBoundary
-      key={JSON.stringify([
+      key={transcriptToolSurfaceKey(
         key,
         item.entry.sourceKey,
         item.entry.pluginId,
         item.id,
-        item.entry.digest,
-      ])}
+        item.entry.digest
+      )}
       fallback={fallback}
       onCrash={(stack) => clientDiagnostics.report(item.entry, 'surface_render_crashed', stack)}
     >

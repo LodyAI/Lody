@@ -769,7 +769,11 @@ it('routes machine calls to the installation that owns the machine over a worksp
   owner.setOnlineMachines(['m']);
   try {
     await owner.update([workspaceHalf, machineHalf]);
-    expect(owner.resolveMachine('instabox', 'm')).toBe(machineHalf);
+    const resolvedMachine = owner.resolveMachine('instabox', 'm');
+    expect(Object.isFrozen(resolvedMachine)).toBe(true);
+    expect(resolvedMachine).not.toBe(machineHalf);
+    expect(resolvedMachine).toEqual(machineHalf);
+    expect(resolvedMachine.ports.machineCall).toBe(machineHalf.machinePort);
     const port = routedPluginPort('w', (id) => owner.resolveMachine('instabox', id));
     await port.call(
       'plugin/query',
@@ -793,7 +797,7 @@ it('routes machine calls to the installation that owns the machine over a worksp
     const disabledMachineHalf = { ...machineHalf, enabled: false };
     await owner.update([workspaceHalf, disabledMachineHalf]);
     expect(() => owner.resolveMachine('instabox', 'm')).toThrow(/Extension unavailable on machine/);
-    expect(owner.resolveMachine('instabox', 'm', { allowDisabled: true })).toBe(
+    expect(owner.resolveMachine('instabox', 'm', { allowDisabled: true })).toEqual(
       disabledMachineHalf
     );
     owner.setOnlineMachines([]);
@@ -841,10 +845,10 @@ it('routes to the requested machine and prefers a usable compiled client over ma
   owner.setOnlineMachines(['disabled', 'online']);
   try {
     await owner.update([offline, disabled, online]);
-    expect(owner.routeInstallation('internal')).toBe(online);
-    expect(owner.routeInstallation('internal', 'offline')).toBe(offline);
-    expect(owner.routeInstallation('internal', 'disabled')).toBe(disabled);
-    expect(owner.routeInstallation('internal', 'online')).toBe(online);
+    expect(owner.routeInstallation('internal')).toEqual(online);
+    expect(owner.routeInstallation('internal', 'offline')).toEqual(offline);
+    expect(owner.routeInstallation('internal', 'disabled')).toEqual(disabled);
+    expect(owner.routeInstallation('internal', 'online')).toEqual(online);
     expect(owner.routeInstallation('internal', 'missing')).toBeUndefined();
     const compiled: Entry = {
       ...machine('workspace'),
@@ -852,14 +856,14 @@ it('routes to the requested machine and prefers a usable compiled client over ma
       definition: { kind: 'client-plugin', register: () => undefined },
     };
     await owner.update([offline, online, compiled]);
-    expect(owner.routeInstallation('internal')).toBe(compiled);
-    expect(owner.routeInstallation('internal', 'online')).toBe(compiled);
-    expect(owner.routeInstallation('internal', 'missing')).toBe(compiled);
+    expect(owner.routeInstallation('internal')).toEqual(compiled);
+    expect(owner.routeInstallation('internal', 'online')).toEqual(compiled);
+    expect(owner.routeInstallation('internal', 'missing')).toEqual(compiled);
     expect(owner.routeInstallation('other', 'online')).toBeUndefined();
     const unavailable = { ...compiled, enabled: false };
     await owner.update([offline, unavailable]);
-    expect(owner.routeInstallation('internal')).toBe(unavailable);
-    expect(owner.routeInstallation('internal', 'missing')).toBe(unavailable);
+    expect(owner.routeInstallation('internal')).toEqual(unavailable);
+    expect(owner.routeInstallation('internal', 'missing')).toEqual(unavailable);
   } finally {
     await owner.close();
   }
@@ -1132,7 +1136,7 @@ it('isolates throwing plugin registrations while advancing revision and preserve
           kind: 'client-plugin',
           register: () => {
             siblingMounted = true;
-            capturedEntry = entry;
+            capturedEntry = owner.findInstallation('workspace', 'healthy-sibling') ?? null;
             return () => {
               siblingMounted = false;
             };
@@ -1172,16 +1176,20 @@ it('isolates throwing plugin registrations while advancing revision and preserve
 
     expect(owner.snapshot()).toBeGreaterThan(0);
     expect(siblingMounted).toBe(true);
+    expect(firstHealthy.configureProject).toBeUndefined();
+    expect(Object.isFrozen(capturedEntry)).toBe(true);
     expect(clientDiagnostics.read(throwingEntry)).toContain(
       'registration_failed: Error: synthetic register crash'
     );
 
     // A subsequent catalog poll (e.g. machine presence update) replaces the catalog array with
-    // fresh entry instances while ClientPluginHost.reconcile fast-paths the unchanged digest.
+    // fresh frozen records while ClientPluginHost.reconcile fast-paths the unchanged digest.
     const refreshedHealthy = makeHealthyEntry();
     expect(refreshedHealthy).not.toBe(capturedEntry);
     await owner.update([refreshedHealthy]);
-    expect(owner.installations()[0]).toBe(refreshedHealthy);
+    expect(Object.isFrozen(owner.installations()[0])).toBe(true);
+    expect(owner.installations()[0]).not.toBe(refreshedHealthy);
+    expect(owner.installations()[0]).toEqual(refreshedHealthy);
 
     await capturedEntry!.configureProject!('m-1', 'proj-1', { branchPrefix: 'release/' });
     expect(projectWrites).toEqual([
@@ -1357,8 +1365,9 @@ describe('plugin configuration scopes and E2EE project sharing', () => {
 
     try {
       await owner.update([entry]);
+      expect(entry.readProject).toBeUndefined();
       // Unconfigured project does not throw and resolves manifest defaults.
-      expect(entry.readProject?.('m-1', 'proj-1')).toEqual({});
+      expect(owner.installations()[0]!.readProject?.('m-1', 'proj-1')).toEqual({});
       expect(observedConfigs).toEqual([{ branchPrefix: 'feat/', strictChecks: false }]);
 
       // Live Flock update with an obsolete key prunes the obsolete key, updates projectValues, and re-reconciles.
@@ -1372,11 +1381,13 @@ describe('plugin configuration scopes and E2EE project sharing', () => {
           },
         } as never,
       ]);
-      expect(entry.readProject?.('m-1', 'proj-1')).toEqual({
+      const updatedRecord = owner.installations()[0]!;
+      expect(Object.isFrozen(updatedRecord)).toBe(true);
+      expect(updatedRecord.readProject?.('m-1', 'proj-1')).toEqual({
         branchPrefix: 'release/',
         strictChecks: true,
       });
-      expect(entry.projectValues?.['proj-1']).toEqual({
+      expect(updatedRecord.projectValues?.['proj-1']).toEqual({
         branchPrefix: 'release/',
         strictChecks: true,
       });
@@ -1469,12 +1480,12 @@ describe('plugin configuration scopes and E2EE project sharing', () => {
         createWorkspacePluginRegistry(e, readsA, ownerA)
       );
       expect(isBuiltinClientPluginEnabled(wsA, 'inline-attachments')).toBe(true);
-      expect(
-        reloadedA.find((e) => e.pluginId === 'inline-attachments')?.clientPreferences
-      ).toEqual({
-        autoInsert: 'manual',
-        chipDetail: 'full',
-      });
+      expect(reloadedA.find((e) => e.pluginId === 'inline-attachments')?.clientPreferences).toEqual(
+        {
+          autoInsert: 'manual',
+          chipDetail: 'full',
+        }
+      );
 
       // Updating Pulse preferences via configureClient in wsA does not bleed into wsB after legacy key removal.
       storage.delete(INLINE_ATTACHMENTS_PREFERENCES_STORAGE_KEY);
@@ -1506,6 +1517,183 @@ describe('plugin configuration scopes and E2EE project sharing', () => {
       await ownerA.close();
       await ownerB.close();
       vi.unstubAllGlobals();
+    }
+  });
+
+  it('isolates concurrent WorkspaceClientPlugins stores and evicts all per-workspace registries on close', async () => {
+    const {
+      getActiveWorkspaceClientPlugins,
+      getWorkspacePluginStore,
+      WorkspaceClientPlugins: FreshWorkspaceClientPlugins,
+    } = await import('../src/plugins/client-host-provider');
+    const { createWorkspacePluginRegistry } =
+      await import('../src/plugins/workspace-plugin-registry');
+    const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+    const { peekWorkspaceShellRegistry, peekWorkspaceSidebarRowStore, publishPluginSidebarRows } =
+      await import('../src/plugins/shell-surfaces');
+    const { peekWorkspaceTranscriptRegistry } = await import('../src/plugins/transcript-surfaces');
+    const { peekWorkspaceComposerRegistry, slashContributions } =
+      await import('../src/plugins/composer-contributions');
+    const { hasComposerTransforms, peekWorkspaceTransformRegistry, prepareComposerText } =
+      await import('../src/plugins/composer-before-send');
+    const { peekWorkspaceDraftComposerRegistry, registerPluginDraftComposer } =
+      await import('../src/plugins/workspace-navigation');
+    const { clientDiagnostics, peekWorkspaceDiagnosticsStore } =
+      await import('../src/plugins/client-diagnostics');
+    const { peekWorkspacePluginEvents } = await import('../src/plugins/client-events');
+    const { composerDraftChanged, messageSubmitted } =
+      await import('../src/plugins/session-events');
+
+    const wsAId = 'ws-multi-isolation-a';
+    const wsBId = 'ws-multi-isolation-b';
+    const wsA = new FreshWorkspaceClientPlugins(wsAId, 'ns-a');
+    const wsB = new FreshWorkspaceClientPlugins(wsBId, 'ns-b');
+    const readsA = new WorkspacePluginReads(wsAId);
+    const readsB = new WorkspacePluginReads(wsBId);
+
+    const eventsA: string[] = [];
+    const eventsB: string[] = [];
+
+    const buildEntry = (
+      workspaceId: string,
+      owner: InstanceType<typeof FreshWorkspaceClientPlugins>,
+      reads: InstanceType<typeof WorkspacePluginReads>,
+      tag: 'A' | 'B',
+      sink: string[]
+    ): import('../src/plugins/client-host-provider').ClientCatalogInstallation => {
+      const entry: import('../src/plugins/client-host-provider').ClientCatalogInstallation = {
+        workspaceId,
+        machineId: `m-${tag}`,
+        sourceKey: 'workspace',
+        pluginId: 'multi-probe',
+        digest: `v1-${tag}`,
+        enabled: true,
+        dev: {
+          workspaceId,
+          machineId: `m-${tag}`,
+          owner: true,
+          manifest: {
+            id: 'multi-probe',
+            title: `Probe ${tag}`,
+            version: '1.0.0',
+          },
+        },
+        definition: {
+          kind: 'client-plugin',
+          register(lody) {
+            lody.screens.add({
+              id: 'home',
+              title: `Home ${tag}`,
+              Component: () => null,
+            });
+            lody.messages.renderBlock({
+              id: `fence-${tag}`,
+              languages: [`lang-${tag}`],
+              Component: () => null,
+            });
+            lody.composer.slashCommands.add({
+              name: `cmd-${tag.toLowerCase()}`,
+              description: `Run ${tag}`,
+              execute: () => {},
+            });
+            lody.composer.beforeSend(({ text }) => `${text} [${tag}]`);
+            lody.events.on('ui.message.submitted', (e) => {
+              sink.push(`submitted:${e.session.sessionId}`);
+            });
+            lody.events.on('ui.composer.draft', (e) => {
+              sink.push(`draft:${e.session.sessionId}:${String(e.hasText)}`);
+            });
+          },
+        },
+        registry: (...args) => createWorkspacePluginRegistry(entry, reads, owner)(...args),
+      };
+      return entry;
+    };
+
+    const rawA = buildEntry(wsAId, wsA, readsA, 'A', eventsA);
+    const rawB = buildEntry(wsBId, wsB, readsB, 'B', eventsB);
+    const detachDraftA = registerPluginDraftComposer(wsAId, 'sess-a', () => {});
+    const detachDraftB = registerPluginDraftComposer(wsBId, 'sess-b', () => {});
+    const detachRowsA = publishPluginSidebarRows(wsAId, []);
+    const detachRowsB = publishPluginSidebarRows(wsBId, []);
+
+    try {
+      await wsA.update([rawA]);
+      await wsB.update([rawB]);
+
+      expect(getActiveWorkspaceClientPlugins(wsAId)).toBe(wsA);
+      expect(getActiveWorkspaceClientPlugins(wsBId)).toBe(wsB);
+      expect(slashContributions(wsAId).map((c) => c.name)).toEqual(['cmd-a']);
+      expect(slashContributions(wsBId).map((c) => c.name)).toEqual(['cmd-b']);
+
+      const transformedA = await prepareComposerText(
+        wsAId,
+        'hello',
+        new AbortController().signal,
+        () => true,
+        () => true
+      );
+      const transformedB = await prepareComposerText(
+        wsBId,
+        'hello',
+        new AbortController().signal,
+        () => true,
+        () => true
+      );
+      expect(transformedA).toEqual({ changed: true, text: 'hello [A]' });
+      expect(transformedB).toEqual({ changed: true, text: 'hello [B]' });
+
+      clientDiagnostics.report(rawA, 'warn_a', 'only in A');
+      clientDiagnostics.report(rawB, 'warn_b', 'only in B');
+      expect(clientDiagnostics.read(rawA)).toEqual(['warn_a: only in A']);
+      expect(clientDiagnostics.read(rawB)).toEqual(['warn_b: only in B']);
+
+      const sessionA = { id: 'sess-a', machineId: 'm-A' } as never;
+      const sessionB = { id: 'sess-b', machineId: 'm-B' } as never;
+      composerDraftChanged(wsAId, sessionA, true);
+      composerDraftChanged(wsAId, sessionA, true); // deduplicated in wsA
+      messageSubmitted(wsAId, sessionA);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(eventsA).toEqual(['draft:sess-a:true', 'submitted:sess-a']);
+      expect(eventsB).toEqual([]);
+
+      // Closing wsA disposes and evicts every wsA registry without affecting wsB.
+      await wsA.close();
+      expect(getActiveWorkspaceClientPlugins(wsAId)).toBeUndefined();
+      expect(getWorkspacePluginStore(wsAId)).toBeUndefined();
+      expect(peekWorkspaceShellRegistry(wsAId)).toBeUndefined();
+      expect(peekWorkspaceSidebarRowStore(wsAId)).toBeUndefined();
+      expect(peekWorkspaceTranscriptRegistry(wsAId)).toBeUndefined();
+      expect(peekWorkspaceComposerRegistry(wsAId)).toBeUndefined();
+      expect(peekWorkspaceTransformRegistry(wsAId)).toBeUndefined();
+      expect(peekWorkspaceDraftComposerRegistry(wsAId)).toBeUndefined();
+      expect(peekWorkspaceDiagnosticsStore(wsAId)).toBeUndefined();
+      expect(peekWorkspacePluginEvents(wsAId)).toBeUndefined();
+      expect(slashContributions(wsAId)).toEqual([]);
+      expect(hasComposerTransforms(wsAId)).toBe(false);
+      expect(clientDiagnostics.read(rawA)).toEqual([]);
+
+      // wsB remains completely functional.
+      expect(getActiveWorkspaceClientPlugins(wsBId)).toBe(wsB);
+      expect(slashContributions(wsBId).map((c) => c.name)).toEqual(['cmd-b']);
+      expect(clientDiagnostics.read(rawB)).toEqual(['warn_b: only in B']);
+      expect(peekWorkspaceShellRegistry(wsBId)?.getByKind('screen')).toHaveLength(1);
+      expect(peekWorkspaceTranscriptRegistry(wsBId)?.getBlocks()).toHaveLength(1);
+      messageSubmitted(wsBId, sessionB);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(eventsB).toEqual(['submitted:sess-b']);
+    } finally {
+      detachDraftA();
+      detachDraftB();
+      detachRowsA();
+      detachRowsB();
+      await wsA.close();
+      await wsB.close();
+      expect(getWorkspacePluginStore(wsBId)).toBeUndefined();
+      expect(peekWorkspaceShellRegistry(wsBId)).toBeUndefined();
+      expect(peekWorkspaceTranscriptRegistry(wsBId)).toBeUndefined();
     }
   });
 });

@@ -2,6 +2,7 @@ import { checkSnapshotEnvelope, copyPluginSnapshot } from '@lody/shared/plugins/
 import { useMemo, useRef, useSyncExternalStore } from 'react';
 import type { UnstableDocumentSnapshot, UnstableSnapshotTarget } from '@lody/plugin-sdk';
 import type { ClientHostBindings, LodyClient, QueryResult } from '@lody/plugin-sdk/client';
+import { canonicalJsonKey, type CanonicalJsonKey } from './identity';
 
 type Target = UnstableSnapshotTarget;
 export type SnapshotSlice = {
@@ -59,8 +60,8 @@ export function snapshotBindings(
       s.release?.();
     }
   };
-  const slots = new Map<string, ReturnType<typeof createSlot>>();
-  function createSlot(key: string, t: Target) {
+  const slots = new Map<CanonicalJsonKey, ReturnType<typeof createSlot>>();
+  function createSlot(key: CanonicalJsonKey, t: Target) {
     let result: QueryResult<UnstableDocumentSnapshot> = { status: 'loading' },
       slice: SnapshotSlice | undefined,
       controller: AbortController | undefined,
@@ -195,14 +196,19 @@ export function snapshotBindings(
     selector?: (s: UnstableDocumentSnapshot) => T,
     isEqual?: (a: T, b: T) => boolean
   ) => {
-    const key = JSON.stringify(target);
+    const key = canonicalJsonKey(target);
+    const stableTargetRef = useRef<{ key: CanonicalJsonKey; target: Target } | null>(null);
+    if (!stableTargetRef.current || stableTargetRef.current.key !== key) {
+      stableTargetRef.current = { key, target: structuredClone(target) };
+    }
+    const stableTarget = stableTargetRef.current.target;
     const slot = useMemo(() => {
       let live: ReturnType<typeof createSlot> | undefined;
       const loading: QueryResult<UnstableDocumentSnapshot> = { status: 'loading' };
       return {
         get: () => live?.get() ?? loading,
         sub: (fn: () => void) => {
-          live = slots.get(key) ?? createSlot(key, JSON.parse(key));
+          live = slots.get(key) ?? createSlot(key, stableTarget);
           const stop = live.sub(fn);
           return () => {
             stop();
@@ -210,7 +216,7 @@ export function snapshotBindings(
           };
         },
       };
-    }, [key]);
+    }, [key, stableTarget]);
     const memo = useRef<{
       slot: typeof slot;
       input: QueryResult<UnstableDocumentSnapshot>;

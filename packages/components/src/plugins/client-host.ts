@@ -10,6 +10,7 @@ import type {
 } from '@lody/plugin-sdk/client';
 export type StaticAssetFiles = (path: string) => Uint8Array;
 import { PluginQueryRegistry } from './query-registry';
+import { installationSlotKey, type InstallationSlotKey } from './identity';
 import { pluginSafeMode } from './safe-mode';
 
 export interface InstallationKey {
@@ -33,6 +34,7 @@ export interface ClientInstallation extends InstallationKey {
   ) => ClientPluginRegistry;
 }
 interface Slot {
+  readonly key: InstallationKey;
   admissionKey?: string;
   configurationKey?: string;
   controller: AbortController;
@@ -45,11 +47,11 @@ interface Slot {
 }
 /** Reconcile compiled definitions within the admitted workspace lifetime. */
 export class ClientPluginHost {
-  private readonly slots = new Map<string, Slot>();
+  private readonly slots = new Map<InstallationSlotKey, Slot>();
 
   reconcile(key: InstallationKey, install: ClientInstallation | null): Promise<void> {
     if (pluginSafeMode()) install = null;
-    const id = JSON.stringify([key.workspaceId, key.sourceKey, key.pluginId]);
+    const id = installationSlotKey(key);
     if (
       install &&
       (install.pluginId !== key.pluginId ||
@@ -74,6 +76,11 @@ export class ClientPluginHost {
     }
 
     const slot: Slot = {
+      key: Object.freeze({
+        workspaceId: key.workspaceId,
+        sourceKey: key.sourceKey,
+        pluginId: key.pluginId,
+      }),
       controller: new AbortController(),
       admissionKey: install?.admissionKey,
       configurationKey: install?.configurationKey,
@@ -148,10 +155,7 @@ export class ClientPluginHost {
   }
   async close() {
     const results = await Promise.allSettled(
-      [...this.slots.keys()].map((id) => {
-        const [workspaceId, sourceKey, pluginId] = JSON.parse(id);
-        return this.reconcile({ workspaceId, sourceKey, pluginId }, null);
-      })
+      [...this.slots.values()].map((slot) => this.reconcile(slot.key, null))
     );
     const failures = results
       .filter((result) => result.status === 'rejected')
