@@ -765,6 +765,14 @@ fn run_stderr_reader(
     }
 }
 
+/// Sorbet's stdio connector spawns a shared background `acp-service` daemon via Node `detached: true`
+/// (which on Windows does not break away from a kill-on-close Job Object). Skip Job assignment for
+/// `sorbet` so closing one session connector does not kill the shared daemon serving other sessions.
+#[cfg(any(windows, test))]
+fn should_assign_kill_on_close_job(adapter_id: &str) -> bool {
+    !adapter_id.eq_ignore_ascii_case("sorbet")
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
@@ -1016,18 +1024,10 @@ process.exit(0);
 
     #[test]
     fn sorbet_connector_skips_kill_on_close_job_so_shared_daemon_survives_session_exit() {
-        assert!(!should_assign_kill_on_close_job("sorbet"));
-        assert!(!should_assign_kill_on_close_job("Sorbet"));
-        assert!(should_assign_kill_on_close_job("claude"));
-        assert!(should_assign_kill_on_close_job("codex"));
-        assert!(should_assign_kill_on_close_job("custom"));
+        assert!(!super::should_assign_kill_on_close_job("sorbet"));
+        assert!(!super::should_assign_kill_on_close_job("Sorbet"));
+        assert!(super::should_assign_kill_on_close_job("claude"));
+        assert!(super::should_assign_kill_on_close_job("codex"));
+        assert!(super::should_assign_kill_on_close_job("custom"));
     }
-}
-
-/// Sorbet's stdio connector spawns a shared background `acp-service` daemon via Node `detached: true`
-/// (which on Windows does not break away from a kill-on-close Job Object). Skip Job assignment for
-/// `sorbet` so closing one session connector does not kill the shared daemon serving other sessions.
-#[cfg(any(windows, test))]
-fn should_assign_kill_on_close_job(adapter_id: &str) -> bool {
-    !adapter_id.eq_ignore_ascii_case("sorbet")
 }
