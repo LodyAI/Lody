@@ -323,18 +323,14 @@ impl ManagedGithubTokenStore {
             let Some(state) = guard.states.get_mut(&key) else {
                 continue;
             };
-            // A rejection for an already-rotated token must not evict its replacement.
-            if let Some(current) = &state.token
-                && current.as_str() != rejected_token
-            {
+            // Skip when already invalidated (`None`) or already rotated to a replacement token.
+            let Some(current) = &state.token else {
+                continue;
+            };
+            if current.as_str() != rejected_token {
                 continue;
             }
-            if state.token_source.as_deref() == Some("personal")
-                && state
-                    .token
-                    .as_ref()
-                    .is_some_and(|tok| tok.as_str() == rejected_token)
-            {
+            if state.token_source.as_deref() == Some("personal") {
                 state.invalidated_personal_token =
                     Some(RedactedGithubToken::new(rejected_token.to_string()));
             }
@@ -1380,6 +1376,80 @@ mod tests {
             backend.calls.lock()[3].4.as_deref(),
             Some("gho_personal_dead")
         );
+    }
+
+    #[tokio::test]
+    async fn duplicate_invalidate_during_inflight_refresh_does_not_discard_replacement() {
+        let ws = WorkspaceId("ws_cloud".to_string());
+        let user = UserId("user_a".to_string());
+        let mid = MachineId("mach_1".to_string());
+        let key = RepoCacheKey::new(&ws, "acme/rot", &user, &mid);
+        let cache = ManagedGithubTokenStore::default();
+
+        // Seed cached token v2.
+        let (gen0, epoch0, guard0) = match cache.inspect_or_claim_flight(&key, 1_000) {
+            FlightAction::Fetch {
+                generation,
+                epoch,
+                guard,
+                ..
+            } => (generation, epoch, guard),
+            _ => panic!("expected initial Fetch"),
+        };
+        let v2 = ManagedGithubToken::new(
+            "ghs_app_v2".to_string(),
+            None,
+            "app".to_string(),
+            Some("github:installation:2".to_string()),
+        );
+        assert!(matches!(
+            cache.commit_fetch_result(
+                &key,
+                gen0,
+                epoch0,
+                1_000,
+                Ok(Ok(ManagedGithubTokenOutcome::Issued(v2))),
+                guard0,
+            ),
+            CommitOutcome::Resolved(_)
+        ));
+
+        // First 401 invalidates v2 and starts fetching v3.
+        cache.invalidate(&ws, "acme/rot", &user, &mid, "ghs_app_v2");
+        let (gen1, epoch1, guard1) = match cache.inspect_or_claim_flight(&key, 1_001) {
+            FlightAction::Fetch {
+                generation,
+                epoch,
+                guard,
+                ..
+            } => (generation, epoch, guard),
+            _ => panic!("expected replacement Fetch"),
+        };
+
+        // Concurrent 401 with the same stale v2 arrives while v3 is still in flight.
+        cache.invalidate(&ws, "acme/rot", &user, &mid, "ghs_app_v2");
+
+        // Fresh v3 must commit cleanly instead of returning RetryNewEpoch and refetching.
+        let v3 = ManagedGithubToken::new(
+            "ghs_app_v3".to_string(),
+            None,
+            "app".to_string(),
+            Some("github:installation:2".to_string()),
+        );
+        match cache.commit_fetch_result(
+            &key,
+            gen1,
+            epoch1,
+            1_002,
+            Ok(Ok(ManagedGithubTokenOutcome::Issued(v3))),
+            guard1,
+        ) {
+            CommitOutcome::Resolved(cred) => assert_eq!(cred.token_str(), "ghs_app_v3"),
+            CommitOutcome::RetryNewEpoch => {
+                panic!("duplicate stale invalidate must not discard replacement token")
+            }
+            CommitOutcome::Unavailable => panic!("expected Resolved(ghs_app_v3), got Unavailable"),
+        }
     }
 
     #[tokio::test]
