@@ -18,6 +18,7 @@ import {
 import { assertPackagedCanonicalNextWasm } from './build-next-wasm.mjs'
 import { stageRustCliBinaryForTarget } from './rust-cli-packaging.mjs'
 import { validateIcns } from './validate-mac-icon.mjs'
+import { NEXT_TEST_CHANNEL, NEXT_TEST_IDENTITY } from '../next-test-identity.mjs'
 
 // electron-builder Arch enum (electron-builder/out/index Arch).
 const ARCH_NAMES = { 0: 'ia32', 1: 'x64', 2: 'armv7l', 3: 'arm64', 4: 'universal' }
@@ -84,6 +85,29 @@ export default async function beforePack(context) {
     }
   }
   const releaseChannel = resolveBuilderReleaseChannel(context.packager.config)
+  if (releaseChannel === NEXT_TEST_CHANNEL) {
+    const cfg = context.packager.config
+    if (cfg.appId !== NEXT_TEST_IDENTITY.appId) {
+      throw new Error(
+        `[next-test] beforePack isolation check failed: appId=${JSON.stringify(cfg.appId)}, expected ${JSON.stringify(NEXT_TEST_IDENTITY.appId)}`
+      )
+    }
+    if (cfg.productName !== NEXT_TEST_IDENTITY.productName) {
+      throw new Error(
+        `[next-test] beforePack isolation check failed: productName=${JSON.stringify(cfg.productName)}, expected ${JSON.stringify(NEXT_TEST_IDENTITY.productName)}`
+      )
+    }
+    if (Array.isArray(cfg.protocols) && cfg.protocols.length > 0) {
+      throw new Error(
+        `[next-test] beforePack isolation check failed: protocols must be empty (found ${JSON.stringify(cfg.protocols)})`
+      )
+    }
+    if (cfg.publish != null && !(Array.isArray(cfg.publish) && cfg.publish.length === 0)) {
+      throw new Error(
+        `[next-test] beforePack isolation check failed: publish must be null/empty (auto-update disabled)`
+      )
+    }
+  }
   const appServerStage = stageAppServerBinaryForTarget({
     platform,
     arch: archName,

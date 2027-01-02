@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vite';
 import wasm from 'vite-plugin-wasm';
 import { resolveNightlyBuildProfile } from '../electron/nightly-version.mjs';
+import { NEXT_TEST_CHANNEL, resolveNextTestBuildProfile } from '../electron/next-test-identity.mjs';
 import { isLoroStreamsWebSocketEnabled } from '../../packages/shared/src/loro-streams-websocket';
 import { devinRuntimeContractPlugin } from './scripts/devin-runtime-contract.mjs';
 import { minimaxRuntimeContractPlugin } from './scripts/minimax-runtime-contract.mjs';
@@ -20,16 +21,23 @@ if (!['local', 'cloud'].includes(platform))
   throw new Error(`Unsupported LODY_PLATFORM: ${platform}`);
 const cloud = platform === 'cloud';
 const runtimeEnv = cloud ? (process.env.LODY_ENV ?? '') : '';
+const isNightlyOrNextTest =
+  process.env.LODY_RELEASE_CHANNEL === 'nightly' ||
+  process.env.LODY_RELEASE_CHANNEL === NEXT_TEST_CHANNEL;
 if (
   cloud &&
-  process.env.LODY_RELEASE_CHANNEL === 'nightly' &&
+  isNightlyOrNextTest &&
   (process.env.LODY_CLI_INLINE_DEPLOY_ENV !== '0' || runtimeEnv !== 'production')
 ) {
-  throw new Error('Nightly CLI provenance requires the production desktop bundle');
+  throw new Error('Nightly/Next-Test CLI provenance requires the production desktop bundle');
 }
 // Keep CLI-only installs independent of Electron's packaging dependencies.
 const desktopBuild =
-  cloud && process.env.LODY_RELEASE_CHANNEL === 'nightly' ? resolveNightlyBuildProfile() : null;
+  cloud && process.env.LODY_RELEASE_CHANNEL === 'nightly'
+    ? resolveNightlyBuildProfile()
+    : cloud && process.env.LODY_RELEASE_CHANNEL === NEXT_TEST_CHANNEL
+      ? resolveNextTestBuildProfile()
+      : null;
 const desktopBuildJson = desktopBuild ? JSON.stringify(desktopBuild) : null;
 const cliPackagePath = path.resolve(__dirname, 'package.json');
 

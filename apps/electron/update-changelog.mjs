@@ -3,6 +3,7 @@ import path from 'node:path'
 import semver from 'semver'
 import { parse as parseYaml } from 'yaml'
 import { nightlyBuilderOverrides } from './release-profile.mjs'
+import { NEXT_TEST_CHANNEL, nextTestBuilderOverrides } from './next-test-identity.mjs'
 
 const MAX_RELEASE_NOTES_BYTES = 64 * 1024
 const CHANGELOG_LOCALES = {
@@ -167,15 +168,28 @@ export function createElectronBuilderConfig({
   releaseProfile,
   linuxArtifactArch = 'x64'
 }) {
+  const isNextTest = releaseProfile?.channel === NEXT_TEST_CHANNEL
   const config = {
     extends: baseConfigPath,
     extraMetadata: { version, homepage: 'https://lody.ai' },
-    publish: {
-      provider: 'generic',
-      url: requireNonEmptyString(updateBaseUrl, 'Electron update base URL', 'build environment'),
-      channel: requireNonEmptyString(updateChannel, 'Electron update channel', 'build environment')
-    },
-    ...(sparkleAppcastUrl
+    ...(isNextTest
+      ? { publish: null }
+      : {
+          publish: {
+            provider: 'generic',
+            url: requireNonEmptyString(
+              updateBaseUrl,
+              'Electron update base URL',
+              'build environment'
+            ),
+            channel: requireNonEmptyString(
+              updateChannel,
+              'Electron update channel',
+              'build environment'
+            )
+          }
+        }),
+    ...(sparkleAppcastUrl && !isNextTest
       ? {
           mac: {
             extendInfo: {
@@ -184,14 +198,16 @@ export function createElectronBuilderConfig({
           }
         }
       : {}),
-    ...(includeReleaseInfo && releaseProfile?.channel !== 'nightly'
+    ...(includeReleaseInfo && releaseProfile?.channel !== 'nightly' && !isNextTest
       ? { releaseInfo: loadElectronUpdateReleaseInfo({ repoRoot, version }) }
       : {})
   }
-  if (releaseProfile?.channel !== 'nightly') return config
+  if (releaseProfile?.channel !== 'nightly' && !isNextTest) return config
 
   const base = parseYaml(readFileSync(baseConfigPath, 'utf8'))
-  const overrides = nightlyBuilderOverrides(releaseProfile, { linuxArtifactArch })
+  const overrides = isNextTest
+    ? nextTestBuilderOverrides(releaseProfile, { linuxArtifactArch })
+    : nightlyBuilderOverrides(releaseProfile, { linuxArtifactArch })
   const result = { ...base, ...config, ...overrides }
   delete result.extends
   for (const key of [
@@ -208,5 +224,13 @@ export function createElectronBuilderConfig({
     result[key] = { ...base[key], ...config[key], ...overrides[key] }
   }
   result.mac.extendInfo = { ...base.mac?.extendInfo, ...config.mac?.extendInfo }
+  if (isNextTest) {
+    result.publish = null
+    delete result.releaseInfo
+    delete result.mac.extendInfo.SUFeedURL
+    delete result.mac.extendInfo.SUPublicEDKey
+    delete result.mac.extendInfo.SUEnableInstallerLauncherService
+    delete result.mac.extendInfo.SUScheduledCheckInterval
+  }
   return result
 }

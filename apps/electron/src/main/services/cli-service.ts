@@ -1223,6 +1223,13 @@ function buildCliRuntimeEnvOverrides(dataDir: string = LODY_DATA_DIR): NodeJS.Pr
     return env
   }
 
+  if (desktopInstallationProfile.releaseChannel === 'next-test') {
+    env.LODY_DATA_DIR = dataDir
+    if (process.env.XDG_STATE_HOME?.trim()) {
+      env.XDG_STATE_HOME = process.env.XDG_STATE_HOME.trim()
+    }
+  }
+
   assignEnvIfPresent(env, 'LODY_AUTH_URL', import.meta.env.VITE_CONVEX_DEPLOY_URL)
   assignEnvIfPresent(env, 'LODY_AUTH_SITE_URL', import.meta.env.VITE_CONVEX_SITE_URL)
   assignEnvIfPresent(env, 'LODY_SERVER_URL', import.meta.env.VITE_SERVER_URL)
@@ -1457,6 +1464,7 @@ export class CliService {
       processOptions: CLI_PROCESS_OPTIONS,
       existingRuntimePolicy:
         desktopInstallationProfile.releaseChannel === 'nightly' ||
+        desktopInstallationProfile.releaseChannel === 'next-test' ||
         isStrictRustCliRuntime(process.env)
           ? 'reject'
           : 'attach',

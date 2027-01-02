@@ -95,6 +95,8 @@ Root rules apply. For `src/**`, read module, IPC and window contracts in
   `lody-app-server` with `--features connected,embedded-js,desktop-next`, strips and stages
   it beside `lody`; macOS signs it like `lody`. Missing `lody-app-server` or `lody-next-wasm`
   (or duplicate base64-inlined Wasm) fails Nightly/Canary packaging in beforePack/afterPack.
+  Local-only `next-test` ([Lody Next Test](README.md#lody-next-test-isolated-packaging))
+  isolates identity, Keychain, directories, locks, protocols, and updater, failing closed.
   Every other package, including Stable, Staging, Local, and Windows, must contain no
   `lody-app-server`, and afterPack fails when one does. Main never writes resolved cutover
   flags into its own `process.env`, which `app.relaunch()` inherits; only the embedded

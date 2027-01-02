@@ -2,18 +2,26 @@ import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
 import semver from 'semver'
 import { resolveNightlyBuildProfile } from './nightly-version.mjs'
+import {
+  NEXT_TEST_CHANNEL,
+  nextTestBuilderOverrides,
+  resolveNextTestBuildProfile
+} from './next-test-identity.mjs'
+
+export { nextTestBuilderOverrides }
 
 /** Build and packaging use the same inputs; none of these values are runtime overrides. */
 export function resolveElectronReleaseProfile({ environment, baseVersion, env = process.env }) {
   const channel = env.LODY_RELEASE_CHANNEL ?? (environment === 'staging' ? 'staging' : 'stable')
   if (
     !['production', 'staging'].includes(environment) ||
-    !['stable', 'staging', 'nightly'].includes(channel) ||
+    !['stable', 'staging', 'nightly', NEXT_TEST_CHANNEL].includes(channel) ||
     (environment === 'staging') !== (channel === 'staging')
   ) {
     throw new Error(`Unsupported Electron environment/channel: ${environment}/${channel}`)
   }
   if (!semver.valid(baseVersion)) throw new Error('Invalid Electron base version')
+  if (channel === NEXT_TEST_CHANNEL) return resolveNextTestBuildProfile(env, baseVersion)
   if (channel !== 'nightly') return { channel, version: baseVersion }
 
   return resolveNightlyBuildProfile(env)

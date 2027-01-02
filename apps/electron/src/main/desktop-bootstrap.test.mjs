@@ -11,6 +11,7 @@ import ts from 'typescript'
 const require = createRequire(import.meta.url)
 const bootstrapSource = await readFile(new URL('./desktop-bootstrap.ts', import.meta.url), 'utf8')
 const installationProfileMod = await import('@lody/shared/node/installation-profile')
+const nextTestIdentityMod = await import('../../next-test-identity.mjs')
 const compiledBootstrap = ts.transpileModule(bootstrapSource, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS }
 }).outputText
@@ -20,14 +21,27 @@ function runBootstrap({
   nextCloudBuild = false,
   localPlatform = true,
   packaged = false,
+  releaseChannel = localPlatform ? 'local' : 'stable',
+  desktopProductName,
+  desktopAppId,
+  desktopKeychainServiceName,
   desktopUserDataName = null,
+  desktopDataDirName = null,
+  registeredProtocols,
+  disableProtocolRegistration = false,
+  useCloudDesktopExclusionLock = !localPlatform,
+  autoUpdateDisabled = false,
   env = {},
   home,
-  appData
+  appData,
+  platform = 'win32',
+  execPath = process.execPath
 }) {
   const paths = new Map()
   const switches = []
+  const exitCodes = []
   let logInstalled = false
+  let appName = desktopProductName ?? (localPlatform ? 'Lody OSS' : 'Lody')
   const app = {
     isPackaged: packaged,
     commandLine: { appendSwitch: (...args) => switches.push(args) },
@@ -39,16 +53,36 @@ function runBootstrap({
     setPath: (name, value) => {
       paths.set(name, value)
     },
-    setName: () => {}
+    setAppLogsPath: (value) => {
+      paths.set('logs', value)
+    },
+    getName: () => appName,
+    setName: (name) => {
+      appName = name
+    },
+    exit: (code) => {
+      exitCodes.push(code)
+    }
   }
   const deps = {
     electron: { app },
     '@lody/shared/node/installation-profile': installationProfileMod,
+    '../../next-test-identity.mjs': nextTestIdentityMod,
     './platform': {
       desktopInstallationProfile: {
-        desktopProductName: localPlatform ? 'Lody OSS' : 'Lody',
-        desktopAppId: localPlatform ? 'dev.loro.lody.oss' : 'ai.lody.desktop',
-        desktopUserDataName
+        releaseChannel,
+        desktopProductName: desktopProductName ?? (localPlatform ? 'Lody OSS' : 'Lody'),
+        desktopAppId: desktopAppId ?? (localPlatform ? 'dev.loro.lody.oss' : 'ai.lody.desktop'),
+        desktopKeychainServiceName:
+          desktopKeychainServiceName ??
+          `${desktopProductName ?? (localPlatform ? 'Lody OSS' : 'Lody')} Safe Storage`,
+        desktopUserDataName,
+        desktopDataDirName,
+        registeredProtocols:
+          registeredProtocols ?? (localPlatform ? ['lody', 'lody-oss'] : ['lody']),
+        disableProtocolRegistration,
+        useCloudDesktopExclusionLock,
+        autoUpdateDisabled
       },
       isLocalPlatform: () => localPlatform
     },
@@ -64,14 +98,15 @@ function runBootstrap({
       resolveProcessMainWindowRuntimePolicy: () => ({ suppressAppActivation: false })
     }
   }
+  const runtimeEnv = { ...env }
   runInNewContext(compiledBootstrap, {
     exports: {},
-    process: { platform: 'win32', argv: [], env },
+    process: { platform, argv: [], env: runtimeEnv, execPath },
     require: (id) => (Object.hasOwn(deps, id) ? deps[id] : require(id)),
     __LODY_NEXT_BUILD__: nextBuild,
     __LODY_NEXT_CLOUD_BUILD__: nextCloudBuild
   })
-  return { paths, switches, logInstalled }
+  return { paths, switches, exitCodes, logInstalled, env: runtimeEnv, appName }
 }
 
 function makeFixture(t) {
@@ -266,4 +301,49 @@ void test('preserves local Next and non-Next bootstrap behavior', (t) => {
     join(f.appData, 'Lody Nightly')
   )
   assert.equal(packagedNightlyIgnoresOverride.logInstalled, true)
+})
+
+void test('next-test bootstrap isolates userData and LODY_DATA_DIR and fails closed on missing or overlapping isolation', (t) => {
+  const f = makeFixture(t)
+  const nextTestProfile = {
+    nextBuild: false,
+    nextCloudBuild: false,
+    localPlatform: false,
+    packaged: false,
+    releaseChannel: 'next-test',
+    desktopProductName: 'Lody Next Test',
+    desktopAppId: 'ai.lody.desktop.next-test',
+    desktopKeychainServiceName: 'Lody Next Test Safe Storage',
+    desktopUserDataName: 'Lody Next Test',
+    desktopDataDirName: 'Lody Next Test Data',
+    registeredProtocols: [],
+    disableProtocolRegistration: true,
+    useCloudDesktopExclusionLock: false,
+    autoUpdateDisabled: true,
+    home: f.home,
+    appData: f.appData
+  }
+
+  const ok = runBootstrap({ ...nextTestProfile, env: {} })
+  assert.equal(ok.paths.get('userData'), join(f.appData, 'Lody Next Test'))
+  assert.equal(ok.paths.get('sessionData'), join(f.appData, 'Lody Next Test'))
+  assert.equal(ok.env.LODY_DATA_DIR, join(f.appData, 'Lody Next Test Data'))
+  assert.equal(ok.env.XDG_STATE_HOME, join(f.appData, 'Lody Next Test Data', 'xdg-state'))
+  assert.equal(ok.logInstalled, true)
+
+  // Polluted LODY_DATA_DIR pointing at ~/.lody must refuse to start (never fall back)
+  assert.throws(
+    () => runBootstrap({ ...nextTestProfile, env: { LODY_DATA_DIR: join(f.home, '.lody') } }),
+    /isolation|Lody Next Test/i
+  )
+
+  // Missing protocol disablement or updater disablement must refuse to start
+  assert.throws(
+    () => runBootstrap({ ...nextTestProfile, disableProtocolRegistration: false, env: {} }),
+    /isolation|protocol/i
+  )
+  assert.throws(
+    () => runBootstrap({ ...nextTestProfile, autoUpdateDisabled: false, env: {} }),
+    /isolation|auto-update/i
+  )
 })

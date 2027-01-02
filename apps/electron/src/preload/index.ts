@@ -75,6 +75,9 @@ if (process.contextIsolated) {
     if (process.argv.includes(DESKTOP_SIGNED_IN_ARGUMENT)) {
       contextBridge.exposeInMainWorld('__LODY_DESKTOP_SIGNED_IN__', true)
     }
+    if (process.argv.includes('--lody-manual-login-callback')) {
+      contextBridge.exposeInMainWorld('__LODY_MANUAL_LOGIN_CALLBACK__', true)
+    }
     contextBridge.exposeInMainWorld('__LODY_WEB_UTILS__', webUtilsBridge)
     if (bootProfiler) contextBridge.exposeInMainWorld('__LODY_E2E_BOOT__', bootProfiler)
     if (clientLossProbe) {

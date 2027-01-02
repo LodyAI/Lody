@@ -2,7 +2,7 @@ import './desktop-bootstrap'
 import { app, dialog } from 'electron'
 import { resolveSelfhost } from './e2e-selfhost'
 import { beginDesktopRunRecord } from './desktop-log'
-import { mainPlatformKind, isLocalPlatform, desktopInstallationProfile } from './platform'
+import { mainPlatformKind, desktopInstallationProfile } from './platform'
 import { extractDeepLinkFromArgv, parseDeepLinkArg } from './deep-link-url'
 import { publishDeepLinkToPrimary, startDeepLinkIpcListener } from './deep-link-ipc'
 import {
@@ -69,7 +69,7 @@ async function start(): Promise<void> {
     const stop = startDeepLinkIpcListener((url) => launches.push({ url }))
     app.once('will-quit', stop)
   }
-  if (!isolatedE2E && !isLocalPlatform()) {
+  if (!isolatedE2E && desktopInstallationProfile.useCloudDesktopExclusionLock) {
     const lease = await acquireDesktopLease(CLOUD_DESKTOP_LOCK, {
       onDeepLink: launchAdmission.accept
     })
@@ -96,7 +96,11 @@ async function start(): Promise<void> {
     }
   }
   let executionHost: DesktopExecutionHost | undefined
-  if (!isolatedE2E && desktopInstallationProfile.releaseChannel === 'nightly') {
+  if (
+    !isolatedE2E &&
+    (desktopInstallationProfile.releaseChannel === 'nightly' ||
+      desktopInstallationProfile.releaseChannel === 'next-test')
+  ) {
     // Reserve atomically, rather than inspecting and then racing the daemon
     // during auth/bootstrap. This lease lasts through Worker restarts/toggles.
     const result = await acquireLocalCliHostLease({

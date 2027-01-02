@@ -96,6 +96,8 @@ import { BrowserCookieImportService } from './services/browser-cookie-import-ser
 import { PublicBrowserService } from './services/public-browser-service'
 import { desktopInstallationProfile, isLocalPlatform } from './platform'
 import { mainPlatformKind } from './platform'
+import { getLodyDataDir } from '@lody/shared/node/installation-profile'
+import { NEXT_TEST_CHANNEL, NEXT_TEST_IDENTITY } from '../../next-test-identity.mjs'
 import { getLocalDaemonRunFilePath, readLocalDaemonRunFile } from '@lody/shared/node/local-ipc'
 import {
   getLocalTerminalSocketPath,
@@ -233,7 +235,8 @@ export function startApplication(
     productName: PRODUCT_NAME,
     desktopFileName: DESKTOP_FILE_NAME,
     iconPath: icon,
-    log: logDeepLinkDebug
+    log: logDeepLinkDebug,
+    disabled: desktopInstallationProfile.disableProtocolRegistration
   })
 
   recordE2EBootDiagnostic('waiting-for-app-ready')
@@ -299,6 +302,7 @@ export function startApplication(
       selfhost?.VITE_SITE_URL ? { siteOrigin: selfhost.VITE_SITE_URL } : undefined
     )
     if (
+      desktopInstallationProfile.manualLoginCallbackEnabled ||
       isSelftestAuthCallbackStdinEnabled({
         isPackaged: app.isPackaged,
         localPlatform: isLocalPlatform(),
@@ -306,10 +310,12 @@ export function startApplication(
       })
     ) {
       selftestAuthCallbackStdin = attachSelftestAuthCallbackStdin({
-        protocols: [
-          getDesktopCallbackProtocol(desktopInstallationProfile),
-          desktopInstallationProfile.desktopProtocol
-        ],
+        protocols: desktopInstallationProfile.manualLoginCallbackEnabled
+          ? NEXT_TEST_IDENTITY.manualLoginCallbackProtocols
+          : [
+              getDesktopCallbackProtocol(desktopInstallationProfile),
+              desktopInstallationProfile.desktopProtocol
+            ],
         getPhase: () => authService.login.getState().phase,
         complete: (token) => authService.login.complete(token),
         focusWindow: () => {
@@ -356,7 +362,8 @@ export function startApplication(
     const appUpdaterService = new AppUpdaterService({
       enabled: shouldConstructUpdaterEnabled({
         localPlatform: isLocalPlatform(),
-        forceEnable: process.env.LODY_ELECTRON_ENABLE_UPDATER === '1'
+        forceEnable: process.env.LODY_ELECTRON_ENABLE_UPDATER === '1',
+        autoUpdateDisabled: desktopInstallationProfile.autoUpdateDisabled
       })
     })
     const trustedAuthUrl =
@@ -364,6 +371,7 @@ export function startApplication(
     const trustedAuthSiteUrl =
       selfhost?.VITE_CONVEX_SITE_URL ?? import.meta.env.VITE_CONVEX_SITE_URL ?? trustedAuthUrl
     const trustedServerUrl = selfhost?.VITE_SERVER_URL ?? import.meta.env.VITE_SERVER_URL
+    const isNextTestChannel = desktopInstallationProfile.releaseChannel === NEXT_TEST_CHANNEL
     const appServerRuntime = new AppServerRuntime({
       authService,
       selfhostOrigin: selfhost?.VITE_CONVEX_DEPLOY_URL,
@@ -379,6 +387,12 @@ export function startApplication(
       resolveUserProcessEnv,
       spawnEnvOverrides: {
         LODY_PLATFORM: mainPlatformKind,
+        ...(isNextTestChannel
+          ? {
+              LODY_DATA_DIR: getLodyDataDir(mainPlatformKind),
+              ...(process.env.XDG_STATE_HOME ? { XDG_STATE_HOME: process.env.XDG_STATE_HOME } : {})
+            }
+          : {}),
         // The desktop already holds this installation's Host lease; the engine runs under it.
         ...(executionHost
           ? {

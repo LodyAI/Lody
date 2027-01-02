@@ -3,6 +3,9 @@ import { fileURLToPath } from 'node:url'
 import { resolvePnpmRunner } from '../../cli/pnpm-runner.mjs'
 const [environment, ...args] = process.argv.slice(2)
 if (!['production', 'staging'].includes(environment)) throw new Error('Invalid cloud environment')
+if (process.env.LODY_RELEASE_CHANNEL === 'next-test') {
+  throw new Error('Lody Next Test is local-only and cannot be built through cloud-release.mjs')
+}
 if (process.env.LODY_ENV && process.env.LODY_ENV !== environment)
   throw new Error('Conflicting cloud environment')
 const runner = resolvePnpmRunner()
