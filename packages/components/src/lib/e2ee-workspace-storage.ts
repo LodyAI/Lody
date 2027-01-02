@@ -379,6 +379,24 @@ export function hasPendingE2eeCreationForSlug(
   }
 }
 
+/** The saved creation of this slug that may continue by itself. An archived one waits for
+ * the user, and an unreadable one is left to the creation page. */
+export function findSavedE2eeCreation(
+  storage: Storage,
+  accountId: string,
+  slug: string
+): PendingE2eeWorkspace | null {
+  try {
+    return (
+      listPendingE2eeWorkspacesByArchive(storage, accountId).active.find(
+        (pending) => pending.slug === slug
+      ) ?? null
+    );
+  } catch {
+    return null;
+  }
+}
+
 /** A previous authenticated response may reopen an immutable mode offline.
  * Unlike workspace-info caches, this evidence is scoped to account, ID and slug.
  */

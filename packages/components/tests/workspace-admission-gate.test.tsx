@@ -49,6 +49,7 @@ import {
   readWorkspaceModeEvidence,
   recoverE2eeWorkspaceIdentity,
   retainWorkspaceModeProof,
+  savePendingE2eeWorkspace,
 } from '../src/lib/e2ee-workspace-storage';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
 
@@ -97,9 +98,20 @@ describe('WorkspaceAdmissionGate', () => {
     container.remove();
   });
 
-  it.each([false, true])(
-    'routes encrypted admission to control only without a paired runtime (paired=%s)',
-    async (paired) => {
+  it.each([
+    { paired: false, saved: false, path: '/workspace/e2ee/encrypted', shows: 'Pair this desktop' },
+    { paired: false, saved: true, path: '/workspace/create', shows: 'Unfinished workspaces' },
+    { paired: true, saved: false, path: '/alpha/chat', shows: 'encrypted chat' },
+  ])(
+    'routes encrypted admission by runtime and saved creation (paired=$paired, saved=$saved)',
+    async ({ paired, saved, path, shows }) => {
+      if (saved)
+        savePendingE2eeWorkspace(localStorage, {
+          accountId: 'account',
+          requestId: 'request-1',
+          name: 'Alpha',
+          slug: 'alpha',
+        });
       Object.assign(platform.e2eeWorkspaces!, { runtime: native() });
       const mode = {
         accountId: 'account',
@@ -141,6 +153,11 @@ describe('WorkspaceAdmissionGate', () => {
             path: '/workspace/e2ee/$workspaceId',
             component: () => <div>Pair this desktop</div>,
           }),
+          createRoute({
+            getParentRoute: () => rootRoute,
+            path: '/workspace/create',
+            component: () => <div>Unfinished workspaces</div>,
+          }),
         ]),
       });
       await act(async () => {
@@ -153,10 +170,8 @@ describe('WorkspaceAdmissionGate', () => {
           </PlatformContext.Provider>
         );
       });
-      expect(router.state.location.pathname).toBe(
-        paired ? '/alpha/chat' : '/workspace/e2ee/encrypted'
-      );
-      expect(text()).toContain(paired ? 'encrypted chat' : 'Pair this desktop');
+      expect(router.state.location.pathname).toBe(path);
+      expect(text()).toContain(shows);
     }
   );
 

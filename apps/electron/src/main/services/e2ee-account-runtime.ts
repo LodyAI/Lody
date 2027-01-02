@@ -1,6 +1,6 @@
 import { withE2eeTestClock } from '@lody/shared/node/e2ee-clock'
 import { z } from 'zod'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { readFileSync, existsSync } from 'node:fs'
 import { rename, lstat, writeFile } from 'node:fs/promises'
@@ -301,22 +301,23 @@ export const desktopE2eeHasWorkspaceIdentity = async (accountId: string, workspa
   if (isAppServerE2eeCustodyActive()) return false
   if (!existsSync(identityDirectory(accountId, workspaceId))) return false
   return withDesktopE2eeAccount(
-    (owner) =>
-      owner.bootstrap.creationFor(workspaceId).pipe(
-        Effect.as(true),
-        Effect.catch((error) =>
-          error !== null &&
-          typeof error === 'object' &&
-          'code' in error &&
-          error.code === 'missing-binding'
-            ? Effect.succeed(false)
-            : Effect.fail(error)
-        )
-      ),
+    (owner) => completedIdentity(owner.bootstrap, workspaceId),
     workspaceId,
     false
   )
 }
+const completedIdentity = (bootstrap: Account['bootstrap'], workspaceId: string) =>
+  bootstrap.creationFor(workspaceId).pipe(
+    Effect.as(true),
+    Effect.catch((error) =>
+      error !== null &&
+      typeof error === 'object' &&
+      'code' in error &&
+      error.code === 'missing-binding'
+        ? Effect.succeed(false)
+        : Effect.fail(error)
+    )
+  )
 /** Account-scoped recovery-vault journal (pins and intents only, never secrets). */
 export const desktopE2eeRecoveryJournalPath = (accountId: string) =>
   join(accountDirectory(accountId), 'recovery-vault.sqlite')
@@ -345,8 +346,11 @@ function identityDirectory(accountId: string, location?: IdentityLocation) {
       )
         throw accountFailure('corrupt')
       const target = join(root, 'identities', receipt.workspaceId)
-      if (!existsSync(target) && !existsSync(pending)) throw accountFailure('identity-lost')
-      return existsSync(target) ? target : pending
+      // The keys move in one rename: while they are still pending, a target directory can
+      // only hold an unfinished join.
+      if (existsSync(pending)) return pending
+      if (!existsSync(target)) throw accountFailure('identity-lost')
+      return target
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     }
@@ -1125,8 +1129,22 @@ export function cleanupRemovedDesktopWorkspace(input: {
   })
 }
 
+/** Whether the closed directory holds a created or joined identity. An unfinished join
+ * does not count; an identity that cannot be read fails. */
+const holdsIdentity = Effect.fnUntraced(function* (
+  directory: string,
+  accountId: string,
+  workspaceId: string
+) {
+  const custody = yield* makeElectronE2eeCustody(join(directory, 'custody'))
+  const bootstrap = yield* makeDesktopE2eeBootstrap({ directory, accountId, custody })
+  return yield* completedIdentity(bootstrap, workspaceId)
+}, Effect.scoped)
+
 /** Move a complete pending creation to its workspace after durable server
- * publication. No key rewrap/copy or shared account custody is involved. */
+ * publication. No key rewrap/copy or shared account custody is involved.
+ * When the reply was lost, the workspace may have been opened for joining meanwhile:
+ * that unfinished join is archived, or the creator could never open the workspace. */
 export async function recordDesktopE2eeCreated(input: {
   workspaceId: string
   genesisHash: string
@@ -1136,23 +1154,18 @@ export async function recordDesktopE2eeCreated(input: {
   const accountId = getIpcServiceDeps().authService.getCachedSessionIdentity().userId
   if (!accountId) throw accountFailure('account_unavailable')
   const target = identityDirectory(accountId, input.workspaceId)
-  const exists = await lstat(target).then(
-    () => true,
-    (error) => {
-      if (error.code === 'ENOENT') return false
-      throw error
-    }
-  )
-  if (!exists && !input.requestId) throw accountFailure('missing-binding')
-  if (!exists && input.requestId) {
+  const source = input.requestId
+    ? join(
+        accountDirectory(accountId),
+        'pending',
+        createHash('sha256').update(input.requestId).digest('hex')
+      )
+    : null
+  if (!source && !existsSync(target)) throw accountFailure('missing-binding')
+  if (source && input.requestId && (!existsSync(target) || existsSync(source))) {
     await withDesktopE2eeAccount((owner) => owner.bootstrap.recordCreated(input), {
       requestId: input.requestId
     })
-    const source = join(
-      accountDirectory(accountId),
-      'pending',
-      createHash('sha256').update(input.requestId).digest('hex')
-    )
     await Effect.runPromise(
       Effect.uninterruptible(
         accountTurn(
@@ -1162,10 +1175,19 @@ export async function recordDesktopE2eeCreated(input: {
               Effect.gen(function* () {
                 if (getIpcServiceDeps().authService.getCachedSessionIdentity().userId !== accountId)
                   return yield* Effect.fail(accountFailure('account_unavailable'))
-                const owner = owners.get(source)
-                if (owner) yield* closeOwner(owner)
+                // Another call moved it first: its workspace may already be open.
+                if (!existsSync(source)) return undefined
+                for (const directory of [source, target]) {
+                  const owner = owners.get(directory)
+                  if (owner) yield* closeOwner(owner)
+                }
                 yield* leaseE2eeIdentity(source, true)
                 yield* leaseE2eeIdentity(target, true)
+                if (existsSync(target)) {
+                  // Never replace an identity; recording the creation below reports it.
+                  if (yield* holdsIdentity(target, accountId, input.workspaceId)) return undefined
+                  yield* archiveE2eeIdentity(target, Date.now(), randomUUID())
+                }
                 yield* Effect.tryPromise({
                   try: async () => {
                     const receipt = `${source}.workspace.json`

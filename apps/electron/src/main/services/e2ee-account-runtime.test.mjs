@@ -1736,6 +1736,81 @@ void test('a checkpoint-joined approver cancels another recipient without retiri
   )
 })
 
+void test('a creation whose reply was lost finishes after its workspace was opened for joining', async (t) => {
+  const { api } = await nativeAccountFixture(t)
+  const create = async (workspaceId) => {
+    const intent = {
+      accountId: 'acc1',
+      requestId: `synthetic-${workspaceId}-request`,
+      name: workspaceId,
+      slug: workspaceId
+    }
+    const staged = await api.prepareDesktopE2eeCreation(intent)
+    const created = {
+      workspaceId,
+      genesisHash: staged.genesisHashHex,
+      requestId: intent.requestId
+    }
+    return { intent, staged, created, finish: () => api.recordDesktopE2eeCreated(created) }
+  }
+  const openForJoining = ({ staged }, workspaceId) =>
+    api.withDesktopE2eeAccount(
+      (owner) =>
+        owner.bootstrap
+          .preparePersonalJoin({
+            version: 1,
+            workspaceId,
+            genesisHash: staged.genesisHashHex,
+            genesisRecordHex: staged.genesisRecordHex,
+            endorser: 'ab'.repeat(32),
+            membershipId: 'cd'.repeat(16),
+            pairingSessionId: 'ef'.repeat(16)
+          })
+          .pipe(Effect.as(owner.directory)),
+      workspaceId
+    )
+  const genesisOf = (workspaceId) =>
+    api.withDesktopE2eeAccount(
+      (owner) => owner.bootstrap.creationFor(workspaceId).pipe(Effect.map((c) => c.genesisHash)),
+      workspaceId
+    )
+
+  const lost = await create('lost')
+  const directory = await openForJoining(lost, 'lost')
+  await lost.finish()
+  assert.equal(await genesisOf('lost'), lost.staged.genesisHashHex)
+  assert.deepEqual(await api.prepareDesktopE2eeCreation(lost.intent), lost.staged)
+  const kept = (await readdir(join(directory, '..'))).filter((name) =>
+    name.startsWith('lost.archive-')
+  )
+  assert.equal(kept.filter((name) => !name.endsWith('.sqlite')).length, 1)
+  await lost.finish()
+
+  // Interrupted between the receipt and the move, then opened for joining again.
+  const halfway = await create('halfway')
+  await api.withDesktopE2eeAccount((owner) => owner.bootstrap.recordCreated(halfway.created), {
+    requestId: halfway.intent.requestId
+  })
+  const pending = await api.withDesktopE2eeAccount((owner) => Effect.succeed(owner.directory), {
+    requestId: halfway.intent.requestId
+  })
+  await writeFile(
+    `${pending}.workspace.json`,
+    JSON.stringify({ workspaceId: 'halfway', genesisHash: halfway.staged.genesisHashHex }),
+    { mode: 0o600 }
+  )
+  await openForJoining(halfway, 'halfway')
+  assert.deepEqual(await api.prepareDesktopE2eeCreation(halfway.intent), halfway.staged)
+  await halfway.finish()
+  assert.equal(await genesisOf('halfway'), halfway.staged.genesisHashHex)
+
+  // A completed identity is never set aside for a pending creation.
+  const existing = await createAccountWorkspace(api, 'occupied')
+  const other = await create('occupied')
+  await assert.rejects(other.finish(), /e2ee_conflict/)
+  assert.equal(await genesisOf('occupied'), existing.creation.genesisHashHex)
+})
+
 void test('isolated desktop workspace reset archives real custody and journals, retains sibling availability and requires fresh joining', async (t) => {
   const { api, setLocked } = await nativeAccountFixture(t)
   const create = (workspaceId) => createAccountWorkspace(api, workspaceId)

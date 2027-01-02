@@ -34,6 +34,7 @@ import {
 import {
   E2eeLocalEvidenceConflictError,
   E2eeLocalEvidenceCorruptError,
+  findSavedE2eeCreation,
   hasPendingE2eeCreationForSlug,
   readWorkspaceModeEvidence,
   readWorkspaceModeProof,
@@ -443,6 +444,11 @@ export function WorkspaceAdmissionGate({
           }
         />
       );
+    const storage = safeStorage();
+    // This device created it but could not finish yet. No other device can approve it; the
+    // create page lists the saved request with Continue.
+    if (storage && mode.accountId && findSavedE2eeCreation(storage, mode.accountId, workspaceName))
+      return <BootNavigate to="/workspace/create" search={{ allowExisting: true }} replace />;
     return (
       <BootNavigate
         to="/workspace/e2ee/$workspaceId"

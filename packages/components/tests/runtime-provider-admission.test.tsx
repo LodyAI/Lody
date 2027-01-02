@@ -212,6 +212,7 @@ import { createWorkspaceRuntime } from '../src/providers/create-workspace-runtim
 import { currentWorkspaceSlugAtom, currentWorkspaceIdAtom, userAtom } from '../src/atoms';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
 import {
+  findSavedE2eeCreation,
   readWorkspaceModeEvidence,
   readWorkspaceModeProof,
   repairUnreadableE2eeCaches,
@@ -1049,6 +1050,70 @@ describe('RuntimeProvider warm workspace preparation', () => {
     });
     expect(store.get(runtimeAtom)).toBeNull();
   });
+
+  it.each(['recorded', 'offline'] as const)(
+    'opens a workspace whose creation reply was lost by finishing the saved request (%s)',
+    async (outcome) => {
+      ordinaryCloud();
+      listEncrypted();
+      const saved = {
+        accountId: 'local:user',
+        requestId: 'request-1',
+        name: 'Local',
+        slug: 'local',
+      };
+      savePendingE2eeWorkspace(localStorage, saved);
+      const genesisHash = '11'.repeat(32);
+      const descriptor = {
+        workspaceId: 'local:workspace',
+        contentMode: 'e2ee',
+        contentModeVersion: 1,
+        genesisHash,
+        signingPublicKey: '22'.repeat(32),
+        cryptoOrgId: genesisHash,
+        activation: 'control-only',
+      } as const;
+      const status = {
+        workspaceId: 'local:workspace',
+        genesisHash,
+        signingPublicKey: '22'.repeat(32),
+        epoch: 0,
+        hasCurrentKey: true,
+        rotationRequired: false,
+      };
+      // The host holds no identity for the workspace until the creation is recorded.
+      let recorded = false;
+      const host = async () => {
+        if (!recorded) throw new Error('e2ee_missing-binding');
+        return status;
+      };
+      Object.assign(environment.e2eeWorkspaces!, {
+        describe: async () => descriptor,
+        prepareCreation: async (intent: typeof saved) => ({
+          ...intent,
+          genesisRecordHex: 'aa',
+          genesisHashHex: genesisHash,
+          deviceCredentialHash: 'bb',
+        }),
+        create: async () => {
+          if (outcome === 'offline') throw new Error('Network offline');
+          recorded = true;
+          return { ...descriptor, name: saved.name, slug: saved.slug };
+        },
+        runtime: { open: host, status: host, refresh: host, close: async () => {} },
+      });
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      await render();
+      if (outcome === 'recorded') {
+        await vi.waitFor(() => expect(store.get(runtimeAtom)).toBe(prepared));
+        expect(findSavedE2eeCreation(localStorage, 'local:user', 'local')).toBeNull();
+      } else {
+        await vi.waitFor(() => expect(store.get(runtimeInitializingAtom)).toBe(false));
+        expect(store.get(runtimeAtom)).toBeNull();
+        expect(findSavedE2eeCreation(localStorage, 'local:user', 'local')).toMatchObject(saved);
+      }
+    }
+  );
 
   it('waits for the same account to authenticate, then preserves the runtime through auth refresh', async () => {
     ordinaryCloud();

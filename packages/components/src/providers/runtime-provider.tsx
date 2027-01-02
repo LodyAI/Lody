@@ -113,6 +113,7 @@ import { isListedEncryptedWorkspace } from '@/components/e2ee/encrypted-workspac
 import {
   E2eeLocalEvidenceCorruptError,
   E2eeLocalEvidenceConflictError,
+  findSavedE2eeCreation,
   hasEncryptedEvidenceForAnyAccount,
   hasPendingE2eeCreationForSlug,
   isWorkspaceModeStorageKey,
@@ -121,10 +122,12 @@ import {
   retainWorkspaceModeProof,
   type WorkspaceModeEvidence,
 } from '@/lib/e2ee-workspace-storage';
+import { createPreparedE2eeWorkspace } from '@/lib/create-e2ee-workspace';
 import {
   assertNoRetainedEncryptedIdentity,
   describeAuthenticatedWorkspace,
   type HostIdentityStall,
+  isMissingHostIdentity,
   waitForWorkspaceContentAdmission,
   isWorkspaceModeRejection,
   WORKSPACE_MODE_ADMISSION_TIMEOUT_MS,
@@ -1418,23 +1421,47 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
               if (disposed || retired) return;
             }
             nativeResource = targetNative;
-            const requestedReader =
-              native.readerLeases === 'preallocated-v1' ? crypto.randomUUID() : undefined;
-            if (requestedReader) {
-              nativeLease = effectiveWorkspaceId;
-              nativeReaderOwner = requestedReader;
-              nativeLeasePreallocated = true;
-            }
+            let requestedReader: string | undefined;
+            const openNative = () => {
+              requestedReader =
+                native.readerLeases === 'preallocated-v1' ? crypto.randomUUID() : undefined;
+              if (requestedReader) {
+                nativeLease = effectiveWorkspaceId;
+                nativeReaderOwner = requestedReader;
+                nativeLeasePreallocated = true;
+              }
+              return native.open(effectiveWorkspaceId, undefined, accountId!, requestedReader);
+            };
+            // Read before opening: another page may finish and clear it meanwhile.
+            const savedCreation = findSavedE2eeCreation(localStorage, accountId!, workspaceSlug);
             runtimeModulePromise = import('./create-workspace-runtime');
             // Observe an early rejection while opening the workspace. Only
             // consuming the module below makes it a required import.
             void runtimeModulePromise.catch(() => {});
-            const status = await native.open(
-              effectiveWorkspaceId,
-              undefined,
-              accountId!,
-              requestedReader
-            );
+            const status = await openNative().catch(async (openError: unknown) => {
+              if (!savedCreation || !isMissingHostIdentity(openError)) throw openError;
+              // This device created the workspace but never got the reply, so its keys still
+              // wait under the request. No other device could approve it: finish the request.
+              try {
+                await describeAuthenticatedWorkspace({
+                  session: platform.identity.session,
+                  workspaces: platform.e2eeWorkspaces!,
+                  accountId: accountId!,
+                  workspaceId: effectiveWorkspaceId,
+                  signal: initializationAbort.signal,
+                });
+                await createPreparedE2eeWorkspace(
+                  platform.e2eeWorkspaces!,
+                  localStorage,
+                  savedCreation
+                );
+              } catch (error) {
+                logRuntimeOperationError('finish saved encrypted creation', error);
+                throw openError;
+              }
+              initializationAbort.signal.throwIfAborted();
+              return openNative();
+            });
             nativeLease = effectiveWorkspaceId;
             if (requestedReader && status.readerOwner !== requestedReader)
               throw new Error('e2ee_reader_owner_mismatch');
