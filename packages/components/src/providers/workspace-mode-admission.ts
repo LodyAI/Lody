@@ -89,7 +89,7 @@ export const HOST_IDENTITY_READ_TIMEOUT_MS = 5_000;
 export const HOST_IDENTITY_STALL_MS = 15_000;
 
 /** The host has no identity record at all for this account and workspace. */
-function isMissingHostIdentity(error: unknown): boolean {
+export function isMissingHostIdentity(error: unknown): boolean {
   if (personalHostFailureCode(error) === 'approval-required') return true;
   return error instanceof Error && /\be2ee_missing-binding\b/.test(error.message);
 }
