@@ -30,6 +30,7 @@ export const getModeIcon = (modeId: string | null): ReactNode => {
   switch (modeId ? normalizePermissionModeId(modeId) : modeId) {
     case 'plan':
       return <Compass {...glyph} strokeWidth={MODE_ICON_STROKE_WIDTH} aria-hidden="true" />;
+    case 'agent':
     case 'accept-edits':
       return <PenLine {...glyph} strokeWidth={MODE_ICON_STROKE_WIDTH} aria-hidden="true" />;
     case 'dont-ask':
