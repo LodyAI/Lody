@@ -13,6 +13,7 @@ import {
   hasSessionHostOffer,
   sessionInputEvidence,
   SessionQueueOperationSchema,
+  SessionQueueReceiptSchema,
   type MachineMeta,
   type MessageQueueItem,
   type SessionId,
@@ -119,6 +120,113 @@ function accepted(send: PendingSessionSend, r: SessionQueueReceipt) {
   };
 }
 
+function parsePauseReceipt(
+  doc: SessionInputDocument,
+  inputId: string,
+  operationId: string
+): SessionQueueReceipt | undefined {
+  const parsed = SessionQueueReceiptSchema.safeParse(
+    doc.getMap('inputQueueReceipts').get(operationId)
+  );
+  if (!parsed.success) return undefined;
+  const receipt = parsed.data;
+  if (
+    receipt.operationId !== operationId ||
+    receipt.action !== 'pause' ||
+    receipt.state !== 'accepted' ||
+    receipt.inputId !== inputId ||
+    !receipt.sourceRevisionId ||
+    !receipt.revisionId
+  )
+    return undefined;
+  return receipt;
+}
+
+/**
+ * Follow durable host `pause` receipts forward from an enqueue revision so
+ * Stop rewriting `row.revision_id` keeps recognizing the same input.
+ */
+export function followQueueRevisions(
+  doc: SessionInputDocument,
+  inputId: string,
+  startRevision: string
+): { revisions: Set<string>; paused: boolean; removed: boolean } {
+  const revisions = new Set<string>([startRevision]);
+  let current = startRevision;
+  for (;;) {
+    const next = parsePauseReceipt(doc, inputId, 'pause:' + current);
+    if (!next || next.sourceRevisionId !== current || revisions.has(next.revisionId!)) break;
+    current = next.revisionId!;
+    revisions.add(current);
+  }
+  const headOp = doc.getMap('inputQueueHeads').get(inputId);
+  let removed = false;
+  if (typeof headOp === 'string') {
+    const parsed = SessionQueueReceiptSchema.safeParse(
+      doc.getMap('inputQueueReceipts').get(headOp)
+    );
+    if (
+      parsed.success &&
+      parsed.data.operationId === headOp &&
+      parsed.data.action === 'remove' &&
+      parsed.data.state === 'accepted' &&
+      parsed.data.inputId === inputId &&
+      parsed.data.revisionId &&
+      revisions.has(parsed.data.revisionId)
+    ) {
+      removed = true;
+    }
+  }
+  return { revisions, paused: revisions.size > 1, removed };
+}
+
+/**
+ * Primitive snapshot key of causally linked pre-pause `sourceRevisionId`s for
+ * live queue rows, so hooks avoid re-rendering on unrelated doc updates.
+ */
+export function pauseRevisionAliasesKey(
+  items: readonly MessageQueueItem[],
+  doc: SessionInputDocument
+): string {
+  const pairs: string[] = [];
+  for (const [alias, item] of indexQueuedTurnIds(items, doc)) {
+    if (alias !== item.$cid && alias !== item.userTurnId) pairs.push(`${alias}=${item.$cid}`);
+  }
+  return pairs.join('\n');
+}
+
+/**
+ * Index live queue rows by `$cid`, `userTurnId`, and any causally linked
+ * pre-pause `sourceRevisionId`s so pending rows hide after Stop pauses them.
+ */
+export function indexQueuedTurnIds(
+  items: readonly MessageQueueItem[],
+  doc?: SessionInputDocument
+): Map<string, MessageQueueItem> {
+  const rows = new Map<string, MessageQueueItem>();
+  for (const item of items) {
+    rows.set(item.$cid, item);
+    if (item.userTurnId) rows.set(item.userTurnId, item);
+    if (!doc || !item.paused || !item.userTurnId || !isSessionQueueRevision(item.$cid)) continue;
+    const headOp = doc.getMap('inputQueueHeads').get(item.userTurnId);
+    if (typeof headOp !== 'string') continue;
+    const visited = new Set<string>([item.$cid]);
+    let current = item.$cid;
+    let op = headOp;
+    for (;;) {
+      const receipt = parsePauseReceipt(doc, item.userTurnId, op);
+      if (!receipt || receipt.revisionId !== current || visited.has(receipt.sourceRevisionId!))
+        break;
+      const prior = receipt.sourceRevisionId!;
+      visited.add(prior);
+      rows.set(prior, item);
+      current = prior;
+      op = 'pause:' + current;
+    }
+  }
+  return rows;
+}
+
 /** After acknowledgement a local body stays until this exact version can take its place. */
 export function ownerInputVisible(send: PendingSessionSend, store: SessionDocStore): boolean {
   if (!send.owner && send.queueReplace && store.historyBackend === send.historyBackend) {
@@ -159,11 +267,16 @@ export function ownerInputVisible(send: PendingSessionSend, store: SessionDocSto
   const proof = storedReceipt(doc, send.workspaceId, backend, op);
   const revision = proof?.revisionId;
   if (!revision || proof?.inputId !== send.entry.id || proof.state === 'rejected') return false;
+  const chain =
+    op.command.action === 'enqueue'
+      ? followQueueRevisions(doc, proof.inputId, revision)
+      : { revisions: new Set([revision]), paused: false, removed: false };
+  if (chain.removed) return true;
   if (
     op.command.action !== 'dispatch' &&
     sessionHostQueue(doc).some(
       (row) =>
-        row.$cid === revision &&
+        chain.revisions.has(row.$cid) &&
         row.userTurnId === proof.inputId &&
         row.workspaceId === send.workspaceId &&
         row.sessionId === op.sessionId &&
@@ -172,16 +285,24 @@ export function ownerInputVisible(send: PendingSessionSend, store: SessionDocSto
     )
   )
     return true;
-  const index = store.history.indexOf(proof.inputId);
-  const turn = index < 0 ? undefined : store.history.turn(index);
-  return (
-    !!turn &&
-    turn.role === 'user' &&
-    turn.userId === op.userId &&
-    turn.id === proof.inputId &&
-    turn.queueRevisionId === revision &&
-    !!sessionInputEvidence(doc, turn.id, revision)
-  );
+  const destinationIds = chain.paused
+    ? [queueDestinationId(proof.inputId, true), proof.inputId]
+    : [proof.inputId];
+  for (const id of destinationIds) {
+    const index = store.history.indexOf(id);
+    const turn = index < 0 ? undefined : store.history.turn(index);
+    if (
+      turn &&
+      turn.role === 'user' &&
+      turn.userId === op.userId &&
+      turn.id === id &&
+      typeof turn.queueRevisionId === 'string' &&
+      chain.revisions.has(turn.queueRevisionId) &&
+      sessionInputEvidence(doc, turn.id, turn.queueRevisionId)
+    )
+      return true;
+  }
+  return false;
 }
 
 export function prepareOwnerInput<T extends Draft>(send: T): T {

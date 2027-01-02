@@ -4,6 +4,11 @@ import { useTranslation } from 'react-i18next';
 import type { MessageQueueItem, SessionId } from '@lody/shared';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import type { PendingSessionSend } from '@/lib/session-pending-sends';
+import {
+  indexQueuedTurnIds,
+  pauseRevisionAliasesKey,
+  sessionInputDocument,
+} from '@/lib/session-queue-owner';
 import { selectPendingQueueEdits, selectPendingQueueSends } from '@/lib/session-send-status';
 import { toast } from '@/lib/toast';
 
@@ -11,15 +16,20 @@ const EMPTY: readonly PendingSessionSend[] = [];
 const emptySnapshot = () => EMPTY;
 const emptySubscribe = () => () => {};
 
-function useQueuedTurnIds(items: readonly MessageQueueItem[]) {
+function useQueuedTurnIds(sessionId: SessionId, items: readonly MessageQueueItem[]) {
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const store = runtime?.peekSessionStore?.(sessionId);
+  // Subscribe to a primitive string key so token-rate store updates never re-render the sheet.
+  const aliasKey = useSyncExternalStore(
+    store?.subscribe ?? emptySubscribe,
+    () => (store ? pauseRevisionAliasesKey(items, sessionInputDocument(store.getState())) : ''),
+    () => ''
+  );
   return useMemo(() => {
-    const rows = new Map<string, MessageQueueItem>();
-    for (const item of items) {
-      rows.set(item.$cid, item);
-      if (item.userTurnId) rows.set(item.userTurnId, item);
-    }
-    return rows;
-  }, [items]);
+    const doc = store ? sessionInputDocument(store.getState()) : undefined;
+    return indexQueuedTurnIds(items, doc);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- aliasKey tracks relevant pause receipt changes.
+  }, [items, store, aliasKey]);
 }
 
 /**
@@ -36,7 +46,7 @@ export function usePendingQueueRecords(
     pending?.getSnapshot ?? emptySnapshot,
     emptySnapshot
   );
-  const queuedTurnIds = useQueuedTurnIds(items);
+  const queuedTurnIds = useQueuedTurnIds(sessionId, items);
   return useMemo(
     () => selectPendingQueueSends(sends, sessionId, queuedTurnIds),
     [queuedTurnIds, sends, sessionId]
@@ -74,7 +84,7 @@ export function useHasPendingQueueRecords(
   items: readonly MessageQueueItem[]
 ): boolean {
   const pending = useAtomValue(activeWorkspaceRuntimeAtom)?.pendingSends;
-  const queuedTurnIds = useQueuedTurnIds(items);
+  const queuedTurnIds = useQueuedTurnIds(sessionId, items);
   const getSnapshot = useCallback(
     () =>
       pending

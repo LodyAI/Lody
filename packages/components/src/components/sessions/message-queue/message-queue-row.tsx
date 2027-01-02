@@ -398,6 +398,8 @@ export function MessageQueueRow(props: MessageQueueRowProps) {
     <div
       ref={setRowRef}
       data-queue-row=""
+      data-queue-row-id={props.item.$cid}
+      data-queue-input-id={props.item.userTurnId}
       data-message-queue-row=""
       data-queue-row-open={detailsOpen ? '' : undefined}
       data-queue-row-state={
