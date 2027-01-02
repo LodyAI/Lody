@@ -2128,15 +2128,15 @@ describe('createCanonicalNextHistoryReader', () => {
           if (watchCalls === 1) {
             onEvent({
               kind: 'snapshot',
-              revision: 1,
               page: {
+                revision: 1,
                 items: [
                   makeTurnRow('u-msg', 1, 'hello', {
                     role: 'user',
                     truncated: true,
                   }),
                 ],
-                info: { hasOlder: false, hasNewer: false, sync: 'local' },
+                info: defaultInfo({ before: null, after: null, sync: 'local' }),
               },
             });
             return { close() {} };
@@ -2145,16 +2145,20 @@ describe('createCanonicalNextHistoryReader', () => {
         },
         async readHistoryPage() {
           return {
+            revision: 1,
             items: [],
-            info: { hasOlder: false, hasNewer: false, sync: 'local' },
+            info: defaultInfo({ before: null, after: null, sync: 'local' }),
           };
         },
         async readRange() {
           rangeCalls += 1;
           throw new Error('stale cache hint');
         },
-        async readTurnDetail() {
-          return undefined;
+        async readTurnOrder() {
+          return 'unknown';
+        },
+        async readSessionFacts() {
+          return null;
         },
       };
       const reader = createCanonicalNextHistoryReader({
