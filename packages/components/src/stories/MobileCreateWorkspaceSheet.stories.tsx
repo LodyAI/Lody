@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from '@storybook/react';
-import { fn, userEvent, within } from 'storybook/test';
+import { expect, fn, userEvent, waitFor, within } from 'storybook/test';
 import type { ReactNode } from 'react';
 import { Provider as JotaiProvider } from 'jotai';
 import { useHydrateAtoms } from 'jotai/utils';
@@ -30,27 +30,39 @@ const local = createLocalPlatformProvider({
   session: createStaticStore({ status: 'authenticated', user }),
   workspaces: createStaticStore({ status: 'ready', workspaces: [], activeWorkspaceId: null }),
 });
-const cloudApi = {
-  useQuery: (operation) => {
-    if (operation.name === cloudOperations.billing.getWorkspaceCreationAvailability.name)
-      return { canCreateFree: true };
-    if (operation.name === cloudOperations.auth.isWorkspaceSlugAvailable.name)
-      return { available: true };
-    return undefined;
-  },
-  useMutation: () => async () => null,
-  useAction: () => async () => null,
-} as CloudApi;
-const e2eeWorkspaces = {
-  prepareCreation: async () => {
+const cloudApiWith = (slugAvailable: boolean) =>
+  ({
+    useQuery: (operation) => {
+      if (operation.name === cloudOperations.billing.getWorkspaceCreationAvailability.name)
+        return { canCreateFree: true };
+      if (operation.name === cloudOperations.auth.isWorkspaceSlugAvailable.name)
+        return { available: slugAvailable };
+      return undefined;
+    },
+    useMutation: () => async () => null,
+    useAction: () => async () => null,
+  }) as CloudApi;
+const answers = {
+  lost: async () => {
     throw new Error('synthetic lost response');
   },
-} as unknown as PlatformE2eeWorkspaces;
-const platform = {
+  none: () => new Promise<never>(() => {}),
+};
+const platformWith = (slugAvailable: boolean, creation: keyof typeof answers) => ({
   ...local,
-  cloudApi,
-  e2eeWorkspaces,
-  capabilities: createCapabilitySet([...local.capabilities.list(), 'cloudAccount', 'billing']),
+  cloudApi: cloudApiWith(slugAvailable),
+  e2eeWorkspaces: { prepareCreation: answers[creation] } as unknown as PlatformE2eeWorkspaces,
+  capabilities: createCapabilitySet([
+    ...local.capabilities.list(),
+    'cloudAccount',
+    'billing',
+    'multiWorkspace',
+  ]),
+});
+const platforms = {
+  free: platformWith(true, 'lost'),
+  taken: platformWith(false, 'lost'),
+  slow: platformWith(true, 'none'),
 };
 const authClient = {
   useSession: () => ({ data: null, isPending: false, error: null, refetch: async () => ({}) }),
@@ -72,25 +84,31 @@ const signedOutSession = {
   refetch: async () => undefined,
 };
 
-function Hydrate({ children }: { children: ReactNode }) {
+function Hydrate({ encryption, children }: { encryption: boolean; children: ReactNode }) {
   useHydrateAtoms([
     [userAtom, user],
     [developerModeEnabledAtom, true],
-    [e2eeWorkspaceCreationEnabledAtom, true],
+    [e2eeWorkspaceCreationEnabledAtom, encryption],
   ] as never);
   return <>{children}</>;
 }
 
-function Sheet() {
+function Sheet({
+  service = 'free',
+  encryption = true,
+}: {
+  service?: keyof typeof platforms;
+  encryption?: boolean;
+}) {
   return (
     <JotaiProvider>
-      <PlatformContext.Provider value={platform}>
+      <PlatformContext.Provider value={platforms[service]}>
         <AuthProvider authClient={authClient}>
           <StableSessionContext.Provider value={signedOutSession}>
             <AuthenticatedConvexContext.Provider
               value={{ isAuthenticated: true, isLoading: false } as never}
             >
-              <Hydrate>
+              <Hydrate encryption={encryption}>
                 <MobileCreateWorkspaceSheet open onOpenChange={fn()} onCreated={fn()} />
               </Hydrate>
             </AuthenticatedConvexContext.Provider>
@@ -125,3 +143,46 @@ export const EncryptedSelected: Story = {
     await userEvent.click(await body.findByTestId('mobile-create-workspace-encrypted'));
   },
 };
+
+const typeName = async () => {
+  const body = within(document.body);
+  const name = await waitFor(() => {
+    const field = document.querySelector<HTMLInputElement>('#mobile-create-workspace-name');
+    if (!field) throw new Error('The name field is not shown yet');
+    return field;
+  });
+  await userEvent.type(name, 'Lody Design');
+  return body;
+};
+
+/** A name typed: the handle that follows from it is free. */
+export const ReadyToCreate: Story = { play: async () => void (await typeName()) };
+
+/** The handle is taken, which is said under its field. */
+export const HandleTaken: Story = {
+  args: { service: 'taken' },
+  play: async () => {
+    const body = await typeName();
+    await body.findByText(/./, { selector: '#mobile-create-workspace-slug-error' });
+  },
+};
+
+/** The same without the encryption choice, as most people see it: the error is the last line. */
+export const HandleTakenPlain: Story = {
+  ...HandleTaken,
+  args: { service: 'taken', encryption: false },
+};
+
+const createEncrypted = async () => {
+  const body = await typeName();
+  await userEvent.click(body.getByTestId('mobile-create-workspace-encrypted'));
+  const create = body.getByRole('button', { name: /^Create$|^创建$/ });
+  await waitFor(() => expect(create).toBeEnabled());
+  await userEvent.click(create);
+};
+
+/** The service has not answered yet. */
+export const Creating: Story = { args: { service: 'slow' }, play: createEncrypted };
+
+/** The answer was lost: the reason is above the button, and the request is kept. */
+export const CreationFailed: Story = { play: createEncrypted };
