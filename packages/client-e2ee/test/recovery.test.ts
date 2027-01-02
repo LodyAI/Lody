@@ -620,6 +620,7 @@ function replacementFixture(options?: { readonly passkey?: E2eePasskeyPort }) {
   const indexByVault = new Map<string, RecoveryVaultCiphertextDto | null>();
   let currentVault: string | null = null;
   let replacingVault: string | null = null;
+  let indexOffline = false;
   const vaultEntries = (id: string) => {
     let map = entriesByVault.get(id);
     if (!map) {
@@ -675,6 +676,7 @@ function replacementFixture(options?: { readonly passkey?: E2eePasskeyPort }) {
       } else if (path === 'e2eeRecoveryVault:readIndex') {
         value = indexByVault.get(String(args.vaultId)) ?? null;
       } else if (path === 'e2eeRecoveryVault:compareAndSwapIndex') {
+        if (indexOffline) throw new TypeError('Failed to fetch');
         indexByVault.set(String(args.vaultId), args.next);
         value = { outcome: 'Committed' };
       } else if (path === 'e2eeRecoveryVault:deleteUnreferenced') {
@@ -693,6 +695,9 @@ function replacementFixture(options?: { readonly passkey?: E2eePasskeyPort }) {
     setState: (next: { current: string | null; replacing: string | null }) => {
       currentVault = next.current;
       replacingVault = next.replacing;
+    },
+    setIndexOffline: (offline: boolean) => {
+      indexOffline = offline;
     },
     entriesByVault,
     indexByVault,
@@ -872,6 +877,49 @@ it('one-step replaces vaults across file->password->passkey->file and resumes mi
 
   file1.fill(0);
   file2.fill(0);
+  engine.dispose();
+}, 60_000);
+
+it('replaces a password vault whose creation lost the connection before its index', async () => {
+  const f = replacementFixture();
+  await seedReadyPin('abc', 'w1');
+  const engine = makeRecoveryWorkspaces({
+    platform: 'web',
+    accountId: 'abc',
+    sessionId: 'login',
+    currentSession: () => ({ accountId: 'abc', sessionId: 'login' }),
+    enabled: () => true,
+    client: f.client,
+    commands: {
+      restore: async () => {
+        throw new Error('unused');
+      },
+      setup: async () => ({ outcome: 'Committed', recoverable: true }),
+      revokeOtherRecoveryDevices: async () => ({ outcome: 'Committed' }),
+      ledgerDevices: async () => [],
+      abandonRecovery: async () => ({ outcome: 'Committed' }),
+    },
+  });
+  const password = 'correct horse battery';
+  f.setIndexOffline(true);
+  await expect(Effect.runPromise(engine.createWithPassword(password))).rejects.toThrow();
+  f.setIndexOffline(false);
+  const unfinished = f.state().current!;
+  expect(f.entriesByVault.get(unfinished)!.size).toBe(1);
+
+  // The password was never saved, so nothing here may offer to unlock with it.
+  expect(await Effect.runPromise(engine.plan())).toMatchObject({
+    hasVault: true,
+    methods: { hasFile: false, hasPassword: false, hasPasskey: false },
+  });
+
+  expect(
+    await Effect.runPromise(
+      engine.replaceVault({ create: { method: 'password', password }, compromised: false })
+    )
+  ).toEqual({ outcome: 'Committed' });
+  expect(f.state().current).not.toBe(unfinished);
+  expect((await Effect.runPromise(engine.plan())).methods).toMatchObject({ hasPassword: true });
   engine.dispose();
 }, 60_000);
 
