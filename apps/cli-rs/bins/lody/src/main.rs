@@ -1972,7 +1972,9 @@ fn main() -> ExitCode {
                 pair_runtime_profile.take(),
             )
             .and_then(|(rt, hub, bundle)| {
-                let _restored = bundle.bind_and_restore_sync(&rt, hub, None);
+                if let Err(error) = bundle.bind_and_restore_sync(&rt, hub, None) {
+                    lody_telemetry::tracing::warn!(%error, "could not restore encrypted workspaces");
+                }
                 Ok(rt)
             });
             #[cfg(not(feature = "connected"))]
@@ -2759,7 +2761,9 @@ AgNIADBFAiEA7Gh+otrKAgykpKDG3AS1t8MXNmgUPAuMu4etkWgV4Z0CIAQL1Ej+
             None,
         )
         .expect("compose_runtime_connected");
-        let _restored = bundle.bind_and_restore_sync(&runtime, hub, None);
+        bundle
+            .bind_and_restore_sync(&runtime, hub, None)
+            .expect("restore encrypted workspaces");
 
         drop(bundle);
         drop(cloud_bridge);

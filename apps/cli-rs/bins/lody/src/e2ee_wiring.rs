@@ -387,8 +387,12 @@ impl WiredE2eeBundle {
         runtime: &Arc<DaemonRuntime>,
         engine_hub: Arc<LoroEngineHub>,
         cloud_bridge: Option<&Arc<CloudSyncBridge>>,
-    ) -> Vec<String> {
-        block_on_controller_fut(self.bind_and_restore(runtime, engine_hub, cloud_bridge))
+    ) -> PortResult<Vec<String>> {
+        block_on_controller_fut(async move {
+            Ok(self
+                .bind_and_restore(runtime, engine_hub, cloud_bridge)
+                .await)
+        })
     }
 
     /// Spawns a cancellation-coupled background supervisor running `E2eeStreamsRpcTransport` loops
