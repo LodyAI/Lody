@@ -399,19 +399,21 @@
             "spec": "main-desktop-cloud-schedules.spec.ts",
             "case": "schedules and scheduled messages"
           },
-          "external": null
+          "external": {
+            "spec": "main-desktop-cloud-schedules.spec.ts",
+            "case": "schedules and scheduled messages"
+          }
         },
         "loro": {
           "mock": {
             "spec": "main-desktop-cloud-schedules.spec.ts",
             "case": "schedules and scheduled messages"
           },
-          "external": null
+          "external": {
+            "spec": "main-desktop-cloud-schedules.spec.ts",
+            "case": "schedules and scheduled messages"
+          }
         }
-      },
-      "externalMissingInterface": {
-        "roost": "main-desktop-cloud-schedules.spec.ts calls startMobileSelfhostServer directly instead of createCloudAcceptanceFixture",
-        "loro": "main-desktop-cloud-schedules.spec.ts calls startMobileSelfhostServer directly instead of createCloudAcceptanceFixture"
       }
     },
     {
