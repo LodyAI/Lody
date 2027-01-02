@@ -354,7 +354,9 @@ impl DesktopWindow {
             | "setConversationSearchEnabled"
             | "dropConversationSearch"
             | "dropAllConversationSearch" => search::execute(self, action, payload).await,
-            _ if action.starts_with("roost") => roost::execute(self, action, payload).await,
+            _ if action.starts_with("roost") || action == "resolveLocalAttachment" => {
+                roost::execute(self, action, payload).await
+            }
             _ => Err(unsupported(action)),
         }
     }

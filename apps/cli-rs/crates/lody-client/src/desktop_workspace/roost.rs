@@ -168,6 +168,19 @@ struct SyncParams {
     timeout_ms: Option<u64>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResolveLocalAttachmentParams {
+    turn_id: String,
+    #[serde(default)]
+    item_index: Option<usize>,
+    kind: String,
+    machine_id: String,
+    file_name: String,
+    mime_type: String,
+    size_bytes: u64,
+}
+
 pub(super) async fn execute(
     window: &Arc<DesktopWindow>,
     action: &str,
@@ -183,6 +196,7 @@ pub(super) async fn execute(
         | "roostCompareTurnOrder"
         | "roostReadTurnOutput"
         | "roostLookupUserTurn"
+        | "resolveLocalAttachment"
         | "roostSync"
         | "roostSyncState" => SessionAccess::Read,
         "roostAcceptUserTurn"
@@ -227,6 +241,9 @@ async fn execute_authorized(
         }
         "roostSync" => handle_sync(window, session, params(payload)?).await,
         "roostSyncState" => handle_sync_state(window, session).await,
+        "resolveLocalAttachment" => {
+            handle_resolve_local_attachment(window, session, params(payload)?).await
+        }
         _ => Err(unsupported(action).into()),
     }
 }
@@ -1082,6 +1099,106 @@ async fn handle_read_turns(
         })
         .collect();
     Ok(Value::Array(out))
+}
+
+fn matches_local_attachment(item: &Value, input: &ResolveLocalAttachmentParams) -> Option<Value> {
+    if item.get("type").and_then(Value::as_str) != Some("local_attachment") {
+        return None;
+    }
+    let kind = item.get("kind").and_then(Value::as_str)?;
+    if kind != input.kind || !matches!(kind, "file" | "image") {
+        return None;
+    }
+    let machine_id = item
+        .get("machineId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())?;
+    let path = item
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())?;
+    let file_name = item
+        .get("fileName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())?;
+    let mime_type = item
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())?;
+    let size_bytes = item.get("sizeBytes").and_then(Value::as_u64)?;
+    if (!input.machine_id.is_empty() && machine_id != input.machine_id)
+        || file_name != input.file_name
+        || mime_type != input.mime_type
+        || size_bytes != input.size_bytes
+    {
+        return None;
+    }
+    Some(json!({
+        "type": "local_attachment",
+        "kind": kind,
+        "machineId": machine_id,
+        "path": path,
+        "fileName": file_name,
+        "mimeType": mime_type,
+        "sizeBytes": size_bytes,
+    }))
+}
+
+async fn handle_resolve_local_attachment(
+    window: &Arc<DesktopWindow>,
+    session: &AuthorizedSession,
+    input: ResolveLocalAttachmentParams,
+) -> Result<Value, RoostReadError> {
+    if window.runtime.is_workspace_e2ee(session.workspace_id()) {
+        return Err(PortError::capability_unavailable("local_attachment_e2ee").into());
+    }
+    if input.turn_id.trim().is_empty()
+        || input.turn_id.len() > 256
+        || !matches!(input.kind.as_str(), "file" | "image")
+        || input.file_name.trim().is_empty()
+        || input.mime_type.trim().is_empty()
+    {
+        return Ok(json!({ "status": "unavailable" }));
+    }
+    let open = open_roost(window, session).await?;
+    open.catch_up().await?;
+    let opts = open.projection_options().await?;
+    let mut unique_ids = HashSet::new();
+    unique_ids.insert(input.turn_id.clone());
+    let resolved =
+        resolve_authoritative_primary_turn_ids(&open.roost, &unique_ids, &HashMap::new(), &opts)
+            .await?;
+    let Some((_, tid)) = resolved.authoritative.into_iter().next() else {
+        return Ok(json!({ "status": "unavailable" }));
+    };
+    let projected = read_entries(
+        &open.roost,
+        vec![RoostPrimary::new(tid, Some(input.turn_id.clone()))],
+        &opts,
+    )
+    .await?;
+    let Some(entry) = projected.into_iter().next().map(|p| p.entry) else {
+        return Ok(json!({ "status": "unavailable" }));
+    };
+    let Some(items) = entry.get("items").and_then(Value::as_array) else {
+        return Ok(json!({ "status": "unavailable" }));
+    };
+    if let Some(idx) = input.item_index
+        && let Some(item) = items.get(idx)
+        && let Some(attachment) = matches_local_attachment(item, &input)
+    {
+        return Ok(json!({ "status": "ok", "attachment": attachment }));
+    }
+    let mut matches = items
+        .iter()
+        .filter_map(|item| matches_local_attachment(item, &input));
+    let Some(first) = matches.next() else {
+        return Ok(json!({ "status": "unavailable" }));
+    };
+    if matches.next().is_some() {
+        return Ok(json!({ "status": "unavailable" }));
+    }
+    Ok(json!({ "status": "ok", "attachment": first }))
 }
 
 // ---------------------------------------------------------------------------

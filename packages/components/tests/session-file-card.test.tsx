@@ -13,6 +13,11 @@ import { Provider, createStore } from 'jotai';
 import { authTokenAtom, runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { currentWorkspaceIdAtom } from '../src/atoms';
 import { LocalAttachmentCard, WorkspaceSessionFileGroup } from '../src/components/ai-gui/view';
+import { isMessageContent } from '../src/components/ai-gui/message-content-guards';
+import {
+  getElectronIpcBridgeOverride,
+  setElectronIpcBridgeOverride,
+} from '../src/lib/electron-ipc-client';
 import { SessionFileAttachmentPane } from '../src/components/ai-gui/session-file-attachment';
 import * as fileSaver from '../src/lib/download-file';
 
@@ -234,6 +239,77 @@ it('downloads a remote local attachment only after clicking its card', async () 
     await act(async () => root.unmount());
     container.remove();
     save.mockRestore();
+  }
+});
+
+it('finishes a remote download whose path is resolved on click', async () => {
+  await initI18n('en');
+  const previousOverride = getElectronIpcBridgeOverride();
+  const redacted = {
+    type: 'local_attachment' as const,
+    path: '',
+    machineId: 'remote',
+    kind: 'file' as const,
+    fileName: 'input.txt',
+    mimeType: 'text/plain',
+    sizeBytes: 5,
+  };
+  setElectronIpcBridgeOverride({
+    nativeWorkspaceMeta: true,
+    invoke: async () => ({
+      status: 'ok',
+      attachment: { ...redacted, path: '/synthetic/input.txt' },
+    }),
+  });
+  const finish = Promise.withResolvers<import('@lody/shared').FileDownloadResponse>();
+  let saved: Uint8Array | undefined;
+  const save = vi.spyOn(fileSaver, 'saveBytesAsFile').mockImplementation(async (_name, bytes) => {
+    saved = bytes;
+    return { saved: true };
+  });
+  const store = createStore();
+  store.set(currentWorkspaceIdAtom, 'workspace' as never);
+  store.set(localProbeResultAtom, { ok: true, machineId: 'local' });
+  store.set(runtimeAtom, {
+    requestFileDownloadChunk: async () => finish.promise,
+  } as unknown as WorkspaceRuntime);
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        createElement(
+          Provider,
+          { store },
+          createElement(LocalAttachmentCard, {
+            sessionId: 'session' as never,
+            messageId: 'u-1',
+            itemIndex: 0,
+            attachment: redacted,
+          })
+        )
+      )
+    );
+    await act(async () => (container.querySelector('button') as HTMLButtonElement).click());
+    expect(container.textContent).toContain('Downloading from original computer');
+    await act(async () =>
+      finish.resolve({
+        status: 'ok',
+        path: 'input.txt',
+        offset: 0,
+        revision: 'a'.repeat(64),
+        sizeBytes: 5,
+        data: btoa('hello'),
+      })
+    );
+    expect(Array.from(saved ?? [])).toEqual([104, 101, 108, 108, 111]);
+    expect(container.textContent).not.toContain('Downloading from original computer');
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    save.mockRestore();
+    setElectronIpcBridgeOverride(previousOverride);
   }
 });
 
@@ -797,5 +873,206 @@ describe('attachment preview routing', () => {
     await act(async () => root.unmount());
     expect(revokeObjectURL).toHaveBeenCalledTimes(1);
     expect(blobs.size).toBe(0);
+  });
+});
+
+describe('canonical redacted local_attachment', () => {
+  it('accepts redacted canonical local_attachment display blocks and rejects malformed ones', () => {
+    expect(
+      isMessageContent({
+        type: 'local_attachment',
+        kind: 'file',
+        path: '',
+        machineId: 'm-local',
+        fileName: 'note.txt',
+        mimeType: 'text/plain',
+        sizeBytes: 12,
+      })
+    ).toBe(true);
+    expect(
+      isMessageContent({
+        type: 'local_attachment',
+        kind: 'image',
+        path: '',
+        machineId: '',
+        fileName: 'shot.png',
+        mimeType: 'image/png',
+        sizeBytes: 0,
+      })
+    ).toBe(true);
+    expect(
+      isMessageContent({
+        type: 'local_attachment',
+        kind: 'file',
+        path: '',
+        machineId: 'm-local',
+        fileName: '',
+        mimeType: 'text/plain',
+        sizeBytes: 12,
+      })
+    ).toBe(false);
+    expect(
+      isMessageContent({
+        type: 'local_attachment',
+        kind: 'file',
+        path: '',
+        machineId: 'm-local',
+        fileName: 'note.txt',
+        mimeType: 'text/plain',
+        sizeBytes: -1,
+      })
+    ).toBe(false);
+    expect(
+      isMessageContent({
+        type: 'local_attachment',
+        kind: 'file',
+        path: '',
+        machineId: 'm-local',
+        fileName: 'note.txt',
+        mimeType: 'text/plain',
+        sizeBytes: 12,
+        extra: 'rejected',
+      })
+    ).toBe(false);
+  });
+
+  it('resolves same-machine redacted image preview and file open through authorized host lookup', async () => {
+    const previousOverride = getElectronIpcBridgeOverride();
+    const opened: string[] = [];
+    const resolvedCalls: unknown[] = [];
+    setElectronIpcBridgeOverride({
+      nativeWorkspaceMeta: true,
+      invoke: async (channel, input) => {
+        if (channel === 'nativeWorkspaceMeta.resolveLocalAttachment') {
+          resolvedCalls.push(input);
+          const req = input as { fileName?: string; machineId?: string; kind?: string };
+          if (req.fileName === 'shot.png') {
+            return {
+              status: 'ok',
+              attachment: {
+                type: 'local_attachment',
+                kind: 'image',
+                machineId: 'm-local',
+                path: '/synthetic/shot.png',
+                fileName: 'shot.png',
+                mimeType: 'image/png',
+                sizeBytes: 70,
+              },
+            };
+          }
+          if (req.fileName === 'note.txt') {
+            return {
+              status: 'ok',
+              attachment: {
+                type: 'local_attachment',
+                kind: 'file',
+                machineId: 'm-local',
+                path: '/synthetic/note.txt',
+                fileName: 'note.txt',
+                mimeType: 'text/plain',
+                sizeBytes: 12,
+              },
+            };
+          }
+          return { status: 'unavailable' };
+        }
+        if (channel === 'machineRpc.previewFile') {
+          return {
+            status: 'resource',
+            kind: 'binary',
+            url: 'lody-local-file://synthetic/shot.png',
+            mimeType: 'image/png',
+          };
+        }
+        return null;
+      },
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const store = createStore();
+    store.set(currentWorkspaceIdAtom, 'ws-1' as never);
+    store.set(localProbeResultAtom, { ok: true, machineId: 'm-local' });
+    try {
+      // Redacted same-machine image resolves on mount and renders inline <img>.
+      await act(async () =>
+        root.render(
+          createElement(
+            Provider,
+            { store },
+            createElement(LocalAttachmentCard, {
+              sessionId: 's-1' as never,
+              messageId: 'u-1',
+              itemIndex: 2,
+              attachment: {
+                type: 'local_attachment',
+                kind: 'image',
+                path: '',
+                machineId: 'm-local',
+                fileName: 'shot.png',
+                mimeType: 'image/png',
+                sizeBytes: 70,
+              },
+            })
+          )
+        )
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const img = container.querySelector('img');
+      expect(img).not.toBeNull();
+      expect(img?.getAttribute('src')).toBe('lody-local-file://synthetic/shot.png');
+
+      // Redacted same-machine file resolves on click and invokes openLocalFile.
+      await act(async () =>
+        root.render(
+          createElement(
+            Provider,
+            { store },
+            createElement(
+              SessionChatActionContext.Provider,
+              {
+                value: {
+                  openLocalFile: (path) => {
+                    opened.push(path);
+                  },
+                },
+              },
+              createElement(LocalAttachmentCard, {
+                sessionId: 's-1' as never,
+                messageId: 'u-1',
+                itemIndex: 1,
+                attachment: {
+                  type: 'local_attachment',
+                  kind: 'file',
+                  path: '',
+                  machineId: 'm-local',
+                  fileName: 'note.txt',
+                  mimeType: 'text/plain',
+                  sizeBytes: 12,
+                },
+              })
+            )
+          )
+        )
+      );
+      const fileBtn = container.querySelector('button') as HTMLButtonElement;
+      expect(fileBtn).not.toBeNull();
+      expect(fileBtn.disabled).toBe(false);
+      await act(async () => {
+        fileBtn.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(opened).toEqual(['/synthetic/note.txt']);
+      expect(resolvedCalls.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      setElectronIpcBridgeOverride(previousOverride);
+    }
   });
 });
