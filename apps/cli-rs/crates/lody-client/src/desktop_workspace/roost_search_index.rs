@@ -99,10 +99,9 @@ pub(super) use session::{
     RoostSessionSearchHit, RoostSessionSearchState, kick_single_session_sync,
     query_roost_session_messages, read_session_event_cursor,
 };
-use supplemental::{
-    IncrementalSuppUpdate, SessionSupplementalCache, build_session_supplemental_from_projected,
-    extract_supplemental_entries,
-};
+use supplemental::{IncrementalSuppUpdate, SessionSupplementalCache};
+#[cfg(feature = "sqlite-store")]
+use supplemental::{build_session_supplemental_from_projected, extract_supplemental_entries};
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct RoostSearchStatus {
