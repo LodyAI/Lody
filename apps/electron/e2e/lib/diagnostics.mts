@@ -371,12 +371,15 @@ export function buildMergedTimeline(input: {
       sessionId?: string
       inputId?: string
       marker?: string
+      hasNonProbeAcp: boolean
+      hasProbeAcp: boolean
       stages: Array<{ stage: string; tsMs: number }>
     }
   >()
 
   for (const ev of events) {
     if (ev.source === 'proxy' || ev.stage.startsWith('absence_window_')) continue
+    const isProbeAcpEvent = ev.source === 'acp' && ev.detail?.mode === 'probe'
     // Find an existing correlation sharing inputId, marker, or sessionId (when not a distinct message).
     // A new ui_send_click with its own marker or inputId always starts a new message correlation.
     const startsNewMessage = ev.stage === 'ui_send_click' && Boolean(ev.marker || ev.inputId)
@@ -400,13 +403,33 @@ export function buildMergedTimeline(input: {
       sessionId: ev.sessionId,
       inputId: ev.inputId,
       marker: ev.marker,
+      hasNonProbeAcp: false,
+      hasProbeAcp: false,
       stages: []
     }
     if (!existing.sessionId && ev.sessionId) existing.sessionId = ev.sessionId
     if (!existing.inputId && ev.inputId) existing.inputId = ev.inputId
     if (!existing.marker && ev.marker) existing.marker = ev.marker
+    if (ev.source === 'acp') {
+      if (isProbeAcpEvent) existing.hasProbeAcp = true
+      else existing.hasNonProbeAcp = true
+    }
     existing.stages.push({ stage: ev.stage, tsMs: ev.tsMs })
     groups.set(key, existing)
+  }
+
+  const probeOnlyKeys = new Set<string>()
+  for (const [key, g] of groups.entries()) {
+    const hasMessageStage = g.stages.some(
+      (s) =>
+        s.stage === 'ui_send_click' ||
+        s.stage === 'input_submit' ||
+        s.stage === 'acp_prompt_send' ||
+        s.stage === 'prompt-start'
+    )
+    if (!hasMessageStage && g.hasProbeAcp && !g.hasNonProbeAcp) {
+      probeOnlyKeys.add(key)
+    }
   }
 
   const correlations: TimelineCorrelation[] = Array.from(groups.entries()).map(([key, g]) => {
@@ -445,9 +468,10 @@ export function buildMergedTimeline(input: {
   }
 
   // Prefer incomplete message correlations (those that haven't reached ui_reply_visible) sorted by staleness.
-  // Deprioritize bare session-new-only ACP sessions when any message-level correlation is incomplete.
+  // Exclude empty ACP capability-probe sessions (mode: "probe") from stall reporting.
   const incomplete = correlations
     .filter((c) => {
+      if (probeOnlyKeys.has(c.correlationKey)) return false
       if (c.stagesSeen.includes('ui_reply_visible')) return false
       if (
         !c.stagesSeen.includes('ui_send_click') &&
@@ -473,7 +497,8 @@ export function buildMergedTimeline(input: {
   const primaryStall = incompleteUiMessages[0] ?? incompleteMessages[0] ?? incomplete[0] ?? null
 
   const acpOnly = events.filter((e) => e.source === 'acp')
-  const lastAcpEvent = acpOnly.length > 0 ? acpOnly[acpOnly.length - 1]! : null
+  const nonProbeAcp = acpOnly.filter((e) => e.detail?.mode !== 'probe')
+  const lastAcpEvent = nonProbeAcp.length > 0 ? nonProbeAcp[nonProbeAcp.length - 1]! : null
   const lastProxyRequests = events.filter((e) => e.source === 'proxy').slice(-10)
 
   const envFaultEvent = events.find((e) => e.stage === 'memory_pressure_blocked')

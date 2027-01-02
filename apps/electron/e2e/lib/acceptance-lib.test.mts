@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer as createHttpServer } from 'node:http'
-import { createServer as createNetServer } from 'node:net'
+import { createServer as createHttpsServer, request as httpsRequest } from 'node:https'
+import { createConnection, createServer as createNetServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -16,6 +18,7 @@ import { evaluateCriticalPathCoverage, loadCriticalPathManifest } from './critic
 import { assertMessageSendChannel, evaluateMessageSendChannel } from './channel-assertions.mts'
 import {
   createExternalTunnelProxyGroup,
+  invokeExternalControlCommand,
   loadExternalBackendConfig,
   provisionExternalAccount,
   resolveExternalBackendConfigPath,
@@ -780,4 +783,199 @@ test('buildIsolatedDaemonEnv strips host AI provider keys and disables shell env
   assert.equal(env.XDG_DATA_HOME, '/tmp/le2-test/h/.local/share')
   assert.equal(env.LODY_ACP_DIST_DIR, '/repo/dist')
   assert.equal(env.LODY_AUTH_URL, 'http://127.0.0.1:18443')
+})
+
+test('external tunnel records TCP open immediately while keep-alive socket stays open and tracks traffic bytes', async () => {
+  const echo = createNetServer((sock) => {
+    sock.on('data', (chunk) => sock.write(chunk))
+  })
+  await new Promise<void>((resolve) => echo.listen(0, '127.0.0.1', resolve))
+  const port = (echo.address() as { port: number }).port
+  const baseUrl = `http://127.0.0.1:${port}`
+  const group = await createExternalTunnelProxyGroup({
+    convex: baseUrl,
+    auth: baseUrl,
+    streams: baseUrl,
+    worker: baseUrl
+  })
+  try {
+    const client = createConnection({ host: '127.0.0.1', port: group.ports.convex })
+    await new Promise<void>((resolve, reject) => {
+      client.once('connect', resolve)
+      client.once('error', reject)
+    })
+    await waitForCondition(
+      'open event recorded while keep-alive socket is still connected',
+      () => group.getConnectionLog().some((c) => c.endpoint === 'convex' && c.phase === 'open'),
+      { timeoutMs: 2000 }
+    )
+    assert.equal(
+      group.getConnectionLog().filter((c) => c.phase === 'close').length,
+      0,
+      'close must not be recorded before socket closes'
+    )
+    client.write('ping')
+    await waitForCondition('echoed bytes tracked live', () => group.getTrafficBytes() >= 8, {
+      timeoutMs: 2000
+    })
+    client.destroy()
+    await waitForCondition(
+      'close event recorded after socket closes',
+      () => group.getConnectionLog().some((c) => c.endpoint === 'convex' && c.phase === 'close'),
+      { timeoutMs: 2000 }
+    )
+  } finally {
+    await group.close()
+    await new Promise<void>((resolve) => echo.close(() => resolve()))
+  }
+})
+
+test('external TLS-terminating convex proxy injects 503 for visibility /api/query and forwards normal requests', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lody-tls-proxy-test-'))
+  const keyFile = join(dir, 'key.pem')
+  const certFile = join(dir, 'cert.pem')
+  try {
+    execFileSync(
+      'openssl',
+      [
+        'req',
+        '-x509',
+        '-newkey',
+        'rsa:2048',
+        '-nodes',
+        '-keyout',
+        keyFile,
+        '-out',
+        certFile,
+        '-days',
+        '1',
+        '-subj',
+        '/CN=127.0.0.1',
+        '-addext',
+        'subjectAltName=IP:127.0.0.1'
+      ],
+      { stdio: 'ignore' }
+    )
+    const ca = readFileSync(certFile)
+    const key = readFileSync(keyFile)
+    const upstream = createHttpsServer({ key, cert: ca }, (req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, path: req.url }))
+    })
+    await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+    const upstreamUrl = `https://127.0.0.1:${(upstream.address() as { port: number }).port}`
+    const group = await createExternalTunnelProxyGroup(
+      {
+        convex: upstreamUrl,
+        auth: upstreamUrl,
+        streams: upstreamUrl,
+        worker: upstreamUrl,
+        caFile: certFile,
+        tlsProxyCertFile: certFile,
+        tlsProxyKeyFile: keyFile,
+        tlsProxyCaFile: certFile
+      },
+      { terminateTlsConvex: true }
+    )
+    const post = (path: string, body: string) =>
+      new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const req = httpsRequest(
+          {
+            hostname: '127.0.0.1',
+            port: group.ports.convex,
+            path,
+            method: 'POST',
+            ca,
+            headers: {
+              'content-type': 'application/json',
+              'content-length': Buffer.byteLength(body)
+            }
+          },
+          (res) => {
+            const chunks: Buffer[] = []
+            res.on('data', (c: Buffer) => chunks.push(c))
+            res.on('end', () =>
+              resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') })
+            )
+          }
+        )
+        req.on('error', reject)
+        req.end(body)
+      })
+    try {
+      assert.equal(group.terminatesTlsConvex, true)
+      group.setBlockVisibility(true)
+      const blocked = await post(
+        '/api/query',
+        JSON.stringify({ path: 'machines:listVisibleMachines' })
+      )
+      assert.equal(blocked.status, 503)
+      assert.equal(group.getBlockedVisibilityHits(), 1)
+      const allowed = await post('/api/query', JSON.stringify({ path: 'other:query' }))
+      assert.equal(allowed.status, 200)
+      group.setBlockVisibility(false)
+      const recovered = await post(
+        '/api/query',
+        JSON.stringify({ path: 'machines:listVisibleMachines' })
+      )
+      assert.equal(recovered.status, 200)
+    } finally {
+      await group.close()
+      await new Promise<void>((resolve) => upstream.close(() => resolve()))
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('external controlCommands parse, invoke with JSON stdin, and fail loudly when unconfigured', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lody-ext-ctrl-'))
+  try {
+    const cfgPath = join(dir, 'backend.json')
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        web: 'https://127.0.0.1:4000',
+        convex: 'https://127.0.0.1:4001',
+        auth: 'https://127.0.0.1:4002',
+        streams: 'https://127.0.0.1:4003',
+        worker: 'https://127.0.0.1:4004',
+        caFile: 'ca.pem',
+        controlCommands: {
+          setMemberRole: [
+            process.execPath,
+            '-e',
+            'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>{const p=JSON.parse(d);console.log(JSON.stringify({appliedRole:p.role,workspaceId:p.workspaceId}));});'
+          ]
+        }
+      }),
+      'utf8'
+    )
+    const cfg = loadExternalBackendConfig(cfgPath)
+    const result = (await invokeExternalControlCommand(cfg, 'setMemberRole', {
+      workspaceId: 'ws-1',
+      userId: 'u-1',
+      role: 'guest'
+    })) as { appliedRole: string; workspaceId: string }
+    assert.deepEqual(result, { appliedRole: 'guest', workspaceId: 'ws-1' })
+    await assert.rejects(
+      () => invokeExternalControlCommand(cfg, 'setBillingEntitlement', { workspaceId: 'ws-1' }),
+      /does not configure controlCommands\.setBillingEntitlement/
+    )
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('buildMergedTimeline excludes mode="probe" empty ACP sessions from stall detection', () => {
+  const base = 1_700_000_000_000
+  const { diagnosis } = buildMergedTimeline({
+    referenceTsMs: base + 60_000,
+    acpEvents: [
+      { ts_ms: base + 1000, pid: 100, event: 'session-new', session_id: 'probe-1', mode: 'probe' }
+    ]
+  })
+  assert.equal(diagnosis.primaryStall, null)
+  assert.equal(diagnosis.lastAcpEvent, null)
+  assert.ok(!diagnosis.summary.includes('session-new'))
 })

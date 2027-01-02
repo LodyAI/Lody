@@ -40,11 +40,15 @@ async function countPrompts(d: CloudAcceptanceFixture, marker: string): Promise<
   ).length
 }
 
-async function createRecoveryFixture(testInfo: TestInfo): Promise<CloudAcceptanceFixture> {
+async function createRecoveryFixture(
+  testInfo: TestInfo,
+  extra?: { terminateTlsConvex?: boolean }
+): Promise<CloudAcceptanceFixture> {
   return createCloudAcceptanceFixture({
     testInfo,
     specFile: SPEC_FILE,
-    showWindow: process.env.LODY_E2E_SHOW_WINDOW === '1'
+    showWindow: process.env.LODY_E2E_SHOW_WINDOW === '1',
+    terminateTlsConvex: extra?.terminateTlsConvex
   })
 }
 
@@ -259,11 +263,14 @@ async function runRecoverySuite(mode: 'roost' | 'loro', testInfo: TestInfo) {
       JSON.stringify({ toastAfterArchiveOffline, rowCountDuringOffline })
     )
     d.proxy.setOffline(false, 'archive-restore')
-    // Wait until backend responds to any reconnect request, then check whether session stayed archived.
+    // Wait until backend sees a new connection open or new traffic bytes after reconnect.
+    // (TCP_OPEN is logged immediately on accept so long-lived streams do not hang until close.)
     const reqCountOnRestore = d.proxy.getRequestLog().length
+    const bytesOnRestore = d.getTrafficBytes()
     await d.waitFor(
-      'client to reconnect and receive an HTTP/WS response after archive restore',
-      () => d.proxy.getRequestLog().length > reqCountOnRestore,
+      'client to reconnect (new connection open or traffic bytes after archive restore)',
+      () =>
+        d.proxy.getRequestLog().length > reqCountOnRestore || d.getTrafficBytes() > bytesOnRestore,
       { timeoutMs: 15000 }
     )
     const rowCountAfterRestore = await projectGroup
@@ -823,9 +830,17 @@ for (const cut of ['before', 'during'] as const) {
 }
 
 test('transient visibility outage on cold start recovers automatically without latching native_doc_read_denied', async ({}, testInfo) => {
-  const d = await createRecoveryFixture(testInfo)
+  const d = await createRecoveryFixture(testInfo, { terminateTlsConvex: true })
   let failed = false
+  let notApplicable = false
   try {
+    if (!d.hasVisibilityBlockSupport()) {
+      notApplicable = true
+      const reason =
+        'external backend does not configure tlsProxyCertFile/tlsProxyKeyFile required for /api/query 503 injection'
+      await d.markNotApplicable(reason)
+      test.skip(true, `NOT_APPLICABLE: ${reason}`)
+    }
     d.proxy.setBlockVisibility(true)
     const page = await d.signInAndOpenWorkspace({ roost: true })
     await d.configure()
@@ -873,12 +888,14 @@ test('transient visibility outage on cold start recovers automatically without l
     expect(await countPrompts(d, marker)).toBe(1)
     expect(d.consoleLines.filter((line) => line.includes('native_doc_read_denied'))).toEqual([])
   } catch (error) {
-    failed = true
-    await d.saveFailureArtifacts('failure-visibility-outage', error)
+    if (!notApplicable) {
+      failed = true
+      await d.saveFailureArtifacts('failure-visibility-outage', error)
+    }
     throw error
   } finally {
     const { strayPids } = await d.dispose(failed)
-    if (!failed) {
+    if (!failed && !notApplicable) {
       expect(
         strayPids,
         `Stray processes remained after teardown: ${JSON.stringify(strayPids)}`

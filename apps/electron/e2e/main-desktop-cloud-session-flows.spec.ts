@@ -378,10 +378,23 @@ async function runSessionFlowsSuite(mode: 'roost' | 'loro', testInfo: TestInfo) 
     // 3. Send failure user paths (entitlement denied, guest role, archived)
     //    + verify blocked subsequent message & recovery after edit/remove
     // ------------------------------------------------------------------
+    const missingControls: string[] = []
+    if (!d.hasControl('setBillingEntitlement')) missingControls.push('setBillingEntitlement')
+    if (!d.hasControl('setMemberRole')) missingControls.push('setMemberRole')
+    if (missingControls.length > 0) {
+      const reason = `backend=${d.backend} does not configure controlCommands for: ${missingControls.join(', ')}`
+      console.log(tag, 'NOT_APPLICABLE:', reason)
+      await d.markNotApplicable(reason)
+      test.skip(true, `NOT_APPLICABLE: ${reason}`)
+    }
+
     await navigateToSession(d, page2, sessionId)
 
     // 3a: Entitlement disallowed (checkoutPending: true -> Forbidden).
-    d.mockServer?.setBillingEntitlement?.(d.workspaceId, { checkoutPending: true })
+    await d.invokeControl('setBillingEntitlement', {
+      workspaceId: d.workspaceId,
+      value: { checkoutPending: true }
+    })
     const failEntitlementToken = d.rng.token(`${mode}-quota`)
     const composer2 = page2.locator(VISIBLE_COMPOSER_SELECTOR).first()
     const sendBtn2 = page2.locator('[data-testid="composer-send"]:visible').first()
@@ -433,7 +446,7 @@ async function runSessionFlowsSuite(mode: 'roost' | 'loro', testInfo: TestInfo) 
 
     // Follow-up message while A is failed/pending.
     const blockedToken = d.rng.token(`${mode}-blocked`)
-    d.mockServer?.setBillingEntitlement?.(d.workspaceId, null)
+    await d.invokeControl('setBillingEntitlement', { workspaceId: d.workspaceId, value: null })
     let blockedDeliveredWhileFailed = false
     if (quotaViewport > 0 && !quotaComposer.includes(failEntitlementToken)) {
       await composer2.fill(`[MARK:${blockedToken}]`)
@@ -477,7 +490,11 @@ async function runSessionFlowsSuite(mode: 'roost' | 'loro', testInfo: TestInfo) 
     )
 
     // 3b: Guest (no write permission) — verify role downgrade behavior.
-    d.mockServer?.setMemberRole?.(d.workspaceId, d.userId, 'guest')
+    await d.invokeControl('setMemberRole', {
+      workspaceId: d.workspaceId,
+      userId: d.userId,
+      role: 'guest'
+    })
     const guestToken = d.rng.token(`${mode}-guest`)
     await composer2.fill(`[MARK:${guestToken}]`)
     await observeAbsenceWindow(500, 'allow guest role downgrade to propagate', (ev) =>
@@ -502,7 +519,11 @@ async function runSessionFlowsSuite(mode: 'roost' | 'loro', testInfo: TestInfo) 
       '3b guest role send:',
       JSON.stringify({ guestViewportCount, guestEchoCount, guestAlerts })
     )
-    d.mockServer?.setMemberRole?.(d.workspaceId, d.userId, 'owner')
+    await d.invokeControl('setMemberRole', {
+      workspaceId: d.workspaceId,
+      userId: d.userId,
+      role: 'owner'
+    })
 
     // Verify new tab message persisted across another cold restart.
     await d.closeApp()

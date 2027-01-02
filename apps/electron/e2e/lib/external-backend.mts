@@ -1,16 +1,33 @@
 import { execFile } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { request as httpsRequest } from 'node:https'
-import { request as httpRequest } from 'node:http'
+import {
+  createServer as createHttpsServer,
+  request as httpsRequest,
+  type Server as HttpsServer
+} from 'node:https'
+import { request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http'
 import { createConnection, createServer, type Server, type Socket } from 'node:net'
+import { connect as tlsConnect } from 'node:tls'
 import { isAbsolute, resolve } from 'node:path'
 import { promisify } from 'node:util'
-import type { FaultEventRecord } from './fault-proxy.mts'
+import {
+  isVisibilityQuery,
+  type FaultEventRecord,
+  type ProxyRequestRecord
+} from './fault-proxy.mts'
+import { sanitizeRequestPath } from './redact.mts'
 
 const execFileAsync = promisify(execFile)
 
 export type ExternalEndpointKey = 'convex' | 'auth' | 'streams' | 'worker'
+
+export type ExternalControlCommandName =
+  | 'setMemberRole'
+  | 'setBillingEntitlement'
+  | 'tombstoneSessionInMeta'
+
+export type ExternalControlCommands = Partial<Record<ExternalControlCommandName, string[]>>
 
 export interface ExternalBackendConfig {
   web: string
@@ -23,6 +40,13 @@ export interface ExternalBackendConfig {
   /** Optional fallback account when accountCommand is omitted. */
   email?: string
   password?: string
+  /** Optional self-signed TLS cert/key for the opt-in TLS-terminating convex fault proxy. */
+  tlsProxyCertFile?: string
+  tlsProxyKeyFile?: string
+  /** Optional CA file trusted by Electron when connecting to the TLS-terminating proxy. */
+  tlsProxyCaFile?: string
+  /** Optional external control commands (each receives JSON payload on stdin). */
+  controlCommands?: ExternalControlCommands
 }
 
 export interface TcpTunnelConnectionRecord {
@@ -31,6 +55,7 @@ export interface TcpTunnelConnectionRecord {
   tsIso: string
   endpoint: ExternalEndpointKey
   kind: 'tcp'
+  phase: 'open' | 'close'
   durationMs: number
   bytesClientToUpstream: number
   bytesUpstreamToClient: number
@@ -45,16 +70,30 @@ export interface TcpTunnelRule {
   action: 'drop_socket'
 }
 
+export interface ExternalTunnelProxyOptions {
+  /** Opt-in: terminate TLS on the local convex endpoint so /api/query 503 faults can be injected. */
+  terminateTlsConvex?: boolean
+  tlsProxyCertFile?: string
+  tlsProxyKeyFile?: string
+  upstreamCaFile?: string
+}
+
 export interface ExternalTunnelProxyGroup {
   readonly urls: Record<ExternalEndpointKey, string>
   readonly ports: Record<ExternalEndpointKey, number>
+  readonly terminatesTlsConvex: boolean
   setOffline(offline: boolean, reason?: string): void
   isOffline(): boolean
+  setBlockVisibility(block: boolean): void
+  getBlockedVisibilityHits(): number
   getDroppedOrRejected(): number
+  getTrafficBytes(): number
+  getOpenCount(): number
   armRule(rule: TcpTunnelRule): void
   loadReplay(events: readonly FaultEventRecord[]): void
   getFaultLog(): FaultEventRecord[]
   getConnectionLog(): TcpTunnelConnectionRecord[]
+  getHttpRequestLog(): ProxyRequestRecord[]
   getStateSummary(): Record<string, unknown>
   close(): Promise<void>
 }
@@ -106,28 +145,100 @@ export function loadExternalBackendConfig(configPath: string): ExternalBackendCo
   }
   const email = typeof raw.email === 'string' && raw.email.trim() ? raw.email.trim() : undefined
   const password = typeof raw.password === 'string' && raw.password ? raw.password : undefined
-  return { web, convex, auth, streams, worker, caFile, accountCommand, email, password }
+  const resolveOptPath = (field: string): string | undefined => {
+    const val = raw[field]
+    if (val === undefined) return undefined
+    if (typeof val !== 'string' || !val.trim()) {
+      throw new Error(`external config field "${field}" must be a non-empty path`)
+    }
+    return isAbsolute(val) ? val : resolve(abs, '..', val)
+  }
+  const tlsProxyCertFile = resolveOptPath('tlsProxyCertFile')
+  const tlsProxyKeyFile = resolveOptPath('tlsProxyKeyFile')
+  const tlsProxyCaFile = resolveOptPath('tlsProxyCaFile')
+  let controlCommands: ExternalControlCommands | undefined
+  if (raw.controlCommands !== undefined) {
+    if (!raw.controlCommands || typeof raw.controlCommands !== 'object') {
+      throw new Error('external config field "controlCommands" must be an object')
+    }
+    const obj = raw.controlCommands as Record<string, unknown>
+    const parsedControls: ExternalControlCommands = {}
+    const allowed: ExternalControlCommandName[] = [
+      'setMemberRole',
+      'setBillingEntitlement',
+      'tombstoneSessionInMeta'
+    ]
+    for (const key of allowed) {
+      if (obj[key] === undefined) continue
+      const cmd = obj[key]
+      if (
+        !Array.isArray(cmd) ||
+        cmd.length === 0 ||
+        cmd.some((item) => typeof item !== 'string' || item.length === 0)
+      ) {
+        throw new Error(`external config controlCommands.${key} must be a non-empty string array`)
+      }
+      parsedControls[key] = [...(cmd as string[])]
+    }
+    controlCommands = parsedControls
+  }
+  return {
+    web,
+    convex,
+    auth,
+    streams,
+    worker,
+    caFile,
+    accountCommand,
+    email,
+    password,
+    tlsProxyCertFile,
+    tlsProxyKeyFile,
+    tlsProxyCaFile,
+    controlCommands
+  }
 }
 
 /**
- * Pure TCP passthrough proxy group (TLS untouched) for the 4 external backend endpoints.
- * Each endpoint binds a kernel-assigned loopback port; one switch drops all 4 simultaneously.
+ * Pure TCP passthrough proxy group (TLS untouched) for the 4 external backend endpoints,
+ * with optional opt-in TLS termination on the convex endpoint only for /api/query 503 injection.
+ * Connection open and close events are recorded separately so long-lived reconnects are visible immediately.
  */
 export async function createExternalTunnelProxyGroup(
-  config: Pick<ExternalBackendConfig, ExternalEndpointKey>
+  config: Pick<ExternalBackendConfig, ExternalEndpointKey> &
+    Partial<
+      Pick<
+        ExternalBackendConfig,
+        'caFile' | 'tlsProxyCertFile' | 'tlsProxyKeyFile' | 'tlsProxyCaFile'
+      >
+    >,
+  options: ExternalTunnelProxyOptions = {}
 ): Promise<ExternalTunnelProxyGroup> {
   const keys: ExternalEndpointKey[] = ['convex', 'auth', 'streams', 'worker']
   let offline = false
+  let blockVisibility = false
+  let blockedVisibilityHits = 0
   let droppedOrRejected = 0
   let connSeq = 0
+  let httpSeq = 0
   let faultSeq = 0
+  let openCount = 0
+  let trafficBytes = 0
+
+  const tlsCertFile = options.tlsProxyCertFile ?? config.tlsProxyCertFile
+  const tlsKeyFile = options.tlsProxyKeyFile ?? config.tlsProxyKeyFile
+  const upstreamCaFile = options.upstreamCaFile ?? config.tlsProxyCaFile ?? config.caFile
+  const terminatesTlsConvex = Boolean(
+    options.terminateTlsConvex && tlsCertFile && tlsKeyFile && config.convex.startsWith('https://')
+  )
 
   const activeSockets = new Set<Socket>()
-  const servers: Server[] = []
+  const servers: Array<Server | HttpsServer> = []
   const urls = {} as Record<ExternalEndpointKey, string>
   const ports = {} as Record<ExternalEndpointKey, number>
   const faultLog: FaultEventRecord[] = []
   const connectionLog: TcpTunnelConnectionRecord[] = []
+  const httpRequestLog: ProxyRequestRecord[] = []
   const rules: Array<
     TcpTunnelRule & { afterCount: number; count: number; matched: number; fired: number }
   > = []
@@ -136,6 +247,14 @@ export async function createExternalTunnelProxyGroup(
     const tsMs = Date.now()
     faultSeq += 1
     faultLog.push({ seq: faultSeq, tsMs, tsIso: new Date(tsMs).toISOString(), ...entry })
+  }
+
+  const recordHttp = (
+    entry: Omit<ProxyRequestRecord, 'seq' | 'tsMs' | 'tsIso'>,
+    tsMs = Date.now()
+  ) => {
+    httpSeq += 1
+    httpRequestLog.push({ seq: httpSeq, tsMs, tsIso: new Date(tsMs).toISOString(), ...entry })
   }
 
   const armRule = (rule: TcpTunnelRule) => {
@@ -173,23 +292,280 @@ export async function createExternalTunnelProxyGroup(
     const targetHost = targetUrl.hostname
     const targetPort = Number(targetUrl.port || (targetUrl.protocol === 'https:' ? 443 : 80))
 
-    const server = createServer((clientSocket) => {
-      const startedMs = Date.now()
-      connSeq += 1
-      const mySeq = connSeq
-      let bytesC2U = 0
-      let bytesU2C = 0
-      let faultAction: string | undefined
-      let recorded = false
-      const finish = () => {
-        if (recorded) return
-        recorded = true
+    if (key === 'convex' && terminatesTlsConvex) {
+      const upstreamCa = upstreamCaFile ? readFileSync(upstreamCaFile) : undefined
+      const httpsServer = createHttpsServer(
+        {
+          cert: readFileSync(tlsCertFile!),
+          key: readFileSync(tlsKeyFile!)
+        },
+        (req: IncomingMessage, res: ServerResponse) => {
+          const startedMs = Date.now()
+          const method = req.method ?? 'GET'
+          const safePath = sanitizeRequestPath(req.url ?? '/')
+
+          if (offline) {
+            droppedOrRejected += 1
+            recordHttp(
+              {
+                method,
+                path: safePath,
+                status: null,
+                durationMs: Date.now() - startedMs,
+                kind: 'http',
+                faultAction: 'offline_drop'
+              },
+              startedMs
+            )
+            req.socket.destroy()
+            return
+          }
+
+          const triggered = matchRule(key)
+          if (triggered) {
+            droppedOrRejected += 1
+            recordHttp(
+              {
+                method,
+                path: safePath,
+                status: null,
+                durationMs: Date.now() - startedMs,
+                kind: 'http',
+                faultAction: `rule:${triggered.id}:drop_socket`
+              },
+              startedMs
+            )
+            req.socket.destroy()
+            return
+          }
+
+          const forward = (body?: Buffer) => {
+            const upstreamReq = httpsRequest(
+              {
+                hostname: targetHost,
+                port: targetPort,
+                path: req.url ?? '/',
+                method,
+                headers: { ...req.headers, host: `${targetHost}:${targetPort}` },
+                ...(upstreamCa ? { ca: upstreamCa } : {})
+              },
+              (upstreamRes) => {
+                res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers)
+                upstreamRes.on('data', (chunk: Buffer) => {
+                  trafficBytes += chunk.length
+                })
+                upstreamRes.pipe(res)
+                upstreamRes.once('end', () => {
+                  recordHttp(
+                    {
+                      method,
+                      path: safePath,
+                      status: upstreamRes.statusCode ?? null,
+                      durationMs: Date.now() - startedMs,
+                      kind: 'http'
+                    },
+                    startedMs
+                  )
+                })
+              }
+            )
+            upstreamReq.on('error', () => {
+              if (!res.headersSent) {
+                res.writeHead(502, { 'content-type': 'text/plain' }).end('Bad Gateway')
+              } else {
+                res.destroy()
+              }
+              recordHttp(
+                {
+                  method,
+                  path: safePath,
+                  status: 502,
+                  durationMs: Date.now() - startedMs,
+                  kind: 'http',
+                  faultAction: 'upstream_error'
+                },
+                startedMs
+              )
+            })
+            if (body && body.length > 0) {
+              trafficBytes += body.length
+              upstreamReq.end(body)
+            } else {
+              req.on('data', (chunk: Buffer) => {
+                trafficBytes += chunk.length
+              })
+              req.pipe(upstreamReq)
+            }
+          }
+
+          if (blockVisibility && method === 'POST' && safePath.startsWith('/api/query')) {
+            const chunks: Buffer[] = []
+            req.on('data', (chunk: Buffer) => chunks.push(chunk))
+            req.on('end', () => {
+              const body = Buffer.concat(chunks)
+              const bodyText = body.toString('utf8')
+              if (isVisibilityQuery(safePath, bodyText)) {
+                blockedVisibilityHits += 1
+                recordFault({
+                  kind: 'visibility_block_hit',
+                  ruleId: 'visibility-block',
+                  action: 'http_503',
+                  method,
+                  path: safePath,
+                  matchCount: blockedVisibilityHits
+                })
+                recordHttp(
+                  {
+                    method,
+                    path: safePath,
+                    status: 503,
+                    durationMs: Date.now() - startedMs,
+                    kind: 'http',
+                    faultAction: 'visibility_block_503'
+                  },
+                  startedMs
+                )
+                res
+                  .writeHead(503, { 'content-type': 'application/json' })
+                  .end(JSON.stringify({ status: 'error', errorMessage: 'Service Unavailable' }))
+                return
+              }
+              forward(body)
+            })
+            return
+          }
+
+          forward()
+        }
+      )
+
+      httpsServer.on('connection', (socket) => {
+        openCount += 1
+        const startedMs = Date.now()
+        connSeq += 1
+        const mySeq = connSeq
         connectionLog.push({
           seq: mySeq,
           tsMs: startedMs,
           tsIso: new Date(startedMs).toISOString(),
           endpoint: key,
           kind: 'tcp',
+          phase: 'open',
+          durationMs: 0,
+          bytesClientToUpstream: 0,
+          bytesUpstreamToClient: 0
+        })
+        activeSockets.add(socket)
+        socket.once('close', () => {
+          activeSockets.delete(socket)
+          connectionLog.push({
+            seq: mySeq,
+            tsMs: Date.now(),
+            tsIso: new Date().toISOString(),
+            endpoint: key,
+            kind: 'tcp',
+            phase: 'close',
+            durationMs: Date.now() - startedMs,
+            bytesClientToUpstream: 0,
+            bytesUpstreamToClient: 0
+          })
+        })
+      })
+
+      httpsServer.on('upgrade', (req, clientSocket, head) => {
+        const startedMs = Date.now()
+        const safePath = sanitizeRequestPath(req.url ?? '/')
+        if (offline) {
+          droppedOrRejected += 1
+          clientSocket.destroy()
+          return
+        }
+        const upstreamSocket = tlsConnect({
+          host: targetHost,
+          port: targetPort,
+          servername: targetHost,
+          ...(upstreamCa ? { ca: upstreamCa } : {})
+        })
+        activeSockets.add(clientSocket as Socket)
+        activeSockets.add(upstreamSocket)
+        const teardown = () => {
+          activeSockets.delete(clientSocket as Socket)
+          activeSockets.delete(upstreamSocket)
+          clientSocket.destroy()
+          upstreamSocket.destroy()
+        }
+        upstreamSocket.once('secureConnect', () => {
+          const lines = [`${req.method ?? 'GET'} ${req.url ?? '/'} HTTP/1.1`]
+          for (let i = 0; i < req.rawHeaders.length; i += 2) {
+            const name = req.rawHeaders[i]!
+            const val = req.rawHeaders[i + 1] ?? ''
+            if (name.toLowerCase() === 'host') {
+              lines.push(`Host: ${targetHost}:${targetPort}`)
+            } else {
+              lines.push(`${name}: ${val}`)
+            }
+          }
+          upstreamSocket.write(`${lines.join('\r\n')}\r\n\r\n`)
+          if (head && head.length > 0) upstreamSocket.write(head)
+          recordHttp(
+            {
+              method: 'WS',
+              path: safePath,
+              status: 101,
+              durationMs: Date.now() - startedMs,
+              kind: 'ws'
+            },
+            startedMs
+          )
+        })
+        clientSocket.on('data', (chunk: Buffer) => {
+          trafficBytes += chunk.length
+        })
+        upstreamSocket.on('data', (chunk: Buffer) => {
+          trafficBytes += chunk.length
+        })
+        clientSocket.on('error', teardown)
+        upstreamSocket.on('error', teardown)
+        clientSocket.on('close', teardown)
+        upstreamSocket.on('close', teardown)
+        clientSocket.pipe(upstreamSocket)
+        upstreamSocket.pipe(clientSocket)
+      })
+
+      await new Promise<void>((resolveListen, reject) => {
+        httpsServer.once('error', reject)
+        httpsServer.listen(0, '127.0.0.1', () => resolveListen())
+      })
+      const addr = httpsServer.address()
+      if (!addr || typeof addr === 'string') {
+        await new Promise<void>((resolveClose) => httpsServer.close(() => resolveClose()))
+        throw new Error(`Failed to allocate kernel port for external TLS proxy "${key}"`)
+      }
+      servers.push(httpsServer)
+      ports[key] = addr.port
+      urls[key] = `https://127.0.0.1:${addr.port}`
+      continue
+    }
+
+    const server = createServer((clientSocket) => {
+      const startedMs = Date.now()
+      connSeq += 1
+      openCount += 1
+      const mySeq = connSeq
+      let bytesC2U = 0
+      let bytesU2C = 0
+      let faultAction: string | undefined
+      let closedRecorded = false
+      const recordClose = () => {
+        if (closedRecorded) return
+        closedRecorded = true
+        connectionLog.push({
+          seq: mySeq,
+          tsMs: Date.now(),
+          tsIso: new Date().toISOString(),
+          endpoint: key,
+          kind: 'tcp',
+          phase: 'close',
           durationMs: Date.now() - startedMs,
           bytesClientToUpstream: bytesC2U,
           bytesUpstreamToClient: bytesU2C,
@@ -200,8 +576,20 @@ export async function createExternalTunnelProxyGroup(
       if (offline) {
         droppedOrRejected += 1
         faultAction = 'offline_drop'
+        connectionLog.push({
+          seq: mySeq,
+          tsMs: startedMs,
+          tsIso: new Date(startedMs).toISOString(),
+          endpoint: key,
+          kind: 'tcp',
+          phase: 'open',
+          durationMs: 0,
+          bytesClientToUpstream: 0,
+          bytesUpstreamToClient: 0,
+          faultAction
+        })
         clientSocket.destroy()
-        finish()
+        recordClose()
         return
       }
 
@@ -209,10 +597,35 @@ export async function createExternalTunnelProxyGroup(
       if (triggered) {
         droppedOrRejected += 1
         faultAction = `rule:${triggered.id}:drop_socket`
+        connectionLog.push({
+          seq: mySeq,
+          tsMs: startedMs,
+          tsIso: new Date(startedMs).toISOString(),
+          endpoint: key,
+          kind: 'tcp',
+          phase: 'open',
+          durationMs: 0,
+          bytesClientToUpstream: 0,
+          bytesUpstreamToClient: 0,
+          faultAction
+        })
         clientSocket.destroy()
-        finish()
+        recordClose()
         return
       }
+
+      // Record open immediately so reconnect detection does not wait for long-lived sockets to close.
+      connectionLog.push({
+        seq: mySeq,
+        tsMs: startedMs,
+        tsIso: new Date(startedMs).toISOString(),
+        endpoint: key,
+        kind: 'tcp',
+        phase: 'open',
+        durationMs: 0,
+        bytesClientToUpstream: 0,
+        bytesUpstreamToClient: 0
+      })
 
       const upstream = createConnection({ host: targetHost, port: targetPort })
       activeSockets.add(clientSocket)
@@ -223,14 +636,16 @@ export async function createExternalTunnelProxyGroup(
         activeSockets.delete(upstream)
         clientSocket.destroy()
         upstream.destroy()
-        finish()
+        recordClose()
       }
 
       clientSocket.on('data', (chunk) => {
         bytesC2U += chunk.length
+        trafficBytes += chunk.length
       })
       upstream.on('data', (chunk) => {
         bytesU2C += chunk.length
+        trafficBytes += chunk.length
       })
       clientSocket.on('error', teardown)
       upstream.on('error', teardown)
@@ -257,6 +672,7 @@ export async function createExternalTunnelProxyGroup(
   return {
     urls,
     ports,
+    terminatesTlsConvex,
     setOffline(next: boolean, reason?: string) {
       offline = next
       let droppedSockets = 0
@@ -279,8 +695,30 @@ export async function createExternalTunnelProxyGroup(
     isOffline() {
       return offline
     },
+    setBlockVisibility(next: boolean) {
+      if (next && !terminatesTlsConvex) {
+        throw new Error(
+          'visibility 503 injection requires tlsProxyCertFile/tlsProxyKeyFile and terminateTlsConvex=true on external backend'
+        )
+      }
+      blockVisibility = next
+      recordFault({
+        kind: 'visibility_block_toggle',
+        ruleId: 'visibility-block',
+        action: next ? 'visibility_block_on' : 'visibility_block_off'
+      })
+    },
+    getBlockedVisibilityHits() {
+      return blockedVisibilityHits
+    },
     getDroppedOrRejected() {
       return droppedOrRejected
+    },
+    getTrafficBytes() {
+      return trafficBytes
+    },
+    getOpenCount() {
+      return openCount
     },
     armRule,
     loadReplay(events: readonly FaultEventRecord[]) {
@@ -306,14 +744,25 @@ export async function createExternalTunnelProxyGroup(
     getConnectionLog() {
       return [...connectionLog]
     },
+    getHttpRequestLog() {
+      return [...httpRequestLog]
+    },
     getStateSummary() {
       return {
-        mode: 'external-tcp-passthrough',
+        mode: terminatesTlsConvex
+          ? 'external-convex-tls-terminating-plus-tcp'
+          : 'external-tcp-passthrough',
+        terminatesTlsConvex,
         offline,
+        blockVisibility,
+        blockedVisibilityHits,
         ports,
         droppedOrRejected,
+        openCount,
+        trafficBytes,
         openSockets: activeSockets.size,
         connectionsRecorded: connectionLog.length,
+        httpRequestsRecorded: httpRequestLog.length,
         faultsRecorded: faultLog.length
       }
     },
@@ -324,6 +773,53 @@ export async function createExternalTunnelProxyGroup(
         servers.map((s) => new Promise<void>((resolveClose) => s.close(() => resolveClose())))
       )
     }
+  }
+}
+
+export async function invokeExternalControlCommand(
+  config: ExternalBackendConfig,
+  commandName: ExternalControlCommandName,
+  payload: Record<string, unknown>
+): Promise<unknown> {
+  const command = config.controlCommands?.[commandName]
+  if (!command || command.length === 0) {
+    throw new Error(`external backend does not configure controlCommands.${commandName}`)
+  }
+  const [cmd, ...args] = command
+  const stdout = await new Promise<string>((resolveOut, reject) => {
+    const child = execFile(
+      cmd!,
+      args,
+      {
+        env: {
+          ...process.env,
+          NODE_EXTRA_CA_CERTS: config.caFile,
+          SSL_CERT_FILE: config.caFile
+        },
+        timeout: 30_000,
+        maxBuffer: 1024 * 1024
+      },
+      (err, out, errText) => {
+        if (err) {
+          reject(
+            new Error(
+              `controlCommands.${commandName} failed: ${err.message}${errText ? ` (${errText.trim().slice(0, 200)})` : ''}`
+            )
+          )
+          return
+        }
+        resolveOut(out)
+      }
+    )
+    child.stdin?.end(`${JSON.stringify(payload)}\n`)
+  })
+  const trimmed = stdout.trim()
+  if (!trimmed) return { ok: true }
+  const lastLine = trimmed.split('\n').at(-1)!.trim()
+  try {
+    return JSON.parse(lastLine)
+  } catch {
+    return { ok: true, output: lastLine }
   }
 }
 

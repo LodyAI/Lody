@@ -100,7 +100,7 @@ function ruleMatches(
   return true
 }
 
-function isVisibilityQuery(path: string, bodyText: string): boolean {
+export function isVisibilityQuery(path: string, bodyText: string): boolean {
   if (!path.startsWith('/api/query')) return false
   return (
     bodyText.includes('machines:listVisibleMachines') ||

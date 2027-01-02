@@ -29,11 +29,13 @@ import {
 } from './diagnostics.mts'
 import {
   createExternalTunnelProxyGroup,
+  invokeExternalControlCommand,
   loadExternalBackendConfig,
   provisionExternalAccount,
   resolveExternalBackendConfigPath,
   signInAndResolvePlaintextWorkspace,
   type ExternalBackendConfig,
+  type ExternalControlCommandName,
   type ExternalTunnelProxyGroup
 } from './external-backend.mts'
 import { createFaultProxy, type FaultProxy, type FaultReplayFile } from './fault-proxy.mts'
@@ -84,6 +86,32 @@ export interface CloudFixtureOptions {
   backend?: AcceptanceBackendMode
   externalConfigPath?: string
   showWindow?: boolean
+  /** Opt-in: terminate TLS on the external convex endpoint for /api/query 503 injection. */
+  terminateTlsConvex?: boolean
+}
+
+export interface SharedAcceptanceBackend {
+  readonly backend: AcceptanceBackendMode
+  readonly url: string
+  readonly workspaceId: string
+  readonly workspaceSlug: string
+  readonly email: string
+  readonly password: string
+  readonly userId: string
+  readonly acpEventLogPath: string
+  readonly projectDir: string
+  readonly dataDir: string | null
+  readonly externalEnv: Record<string, string>
+  readonly supportsDaemonLifecycle: boolean
+  readonly proxy: ExternalTunnelProxyGroup | null
+  readonly server: {
+    dataDir: string
+    readyInfo: { machineId?: string; daemonPid?: number; [k: string]: unknown }
+    getState: () => Promise<unknown>
+    stopDaemon?: () => Promise<void>
+    restartDaemon?: () => Promise<number>
+  } | null
+  close(): Promise<void>
 }
 
 export interface CloudAcceptanceFixture {
@@ -113,12 +141,21 @@ export interface CloudAcceptanceFixture {
   readonly mockServer: {
     setBillingEntitlement?: (workspaceId: string, val: unknown) => void
     setMemberRole?: (workspaceId: string, userId: string, role: string) => void
+    tombstoneSessionInMeta?: (workspaceId: string, sessionId: string) => Promise<unknown>
     reset?: (hard?: boolean) => Promise<unknown>
     stopDaemon?: () => Promise<void>
     restartDaemon?: () => Promise<number>
   } | null
   app?: ElectronApplication
   page?: Page
+  hasVisibilityBlockSupport(): boolean
+  getTrafficBytes(): number
+  hasControl(name: ExternalControlCommandName): boolean
+  invokeControl(
+    name: ExternalControlCommandName,
+    payload: Record<string, unknown>
+  ): Promise<unknown>
+  markNotApplicable(reason: string): Promise<void>
   launch(options?: { allowOrphanCleanup?: boolean }): Promise<Page>
   closeApp(): Promise<void>
   invoke<T = unknown>(channel: string, ...args: unknown[]): Promise<T>
@@ -359,19 +396,17 @@ export async function createCloudAcceptanceFixture(
       )
     }
 
-    externalTunnel = await createExternalTunnelProxyGroup(externalConfig)
+    externalTunnel = await createExternalTunnelProxyGroup(externalConfig, {
+      terminateTlsConvex: options.terminateTlsConvex
+    })
     portsMap = { ...externalTunnel.ports }
     proxy = {
       port: externalTunnel.ports.convex,
       url: externalTunnel.urls.convex,
       setOffline: (next, reason) => externalTunnel!.setOffline(next, reason),
       isOffline: () => externalTunnel!.isOffline(),
-      setBlockVisibility: () => {
-        throw new Error(
-          'visibility 503 injection is not supported on TLS-passthrough external proxy'
-        )
-      },
-      getBlockedVisibilityHits: () => 0,
+      setBlockVisibility: (next) => externalTunnel!.setBlockVisibility(next),
+      getBlockedVisibilityHits: () => externalTunnel!.getBlockedVisibilityHits(),
       getDroppedOrRejected: () => externalTunnel!.getDroppedOrRejected(),
       armRule: (rule) =>
         externalTunnel!.armRule({
@@ -385,18 +420,21 @@ export async function createCloudAcceptanceFixture(
       },
       loadReplay: (events) => externalTunnel!.loadReplay(events),
       getFaultLog: () => externalTunnel!.getFaultLog(),
-      getRequestLog: () =>
-        externalTunnel!.getConnectionLog().map((c) => ({
+      getRequestLog: () => {
+        const tcpEvents = externalTunnel!.getConnectionLog().map((c) => ({
           seq: c.seq,
           tsMs: c.tsMs,
           tsIso: c.tsIso,
-          method: 'TCP',
+          method: c.phase === 'open' ? 'TCP_OPEN' : 'TCP_CLOSE',
           path: c.endpoint,
-          status: c.faultAction ? null : 200,
+          status: c.faultAction ? null : c.phase === 'open' ? 100 : 200,
           durationMs: c.durationMs,
-          kind: 'http',
+          kind: 'http' as const,
           faultAction: c.faultAction
-        })),
+        }))
+        const httpEvents = externalTunnel!.getHttpRequestLog()
+        return [...tcpEvents, ...httpEvents].sort((a, b) => a.tsMs - b.tsMs || a.seq - b.seq)
+      },
       getStateSummary: () => externalTunnel!.getStateSummary(),
       close: () => externalTunnel!.close()
     }
@@ -580,6 +618,69 @@ export async function createCloudAcceptanceFixture(
     consoleLines: [],
     artifactDir,
     mockServer: server as CloudAcceptanceFixture['mockServer'],
+    hasVisibilityBlockSupport() {
+      return backend === 'mock' || Boolean(externalTunnel?.terminatesTlsConvex)
+    },
+    getTrafficBytes() {
+      return externalTunnel ? externalTunnel.getTrafficBytes() : 0
+    },
+    hasControl(name) {
+      if (backend === 'mock') {
+        const mock = server as CloudAcceptanceFixture['mockServer']
+        return typeof mock?.[name] === 'function'
+      }
+      const cmd = externalConfig?.controlCommands?.[name]
+      return Boolean(cmd && cmd.length > 0)
+    },
+    async invokeControl(name, payload) {
+      if (backend === 'mock') {
+        const mock = server as CloudAcceptanceFixture['mockServer']
+        if (name === 'setBillingEntitlement') {
+          if (typeof mock?.setBillingEntitlement !== 'function') {
+            throw new Error('mockServer.setBillingEntitlement is unavailable')
+          }
+          mock.setBillingEntitlement(String(payload.workspaceId ?? workspaceId), payload.value)
+          return { ok: true }
+        }
+        if (name === 'setMemberRole') {
+          if (typeof mock?.setMemberRole !== 'function') {
+            throw new Error('mockServer.setMemberRole is unavailable')
+          }
+          mock.setMemberRole(
+            String(payload.workspaceId ?? workspaceId),
+            String(payload.userId ?? userId),
+            String(payload.role)
+          )
+          return { ok: true }
+        }
+        if (name === 'tombstoneSessionInMeta') {
+          if (typeof mock?.tombstoneSessionInMeta !== 'function') {
+            throw new Error('mockServer.tombstoneSessionInMeta is unavailable')
+          }
+          return mock.tombstoneSessionInMeta(
+            String(payload.workspaceId ?? workspaceId),
+            String(payload.sessionId)
+          )
+        }
+      }
+      if (!externalConfig) {
+        throw new Error(`external config missing for controlCommands.${name}`)
+      }
+      return invokeExternalControlCommand(externalConfig, name, {
+        workspaceId,
+        userId,
+        ...payload
+      })
+    },
+    async markNotApplicable(reason) {
+      await mkdir(artifactDir, { recursive: true })
+      await writeFile(
+        join(artifactDir, 'not-applicable.json'),
+        `${JSON.stringify({ status: 'not_applicable', backend, caseName, reason, recordedAt: new Date().toISOString() }, null, 2)}\n`,
+        'utf8'
+      )
+      options.testInfo.annotations.push({ type: 'not_applicable', description: reason })
+    },
     readAcpEvents,
     readAppServerPid,
     trackPid,
@@ -633,15 +734,19 @@ export async function createCloudAcceptanceFixture(
         process.platform === 'win32'
           ? { LODY_E2E_LOCAL_CLI_HOST_PIPE: String.raw`\\.\pipe\lody-e2e-${runId}-${Date.now()}` }
           : {}
+      const effectiveCaFile =
+        externalConfig && externalTunnel?.terminatesTlsConvex && externalConfig.tlsProxyCaFile
+          ? externalConfig.tlsProxyCaFile
+          : externalConfig?.caFile
       const externalEnv: Record<string, string> =
-        backend === 'external' && externalTunnel && externalConfig
+        backend === 'external' && externalTunnel && externalConfig && effectiveCaFile
           ? {
               LODY_E2E_SELFHOST_URL: externalTunnel.urls.convex,
               LODY_E2E_SELFHOST_SITE_URL: externalTunnel.urls.auth,
               LODY_E2E_SELFHOST_WORKER_URL: externalTunnel.urls.worker,
               LODY_E2E_SELFHOST_STREAMS_URL: externalTunnel.urls.streams,
-              LODY_E2E_CA_CERT: externalConfig.caFile,
-              NODE_EXTRA_CA_CERTS: externalConfig.caFile,
+              LODY_E2E_CA_CERT: effectiveCaFile,
+              NODE_EXTRA_CA_CERTS: effectiveCaFile,
               SSL_CERT_FILE: externalConfig.caFile
             }
           : {
@@ -1150,4 +1255,144 @@ export async function createCloudAcceptanceFixture(
     }
   }
   return fixture
+}
+
+/**
+ * Shared backend lifecycle helper for multi-client specs (e.g. two desktops sharing one account/workspace).
+ * Routes both `mock` and `external` modes through the public fixture layer so specs never import
+ * `startMobileSelfhostServer` directly.
+ */
+export async function createSharedAcceptanceBackend(options: {
+  startDaemon?: boolean
+  backend?: AcceptanceBackendMode
+  externalConfigPath?: string
+  repoRoot?: string
+  rustCliBin?: string
+  scriptedAcpBin?: string
+}): Promise<SharedAcceptanceBackend> {
+  const repoRoot = options.repoRoot ?? resolve(__dirname, '../../../..')
+  const backend: AcceptanceBackendMode =
+    options.backend ??
+    (process.env.LODY_ACCEPTANCE_BACKEND?.trim() === 'external' ? 'external' : 'mock')
+
+  if (backend === 'external') {
+    const externalConfigPath = resolveExternalBackendConfigPath(options.externalConfigPath)
+    if (!externalConfigPath) {
+      throw new Error(
+        'LODY_ACCEPTANCE_EXTERNAL_CONFIG (or --external-config) is required when backend=external'
+      )
+    }
+    const externalConfig = loadExternalBackendConfig(externalConfigPath)
+    const externalTunnel = await createExternalTunnelProxyGroup(externalConfig)
+    const account = await provisionExternalAccount(externalConfig)
+    const wsInfo = await signInAndResolvePlaintextWorkspace({
+      authUrl: externalConfig.auth,
+      webOrigin: externalConfig.web,
+      caFile: externalConfig.caFile,
+      email: account.email,
+      password: account.password
+    })
+    const externalEnv: Record<string, string> = {
+      LODY_E2E_SELFHOST_URL: externalTunnel.urls.convex,
+      LODY_E2E_SELFHOST_SITE_URL: externalTunnel.urls.auth,
+      LODY_E2E_SELFHOST_WORKER_URL: externalTunnel.urls.worker,
+      LODY_E2E_SELFHOST_STREAMS_URL: externalTunnel.urls.streams,
+      LODY_E2E_CA_CERT: externalConfig.caFile,
+      NODE_EXTRA_CA_CERTS: externalConfig.caFile,
+      SSL_CERT_FILE: externalConfig.caFile
+    }
+    return {
+      backend: 'external',
+      url: externalTunnel.urls.convex,
+      workspaceId: wsInfo.workspaceId,
+      workspaceSlug: wsInfo.workspaceSlug,
+      email: account.email,
+      password: account.password,
+      userId: '',
+      acpEventLogPath: '',
+      projectDir: process.env.LODY_ACCEPTANCE_PROJECT_DIR?.trim() || process.cwd(),
+      dataDir: null,
+      externalEnv,
+      supportsDaemonLifecycle: false,
+      proxy: externalTunnel,
+      server: null,
+      async close() {
+        await externalTunnel.close()
+      }
+    }
+  }
+
+  await import('../../scripts/node-test-ts-resolve.mjs')
+  const { startMobileSelfhostServer } =
+    await import('../../../cli-rs/parity-e2e/mobile-selfhost-server.mts')
+  const defaultTargetBin = (name: string) =>
+    join(repoRoot, 'apps/cli-rs/target/main-desktop-cloud/debug', name)
+  const rustCliBin =
+    options.rustCliBin ||
+    process.env.LODY_PARITY_RUST_BIN?.trim() ||
+    process.env.LODY_RUST_CLI_BIN?.trim() ||
+    defaultTargetBin('lody')
+  const scriptedAcpBin =
+    options.scriptedAcpBin ||
+    process.env.LODY_SCRIPTED_ACP_BIN?.trim() ||
+    join(dirname(rustCliBin), 'lody-scripted-acp')
+  const server = await startMobileSelfhostServer({
+    port: 0,
+    httpOnly: true,
+    publicUrl: '',
+    startDaemon: options.startDaemon ?? false,
+    seedE2ee: false,
+    rustBin: rustCliBin,
+    scriptedAcpBin
+  })
+  const {
+    convexUrl: url,
+    workspaceId,
+    workspaceSlug,
+    testAccount: { email, password, userId }
+  } = server.readyInfo
+
+  const requests = channel('http.server.request.start')
+  const observe = (event: unknown) => {
+    const { request, response } = event as { request: IncomingMessage; response: ServerResponse }
+    if (request.socket.localPort !== Number(new URL(url).port)) return
+    if (request.headers.origin === 'null' || request.headers.origin === 'file://') {
+      response.setHeader('Access-Control-Allow-Origin', request.headers.origin)
+      response.setHeader('Access-Control-Allow-Credentials', 'true')
+      response.setHeader(
+        'Access-Control-Allow-Methods',
+        'GET, POST, PUT, HEAD, PATCH, DELETE, OPTIONS'
+      )
+      response.setHeader(
+        'Access-Control-Allow-Headers',
+        request.headers['access-control-request-headers'] ?? 'Content-Type'
+      )
+      response.setHeader(
+        'Access-Control-Expose-Headers',
+        'Set-Better-Auth-Cookie, Stream-Next-Offset, Stream-Up-To-Date, Stream-End-Offset, Stream-Server-Time-Ms, Stream-SSE-Data-Encoding'
+      )
+    }
+  }
+  requests.subscribe(observe)
+
+  return {
+    backend: 'mock',
+    url,
+    workspaceId,
+    workspaceSlug,
+    email,
+    password,
+    userId,
+    acpEventLogPath: server.acpEventLogPath,
+    projectDir: server.projectDir,
+    dataDir: server.dataDir,
+    externalEnv: {},
+    supportsDaemonLifecycle: Boolean(options.startDaemon),
+    proxy: null,
+    server: server as unknown as SharedAcceptanceBackend['server'],
+    async close() {
+      requests.unsubscribe(observe)
+      await server.close()
+    }
+  }
 }

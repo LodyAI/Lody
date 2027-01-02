@@ -35,7 +35,7 @@ export interface CoverageGap {
   pathId: string
   format: 'roost' | 'loro'
   backend: 'mock' | 'external'
-  reason: 'unmapped' | 'not_run' | 'failed'
+  reason: 'unmapped' | 'not_run' | 'not_applicable' | 'failed'
 }
 
 export interface CoverageReport {
@@ -52,7 +52,10 @@ export function loadCriticalPathManifest(manifestPath: string): CriticalPathMani
 
 export function evaluateCriticalPathCoverage(params: {
   manifest: CriticalPathManifest
-  executedSpecs: Map<string, Array<{ title: string; status: 'passed' | 'failed' | 'env_fault' }>>
+  executedSpecs: Map<
+    string,
+    Array<{ title: string; status: 'passed' | 'failed' | 'env_fault' | 'not_applicable' }>
+  >
   activeBackend: 'mock' | 'external'
 }): CoverageReport {
   const { manifest, executedSpecs, activeBackend } = params
@@ -85,6 +88,8 @@ export function evaluateCriticalPathCoverage(params: {
           gaps.push({ pathId: pathEntry.id, format, backend, reason: 'not_run' })
         } else if (match.every((r) => r.status === 'passed')) {
           coveredCells += 1
+        } else if (match.some((r) => r.status === 'not_applicable')) {
+          gaps.push({ pathId: pathEntry.id, format, backend, reason: 'not_applicable' })
         } else {
           gaps.push({ pathId: pathEntry.id, format, backend, reason: 'failed' })
         }

@@ -1,8 +1,6 @@
 import { createHash } from 'node:crypto'
-import { channel } from 'node:diagnostics_channel'
 import { existsSync } from 'node:fs'
 import { appendFile, cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
-import type { IncomingMessage, ServerResponse } from 'node:http'
 import { dirname, join, resolve } from 'node:path'
 import { deflateSync } from 'node:zlib'
 import {
@@ -12,7 +10,12 @@ import {
   type ElectronApplication,
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
-import { DEFAULT_RUST_LOG_FILTER } from './lib/cloud-fixture.mts'
+import {
+  DEFAULT_RUST_LOG_FILTER,
+  closeDesktopApp as closeSharedDesktopApp,
+  createSharedAcceptanceBackend,
+  type SharedAcceptanceBackend
+} from './lib/cloud-fixture.mts'
 import {
   buildMergedTimeline,
   collectEnvironmentInfo,
@@ -23,7 +26,6 @@ import {
 import { selectProject as selectProjectShared } from './lib/host-endpoint.mts'
 import { redactText, redactValue } from './lib/redact.mts'
 import { caseSlug, createSeededRng, deriveCaseSeed, resolveRoundSeed } from './lib/rng.mts'
-import { closeDesktopApp as closeSharedDesktopApp } from './lib/cloud-fixture.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -183,81 +185,15 @@ async function waitForRuntimeReady(page: Page): Promise<void> {
   )
 }
 
-interface SelfhostContext {
-  readonly server: Awaited<
-    ReturnType<
-      typeof import('../../cli-rs/parity-e2e/mobile-selfhost-server.mts').startMobileSelfhostServer
-    >
-  >
-  readonly url: string
-  readonly workspaceId: string
-  readonly workspaceSlug: string
-  readonly email: string
-  readonly password: string
-  readonly userId: string
-  readonly acpEventLogPath: string
-  readonly projectDir: string
-  close(): Promise<void>
-}
+type SelfhostContext = SharedAcceptanceBackend
 
 async function startSharedSelfhost(opts: { startDaemon?: boolean } = {}): Promise<SelfhostContext> {
-  await import('../scripts/node-test-ts-resolve.mjs')
-  const { startMobileSelfhostServer } =
-    await import('../../cli-rs/parity-e2e/mobile-selfhost-server.mts')
-  const server = await startMobileSelfhostServer({
-    port: 0,
-    httpOnly: true,
-    publicUrl: '',
+  return createSharedAcceptanceBackend({
     startDaemon: opts.startDaemon ?? false,
-    seedE2ee: false,
-    rustBin: rustCliBin,
+    repoRoot,
+    rustCliBin,
     scriptedAcpBin
   })
-  const {
-    convexUrl: url,
-    workspaceId,
-    workspaceSlug,
-    testAccount: { email, password, userId }
-  } = server.readyInfo
-
-  const requests = channel('http.server.request.start')
-  const observe = (event: unknown) => {
-    const { request, response } = event as { request: IncomingMessage; response: ServerResponse }
-    if (request.socket.localPort !== Number(new URL(url).port)) return
-    if (request.headers.origin === 'null' || request.headers.origin === 'file://') {
-      response.setHeader('Access-Control-Allow-Origin', request.headers.origin)
-      response.setHeader('Access-Control-Allow-Credentials', 'true')
-      response.setHeader(
-        'Access-Control-Allow-Methods',
-        'GET, POST, PUT, HEAD, PATCH, DELETE, OPTIONS'
-      )
-      response.setHeader(
-        'Access-Control-Allow-Headers',
-        request.headers['access-control-request-headers'] ?? 'Content-Type'
-      )
-      response.setHeader(
-        'Access-Control-Expose-Headers',
-        'Set-Better-Auth-Cookie, Stream-Next-Offset, Stream-Up-To-Date, Stream-End-Offset, Stream-Server-Time-Ms, Stream-SSE-Data-Encoding'
-      )
-    }
-  }
-  requests.subscribe(observe)
-
-  return {
-    server,
-    url,
-    workspaceId,
-    workspaceSlug,
-    email,
-    password,
-    userId,
-    acpEventLogPath: server.acpEventLogPath,
-    projectDir: server.projectDir,
-    async close() {
-      requests.unsubscribe(observe)
-      await server.close()
-    }
-  }
 }
 
 interface DesktopClient {
@@ -331,6 +267,7 @@ async function createDesktopClient(ctx: SelfhostContext, label: string): Promise
         LODY_E2E: '1',
         ...(process.env.LODY_E2E_SHOW_WINDOW === '1' ? { LODY_E2E_SHOW_WINDOW: '1' } : {}),
         LODY_E2E_SELFHOST_URL: ctx.url,
+        ...ctx.externalEnv,
         LODY_E2EE_DEV_CUSTODY: '1',
         LODY_APP_SERVER_BIN: appServerBin,
         LODY_RUST_CLI_BIN: rustCliBin,
@@ -529,7 +466,7 @@ async function createDesktopClient(ctx: SelfhostContext, label: string): Promise
           )
         }
       }
-      if (ctx.server.dataDir && existsSync(join(ctx.server.dataDir, 'logs'))) {
+      if (ctx.server?.dataDir && existsSync(join(ctx.server.dataDir, 'logs'))) {
         await cp(join(ctx.server.dataDir, 'logs'), info.outputPath(`remote-daemon-logs-${label}`), {
           recursive: true
         }).catch(() => undefined)
@@ -596,7 +533,7 @@ async function createDesktopClient(ctx: SelfhostContext, label: string): Promise
         return contents.join('\n').split('\n').filter(Boolean)
       }
       const daemonLines = await readLines(join(dataDir, 'logs'))
-      const remoteDaemonLines = ctx.server.dataDir
+      const remoteDaemonLines = ctx.server?.dataDir
         ? await readLines(join(ctx.server.dataDir, 'logs'))
         : []
       const { events, diagnosis } = buildMergedTimeline({
@@ -1309,7 +1246,7 @@ for (const format of ['roost', 'loro'] as const) {
           test.info().outputPath(`acp-events-two-desktops-${format}.jsonl`)
         ).catch(() => undefined)
       }
-      const cloudState = await ctx.server.getState().catch(() => ({}))
+      const cloudState = (await ctx.server?.getState().catch(() => ({}))) ?? {}
       await writeFile(
         test.info().outputPath(`cloud-state-two-desktops-${format}.json`),
         JSON.stringify(cloudState, null, 2),
@@ -1384,8 +1321,20 @@ for (const format of ['roost', 'loro'] as const) {
   test(`remote daemon (${format}): send, stream, stop, queue, attachment, and offline-to-online single delivery`, async () => {
     console.log(`[multi:remote-${format}] 1. starting selfhost with remote daemon...`)
     const ctx = await startSharedSelfhost({ startDaemon: true })
+    if (!ctx.supportsDaemonLifecycle || !ctx.server) {
+      await ctx.close()
+      test.info().annotations.push({
+        type: 'not_applicable',
+        description: `backend=${ctx.backend} does not support managed remote daemon stop/restart lifecycle`
+      })
+      test.skip(
+        true,
+        `NOT_APPLICABLE: backend=${ctx.backend} does not support managed remote daemon stop/restart lifecycle`
+      )
+    }
+    const server = ctx.server!
     console.log(
-      `[multi:remote-${format}] 2. selfhost ready machineId=${ctx.server.readyInfo.machineId} daemonPid=${ctx.server.readyInfo.daemonPid}`
+      `[multi:remote-${format}] 2. selfhost ready machineId=${server.readyInfo.machineId} daemonPid=${server.readyInfo.daemonPid}`
     )
     const d = await createDesktopClient(ctx, `remote-${format}`)
     let failed = false
@@ -1498,7 +1447,7 @@ for (const format of ['roost', 'loro'] as const) {
       })
 
       // 5. Remote machine goes offline -> send -> observe UI -> restore online -> delivered exactly once.
-      await ctx.server.stopDaemon!()
+      await ctx.server!.stopDaemon!()
       const offlineToken = `rem-offline-${format}-${currentCaseRng().uuid().slice(0, 8)}`
       await page.waitForTimeout(1000)
       await composer.fill(`[MARK:${offlineToken}]`)
@@ -1519,7 +1468,7 @@ for (const format of ['roost', 'loro'] as const) {
         (await viewport.getByText(offlineToken, { exact: false }).count()) > 0
       const fakeReplyOffline =
         (await viewport.getByText(`Echo: [MARK:${offlineToken}]`, { exact: false }).count()) > 0
-      const stateBeforeRestart = await ctx.server.getState().catch(() => ({}))
+      const stateBeforeRestart = (await ctx.server?.getState().catch(() => ({}))) ?? {}
       console.log(
         `[multi:remote-${format}] offline state:`,
         JSON.stringify({
@@ -1544,7 +1493,7 @@ for (const format of ['roost', 'loro'] as const) {
       expect(fakeReplyOffline).toBe(false)
 
       const restartStartedAt = Date.now()
-      await ctx.server.restartDaemon!()
+      await ctx.server!.restartDaemon!()
       const restartDoneMs = Date.now() - restartStartedAt
       let deliveredAfterMs: number | null = null
       let acpOfflineCount = 0
@@ -1598,7 +1547,7 @@ for (const format of ['roost', 'loro'] as const) {
     } catch (error) {
       failed = true
       await d.saveFailureArtifacts(`failure-remote-daemon-${format}`, error)
-      if (existsSync(join(ctx.server.dataDir, 'logs'))) {
+      if (ctx.server?.dataDir && existsSync(join(ctx.server.dataDir, 'logs'))) {
         await cp(
           join(ctx.server.dataDir, 'logs'),
           test.info().outputPath(`remote-daemon-logs-${format}`),

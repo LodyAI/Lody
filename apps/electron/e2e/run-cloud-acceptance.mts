@@ -373,6 +373,7 @@ const perCase = new Map<
     caseSeed: string
     passed: number
     failed: number
+    notApplicable: number
     envFault: number
     total: number
     artifactDirs: string[]
@@ -517,6 +518,7 @@ if (runDesktop) {
             caseSeed: deriveCaseSeed(seed, spec.title),
             passed: 0,
             failed: 0,
+            notApplicable: 0,
             envFault: 0,
             total: 0,
             artifactDirs: []
@@ -527,6 +529,7 @@ if (runDesktop) {
             specEntry?.buildMode === 'local' && localElectronDir ? localElectronDir : electronDir
           const caseDir = join(roundDir, `${caseSlug(spec.title)}-r${i}`)
           const caseEnvFault = existsSync(join(caseDir, 'env-fault.json'))
+          const caseNotApplicable = existsSync(join(caseDir, 'not-applicable.json'))
           let diagnosisEnvFault: string | null = null
           const diagnosisJsonPath = join(caseDir, 'diagnosis.json')
           if (existsSync(diagnosisJsonPath)) {
@@ -540,12 +543,17 @@ if (runDesktop) {
             }
           }
           const allOk = spec.results.length > 0 && spec.results.every((r) => r.ok)
+          const allSkipped =
+            spec.results.length > 0 && spec.results.every((r) => r.status === 'skipped')
           if (caseEnvFault || diagnosisEnvFault) {
             entry.envFault += 1
             entry.artifactDirs.push(caseDir)
             sawCaseEnvFault = true
             proc.status = 'env_fault'
             envFaultReason ??= diagnosisEnvFault ?? `backend_env_fault_in_case:${spec.title}`
+          } else if (caseNotApplicable || allSkipped) {
+            entry.notApplicable += 1
+            if (caseNotApplicable) entry.artifactDirs.push(caseDir)
           } else if (allOk) {
             entry.passed += 1
           } else {
@@ -637,15 +645,19 @@ const cases = Array.from(perCase.values()).map((c) => ({
   ...c,
   status: (c.envFault > 0
     ? 'env_fault'
-    : c.failed === 0 && c.passed === c.total
-      ? 'passed'
-      : 'failed') as 'passed' | 'failed' | 'env_fault'
+    : c.failed > 0
+      ? 'failed'
+      : c.notApplicable > 0 && c.passed === 0
+        ? 'not_applicable'
+        : c.passed === c.total
+          ? 'passed'
+          : 'failed') as 'passed' | 'failed' | 'env_fault' | 'not_applicable'
 }))
 
 // Evaluate critical-path coverage and spec case-count integrity (when not filtered by --grep).
 const executedSpecs = new Map<
   string,
-  Array<{ title: string; status: 'passed' | 'failed' | 'env_fault' }>
+  Array<{ title: string; status: 'passed' | 'failed' | 'env_fault' | 'not_applicable' }>
 >()
 for (const c of cases) {
   const list = executedSpecs.get(c.specFile) ?? []
@@ -720,6 +732,7 @@ if (cases.length > 0) {
       case: c.title,
       seed: c.caseSeed,
       passed: `${c.passed}/${c.total}`,
+      notApplicable: c.notApplicable,
       envFault: c.envFault,
       status: c.status
     }))
@@ -734,6 +747,10 @@ for (const c of cases) {
   if (c.status === 'failed' && c.rerunCommand) {
     console.error(`[acceptance] FAILED: ${c.specFile} :: ${c.title}`)
     console.error(`[acceptance]   Rerun: ${c.rerunCommand}`)
+  } else if (c.status === 'not_applicable') {
+    console.error(
+      `[acceptance] NOT_APPLICABLE: ${c.specFile} :: ${c.title} (not counted as pass or failure)`
+    )
   } else if (c.status === 'env_fault') {
     console.error(
       `[acceptance] ENV_FAULT: ${c.specFile} :: ${c.title} (not counted as product failure or pass)`
