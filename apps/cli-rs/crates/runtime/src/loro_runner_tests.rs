@@ -2845,53 +2845,58 @@ async fn local_pending_permissions_includes_async_elicitations_after_idle_and_ho
                 tool_kind: Some("other".to_string()),
             },
         );
-        let mut async_sink = sink.clone();
-        async_sink.writer = None;
-        guard.async_elicitations.insert(
-            "req-async-1".to_string(),
-            crate::session_history_sink::AsyncElicitationMeta {
-                agent_instance_id: "w_local_async".to_string(),
-                perm: PendingPermMeta {
-                    interaction: crate::session_history_sink::PendingInteraction {
-                        interaction_id: "int-async-secret".to_string(),
-                        turn_id: "a_local_1".to_string(),
-                        created_at: 2_000,
-                        tool_call: json!({
-                            "type": "tool_call",
-                            "toolCallId": "tc-async-1",
-                            "permissionRequest": {
-                                "requestId": "req-async-1",
-                                "options": [{ "optionId": "answer", "name": "Submit", "kind": "allow_once" }],
-                                "_meta": {
-                                    "codex": {
-                                        "delivery": "async",
-                                        "requestUserInput": {
-                                            "autoResolveAtEpochSeconds": 1760000090,
-                                            "questions": [{ "id": "q2", "question": "Async?" }]
+        for (req_id, int_id, created_at) in [
+            ("req-async-1", "int-async-secret", 2_000u64),
+            ("req-async-2", "int-async-secret-2", 3_000u64),
+        ] {
+            let mut async_sink = sink.clone();
+            async_sink.writer = None;
+            guard.async_elicitations.insert(
+                req_id.to_string(),
+                crate::session_history_sink::AsyncElicitationMeta {
+                    agent_instance_id: "w_local_async".to_string(),
+                    perm: PendingPermMeta {
+                        interaction: crate::session_history_sink::PendingInteraction {
+                            interaction_id: int_id.to_string(),
+                            turn_id: "a_local_1".to_string(),
+                            created_at,
+                            tool_call: json!({
+                                "type": "tool_call",
+                                "toolCallId": format!("tc-{req_id}"),
+                                "permissionRequest": {
+                                    "requestId": req_id,
+                                    "options": [{ "optionId": "answer", "name": "Submit", "kind": "allow_once" }],
+                                    "_meta": {
+                                        "codex": {
+                                            "delivery": "async",
+                                            "requestUserInput": {
+                                                "autoResolveAtEpochSeconds": 1760000090,
+                                                "questions": [{ "id": "q2", "question": "Async?" }]
+                                            }
                                         }
                                     }
                                 }
-                            }
-                        }),
+                            }),
+                        },
+                        owner: sync_owner.clone(),
+                        tool_call_id: format!("tc-{req_id}"),
+                        options: vec![
+                            json!({ "optionId": "answer", "name": "Submit", "kind": "allow_once" }),
+                        ],
+                        title: None,
+                        tool_kind: Some("other".to_string()),
                     },
-                    owner: sync_owner.clone(),
-                    tool_call_id: "tc-async-1".to_string(),
-                    options: vec![
-                        json!({ "optionId": "answer", "name": "Submit", "kind": "allow_once" }),
-                    ],
-                    title: None,
-                    tool_kind: Some("other".to_string()),
+                    port: Arc::clone(&reply_port) as Arc<dyn AcpSessionPort>,
+                    sink: async_sink,
                 },
-                port: Arc::clone(&reply_port) as Arc<dyn AcpSessionPort>,
-                sink: async_sink,
-            },
-        );
+            );
+        }
     }
 
     // While running, pending_permissions must include BOTH turn-scoped and async items,
     // and must NEVER expose internal interactionId.
     let items_running = runner.pending_permissions(&ws, sid, 1_760_000_000_000, 32);
-    assert_eq!(items_running.len(), 2, "running items: {items_running:?}");
+    assert_eq!(items_running.len(), 3, "running items: {items_running:?}");
     let serialized = serde_json::to_string(&items_running).unwrap();
     assert!(!serialized.contains("int-sync-secret"));
     assert!(!serialized.contains("int-async-secret"));
@@ -2922,7 +2927,7 @@ async fn local_pending_permissions_includes_async_elicitations_after_idle_and_ho
             .is_none()
     );
 
-    // Finish the turn -> phase becomes Idle. Local pending_permissions must STILL return the live async elicitation!
+    // Finish the turn -> phase becomes Idle. Local pending_permissions must STILL return live async elicitations!
     drop(
         runner
             .handle_kernel_event(
@@ -2948,12 +2953,13 @@ async fn local_pending_permissions_includes_async_elicitations_after_idle_and_ho
     assert!(matches!(slot.lock().state.phase, SessionPhase::Idle { .. }));
 
     let items_idle = runner.pending_permissions(&ws, sid, 1_760_000_000_000, 32);
-    assert_eq!(items_idle.len(), 1, "idle async items: {items_idle:?}");
+    assert_eq!(items_idle.len(), 2, "idle async items: {items_idle:?}");
     assert_eq!(items_idle[0]["requestId"], "req-async-1");
     assert_eq!(items_idle[0]["contextComplete"], json!(true));
+    assert_eq!(items_idle[1]["requestId"], "req-async-2");
 
     // Hold on the async elicitation in Idle strips its autoResolve metadata.
-    assert!(runner.hold_local_permission(&ws, sid, (&sync_owner, "tc-async-1"), "req-async-1"));
+    assert!(runner.hold_local_permission(&ws, sid, (&sync_owner, "tc-req-async-1"), "req-async-1"));
     let items_idle_held = runner.pending_permissions(&ws, sid, 1_760_000_000_000, 32);
     assert!(
         items_idle_held[0]
@@ -2963,12 +2969,38 @@ async fn local_pending_permissions_includes_async_elicitations_after_idle_and_ho
             .is_none()
     );
 
-    // Local reply to the async elicitation while Idle succeeds and forwards to ACP.
+    // Forged optionId must be rejected on canonical reply_local_permission without removing the async item.
+    let bogus_replied = runner
+        .reply_local_permission(
+            &ws,
+            sid,
+            (&sync_owner, "tc-req-async-1"),
+            &PermissionDecision {
+                request_id: "req-async-1".to_string(),
+                cancelled: false,
+                selected_option_id: Some("forged_option".to_string()),
+                notes: None,
+                meta: None,
+            },
+        )
+        .await;
+    assert!(
+        !bogus_replied,
+        "invalid optionId must be rejected for async elicitation"
+    );
+    assert_eq!(
+        runner
+            .pending_permissions(&ws, sid, 1_760_000_000_000, 32)
+            .len(),
+        2
+    );
+
+    // Valid local reply to req-async-1 while Idle succeeds, forwards to ACP, and removes it from the list.
     let replied = runner
         .reply_local_permission(
             &ws,
             sid,
-            (&sync_owner, "tc-async-1"),
+            (&sync_owner, "tc-req-async-1"),
             &PermissionDecision {
                 request_id: "req-async-1".to_string(),
                 cancelled: false,
@@ -2987,6 +3019,83 @@ async fn local_pending_permissions_includes_async_elicitations_after_idle_and_ho
             && r.selected_option_id.as_deref() == Some("answer")
             && !r.cancelled
     }));
+    let after_reply = runner.pending_permissions(&ws, sid, 1_760_000_000_000, 32);
+    assert_eq!(
+        after_reply.len(),
+        1,
+        "answered async elicitation must disappear from list: {after_reply:?}"
+    );
+    assert_eq!(after_reply[0]["requestId"], "req-async-2");
+    assert!(
+        !runner
+            .reply_local_permission(
+                &ws,
+                sid,
+                (&sync_owner, "tc-req-async-1"),
+                &PermissionDecision {
+                    request_id: "req-async-1".to_string(),
+                    cancelled: false,
+                    selected_option_id: Some("answer".to_string()),
+                    notes: None,
+                    meta: None,
+                },
+            )
+            .await,
+        "repeat reply after removal must return false"
+    );
+
+    // Once the agent instance exits (exited flag), remaining async elicitations are no longer listed or actionable.
+    if let Some(warm) = slot.lock().warm.as_ref() {
+        warm.exited.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    assert!(
+        runner
+            .pending_permissions(&ws, sid, 1_760_000_000_000, 32)
+            .is_empty(),
+        "exited agent instance must not list async elicitations"
+    );
+    assert!(!runner.hold_local_permission(
+        &ws,
+        sid,
+        (&sync_owner, "tc-req-async-2"),
+        "req-async-2"
+    ));
+    assert!(
+        !runner
+            .reply_local_permission(
+                &ws,
+                sid,
+                (&sync_owner, "tc-req-async-2"),
+                &PermissionDecision {
+                    request_id: "req-async-2".to_string(),
+                    cancelled: false,
+                    selected_option_id: Some("answer".to_string()),
+                    notes: None,
+                    meta: None,
+                },
+            )
+            .await
+    );
+
+    // Retiring the warm agent cancels and removes req-async-2 permanently.
+    if let Some(warm) = slot.lock().warm.as_ref() {
+        warm.exited
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+    crate::kernel_action_exec::SessionSlot::retire_warm_from_slot(&slot, None).await;
+    assert!(
+        reply_port
+            .replies
+            .lock()
+            .iter()
+            .any(|r| r.request_id == "req-async-2" && r.cancelled)
+    );
+    assert!(
+        runner
+            .pending_permissions(&ws, sid, 1_760_000_000_000, 32)
+            .is_empty(),
+        "retired agent instance must not list async elicitations"
+    );
 }
 
 #[cfg(test)]

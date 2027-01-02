@@ -90,6 +90,43 @@ pub(crate) fn resident_agents(
         .collect()
 }
 
+fn valid_local_permission_selection(
+    meta: &crate::session_history_sink::PendingPermMeta,
+    decision: &PermissionDecision,
+) -> bool {
+    if decision.cancelled {
+        return true;
+    }
+    let Some(opt_id) = decision
+        .selected_option_id
+        .as_deref()
+        .filter(|s| valid_perm_option_id(s))
+    else {
+        return false;
+    };
+    let (safe_options, options_valid) = sanitize_perm_options(&meta.options);
+    if !options_valid {
+        return false;
+    }
+    let Some(selected_kind) = safe_options.iter().find_map(|opt| {
+        (opt.get("optionId").and_then(Value::as_str) == Some(opt_id))
+            .then(|| opt.get("kind").and_then(Value::as_str))
+            .flatten()
+    }) else {
+        return false;
+    };
+    let is_allow = matches!(selected_kind, "allow_once" | "allow_always");
+    if !is_allow {
+        return true;
+    }
+    let has_ask_meta = meta
+        .interaction
+        .tool_call
+        .pointer("/permissionRequest/_meta")
+        .is_some();
+    crate::sanitize_perm_title(meta.title.as_deref()).is_some() || has_ask_meta
+}
+
 fn valid_perm_option_id(raw: &str) -> bool {
     !raw.is_empty() && raw.len() <= 256 && raw.trim() == raw && !raw.contains('\0')
 }
@@ -605,6 +642,8 @@ impl LoroSessionRunner {
                                 && stored.is_none_or(|(owner, tool)| {
                                     owner == &entry.perm.owner && tool == entry.perm.tool_call_id
                                 })
+                                && (!check_option_and_deadline
+                                    || valid_local_permission_selection(&entry.perm, decision))
                         });
                     if matches {
                         guard
@@ -714,35 +753,9 @@ impl LoroSessionRunner {
                     if pending
                         .deadline_ms
                         .is_some_and(|deadline| now_ms >= deadline)
+                        || !valid_local_permission_selection(meta, decision)
                     {
                         continue;
-                    }
-                    if !decision.cancelled {
-                        let Some(opt_id) = decision
-                            .selected_option_id
-                            .as_deref()
-                            .filter(|s| valid_perm_option_id(s))
-                        else {
-                            continue;
-                        };
-                        let (safe_options, options_valid) = sanitize_perm_options(&meta.options);
-                        if !options_valid {
-                            continue;
-                        }
-                        let Some(selected_kind) = safe_options.iter().find_map(|opt| {
-                            (opt.get("optionId").and_then(Value::as_str) == Some(opt_id))
-                                .then(|| opt.get("kind").and_then(Value::as_str))
-                                .flatten()
-                        }) else {
-                            continue;
-                        };
-                        // Grant options (`allow_once` / `allow_always`) require non-empty
-                        // permission context (title). Explicit `reject_*` options remain
-                        // usable when options are strictly valid.
-                        let is_allow = matches!(selected_kind, "allow_once" | "allow_always");
-                        if is_allow && crate::sanitize_perm_title(meta.title.as_deref()).is_none() {
-                            continue;
-                        }
                     }
                 }
                 let Some(perm_meta) = guard.pending_perm_meta.remove(&decision.request_id) else {
