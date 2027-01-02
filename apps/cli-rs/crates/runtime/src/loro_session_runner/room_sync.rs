@@ -328,12 +328,38 @@ impl LoroSessionRunner {
             .await;
     }
 
+    pub(crate) async fn release_foreign_session_with_seq(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        pre_meta_read_seq: u64,
+    ) {
+        // Guard against stale Doc/RoostStream reads racing with ownership returning A -> B -> A
+        // and accepting a fresh RPC offer before teardown runs.
+        if self.clear_rpc_pending_turns_before_ownership_loss(
+            workspace_id,
+            session_id,
+            pre_meta_read_seq,
+        ) {
+            self.reschedule_if_owned_in_meta(workspace_id, session_id)
+                .await;
+            return;
+        }
+        self.close_session_all_resources(workspace_id, session_id, false)
+            .await;
+    }
+
     pub(crate) async fn release_foreign_session_runtime(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
     ) {
-        self.clear_all_rpc_pending_turns(&workspace_id.0, session_id);
+        let pre_read_seq = self.rpc_offer_seq.load(std::sync::atomic::Ordering::SeqCst);
+        let retained_newer = self.clear_rpc_pending_turns_before_ownership_loss(
+            workspace_id,
+            session_id,
+            pre_read_seq,
+        );
         self.clear_startup_recovery_for_session(&workspace_id.0, session_id);
         let slot_opt = self
             .slots
@@ -374,11 +400,14 @@ impl LoroSessionRunner {
                 evict_slot_and_take_rescan(&self.slots, workspace_id, session_id, &slot);
             if evicted {
                 self.push_presence(&workspace_id.0, session_id, None);
-                if rescan_requested {
+                if rescan_requested || retained_newer {
                     self.reschedule_if_owned_in_meta(workspace_id, session_id)
                         .await;
                 }
             }
+        } else if retained_newer {
+            self.reschedule_if_owned_in_meta(workspace_id, session_id)
+                .await;
         }
     }
 
@@ -624,6 +653,8 @@ impl LoroSessionRunner {
                     if owned_ids.contains(sid.as_str()) {
                         continue;
                     }
+                    let pre_meta_read_seq =
+                        self.rpc_offer_seq.load(std::sync::atomic::Ordering::SeqCst);
                     match dp_read_session_meta_entry(
                         Arc::clone(&self.data_plane),
                         workspace_id.clone(),
@@ -634,7 +665,13 @@ impl LoroSessionRunner {
                         Ok(Some(info))
                             if info.machine_id != mid || info.is_archived || info.is_deleted =>
                         {
-                            self.clear_all_rpc_pending_turns(&workspace_id.0, &sid);
+                            if self.clear_rpc_pending_turns_before_ownership_loss(
+                                &workspace_id,
+                                &sid,
+                                pre_meta_read_seq,
+                            ) {
+                                self.schedule_session_drain(workspace_id.clone(), sid.clone());
+                            }
                         }
                         Ok(None) => {
                             let dp_del = Arc::clone(&self.data_plane);
@@ -647,8 +684,13 @@ impl LoroSessionRunner {
                             .ok()
                             .and_then(Result::ok)
                                 == Some(true)
+                                && self.clear_rpc_pending_turns_before_ownership_loss(
+                                    &workspace_id,
+                                    &sid,
+                                    pre_meta_read_seq,
+                                )
                             {
-                                self.clear_all_rpc_pending_turns(&workspace_id.0, &sid);
+                                self.schedule_session_drain(workspace_id.clone(), sid.clone());
                             }
                         }
                         _ => {}
@@ -771,6 +813,8 @@ impl LoroSessionRunner {
                 else {
                     return;
                 };
+                let pre_meta_read_seq =
+                    self.rpc_offer_seq.load(std::sync::atomic::Ordering::SeqCst);
                 let meta = match dp_read_session_meta_entry(
                     Arc::clone(&self.data_plane),
                     workspace_id.clone(),
@@ -783,8 +827,12 @@ impl LoroSessionRunner {
                 };
                 if meta.machine_id != mid || meta.is_deleted {
                     if self.needs_session_cleanup(&workspace_id.0, &session_id) {
-                        self.release_foreign_session(&workspace_id, &session_id)
-                            .await;
+                        self.release_foreign_session_with_seq(
+                            &workspace_id,
+                            &session_id,
+                            pre_meta_read_seq,
+                        )
+                        .await;
                     }
                     if meta.machine_id == mid && meta.is_deleted {
                         self.cleanup_deleted_session_worktree(&workspace_id, &meta)
@@ -836,6 +884,8 @@ impl LoroSessionRunner {
                 self.schedule_session_drain(workspace_id, session_id);
             }
             DataPlaneRoom::RoostStream { session_id } => {
+                let pre_meta_read_seq =
+                    self.rpc_offer_seq.load(std::sync::atomic::Ordering::SeqCst);
                 if let Ok(Some(meta)) = dp_read_session_meta_entry(
                     Arc::clone(&self.data_plane),
                     workspace_id.clone(),
@@ -845,8 +895,12 @@ impl LoroSessionRunner {
                 {
                     if meta.machine_id != mid || meta.is_deleted {
                         if self.needs_session_cleanup(&workspace_id.0, &session_id) {
-                            self.release_foreign_session(&workspace_id, &session_id)
-                                .await;
+                            self.release_foreign_session_with_seq(
+                                &workspace_id,
+                                &session_id,
+                                pre_meta_read_seq,
+                            )
+                            .await;
                         }
                         if meta.machine_id == mid && meta.is_deleted {
                             self.cleanup_deleted_session_worktree(&workspace_id, &meta)

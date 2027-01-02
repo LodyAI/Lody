@@ -179,7 +179,10 @@ fn inspect_mq_container(doc: &LoroDoc) -> MqReadState {
     }
 }
 
-fn count_active_mq_items(mq: &LoroMovableList) -> usize {
+fn count_active_mq_items(
+    mq: &LoroMovableList,
+    history_user_ids: &std::collections::HashSet<&str>,
+) -> usize {
     match loro_value_to_json(&mq.get_deep_value()) {
         Value::Array(arr) => arr
             .iter()
@@ -187,6 +190,12 @@ fn count_active_mq_items(mq: &LoroMovableList) -> usize {
                 item.is_object()
                     && item.get("isEditing").and_then(Value::as_bool) != Some(true)
                     && item.get("paused").and_then(Value::as_bool) != Some(true)
+                    && item
+                        .get("userTurnId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .is_none_or(|id| !history_user_ids.contains(id))
             })
             .count(),
         _ => 0,
@@ -234,8 +243,19 @@ pub(crate) fn read_session_doc_snapshot_fields(
             _ => None,
         })
         .unwrap_or_default();
+    let history_user_ids: std::collections::HashSet<&str> = history
+        .iter()
+        .filter(|entry| entry.get("role").and_then(Value::as_str) == Some("user"))
+        .filter_map(|entry| {
+            entry
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+        })
+        .collect();
     let queued_count = match inspect_mq_container(&doc) {
-        MqReadState::MovableList(mq) => count_active_mq_items(&mq),
+        MqReadState::MovableList(mq) => count_active_mq_items(&mq, &history_user_ids),
         MqReadState::Missing | MqReadState::Malformed => 0,
     };
     Ok(Some(SessionDocReadSnapshot {
@@ -697,6 +717,76 @@ mod tests {
             Some("hello loro")
         );
         assert_eq!(snap.queued_count, 1);
+    }
+
+    #[test]
+    fn read_session_doc_snapshot_fields_deduplicates_mq_item_already_in_history() {
+        let hub = LoroEngineHub::in_memory(MachineId("m-dedup-mq".to_string()));
+        let ws = WorkspaceId("ws-dedup-mq".to_string());
+        let doc = LoroDoc::new();
+        let history = doc.get_list("history");
+        let h_entry = [
+            (
+                "id".to_string(),
+                LoroValue::String("inbox-same-turn".into()),
+            ),
+            ("role".to_string(), LoroValue::String("user".into())),
+        ]
+        .into_iter()
+        .collect::<std::collections::HashMap<_, _>>();
+        history
+            .push(LoroValue::Map(h_entry.into()))
+            .expect("push history entry");
+        let mq = doc.get_movable_list("mq");
+        mq.push(LoroValue::Map(
+            [
+                (
+                    "userTurnId".to_string(),
+                    LoroValue::String("inbox-same-turn".into()),
+                ),
+                (
+                    "task".to_string(),
+                    LoroValue::String("promoted turn".into()),
+                ),
+            ]
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>()
+            .into(),
+        ))
+        .expect("push duplicate mq entry");
+        mq.push(LoroValue::Map(
+            [
+                (
+                    "userTurnId".to_string(),
+                    LoroValue::String("inbox-next-turn".into()),
+                ),
+                ("task".to_string(), LoroValue::String("still queued".into())),
+            ]
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>()
+            .into(),
+        ))
+        .expect("push distinct mq entry");
+        let snapshot_bytes = doc.export(ExportMode::Snapshot).expect("export snapshot");
+        hub.import_room_delta(
+            &ws,
+            &DataPlaneRoom::Doc {
+                doc_id: "session-sess-dedup".to_string(),
+            },
+            DataPlaneDelta::DocUpdate {
+                data_base64: STANDARD.encode(snapshot_bytes),
+            },
+        )
+        .expect("import doc snapshot");
+
+        let snap = read_session_doc_snapshot_fields(&hub, &ws, "sess-dedup")
+            .expect("read doc snapshot")
+            .expect("snapshot exists");
+        assert_eq!(snap.history.len(), 1);
+        assert_eq!(
+            snap.queued_count, 1,
+            "already-promoted mq item must not be double-counted"
+        );
     }
 
     #[test]

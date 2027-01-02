@@ -199,6 +199,10 @@ mod cases {
     struct FaultyOpInbox {
         ops: Mutex<BTreeMap<(String, String), StoredOperationRecord>>,
         get_override: Mutex<Option<PortResult<Option<StoredOperationRecord>>>>,
+        list_active_failures_remaining: Mutex<usize>,
+        list_active_error_kind: Mutex<PortErrorKind>,
+        list_active_calls: AtomicUsize,
+        list_active_tx: tokio::sync::watch::Sender<usize>,
         expire_behavior: Mutex<ExpireBehavior>,
     }
 
@@ -209,9 +213,14 @@ mod cases {
                 (op.requester_session_id.clone(), op.operation_id.clone()),
                 op,
             );
+            let (list_active_tx, _list_active_rx) = tokio::sync::watch::channel(0usize);
             Self {
                 ops: Mutex::new(ops),
                 get_override: Mutex::new(None),
+                list_active_failures_remaining: Mutex::new(0),
+                list_active_error_kind: Mutex::new(PortErrorKind::Unavailable),
+                list_active_calls: AtomicUsize::new(0),
+                list_active_tx,
                 expire_behavior: Mutex::new(ExpireBehavior::SettleTimedOut),
             }
         }
@@ -255,6 +264,17 @@ mod cases {
                 .cloned())
         }
         fn list_active_operations(&self) -> PortResult<Vec<StoredOperationRecord>> {
+            let count = self.list_active_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            self.list_active_tx.send_replace(count);
+            let mut remaining = self.list_active_failures_remaining.lock();
+            if *remaining > 0 {
+                *remaining -= 1;
+                let kind = *self.list_active_error_kind.lock();
+                return Err(PortError::new(
+                    kind,
+                    "injected startup list_active_operations failure",
+                ));
+            }
             Ok(self
                 .ops
                 .lock()
@@ -580,5 +600,133 @@ mod cases {
         );
         assert_eq!(pushes.load(Ordering::SeqCst), 1);
         runtime.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn attach_remote_sync_handle_retries_transient_startup_list_error_and_stops_on_shutdown()
+    {
+        let base_ms = 1_760_000_000_000i64;
+        let deadline_ms = base_ms + 60_000;
+        let op = sample_remote_op(base_ms, deadline_ms);
+
+        async fn wait_for_list_calls(
+            rx: &mut tokio::sync::watch::Receiver<usize>,
+            expected: usize,
+        ) {
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if *rx.borrow_and_update() >= expected {
+                        return;
+                    }
+                    rx.changed().await.expect("list_active watch open");
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "timed out waiting for list_active_operations call #{expected} (last={})",
+                    *rx.borrow()
+                )
+            });
+        }
+
+        // 1. Transient failures on startup list_active_operations must retry with backoff and recover.
+        let clock = Arc::new(VirtualClock::new(1_760_000_000_000u64));
+        let inbox = Arc::new(FaultyOpInbox::new(op.clone()));
+        let pushes = Arc::new(AtomicUsize::new(0));
+        let (push_signal, mut push_rx) = tokio::sync::watch::channel(0u64);
+        let runtime = build_test_runtime(
+            clock,
+            Arc::clone(&inbox),
+            None,
+            Arc::clone(&pushes),
+            push_signal.clone(),
+        );
+        // Arm failures after `with_data_plane` completes its initial history reconcile call.
+        inbox.list_active_calls.store(0, Ordering::SeqCst);
+        inbox.list_active_tx.send_replace(0);
+        *inbox.list_active_failures_remaining.lock() = 2;
+        let mut list_rx = inbox.list_active_tx.subscribe();
+        let sync_handle = Arc::new(CountingSyncHandle {
+            pushes: Arc::clone(&pushes),
+            push_signal,
+        });
+        runtime.attach_remote_sync_handle(sync_handle);
+
+        tokio::task::yield_now().await;
+        assert_eq!(inbox.list_active_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(pushes.load(Ordering::SeqCst), 0);
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        wait_for_list_calls(&mut list_rx, 2).await;
+        tokio::task::yield_now().await;
+        assert_eq!(pushes.load(Ordering::SeqCst), 0);
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        wait_for_list_calls(&mut list_rx, 3).await;
+        tokio::time::timeout(Duration::from_secs(1), push_rx.changed())
+            .await
+            .expect("startup recovery retry must push after transient list errors clear")
+            .expect("push signal open");
+        assert_eq!(pushes.load(Ordering::SeqCst), 1);
+        runtime.shutdown().await;
+
+        // 2. Non-transient error logs and does not retry.
+        let clock_perm = Arc::new(VirtualClock::new(1_760_000_000_000u64));
+        let inbox_perm = Arc::new(FaultyOpInbox::new(op.clone()));
+        let pushes_perm = Arc::new(AtomicUsize::new(0));
+        let (push_signal_perm, _push_rx_perm) = tokio::sync::watch::channel(0u64);
+        let runtime_perm = build_test_runtime(
+            clock_perm,
+            Arc::clone(&inbox_perm),
+            None,
+            Arc::clone(&pushes_perm),
+            push_signal_perm.clone(),
+        );
+        inbox_perm.list_active_calls.store(0, Ordering::SeqCst);
+        *inbox_perm.list_active_failures_remaining.lock() = 5;
+        *inbox_perm.list_active_error_kind.lock() = PortErrorKind::InvalidInput;
+        runtime_perm.attach_remote_sync_handle(Arc::new(CountingSyncHandle {
+            pushes: Arc::clone(&pushes_perm),
+            push_signal: push_signal_perm,
+        }));
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(inbox_perm.list_active_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(pushes_perm.load(Ordering::SeqCst), 0);
+        runtime_perm.shutdown().await;
+
+        // 3. Shutdown must cancel an in-flight startup retry loop cleanly with no further calls.
+        let clock2 = Arc::new(VirtualClock::new(1_760_000_000_000u64));
+        let inbox2 = Arc::new(FaultyOpInbox::new(op));
+        let pushes2 = Arc::new(AtomicUsize::new(0));
+        let (push_signal2, _push_rx2) = tokio::sync::watch::channel(0u64);
+        let runtime2 = build_test_runtime(
+            clock2,
+            Arc::clone(&inbox2),
+            None,
+            Arc::clone(&pushes2),
+            push_signal2.clone(),
+        );
+        inbox2.list_active_calls.store(0, Ordering::SeqCst);
+        *inbox2.list_active_failures_remaining.lock() = 10;
+        let sync_handle2 = Arc::new(CountingSyncHandle {
+            pushes: Arc::clone(&pushes2),
+            push_signal: push_signal2,
+        });
+        runtime2.attach_remote_sync_handle(sync_handle2);
+        assert_eq!(inbox2.list_active_calls.load(Ordering::SeqCst), 1);
+
+        tokio::time::timeout(Duration::from_secs(1), runtime2.shutdown())
+            .await
+            .expect("shutdown must cancel startup list retry promptly");
+        let calls_at_shutdown = inbox2.list_active_calls.load(Ordering::SeqCst);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            inbox2.list_active_calls.load(Ordering::SeqCst),
+            calls_at_shutdown,
+            "cancelled startup retry must not call list_active_operations after shutdown"
+        );
     }
 }
