@@ -1,5 +1,10 @@
 import { z } from 'zod';
-import { escapeJsonForXmlTag, formatJsonTagEnvelope, parseJsonTagEnvelope } from './bot-envelope';
+import {
+  escapeJsonForXmlTag,
+  formatJsonTagEnvelope,
+  parseJsonTagEnvelope,
+  stripUnsafeDisplayCharacters,
+} from './bot-envelope';
 import { isPlainRecord } from './bot-normalize';
 import {
   BotConnectionConfigSchema,
@@ -536,10 +541,12 @@ export function formatBotTriggerWakePrompt(args: {
   const sanitizedEvents = args.events.map((ev) => ({
     eventKind: ev.eventKind,
     occurredAt: formatTriggerEventOccurredAt(ev.occurredAt),
-    ...(ev.actor ? { actor: ev.actor } : {}),
-    title: ev.title,
+    ...(ev.actor ? { actor: stripUnsafeDisplayCharacters(ev.actor) } : {}),
+    title: stripUnsafeDisplayCharacters(ev.title),
     ...(ev.url ? { url: ev.url } : {}),
-    ...(ev.cleanBody ? { bodyExcerpt: ev.cleanBody.slice(0, 1600) } : {}),
+    ...(ev.cleanBody
+      ? { bodyExcerpt: stripUnsafeDisplayCharacters(ev.cleanBody).slice(0, 1600) }
+      : {}),
   }));
 
   return [

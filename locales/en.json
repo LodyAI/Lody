@@ -11249,5 +11249,12 @@
   "chats.pinned": "Pinned",
   "chats.personalSection": "Your Bots",
   "chats.teamSection": "Team's Bots",
-  "chats.sectionChannels": "Channels"
+  "chats.sectionChannels": "Channels",
+  "bot.actions.openTask": "Open task",
+  "bot.handover.action": "Hand to Bot",
+  "bot.handover.handedToast": "Handed session to {{botName}}",
+  "bot.handover.failedToast": "Could not hand session over to Bot.",
+  "settings.bot.childPermissionsLabel": "Child task permissions",
+  "settings.bot.childPermissionsBypass": "Bypass",
+  "settings.bot.childPermissionsAsk": "Ask"
 }

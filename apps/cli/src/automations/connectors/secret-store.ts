@@ -1,3 +1,4 @@
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { PrivateSecretStore, redactedStorageErrorDetails } from '@/lib/private-secret-store';
@@ -27,39 +28,131 @@ export class InMemoryConnectorSecretStore implements ConnectorSecretStore {
   }
 }
 
-function parseSecretPayload(raw: string | undefined | null): Record<string, string> | null {
+function normalizeSecretRecord(value: unknown): Record<string, string> | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof v === 'string' && v.length > 0) {
+      out[k] = v;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+type BoundConnectorSecretEnvelope = {
+  readonly v: 2;
+  readonly scopeKey: string;
+  readonly connectionId: string;
+  readonly secrets: Record<string, string>;
+};
+
+type SealedConnectorSecretEnvelope = {
+  readonly v: 2;
+  readonly sealed: true;
+  readonly iv: string;
+  readonly tag: string;
+  readonly ciphertext: string;
+};
+
+function sealEnvelopePayload(
+  envelope: BoundConnectorSecretEnvelope,
+  key: Buffer
+): SealedConnectorSecretEnvelope {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  cipher.setAAD(Buffer.from(`${envelope.scopeKey}:${envelope.connectionId}`, 'utf8'));
+  const ciphertext = Buffer.concat([
+    cipher.update(JSON.stringify(envelope), 'utf8'),
+    cipher.final(),
+  ]);
+  return {
+    v: 2,
+    sealed: true,
+    iv: iv.toString('base64'),
+    tag: cipher.getAuthTag().toString('base64'),
+    ciphertext: ciphertext.toString('base64'),
+  };
+}
+
+function parseSecretPayload(
+  raw: string | undefined | null,
+  expected: {
+    readonly scopeKey: string;
+    readonly connectionId: string;
+    readonly sealKey?: Buffer;
+  }
+): Record<string, string> | null {
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    const out: Record<string, string> = {};
-    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof v === 'string' && v.length > 0) {
-        out[k] = v;
+    const record = parsed as Record<string, unknown>;
+    if (record.v === 2 && record.sealed === true) {
+      if (!expected.sealKey) return null;
+      if (
+        typeof record.iv !== 'string' ||
+        typeof record.tag !== 'string' ||
+        typeof record.ciphertext !== 'string'
+      ) {
+        return null;
       }
+      const decipher = createDecipheriv(
+        'aes-256-gcm',
+        expected.sealKey,
+        Buffer.from(record.iv, 'base64')
+      );
+      decipher.setAAD(Buffer.from(`${expected.scopeKey}:${expected.connectionId}`, 'utf8'));
+      decipher.setAuthTag(Buffer.from(record.tag, 'base64'));
+      const plaintext = Buffer.concat([
+        decipher.update(Buffer.from(record.ciphertext, 'base64')),
+        decipher.final(),
+      ]).toString('utf8');
+      const inner = JSON.parse(plaintext) as Record<string, unknown>;
+      if (
+        inner.v !== 2 ||
+        inner.scopeKey !== expected.scopeKey ||
+        inner.connectionId !== expected.connectionId
+      ) {
+        return null;
+      }
+      return normalizeSecretRecord(inner.secrets);
     }
-    return Object.keys(out).length > 0 ? out : null;
+    if (record.v === 2) {
+      // Fail closed if a credential file was copied/swapped across connections or workspaces.
+      if (record.scopeKey !== expected.scopeKey || record.connectionId !== expected.connectionId) {
+        return null;
+      }
+      return normalizeSecretRecord(record.secrets);
+    }
+    return normalizeSecretRecord(parsed);
   } catch {
     return null;
   }
 }
 
 /**
- * Machine-local private owner-only file-backed credential vault for Bot
- * Connector Connections (`<LodyDataDir>/bot-connectors`, `0700` dir / `0600`
- * atomic files). Fails closed when unavailable or misconfigured; secrets never
- * enter SQLite tables, logs, or synced Workspace Flock documents.
+ * Machine-local private owner-only credential vault for Bot Connector
+ * Connections (`<LodyDataDir>/bot-connectors`, `0700` dir / `0600` atomic
+ * files). Binds every saved record to `(machineId, workspaceId, connectionId)`
+ * and supports optional AES-256-GCM authenticated sealing when a 32-byte
+ * machine sealing key is provided; fails closed on tampering or scope mismatch.
  */
 export class SystemConnectorSecretStore implements ConnectorSecretStore {
   private readonly scopeKey: string;
   private readonly store: PrivateSecretStore;
+  private readonly sealKey?: Buffer;
 
   constructor(options: {
     machineId: string;
     workspaceId: string;
     directory?: string | (() => string);
+    sealKey?: Buffer;
   }) {
+    if (options.sealKey && options.sealKey.length !== 32) {
+      throw new Error('Connector credential sealKey must be 32 bytes');
+    }
     this.scopeKey = `${options.machineId}:${options.workspaceId}`;
+    this.sealKey = options.sealKey;
     this.store = new PrivateSecretStore(
       options.directory ?? (() => path.join(getLodyDataDir(), 'bot-connectors'))
     );
@@ -80,11 +173,24 @@ export class SystemConnectorSecretStore implements ConnectorSecretStore {
       );
       throw new Error('The local credential store is unavailable', { cause: error });
     }
-    return parseSecretPayload(raw);
+    return parseSecretPayload(raw, {
+      scopeKey: this.scopeKey,
+      connectionId,
+      sealKey: this.sealKey,
+    });
   }
 
   async set(connectionId: string, secrets: Readonly<Record<string, string>>): Promise<void> {
-    const serialized = JSON.stringify(secrets);
+    const normalized = normalizeSecretRecord(secrets) ?? {};
+    const envelope: BoundConnectorSecretEnvelope = {
+      v: 2,
+      scopeKey: this.scopeKey,
+      connectionId,
+      secrets: normalized,
+    };
+    const serialized = JSON.stringify(
+      this.sealKey ? sealEnvelopePayload(envelope, this.sealKey) : envelope
+    );
     try {
       await this.store.write(this.secretKey(connectionId), serialized);
     } catch (error) {

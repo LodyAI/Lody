@@ -3,6 +3,7 @@ import {
   canDirectChatWorkspaceBot,
   isSharedTeamBot,
   listColleaguePrimaryWorkspaceBots,
+  projectBotAttentionSummary,
   readSessionBotTurnState,
   resolveBotChildSessionScopeForUser,
   type BotCollabRequestDoc,
@@ -11,6 +12,7 @@ import {
   type WorkspaceBot,
 } from '@lody/shared';
 import { useEffect, useMemo, useState } from 'react';
+import { useBotInboxCards } from '@/hooks/use-bot-inbox-cards';
 import {
   resolveBotAvatarUrl,
   useAllWorkspaceBotCollabRequests,
@@ -22,7 +24,7 @@ import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
 import {
   advanceBotUnreadTrackers,
   buildBotTaskBoard,
-  countBotNeedsYouTasks,
+  collectBotNeedsYouTaskSessionIds,
   EMPTY_BOT_UNREAD_TRACKER,
   resolveBotSidebarBadgeCount,
   type BotUnreadTrackerMap,
@@ -32,24 +34,24 @@ import type { SidebarSpecialistBotItem } from './sidebar-specialist-bots-section
 
 const NO_CONVERSATIONS: BotNavigationItem['conversations'] = Object.freeze([]);
 
-function countPendingCollabRequestsForBot(
+function collectPendingCollabRequestIdsForBot(
   requestsByBotId: Readonly<Record<string, Readonly<Record<string, BotCollabRequestDoc>>>>,
   botId: string,
   currentUserId: string | null | undefined
-): number {
-  if (!currentUserId) return 0;
+): string[] {
+  if (!currentUserId) return [];
   const reqs = requestsByBotId[botId];
-  if (!reqs) return 0;
-  let count = 0;
+  if (!reqs) return [];
+  const ids: string[] = [];
   for (const req of Object.values(reqs)) {
     if (
       req.toOwnerUserId === currentUserId &&
       (req.status === 'pending' || req.status === 'draft_ready')
     ) {
-      count += 1;
+      ids.push(req.id);
     }
   }
-  return count;
+  return ids;
 }
 
 interface WorkspaceBotsState {
@@ -96,6 +98,7 @@ export function useWorkspaceBots({
   untitledSession?: string;
 }): WorkspaceBotsState {
   const botRequestsByBotId = useAllWorkspaceBotCollabRequests(enabled);
+  const { cards: botInboxCards } = useBotInboxCards({ enabled });
   const {
     allBots,
     primaryBot: catalogPrimaryBot,
@@ -161,25 +164,37 @@ export function useWorkspaceBots({
 
   const primaryBotBadgeCount = useMemo(() => {
     if (!enabled || !primaryBot) return 0;
-    const needsYou =
-      countBotNeedsYouTasks({
-        sessions: allActiveSessions,
-        childSessionsByParent,
-        botSessionId: primaryBot.activeSessionId,
-        botId: primaryBot.id,
-        hostedSessionIds: hostedIdsByBotId.get(primaryBot.id),
-        workItems: undefined,
-        sessionScope: resolveBotChildSessionScopeForUser(primaryBot, currentUserId),
-        liveSessionStatuses,
-        sendStates,
-      }) + countPendingCollabRequestsForBot(botRequestsByBotId, primaryBot.id, currentUserId);
+    const blockedChildSessionIds = collectBotNeedsYouTaskSessionIds({
+      sessions: allActiveSessions,
+      childSessionsByParent,
+      botSessionId: primaryBot.activeSessionId,
+      botId: primaryBot.id,
+      hostedSessionIds: hostedIdsByBotId.get(primaryBot.id),
+      workItems: undefined,
+      sessionScope: resolveBotChildSessionScopeForUser(primaryBot, currentUserId),
+      liveSessionStatuses,
+      sendStates,
+    });
+    const pendingCollabRequestIds = collectPendingCollabRequestIdsForBot(
+      botRequestsByBotId,
+      primaryBot.id,
+      currentUserId
+    );
+    const attention = projectBotAttentionSummary({
+      botId: primaryBot.id,
+      forUserId: currentUserId,
+      inboxCards: Object.values(botInboxCards),
+      blockedChildSessionIds,
+      pendingCollabRequestIds,
+    });
     return resolveBotSidebarBadgeCount({
       session: sessionsById.get(primaryBot.activeSessionId) ?? null,
       tracker: unreadTrackers[primaryBot.activeSessionId] ?? EMPTY_BOT_UNREAD_TRACKER,
-      needsYouCount: needsYou,
+      needsYouCount: attention.totalNeedsYou,
     });
   }, [
     allActiveSessions,
+    botInboxCards,
     botRequestsByBotId,
     childSessionsByParent,
     currentUserId,
@@ -194,25 +209,31 @@ export function useWorkspaceBots({
 
   const { specialistBotItems, sharedBotItems } = useMemo(() => {
     const toSidebarItem = (bot: WorkspaceBot, canManage: boolean): SidebarSpecialistBotItem => {
-      const needsYou =
-        countBotNeedsYouTasks({
-          sessions: allActiveSessions,
-          childSessionsByParent,
-          botSessionId: bot.activeSessionId,
-          botId: bot.id,
-          hostedSessionIds: hostedIdsByBotId.get(bot.id),
-          workItems: undefined,
-          sessionScope: resolveBotChildSessionScopeForUser(bot, currentUserId),
-          liveSessionStatuses,
-          sendStates,
-        }) +
-        (canManage
-          ? countPendingCollabRequestsForBot(botRequestsByBotId, bot.id, currentUserId)
-          : 0);
+      const blockedChildSessionIds = collectBotNeedsYouTaskSessionIds({
+        sessions: allActiveSessions,
+        childSessionsByParent,
+        botSessionId: bot.activeSessionId,
+        botId: bot.id,
+        hostedSessionIds: hostedIdsByBotId.get(bot.id),
+        workItems: undefined,
+        sessionScope: resolveBotChildSessionScopeForUser(bot, currentUserId),
+        liveSessionStatuses,
+        sendStates,
+      });
+      const pendingCollabRequestIds = canManage
+        ? collectPendingCollabRequestIdsForBot(botRequestsByBotId, bot.id, currentUserId)
+        : [];
+      const attention = projectBotAttentionSummary({
+        botId: bot.id,
+        forUserId: currentUserId,
+        inboxCards: canManage ? Object.values(botInboxCards) : undefined,
+        blockedChildSessionIds,
+        pendingCollabRequestIds,
+      });
       const badgeCount = resolveBotSidebarBadgeCount({
         session: sessionsById.get(bot.activeSessionId) ?? null,
         tracker: unreadTrackers[bot.activeSessionId] ?? EMPTY_BOT_UNREAD_TRACKER,
-        needsYouCount: needsYou,
+        needsYouCount: attention.totalNeedsYou,
       });
       return {
         id: bot.id,
@@ -232,6 +253,7 @@ export function useWorkspaceBots({
   }, [
     allActiveSessions,
     avatarsByBotId,
+    botInboxCards,
     botRequestsByBotId,
     childSessionsByParent,
     currentUserId,

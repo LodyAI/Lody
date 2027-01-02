@@ -1,5 +1,10 @@
 import { z } from 'zod';
-import { escapeJsonForXmlTag, formatJsonTagEnvelope } from './bot-envelope';
+import {
+  escapeJsonForXmlTag,
+  fenceUntrustedText,
+  formatJsonTagEnvelope,
+  stripUnsafeDisplayCharacters,
+} from './bot-envelope';
 import type { MachineId, SessionId } from './ids';
 
 const CONNECTOR_PLUGIN_ID_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
@@ -630,7 +635,7 @@ function formatQuotedMessageBlock(
     effectiveText.length > MAX_QUOTED_MESSAGE_CHARS
       ? `${effectiveText.slice(0, MAX_QUOTED_MESSAGE_CHARS - 1).trimEnd()}…`
       : effectiveText;
-  const safeText = boundedText
+  const safeText = stripUnsafeDisplayCharacters(boundedText)
     .replaceAll(CHANNEL_MSG_OPEN, '&lt;bot_channel_message&gt;')
     .replaceAll(CHANNEL_MSG_CLOSE, '&lt;/bot_channel_message&gt;')
     .replaceAll(QUOTED_MSG_OPEN, '&lt;quoted_message&gt;')
@@ -640,7 +645,7 @@ function formatQuotedMessageBlock(
     messageId: quoted.messageId,
     messageType: quoted.messageType,
     ...(quoted.senderType ? { senderType: quoted.senderType } : {}),
-    ...(quoted.senderName ? { senderName: quoted.senderName } : {}),
+    ...(quoted.senderName ? { senderName: stripUnsafeDisplayCharacters(quoted.senderName) } : {}),
     ...(quoted.senderId ? { senderId: quoted.senderId } : {}),
     ...(quoted.deleted ? { deleted: true } : {}),
     ...(attachedQuotedImageCount && attachedQuotedImageCount > 0
@@ -691,7 +696,7 @@ export function formatBotChannelMessagePrompt(args: {
     messageId: ref.messageId,
     ...(ref.parentMessageId ? { parentMessageId: ref.parentMessageId } : {}),
     senderId: ref.senderId,
-    ...(ref.senderName ? { senderName: ref.senderName } : {}),
+    ...(ref.senderName ? { senderName: stripUnsafeDisplayCharacters(ref.senderName) } : {}),
     verifiedOwner: args.verifiedOwner,
     ...(attachedImageCount !== undefined ? { attachedImageCount } : {}),
     ...(attachedQuotedImageCount !== undefined ? { attachedQuotedImageCount } : {}),
@@ -711,9 +716,11 @@ export function formatBotChannelMessagePrompt(args: {
   if (quotedBlock) {
     parts.push(quotedBlock);
   }
-  const userText = args.message.text.trim();
+  const userText = stripUnsafeDisplayCharacters(args.message.text).trim();
   if (userText) {
-    parts.push(userText);
+    parts.push(
+      args.verifiedOwner ? userText : fenceUntrustedText(userText, 'untrusted_channel_message')
+    );
   }
   return parts.join('\n');
 }

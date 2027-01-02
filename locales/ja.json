@@ -11250,5 +11250,12 @@
   "chats.pinned": "ピン留め",
   "chats.personalSection": "自分の Bots",
   "chats.teamSection": "チームの Bots",
-  "chats.sectionChannels": "チャンネル"
+  "chats.sectionChannels": "チャンネル",
+  "bot.actions.openTask": "タスクを開く",
+  "bot.handover.action": "Bot に引き継ぐ",
+  "bot.handover.handedToast": "セッションを {{botName}} に引き継ぎました",
+  "bot.handover.failedToast": "セッションを Bot に引き継げませんでした。",
+  "settings.bot.childPermissionsLabel": "子タスクの権限",
+  "settings.bot.childPermissionsBypass": "自動許可",
+  "settings.bot.childPermissionsAsk": "毎回確認"
 }

@@ -8,6 +8,7 @@ import {
   createBotChildWatchDoc,
   createBotPromiseDoc,
   createDefaultBoardStatuses,
+  createDefaultBotPrWatchGuard,
   deleteBotBoardFromBotFlock,
   deleteBotChildWatchFromBotFlock,
   deleteBotTicketFromBotFlock,
@@ -28,9 +29,12 @@ import {
   wouldCreateTicketDependencyCycle,
   writeBotBoardToBotFlock,
   writeBotTicketToBotFlock,
+  writeBotWorkItemToBotFlock,
+  readBotWorkItemsFromBotFlock,
   type BotBoardDoc,
   type BotBoardStatusCategory,
   type BotId,
+  type BotPrCommentPolicy,
   type BotTicketDoc,
   type BotWatchedPrDoc,
   type SessionId,
@@ -58,6 +62,7 @@ import {
   botDeletePrComment,
   botFetchPrDetails,
   botListRepoPrs,
+  botMergePr,
   botRemovePrLabel,
   botRequestPrReviewers,
   botRerunWorkflow,
@@ -90,6 +95,44 @@ interface ResolvedBotContext {
   readonly callerBot: VerifiedWorkspaceBot | null;
 }
 
+export interface TicketDispatchChildInput {
+  readonly title: string;
+  readonly prompt: string;
+  readonly machineId?: string;
+  readonly agentConfigId?: string;
+  readonly agentRoleId?: string;
+  readonly modeId?: string;
+  readonly modelId?: string;
+  readonly workContext?:
+    | { readonly kind: 'chat' }
+    | {
+        readonly kind: 'github';
+        readonly repo: string;
+        readonly branch?: string;
+        readonly newBranch?: string;
+      }
+    | {
+        readonly kind: 'gitlab';
+        readonly repo: string;
+        readonly baseUrl?: string;
+        readonly branch?: string;
+        readonly newBranch?: string;
+      }
+    | {
+        readonly kind: 'local';
+        readonly projectId: string;
+        readonly branch?: string;
+        readonly newBranch?: string;
+        readonly worktree?: boolean;
+      };
+}
+
+export interface TicketDispatchChildResult {
+  readonly sessionId: SessionId;
+  readonly machineId: string;
+  readonly userTurnId: string;
+}
+
 export interface RegisterBotWorkflowToolsDeps {
   readonly registerSessionTool: ReturnType<typeof createSessionToolRegistrar>;
   readonly isToolAllowed: (toolName: string) => boolean;
@@ -98,6 +141,9 @@ export interface RegisterBotWorkflowToolsDeps {
     requireBotSession?: boolean;
     resolveCallerBot?: boolean;
   }) => Promise<ResolvedBotContext>;
+  readonly dispatchChildSession?: (
+    input: TicketDispatchChildInput
+  ) => Promise<TicketDispatchChildResult>;
   readonly jsonTextResult: (payload: unknown) => CallToolResult;
   readonly mcpErrorResult: (error: unknown) => CallToolResult;
 }
@@ -178,6 +224,36 @@ const BoardInputSchema = z
   })
   .strict();
 
+const TicketDispatchWorkContextSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('chat') }).strict(),
+  z
+    .object({
+      kind: z.literal('github'),
+      repo: z.string().trim().min(1),
+      branch: z.string().trim().min(1).optional(),
+      newBranch: z.string().trim().min(1).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('gitlab'),
+      repo: z.string().trim().min(1),
+      baseUrl: z.string().trim().min(1).optional(),
+      branch: z.string().trim().min(1).optional(),
+      newBranch: z.string().trim().min(1).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('local'),
+      projectId: z.string().trim().min(1),
+      branch: z.string().trim().min(1).optional(),
+      newBranch: z.string().trim().min(1).optional(),
+      worktree: z.boolean().optional(),
+    })
+    .strict(),
+]);
+
 const TicketInputSchema = z
   .object({
     action: z.enum([
@@ -207,6 +283,13 @@ const TicketInputSchema = z
     clearFolder: z.boolean().optional(),
     assignee: z.enum(['human', 'bot']).optional(),
     sessionId: z.string().trim().min(1).max(240).optional(),
+    machineId: z.string().trim().min(1).max(200).optional(),
+    agentConfigId: z.string().trim().min(1).max(200).optional(),
+    agentRoleId: z.string().trim().min(1).max(200).optional(),
+    modeId: z.string().trim().min(1).max(120).optional(),
+    modelId: z.string().trim().min(1).max(240).optional(),
+    prompt: z.string().max(16000).optional(),
+    workContext: TicketDispatchWorkContextSchema.optional(),
   })
   .strict();
 
@@ -215,6 +298,8 @@ const PrToolInputSchema = z
     action: z.enum([
       'take_over',
       'stop_watching',
+      'pause_watch',
+      'resume_watch',
       'list_watched',
       'stack',
       'view',
@@ -225,6 +310,7 @@ const PrToolInputSchema = z
       'delete_comment',
       'review',
       'merge',
+      'propose_merge',
       'rerun_workflow',
       'add_labels',
       'remove_labels',
@@ -252,6 +338,11 @@ const PrToolInputSchema = z
     commitMessage: z.string().max(16000).optional(),
     runId: z.number().int().positive().optional(),
     failedOnly: z.boolean().optional(),
+    botCommentPolicy: z.enum(['none', 'allowlist', 'all']).optional(),
+    botAllowlist: z.array(z.string().trim().min(1).max(100)).max(50).optional(),
+    maxCiConflictCycles: z.number().int().min(1).max(20).optional(),
+    maxCommentWakes: z.number().int().min(1).max(50).optional(),
+    awaitingPush: z.boolean().optional(),
   })
   .strict();
 
@@ -280,6 +371,7 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
     registerSessionTool,
     isToolAllowed,
     resolveBotToolContext,
+    dispatchChildSession,
     jsonTextResult,
     mcpErrorResult,
   } = deps;
@@ -1037,9 +1129,14 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
                   ticket: nextTicket,
                   ...(args.action === 'dispatch'
                     ? {
+                        previousSnapshot: {
+                          statusId: current.statusId,
+                          assignee: current.assignee,
+                          folderId: current.folderId,
+                        },
                         agentSpawn: {
                           title: nextTicket.title,
-                          prompt: nextTicket.description || nextTicket.title,
+                          prompt: args.prompt?.trim() || nextTicket.description || nextTicket.title,
                         },
                         nextStep: `Call lody_session_create with title "${nextTicket.title}" and pass the created sessionId to lody_bot_ticket(action="claim").`,
                       }
@@ -1105,6 +1202,118 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
             }
           );
 
+          const wantsAtomicSpawn =
+            args.action === 'dispatch' &&
+            Boolean(dispatchChildSession) &&
+            Boolean(
+              args.machineId ||
+              args.workContext ||
+              args.agentRoleId ||
+              args.agentConfigId ||
+              args.prompt?.trim()
+            );
+
+          if (
+            wantsAtomicSpawn &&
+            result.ok &&
+            'ticket' in result &&
+            'previousSnapshot' in result &&
+            result.previousSnapshot &&
+            dispatchChildSession
+          ) {
+            const reservedTicket = result.ticket;
+            const prevSnapshot = result.previousSnapshot;
+            let spawned: TicketDispatchChildResult;
+            try {
+              spawned = await dispatchChildSession({
+                title: reservedTicket.title,
+                prompt: args.prompt?.trim() || reservedTicket.description || reservedTicket.title,
+                ...(args.machineId ? { machineId: args.machineId } : {}),
+                ...(args.agentConfigId ? { agentConfigId: args.agentConfigId } : {}),
+                ...(args.agentRoleId ? { agentRoleId: args.agentRoleId } : {}),
+                ...(args.modeId ? { modeId: args.modeId } : {}),
+                ...(args.modelId ? { modelId: args.modelId } : {}),
+                ...(args.workContext ? { workContext: args.workContext } : {}),
+              });
+            } catch (spawnError) {
+              // Roll back ticket reservation so failed spawns never wedge tickets in pending_child.
+              await withBotStateFlockWrite(
+                context.daemon.manager.repo,
+                context.workspaceId,
+                botId,
+                (flock) => {
+                  const latest = readBotTicketsFromBotFlock(flock)[reservedTicket.id];
+                  if (!latest || latest.dispatchState !== 'pending_child' || latest.sessionId) {
+                    return;
+                  }
+                  const rolledBack: BotTicketDoc = {
+                    ...latest,
+                    statusId: prevSnapshot.statusId,
+                    dispatchState: 'idle',
+                    updatedAt: getServerNow(),
+                  };
+                  if (prevSnapshot.assignee) {
+                    (rolledBack as { assignee?: 'human' | 'bot' }).assignee = prevSnapshot.assignee;
+                  } else {
+                    delete (rolledBack as { assignee?: 'human' | 'bot' }).assignee;
+                  }
+                  if (prevSnapshot.folderId) {
+                    (rolledBack as { folderId?: string }).folderId = prevSnapshot.folderId;
+                  } else {
+                    delete (rolledBack as { folderId?: string }).folderId;
+                  }
+                  writeBotTicketToBotFlock(flock, rolledBack);
+                }
+              ).catch(() => {});
+              throw spawnError;
+            }
+
+            const claimNow = getServerNow();
+            const claimedTicket = await withBotStateFlockWrite(
+              context.daemon.manager.repo,
+              context.workspaceId,
+              botId,
+              (flock) => {
+                const latest =
+                  readBotTicketsFromBotFlock(flock)[reservedTicket.id] ?? reservedTicket;
+                const nextTicket: BotTicketDoc = {
+                  ...latest,
+                  sessionId: spawned.sessionId,
+                  dispatchState: 'claimed',
+                  assignee: 'bot',
+                  updatedAt: claimNow,
+                };
+                writeBotTicketToBotFlock(flock, nextTicket);
+                const existingWorkItem = readBotWorkItemsFromBotFlock(flock)[spawned.sessionId];
+                writeBotWorkItemToBotFlock(flock, {
+                  id: spawned.sessionId,
+                  title: reservedTicket.title,
+                  stage: 'working',
+                  origin: existingWorkItem?.origin ?? 'chat',
+                  mode: 'delegated',
+                  ...(reservedTicket.description
+                    ? { summary: reservedTicket.description.slice(0, 240) }
+                    : {}),
+                  createdAt: existingWorkItem?.createdAt ?? claimNow,
+                  updatedAt: claimNow,
+                });
+                return nextTicket;
+              }
+            );
+            return jsonTextResult({
+              ok: true,
+              dispatched: true,
+              ticket: claimedTicket,
+              sessionId: spawned.sessionId,
+              userTurnId: spawned.userTurnId,
+              machineId: spawned.machineId,
+            });
+          }
+
+          if (result.ok && 'previousSnapshot' in result) {
+            const { previousSnapshot: _ignored, ...cleanResult } = result;
+            return jsonTextResult(cleanResult);
+          }
           return jsonTextResult(result);
         } catch (error) {
           return mcpErrorResult(error);
@@ -1171,6 +1380,53 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
               key
             );
             return jsonTextResult({ ok: true, key, removed });
+          }
+
+          if (args.action === 'pause_watch' || args.action === 'resume_watch') {
+            if (!coord) throw new Error('prUrl or (repo + prNumber) is required');
+            const key = buildWatchedPrKey(coord.repoFullName, coord.prNumber);
+            const updated = await upsertBotWatchedPrInRepo(
+              context.daemon.manager.repo,
+              context.workspaceId,
+              botId,
+              key,
+              (existing) => {
+                if (!existing) {
+                  throw new Error(`Watched PR not found: ${key}`);
+                }
+                const baseGuard = existing.watchGuard ?? createDefaultBotPrWatchGuard();
+                const isPause = args.action === 'pause_watch';
+                const nextGuard = createDefaultBotPrWatchGuard({
+                  ...baseGuard,
+                  ...(args.botCommentPolicy
+                    ? { botCommentPolicy: args.botCommentPolicy as BotPrCommentPolicy }
+                    : {}),
+                  ...(args.botAllowlist !== undefined ? { botAllowlist: args.botAllowlist } : {}),
+                  ...(args.maxCiConflictCycles !== undefined
+                    ? { maxCiConflictCycles: args.maxCiConflictCycles }
+                    : {}),
+                  ...(args.maxCommentWakes !== undefined
+                    ? { maxCommentWakes: args.maxCommentWakes }
+                    : {}),
+                  ...(args.awaitingPush !== undefined ? { awaitingPush: args.awaitingPush } : {}),
+                  enabled: !isPause,
+                  ...(isPause
+                    ? { pausedReason: 'manual' as const, pausedAt: now }
+                    : {
+                        ciConflictCyclesUsed: 0,
+                        commentWakesUsed: 0,
+                        pausedReason: undefined,
+                        pausedAt: undefined,
+                      }),
+                });
+                return {
+                  ...existing,
+                  watchGuard: nextGuard,
+                  updatedAt: now,
+                };
+              }
+            );
+            return jsonTextResult({ ok: true, watchedPr: updated });
           }
 
           const resolveWorkspaceCredential = context.daemon.botTriggers
@@ -1249,25 +1505,43 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
               context.workspaceId,
               botId,
               key,
-              (existing) => ({
-                v: 1,
-                key,
-                botId,
-                sourceSessionId: context.sessionId,
-                repoFullName: coord.repoFullName,
-                prNumber: coord.prNumber,
-                url: details.htmlUrl || coord.url,
-                status: deriveWatchedPrStatus(details),
-                ...(details.title ? { title: details.title } : {}),
-                ...(details.headRef ? { headRef: details.headRef } : {}),
-                ...(details.baseRef ? { baseRef: details.baseRef } : {}),
-                ...(details.headSha ? { headSha: details.headSha } : {}),
-                ...((args.stackId ?? existing?.stackId)
-                  ? { stackId: args.stackId ?? existing?.stackId }
-                  : {}),
-                watchedAt: existing?.watchedAt ?? now,
-                updatedAt: now,
-              })
+              (existing) => {
+                const baseGuard = existing?.watchGuard ?? createDefaultBotPrWatchGuard();
+                const watchGuard = createDefaultBotPrWatchGuard({
+                  ...baseGuard,
+                  ...(args.botCommentPolicy
+                    ? { botCommentPolicy: args.botCommentPolicy as BotPrCommentPolicy }
+                    : {}),
+                  ...(args.botAllowlist !== undefined ? { botAllowlist: args.botAllowlist } : {}),
+                  ...(args.maxCiConflictCycles !== undefined
+                    ? { maxCiConflictCycles: args.maxCiConflictCycles }
+                    : {}),
+                  ...(args.maxCommentWakes !== undefined
+                    ? { maxCommentWakes: args.maxCommentWakes }
+                    : {}),
+                  ...(args.awaitingPush !== undefined ? { awaitingPush: args.awaitingPush } : {}),
+                });
+                return {
+                  v: 1,
+                  key,
+                  botId,
+                  sourceSessionId: context.sessionId,
+                  repoFullName: coord.repoFullName,
+                  prNumber: coord.prNumber,
+                  url: details.htmlUrl || coord.url,
+                  status: deriveWatchedPrStatus(details),
+                  ...(details.title ? { title: details.title } : {}),
+                  ...(details.headRef ? { headRef: details.headRef } : {}),
+                  ...(details.baseRef ? { baseRef: details.baseRef } : {}),
+                  ...(details.headSha ? { headSha: details.headSha } : {}),
+                  ...((args.stackId ?? existing?.stackId)
+                    ? { stackId: args.stackId ?? existing?.stackId }
+                    : {}),
+                  watchGuard,
+                  watchedAt: existing?.watchedAt ?? now,
+                  updatedAt: now,
+                };
+              }
             );
             return jsonTextResult({ ok: true, watchedPr: doc, details });
           }
@@ -1308,7 +1582,7 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
             });
             return jsonTextResult({ ok: true, result });
           }
-          if (args.action === 'merge') {
+          if (args.action === 'merge' || args.action === 'propose_merge') {
             const details = await botFetchPrDetails(token, coord.repoFullName, coord.prNumber);
             if (details.merged) {
               return jsonTextResult({
@@ -1329,7 +1603,7 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
             }
             if (details.mergeable === false || details.mergeableState === 'dirty') {
               throw new Error(
-                `Pull request #${coord.prNumber} has merge conflicts; resolve conflicts before requesting merge approval`
+                `Pull request #${coord.prNumber} has merge conflicts; resolve conflicts before merging`
               );
             }
             const headSha = details.headSha?.trim();
@@ -1345,10 +1619,7 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
               );
             }
             const mergeMethod = args.mergeMethod ?? 'squash';
-            const lineCount =
-              typeof details.additions === 'number' && typeof details.deletions === 'number'
-                ? details.additions + details.deletions
-                : undefined;
+            const prUrl = details.htmlUrl || coord.url;
             const domainCards = new BotDomainCardService({
               workspaceId: context.workspaceId,
               machineId: context.daemon.machineId,
@@ -1356,27 +1627,63 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
               manager: context.daemon.manager,
               logger: getLogger('bot-pr-merge-gate'),
             });
-            const card = await domainCards.proposePrMergeCard({
-              sessionId: context.sessionId,
-              botId,
-              prUrl: details.htmlUrl || coord.url,
-              title: args.title?.trim() || `Merge ${coord.repoFullName} #${coord.prNumber}`,
-              summary:
-                args.body?.trim() ||
-                `Approve a ${mergeMethod} merge into ${baseRef} at ${headSha.slice(0, 7)}.`,
-              headSha,
-              base: baseRef,
-              mergeMethod,
-              ...(lineCount !== undefined ? { lineCount } : {}),
+            if (args.action === 'propose_merge') {
+              const lineCount =
+                typeof details.additions === 'number' && typeof details.deletions === 'number'
+                  ? details.additions + details.deletions
+                  : undefined;
+              const card = await domainCards.proposePrMergeCard({
+                sessionId: context.sessionId,
+                botId,
+                prUrl,
+                title: args.title?.trim() || `Merge ${coord.repoFullName} #${coord.prNumber}`,
+                summary:
+                  args.body?.trim() ||
+                  `Approve a ${mergeMethod} merge into ${baseRef} at ${headSha.slice(0, 7)}.`,
+                headSha,
+                base: baseRef,
+                mergeMethod,
+                ...(lineCount !== undefined ? { lineCount } : {}),
+              });
+              return jsonTextResult({
+                ok: true,
+                status: 'awaiting_human_merge',
+                cardId: card.id,
+                headSha,
+                base: baseRef,
+                mergeMethod,
+                prUrl,
+              });
+            }
+            const merged = await botMergePr(token, coord.repoFullName, coord.prNumber, {
+              method: mergeMethod,
+              sha: headSha,
+              ...(args.commitTitle ? { commitTitle: args.commitTitle } : {}),
+              ...(args.commitMessage ? { commitMessage: args.commitMessage } : {}),
             });
+            const mergedSha = merged.merged ? merged.sha || headSha : headSha;
+            if (merged.merged) {
+              await domainCards.syncPrObservations({
+                sessionId: context.sessionId,
+                botId,
+                observations: [
+                  {
+                    url: prUrl,
+                    status: 'merged',
+                    headSha: mergedSha,
+                    mergeState: null,
+                  },
+                ],
+              });
+            }
             return jsonTextResult({
               ok: true,
-              status: 'awaiting_human_merge',
-              cardId: card.id,
-              headSha,
+              status: merged.merged ? 'merged' : 'queued',
+              sha: mergedSha,
+              message: merged.message,
               base: baseRef,
               mergeMethod,
-              prUrl: details.htmlUrl || coord.url,
+              prUrl,
             });
           }
           if (args.action === 'add_labels') {

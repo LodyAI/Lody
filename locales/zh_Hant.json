@@ -11249,5 +11249,12 @@
   "chats.pinned": "已釘選",
   "chats.personalSection": "你的 Bots",
   "chats.teamSection": "團隊的 Bots",
-  "chats.sectionChannels": "頻道"
+  "chats.sectionChannels": "頻道",
+  "bot.actions.openTask": "開啟任務",
+  "bot.handover.action": "移交給 Bot",
+  "bot.handover.handedToast": "已將對話移交給 {{botName}}",
+  "bot.handover.failedToast": "無法將對話移交給 Bot。",
+  "settings.bot.childPermissionsLabel": "子任務權限",
+  "settings.bot.childPermissionsBypass": "自動放行",
+  "settings.bot.childPermissionsAsk": "每次詢問"
 }

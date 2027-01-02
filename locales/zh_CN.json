@@ -11245,5 +11245,12 @@
   "chats.pinned": "已置顶",
   "chats.personalSection": "你的 Bots",
   "chats.teamSection": "团队的 Bots",
-  "chats.sectionChannels": "频道"
+  "chats.sectionChannels": "频道",
+  "bot.actions.openTask": "打开任务",
+  "bot.handover.action": "移交给 Bot",
+  "bot.handover.handedToast": "已将对话移交给 {{botName}}",
+  "bot.handover.failedToast": "无法将对话移交给 Bot。",
+  "settings.bot.childPermissionsLabel": "子任务权限",
+  "settings.bot.childPermissionsBypass": "自动放行",
+  "settings.bot.childPermissionsAsk": "每次询问"
 }

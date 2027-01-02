@@ -1128,6 +1128,8 @@ export function BotDetail({ botId, chatId }: BotDetailProps) {
       replyDraft={replyDraft}
       onClearReplyDraft={handleClearReplyDraft}
       onOpenThread={handleOpenThread}
+      onOpenPr={isMobile ? undefined : handleOpenOwnedPrTab}
+      onOpenSession={isMobile ? undefined : handleOpenPanelSession}
       onNavigateSession={handleNavigatePanelSession}
       onFilePathClick={isMobile ? undefined : handleOpenFilePath}
       onRestoreSession={handleRestoreBotSession}

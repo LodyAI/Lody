@@ -40,6 +40,7 @@ export * from './bot-actions';
 export * from './bot-board';
 export * from './bot-chats';
 export * from './bot-child-watch';
+export * from './bot-envelope';
 export * from './bot-inbox';
 export * from './bot-inbox-attention';
 export * from './bot-inbox-domain';
