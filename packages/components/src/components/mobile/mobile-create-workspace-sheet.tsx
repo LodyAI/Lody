@@ -129,6 +129,8 @@ const styles = stylex.create({
     display: 'flex',
     flexDirection: 'column',
     gap: themeSpace[4],
+    // The scroller clips at its edge, and a card's hairline is drawn outside its box.
+    paddingTop: '1px',
   },
   /** The slug row: its label, and the action that restores the suggestion. */
   slugHead: {

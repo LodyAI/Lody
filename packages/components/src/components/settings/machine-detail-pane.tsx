@@ -35,7 +35,6 @@ import {
   type MachineViewMeta,
   type ProviderSetupTask,
   type SessionMeta,
-  resolveAgentBrandId,
 } from '@lody/shared';
 import { AgentIcon } from '@/components/icons/agent-icon';
 import { sessionMetaCacheAtom } from '@/atoms/doc-meta';
@@ -43,7 +42,7 @@ import { localCliStartingAtom, localMachineIdAtom } from '@/atoms/local-probe';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import { useMachineAcpBinaryActions } from '@/hooks/use-machine-acp-binary-actions';
-import { listAddableProviders, type AgentConfigFormData } from './agent-config-dialog';
+import { listAvailableAddableProviders, type AgentConfigFormData } from './agent-config-dialog';
 import {
   Activity,
   ArrowLeft,
@@ -1979,19 +1978,7 @@ function AvailableProviders({
   onAdd: (initialForm: Partial<AgentConfigFormData>) => void;
 }) {
   const { t } = useTranslation();
-  const available = useMemo(
-    () =>
-      listAddableProviders(t).filter(
-        (provider) =>
-          !configs.some(
-            (config) =>
-              !resolveAgentBrandId(config) &&
-              config.cliType === provider.cliType &&
-              config.agentType === provider.agentType
-          )
-      ),
-    [configs, t]
-  );
+  const available = useMemo(() => listAvailableAddableProviders(t, configs), [configs, t]);
   // An empty machine is shown what it could run: the onboarding wall of marks,
   // each opening the add dialog already on that agent.
   return (

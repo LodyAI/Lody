@@ -166,9 +166,7 @@ export function RecoverySwitchAddDialog({
 
   const replaceDescription = compromised
     ? t('e2ee.recovery.replaceCompromisedDescription')
-    : requiresFileToAdd
-      ? t('e2ee.recovery.switchChoiceReplaceDescNoFile')
-      : t('e2ee.recovery.switchChoiceReplaceDesc');
+    : t('e2ee.recovery.switchChoiceReplaceDesc');
 
   const replacing = effectiveChoice === 'replace';
   const replaceLabel = t('e2ee.recovery.switchReplaceSubmit');
