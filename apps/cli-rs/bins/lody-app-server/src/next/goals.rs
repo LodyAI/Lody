@@ -127,14 +127,8 @@ fn validate_objective(action: GoalAction, raw: Option<String>) -> Result<Option<
 }
 
 fn truncate_utf8(raw: &str, max_bytes: usize) -> String {
-    if raw.len() <= max_bytes {
-        return raw.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !raw.is_char_boundary(end) {
-        end -= 1;
-    }
-    raw[..end].to_owned()
+    let end = raw.floor_char_boundary(max_bytes);
+    raw.get(..end).unwrap_or("").to_owned()
 }
 
 fn sanitize_single_line(raw: &str, max_bytes: usize) -> String {

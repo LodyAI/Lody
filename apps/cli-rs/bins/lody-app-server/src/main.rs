@@ -1,4 +1,20 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::indexing_slicing,
+        clippy::string_slice,
+        clippy::get_unwrap,
+        clippy::unwrap_in_result,
+        clippy::panic_in_result_fn,
+    )
+)]
 
 use clap::Parser;
 use lody_app_protocol::APP_PROTOCOL_VERSION;
@@ -48,7 +64,8 @@ fn default_socket_path(
 #[cfg_attr(unix, allow(dead_code))]
 fn default_windows_pipe_endpoint(data_dir: &std::path::Path) -> String {
     let digest = hex::encode(Sha256::digest(data_dir.as_os_str().as_encoded_bytes()));
-    format!(r"pipe://\\.\pipe\lody-app-server-{}", &digest[..16])
+    let suffix = digest.get(..16).unwrap_or(&digest);
+    format!(r"pipe://\\.\pipe\lody-app-server-{suffix}")
 }
 
 fn default_listen_endpoint(

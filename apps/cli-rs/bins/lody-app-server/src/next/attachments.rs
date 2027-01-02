@@ -97,13 +97,14 @@ impl Original {
         }
         let (prompt, _, text_block) = super::input::compose_submit(&self.input)?;
         let mut expected = self.config.clone();
-        expected["prompt"] = json!(prompt);
+        let obj = expected.as_object_mut().ok_or(Error::Unconfirmed)?;
+        obj.insert("prompt".to_owned(), json!(prompt));
         if !self.prepared.is_empty() || text_block.is_some() {
             let mut blocks = self.prepared.clone();
             if let Some(text_block) = text_block {
                 blocks.insert(0, text_block);
             }
-            expected["inputBlocks"] = Value::Array(blocks);
+            obj.insert("inputBlocks".to_owned(), Value::Array(blocks));
         }
         Ok(expected)
     }
@@ -120,17 +121,20 @@ impl Original {
         });
         if original {
             let mode = serde_json::to_value(&self.input.mode).map_err(|_| Error::Unconfirmed)?;
-            out["mode"] = mode["mode"].clone();
+            let obj = out.as_object_mut().ok_or(Error::Unconfirmed)?;
+            if let Some(mode_val) = mode.get("mode") {
+                obj.insert("mode".to_owned(), mode_val.clone());
+            }
             if let Some(turn) = mode.get("expectedTurnId") {
-                out["expectedTurnId"] = turn.clone();
+                obj.insert("expectedTurnId".to_owned(), turn.clone());
             }
-            out["text"] = json!(self.input.text);
+            obj.insert("text".to_owned(), json!(self.input.text));
             if let Some(prompt) = &self.input.prompt {
-                out["prompt"] = json!(prompt);
+                obj.insert("prompt".to_owned(), json!(prompt));
             }
-            out["attachments"] = json!(self.input.attachments);
+            obj.insert("attachments".to_owned(), json!(self.input.attachments));
             if !self.input.quotes.is_empty() {
-                out["quotes"] = json!(self.input.quotes);
+                obj.insert("quotes".to_owned(), json!(self.input.quotes));
             }
         }
         wire(out)
@@ -198,11 +202,11 @@ impl TempUploadLink {
         let dir = root.join(format!(".upload-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).map_err(storage)?;
         let path = dir.join(upload_file_name(file_name, fallback));
-        if fs::hard_link(part, &path).is_err() {
-            if let Err(err) = fs::copy(part, &path) {
-                drop(fs::remove_dir_all(&dir));
-                return Err(storage(err));
-            }
+        if fs::hard_link(part, &path).is_err()
+            && let Err(err) = fs::copy(part, &path)
+        {
+            drop(fs::remove_dir_all(&dir));
+            return Err(storage(err));
         }
         Ok(Self { dir, path })
     }
@@ -237,7 +241,7 @@ fn seal(path: &Path, spec: &Attachment) -> Result<String, Error> {
             if n == 0 {
                 return Err(Error::Unconfirmed);
             }
-            hash.update(&buffer[..n]);
+            hash.update(buffer.get(..n).ok_or(Error::Unconfirmed)?);
         }
     }
     Ok(hex::encode(hash.finalize()))
@@ -358,8 +362,9 @@ impl<'a> Sources<'a> {
         };
         if let Some(snap) = snapshot.as_ref() {
             for idx in (0..store.entries.len()).rev() {
-                if now_ms.saturating_sub(store.entries[idx].recorded_at_ms) >= RETAIN_MS
-                    && classify(&store.entries[idx], snap) != OriginalState::SubmittedUnknown
+                if let Some(entry) = store.entries.get(idx)
+                    && now_ms.saturating_sub(entry.recorded_at_ms) >= RETAIN_MS
+                    && classify(entry, snap) != OriginalState::SubmittedUnknown
                 {
                     store.remove(idx)?;
                 }
@@ -396,6 +401,14 @@ impl<'a> Sources<'a> {
             .position(|entry| &entry.input.input_id == id)
     }
 
+    fn entry(&self, idx: usize) -> Result<&Original, Error> {
+        self.entries.get(idx).ok_or(Error::Unconfirmed)
+    }
+
+    fn entry_mut(&mut self, idx: usize) -> Result<&mut Original, Error> {
+        self.entries.get_mut(idx).ok_or(Error::Unconfirmed)
+    }
+
     fn reserve(
         &mut self,
         snapshot: Option<&PendingSnapshot>,
@@ -405,7 +418,7 @@ impl<'a> Sources<'a> {
     ) -> Result<(usize, bool), Error> {
         if let Some(snap) = snapshot {
             if let Some(idx) = self.find(&input.input_id) {
-                let current = &self.entries[idx];
+                let current = self.entry(idx)?;
                 if current.input != *input || current.config != *config {
                     return Err(Error::InvalidRequest);
                 }
@@ -459,7 +472,13 @@ impl<'a> Sources<'a> {
         }
         let (idx, _) = self.reserve(snapshot, input, config, now)?;
         for (i, spec) in input.attachments.iter().enumerate() {
-            let part = &mut self.entries[idx].parts[i];
+            let part = self
+                .entries
+                .get_mut(idx)
+                .ok_or(Error::Unconfirmed)?
+                .parts
+                .get_mut(i)
+                .ok_or(Error::Unconfirmed)?;
             part.cursor = None;
             if spec.size_bytes == 0 {
                 let path = part_path(&self.root, &self.key, &input.input_id, i);
@@ -468,7 +487,7 @@ impl<'a> Sources<'a> {
             }
         }
         self.save()?;
-        self.entries[idx].status(scope, false, false)
+        self.entry(idx)?.status(scope, false, false)
     }
 
     fn action(
@@ -510,13 +529,13 @@ impl<'a> Sources<'a> {
             };
         };
         let snap = snapshot.ok_or(Error::Unconfirmed)?;
-        let state = classify(&self.entries[idx], snap);
+        let state = classify(self.entry(idx)?, snap);
         match action {
             Action::Cancel { .. } => {
                 if state != OriginalState::Unsubmitted {
                     return wire(false);
                 }
-                let current = &self.entries[idx];
+                let current = self.entry(idx)?;
                 let id = &current.input.input_id.0;
                 let digest = binding(&current.input, &current.config)?;
                 // A delayed Begin or Submit with this ID must not recreate a
@@ -541,19 +560,22 @@ impl<'a> Sources<'a> {
                 if state != OriginalState::Unsubmitted {
                     return Err(Error::Stale);
                 }
-                let entry = &mut self.entries[idx];
-                let spec = entry
-                    .input
-                    .attachments
-                    .get(index)
-                    .ok_or(Error::InvalidRequest)?;
                 let bytes = STANDARD.decode(base64).map_err(|_| Error::InvalidRequest)?;
                 let path = part_path(&self.root, &self.key, &input_id, index);
-                append(&path, spec, &mut entry.parts[index], scope, offset, &bytes)?;
+                {
+                    let entry = self.entry_mut(idx)?;
+                    let spec = entry
+                        .input
+                        .attachments
+                        .get(index)
+                        .ok_or(Error::InvalidRequest)?;
+                    let part = entry.parts.get_mut(index).ok_or(Error::InvalidRequest)?;
+                    append(&path, spec, part, scope, offset, &bytes)?;
+                }
                 self.save()?;
-                self.entries[idx].status(scope, false, false)
+                self.entry(idx)?.status(scope, false, false)
             }
-            _ => self.entries[idx].status(
+            _ => self.entry(idx)?.status(
                 scope,
                 matches!(action, Action::Original { .. }),
                 state != OriginalState::Unsubmitted,
@@ -566,7 +588,7 @@ impl<'a> Sources<'a> {
         idx: usize,
         media: &dyn SessionAttachmentPort,
     ) -> Result<Vec<Value>, Error> {
-        let source = &self.entries[idx];
+        let source = self.entry(idx)?;
         if !source.ready() {
             return Err(Error::Busy);
         }
@@ -574,7 +596,13 @@ impl<'a> Sources<'a> {
         let mut blocks = Vec::new();
         for (i, spec) in input.attachments.iter().enumerate() {
             let path = part_path(&self.root, &self.key, &input.input_id, i);
-            if source.parts[i].sealed.as_deref() != Some(seal(&path, spec)?.as_str()) {
+            let sealed = source
+                .parts
+                .get(i)
+                .ok_or(Error::Unconfirmed)?
+                .sealed
+                .as_deref();
+            if sealed != Some(seal(&path, spec)?.as_str()) {
                 return Err(Error::Unconfirmed);
             }
             let block = match spec.kind {
@@ -590,7 +618,9 @@ impl<'a> Sources<'a> {
                         })
                         .map_err(port)?;
                     let mut block = json!(stored);
-                    block["type"] = json!("image");
+                    if let Some(obj) = block.as_object_mut() {
+                        obj.insert("type".to_owned(), json!("image"));
+                    }
                     block
                 }
                 AttachmentKind::File => {
@@ -617,22 +647,32 @@ impl<'a> Sources<'a> {
         idx: usize,
         uploader: &dyn CloudAttachmentUploadPort,
     ) -> Result<Vec<Value>, Error> {
-        if !self.entries[idx].ready() {
+        if !self.entry(idx)?.ready() {
             return Err(Error::Busy);
         }
-        let attachment_count = self.entries[idx].input.attachments.len();
-        if self.entries[idx].prepared.len() > attachment_count {
+        let (start_idx, attachment_count) = {
+            let entry = self.entry(idx)?;
+            (entry.prepared.len(), entry.input.attachments.len())
+        };
+        if start_idx > attachment_count {
             return Err(Error::Unconfirmed);
         }
-        for i in self.entries[idx].prepared.len()..attachment_count {
+        for i in start_idx..attachment_count {
             let (ws, sid, input_id, spec, sealed) = {
-                let source = &self.entries[idx];
+                let s = self.entry(idx)?;
+                let spec = s
+                    .input
+                    .attachments
+                    .get(i)
+                    .ok_or(Error::Unconfirmed)?
+                    .clone();
+                let sealed = s.parts.get(i).ok_or(Error::Unconfirmed)?.sealed.clone();
                 (
-                    source.input.target.workspace_id.clone(),
-                    source.input.target.session_id.clone(),
-                    source.input.input_id.clone(),
-                    source.input.attachments[i].clone(),
-                    source.parts[i].sealed.clone(),
+                    s.input.target.workspace_id.clone(),
+                    s.input.target.session_id.clone(),
+                    s.input.input_id.clone(),
+                    spec,
+                    sealed,
                 )
             };
             let path = part_path(&self.root, &self.key, &input_id, i);
@@ -661,10 +701,10 @@ impl<'a> Sources<'a> {
             drop(link);
             // Persist each uploaded block immediately while leaving `submitted = false`
             // so a partial failure retries only the remaining attachments.
-            self.entries[idx].prepared.push(block);
+            self.entry_mut(idx)?.prepared.push(block);
             self.save()?;
         }
-        Ok(self.entries[idx].prepared.clone())
+        Ok(self.entry(idx)?.prepared.clone())
     }
 
     fn freeze_cloud(
@@ -687,7 +727,7 @@ impl<'a> Sources<'a> {
         if reserved.is_some() {
             return Err(Error::Unconfirmed);
         }
-        self.entries[idx].submitted = true;
+        self.entry_mut(idx)?.submitted = true;
         self.save()?;
         Ok(Offer::New { config, blocks })
     }
@@ -734,7 +774,7 @@ impl<'a> Sources<'a> {
                         if err == Error::Busy {
                             self.remove(idx)?;
                         } else if let Ok(fresh) = self.pending.snapshot(self.scope)
-                            && classify(&self.entries[idx], &fresh) == OriginalState::Unsubmitted
+                            && classify(self.entry(idx)?, &fresh) == OriginalState::Unsubmitted
                         {
                             self.remove(idx)?;
                         }
@@ -745,8 +785,11 @@ impl<'a> Sources<'a> {
         if reserved.is_some() {
             return Err(Error::Unconfirmed);
         }
-        self.entries[idx].submitted = true;
-        self.entries[idx].prepared = blocks.clone();
+        {
+            let entry = self.entry_mut(idx)?;
+            entry.submitted = true;
+            entry.prepared = blocks.clone();
+        }
         self.save()?;
         Ok(Offer::New { config, blocks })
     }
@@ -762,7 +805,7 @@ pub(super) fn release(
     Sources::with(dir, pending, scope, now, |store, snapshot| {
         if let Some(index) = store.find(&InputId(id.into()))
             && let Some(snap) = snapshot
-            && classify(&store.entries[index], snap) != OriginalState::Unsubmitted
+            && classify(store.entry(index)?, snap) != OriginalState::Unsubmitted
         {
             store.remove(index)?;
         }

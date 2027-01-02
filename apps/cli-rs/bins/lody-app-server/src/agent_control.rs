@@ -169,9 +169,15 @@ pub(crate) async fn handle(
     let status = agent.status_snapshot(epoch, turns?)?;
     let mut result = serde_json::to_value(status)
         .map_err(|_| PortError::new(PortErrorKind::Internal, "invalid Agent status"))?;
-    result["serverInstanceId"] = json!(agent.server_instance_id());
+    let obj = result
+        .as_object_mut()
+        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "invalid Agent status"))?;
+    obj.insert(
+        "serverInstanceId".to_owned(),
+        json!(agent.server_instance_id()),
+    );
     if let Some(seq) = seq {
-        result["seq"] = json!(seq);
+        obj.insert("seq".to_owned(), json!(seq));
     }
     Ok(result)
 }

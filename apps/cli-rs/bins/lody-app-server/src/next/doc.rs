@@ -240,7 +240,13 @@ impl Host {
                             .await
                             .map_err(map_error)?;
                         let mut result = wire(&page)?;
-                        result["operationId"] = json!(lease.issue(&page));
+                        let obj = result.as_object_mut().ok_or_else(|| {
+                            lody_telemetry::tracing::error!(
+                                "document read reply must be a JSON object"
+                            );
+                            Error::Unconfirmed
+                        })?;
+                        obj.insert("operationId".to_owned(), json!(lease.issue(&page)));
                         wire(result)
                     })
                     .await

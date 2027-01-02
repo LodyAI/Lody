@@ -400,7 +400,7 @@ fn parse_editable_text_and_quotes(
         parsed.push((start, end, target, quote_text));
     }
     parsed.sort_by_key(|(start, end, _, _)| (*start, *end));
-    let first_start = parsed[0].0;
+    let first_start = parsed.first().ok_or(Error::Unsupported)?.0;
     let prefix = utf16_slice(text, 0, first_start)
         .or_else(|| (first_start == 0).then_some(""))
         .ok_or(Error::Unsupported)?;

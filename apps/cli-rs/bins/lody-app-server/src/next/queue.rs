@@ -331,7 +331,11 @@ impl Host {
                     .get("editingStartedAt")
                     .and_then(Value::as_u64)
                     .ok_or(Error::Unconfirmed)?;
-                value["editToken"] = Value::String(bind_wire_edit_token(&nonce, started_at));
+                let obj = value.as_object_mut().ok_or(Error::Unconfirmed)?;
+                obj.insert(
+                    "editToken".to_owned(),
+                    Value::String(bind_wire_edit_token(&nonce, started_at)),
+                );
             }
             self.verify().await?;
             self.session(sid)?;
@@ -368,7 +372,11 @@ impl Host {
                 .get("editingStartedAt")
                 .and_then(Value::as_u64)
                 .ok_or(Error::Unconfirmed)?;
-            value["editToken"] = Value::String(bind_wire_edit_token(&nonce, started_at));
+            let obj = value.as_object_mut().ok_or(Error::Unconfirmed)?;
+            obj.insert(
+                "editToken".to_owned(),
+                Value::String(bind_wire_edit_token(&nonce, started_at)),
+            );
         }
         self.verify().await?;
         self.session(sid)?;

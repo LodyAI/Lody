@@ -113,7 +113,7 @@ pub(super) fn verify_seen_tail(seen: &SeenTail, raw: &NextRoostPage) -> Result<O
     if raw.entries.len() != 1 {
         return Err(Error::Stale);
     }
-    let Some(entry) = raw.entries[0].entry.as_ref() else {
+    let Some(entry) = raw.entries.first().and_then(|row| row.entry.as_ref()) else {
         return Err(Error::Stale);
     };
     let last_msg = message::project(entry)

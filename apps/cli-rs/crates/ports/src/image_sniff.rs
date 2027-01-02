@@ -15,6 +15,7 @@
 //! - Base64 prefix decoding operates purely on `&[u8]` into a fixed stack buffer
 //!   with zero heap allocation and no UTF-8 char-boundary slicing panics.
 
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -377,6 +378,162 @@ fn decode_base64_prefix_into(raw: &str, out: &mut [u8]) -> usize {
         idx += 4;
     }
     out_len
+}
+
+const MAX_JPEG_HEADER_SCAN_BYTES: usize = 64 * 1024;
+
+fn read_jpeg_byte<R: Read>(reader: &mut R, scanned: &mut usize) -> Result<u8, &'static str> {
+    if *scanned >= MAX_JPEG_HEADER_SCAN_BYTES {
+        return Err("unsupported_type");
+    }
+    let mut byte = [0u8; 1];
+    reader
+        .read_exact(&mut byte)
+        .map_err(|_| "unsupported_type")?;
+    *scanned = scanned.saturating_add(1);
+    Ok(byte[0])
+}
+
+fn parse_jpeg_dimensions<R: Read + Seek>(reader: &mut R) -> Result<(u32, u32), &'static str> {
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|_| "unsupported_type")?;
+    let mut soi = [0u8; 2];
+    reader
+        .read_exact(&mut soi)
+        .map_err(|_| "unsupported_type")?;
+    if soi != [0xff, 0xd8] {
+        return Err("unsupported_type");
+    }
+    let mut scanned = 2usize;
+    while scanned < MAX_JPEG_HEADER_SCAN_BYTES {
+        let mut marker = read_jpeg_byte(reader, &mut scanned)?;
+        if marker != 0xff {
+            return Err("unsupported_type");
+        }
+        while marker == 0xff {
+            marker = read_jpeg_byte(reader, &mut scanned)?;
+        }
+        match marker {
+            0x00 | 0xd9 | 0xda => return Err("unsupported_type"),
+            0x01 | 0xd0..=0xd8 => continue,
+            _ => {
+                let len_hi = read_jpeg_byte(reader, &mut scanned)?;
+                let len_lo = read_jpeg_byte(reader, &mut scanned)?;
+                let seg_len = u16::from_be_bytes([len_hi, len_lo]) as usize;
+                let payload_len = seg_len.checked_sub(2).ok_or("unsupported_type")?;
+                if matches!(
+                    marker,
+                    0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf
+                ) {
+                    if payload_len < 5 {
+                        return Err("unsupported_type");
+                    }
+                    let mut sof = [0u8; 5];
+                    reader
+                        .read_exact(&mut sof)
+                        .map_err(|_| "unsupported_type")?;
+                    let height = u16::from_be_bytes([sof[1], sof[2]]) as u32;
+                    let width = u16::from_be_bytes([sof[3], sof[4]]) as u32;
+                    return Ok((width, height));
+                }
+                if scanned.saturating_add(payload_len) > MAX_JPEG_HEADER_SCAN_BYTES {
+                    return Err("unsupported_type");
+                }
+                reader
+                    .seek(SeekFrom::Current(
+                        i64::try_from(payload_len).map_err(|_| "unsupported_type")?,
+                    ))
+                    .map_err(|_| "unsupported_type")?;
+                scanned = scanned.saturating_add(payload_len);
+            }
+        }
+    }
+    Err("unsupported_type")
+}
+
+/// Parses `(width, height)` from a sniffed raster image header without decoding pixel data.
+pub fn parse_image_dimensions<R: Read + Seek>(
+    reader: &mut R,
+    mime: SessionImageMime,
+    prefix: &[u8],
+) -> Result<(u32, u32), &'static str> {
+    let read_arr = |off: usize, n: usize| {
+        prefix
+            .get(off..off.saturating_add(n))
+            .ok_or("unsupported_type")
+    };
+    let be_u32 = |off: usize| {
+        Ok::<_, &'static str>(u32::from_be_bytes(
+            read_arr(off, 4)?
+                .try_into()
+                .map_err(|_| "unsupported_type")?,
+        ))
+    };
+    let le_u32 = |off: usize| {
+        Ok::<_, &'static str>(u32::from_le_bytes(
+            read_arr(off, 4)?
+                .try_into()
+                .map_err(|_| "unsupported_type")?,
+        ))
+    };
+    let le_u16 = |off: usize| {
+        Ok::<_, &'static str>(u16::from_le_bytes(
+            read_arr(off, 2)?
+                .try_into()
+                .map_err(|_| "unsupported_type")?,
+        ))
+    };
+    match mime {
+        SessionImageMime::Png => {
+            if prefix.get(..8) != Some(b"\x89PNG\r\n\x1a\n".as_slice())
+                || be_u32(8)? != 13
+                || prefix.get(12..16) != Some(b"IHDR".as_slice())
+            {
+                return Err("unsupported_type");
+            }
+            Ok((be_u32(16)?, be_u32(20)?))
+        }
+        SessionImageMime::Gif => {
+            if !matches!(prefix.get(..6), Some(b"GIF87a" | b"GIF89a")) {
+                return Err("unsupported_type");
+            }
+            Ok((u32::from(le_u16(6)?), u32::from(le_u16(8)?)))
+        }
+        SessionImageMime::Webp => {
+            if prefix.len() < 25
+                || prefix.get(..4) != Some(b"RIFF".as_slice())
+                || prefix.get(8..12) != Some(b"WEBP".as_slice())
+            {
+                return Err("unsupported_type");
+            }
+            match prefix.get(12..16) {
+                Some(b"VP8X") if prefix.len() >= 30 && le_u32(16)? >= 10 => {
+                    let b = prefix.get(24..30).ok_or("unsupported_type")?;
+                    let [w0, w1, w2, h0, h1, h2]: [u8; 6] =
+                        b.try_into().map_err(|_| "unsupported_type")?;
+                    let width = 1 + (u32::from(w0) | u32::from(w1) << 8 | u32::from(w2) << 16);
+                    let height = 1 + (u32::from(h0) | u32::from(h1) << 8 | u32::from(h2) << 16);
+                    Ok((width, height))
+                }
+                Some(b"VP8L") if prefix.get(20) == Some(&0x2f) => {
+                    let bits = le_u32(21)?;
+                    Ok(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
+                }
+                Some(b"VP8 ")
+                    if prefix.len() >= 30
+                        && prefix.get(23..26) == Some([0x9d, 0x01, 0x2a].as_slice()) =>
+                {
+                    Ok((
+                        u32::from(le_u16(26)? & 0x3fff),
+                        u32::from(le_u16(28)? & 0x3fff),
+                    ))
+                }
+                _ => Err("unsupported_type"),
+            }
+        }
+        SessionImageMime::Jpeg => parse_jpeg_dimensions(reader),
+    }
 }
 
 #[cfg(test)]

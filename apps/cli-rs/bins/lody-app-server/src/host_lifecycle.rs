@@ -363,8 +363,15 @@ impl HostLifecycle {
             _ => return Err(invalid()),
         };
         self.verify(server, epoch)?;
-        result["instanceId"] = json!(instance);
-        result["connectionEpoch"] = json!(epoch);
+        let obj = result.as_object_mut().ok_or_else(|| {
+            lody_telemetry::tracing::error!("host lifecycle result must be a JSON object");
+            lody_ports::PortError::new(
+                lody_ports::PortErrorKind::Internal,
+                "host lifecycle result must be a JSON object",
+            )
+        })?;
+        obj.insert("instanceId".to_owned(), json!(instance));
+        obj.insert("connectionEpoch".to_owned(), json!(epoch));
         Ok(result)
     }
 

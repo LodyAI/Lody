@@ -211,7 +211,7 @@ pub use identity::{
     SessionId, StaticMachineIdentity, TurnId, UserId, VerifiedPrincipal, WorkspaceId,
     WorkspaceSecurityMode, parse_machine_id,
 };
-pub use image_sniff::{ImageSniffOutcome, SessionImageMime};
+pub use image_sniff::{ImageSniffOutcome, SessionImageMime, parse_image_dimensions};
 pub use local_workspaces::{
     LocalWorkspace, LocalWorkspaceState, LocalWorkspacesPort, WorkspaceMove, WorkspaceMovePort,
     WorkspaceMoveProgress,

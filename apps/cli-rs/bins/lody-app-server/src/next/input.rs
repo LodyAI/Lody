@@ -174,7 +174,7 @@ impl Host {
             return Err(Error::InvalidRequest);
         }
         if let Some(config) = expected {
-            let actual = &entry["inputConfig"];
+            let actual = entry.get("inputConfig").unwrap_or(&Value::Null);
             for field in [
                 "prompt",
                 "cliType",
@@ -194,11 +194,10 @@ impl Host {
                 }
             }
         }
-        if matches!(
-            entry["status"].as_str(),
-            Some("delivery_unknown" | "pending_apply")
-        ) || (entry["status"].as_str() == Some("prepared")
-            && entry.get("queueRevisionId").is_some_and(Value::is_string))
+        let status = entry.get("status").and_then(Value::as_str);
+        if matches!(status, Some("delivery_unknown" | "pending_apply"))
+            || (status == Some("prepared")
+                && entry.get("queueRevisionId").is_some_and(Value::is_string))
         {
             return Ok(Some(Receipt::Unknown));
         }

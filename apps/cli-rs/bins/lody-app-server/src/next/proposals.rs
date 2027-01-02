@@ -146,7 +146,9 @@ fn cursor_tag(session_id: &SessionId, turn_id: &str, version: Option<Revision>) 
     }
     let digest = hasher.finalize();
     let mut tag = [0u8; 4];
-    tag.copy_from_slice(&digest[..4]);
+    if let Some(head) = digest.get(..4) {
+        tag.copy_from_slice(head);
+    }
     tag
 }
 
@@ -239,7 +241,7 @@ fn synthetic_item_id(turn_id: &str, idx: usize) -> String {
         return legacy;
     }
     let digest = hex::encode(Sha256::digest(legacy.as_bytes()));
-    format!("idxh:{}:{idx}", &digest[..24])
+    format!("idxh:{}:{idx}", digest.get(..24).unwrap_or(&digest))
 }
 
 fn validate_id(raw: &str, max_bytes: usize) -> Result<(), Error> {

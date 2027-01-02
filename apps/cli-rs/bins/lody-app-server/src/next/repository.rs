@@ -817,7 +817,7 @@ fn trim_incomplete_tail(bytes: &[u8], delim: u8, output_truncated: bool) -> &[u8
         return bytes;
     }
     match bytes.iter().rposition(|b| *b == delim) {
-        Some(pos) => &bytes[..=pos],
+        Some(pos) => bytes.get(..=pos).unwrap_or(&[]),
         None => &[],
     }
 }

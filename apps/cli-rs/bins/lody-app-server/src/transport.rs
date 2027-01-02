@@ -54,7 +54,7 @@ impl RawReadBuffer {
     }
 
     fn unread(&self) -> &[u8] {
-        &self.buf[self.read_pos..]
+        self.buf.get(self.read_pos..).unwrap_or(&[])
     }
 
     fn consume(&mut self, consumed: usize) {
@@ -843,7 +843,10 @@ where
                     Ok(0) | Err(_) => break 'read_loop,
                     Ok(n) => n,
                 };
-                if read_buf.push(&scratch[..n]).is_err() {
+                let Some(slice) = scratch.get(..n) else {
+                    break 'read_loop;
+                };
+                if read_buf.push(slice).is_err() {
                     lody_telemetry::tracing::warn!(
                         conn_id = %connection_id,
                         error_class = lody_telemetry::ErrorClass::Actionable.as_str(),
