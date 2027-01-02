@@ -24,6 +24,7 @@
 | `pages/context-copy-page.ts`                         | Visible copy anchors, Markdown prefixes, streaming, and isolation                   |
 | `pages/mcp-catalog-editing-page.ts`                  | MCP catalog editing, state toggles, reopen checks, and deletion                     |
 | `pages/mcp-catalog-page.ts`                          | MCP settings, Turn selection, ACP startup, and cleanup                              |
+| `pages/add-local-folder.ts`                          | Project-menu Add folder answered through the system folder dialog                   |
 | `pages/project-lifecycle-page.ts`                    | Local project picker, sidebar, catalog, and removal lifecycle                       |
 | `pages/project-reopen-page.ts`                       | Two-project switching and duplicate catalog identity checks                         |
 | `pages/session-queue-page.ts`                        | Queued follow-up removal and ordered ACP dispatch evidence                          |

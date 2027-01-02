@@ -9,6 +9,8 @@ import {
   type RemoteDirectoryPickerMachine,
 } from '../src/components/local-projects/add-local-project-dialog';
 import { initI18n } from '../src/i18n';
+import { CommandShortcutHost } from '../src/lib/commands/shortcut-host';
+import { commands } from '../src/lib/commands/registry';
 import { createStore, Provider } from 'jotai';
 import { localAgentEnabledAtom } from '../src/atoms/local-probe';
 import { useLocalAgentOffMachineId } from '../src/hooks/use-enable-local-agent';
@@ -133,7 +135,7 @@ describe('RemoteDirectoryPicker machine ownership', () => {
       );
       const button = (name: string) => {
         const value = Array.from(container!.querySelectorAll('button')).find(
-          (el) => el.textContent === name
+          (el) => (el.getAttribute('aria-label') ?? el.textContent) === name
         );
         if (!value) throw new Error(`Missing ${name} button`);
         return value;
@@ -217,6 +219,85 @@ describe('RemoteDirectoryPicker machine ownership', () => {
     } finally {
       delete (window as unknown as { ipc?: unknown }).ipc;
     }
+  });
+
+  it('selects on one click, opens on two, and follows the keyboard', async () => {
+    const { ops, browseDir } = createOps();
+    const tree: Record<string, string[]> = {
+      '/Users/zoe': ['Code', 'Music'],
+      '/Users/zoe/Code': ['app'],
+    };
+    browseDir.mockImplementation(async (_id, args) => {
+      const path = args.absolutePath ?? '/Users/zoe';
+      return {
+        ok: true,
+        value: {
+          path,
+          parentPath: path.slice(0, path.lastIndexOf('/')) || null,
+          entries: (tree[path] ?? []).map((name) => ({
+            name,
+            absolutePath: `${path}/${name}`,
+            isSymlink: false,
+            hidden: false,
+          })),
+          truncated: false,
+        },
+      };
+    });
+    await act(async () =>
+      root?.render(
+        <RemoteDirectoryPicker
+          machines={machines}
+          initialMachineId={ownMachineId}
+          ops={ops}
+          onAdded={vi.fn()}
+          onClose={vi.fn()}
+        />
+      )
+    );
+    const list = container!.querySelector<HTMLElement>('[role="listbox"]')!;
+    const rows = () => Array.from(list.querySelectorAll<HTMLElement>('[role="option"]'));
+    const selected = () => rows().filter((row) => row.getAttribute('aria-selected') === 'true');
+    const press = (key: string) =>
+      act(async () => {
+        list.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+      });
+    expect(document.activeElement).toBe(list);
+
+    await act(async () => rows()[0]!.click());
+    expect(selected()).toEqual([rows()[0]]);
+    expect(rows()).toHaveLength(2);
+    await act(async () => {
+      rows()[0]!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    });
+    expect(rows().map((row) => row.textContent)).toEqual([expect.stringContaining('app')]);
+
+    await press('Backspace');
+    expect(rows()).toHaveLength(2);
+    await press('m');
+    expect(selected()[0]?.textContent).toContain('Music');
+    await press('ArrowUp');
+    await press('Enter');
+    expect(rows().map((row) => row.textContent)).toEqual([expect.stringContaining('app')]);
+  });
+
+  it('hands this computer to the system dialog instead of browsing it', async () => {
+    const { ops, listRoots } = createOps();
+    const happened: string[] = [];
+    await act(async () =>
+      root?.render(
+        <RemoteDirectoryPicker
+          machines={machines}
+          ops={ops}
+          systemPicker={{ machineId: ownMachineId, open: () => happened.push('system dialog') }}
+          onAdded={vi.fn()}
+          onClose={() => happened.push('closed')}
+        />
+      )
+    );
+    await act(async () => findMachineButton('My Mac').click());
+    expect(happened).toEqual(['closed', 'system dialog']);
+    expect(listRoots).not.toHaveBeenCalled();
   });
 
   it('hides creation for an older daemon while retaining Add', async () => {
@@ -476,20 +557,18 @@ describe('RemoteDirectoryPicker machine ownership', () => {
       )
     );
 
-    // Collapsed breadcrumb ellipsis carries the hidden prefix path as its tooltip.
-    const ellipsis = Array.from(container!.querySelectorAll('span')).find(
+    // The collapsed prefix leads to the folder it hides, named in its tooltip.
+    const ellipsis = Array.from(container!.querySelectorAll('button')).find(
       (el) => el.textContent === '…'
     );
-    expect(ellipsis?.getAttribute('title')).toBe('/Users/zoe/Workspaces/customer-platform');
+    expect(ellipsis?.getAttribute('title')).toBe('/Users/zoe/Workspaces/customer-platform/src');
 
-    // Footer path keeps the trailing slash on the non-shrinking tail span.
-    const footerPath = container!.querySelector<HTMLParagraphElement>(`p[title="${deepPath}"]`);
-    expect(footerPath).not.toBeNull();
-    const pathSpans = Array.from(footerPath!.querySelectorAll('span')).map((el) => el.textContent);
-    expect(pathSpans).toEqual([
-      '/Users/zoe/Workspaces/customer-platform/src',
-      '/features/local-project-import',
-    ]);
+    // The footer is its two buttons; Add says in full what it would add.
+    const add = Array.from(container!.querySelectorAll('button')).find(
+      (el) => el.textContent === 'Add'
+    );
+    expect(add?.getAttribute('title')).toBe(deepPath);
+    expect(container!.textContent).not.toContain(deepPath);
 
     // Icon buttons expose explicit aria-labels matching their titles.
     const editPathBtn = container!.querySelector<HTMLButtonElement>(
@@ -519,5 +598,212 @@ describe('RemoteDirectoryPicker machine ownership', () => {
     await act(async () => clearBtn!.click());
     expect(searchInput.value).toBe('');
     expect(container!.textContent).toContain('components');
+  });
+});
+
+describe('RemoteDirectoryPicker address field', () => {
+  const tree: Record<string, string[]> = {
+    '/Users/zoe': ['Code', 'Desktop', 'Documents'],
+    '/Users/zoe/Code': ['lody', 'loro', 'notes'],
+    '/Users/zoe/Code/lody': ['apps', 'packages'],
+  };
+  let container: HTMLDivElement;
+  let root: Root;
+  let browsed: string[];
+
+  beforeEach(async () => {
+    await initI18n('en');
+    vi.useFakeTimers();
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+    browsed = [];
+    const { ops } = createOps();
+    ops.browseDir = async (_id, args) => {
+      const path = (args.absolutePath ?? '/Users/zoe').replace(/(.)\/$/, '$1');
+      browsed.push(path);
+      const names = tree[path];
+      if (!names) return { ok: false, errorCode: 'path_invalid', message: 'No such folder' };
+      return {
+        ok: true,
+        value: {
+          path,
+          parentPath: path.slice(0, path.lastIndexOf('/')) || '/',
+          entries: names.map((name) => ({
+            name,
+            absolutePath: `${path}/${name}`,
+            isSymlink: false,
+            hidden: false,
+          })),
+          truncated: false,
+        },
+      };
+    };
+    await act(async () =>
+      root.render(
+        <>
+          <CommandShortcutHost />
+          <RemoteDirectoryPicker
+            machines={machines}
+            initialMachineId={ownMachineId}
+            ops={ops}
+            onAdded={vi.fn()}
+            onClose={vi.fn()}
+          />
+        </>
+      )
+    );
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    vi.useRealTimers();
+  });
+
+  const list = () => container.querySelector<HTMLElement>('[role="listbox"][tabindex="0"]')!;
+  const field = () => container.querySelector<HTMLInputElement>('input[role="combobox"]');
+  const byLabel = (label: string) =>
+    container.querySelector<HTMLElement>(`[aria-label="${label}"]`)!;
+  const options = () =>
+    Array.from(
+      document.getElementById(field()?.getAttribute('aria-controls') ?? '')?.children ?? []
+    ) as HTMLElement[];
+  const names = () => options().map((option) => option.textContent);
+  const pause = () => act(async () => void (await vi.advanceTimersByTimeAsync(200)));
+  const press = async (key: string, init: KeyboardEventInit = {}) => {
+    const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init });
+    await act(async () => void document.activeElement!.dispatchEvent(event));
+    return event;
+  };
+  const type = async (value: string) => {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+        field(),
+        value
+      );
+      field()!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await pause();
+  };
+
+  it('completes folder names with Tab, keeps ~, and opens what is typed on Enter', async () => {
+    expect(document.activeElement).toBe(list());
+    await press('~');
+    expect(document.activeElement).toBe(field());
+    await type('~/co');
+    expect(names()).toEqual(['Code']);
+    await press('Tab');
+    expect(field()!.value).toBe('~/Code/');
+    // A Tab ahead of the machine's answer keeps the text instead of leaving it.
+    expect(names()).toEqual([]);
+    expect((await press('Tab')).defaultPrevented).toBe(true);
+    await pause();
+    expect(names()).toEqual(['lody', 'loro', 'notes']);
+
+    // Nothing is typed for this level: Tab shows its choice before taking it.
+    await press('Tab');
+    expect(field()!.value).toBe('~/Code/');
+    await press('ArrowDown');
+    await press('Tab');
+    expect(field()!.value).toBe('~/Code/loro/');
+
+    await type('~/Code/lody');
+    await press('Enter');
+    expect(field()).toBeNull();
+    expect(list().textContent).toContain('packages');
+    expect(document.activeElement).toBe(list());
+  });
+
+  it('reads another folder once typing pauses, without moving the listing', async () => {
+    await press('l', { ctrlKey: true });
+    expect(field()!.value).toBe('/Users/zoe');
+    expect(names()).toEqual([]);
+    const before = browsed.length;
+    await type('/Users/zoe/Code/l');
+    expect(names()).toEqual(['lody', 'loro']);
+    expect(list().textContent).toContain('Desktop');
+    await type('/Users/zoe/Code/lor');
+    expect(names()).toEqual(['loro']);
+    await type('/nowhere/x');
+    expect(names()).toEqual([]);
+    expect(browsed.slice(before)).toEqual(['/Users/zoe/Code', '/nowhere']);
+    // With nothing to complete, Tab moves on as it does anywhere else.
+    expect((await press('Tab')).defaultPrevented).toBe(false);
+  });
+
+  it('opens a clicked suggestion, and leaves on Escape or when the focus goes', async () => {
+    await press('/');
+    await type('/Users/zoe/Code/l');
+    await press('Escape');
+    expect(names()).toEqual([]);
+    expect(field()).not.toBeNull();
+    await press('Escape');
+    expect(field()).toBeNull();
+    expect(document.activeElement).toBe(list());
+
+    await press('/');
+    await act(async () => byLabel('Go').focus());
+    expect(field()).not.toBeNull();
+    await press('Escape');
+    expect(field()).toBeNull();
+    expect(document.activeElement).toBe(list());
+
+    await press('/');
+    await type('/Users/zoe/D');
+    await act(async () => byLabel('Search folders').focus());
+    expect(field()).toBeNull();
+
+    await act(async () => list().focus());
+    await press('/');
+    await type('/Users/zoe/co');
+    await act(async () => options()[0]!.click());
+    expect(list().textContent).toContain('notes');
+    expect(document.activeElement).toBe(list());
+  });
+
+  it('offers a failed path for correction, then walks back from outside the list', async () => {
+    await press('/');
+    await type('/Users/zoe/Coed');
+    await press('Enter');
+    expect(container.textContent).toContain("Can't open this folder");
+    await press('l', { ctrlKey: true });
+    expect(field()!.value).toBe('/Users/zoe/Coed');
+    await type('/Users/zoe/Code');
+    await press('Enter');
+    expect(list().textContent).toContain('notes');
+
+    // A text field keeps Alt+Left for its own words.
+    await act(async () => byLabel('Search folders').focus());
+    await press('ArrowLeft', { altKey: true });
+    expect(list().textContent).toContain('notes');
+    await act(async () => byLabel('Back').focus());
+    await press('ArrowLeft', { altKey: true });
+    expect(list().textContent).toContain('Desktop');
+    await act(async () => {
+      const forward = new MouseEvent('mouseup', { button: 4, bubbles: true, cancelable: true });
+      list().dispatchEvent(forward);
+    });
+    expect(list().textContent).toContain('notes');
+  });
+
+  it('keeps its keys from the page behind it', async () => {
+    const run = vi.fn();
+    let dispose: () => void = () => undefined;
+    await act(async () => {
+      dispose = commands.register({
+        id: 'test.behind',
+        title: 'Behind',
+        keybindings: ['Mod+l', '/'],
+        run,
+      });
+    });
+    await press('l', { ctrlKey: true });
+    expect(field()).not.toBeNull();
+    await press('Escape');
+    await press('/');
+    expect(field()!.value).toBe('/');
+    expect(run).not.toHaveBeenCalled();
+    await act(async () => dispose());
   });
 });

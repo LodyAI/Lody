@@ -526,6 +526,18 @@ export class ElectronHarness {
     return snapshot;
   }
 
+  /** Answers the next operating-system folder dialog, which automation cannot drive. */
+  async chooseFolderInNextSystemDialog(folderPath: string): Promise<void> {
+    if (!this.app) throw new Error('Electron application is not running');
+    await this.app.evaluate(({ dialog }, chosen) => {
+      const original = dialog.showOpenDialog;
+      dialog.showOpenDialog = (async () => {
+        dialog.showOpenDialog = original;
+        return { canceled: false, filePaths: [chosen] };
+      }) as typeof dialog.showOpenDialog;
+    }, folderPath);
+  }
+
   async captureExternalOpens(): Promise<void> {
     if (!this.app) throw new Error('Electron application is not running');
     await this.app.evaluate(({ shell }) => {
