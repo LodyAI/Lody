@@ -2380,6 +2380,8 @@ async fn hold_interaction_clears_deadline_and_strips_auto_resolve_meta() {
                 },
                 tool_call_id: "tc-hold".to_string(),
                 options: vec![json!({ "optionId": "answer", "kind": "allow_once" })],
+                title: None,
+                tool_kind: None,
             },
         );
     }
@@ -2585,6 +2587,8 @@ async fn async_elicitation_survives_turn_end_accepts_respond_and_cancels_on_reti
                     },
                     tool_call_id: format!("tc-{req_id}"),
                     options: vec![json!({ "optionId": "answer", "kind": "allow_once" })],
+                    title: None,
+                    tool_kind: None,
                 },
                 port: Arc::clone(&reply_port) as Arc<dyn AcpSessionPort>,
                 sink: async_sink,

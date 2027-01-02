@@ -531,9 +531,10 @@ impl LoroSessionRunner {
                 )
                 .await
                 {
-                    self.notifications.spawn_permission_resolved(
+                    self.notifications.spawn_permission_resolved_for_turn(
                         ws.clone(),
                         session_id.to_string(),
+                        perm_meta.owner.user_turn_id.clone(),
                         resolve_req_id.clone(),
                         resolve_tcid,
                     );
