@@ -224,7 +224,52 @@ impl CloudCoordinator {
                 return;
             }
             let started = self.ctx.clock.now_monotonic_ms().as_u64();
-            let forced_reconnect = tokio::select! {
+            let outcome = match self
+                .confirm_synced(link, &ws, room, &sync_guard, &mut reconnect_rx)
+                .await
+            {
+                ConfirmSyncedOutcome::Ready => {
+                    self.follow_room(link, room, &mut reconnect_rx).await
+                }
+                ConfirmSyncedOutcome::Reconnect => WatchRoomOutcome::Reconnect,
+                ConfirmSyncedOutcome::Stop => return,
+                ConfirmSyncedOutcome::Failed(err) => WatchRoomOutcome::Ended(Err(err)),
+            };
+            let forced_reconnect = matches!(outcome, WatchRoomOutcome::Reconnect);
+            if forced_reconnect
+                && (link.cancel.is_cancelled()
+                    || link.auth.is_revoked()
+                    || self.check_remote_pulls_allowed(&ws.0).is_err())
+            {
+                return;
+            }
+            if let Some(guard) = sync_guard.as_mut()
+                && let Some(expected) = guard.gen_token
+            {
+                let Some(next) = self.advance_remote_room_sync_generation(
+                    link,
+                    stream_cancel,
+                    &ws.0,
+                    room,
+                    expected,
+                ) else {
+                    return;
+                };
+                guard.set(next);
+            }
+            let ended = match outcome {
+                WatchRoomOutcome::Reconnect => {
+                    backoff.reset();
+                    continue;
+                }
+                WatchRoomOutcome::Stop => return,
+                WatchRoomOutcome::Ended(ended) => ended,
+            };
+            let retry_after = ended.as_ref().err().and_then(|err| err.retry_after_ms());
+            let now = self.ctx.clock.now_monotonic_ms().as_u64();
+            let established = ended.is_ok().then_some(started);
+            let delay = backoff.on_connection_closed(established, now, retry_after);
+            tokio::select! {
                 biased;
                 changed = reconnect_rx.changed() => {
                     if changed.is_err()
@@ -234,65 +279,9 @@ impl CloudCoordinator {
                     {
                         return;
                     }
-                    true
+                    backoff.reset();
                 }
-                ended = async {
-                    match self.confirm_synced(link, &ws, room, &sync_guard).await {
-                        Ok(()) => self.follow_room(link, room).await,
-                        Err(err) => Err(err),
-                    }
-                } => {
-                    let retry_after = ended.as_ref().err().and_then(|err| err.retry_after_ms());
-                    if let Some(guard) = sync_guard.as_mut()
-                        && let Some(expected) = guard.gen_token
-                    {
-                        let Some(next) = self.advance_remote_room_sync_generation(
-                            link,
-                            stream_cancel,
-                            &ws.0,
-                            room,
-                            expected,
-                        ) else {
-                            return;
-                        };
-                        guard.set(next);
-                    }
-                    let now = self.ctx.clock.now_monotonic_ms().as_u64();
-                    let established = ended.is_ok().then_some(started);
-                    let delay = backoff.on_connection_closed(established, now, retry_after);
-                    tokio::select! {
-                        biased;
-                        changed = reconnect_rx.changed() => {
-                            if changed.is_err()
-                                || link.cancel.is_cancelled()
-                                || link.auth.is_revoked()
-                                || self.check_remote_pulls_allowed(&ws.0).is_err()
-                            {
-                                return;
-                            }
-                            backoff.reset();
-                        }
-                        () = tokio::time::sleep(delay) => {}
-                    }
-                    false
-                }
-            };
-            if forced_reconnect {
-                if let Some(guard) = sync_guard.as_mut()
-                    && let Some(expected) = guard.gen_token
-                {
-                    let Some(next) = self.advance_remote_room_sync_generation(
-                        link,
-                        stream_cancel,
-                        &ws.0,
-                        room,
-                        expected,
-                    ) else {
-                        return;
-                    };
-                    guard.set(next);
-                }
-                backoff.reset();
+                () = tokio::time::sleep(delay) => {}
             }
         }
     }
@@ -303,34 +292,74 @@ impl CloudCoordinator {
         ws: &WorkspaceId,
         room: &DataPlaneRoom,
         sync_guard: &Option<RoomSyncGenerationGuard>,
-    ) -> PortResult<()> {
+        reconnect_rx: &mut tokio::sync::watch::Receiver<u64>,
+    ) -> ConfirmSyncedOutcome {
         let Some(generation) = sync_guard.as_ref().and_then(|guard| guard.gen_token) else {
-            return Ok(());
+            return ConfirmSyncedOutcome::Ready;
         };
-        link.rooms.pull(room).await?;
-        let sync_port = &self.ctx.sync_port;
-        if sync_port.mark_remote_room_connection_synced(ws, room, generation)? {
-            (self.ctx.room_changed_notifier)(ws, room);
+        let pull_res = tokio::select! {
+            biased;
+            changed = reconnect_rx.changed() => {
+                return if changed.is_err() {
+                    ConfirmSyncedOutcome::Stop
+                } else {
+                    ConfirmSyncedOutcome::Reconnect
+                };
+            }
+            res = link.rooms.pull(room) => res,
+        };
+        if let Err(err) = pull_res {
+            return ConfirmSyncedOutcome::Failed(err);
         }
-        Ok(())
+        let sync_port = &self.ctx.sync_port;
+        match sync_port.mark_remote_room_connection_synced(ws, room, generation) {
+            Ok(true) => {
+                (self.ctx.room_changed_notifier)(ws, room);
+                ConfirmSyncedOutcome::Ready
+            }
+            Ok(false) => ConfirmSyncedOutcome::Ready,
+            Err(err) => ConfirmSyncedOutcome::Failed(err),
+        }
     }
 
     async fn follow_room(
         self: &Arc<Self>,
         link: &Arc<WorkspaceCloudLink>,
         room: &DataPlaneRoom,
-    ) -> PortResult<()> {
+        reconnect_rx: &mut tokio::sync::watch::Receiver<u64>,
+    ) -> WatchRoomOutcome {
         let changed = Notify::new();
         let on_change = || changed.notify_one();
         let watching = link.rooms.watch(room, &on_change);
         tokio::pin!(watching);
         loop {
             tokio::select! {
-                ended = &mut watching => return ended,
+                biased;
+                reconnected = reconnect_rx.changed() => {
+                    return if reconnected.is_err() {
+                        WatchRoomOutcome::Stop
+                    } else {
+                        WatchRoomOutcome::Reconnect
+                    };
+                }
+                ended = &mut watching => return WatchRoomOutcome::Ended(ended),
                 () = changed.notified() => {
                     self.after_remote_change(&link.workspace_id, room).await;
                 }
             }
         }
     }
+}
+
+enum ConfirmSyncedOutcome {
+    Ready,
+    Reconnect,
+    Stop,
+    Failed(PortError),
+}
+
+enum WatchRoomOutcome {
+    Reconnect,
+    Stop,
+    Ended(PortResult<()>),
 }

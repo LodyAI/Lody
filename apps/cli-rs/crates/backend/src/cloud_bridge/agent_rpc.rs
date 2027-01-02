@@ -288,8 +288,10 @@ fn preview_error_json(err: &lody_ports::PortError) -> Value {
 enum AgentPollOutcome {
     Ok,
     RetryImmediate,
+    ReconnectImmediate,
     RetryBackoff,
     StopForbidden,
+    StopClosed,
 }
 
 impl CloudCoordinator {
@@ -498,6 +500,7 @@ impl CloudCoordinator {
         probes: &Arc<tokio::sync::Semaphore>,
         logins: &mut super::provider::Logins,
         receiver: &mut Receiver,
+        reconnect_rx: &mut tokio::sync::watch::Receiver<u64>,
     ) -> AgentPollOutcome {
         let ws = &link.workspace_id;
         let mid = &self.ctx.machine_id;
@@ -527,12 +530,23 @@ impl CloudCoordinator {
             refresh_cancels,
         } = receiver;
         if offset.is_none() {
-            let Ok(made) = crate::rpc_streams_http::json_stream_put(client, &stream, token)
-                .header("Stream-TTL", "86400")
-                .send()
-                .await
-            else {
-                return AgentPollOutcome::RetryBackoff;
+            let made = tokio::select! {
+                biased;
+                changed = reconnect_rx.changed() => {
+                    return if changed.is_err() || link.cancel.is_cancelled() || link.auth.is_revoked() {
+                        AgentPollOutcome::StopClosed
+                    } else {
+                        AgentPollOutcome::ReconnectImmediate
+                    };
+                }
+                res = crate::rpc_streams_http::json_stream_put(client, &stream, token)
+                    .header("Stream-TTL", "86400")
+                    .send() => {
+                    let Ok(made) = res else {
+                        return AgentPollOutcome::RetryBackoff;
+                    };
+                    made
+                }
             };
             if made.status() == reqwest::StatusCode::FORBIDDEN {
                 return AgentPollOutcome::StopForbidden;
@@ -585,16 +599,24 @@ impl CloudCoordinator {
         let Some(cur_offset) = offset.as_deref() else {
             return AgentPollOutcome::RetryBackoff;
         };
-        let mut res = match client
-            .get(format!(
-                "{stream}?offset={}&live=long-poll",
-                lody_ports::encode_uri_component(cur_offset)
-            ))
-            .timeout(Duration::from_secs(65))
-            .bearer_auth(token)
-            .send()
-            .await
-        {
+        let mut res = match tokio::select! {
+            biased;
+            changed = reconnect_rx.changed() => {
+                return if changed.is_err() || link.cancel.is_cancelled() || link.auth.is_revoked() {
+                    AgentPollOutcome::StopClosed
+                } else {
+                    AgentPollOutcome::ReconnectImmediate
+                };
+            }
+            res = client
+                .get(format!(
+                    "{stream}?offset={}&live=long-poll",
+                    lody_ports::encode_uri_component(cur_offset)
+                ))
+                .timeout(Duration::from_secs(65))
+                .bearer_auth(token)
+                .send() => res,
+        } {
             Ok(res) => res,
             Err(err) if err.is_timeout() => return AgentPollOutcome::Ok,
             Err(_) => return AgentPollOutcome::RetryBackoff,
@@ -648,7 +670,17 @@ impl CloudCoordinator {
             .map(ToOwned::to_owned);
         let mut body = Vec::new();
         loop {
-            match res.chunk().await {
+            match tokio::select! {
+                biased;
+                changed = reconnect_rx.changed() => {
+                    return if changed.is_err() || link.cancel.is_cancelled() || link.auth.is_revoked() {
+                        AgentPollOutcome::StopClosed
+                    } else {
+                        AgentPollOutcome::ReconnectImmediate
+                    };
+                }
+                chunk = res.chunk() => chunk,
+            } {
                 Ok(Some(chunk)) => {
                     if body.len() + chunk.len() > 16 * 1024 * 1024 {
                         if let Some(next) = next {
@@ -1256,17 +1288,17 @@ impl CloudCoordinator {
                 tokio::select! {
                     biased;
                     _=link.cancel.cancelled()=>return,
-                    changed = reconnect_rx.changed() => {
-                        if changed.is_err() || link.cancel.is_cancelled() || link.auth.is_revoked() {
-                            return;
-                        }
-                        delay = 1;
-                        continue;
-                    }
-                    result=owner.agent_poll(&link,&probes,&mut logins,&mut receiver)=>{
+                    result=owner.agent_poll(&link,&probes,&mut logins,&mut receiver,&mut reconnect_rx)=>{
                         match result {
-                            AgentPollOutcome::Ok => { delay = 1; continue; }
+                            AgentPollOutcome::Ok | AgentPollOutcome::ReconnectImmediate => {
+                                if link.cancel.is_cancelled() || link.auth.is_revoked() {
+                                    return;
+                                }
+                                delay = 1;
+                                continue;
+                            }
                             AgentPollOutcome::RetryImmediate => { continue; }
+                            AgentPollOutcome::StopClosed => { return; }
                             AgentPollOutcome::StopForbidden => {
                                 lody_telemetry::tracing::warn!(
                                     workspace_id = %link.workspace_id,
@@ -1676,18 +1708,32 @@ mod tests {
         let mut receiver = Receiver::default();
 
         // Poll 1: 204 without Stream-Next-Offset must succeed immediately (`Ok`, not `RetryBackoff`).
+        let mut reconnect_rx = link.subscribe_reconnect();
         assert!(matches!(
             coord
-                .agent_poll(&link, &probes, &mut logins, &mut receiver)
+                .agent_poll(
+                    &link,
+                    &probes,
+                    &mut logins,
+                    &mut receiver,
+                    &mut reconnect_rx
+                )
                 .await,
             AgentPollOutcome::Ok
         ));
         assert_eq!(receiver.offset.as_deref(), Some("-1"));
 
         // Poll 2: 304 with trimmed Stream-Next-Offset advances cleanly (`Ok`, not `RetryBackoff`).
+        let mut reconnect_rx = link.subscribe_reconnect();
         assert!(matches!(
             coord
-                .agent_poll(&link, &probes, &mut logins, &mut receiver)
+                .agent_poll(
+                    &link,
+                    &probes,
+                    &mut logins,
+                    &mut receiver,
+                    &mut reconnect_rx
+                )
                 .await,
             AgentPollOutcome::Ok
         ));
@@ -1696,7 +1742,13 @@ mod tests {
         // Poll 3: Malformed JSON returns RetryBackoff AND keeps offset == "0" without dropping.
         assert!(matches!(
             coord
-                .agent_poll(&link, &probes, &mut logins, &mut receiver)
+                .agent_poll(
+                    &link,
+                    &probes,
+                    &mut logins,
+                    &mut receiver,
+                    &mut reconnect_rx
+                )
                 .await,
             AgentPollOutcome::RetryBackoff
         ));
@@ -1708,7 +1760,13 @@ mod tests {
         // Poll 4: Single raw JSON object dispatches preview RPC even while `probes` are exhausted.
         assert!(matches!(
             coord
-                .agent_poll(&link, &probes, &mut logins, &mut receiver)
+                .agent_poll(
+                    &link,
+                    &probes,
+                    &mut logins,
+                    &mut receiver,
+                    &mut reconnect_rx
+                )
                 .await,
             AgentPollOutcome::Ok
         ));
@@ -1724,9 +1782,16 @@ mod tests {
         assert_eq!(replies[0]["id"], "rpc-after-cold-start");
         assert_eq!(replies[0]["result"]["error"], "user_confirmation_required");
 
+        let mut reconnect_rx = link.subscribe_reconnect();
         assert!(matches!(
             coord
-                .agent_poll(&link, &probes, &mut logins, &mut receiver)
+                .agent_poll(
+                    &link,
+                    &probes,
+                    &mut logins,
+                    &mut receiver,
+                    &mut reconnect_rx
+                )
                 .await,
             AgentPollOutcome::Ok
         ));
@@ -2074,9 +2139,16 @@ mod tests {
             .lock()
             .insert("refresh-in-flight".to_owned(), Arc::clone(&refresh_token));
 
+        let mut reconnect_rx = link.subscribe_reconnect();
         assert!(matches!(
             coord
-                .agent_poll(&link, &probes, &mut logins, &mut receiver)
+                .agent_poll(
+                    &link,
+                    &probes,
+                    &mut logins,
+                    &mut receiver,
+                    &mut reconnect_rx
+                )
                 .await,
             AgentPollOutcome::Ok
         ));
@@ -2111,6 +2183,318 @@ mod tests {
         assert_eq!(calls[0].0, "session/dispatch-turn");
         assert_eq!(calls[0].1["userId"], "u_test");
 
+        root_cancel.cancel();
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn item57_reconnect_during_agent_rpc_batch_completes_all_requests_and_repolls_immediately()
+     {
+        struct OwnedSessionSyncPort;
+        impl DataPlaneSyncPort for OwnedSessionSyncPort {
+            fn export_room_delta(
+                &self,
+                _: &WorkspaceId,
+                _: &DataPlaneRoom,
+                _: Option<&str>,
+            ) -> PortResult<DataPlaneSyncResult> {
+                Ok(DataPlaneSyncResult {
+                    payload: None,
+                    server_version: None,
+                })
+            }
+
+            fn import_room_delta(
+                &self,
+                _: &WorkspaceId,
+                _: &DataPlaneRoom,
+                _: DataPlaneDelta,
+            ) -> PortResult<Option<String>> {
+                Ok(None)
+            }
+
+            fn control_machine_agents_with_capabilities(
+                &self,
+                _: &WorkspaceId,
+                _: Value,
+                _: &[&str],
+            ) -> PortResult<Value> {
+                Ok(json!({ "ok": true }))
+            }
+
+            fn read_session_meta_entry(
+                &self,
+                _: &WorkspaceId,
+                sid: &str,
+            ) -> PortResult<Option<lody_ports::LoroMetaSessionInfo>> {
+                Ok((sid == "sess_owned").then(|| {
+                    serde_json::from_value(json!({
+                        "sessionId": sid,
+                        "machineId": "m_test",
+                        "ownerUserId": "u_test",
+                        "cliType": "acp",
+                        "agentType": "codex",
+                        "isArchived": false,
+                        "isDeleted": false,
+                    }))
+                    .unwrap()
+                }))
+            }
+        }
+
+        struct BatchGatewayState {
+            now: u64,
+            poll_offsets: Mutex<Vec<String>>,
+            poll_count_tx: watch::Sender<usize>,
+            req1_post_entered_tx: watch::Sender<bool>,
+            req1_post_release: Arc<tokio::sync::Notify>,
+            poll2_hold: Arc<tokio::sync::Notify>,
+            replies: Mutex<Vec<Value>>,
+            reply_tx: watch::Sender<usize>,
+        }
+
+        let now = 1_800_000_000_000u64;
+        let (poll_count_tx, mut poll_count_rx) = watch::channel(0usize);
+        let (req1_post_entered_tx, mut req1_post_entered_rx) = watch::channel(false);
+        let req1_post_release = Arc::new(tokio::sync::Notify::new());
+        let poll2_hold = Arc::new(tokio::sync::Notify::new());
+        let (reply_tx, mut reply_rx) = watch::channel(0usize);
+        let gw = Arc::new(BatchGatewayState {
+            now,
+            poll_offsets: Mutex::new(Vec::new()),
+            poll_count_tx,
+            req1_post_entered_tx,
+            req1_post_release: Arc::clone(&req1_post_release),
+            poll2_hold: Arc::clone(&poll2_hold),
+            replies: Mutex::new(Vec::new()),
+            reply_tx,
+        });
+
+        let app = Router::new()
+            .route(
+                "/gw/ds/lody/{stream_id}",
+                put(|| async { (StatusCode::CREATED, [("Stream-Next-Offset", "0")]) })
+                    .get(
+                        |State(st): State<Arc<BatchGatewayState>>,
+                         Query(params): Query<BTreeMap<String, String>>| async move {
+                            let offset = params.get("offset").cloned().unwrap_or_default();
+                            let count = {
+                                let mut offsets = st.poll_offsets.lock();
+                                offsets.push(offset);
+                                offsets.len()
+                            };
+                            st.poll_count_tx.send_modify(|v| *v = count);
+                            if count == 1 {
+                                let batch = json!([
+                                    {
+                                        "id": "req-batch-1",
+                                        "method": "machine/ping",
+                                        "jsonrpc": "2.0",
+                                        "rpcVersion": "1",
+                                        "machineId": "m_test",
+                                        "workspaceId": "ws_test",
+                                        "params": { "requestId": "ping-1" },
+                                        "expiresAt": st.now + 60_000,
+                                        "replyTo": "ws_test:rpc:res:c1"
+                                    },
+                                    {
+                                        "id": "req-batch-2",
+                                        "method": "session/dispatch-turn",
+                                        "jsonrpc": "2.0",
+                                        "rpcVersion": "1",
+                                        "machineId": "m_test",
+                                        "workspaceId": "ws_test",
+                                        "params": {
+                                            "sessionId": "sess_owned",
+                                            "userTurnId": "turn-batch-2",
+                                            "userId": "u_test",
+                                            "timestamp": "2027-01-02T00:00:00Z",
+                                            "inputConfig": { "prompt": "second request in batch" }
+                                        },
+                                        "expiresAt": st.now + 60_000,
+                                        "replyTo": "ws_test:rpc:res:c1"
+                                    }
+                                ]);
+                                (StatusCode::OK, [("Stream-Next-Offset", "1")], Json(batch))
+                                    .into_response()
+                            } else if count == 2 {
+                                // Simulate an idle/stalled long-poll until cancelled or released.
+                                st.poll2_hold.notified().await;
+                                (StatusCode::NO_CONTENT, [("Stream-Next-Offset", "1")])
+                                    .into_response()
+                            } else {
+                                (StatusCode::NO_CONTENT, [("Stream-Next-Offset", "1")])
+                                    .into_response()
+                            }
+                        },
+                    )
+                    .post(
+                        |State(st): State<Arc<BatchGatewayState>>, Json(body): Json<Value>| async move {
+                            if body.get("id").and_then(Value::as_str) == Some("req-batch-1") {
+                                st.req1_post_entered_tx.send_modify(|v| *v = true);
+                                st.req1_post_release.notified().await;
+                            }
+                            let len = {
+                                let mut replies = st.replies.lock();
+                                replies.push(body);
+                                replies.len()
+                            };
+                            st.reply_tx.send_modify(|v| *v = len);
+                            StatusCode::NO_CONTENT
+                        },
+                    ),
+            )
+            .with_state(Arc::clone(&gw));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gw_origin = format!("http://{addr}");
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let cfg = CloudSessionConfig {
+            auth_base_url: gw_origin.clone(),
+            convex_base_url: gw_origin.clone(),
+            api_base_url: gw_origin.clone(),
+            ws_enabled: false,
+            credentials: CloudCredentials {
+                token: "tok_test".to_string(),
+                user_id: Some("u_test".to_string()),
+                machine_id: Some("m_test".to_string()),
+                machine_name: None,
+            },
+            network: BackendNetworkPolicy::default(),
+        };
+        let sync_port = Arc::new(OwnedSessionSyncPort);
+        let clock = Arc::new(VirtualClock::new(now));
+        let notifier: RoomChangedNotifier = Arc::new(|_, _| {});
+        let convex = Arc::new(ConvexAsyncClient::new(cfg.clone()).unwrap());
+        let streams = StreamsHttpClient::new(&cfg.network).unwrap();
+        let root_cancel = CancellationToken::new();
+        let dispatched = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let dispatched_cb = Arc::clone(&dispatched);
+        let coord = Arc::new(CloudCoordinator::new(
+            RemoteSyncContext {
+                host_type: lody_ports::MachineHostType::User,
+                session_control: Some(Arc::new(move |_, _, method, params| {
+                    dispatched_cb.lock().push((method.to_owned(), params));
+                    Ok(json!({ "accepted": true, "disposition": "accepted" }))
+                })),
+                on_workspace_access_revoked: None,
+                preview_control: None,
+                provider_check: None,
+                code_collab_rpc: None,
+                code_collab_streams_auth: None,
+                data_dir: PathBuf::from("/nonexistent-agent-rpc-reconnect-test"),
+                machine_id: "m_test".to_string(),
+                default_machine_name: "TestHost".to_string(),
+                cli_version: "0.0.0-test".to_string(),
+                os: "macos".to_string(),
+                bootstrap: RemoteCatalogBootstrap {
+                    user_id: "u_test".to_string(),
+                    machine_name: None,
+                    workspaces: Vec::new(),
+                },
+                sync_port: Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
+                local_push_sink: Arc::new(NoopSink),
+                room_changed_notifier: notifier,
+                machine_monitor_sampler: None,
+                clock: Arc::clone(&clock) as Arc<dyn ClockPort>,
+                ids: Arc::new(SequentialIdGenerator::new(1)),
+            },
+            CloudSessionRuntime::new(
+                convex,
+                cfg,
+                None,
+                None,
+                PathBuf::from("/nonexistent-agent-rpc-reconnect-test"),
+            ),
+            streams,
+            Arc::new(crate::fake_rooms::FakeRooms::default()),
+            root_cancel.clone(),
+        ));
+        let link = WorkspaceCloudLink::new(
+            "ws_test",
+            TokenSnapshot {
+                token: SecretString::new("tok_test".to_string()),
+                gateway_base_url: format!("{gw_origin}/gw"),
+                generation: 1,
+                exp_ms: 9_999_999_999_999,
+            },
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+            &root_cancel,
+            &crate::fake_rooms::FakeRooms::default(),
+            crate::cloud_link::no_refresher(),
+        );
+
+        coord.spawn_agent_rpc(Arc::clone(&link));
+
+        // 1. Wait until req-batch-1 is halfway through inline processing (`send_provider_result`).
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            req1_post_entered_rx.wait_for(|&entered| entered),
+        )
+        .await
+        .expect("timed out waiting for req-batch-1 processing")
+        .expect("req1 watch open");
+
+        // 2. Fire reconnect mid-batch! Must NOT abort req-batch-1 or drop req-batch-2.
+        link.notify_reconnect();
+        // Yield several times so any unsafe top-level select! would immediately drop agent_poll.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        // Release req-batch-1's reply POST so the batch can finish.
+        req1_post_release.notify_one();
+
+        // 3. Both requests in the batch must complete and send replies, and poll #2 at offset=1
+        // must follow immediately.
+        tokio::time::timeout(Duration::from_secs(5), reply_rx.wait_for(|&n| n >= 2))
+            .await
+            .expect("both batch requests must produce replies even when reconnect fires mid-batch")
+            .expect("reply watch open");
+        tokio::time::timeout(Duration::from_secs(5), poll_count_rx.wait_for(|&n| n >= 2))
+            .await
+            .expect("agent_rpc must immediately re-poll at offset=1 after finishing batch")
+            .expect("poll watch open");
+
+        let replies = gw.replies.lock().clone();
+        assert_eq!(
+            replies.iter().filter(|r| r["id"] == "req-batch-1").count(),
+            1,
+            "req-batch-1 must receive exactly one reply: {replies:?}"
+        );
+        assert_eq!(
+            replies.iter().filter(|r| r["id"] == "req-batch-2").count(),
+            1,
+            "req-batch-2 must receive exactly one reply: {replies:?}"
+        );
+        let calls = dispatched.lock().clone();
+        assert_eq!(
+            calls.len(),
+            1,
+            "req-batch-2 (session/dispatch-turn) must execute exactly once: {calls:?}"
+        );
+        assert_eq!(calls[0].0, "session/dispatch-turn");
+        assert_eq!(calls[0].1["userTurnId"], "turn-batch-2");
+        let offsets = gw.poll_offsets.lock().clone();
+        assert!(
+            offsets.len() >= 2 && offsets[0] == "-1" && offsets[1] == "1",
+            "expected poll sequence ['-1', '1', ...], got {offsets:?}"
+        );
+
+        // 4. While poll #2 is hanging in idle long-poll, reconnect MUST immediately break the
+        // network wait and issue poll #3 without waiting for the 65s timeout.
+        link.notify_reconnect();
+        tokio::time::timeout(Duration::from_secs(5), poll_count_rx.wait_for(|&n| n >= 3))
+            .await
+            .expect("reconnect during idle long-poll must immediately trigger poll #3")
+            .expect("poll watch open");
+
+        poll2_hold.notify_one();
+        link.shutdown();
+        link.wait_closed().await;
         root_cancel.cancel();
         server.abort();
     }
