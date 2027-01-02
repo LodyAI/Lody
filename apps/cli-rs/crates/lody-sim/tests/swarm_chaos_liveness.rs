@@ -144,6 +144,7 @@ struct ChaosCloudProxy {
     partitioned: AtomicBool,
     drop_countdown: AtomicU64,
     reorder_envelopes: AtomicBool,
+    block_envelopes: AtomicBool,
     request_count: AtomicU64,
     dropped_count: AtomicU64,
     partition_rejected_count: AtomicU64,
@@ -156,6 +157,7 @@ impl ChaosCloudProxy {
             partitioned: AtomicBool::new(false),
             drop_countdown: AtomicU64::new(0),
             reorder_envelopes: AtomicBool::new(false),
+            block_envelopes: AtomicBool::new(false),
             request_count: AtomicU64::new(0),
             dropped_count: AtomicU64::new(0),
             partition_rejected_count: AtomicU64::new(0),
@@ -174,10 +176,15 @@ impl ChaosCloudProxy {
         self.reorder_envelopes.store(on, Ordering::SeqCst);
     }
 
+    fn set_block_envelopes(&self, on: bool) {
+        self.block_envelopes.store(on, Ordering::SeqCst);
+    }
+
     fn clear_faults(&self) {
         self.partitioned.store(false, Ordering::SeqCst);
         self.drop_countdown.store(0, Ordering::SeqCst);
         self.reorder_envelopes.store(false, Ordering::SeqCst);
+        self.block_envelopes.store(false, Ordering::SeqCst);
     }
 
     fn request_count(&self) -> u64 {
@@ -263,6 +270,12 @@ impl E2eeBackend for ChaosCloudProxy {
         cursor: Option<&str>,
     ) -> Result<EnvelopePage, BackendError> {
         self.check_gate("fetch_envelopes")?;
+        if self.block_envelopes.load(Ordering::SeqCst) {
+            return Ok(EnvelopePage {
+                envelopes: Vec::new(),
+                next_cursor: None,
+            });
+        }
         if self.reorder_envelopes.load(Ordering::SeqCst) {
             self.inner.reverse_envelopes(group, recipient);
         }
@@ -880,6 +893,9 @@ async fn run_swarm_chaos_scenario(
             clock_b.advance_sync_ms(60_000);
             max_observed_epoch_ms = max_observed_epoch_ms.max(clock_b.now_epoch_ms().as_u64());
             cloud.set_server_time_ms(max_observed_epoch_ms);
+            // Hold B's mailbox envelopes during `sync_ledger` so B genuinely observes
+            // the rotated ledger epoch without the new key and enters write grace.
+            proxy_b.set_block_envelopes(true);
             let mut b_synced = false;
             for _ in 0..4 {
                 if let Ok(res) = client_b.exec_e2ee(&ws, "sync_ledger", json!({})).await {
@@ -911,6 +927,7 @@ async fn run_swarm_chaos_scenario(
             trace.push("fault:clock_skew=mono_rewind_rejected".to_string());
 
             clock_b.set_monotonic_rewind_ms(0);
+            proxy_b.set_block_envelopes(false);
             client_b
                 .exec_e2ee(&ws, "sync_envelopes", json!({}))
                 .await
