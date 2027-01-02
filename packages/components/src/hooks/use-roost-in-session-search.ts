@@ -1,11 +1,13 @@
 import { useEffect, useState } from 'react';
 import type { SessionHistory } from '@lody/shared';
-import { loadedStart, type ConversationView } from '@/lib/conversation-view';
+import { loadedStart, subscribeOnFrame, type ConversationView } from '@/lib/conversation-view';
 import { getElectronIpcBridgeOverride } from '@/lib/electron-ipc-client';
 import { extractSearchBlocksForMessage, type SessionSearchBlock } from '@/lib/session-chat-search';
 
 const INDEX_RETRY_DELAYS_MS = [250, 500, 1_000, 2_000] as const;
+const MAX_INDEX_RETRY_ATTEMPTS = 12;
 const TRANSIENT_READ_RETRY_DELAYS_MS = [100, 200, 300, 500, 800, 1_000, 1_500, 2_000] as const;
+const LIVE_RECHECK_DEBOUNCE_MS = 250;
 const READ_TURNS_CHUNK = 64;
 const EMPTY_BLOCKS: SessionSearchBlock[] = [];
 
@@ -28,7 +30,7 @@ const isRetryableSearchError = (error: unknown): boolean => {
 };
 
 type BackendSearchResponse = {
-  status?: 'ready' | 'indexing' | 'disabled' | 'unsupported';
+  status?: 'ready' | 'indexing' | 'stale' | 'disabled' | 'unsupported';
   matches?: Array<{ messageId?: string; timeMs?: number }>;
   truncated?: boolean;
 };
@@ -36,7 +38,7 @@ type BackendSearchResponse = {
 export interface RoostInSessionSearchResult {
   readonly blocks: SessionSearchBlock[];
   readonly isSearching: boolean;
-  /** True when the desktop local FTS5 index is unavailable/disabled and caller should fall back. */
+  /** True when the desktop local FTS5 index is unavailable/disabled/truncated and caller should fall back. */
   readonly fallbackToFullScan: boolean;
 }
 
@@ -61,18 +63,68 @@ function collectHydratedTurns(
   return out;
 }
 
+function buildMergedBlocks(
+  view: ConversationView,
+  fetched: ReadonlyMap<string, SessionHistory>,
+  candidateTime: ReadonlyMap<string, number>,
+  candidateOrder: ReadonlyMap<string, number>
+): SessionSearchBlock[] {
+  const hydrated = collectHydratedTurns(view);
+  const combined = new Map<
+    string,
+    { turn: SessionHistory; index: number; timeMs: number; order: number }
+  >();
+  for (const [id, { turn, index }] of hydrated) {
+    combined.set(id, {
+      turn,
+      index,
+      timeMs: candidateTime.get(id) ?? timestampMsOf(turn),
+      order: candidateOrder.get(id) ?? Number.MAX_SAFE_INTEGER,
+    });
+  }
+  for (const [id, turn] of fetched) {
+    if (combined.has(id)) continue;
+    combined.set(id, {
+      turn,
+      index: view.indexOf(id),
+      timeMs: candidateTime.get(id) ?? timestampMsOf(turn),
+      order: candidateOrder.get(id) ?? Number.MAX_SAFE_INTEGER,
+    });
+  }
+
+  const sorted = [...combined.entries()].sort((a, b) => {
+    const ai = a[1].index;
+    const bi = b[1].index;
+    if (ai >= 0 && bi >= 0 && ai !== bi) return ai - bi;
+    if (a[1].timeMs !== b[1].timeMs) return a[1].timeMs - b[1].timeMs;
+    if (a[1].order !== b[1].order) return a[1].order - b[1].order;
+    return a[0].localeCompare(b[0]);
+  });
+
+  const nextBlocks: SessionSearchBlock[] = [];
+  for (const [, entry] of sorted) {
+    nextBlocks.push(...extractSearchBlocksForMessage(entry.turn, entry.index));
+  }
+  return nextBlocks;
+}
+
 /**
  * In-session search for plaintext Roost sessions backed by the desktop's local
- * SQLite FTS5 index (`desktopWorkspace.searchSessionMessages`).
+ * SQLite FTS5 index plus an ephemeral in-memory `thought`/`bot_message` cache
+ * (`desktopWorkspace.searchSessionMessages`).
  *
- * The FTS5 index returns chronological candidate `messageId`s in milliseconds;
- * this hook re-extracts matching turns through `extractSearchBlocksForMessage`
- * so substring, case, CJK, markdown stripping, counts, order, and highlights
- * match the existing renderer search identically without hydrating non-matching
- * turns. Hydrated tail turns are always merged so unsynced new messages match
- * immediately. When the index is still building, `isSearching` stays true (never
- * showing "No results"). When disabled or unsupported, `fallbackToFullScan` turns
- * true so `useIncrementalSearchBlocks` takes over.
+ * The backend returns chronological candidate `messageId`s; this hook
+ * re-extracts matching turns through `extractSearchBlocksForMessage` so
+ * substring, case, CJK, markdown stripping, counts, order, and highlights match
+ * Stable identically without hydrating non-matching turns.
+ *
+ * - `indexing`: shows hydrated tail hits and stays `isSearching` with bounded retry.
+ * - `stale`: shows already-indexed + hydrated tail hits and stays `isSearching`
+ *   while single-session background sync catches up (bounded retry).
+ * - `truncated`, `disabled`, `unsupported`, exhausted retries, or non-retryable
+ *   errors: falls back cleanly to `useIncrementalSearchBlocks`.
+ * - Subscribes to `view` updates via `subscribeOnFrame` so streaming replies
+ *   and newly arriving messages refresh results live while search stays open.
  */
 export function useRoostInSessionSearch(args: {
   readonly enabled: boolean;
@@ -113,65 +165,69 @@ export function useRoostInSessionSearch(args: {
     }
 
     let cancelled = false;
+    let fallenBack = false;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let recheckTimer: ReturnType<typeof setTimeout> | undefined;
     let indexAttempt = 0;
     let readAttempt = 0;
+    let queryInFlight = false;
+    let recheckQueued = false;
+
+    const latestFetched = new Map<string, SessionHistory>();
+    let latestCandidateTime = new Map<string, number>();
+    let latestCandidateOrder = new Map<string, number>();
 
     setFallbackToFullScan(false);
     setIsSearching(true);
 
-    const scheduleRetry = (delays: readonly number[], attempt: number) => {
-      const delay = delays[Math.min(attempt, delays.length - 1)]!;
-      retryTimer = setTimeout(() => void run(), delay);
+    const failToFullScan = () => {
+      if (cancelled || fallenBack) return;
+      fallenBack = true;
+      if (retryTimer) clearTimeout(retryTimer);
+      if (recheckTimer) clearTimeout(recheckTimer);
+      retryTimer = undefined;
+      recheckTimer = undefined;
+      setIsSearching(false);
+      setSettledQuery(normalizedQuery);
+      setFallbackToFullScan(true);
     };
 
-    const run = async () => {
-      if (cancelled) return;
-      let res: BackendSearchResponse;
-      try {
-        res = (await bridge.invoke('nativeWorkspaceMeta.searchSessionMessages', {
-          workspaceId,
-          sessionId,
-          query: normalizedQuery,
-        })) as BackendSearchResponse;
-      } catch (error) {
-        if (cancelled) return;
-        if (isRetryableSearchError(error) && readAttempt < TRANSIENT_READ_RETRY_DELAYS_MS.length) {
-          setIsSearching(true);
-          scheduleRetry(TRANSIENT_READ_RETRY_DELAYS_MS, readAttempt);
-          readAttempt += 1;
+    const scheduleRetry = (delays: readonly number[], attempt: number) => {
+      if (retryTimer) clearTimeout(retryTimer);
+      const delay = delays[Math.min(attempt, delays.length - 1)]!;
+      retryTimer = setTimeout(() => {
+        retryTimer = undefined;
+        void run();
+      }, delay);
+    };
+
+    const refreshTailOnly = () => {
+      if (cancelled || fallenBack) return;
+      setBlocks(buildMergedBlocks(view, latestFetched, latestCandidateTime, latestCandidateOrder));
+    };
+
+    const scheduleRecheck = () => {
+      if (cancelled || fallenBack || recheckTimer) return;
+      recheckTimer = setTimeout(() => {
+        recheckTimer = undefined;
+        if (cancelled || fallenBack) return;
+        if (queryInFlight) {
+          recheckQueued = true;
           return;
         }
-        setIsSearching(false);
-        setSettledQuery(normalizedQuery);
-        setFallbackToFullScan(true);
-        return;
-      }
-      if (cancelled) return;
-      if (res?.status === 'disabled' || res?.status === 'unsupported') {
-        setIsSearching(false);
-        setSettledQuery(normalizedQuery);
-        setFallbackToFullScan(true);
-        return;
-      }
-      if (res?.status === 'indexing') {
-        // Keep hydrated tail hits visible while waiting, and never claim "No results".
-        const hydrated = collectHydratedTurns(view);
-        const tailBlocks: SessionSearchBlock[] = [];
-        for (const { turn, index } of hydrated.values()) {
-          tailBlocks.push(...extractSearchBlocksForMessage(turn, index));
-        }
-        setBlocks(tailBlocks);
-        setIsSearching(true);
-        scheduleRetry(INDEX_RETRY_DELAYS_MS, indexAttempt);
-        indexAttempt += 1;
-        return;
-      }
+        indexAttempt = 0;
+        readAttempt = 0;
+        void run();
+      }, LIVE_RECHECK_DEBOUNCE_MS);
+    };
 
+    const loadMissingCandidates = async (
+      matches: BackendSearchResponse['matches']
+    ): Promise<boolean> => {
       const candidateOrder = new Map<string, number>();
       const candidateTime = new Map<string, number>();
       const candidateIds: string[] = [];
-      for (const hit of res?.matches ?? []) {
+      for (const hit of matches ?? []) {
         const id = hit?.messageId;
         if (typeof id !== 'string' || !id || candidateOrder.has(id)) continue;
         candidateOrder.set(id, candidateIds.length);
@@ -180,17 +236,49 @@ export function useRoostInSessionSearch(args: {
       }
 
       const hydrated = collectHydratedTurns(view);
-      const missingIds = candidateIds.filter((id) => !hydrated.has(id));
-      const fetched = new Map<string, SessionHistory>();
+      const missingIds = candidateIds.filter((id) => !hydrated.has(id) && !latestFetched.has(id));
       for (let start = 0; start < missingIds.length; start += READ_TURNS_CHUNK) {
-        if (cancelled) return;
+        if (cancelled || fallenBack) return false;
         const slice = missingIds.slice(start, start + READ_TURNS_CHUNK);
         try {
           const loaded = await view.readTurnsById!(slice);
-          if (cancelled) return;
-          for (const [id, turn] of loaded) fetched.set(id, turn);
+          if (cancelled || fallenBack) return false;
+          for (const [id, turn] of loaded) latestFetched.set(id, turn);
         } catch (error) {
-          if (cancelled) return;
+          if (cancelled || fallenBack) return false;
+          if (
+            isRetryableSearchError(error) &&
+            readAttempt < TRANSIENT_READ_RETRY_DELAYS_MS.length
+          ) {
+            setIsSearching(true);
+            scheduleRetry(TRANSIENT_READ_RETRY_DELAYS_MS, readAttempt);
+            readAttempt += 1;
+            return false;
+          }
+          failToFullScan();
+          return false;
+        }
+      }
+      if (cancelled || fallenBack) return false;
+      latestCandidateTime = candidateTime;
+      latestCandidateOrder = candidateOrder;
+      setBlocks(buildMergedBlocks(view, latestFetched, candidateTime, candidateOrder));
+      return true;
+    };
+
+    const run = async () => {
+      if (cancelled || fallenBack || queryInFlight) return;
+      queryInFlight = true;
+      try {
+        let res: BackendSearchResponse;
+        try {
+          res = (await bridge.invoke('nativeWorkspaceMeta.searchSessionMessages', {
+            workspaceId,
+            sessionId,
+            query: normalizedQuery,
+          })) as BackendSearchResponse;
+        } catch (error) {
+          if (cancelled || fallenBack) return;
           if (
             isRetryableSearchError(error) &&
             readAttempt < TRANSIENT_READ_RETRY_DELAYS_MS.length
@@ -200,60 +288,68 @@ export function useRoostInSessionSearch(args: {
             readAttempt += 1;
             return;
           }
-          setIsSearching(false);
-          setSettledQuery(normalizedQuery);
-          setFallbackToFullScan(true);
+          failToFullScan();
           return;
         }
-      }
-      if (cancelled) return;
+        if (cancelled || fallenBack) return;
+        if (
+          res?.status === 'disabled' ||
+          res?.status === 'unsupported' ||
+          res?.truncated === true
+        ) {
+          failToFullScan();
+          return;
+        }
+        if (res?.status === 'indexing' || res?.status === 'stale') {
+          if (res.status === 'stale' && res.matches && res.matches.length > 0) {
+            await loadMissingCandidates(res.matches);
+          } else {
+            refreshTailOnly();
+          }
+          if (cancelled || fallenBack) return;
+          if (indexAttempt >= MAX_INDEX_RETRY_ATTEMPTS) {
+            failToFullScan();
+            return;
+          }
+          setIsSearching(true);
+          scheduleRetry(INDEX_RETRY_DELAYS_MS, indexAttempt);
+          indexAttempt += 1;
+          return;
+        }
 
-      // Merge FTS candidates and hydrated turns (deduped by messageId), sorted chronologically.
-      const combined = new Map<
-        string,
-        { turn: SessionHistory; index: number; timeMs: number; order: number }
-      >();
-      for (const [id, { turn, index }] of hydrated) {
-        combined.set(id, {
-          turn,
-          index,
-          timeMs: candidateTime.get(id) ?? timestampMsOf(turn),
-          order: candidateOrder.get(id) ?? Number.MAX_SAFE_INTEGER,
-        });
+        const loaded = await loadMissingCandidates(res?.matches);
+        if (!loaded || cancelled || fallenBack) return;
+        indexAttempt = 0;
+        readAttempt = 0;
+        setSettledQuery(normalizedQuery);
+        setIsSearching(false);
+      } finally {
+        queryInFlight = false;
+        if (recheckQueued && !cancelled && !fallenBack) {
+          recheckQueued = false;
+          scheduleRecheck();
+        }
       }
-      for (const [id, turn] of fetched) {
-        if (combined.has(id)) continue;
-        combined.set(id, {
-          turn,
-          index: view.indexOf(id),
-          timeMs: candidateTime.get(id) ?? timestampMsOf(turn),
-          order: candidateOrder.get(id) ?? Number.MAX_SAFE_INTEGER,
-        });
-      }
-
-      const sorted = [...combined.entries()].sort((a, b) => {
-        const ai = a[1].index;
-        const bi = b[1].index;
-        if (ai >= 0 && bi >= 0 && ai !== bi) return ai - bi;
-        if (a[1].timeMs !== b[1].timeMs) return a[1].timeMs - b[1].timeMs;
-        if (a[1].order !== b[1].order) return a[1].order - b[1].order;
-        return a[0].localeCompare(b[0]);
-      });
-
-      const nextBlocks: SessionSearchBlock[] = [];
-      for (const [, entry] of sorted) {
-        nextBlocks.push(...extractSearchBlocksForMessage(entry.turn, entry.index));
-      }
-      setBlocks(nextBlocks);
-      setSettledQuery(normalizedQuery);
-      setIsSearching(false);
     };
+
+    const unsubscribeFrame = subscribeOnFrame(
+      (listener) => view.subscribe(listener),
+      () => {
+        refreshTailOnly();
+      }
+    );
+    const unsubscribeStructure = view.subscribe((change) => {
+      if (change.kind === 'structure') scheduleRecheck();
+    });
 
     void run();
 
     return () => {
       cancelled = true;
+      unsubscribeFrame();
+      unsubscribeStructure();
       if (retryTimer) clearTimeout(retryTimer);
+      if (recheckTimer) clearTimeout(recheckTimer);
     };
   }, [enabled, isSearchOpen, normalizedQuery, sessionId, view, workspaceId]);
 

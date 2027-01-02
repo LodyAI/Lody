@@ -88,10 +88,28 @@ pub(super) struct RoostSearchGroup {
     pub hits: Vec<RoostSearchHit>,
 }
 
+const MAX_SUPPLEMENTAL_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RoostSessionSearchState {
     Indexing,
+    Stale,
     Ready,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SupplementalEntry {
+    message_id: String,
+    time_ms: u64,
+    folded_text: String,
+}
+
+#[derive(Debug, Clone)]
+struct SessionSupplementalCache {
+    session_id: String,
+    event_cursor: u64,
+    entries: Vec<SupplementalEntry>,
+    truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -276,6 +294,75 @@ pub(super) fn extract_searchable_entries(entry: &Value) -> Vec<SearchableEntry> 
         });
     }
     out
+}
+
+/// Extracts ephemeral in-session-only `thought` and `bot_message` text so
+/// in-session search matches Stable while keeping the on-disk SQLite index
+/// strictly Spec C1 (no reasoning stored on disk, global search unchanged).
+fn extract_supplemental_entries(entry: &Value) -> Vec<SupplementalEntry> {
+    let Some(message_id) = entry
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Vec::new();
+    };
+    let time_ms = parse_entry_time_ms(entry);
+    let mut parts: Vec<&str> = Vec::new();
+    if let Some(items) = entry.get("items").and_then(Value::as_array) {
+        for item in items {
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+            let text = match item_type {
+                "thought" => item.get("text").and_then(Value::as_str),
+                "bot_message" => item.get("body").and_then(Value::as_str),
+                _ => None,
+            };
+            if let Some(t) = text
+                && !t.trim().is_empty()
+            {
+                parts.push(t);
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    let joined = parts.join("\n");
+    let folded = fold_for_search(&joined);
+    if folded.trim().is_empty() {
+        return Vec::new();
+    }
+    vec![SupplementalEntry {
+        message_id: message_id.to_owned(),
+        time_ms,
+        folded_text: folded,
+    }]
+}
+
+fn match_supplemental_entries(
+    cache: &SessionSupplementalCache,
+    terms: &[String],
+    max_matches: usize,
+) -> (Vec<RoostSessionSearchHit>, bool) {
+    if terms.is_empty() {
+        return (Vec::new(), cache.truncated);
+    }
+    let mut hits = Vec::new();
+    let mut truncated = cache.truncated;
+    for entry in &cache.entries {
+        if terms.iter().all(|term| entry.folded_text.contains(term)) {
+            if hits.len() >= max_matches {
+                truncated = true;
+                break;
+            }
+            hits.push(RoostSessionSearchHit {
+                message_id: entry.message_id.clone(),
+                time_ms: entry.time_ms,
+            });
+        }
+    }
+    (hits, truncated)
 }
 
 /// Builds a compact snippet around the first match with UTF-16 code-unit highlight intervals
@@ -646,6 +733,8 @@ struct WorkspaceIndexState {
     /// a dropped index file or resurrect a deleted session.
     write_gate: Mutex<()>,
     deleted_sessions: Mutex<HashMap<String, u64>>,
+    single_session_inflight: Mutex<HashSet<String>>,
+    supplemental_cache: Mutex<Option<SessionSupplementalCache>>,
     progress: Mutex<LiveProgress>,
     retry: Mutex<RetryTracker>,
     snapshot: Mutex<Option<SyncSnapshot>>,
@@ -664,6 +753,8 @@ impl WorkspaceIndexState {
             disabled: AtomicBool::new(false),
             write_gate: Mutex::new(()),
             deleted_sessions: Mutex::new(HashMap::new()),
+            single_session_inflight: Mutex::new(HashSet::new()),
+            supplemental_cache: Mutex::new(None),
             progress: Mutex::new(LiveProgress::default()),
             retry: Mutex::new(RetryTracker::default()),
             snapshot: Mutex::new(None),
@@ -1689,6 +1780,22 @@ mod sqlite_impl {
         (sql, bind_values)
     }
 
+    pub(super) fn read_session_event_cursor_sync(
+        state: &WorkspaceIndexState,
+        data_dir: &Path,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Option<u64> {
+        ensure_pending_drop_applied(state, data_dir, workspace_id);
+        let conn = open_db_existing_read_only(data_dir, workspace_id).ok()??;
+        conn.query_row(
+            "SELECT event_cursor FROM roost_sessions WHERE session_id = ?1 LIMIT 1",
+            params![session_id],
+            |r| Ok(r.get::<_, i64>(0)?.max(0) as u64),
+        )
+        .ok()
+    }
+
     pub(super) fn query_session_sync(
         state: &WorkspaceIndexState,
         data_dir: &Path,
@@ -1696,6 +1803,7 @@ mod sqlite_impl {
         session_id: &str,
         query: &str,
         max_matches: usize,
+        current_event_cursor: Option<u64>,
     ) -> PortResult<RoostSessionSearchResult> {
         ensure_pending_drop_applied(state, data_dir, workspace_id);
         let terms = split_query_terms(query);
@@ -1713,20 +1821,20 @@ mod sqlite_impl {
                 truncated: false,
             });
         };
-        let indexed: bool = conn
+        let indexed_cursor: Option<u64> = conn
             .query_row(
-                "SELECT 1 FROM roost_sessions WHERE session_id = ?1 LIMIT 1",
+                "SELECT event_cursor FROM roost_sessions WHERE session_id = ?1 LIMIT 1",
                 params![session_id],
-                |_| Ok(true),
+                |r| Ok(r.get::<_, i64>(0)?.max(0) as u64),
             )
-            .unwrap_or(false);
-        if !indexed {
+            .ok();
+        let Some(indexed_cursor) = indexed_cursor else {
             return Ok(RoostSessionSearchResult {
                 state: RoostSessionSearchState::Indexing,
                 matches: Vec::new(),
                 truncated: false,
             });
-        }
+        };
 
         let mut fts_terms = Vec::new();
         let mut short_terms = Vec::new();
@@ -1750,16 +1858,75 @@ mod sqlite_impl {
                 })
             })
             .map_err(internal)?;
-        let mut matches = Vec::new();
+        let mut by_msg: HashMap<String, u64> = HashMap::new();
+        let mut count = 0usize;
+        let mut truncated = false;
         for row in rows {
-            matches.push(row.map_err(internal)?);
+            let hit = row.map_err(internal)?;
+            if count >= max_matches {
+                truncated = true;
+                break;
+            }
+            by_msg
+                .entry(hit.message_id)
+                .and_modify(|t| *t = (*t).min(hit.time_ms))
+                .or_insert(hit.time_ms);
+            count += 1;
         }
-        let truncated = matches.len() > max_matches;
-        if truncated {
+
+        let index_stale = current_event_cursor.is_some_and(|cur| cur > indexed_cursor);
+        let supp_target_cursor = current_event_cursor.unwrap_or(indexed_cursor);
+        let mut supplemental_ready = current_event_cursor.is_none() || supp_target_cursor == 0;
+        {
+            let guard = state.supplemental_cache.lock();
+            if let Some(cache) = guard.as_ref()
+                && cache.session_id == session_id
+            {
+                if cache.event_cursor == supp_target_cursor {
+                    supplemental_ready = true;
+                }
+                if !index_stale
+                    || cache.event_cursor == indexed_cursor
+                    || cache.event_cursor == supp_target_cursor
+                {
+                    let (supp_hits, supp_trunc) =
+                        match_supplemental_entries(cache, &terms, max_matches);
+                    if supp_trunc {
+                        truncated = true;
+                    }
+                    for hit in supp_hits {
+                        by_msg
+                            .entry(hit.message_id)
+                            .and_modify(|t| *t = (*t).min(hit.time_ms))
+                            .or_insert(hit.time_ms);
+                    }
+                }
+            }
+        }
+
+        let mut matches: Vec<RoostSessionSearchHit> = by_msg
+            .into_iter()
+            .map(|(message_id, time_ms)| RoostSessionSearchHit {
+                message_id,
+                time_ms,
+            })
+            .collect();
+        matches.sort_by(|a, b| {
+            a.time_ms
+                .cmp(&b.time_ms)
+                .then_with(|| a.message_id.cmp(&b.message_id))
+        });
+        if matches.len() > max_matches {
+            truncated = true;
             matches.truncate(max_matches);
         }
+        let result_state = if index_stale || !supplemental_ready {
+            RoostSessionSearchState::Stale
+        } else {
+            RoostSessionSearchState::Ready
+        };
         Ok(RoostSessionSearchResult {
-            state: RoostSessionSearchState::Ready,
+            state: result_state,
             matches,
             truncated,
         })
@@ -2920,12 +3087,221 @@ pub(super) async fn query_roost_search(
 }
 
 #[cfg(feature = "sqlite-store")]
+pub(super) async fn read_session_event_cursor(
+    repo_client: &RepoClient,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> Option<u64> {
+    let parsed_sid = SessionId(session_id.to_owned());
+    let room_id = session_roost_id(workspace_id, &parsed_sid);
+    read_roost_event_cursor_if_exists(repo_client, workspace_id, &room_id)
+        .await
+        .ok()
+        .flatten()
+}
+
+#[cfg(feature = "sqlite-store")]
+async fn build_session_supplemental_strict(
+    repo_client: &RepoClient,
+    ns: &Namespace,
+    workspace_id: &WorkspaceId,
+    sid: &str,
+    local_owner_hex: Option<String>,
+) -> Option<SessionSupplementalCache> {
+    let parsed_sid = SessionId(sid.to_owned());
+    let room_id = session_roost_id(workspace_id, &parsed_sid);
+    let stream_cursor = read_roost_event_cursor_if_exists(repo_client, workspace_id, &room_id)
+        .await
+        .ok()
+        .flatten()?;
+    if stream_cursor == 0 {
+        return Some(SessionSupplementalCache {
+            session_id: sid.to_owned(),
+            event_cursor: 0,
+            entries: Vec::new(),
+            truncated: false,
+        });
+    }
+    let roost = ns.roost(&room_id);
+    let mut turn_ids = Vec::new();
+    let mut seen = HashSet::new();
+    let mut before: Option<String> = None;
+    let mut truncated = false;
+    while turn_ids.len() < MAX_LOCAL_HEADERS_PER_SESSION {
+        let snap = roost
+            .read(
+                RoostQuery::Headers {
+                    before: before.clone(),
+                    after: None,
+                    limit: HEADER_BATCH_LIMIT,
+                },
+                ReadMode::LocalOnly,
+            )
+            .await
+            .ok()?;
+        let parsed = json_from_wire_value(WireValue(snap)).ok()?;
+        let root = parsed.get("data").unwrap_or(&parsed);
+        let headers = root.get("headers").and_then(Value::as_array)?;
+        if headers.is_empty() {
+            break;
+        }
+        let mut last_tid: Option<String> = None;
+        let mut added = 0usize;
+        for h in headers {
+            let raw_tid = h
+                .pointer("/header/turn_id")
+                .or_else(|| h.get("turn_id"))
+                .and_then(Value::as_str)?;
+            let tid = raw_tid.to_ascii_lowercase();
+            last_tid = Some(tid.clone());
+            if seen.insert(tid.clone()) {
+                turn_ids.push(tid);
+                added += 1;
+            }
+        }
+        let has_more = root
+            .get("has_more")
+            .and_then(Value::as_bool)
+            .unwrap_or(headers.len() >= HEADER_BATCH_LIMIT);
+        if !has_more || added == 0 {
+            break;
+        }
+        if turn_ids.len() >= MAX_LOCAL_HEADERS_PER_SESSION {
+            truncated = true;
+            break;
+        }
+        before = last_tid;
+    }
+    let suppressed = next_suppressed(&roost, &turn_ids).await.ok()?;
+    let fetched_map = match fetch_turns_strict(&roost, &turn_ids).await {
+        FetchTurnsOutcome::Complete(map) => map,
+        FetchTurnsOutcome::MissingLocal | FetchTurnsOutcome::ReadError => return None,
+    };
+    let mut raw_turns: Vec<RawRoostTurn> = fetched_map.into_values().collect();
+    raw_turns.sort_by(|a, b| a.turn_id.cmp(&b.turn_id));
+    let opts = RoostProjectionOptions {
+        encrypted: false,
+        local_owner_hex,
+        suppressed_turn_ids: suppressed,
+        authoritative_primary_by_business_id: None,
+    };
+    let (projected, _) = reconstruct_roost_entries_detailed_with_options(&raw_turns, &opts);
+    let mut entries = Vec::new();
+    let mut total_bytes = 0usize;
+    for p in &projected {
+        for item in extract_supplemental_entries(&p.entry) {
+            total_bytes = total_bytes.saturating_add(item.folded_text.len());
+            if total_bytes > MAX_SUPPLEMENTAL_BYTES {
+                truncated = true;
+                break;
+            }
+            entries.push(item);
+        }
+        if truncated && total_bytes > MAX_SUPPLEMENTAL_BYTES {
+            break;
+        }
+    }
+    entries.sort_by(|a, b| {
+        a.time_ms
+            .cmp(&b.time_ms)
+            .then_with(|| a.message_id.cmp(&b.message_id))
+    });
+    Some(SessionSupplementalCache {
+        session_id: sid.to_owned(),
+        event_cursor: stream_cursor,
+        entries,
+        truncated,
+    })
+}
+
+/// Schedules a single-session background refresh (SQLite incremental sync +
+/// ephemeral in-memory `thought`/`bot_message` cache) without scanning the
+/// whole workspace. Deduplicated per session id.
+#[cfg(feature = "sqlite-store")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn kick_single_session_sync(
+    repo_client: &Arc<RepoClient>,
+    ns: &Namespace,
+    data_dir: &Path,
+    workspace_id: &str,
+    session_id: &str,
+    target_cursor: u64,
+    now_ms: u64,
+    local_owner_hex: Option<String>,
+) {
+    let state = workspace_state(data_dir, workspace_id);
+    if !search_enabled_on_disk(data_dir) || pending_drop_path(data_dir, workspace_id).exists() {
+        return;
+    }
+    {
+        let mut inflight = state.single_session_inflight.lock();
+        if !inflight.insert(session_id.to_owned()) {
+            return;
+        }
+    }
+    let expected_epoch = state.current_epoch();
+    let repo = Arc::clone(repo_client);
+    let ns_clone = ns.clone();
+    let dir = data_dir.to_owned();
+    let ws = WorkspaceId(workspace_id.to_owned());
+    let sid = session_id.to_owned();
+    tokio::spawn(async move {
+        let st_read = Arc::clone(&state);
+        let dir_read = dir.clone();
+        let ws_read = ws.0.clone();
+        let sid_read = sid.clone();
+        let known_cursor = tokio::task::spawn_blocking(move || {
+            sqlite_impl::read_session_event_cursor_sync(&st_read, &dir_read, &ws_read, &sid_read)
+        })
+        .await
+        .ok()
+        .flatten();
+        if known_cursor.is_none_or(|cur| cur < target_cursor) {
+            let _ = sync_one_session_strict(
+                &state,
+                &repo,
+                &ns_clone,
+                &dir,
+                &ws,
+                &sid,
+                known_cursor,
+                now_ms,
+                now_ms,
+                expected_epoch,
+                false,
+                local_owner_hex.clone(),
+            )
+            .await;
+        }
+        let needs_supp = {
+            let guard = state.supplemental_cache.lock();
+            !matches!(
+                guard.as_ref(),
+                Some(cache) if cache.session_id == sid && cache.event_cursor == target_cursor
+            )
+        };
+        if needs_supp && state.can_write(&dir, &ws.0, expected_epoch) {
+            if let Some(cache) =
+                build_session_supplemental_strict(&repo, &ns_clone, &ws, &sid, local_owner_hex)
+                    .await
+            {
+                if state.can_write(&dir, &ws.0, expected_epoch) {
+                    *state.supplemental_cache.lock() = Some(cache);
+                }
+            }
+        }
+        state.single_session_inflight.lock().remove(&sid);
+    });
+}
+
+#[cfg(feature = "sqlite-store")]
 pub(super) async fn query_roost_session_messages(
     data_dir: &Path,
     workspace_id: &str,
     session_id: &str,
     query: &str,
     max_matches: usize,
+    current_event_cursor: Option<u64>,
 ) -> PortResult<RoostSessionSearchResult> {
     let state = workspace_state(data_dir, workspace_id);
     let dir = data_dir.to_owned();
@@ -2933,7 +3309,15 @@ pub(super) async fn query_roost_session_messages(
     let sid = session_id.to_owned();
     let q = query.to_owned();
     tokio::task::spawn_blocking(move || {
-        sqlite_impl::query_session_sync(&state, &dir, &ws, &sid, &q, max_matches)
+        sqlite_impl::query_session_sync(
+            &state,
+            &dir,
+            &ws,
+            &sid,
+            &q,
+            max_matches,
+            current_event_cursor,
+        )
     })
     .await
     .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?
@@ -2945,6 +3329,7 @@ pub(crate) fn stop_workspace_worker(data_dir: &Path, workspace_id: &str) {
     let state = workspace_state(data_dir, workspace_id);
     state.epoch.fetch_add(1, Ordering::AcqRel);
     *state.snapshot.lock() = None;
+    *state.supplemental_cache.lock() = None;
     if let Ok(mut worker) = state.worker.try_lock()
         && let Some(handle) = worker.take()
     {
@@ -2961,6 +3346,7 @@ pub(crate) async fn stop_and_drop_roost_search_workspace(data_dir: &Path, worksp
     state.disabled.store(true, Ordering::Release);
     state.epoch.fetch_add(1, Ordering::AcqRel);
     *state.snapshot.lock() = None;
+    *state.supplemental_cache.lock() = None;
     persist_pending_roost_drop(data_dir, workspace_id);
 
     let handle = state.worker.lock().await.take();
@@ -3012,6 +3398,12 @@ pub(super) fn delete_roost_search_session(
     session_id: &str,
 ) -> PortResult<()> {
     let state = workspace_state(data_dir, workspace_id);
+    {
+        let mut guard = state.supplemental_cache.lock();
+        if guard.as_ref().is_some_and(|c| c.session_id == session_id) {
+            *guard = None;
+        }
+    }
     sqlite_impl::delete_session_guarded_sync(&state, data_dir, workspace_id, session_id)
 }
 
@@ -3077,12 +3469,36 @@ pub(super) async fn query_roost_search(
 }
 
 #[cfg(not(feature = "sqlite-store"))]
+pub(super) async fn read_session_event_cursor(
+    _repo_client: &RepoClient,
+    _workspace_id: &WorkspaceId,
+    _session_id: &str,
+) -> Option<u64> {
+    None
+}
+
+#[cfg(not(feature = "sqlite-store"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn kick_single_session_sync(
+    _repo_client: &Arc<RepoClient>,
+    _ns: &Namespace,
+    _data_dir: &Path,
+    _workspace_id: &str,
+    _session_id: &str,
+    _target_cursor: u64,
+    _now_ms: u64,
+    _local_owner_hex: Option<String>,
+) {
+}
+
+#[cfg(not(feature = "sqlite-store"))]
 pub(super) async fn query_roost_session_messages(
     _data_dir: &Path,
     _workspace_id: &str,
     _session_id: &str,
     _query: &str,
     _max_matches: usize,
+    _current_event_cursor: Option<u64>,
 ) -> PortResult<RoostSessionSearchResult> {
     Ok(RoostSessionSearchResult {
         state: RoostSessionSearchState::Indexing,

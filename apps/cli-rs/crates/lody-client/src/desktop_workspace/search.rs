@@ -764,38 +764,62 @@ async fn search_session_messages(
     if !read_enabled_from_dir(&data_dir) {
         return Ok(json!({ "status": "disabled", "matches": [], "truncated": false }));
     }
-    // Query the local SQLite index first so steady-state in-session search never
-    // pays for a full workspace meta/room scan (`readable_sessions_split`).
+    // Query the room's current cursor cheaply (no workspace meta scan) so stale
+    // indexes are detected instead of silently returning incomplete "ready" results.
+    let current_cursor =
+        roost_search_index::read_session_event_cursor(window.runtime().repo_client(), &ws, &sid.0)
+            .await;
     let result = roost_search_index::query_roost_session_messages(
         &data_dir,
         &ws.0,
         &sid.0,
         input.query.trim(),
         MAX_SESSION_SEARCH_MATCHES,
+        current_cursor,
     )
     .await?;
-    if result.state == RoostSessionSearchState::Indexing {
-        let ns = window.runtime().open_namespace(&ws).await?;
-        let split = readable_sessions_split(window, &ns, &ws).await?;
-        if !split.roost.contains(&sid.0) {
-            return Ok(json!({ "status": "unsupported", "matches": [], "truncated": false }));
+    match result.state {
+        RoostSessionSearchState::Indexing => {
+            let ns = window.runtime().open_namespace(&ws).await?;
+            let split = readable_sessions_split(window, &ns, &ws).await?;
+            if !split.roost.contains(&sid.0) {
+                return Ok(json!({ "status": "unsupported", "matches": [], "truncated": false }));
+            }
+            let now_ms = window.runtime().clock().now_epoch_ms().as_u64();
+            let _ = roost_search_index::kick_background_sync_and_read_status(
+                window.runtime().repo_client(),
+                &ns,
+                &data_dir,
+                &ws.0,
+                &split.roost,
+                &split.roost_times,
+                now_ms,
+                false,
+                mode.local_owner_hex.clone(),
+            )
+            .await?;
         }
-        let now_ms = window.runtime().clock().now_epoch_ms().as_u64();
-        let _ = roost_search_index::kick_background_sync_and_read_status(
-            window.runtime().repo_client(),
-            &ns,
-            &data_dir,
-            &ws.0,
-            &split.roost,
-            &split.roost_times,
-            now_ms,
-            false,
-            mode.local_owner_hex.clone(),
-        )
-        .await?;
+        RoostSessionSearchState::Stale => {
+            if let Some(target_cursor) = current_cursor {
+                let ns = window.runtime().open_namespace(&ws).await?;
+                let now_ms = window.runtime().clock().now_epoch_ms().as_u64();
+                roost_search_index::kick_single_session_sync(
+                    window.runtime().repo_client(),
+                    &ns,
+                    &data_dir,
+                    &ws.0,
+                    &sid.0,
+                    target_cursor,
+                    now_ms,
+                    mode.local_owner_hex.clone(),
+                );
+            }
+        }
+        RoostSessionSearchState::Ready => {}
     }
     let status = match result.state {
         RoostSessionSearchState::Indexing => "indexing",
+        RoostSessionSearchState::Stale => "stale",
         RoostSessionSearchState::Ready => "ready",
     };
     lody_telemetry::tracing::debug!(

@@ -2999,12 +2999,13 @@ mod suite {
         .expect("index s-2");
 
         // Unindexed sibling session still reports Indexing.
-        let unindexed = sqlite_impl::query_session_sync(&state, &dir, ws, "s-3", "needle", 100)
-            .expect("query unindexed session");
+        let unindexed =
+            sqlite_impl::query_session_sync(&state, &dir, ws, "s-3", "needle", 100, None)
+                .expect("query unindexed session");
         assert_eq!(unindexed.state, RoostSessionSearchState::Indexing);
 
         // Matches are chronological (oldest -> newest) and strictly scoped to s-1.
-        let res = sqlite_impl::query_session_sync(&state, &dir, ws, "s-1", "needle", 100)
+        let res = sqlite_impl::query_session_sync(&state, &dir, ws, "s-1", "needle", 100, None)
             .expect("query s-1");
         assert_eq!(res.state, RoostSessionSearchState::Ready);
         assert!(!res.truncated);
@@ -3017,18 +3018,18 @@ mod suite {
         );
 
         // Chinese 4-char (FTS5 trigram) and 2-char (instr) substring matches work.
-        let cjk = sqlite_impl::query_session_sync(&state, &dir, ws, "s-1", "中文定位", 100)
+        let cjk = sqlite_impl::query_session_sync(&state, &dir, ws, "s-1", "中文定位", 100, None)
             .expect("cjk query");
         assert_eq!(cjk.matches.len(), 1);
         assert_eq!(cjk.matches[0].message_id, "m-early");
 
-        let short_cjk = sqlite_impl::query_session_sync(&state, &dir, ws, "s-1", "短词", 100)
+        let short_cjk = sqlite_impl::query_session_sync(&state, &dir, ws, "s-1", "短词", 100, None)
             .expect("short cjk query");
         assert_eq!(short_cjk.matches.len(), 1);
         assert_eq!(short_cjk.matches[0].message_id, "m-late");
 
         // Truncation cap is enforced accurately.
-        let capped = sqlite_impl::query_session_sync(&state, &dir, ws, "s-1", "needle", 2)
+        let capped = sqlite_impl::query_session_sync(&state, &dir, ws, "s-1", "needle", 2, None)
             .expect("capped query");
         assert!(capped.truncated);
         assert_eq!(
@@ -3063,6 +3064,131 @@ mod suite {
             plan.iter().all(|step| !step.contains("0:=M")),
             "unexpected per-row FTS5 virtual table lookup in plan: {plan:?}"
         );
+
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn query_session_sync_detects_stale_cursor_and_merges_supplemental_thought_and_bot_message() {
+        let dir = temp_dir("session-stale-supp");
+        let ws = "ws-plain-stale";
+        let state = workspace_state(&dir, ws);
+        let entries_s1 = vec![SearchableEntry {
+            message_id: "m-1".to_owned(),
+            source: "user",
+            time_ms: 1_000,
+            raw_text: "hello needle".to_owned(),
+            folded_text: fold_for_search("hello needle"),
+        }];
+        sqlite_impl::replace_session_guarded(
+            &state,
+            &dir,
+            ws,
+            "s-1",
+            3,
+            1_000,
+            2_000,
+            &entries_s1,
+            &[],
+            0,
+            1,
+        )
+        .expect("index s-1 at cursor 3");
+
+        // Stale cursor (room at 7 > indexed 3): returns existing hits with Stale state.
+        let stale =
+            sqlite_impl::query_session_sync(&state, &dir, ws, "s-1", "needle", 100, Some(7))
+                .expect("query stale");
+        assert_eq!(stale.state, RoostSessionSearchState::Stale);
+        assert_eq!(
+            stale
+                .matches
+                .iter()
+                .map(|h| h.message_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m-1"]
+        );
+
+        // Spec C1 on-disk extraction still excludes thought & bot_message.
+        let assistant_entry = json!({
+            "id": "m-thought",
+            "role": "assistant",
+            "timestamp": "2026-12-01T00:02:00Z",
+            "items": [
+                { "type": "thought", "text": "hidden reasoning NEEDLE" },
+                { "type": "bot_message", "body": "bot digest ANCHOR" }
+            ]
+        });
+        assert!(extract_searchable_entries(&assistant_entry).is_empty());
+
+        // Ephemeral supplemental cache extracts both thought and bot_message.
+        let supp_entries = extract_supplemental_entries(&assistant_entry);
+        assert_eq!(supp_entries.len(), 1);
+        assert!(
+            supp_entries[0]
+                .folded_text
+                .contains("hidden reasoning needle")
+        );
+        assert!(supp_entries[0].folded_text.contains("bot digest anchor"));
+
+        // Without supplemental cache populated for cursor 3, state is Stale.
+        let missing_supp =
+            sqlite_impl::query_session_sync(&state, &dir, ws, "s-1", "needle", 100, Some(3))
+                .expect("query missing supp");
+        assert_eq!(missing_supp.state, RoostSessionSearchState::Stale);
+
+        // With supplemental cache at cursor 3, state is Ready and merges hits chronologically.
+        *state.supplemental_cache.lock() = Some(SessionSupplementalCache {
+            session_id: "s-1".to_owned(),
+            event_cursor: 3,
+            entries: supp_entries,
+            truncated: false,
+        });
+        let merged =
+            sqlite_impl::query_session_sync(&state, &dir, ws, "s-1", "needle", 100, Some(3))
+                .expect("query merged");
+        assert_eq!(merged.state, RoostSessionSearchState::Ready);
+        assert_eq!(
+            merged
+                .matches
+                .iter()
+                .map(|h| h.message_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m-1", "m-thought"]
+        );
+        let bot_only =
+            sqlite_impl::query_session_sync(&state, &dir, ws, "s-1", "anchor", 100, Some(3))
+                .expect("query bot_message");
+        assert_eq!(bot_only.state, RoostSessionSearchState::Ready);
+        assert_eq!(
+            bot_only
+                .matches
+                .iter()
+                .map(|h| h.message_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m-thought"]
+        );
+
+        // Global search (query_sync) stays strictly Spec C1 and never returns thought/bot_message.
+        let allowed = HashSet::from(["s-1".to_owned()]);
+        let (global_groups, _) = sqlite_impl::query_sync(
+            &state,
+            &dir,
+            ws,
+            &allowed,
+            "anchor",
+            RoostSearchOrder::Recent,
+            2,
+            160,
+            2_000,
+            None,
+        )
+        .expect("global query");
+        assert!(global_groups.is_empty());
+
+        // Dropping/stopping clears ephemeral supplemental cache.
+        stop_workspace_worker(&dir, ws);
+        assert!(state.supplemental_cache.lock().is_none());
 
         drop(std::fs::remove_dir_all(&dir));
     }
