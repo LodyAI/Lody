@@ -19,9 +19,12 @@ import { SidebarBindingPill } from '../src/components/sidebar-shortcut-pill';
 import { useKeyboardNavigation } from '../src/hooks/use-keyboard-navigation';
 import { __resetPlatformCacheForTests } from '../src/lib/commands/platform';
 import { commands } from '../src/lib/commands/registry';
+import english from '../../../locales/en.json';
 import { createTestI18n, withTestI18n } from './test-i18n';
 
 const testI18n = createTestI18n();
+const controlKey = 'sidebar.shortcut.controlKey';
+testI18n.addResource('en', 'translation', controlKey, english[controlKey]);
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -399,7 +402,7 @@ describe('sidebar visible session 1-9 shortcuts and pills', () => {
       .join(' ');
   }
 
-  it('renders macOS icon pills and Windows Control pills only on the first 9 rows', () => {
+  it('renders macOS icon pills and Windows Ctrl pills only on the first 9 rows', () => {
     renderWith(
       createElement(
         'div',
@@ -441,7 +444,7 @@ describe('sidebar visible session 1-9 shortcuts and pills', () => {
     const winPill1 = container.querySelector('[data-sidebar-shortcut-pill="1"]');
     expect(winPill1?.getAttribute('data-sidebar-shortcut-platform')).toBe('windows');
     expect(winPill1?.querySelector('svg')).toBeNull();
-    expect(winPill1?.textContent).toBe('Control1');
+    expect(winPill1?.textContent).toBe('Ctrl1');
   });
 
   it('grows the ⇧ glyph inside a macOS binding pill to match ⌘ ink', () => {
