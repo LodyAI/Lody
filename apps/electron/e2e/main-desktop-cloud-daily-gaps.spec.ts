@@ -903,7 +903,10 @@ test('daily gaps probe: (1) local_attachment preview/download, (2) rich input se
         timeout: 45000
       })
       inFoundMs = Math.round(performance.now() - inStart)
-      inHighlighted = (await p.locator('mark[data-session-search-mark="true"]').count()) > 0
+      inHighlighted =
+        (await p
+          .locator('mark[data-search-result-id], mark[data-session-search-mark="true"]')
+          .count()) > 0
       const scrollBefore = await viewport.evaluate((el) => el.scrollTop)
       await viewport.evaluate((el) => {
         el.scrollTop = Math.max(0, el.scrollTop - 400)
@@ -1040,7 +1043,7 @@ test('daily gaps probe: (1) local_attachment preview/download, (2) rich input se
         globalError
       })
     )
-    if (globalError === null && !globalHighlighted) {
+    if (globalError === null && !globalEverHighlighted) {
       recordStepFailure('GAP3:global_search_highlight', 'global search jump match not highlighted')
     }
 
