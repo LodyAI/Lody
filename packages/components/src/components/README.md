@@ -193,7 +193,8 @@ into the neighbor the planner takes, for the sidebar and the Storybook playgroun
 - In desktop Bot mode, the fixed 66px navigation rail sits beside a secondary
   list that defaults to its 240px minimum width. The frame owns the 34px toolbar so Back
   and Forward stay put across pages and list transitions. The list toggle stays visible
-  in Bot and Sessions. The circled plus appears only with the list open and shares a menu across Bot and Sessions,
+  in Bot and Sessions. The Sessions list keeps its direct New chat row at the top; the
+  circled plus appears only with the list open and shares a menu across Bot and Sessions,
   including New chat, Bot and provider setup, folder import on desktop, and
   invitations and GitHub connections where supported. The bottom rail holds
   Search, Help and the workspace switcher with Archive and Settings. The current
