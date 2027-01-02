@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   mergePendingDiffStoreEvents,
   pendingEventFromStandardDiffEvidence,
+  pendingEventsFromStandardDiffEvidence,
   pendingEventsFromAgentEditEvidenceBatch,
   type AgentEditLatestText,
 } from './code-collab-v2-diff-evidence';
