@@ -72,7 +72,10 @@ Provider 和准备任务复用原 ID；重新执行命令可以显式重试失�
   启动时，独立配置目录会链接原生 Codex 已安装的 `magpie-skills` 和
   `magpie-setup`，已有的同名入口优先。绑定此 Provider 的技能选择器在执行机器上解析这两个入口。
 - Pi 在 Lody 自有隔离配置中使用生成的 `models.json` 和 OpenAI Chat Completions，
-  不导入原生全局配置中的扩展和设置。
+  不导入原生全局配置中的扩展和设置。当模型的 Magpie 目录声明
+  `supported_reasoning_levels` 时，其 Pi 条目携带 `thinkingLevelMap`：`none`
+  映射为 `off`，受支持的 Pi 档位映射为自身，不受支持的档位设为 `null`；
+  缺省或空列表保持省略 `thinkingLevelMap`。
 - Kimi Code 在隔离 `KIMI_CODE_HOME/config.toml` 中生成 Provider 和模型目录。
 - Grok 在隔离 `GROK_HOME/config.toml` 中生成模型目录，选择器和辅助模型均限定为 Magpie 模型。
 - Bub 使用 `BUB_MODEL`、`BUB_API_BASE`、`BUB_API_KEY`；默认选择目录首个模型，

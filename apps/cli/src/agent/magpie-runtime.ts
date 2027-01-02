@@ -134,6 +134,25 @@ export function buildDeepSeekHarnessModels(
   }));
 }
 
+const PI_THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+/** Project Magpie's reasoning levels onto Pi's ladder; null hides an unsupported level. */
+function buildMagpiePiThinkingLevelMap(
+  levels: readonly { effort: string }[] | undefined
+): Record<string, string | null> | undefined {
+  if (!levels?.length) return undefined;
+  const supported = new Set<string>();
+  for (const { effort } of levels) {
+    if (effort === 'none') supported.add('off');
+    else if (PI_THINKING_LEVELS.indexOf(effort) > 0) supported.add(effort);
+  }
+  const map: Record<string, string | null> = {};
+  for (const level of PI_THINKING_LEVELS) {
+    map[level] = supported.has(level) ? (level === 'off' ? 'none' : level) : null;
+  }
+  return map;
+}
+
 export function buildMagpiePiCatalog(gateway: string, models: readonly MagpieModel[]) {
   return {
     providers: {
@@ -141,15 +160,19 @@ export function buildMagpiePiCatalog(gateway: string, models: readonly MagpieMod
         baseUrl: `${gateway}/v1`,
         api: 'openai-completions',
         apiKey: MAGPIE_TOKEN,
-        models: models.map((m) => ({
-          id: m.id,
-          name: m.display_name ?? m.id,
-          reasoning: m.reasoning ?? false,
-          input: acceptsImageInput(m) ? ['text', 'image'] : ['text'],
-          contextWindow: m.context_window ?? 128000,
-          maxTokens: m.max_output_tokens ?? 8192,
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        })),
+        models: models.map((m) => {
+          const thinkingLevelMap = buildMagpiePiThinkingLevelMap(m.supported_reasoning_levels);
+          return {
+            id: m.id,
+            name: m.display_name ?? m.id,
+            reasoning: m.reasoning ?? false,
+            input: acceptsImageInput(m) ? ['text', 'image'] : ['text'],
+            contextWindow: m.context_window ?? 128000,
+            maxTokens: m.max_output_tokens ?? 8192,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
+          };
+        }),
       },
     },
   };
