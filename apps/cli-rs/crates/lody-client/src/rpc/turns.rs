@@ -40,10 +40,10 @@ use super::roost_ops::{
     retry_roost_pending_input,
 };
 use super::roost_write::{
-    ROOST_UPLOAD_ACK_TIMEOUT_MS, RoostInitialTurnWriteOutcome, RoostSendTurnContext,
-    RoostUploadOutcome, confirm_room_upload_bounded, dispatch_roost_initial_turn_rpc,
-    hydrate_roost_turns_if_cold, normalize_roost_input_config, replay_existing_roost_direct_turn,
-    send_roost_direct_turn, should_queue_roost_send_turn, write_and_sync_roost_initial_turn,
+    ROOST_UPLOAD_ACK_TIMEOUT_MS, RoostSendTurnContext, RoostUploadOutcome,
+    confirm_room_upload_bounded, dispatch_roost_initial_turn_rpc, hydrate_roost_turns_if_cold,
+    normalize_roost_input_config, replay_existing_roost_direct_turn, send_roost_direct_turn,
+    should_queue_roost_send_turn,
 };
 use super::send_replay::{
     is_turn_already_sealed_locally, send_turn_preflight_failure_result,
@@ -949,78 +949,27 @@ pub(super) async fn handle_send_turn(
         mq_item["e2eeIntent"] = json!(intent);
     }
 
-    let (updated_doc, queue_had_items_ahead, doc_had_pending, already_recorded) =
-        append_mq_turn_doc_cas(&doc, ReadMode::LocalOnly, &turn_id, &user_id, &mq_item).await?;
     if is_roost {
-        if already_recorded {
-            session_coord.set_doc_value_and_flush(&sid, updated_doc);
-            drop(session_coord.refresh_session(&sid, false, true).await);
-            return encode_result(
-                "sendTurn",
-                SendTurnResult::Unknown {
-                    id: turn_id,
-                    reason: Some("queue_item_removed".to_string()),
-                },
-            );
-        }
-        let remote_configured = session_coord.is_remote_configured();
-        let doc_room = RoomKey::doc(session_doc_id(&sid));
-        session_coord.mark_uncertain_input(&sid, turn_id.clone());
-        session_coord.set_doc_value_and_flush(&sid, updated_doc);
-
-        let doc_upload = confirm_room_upload_bounded(
+        let sealed = Box::pin(super::post_seal::prepare_roost_queued_send(
             runtime,
-            &ns,
             &ws,
-            &sid,
-            std::slice::from_ref(&doc_room),
-            remote_configured,
-            ROOST_UPLOAD_ACK_TIMEOUT_MS,
-        )
-        .await;
-        if let Some(reason) = doc_upload.failure_reason(None) {
-            drop(session_coord.refresh_session(&sid, false, true).await);
-            return encode_result(
-                "sendTurn",
-                SendTurnResult::Unknown {
-                    id: turn_id,
-                    reason,
-                },
-            );
-        }
-        publish_send_meta_cas(runtime, &ws, &ns, &sid, &turn_id, now_ms, false).await?;
-        let meta_upload = confirm_room_upload_bounded(
-            runtime,
             &ns,
-            &ws,
             &sid,
-            &[RoomKey::meta()],
-            remote_configured,
-            ROOST_UPLOAD_ACK_TIMEOUT_MS,
-        )
-        .await;
-        if let Some(reason) = meta_upload.failure_reason(None) {
-            drop(catalog_coord.flush_after_mutation().await);
-            drop(session_coord.refresh_session(&sid, false, true).await);
-            return encode_result(
-                "sendTurn",
-                SendTurnResult::Unknown {
-                    id: turn_id,
-                    reason,
-                },
-            );
-        }
-        session_coord.clear_uncertain_input(&sid, &turn_id);
-        catalog_coord.flush_after_mutation().await?;
-        drop(session_coord.refresh_session(&sid, false, true).await);
-        return encode_result(
-            "sendTurn",
-            SendTurnResult::Queued {
-                id: turn_id,
-                revision_id: None,
-            },
-        );
+            &doc,
+            &catalog_coord,
+            &session_coord,
+            turn_id,
+            &user_id,
+            &mq_item,
+            now_ms,
+        ))
+        .await?;
+        let result = Box::pin(super::post_seal::finish_roost_queued_send(sealed)).await;
+        return encode_result("sendTurn", result);
     }
+
+    let (updated_doc, queue_had_items_ahead, doc_had_pending, _already_recorded) =
+        append_mq_turn_doc_cas(&doc, ReadMode::LocalOnly, &turn_id, &user_id, &mq_item).await?;
 
     // Loro non-guide tail: preserved verbatim from `origin/main` (`INV-6` Loro freeze).
     debug_assert!(
@@ -1125,7 +1074,7 @@ pub(super) async fn handle_manage_message_queue(
         .await;
     }
     if is_roost {
-        return super::roost_mq::handle_roost_manage_message_queue(
+        return Box::pin(super::roost_mq::handle_roost_manage_message_queue(
             runtime,
             &ws,
             &ns,
@@ -1136,7 +1085,7 @@ pub(super) async fn handle_manage_message_queue(
             &session_coord,
             &parsed,
             now_ms,
-        )
+        ))
         .await;
     } else {
         if is_encrypted_workspace(runtime, &ws) {
@@ -2167,19 +2116,24 @@ async fn handle_create_session_inner(
         )
     };
 
-    // 1b. For Roost sessions with an initial prompt, persist `humanInputReceipts`, atomically
-    //     write and seal the Roost `primary` turn, and confirm upload BEFORE publishing `:meta`.
-    //     For Loro / promptless sessions, confirm `:s:<sid>` upload before publishing `:meta`.
-    let mut initial_turn_dispatch: Option<(String, Value)> = None;
+    // 1b. For Roost sessions with an initial prompt, use the two-phase prepare/finish path so
+    //     `crt:` is persisted atomically in the seal batch and recovered across offline restarts.
     if is_roost_backend
         && let (Some(item), Some(tid)) = (initial_mq_item.as_ref(), initial_turn_id.as_deref())
     {
-        match Box::pin(write_and_sync_roost_initial_turn(
+        let mut create_meta_fields: BTreeMap<String, Value> = meta_map
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.clone()))
+            .collect();
+        create_meta_fields.insert("messageQueueUpdatedAt".to_string(), json!(now_ms));
+        create_meta_fields.insert("latestUserMsgId".to_string(), json!(tid));
+        let sealed = match Box::pin(super::post_seal::prepare_roost_create_turn(
             runtime,
             &ws,
             &ns,
             &sid,
             &doc,
+            &catalog_coord,
             &session_coord,
             remote_configured,
             &machine_id,
@@ -2190,19 +2144,40 @@ async fn handle_create_session_inner(
             &composed_text,
             &item["acpSessionConfig"],
             trimmed_str(item.get("e2eeIntent")),
-            &meta_kv,
+            create_meta_fields,
         ))
         .await
         {
-            Ok(RoostInitialTurnWriteOutcome::Confirmed { normalized_cfg }) => {
-                meta_map.push(("messageQueueUpdatedAt", json!(now_ms)));
-                meta_map.push(("latestUserMsgId", json!(tid)));
-                initial_turn_dispatch = Some((tid.to_string(), normalized_cfg));
-            }
-            Ok(RoostInitialTurnWriteOutcome::Unconfirmed) => return create_unknown(Some(created)),
+            Ok(sealed) => sealed,
             Err(err) => return reject_meta(&err),
+        };
+        let finish = Box::pin(super::post_seal::finish_roost_create_session(sealed)).await;
+        if finish.confirmed {
+            drop(
+                session_coord
+                    .open_session(
+                        OpenSessionParams {
+                            session_id: sid.0.clone(),
+                            history_start: None,
+                            history_anchor_id: None,
+                        },
+                        true,
+                    )
+                    .await,
+            );
+            if finish.rpc_accepted {
+                session_coord.mark_rpc_delivered(&sid, tid.to_string());
+            }
+            return encode_result(
+                "createSession",
+                CreateSessionResult::Created { session: created },
+            );
         }
-    } else {
+        return create_unknown(Some(created));
+    }
+
+    let mut initial_turn_dispatch: Option<(String, Value)> = None;
+    {
         let doc_upload = confirm_room_upload_bounded(
             runtime,
             &ns,

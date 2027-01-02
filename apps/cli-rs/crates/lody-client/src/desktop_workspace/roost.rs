@@ -65,7 +65,7 @@ use crate::port::WorkspaceRolePolicy;
 use crate::rooms::{json_from_wire_value, session_doc_id, session_roost_id};
 use crate::roost_index_client::{
     MC_IDX_SUPP_TABLE, McTurnIndex, StepOutcome, advance_index_step_for_mode,
-    ensure_client_roost_index_caught_up, load_suppressed_turn_ids, read_biz_entries_batch,
+    ensure_client_roost_index_caught_up, read_biz_entries_batch,
     resolve_authoritative_primary_turn_ids, scan_all_turn_entries, scan_turn_entries,
 };
 use crate::roost_turns::{
@@ -450,10 +450,15 @@ impl OpenRoost<'_> {
             .await
             .ok()
             .map(|(_, hex)| hex);
+        let suppressed_turn_ids = crate::owed_dispatch::load_hidden_suppressed_turn_ids(
+            &self.roost,
+            local_owner_hex.as_deref(),
+        )
+        .await?;
         Ok(RoostProjectionOptions {
             encrypted: self.encrypted,
             local_owner_hex,
-            suppressed_turn_ids: load_suppressed_turn_ids(&self.roost).await?,
+            suppressed_turn_ids,
             authoritative_primary_by_business_id: None,
         })
     }

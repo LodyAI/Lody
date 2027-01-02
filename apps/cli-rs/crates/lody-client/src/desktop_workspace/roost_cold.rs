@@ -13,7 +13,7 @@
 //!   `businessId` located outside the fetched tail window (capped at 512 raw rows)
 //!   cannot be observed until an explicit indexed operation catches up.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use lody_mobile_projection::roost_history::{
     ProjectedRoostEntry, RawRoostTurn, RoostProjectionOptions,
@@ -27,8 +27,9 @@ use serde_json::Value;
 use super::projection::{SESSION_HISTORY_READ_MAX_PAGE, invalid_input};
 use super::{NextPrimary, NextRoostPage};
 use crate::error::map_client_err;
+use crate::owed_dispatch::next_hidden_suppressed;
 use crate::rooms::json_from_wire_value;
-use crate::roost_index_client::{next_suppressed, read_roost_event_cursor};
+use crate::roost_index_client::read_roost_event_cursor;
 use crate::session_sync_roost::{MAX_ROOST_RAW_BATCH, RoostReadError, fetch_roost_turns_batch};
 
 const COLD_HEADER_MIN_BATCH: usize = 32;
@@ -43,18 +44,21 @@ fn is_hex_turn_id(raw: &str) -> bool {
     raw.len() == 32 && raw.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+type ParsedHeadersPage = (Vec<String>, HashMap<String, String>, bool);
+
 fn parse_headers_page(
     root: &Value,
     request_cursor: Option<&str>,
     seen_turn_ids: &mut HashSet<String>,
     round_limit: usize,
-) -> Result<(Vec<String>, bool), RoostReadError> {
+) -> Result<ParsedHeadersPage, RoostReadError> {
     let headers = root
         .get("headers")
         .and_then(Value::as_array)
         .ok_or_else(|| internal_err("roost headers response missing headers array"))?;
 
     let mut page_ids = Vec::with_capacity(headers.len());
+    let mut owners = HashMap::new();
     for h in headers {
         let raw_tid = h
             .pointer("/header/turn_id")
@@ -75,6 +79,15 @@ fn parse_headers_page(
         if !seen_turn_ids.insert(tid.clone()) {
             return Err(internal_err("roost header pagination made no progress"));
         }
+        if let Some(owner) = h
+            .pointer("/header/owner")
+            .or_else(|| h.get("owner"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            owners.insert(tid.clone(), owner.to_ascii_lowercase());
+        }
         page_ids.push(tid);
     }
 
@@ -82,7 +95,7 @@ fn parse_headers_page(
         .get("has_more")
         .and_then(Value::as_bool)
         .unwrap_or(page_ids.len() >= round_limit);
-    Ok((page_ids, raw_has_more))
+    Ok((page_ids, owners, raw_has_more))
 }
 
 fn project_tail(
@@ -106,12 +119,19 @@ pub(super) async fn read_cold_turn_by_key(
     roost: &RoostHandle,
     key: &str,
     encrypted: bool,
+    local_owner_hex: Option<&str>,
 ) -> Result<Option<Value>, RoostReadError> {
     if !is_hex_turn_id(key) {
         return Err(invalid_input("invalid roost key").into());
     }
     let tid = key.to_ascii_lowercase();
-    let suppressed = next_suppressed(roost, std::slice::from_ref(&tid)).await?;
+    let suppressed = next_hidden_suppressed(
+        roost,
+        std::slice::from_ref(&tid),
+        &HashMap::new(),
+        local_owner_hex,
+    )
+    .await?;
     if suppressed.contains(&tid) {
         return Ok(None);
     }
@@ -135,6 +155,7 @@ pub(super) async fn cold_page(
     boundary: Option<&str>,
     limit: usize,
     encrypted: bool,
+    local_owner_hex: Option<&str>,
 ) -> Result<NextRoostPage, RoostReadError> {
     if !reverse || boundary.is_some() {
         return Err(invalid_input("cold roost read supports the latest tail page only").into());
@@ -193,7 +214,7 @@ pub(super) async fn cold_page(
 
         let headers_json = json_from_wire_value(WireValue(headers_wire))?;
         let root = headers_json.get("data").unwrap_or(&headers_json);
-        let (page_ids, raw_has_more) =
+        let (page_ids, page_owners, raw_has_more) =
             parse_headers_page(root, cursor.as_deref(), &mut seen_turn_ids, round_limit)?;
         if page_ids.is_empty() {
             has_older_raw = false;
@@ -204,7 +225,8 @@ pub(super) async fn cold_page(
         continuation = page_ids.last().cloned();
         has_older_raw = raw_has_more;
 
-        let batch_suppressed = next_suppressed(roost, &page_ids).await?;
+        let batch_suppressed =
+            next_hidden_suppressed(roost, &page_ids, &page_owners, local_owner_hex).await?;
         let fetch_ids: Vec<String> = page_ids
             .iter()
             .filter(|tid| !batch_suppressed.contains(*tid))
@@ -328,7 +350,7 @@ mod tests {
         );
         assert!(parse_headers_page(&json!({ "headers": [{ "header": { "turn_id": tid(6) } }, { "header": { "turn_id": tid(6) } }] }), None, &mut seen, 32).is_err());
         let mut seen_ok = HashSet::new();
-        let (ids, has_more) = parse_headers_page(
+        let (ids, _owners, has_more) = parse_headers_page(
             &json!({ "headers": [{ "header": { "turn_id": tid(7) } }] }),
             None,
             &mut seen_ok,

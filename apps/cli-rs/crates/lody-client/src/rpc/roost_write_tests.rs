@@ -1815,8 +1815,10 @@ async fn atomic_write_and_seal_roost_turn_extracts_sealed_hash_fresh_replay_and_
 
     let halted = run_case(&ws, &sid, false, true, &expected_tid, &expected_hash_upper)
         .await
-        .expect_err("ReceiveHalted on Header read must propagate");
-    assert_eq!(halted.kind, PortErrorKind::Unavailable);
+        .expect("secondary Header ReceiveHalted after write_batch must not return Err/NotSent");
+    assert!(!halted.replayed);
+    assert_eq!(halted.turn_id_hex.as_deref(), Some(expected_tid.as_str()));
+    assert_eq!(halted.sealed_hash, None);
 }
 
 #[tokio::test]

@@ -19,6 +19,8 @@ pub mod e2ee_runtime;
 mod error;
 mod event_bus;
 pub mod host_bridge;
+pub(crate) mod owed_dispatch;
+pub(crate) mod owed_dispatch_owner;
 pub mod port;
 pub mod room_sync;
 pub mod rooms;
@@ -26,6 +28,7 @@ pub(crate) mod roost_index_client;
 mod roost_turns;
 mod rpc;
 pub mod runtime;
+mod runtime_eviction;
 mod runtime_rpc_method;
 mod session_sync;
 mod session_sync_recovery;
@@ -66,6 +69,7 @@ pub use lody_mobile_projection::{
     S0_SUPPORTED_METHODS, S1_SUPPORTED_METHODS, append_message_quotes, is_s0_supported_method,
     is_supported_method, s0_supported_methods, supported_methods,
 };
+pub use owed_dispatch_owner::OwedBackoffConfig;
 pub use port::{
     CatalogEvent, ClientCommand, ClientEvent, ClientEventKind, ClientReply, ClientStartConfig,
     ClientStatus, ConnectivityMode, E2eeState, LodyClientPort, SessionEvent, WorkspaceRolePolicy,

@@ -54,7 +54,7 @@ const DERIVED_TABLES: [&str; 5] = [
 const MC_IDX_META_KEY: &[u8] = b"state";
 const MC_IDX_VERSION: u32 = 2;
 const EVENTS_PAGE_LIMIT: usize = 128;
-const MAX_CAS_KEYS: usize = 500;
+pub(crate) const MAX_CAS_KEYS: usize = 500;
 const MAX_CAS_RETRIES: usize = 8;
 const STEP_MAX_ATTEMPTS: usize = 16;
 /// Bounded event budget per explicit catch-up step for Cloud non-tail paging.
@@ -62,12 +62,12 @@ pub(crate) const NEXT_CATCH_UP_MAX_EVENTS: usize = 512;
 const SCAN_PAGE_LIMIT: usize = 500;
 const NEXT_INDEX_MAX_EVENTS: u64 = 64;
 
-const SUPP_PREFIX: &[u8] = b"supp:";
-const SUPP_PREFIX_END: &[u8] = b"supp;";
+pub(crate) const SUPP_PREFIX: &[u8] = b"supp:";
+pub(crate) const SUPP_PREFIX_END: &[u8] = b"supp;";
 const BURN_PREFIX: &[u8] = b"burn:";
 const BURN_PREFIX_END: &[u8] = b"burn;";
-const DISP_PREFIX: &[u8] = b"disp:";
-const DISP_PREFIX_END: &[u8] = b"disp;";
+pub(crate) const DISP_PREFIX: &[u8] = b"disp:";
+pub(crate) const DISP_PREFIX_END: &[u8] = b"disp;";
 
 /// Index header persisted in `lody_mc_meta_v1`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -191,11 +191,11 @@ pub(crate) struct ResolvedAuthoritativePrimaries {
     pub eliminated_business_ids: HashSet<String>,
 }
 
-fn sha256_bytes(input: &[u8]) -> Vec<u8> {
+pub(crate) fn sha256_bytes(input: &[u8]) -> Vec<u8> {
     Sha256::digest(input).to_vec()
 }
 
-fn supp_key(physical_turn_id: &str) -> Vec<u8> {
+pub(crate) fn supp_key(physical_turn_id: &str) -> Vec<u8> {
     let lower = physical_turn_id.to_ascii_lowercase();
     let mut key = Vec::with_capacity(SUPP_PREFIX.len().saturating_add(lower.len()));
     key.extend_from_slice(SUPP_PREFIX);
@@ -211,7 +211,7 @@ fn burn_key(logical_turn_id: &str) -> Vec<u8> {
     key
 }
 
-fn disp_key(logical_turn_id: &str) -> Vec<u8> {
+pub(crate) fn disp_key(logical_turn_id: &str) -> Vec<u8> {
     let digest = sha256_bytes(logical_turn_id.as_bytes());
     let mut key = Vec::with_capacity(DISP_PREFIX.len().saturating_add(digest.len()));
     key.extend_from_slice(DISP_PREFIX);
@@ -219,14 +219,14 @@ fn disp_key(logical_turn_id: &str) -> Vec<u8> {
     key
 }
 
-fn index_key(table: &str, key: &[u8]) -> RoostIndexKey {
+pub(crate) fn index_key(table: &str, key: &[u8]) -> RoostIndexKey {
     RoostIndexKey {
         table: table.to_string(),
         key_b64: STANDARD.encode(key),
     }
 }
 
-fn index_entry(table: &str, key: &[u8], value: Option<&[u8]>) -> RoostIndexEntry {
+pub(crate) fn index_entry(table: &str, key: &[u8], value: Option<&[u8]>) -> RoostIndexEntry {
     RoostIndexEntry {
         table: table.to_string(),
         key_b64: STANDARD.encode(key),
@@ -241,7 +241,7 @@ fn map_roost_client_err(err: ClientError) -> RoostReadError {
     }
 }
 
-fn encode_json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, RoostReadError> {
+pub(crate) fn encode_json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, RoostReadError> {
     serde_json::to_vec(value)
         .map_err(|e| RoostReadError::Port(PortError::new(PortErrorKind::Internal, e.to_string())))
 }
@@ -250,7 +250,10 @@ fn encode_json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, RoostReadError>
 #[error("malformed derived Roost index")]
 pub(crate) struct CorruptIndex;
 
-fn decode_index_json<T: DeserializeOwned>(bytes: &[u8], table: &str) -> Result<T, RoostReadError> {
+pub(crate) fn decode_index_json<T: DeserializeOwned>(
+    bytes: &[u8],
+    table: &str,
+) -> Result<T, RoostReadError> {
     serde_json::from_slice(bytes).map_err(|e| {
         let error = PortError::new(
             PortErrorKind::Internal,
@@ -282,7 +285,7 @@ async fn read_roost_local_json(
     Ok(parsed.get("data").cloned().unwrap_or(parsed))
 }
 
-async fn index_read_batch(
+pub(crate) async fn index_read_batch(
     roost: &RoostHandle,
     keys: &[RoostIndexKey],
 ) -> Result<Vec<Option<Vec<u8>>>, RoostReadError> {
@@ -420,7 +423,7 @@ async fn index_scan_page(
     }
 }
 
-async fn index_scan_all_range(
+pub(crate) async fn index_scan_all_range(
     roost: &RoostHandle,
     table: &str,
     start: Option<&[u8]>,
@@ -451,7 +454,7 @@ async fn index_scan_all_range(
     Ok(out)
 }
 
-async fn cas_index(
+pub(crate) async fn cas_index(
     roost: &RoostHandle,
     expected: Vec<RoostIndexEntry>,
     changes: Vec<RoostIndexEntry>,

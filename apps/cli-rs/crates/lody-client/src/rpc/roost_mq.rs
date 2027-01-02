@@ -34,12 +34,12 @@ use super::roost_upload_confirm::{
     RoostPendingUploadTracker, RoostUploadOutcome, confirm_room_upload_bounded,
 };
 use super::roost_write::{
-    AtomicRoostWriteResult, ROOST_UPLOAD_ACK_TIMEOUT_MS, RoostUserEntryInput,
-    atomic_write_and_seal_roost_turn, build_lody_message_envelope, build_roost_user_entry,
-    clear_pre_sync_roost_unconfirmed_uploads, load_roost_writer_identity,
-    normalize_roost_input_config, persist_roost_control_receipt, publish_roost_latest_user_msg_cas,
-    remove_mq_item_doc_cas, resolve_roost_e2ee_intent, resolve_roost_promoted_mq_turn_identity,
-    roost_binding_key_b64, snapshot_pre_sync_suppressed_uploads,
+    AtomicRoostWriteResult, PromotedMqIdentity, ROOST_UPLOAD_ACK_TIMEOUT_MS, RoostUserEntryInput,
+    build_lody_message_envelope, build_roost_user_entry, clear_pre_sync_roost_unconfirmed_uploads,
+    load_roost_writer_identity, normalize_roost_input_config, persist_roost_control_receipt,
+    publish_roost_latest_user_msg_cas, remove_mq_item_doc_cas, resolve_roost_e2ee_intent,
+    resolve_roost_promoted_mq_turn_identity, roost_binding_key_b64,
+    snapshot_pre_sync_suppressed_uploads,
 };
 use super::steer::push_map_entry_set_op;
 use super::turns_helpers::{
@@ -1382,7 +1382,7 @@ async fn promote_roost_queued_item_to_stream(
         &identity.turn_id,
         &raw_input_config,
         &input_config,
-        identity.existing_intent,
+        identity.existing_intent.clone(),
     )
     .await
     {
@@ -1457,8 +1457,38 @@ async fn promote_roost_queued_item_to_stream(
         }
     }
 
+    let track_owed = !lody_ports::is_local_workspace_id(&ws.0)
+        && (remote_configured || runtime.remote_streams_configured());
+    let owed_guard = if track_owed {
+        match runtime.owed_owner().begin_session_write(ws, sid).await {
+            Ok(guard) => Some(guard),
+            Err(err) => {
+                let reason = resolve_post_commit_error_reason(runtime, ws, &err).await;
+                drop(session_coord.refresh_session(sid, false, true).await);
+                return Ok(unknown(Some(reason)));
+            }
+        }
+    } else {
+        None
+    };
+
     // Human promotion omits `derivedFrom` so member-signed entries pass TS/Rust E2EE verification.
+    let roost = ns.roost(session_roost_id(ws, sid));
+    let pending_burn_key_owned = burned_primary.as_ref().map(|_| stable_mq_key.clone());
     let write_res = if let Some(primary_turn_id) = existing_same_owner_primary {
+        if track_owed {
+            persist_pending_roost_dispatch(
+                ns,
+                ws,
+                sid,
+                &identity.turn_id,
+                Some(&primary_turn_id),
+                Some(&stable_mq_key),
+                pending_burn_key_owned.as_deref(),
+                now_ms,
+            )
+            .await;
+        }
         AtomicRoostWriteResult {
             turn_id_hex: Some(primary_turn_id),
             sealed_hash: None,
@@ -1481,15 +1511,141 @@ async fn promote_roost_queued_item_to_stream(
         });
         let envelope = build_lody_message_envelope(&identity.turn_id, "primary", &roost_entry);
         let key_b64 = roost_binding_key_b64("message", &identity.turn_id, "primary");
-        match atomic_write_and_seal_roost_turn(ns, ws, sid, &owner_b64, &key_b64, &envelope).await {
+        let parents = super::roost_write::latest_sealed_parent(&roost).await;
+        let extra_puts = if track_owed {
+            let disp = PendingRoostDispatchRecord {
+                logical_turn_id: identity.turn_id.clone(),
+                physical_turn_id: None,
+                created_at_ms: i64::try_from(now_ms).unwrap_or(i64::MAX),
+                mq_item_id: Some(stable_mq_key.clone()),
+                burned_mq_key: pending_burn_key_owned.clone(),
+            };
+            match crate::owed_dispatch::pending_dispatch_index_put(&disp) {
+                Ok(put) => vec![put],
+                Err(err) => {
+                    drop(owed_guard);
+                    runtime
+                        .owed_owner()
+                        .maybe_remove_session_index(ws, sid, ns)
+                        .await;
+                    let reason = resolve_post_commit_error_reason(runtime, ws, &err).await;
+                    drop(session_coord.refresh_session(sid, false, true).await);
+                    return Ok(unknown(Some(reason)));
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        match super::roost_write::atomic_write_and_seal_roost_turn_with_parents_and_puts(
+            ns, ws, sid, &owner_b64, &key_b64, &envelope, parents, extra_puts,
+        )
+        .await
+        {
             Ok(res) => res,
             Err(err) => {
+                drop(owed_guard);
+                if track_owed {
+                    runtime
+                        .owed_owner()
+                        .maybe_remove_session_index(ws, sid, ns)
+                        .await;
+                }
                 let reason = resolve_post_commit_error_reason(runtime, ws, &err).await;
                 drop(session_coord.refresh_session(sid, false, true).await);
                 return Ok(unknown(Some(reason)));
             }
         }
     };
+
+    Ok(Box::pin(finish_promote_roost_mq_item(SealedPromoteMqItem {
+        runtime,
+        ws,
+        ns,
+        sid,
+        doc,
+        catalog_coord,
+        session_coord,
+        machine_id,
+        owner_b64,
+        owner_hex,
+        stable_mq_key,
+        burned_primary,
+        identity,
+        input_config,
+        write_res,
+        now_ms,
+        remote_configured,
+        encrypted,
+        track_owed,
+        owed_guard,
+    }))
+    .await)
+}
+
+struct SealedPromoteMqItem<'a> {
+    runtime: &'a LodyClientRuntime,
+    ws: &'a WorkspaceId,
+    ns: &'a Namespace,
+    sid: &'a SessionId,
+    doc: &'a DocHandle,
+    catalog_coord: &'a Arc<WorkspaceCatalogCoordinator>,
+    session_coord: &'a Arc<WorkspaceSessionCoordinator>,
+    machine_id: String,
+    owner_b64: String,
+    owner_hex: String,
+    stable_mq_key: String,
+    burned_primary: Option<crate::roost_index_client::BurnedPrimaryRecord>,
+    identity: PromotedMqIdentity,
+    input_config: Value,
+    write_res: AtomicRoostWriteResult,
+    now_ms: u64,
+    remote_configured: bool,
+    encrypted: bool,
+    track_owed: bool,
+    owed_guard: Option<crate::owed_dispatch::OwedWriteGuard>,
+}
+
+/// Phase 2 (post-seal, infallible return type) for `manageMessageQueue(send)` Roost promotion.
+async fn finish_promote_roost_mq_item(sealed: SealedPromoteMqItem<'_>) -> ManageMessageQueueResult {
+    let SealedPromoteMqItem {
+        runtime,
+        ws,
+        ns,
+        sid,
+        doc,
+        catalog_coord,
+        session_coord,
+        machine_id,
+        owner_b64,
+        owner_hex,
+        stable_mq_key,
+        burned_primary,
+        identity,
+        input_config,
+        write_res,
+        now_ms,
+        remote_configured,
+        encrypted,
+        track_owed,
+        owed_guard,
+    } = sealed;
+
+    let doc_room = RoomKey::doc(session_doc_id(sid));
+    let pending_burn_key = burned_primary.as_ref().map(|_| stable_mq_key.as_str());
+    if track_owed && (write_res.turn_id_hex.is_some() || write_res.replayed) {
+        persist_pending_roost_dispatch(
+            ns,
+            ws,
+            sid,
+            &identity.turn_id,
+            write_res.turn_id_hex.as_deref(),
+            Some(&stable_mq_key),
+            pending_burn_key,
+            now_ms,
+        )
+        .await;
+    }
+    drop(owed_guard);
 
     let upload_tracker = match RoostPendingUploadTracker::begin(
         runtime,
@@ -1508,9 +1664,12 @@ async fn promote_roost_queued_item_to_stream(
         Ok(tracker) => tracker,
         Err(err) => {
             session_coord.mark_uncertain_input(sid, identity.turn_id.clone());
+            if track_owed && err.kind != PortErrorKind::Forbidden {
+                runtime.owed_owner().schedule_session(ws, sid);
+            }
             let reason = resolve_post_commit_error_reason(runtime, ws, &err).await;
             drop(session_coord.refresh_session(sid, false, true).await);
-            return Ok(unknown(Some(reason)));
+            return unknown(Some(reason));
         }
     };
 
@@ -1527,9 +1686,12 @@ async fn promote_roost_queued_item_to_stream(
     .await;
     if let Err(err) = upload_tracker.finish(runtime, ws, &roost_upload).await {
         session_coord.mark_uncertain_input(sid, identity.turn_id.clone());
+        if track_owed {
+            runtime.owed_owner().schedule_session(ws, sid);
+        }
         let reason = resolve_post_commit_error_reason(runtime, ws, &err).await;
         drop(session_coord.refresh_session(sid, false, true).await);
-        return Ok(unknown(Some(reason)));
+        return unknown(Some(reason));
     }
 
     match roost_upload {
@@ -1537,7 +1699,15 @@ async fn promote_roost_queued_item_to_stream(
         | RoostUploadOutcome::WriteBlocked { reason, .. } => {
             // Roost-only 403 / terminal: keep `mq`, `upload_tracker.finish` already persisted
             // `last_error_403 = true`, immediately seal compensating `supersession(T_old)` in
-            // local SQLite, and record `burn:` keyed by `stable_mq_key` (`REQ-WRITE-07`, `P0-1`).
+            // local SQLite, record `burn:`, and clear `disp:` so this burned primary is not
+            // published to `:meta` (`REQ-WRITE-07`, `P0-1`).
+            if track_owed {
+                clear_pending_roost_dispatch(ns, ws, sid, &identity.turn_id).await;
+                runtime
+                    .owed_owner()
+                    .maybe_remove_session_index(ws, sid, ns)
+                    .await;
+            }
             if let Err(err) = record_roost_burned_primary(
                 runtime,
                 ns,
@@ -1556,20 +1726,25 @@ async fn promote_roost_queued_item_to_stream(
                     "record_roost_burned_primary failed in promote_roost_queued_item_to_stream"
                 );
             }
+            runtime.note_local_edit(
+                ws,
+                lody_ports::DataPlaneRoom::RoostStream {
+                    session_id: sid.0.clone(),
+                },
+            );
             drop(session_coord.refresh_session(sid, false, true).await);
-            return Ok(unknown(Some(reason)));
+            return unknown(Some(reason));
         }
         RoostUploadOutcome::OfflineOrTimeout { reason } => {
             // `T_new` is durable in local SQLite outbox: mark uncertain, CAS-remove `mq` FIRST,
-            // clear any retired `burn:` only AFTER `mq` removal commits, and persist durable
-            // `disp:` so recovery publishes `:meta.latestUserMsgId` once `[roost, doc]` reach
+            // clear any retired `burn:` only AFTER `mq` removal commits, and keep durable `disp:`
+            // so `OwedDispatchOwner` publishes `:meta.latestUserMsgId` once `[roost, doc]` reach
             // cloud (`P1-4`).
             session_coord.mark_uncertain_input(sid, identity.turn_id.clone());
             if let Some(block_reason) = check_mid_call_local_write_block_reason(runtime, ws).await {
                 drop(session_coord.refresh_session(sid, false, true).await);
-                return Ok(unknown(Some(block_reason)));
+                return unknown(Some(block_reason));
             }
-            let pending_burn_key = burned_primary.as_ref().map(|_| stable_mq_key.as_str());
             match remove_mq_item_doc_cas(doc, ReadMode::LocalOnly, &stable_mq_key, false).await {
                 Ok(post_mq_doc) => {
                     session_coord.set_doc_value_and_flush(sid, post_mq_doc);
@@ -1581,7 +1756,7 @@ async fn promote_roost_queued_item_to_stream(
                     {
                         remaining_burn_key = None;
                     }
-                    if remote_configured {
+                    if track_owed {
                         persist_pending_roost_dispatch(
                             ns,
                             ws,
@@ -1596,7 +1771,7 @@ async fn promote_roost_queued_item_to_stream(
                     }
                 }
                 Err(err) => {
-                    let retryable = remote_configured && err.kind != PortErrorKind::Forbidden;
+                    let retryable = track_owed && err.kind != PortErrorKind::Forbidden;
                     if retryable {
                         persist_pending_roost_dispatch(
                             ns,
@@ -1621,15 +1796,23 @@ async fn promote_roost_queued_item_to_stream(
                     drop(session_coord.refresh_session(sid, false, true).await);
                     if retryable {
                         session_coord.schedule_pending_dispatch_retry(sid);
+                        runtime.owed_owner().schedule_session(ws, sid);
                     }
-                    return Ok(unknown(fail_reason));
+                    return unknown(fail_reason);
                 }
             }
+            runtime.note_local_edit(
+                ws,
+                lody_ports::DataPlaneRoom::RoostStream {
+                    session_id: sid.0.clone(),
+                },
+            );
             drop(session_coord.refresh_session(sid, false, true).await);
-            if remote_configured {
+            if track_owed {
                 session_coord.schedule_pending_dispatch_retry(sid);
+                runtime.owed_owner().schedule_session(ws, sid);
             }
-            return Ok(unknown(reason));
+            return unknown(reason);
         }
         RoostUploadOutcome::Confirmed => {}
     }
@@ -1638,17 +1821,16 @@ async fn promote_roost_queued_item_to_stream(
     // any retired `burn:` only AFTER `mq` removal commits, and confirm `[doc]` upload BEFORE
     // writing `:meta` (doc-before-meta, `P1-4`).
     session_coord.mark_uncertain_input(sid, identity.turn_id.clone());
-    let pending_burn_key = burned_primary.as_ref().map(|_| stable_mq_key.as_str());
     if let Some(block_reason) = check_mid_call_local_write_block_reason(runtime, ws).await {
         drop(session_coord.refresh_session(sid, false, true).await);
-        return Ok(unknown(Some(block_reason)));
+        return unknown(Some(block_reason));
     }
 
     let post_mq_doc =
         match remove_mq_item_doc_cas(doc, ReadMode::LocalOnly, &stable_mq_key, true).await {
             Ok(doc_val) => doc_val,
             Err(err) => {
-                let retryable = remote_configured && err.kind != PortErrorKind::Forbidden;
+                let retryable = track_owed && err.kind != PortErrorKind::Forbidden;
                 if retryable {
                     persist_pending_roost_dispatch(
                         ns,
@@ -1666,8 +1848,9 @@ async fn promote_roost_queued_item_to_stream(
                 drop(session_coord.refresh_session(sid, false, true).await);
                 if retryable {
                     session_coord.schedule_pending_dispatch_retry(sid);
+                    runtime.owed_owner().schedule_session(ws, sid);
                 }
-                return Ok(unknown(Some(fail_reason)));
+                return unknown(Some(fail_reason));
             }
         };
     session_coord.set_doc_value_and_flush(sid, post_mq_doc);
@@ -1678,7 +1861,7 @@ async fn promote_roost_queued_item_to_stream(
                 remaining_burn_key = None;
             }
             Err(err) => {
-                let retryable = remote_configured && err.kind != PortErrorKind::Forbidden;
+                let retryable = track_owed && err.kind != PortErrorKind::Forbidden;
                 if retryable {
                     persist_pending_roost_dispatch(
                         ns,
@@ -1696,10 +1879,24 @@ async fn promote_roost_queued_item_to_stream(
                 drop(session_coord.refresh_session(sid, false, true).await);
                 if retryable {
                     session_coord.schedule_pending_dispatch_retry(sid);
+                    runtime.owed_owner().schedule_session(ws, sid);
                 }
-                return Ok(unknown(Some(fail_reason)));
+                return unknown(Some(fail_reason));
             }
         }
+    }
+    if track_owed {
+        persist_pending_roost_dispatch(
+            ns,
+            ws,
+            sid,
+            &identity.turn_id,
+            write_res.turn_id_hex.as_deref(),
+            None,
+            remaining_burn_key,
+            now_ms,
+        )
+        .await;
     }
 
     let doc_post_upload = confirm_room_upload_bounded(
@@ -1716,28 +1913,23 @@ async fn promote_roost_queued_item_to_stream(
         RoostUploadOutcome::Confirmed => {}
         RoostUploadOutcome::Terminal { reason }
         | RoostUploadOutcome::WriteBlocked { reason, .. } => {
+            if track_owed {
+                clear_pending_roost_dispatch(ns, ws, sid, &identity.turn_id).await;
+                runtime
+                    .owed_owner()
+                    .maybe_remove_session_index(ws, sid, ns)
+                    .await;
+            }
             drop(session_coord.refresh_session(sid, false, true).await);
-            return Ok(unknown(Some(reason)));
+            return unknown(Some(reason));
         }
         RoostUploadOutcome::OfflineOrTimeout { reason } => {
-            if remote_configured {
-                persist_pending_roost_dispatch(
-                    ns,
-                    ws,
-                    sid,
-                    &identity.turn_id,
-                    write_res.turn_id_hex.as_deref(),
-                    None,
-                    remaining_burn_key,
-                    now_ms,
-                )
-                .await;
-            }
             drop(session_coord.refresh_session(sid, false, true).await);
-            if remote_configured {
+            if track_owed {
                 session_coord.schedule_pending_dispatch_retry(sid);
+                runtime.owed_owner().schedule_session(ws, sid);
             }
-            return Ok(unknown(reason));
+            return unknown(reason);
         }
     }
 
@@ -1745,7 +1937,7 @@ async fn promote_roost_queued_item_to_stream(
     // fire best-effort `session/dispatch-turn` ONLY when `!write_res.replayed && should_dispatch`.
     if let Some(block_reason) = check_mid_call_local_write_block_reason(runtime, ws).await {
         drop(session_coord.refresh_session(sid, false, true).await);
-        return Ok(unknown(Some(block_reason)));
+        return unknown(Some(block_reason));
     }
     let published_latest = match Box::pin(publish_roost_latest_user_msg_cas(
         runtime,
@@ -1763,27 +1955,21 @@ async fn promote_roost_queued_item_to_stream(
     {
         Ok(published) => published,
         Err(err) => {
-            let retryable = remote_configured && err.kind != PortErrorKind::Forbidden;
-            if retryable {
-                persist_pending_roost_dispatch(
-                    ns,
-                    ws,
-                    sid,
-                    &identity.turn_id,
-                    write_res.turn_id_hex.as_deref(),
-                    None,
-                    remaining_burn_key,
-                    now_ms,
-                )
-                .await;
-            }
+            let retryable = track_owed && err.kind != PortErrorKind::Forbidden;
             let reason = resolve_post_commit_error_reason(runtime, ws, &err).await;
-            drop(catalog_coord.flush_after_mutation().await);
+            if let Err(flush_err) = catalog_coord.flush_after_mutation().await {
+                lody_telemetry::tracing::warn!(
+                    session_id = %sid.0,
+                    error = %flush_err,
+                    "catalog flush after mq promote meta CAS failure failed"
+                );
+            }
             drop(session_coord.refresh_session(sid, false, true).await);
             if retryable {
                 session_coord.schedule_pending_dispatch_retry(sid);
+                runtime.owed_owner().schedule_session(ws, sid);
             }
-            return Ok(unknown(Some(reason)));
+            return unknown(Some(reason));
         }
     };
     let meta_upload = confirm_room_upload_bounded(
@@ -1799,33 +1985,46 @@ async fn promote_roost_queued_item_to_stream(
     match meta_upload {
         RoostUploadOutcome::Confirmed => {
             clear_pending_roost_dispatch(ns, ws, sid, &identity.turn_id).await;
+            if track_owed {
+                runtime
+                    .owed_owner()
+                    .maybe_remove_session_index(ws, sid, ns)
+                    .await;
+            }
         }
         RoostUploadOutcome::Terminal { reason }
         | RoostUploadOutcome::WriteBlocked { reason, .. } => {
-            drop(catalog_coord.flush_after_mutation().await);
+            if track_owed {
+                clear_pending_roost_dispatch(ns, ws, sid, &identity.turn_id).await;
+                runtime
+                    .owed_owner()
+                    .maybe_remove_session_index(ws, sid, ns)
+                    .await;
+            }
+            if let Err(flush_err) = catalog_coord.flush_after_mutation().await {
+                lody_telemetry::tracing::warn!(
+                    session_id = %sid.0,
+                    error = %flush_err,
+                    "catalog flush after mq promote meta upload blocked failed"
+                );
+            }
             drop(session_coord.refresh_session(sid, false, true).await);
-            return Ok(unknown(Some(reason)));
+            return unknown(Some(reason));
         }
         RoostUploadOutcome::OfflineOrTimeout { reason } => {
-            if remote_configured {
-                persist_pending_roost_dispatch(
-                    ns,
-                    ws,
-                    sid,
-                    &identity.turn_id,
-                    write_res.turn_id_hex.as_deref(),
-                    None,
-                    remaining_burn_key,
-                    now_ms,
-                )
-                .await;
+            if let Err(flush_err) = catalog_coord.flush_after_mutation().await {
+                lody_telemetry::tracing::warn!(
+                    session_id = %sid.0,
+                    error = %flush_err,
+                    "catalog flush after mq promote meta upload timeout failed"
+                );
             }
-            drop(catalog_coord.flush_after_mutation().await);
             drop(session_coord.refresh_session(sid, false, true).await);
-            if remote_configured {
+            if track_owed {
                 session_coord.schedule_pending_dispatch_retry(sid);
+                runtime.owed_owner().schedule_session(ws, sid);
             }
-            return Ok(unknown(reason));
+            return unknown(reason);
         }
     }
 
@@ -1864,7 +2063,13 @@ async fn promote_roost_queued_item_to_stream(
     {
         session_coord.mark_rpc_delivered(sid, identity.turn_id.clone());
     }
-    drop(catalog_coord.flush_after_mutation().await);
+    if let Err(flush_err) = catalog_coord.flush_after_mutation().await {
+        lody_telemetry::tracing::warn!(
+            session_id = %sid.0,
+            error = %flush_err,
+            "catalog flush after confirmed mq promote failed"
+        );
+    }
     drop(session_coord.refresh_session(sid, false, true).await);
-    Ok(ok_result())
+    ok_result()
 }

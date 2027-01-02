@@ -26,6 +26,7 @@ use super::{
     AuthorizedSession, DesktopWindow, OpenRoost, RoostPrimary, SessionAccess, check_not_halted,
     map_read_err, open_roost, workspace_encrypted,
 };
+use crate::owed_dispatch::next_hidden_suppressed;
 use crate::rooms::session_doc_id;
 use crate::roost_index_client::{
     McTurnIndex, McTurnKind, NEXT_CATCH_UP_MAX_EVENTS, StepOutcome, advance_next_index,
@@ -362,8 +363,19 @@ impl PrimarySelection {
         &mut self,
         roost: &RoostHandle,
         rows: &mut Vec<(String, McTurnIndex)>,
+        local_owner_hex: Option<&str>,
     ) -> Result<Option<String>, RoostReadError> {
         rows.retain(|(_, info)| info.kind == McTurnKind::Primary && !info.superseded);
+        let known_owners: HashMap<String, String> = rows
+            .iter()
+            .filter(|(_, info)| !info.owner_hex.is_empty())
+            .map(|(tid, info)| {
+                (
+                    tid.to_ascii_lowercase(),
+                    info.owner_hex.to_ascii_lowercase(),
+                )
+            })
+            .collect();
         let ids: Vec<_> = rows
             .iter()
             .filter_map(|(_, info)| info.business_id.as_ref())
@@ -378,8 +390,13 @@ impl PrimarySelection {
                 .retain(|key| group.superseded_turn_ids.binary_search(key).is_err());
             check.extend(group.primary_turn_ids.last().cloned());
         }
-        let mut suppressed =
-            next_suppressed(roost, &check.iter().cloned().collect::<Vec<_>>()).await?;
+        let mut suppressed = next_hidden_suppressed(
+            roost,
+            &check.iter().cloned().collect::<Vec<_>>(),
+            &known_owners,
+            local_owner_hex,
+        )
+        .await?;
         let mut fallback = Vec::new();
         // Spend extra probes only if the newest is hidden. Keys on
         // this scan page are already known even if another group consumed
@@ -408,7 +425,9 @@ impl PrimarySelection {
             fallback.push((id, candidates));
         }
         if !extra.is_empty() {
-            suppressed.extend(next_suppressed(roost, &extra).await?);
+            suppressed.extend(
+                next_hidden_suppressed(roost, &extra, &known_owners, local_owner_hex).await?,
+            );
         }
         for (id, candidates) in fallback {
             let winner = candidates.into_iter().find(|key| !suppressed.contains(key));
@@ -530,7 +549,9 @@ async fn hot_page(
             break;
         }
 
-        let unavailable = selection.select(roost, &mut rows).await?;
+        let unavailable = selection
+            .select(roost, &mut rows, local_owner_hex.as_deref())
+            .await?;
         for row in rows {
             if selected.len() == limit {
                 more = true;
@@ -801,9 +822,20 @@ impl DesktopWindow {
                     if indexed.is_err() {
                         lody_telemetry::tracing::warn!("Next history index corrupt on tail seek");
                     }
-                    cold_page(&open.roost, reverse, boundary.as_deref(), limit, false)
+                    let local_owner_hex = load_roost_writer_identity(self.runtime())
                         .await
-                        .map_err(map_read_err)?
+                        .ok()
+                        .map(|(_, hex)| hex);
+                    cold_page(
+                        &open.roost,
+                        reverse,
+                        boundary.as_deref(),
+                        limit,
+                        false,
+                        local_owner_hex.as_deref(),
+                    )
+                    .await
+                    .map_err(map_read_err)?
                 }
             };
             authorize_local_plaintext_check(self, ws, sid).await?;
@@ -856,6 +888,10 @@ impl DesktopWindow {
                 read_valid_index_cursor(&open.roost, false).await,
                 Ok(Some(cur)) if cur == rev_before
             );
+            let local_owner_hex = load_roost_writer_identity(self.runtime())
+                .await
+                .ok()
+                .map(|(_, hex)| hex);
             let entry = if hot_ready && let Some(boundary) = inclusive.as_deref() {
                 match hot_page(
                     self,
@@ -874,14 +910,14 @@ impl DesktopWindow {
                         .find(|row| row.key == tid)
                         .and_then(|row| row.entry),
                     Err(err) if corrupt_index(&err) => {
-                        read_cold_turn_by_key(&open.roost, &tid, false)
+                        read_cold_turn_by_key(&open.roost, &tid, false, local_owner_hex.as_deref())
                             .await
                             .map_err(map_read_err)?
                     }
                     Err(err) => return Err(map_read_err(err)),
                 }
             } else {
-                read_cold_turn_by_key(&open.roost, &tid, false)
+                read_cold_turn_by_key(&open.roost, &tid, false, local_owner_hex.as_deref())
                     .await
                     .map_err(map_read_err)?
             };
