@@ -700,6 +700,29 @@ describe('machine Flock helpers', () => {
       ).toEqual(['b']);
     });
 
+    it('records and retracts builtinAgentOptOut for sorbet without exposing sorbet as a --cli-types external CLI', async () => {
+      const { DEFAULT_BUILTIN_AGENT_TYPES } = await import('../src/ai');
+      expect(DEFAULT_BUILTIN_AGENT_TYPES).not.toContain('sorbet');
+
+      const flock = new FakeMachineFlock();
+      const sorbetConfig = (id: string): AgentConfigMeta =>
+        ({
+          id: id as AgentConfigId,
+          machineId,
+          name: 'Lody Agent',
+          cliType: 'builtin',
+          agentType: 'sorbet',
+          env: {},
+        }) as AgentConfigMeta;
+
+      writeAgentConfigToFlock(flock, sorbetConfig('sorbet-1'));
+      expect(deleteAgentConfigFromFlock(flock, sorbetConfig('sorbet-1'), 1700)).toBe(true);
+      expect(optOuts(flock)).toEqual(new Set(['sorbet']));
+
+      expect(writeAgentConfigToFlock(flock, sorbetConfig('sorbet-2'))).toBe(true);
+      expect(optOuts(flock)).toEqual(new Set());
+    });
+
     it('cancelling a published provider setup records the opt-out', () => {
       // Cancelling a published setup is also removing the provider; without the opt-out the CLI
       // adds it back on the next startup.

@@ -483,6 +483,13 @@ export class Lody {
       document: documentManager,
       machineId: this.machineId,
       logger: this.logger,
+      onClaimableStore: () => {
+        void this.registerAgent(['sorbet']).catch((error: unknown) => {
+          this.logger.debug(
+            `[agent-config] Claiming existing Sorbet store failed: ${formatErrorMessage(error)}`
+          );
+        });
+      },
     });
     documentManager.workflowSessionAuthority = async (id, installation, project, role) => {
       const identity = this.encryptedWorkspace,
@@ -922,7 +929,11 @@ export class Lody {
         ) {
           continue;
         }
-        const has = await this.documentManager.hasAgentConfig('builtin', cliType, this.machineId);
+        const has =
+          (await this.documentManager.hasAgentConfig('builtin', cliType, this.machineId)) ||
+          (this.documentManager.hasPendingProviderSetup
+            ? await this.documentManager.hasPendingProviderSetup('builtin', cliType, this.machineId)
+            : false);
         if (!has) {
           await this.documentManager.createAgentConfig(
             'builtin',

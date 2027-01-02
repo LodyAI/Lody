@@ -2572,3 +2572,162 @@ fn non_local_owner_check_never_falls_back_to_local_identity_and_preserves_owner_
         assert_eq!(err.kind, PortErrorKind::Forbidden);
     }
 }
+
+#[tokio::test]
+async fn sorbet_existing_store_auto_claims_respects_opt_out_and_retracts_on_readd() {
+    use lody_agent::{
+        SorbetAvailableModel, SorbetCredentialSummary, SorbetStoreMirror, StoreMirrorSink,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mid = "machine-sorbet-auto-claim";
+    let local_ws = WorkspaceId("local".to_string());
+    let owner = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(UserId("local:owner".to_string())),
+    };
+    let mf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("local:mf:{mid}"),
+    };
+
+    let empty_mirror = SorbetStoreMirror {
+        credentials: Vec::new(),
+        providers: Vec::new(),
+        models: vec![SorbetAvailableModel {
+            selector: "anthropic/claude-sonnet-4-5".to_string(),
+            provider_id: "anthropic".to_string(),
+            model_id: "claude-sonnet-4-5".to_string(),
+            display_name: "Claude Sonnet 4.5".to_string(),
+        }],
+    };
+    let claimable_mirror = SorbetStoreMirror {
+        credentials: vec![SorbetCredentialSummary {
+            provider_id: "anthropic".to_string(),
+            credential_type: "oauth".to_string(),
+        }],
+        providers: Vec::new(),
+        models: empty_mirror.models.clone(),
+    };
+
+    {
+        let (rt, hub) = open_runtime_with_hub(tmp.path(), mid);
+        rt.set_default_builtin_cli_types(Vec::new());
+        rt.attach_workspace(&local_ws, None)
+            .expect("attach local workspace");
+
+        // Empty store (no persisted credentials/providers) must NOT auto-claim sorbet.
+        rt.store_mirror_sink().on_store_mirror_changed(empty_mirror);
+        let listed_empty = rt
+            .control_machine_agent_config(&owner, &local_ws, json!({ "action": "list" }))
+            .expect("list after empty mirror");
+        assert!(
+            !listed_empty["configs"]
+                .as_array()
+                .expect("configs")
+                .iter()
+                .any(|c| c["cliType"] == "builtin" && c["agentType"] == "sorbet"),
+            "empty sorbet store must not auto-claim sorbet: {listed_empty}"
+        );
+
+        // Non-empty store auto-claims builtin/sorbet ("Lody Agent").
+        rt.store_mirror_sink()
+            .on_store_mirror_changed(claimable_mirror.clone());
+        let listed = rt
+            .control_machine_agent_config(&owner, &local_ws, json!({ "action": "list" }))
+            .expect("list after claimable mirror");
+        let sorbet = listed["configs"]
+            .as_array()
+            .expect("configs")
+            .iter()
+            .find(|c| c["cliType"] == "builtin" && c["agentType"] == "sorbet")
+            .expect("auto-claimed sorbet")
+            .clone();
+        assert_eq!(sorbet["name"], json!("Lody Agent"));
+
+        // Deleting last builtin/sorbet records builtinAgentOptOut.
+        let deleted = rt
+            .control_machine_agent_config(
+                &owner,
+                &local_ws,
+                json!({
+                    "action": "delete",
+                    "operationId": "00000000-0000-4000-8000-000000000701",
+                    "id": sorbet["id"],
+                    "expectedRevision": sorbet["revision"],
+                }),
+            )
+            .expect("delete sorbet");
+        assert_eq!(deleted["ok"], json!(true));
+        assert!(
+            hub.flock_get_value(&local_ws, &mf_room, &["builtinAgentOptOut", "sorbet"])
+                .expect("read sorbet opt-out")
+                .is_some(),
+            "deleting last builtin sorbet must record builtinAgentOptOut"
+        );
+
+        // Subsequent mirror tick must NOT re-create opted-out sorbet.
+        rt.store_mirror_sink()
+            .on_store_mirror_changed(claimable_mirror.clone());
+        let listed_after_delete = rt
+            .control_machine_agent_config(&owner, &local_ws, json!({ "action": "list" }))
+            .expect("list after delete");
+        assert!(
+            !listed_after_delete["configs"]
+                .as_array()
+                .expect("configs")
+                .iter()
+                .any(|c| c["cliType"] == "builtin" && c["agentType"] == "sorbet"),
+            "opted-out sorbet must stay removed: {listed_after_delete}"
+        );
+        rt.shutdown().await;
+    }
+
+    {
+        let (rt2, hub2) = open_runtime_with_hub(tmp.path(), mid);
+        rt2.set_default_builtin_cli_types(Vec::new());
+        rt2.attach_workspace(&local_ws, None)
+            .expect("re-attach local workspace");
+        rt2.store_mirror_sink()
+            .on_store_mirror_changed(claimable_mirror);
+
+        let listed = rt2
+            .control_machine_agent_config(&owner, &local_ws, json!({ "action": "list" }))
+            .expect("list after restart");
+        assert!(
+            !listed["configs"]
+                .as_array()
+                .expect("configs")
+                .iter()
+                .any(|c| c["cliType"] == "builtin" && c["agentType"] == "sorbet"),
+            "removed sorbet must stay removed after restart: {listed}"
+        );
+
+        let readded = rt2
+            .control_machine_agent_config(
+                &owner,
+                &local_ws,
+                json!({
+                    "action": "save",
+                    "operationId": "00000000-0000-4000-8000-000000000702",
+                    "expectedRevision": null,
+                    "config": {
+                        "id": "readded-sorbet",
+                        "machineId": mid,
+                        "name": "Lody Agent",
+                        "cliType": "builtin",
+                        "agentType": "sorbet",
+                        "env": {}
+                    }
+                }),
+            )
+            .expect("re-add sorbet");
+        assert_eq!(readded["ok"], json!(true));
+        assert!(
+            hub2.flock_get_value(&local_ws, &mf_room, &["builtinAgentOptOut", "sorbet"])
+                .expect("read opt-out after re-add")
+                .is_none(),
+            "re-adding builtin sorbet must clear builtinAgentOptOut"
+        );
+        rt2.shutdown().await;
+    }
+}

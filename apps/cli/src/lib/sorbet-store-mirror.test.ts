@@ -229,4 +229,57 @@ describe('Sorbet store mirror', () => {
     expect(published).toEqual(['anthropic-v1', 'openai-v2']);
     loop.stop();
   });
+
+  it('notifies onClaimableStore only when persisted credentials or custom providers exist', async () => {
+    const onClaimableStore = vi.fn();
+    const document = { writeSorbetStoreMirror: vi.fn(async () => true) };
+
+    // Empty credentials & providers (even with environment-backed models) must NOT auto-claim.
+    openSorbetControl.mockResolvedValueOnce(
+      control({
+        credentials: { list: vi.fn(async () => []) },
+        providers: {
+          listCustom: vi.fn(async () => []),
+          availableModels: vi.fn(async () => [
+            {
+              selector: 'anthropic/claude-sonnet-4-5',
+              providerId: 'anthropic',
+              modelId: 'claude-sonnet-4-5',
+              displayName: 'Claude Sonnet 4.5',
+            },
+          ]),
+        },
+      })
+    );
+
+    const mirror = createSorbetStoreMirror({
+      document,
+      machineId,
+      dataDirectory,
+      onClaimableStore,
+    });
+    await expect(mirror()).resolves.toBe(true);
+    expect(onClaimableStore).not.toHaveBeenCalled();
+
+    // Persisted credential triggers claim callback.
+    openSorbetControl.mockResolvedValueOnce(
+      control({
+        providers: {
+          listCustom: vi.fn(async () => []),
+          availableModels: vi.fn(async () => []),
+        },
+      })
+    );
+    await expect(mirror()).resolves.toBe(true);
+    expect(onClaimableStore).toHaveBeenCalledTimes(1);
+
+    // Persisted custom provider (without stored credentials, e.g. keyless local gateway) also triggers claim callback.
+    openSorbetControl.mockResolvedValueOnce(
+      control({
+        credentials: { list: vi.fn(async () => []) },
+      })
+    );
+    await expect(mirror()).resolves.toBe(true);
+    expect(onClaimableStore).toHaveBeenCalledTimes(2);
+  });
 });

@@ -205,6 +205,7 @@ pub struct DaemonStoreMirrorSink {
     data_plane: Arc<RwLock<Option<Arc<dyn DataPlaneSyncPort>>>>,
     push_sink: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
     last_mirrored: Mutex<BTreeMap<WorkspaceId, CachedMirrorVersion>>,
+    has_claimable_store: std::sync::atomic::AtomicBool,
 }
 
 impl DaemonStoreMirrorSink {
@@ -224,6 +225,43 @@ impl DaemonStoreMirrorSink {
             data_plane,
             push_sink,
             last_mirrored: Mutex::new(BTreeMap::new()),
+            has_claimable_store: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Returns whether the latest mirrored Sorbet store contained persisted credentials
+    /// or custom providers eligible for auto-claiming `builtin/sorbet`.
+    pub fn has_claimable_store(&self) -> bool {
+        self.has_claimable_store
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn try_claim_sorbet_for_workspace(&self, workspace_id: &WorkspaceId) {
+        let Some(dp) = self.data_plane.read().as_ref().map(Arc::clone) else {
+            return;
+        };
+        let now_ms = self.clock.now_epoch_ms().as_u64();
+        let Ok(res) = dp.control_machine_agents_with_capabilities(
+            workspace_id,
+            json!({
+                "action": "_ensure_defaults",
+                "defaults": [{
+                    "cliType": "sorbet",
+                    "id": uuid::Uuid::new_v4().to_string(),
+                }],
+                "_now": now_ms,
+            }),
+            &["machineAgentConfig", "providerSetup", "magpieImport"],
+        ) else {
+            return;
+        };
+        if res["created"].as_array().is_some_and(|arr| !arr.is_empty())
+            && let Some(sink) = self.push_sink.read().as_ref().map(Arc::clone)
+        {
+            let room = DataPlaneRoom::FlockDoc {
+                flock_doc_id: format!("{}:mf:{}", workspace_id.0, self.machine_id.0),
+            };
+            sink.notify_room_updated(&workspace_id.0, room);
         }
     }
 
@@ -351,9 +389,15 @@ impl StoreMirrorSink for DaemonStoreMirrorSink {
             );
             return;
         }
+        let claimable = !mirror.credentials.is_empty() || !mirror.providers.is_empty();
+        self.has_claimable_store
+            .store(claimable, std::sync::atomic::Ordering::Release);
         for workspace_id in self.target_workspaces() {
             self.sync_workspace_mirror(&workspace_id, &mirror)
                 .log_warn_if_err("sorbet_bridge.sync_workspace_mirror");
+            if claimable {
+                self.try_claim_sorbet_for_workspace(&workspace_id);
+            }
         }
     }
 }

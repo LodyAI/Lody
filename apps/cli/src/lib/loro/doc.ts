@@ -4664,6 +4664,29 @@ export class LoroDocumentManager {
     return false;
   }
 
+  async hasPendingProviderSetup(
+    cliType: AgentConfigCliType,
+    agentType: string,
+    machineId: MachineId
+  ): Promise<boolean> {
+    const handle = await openMachineAgentRows(this.repo, this.workspaceId, machineId);
+    const rows = readMachineFlockRowsFromFlock(handle.flock, {
+      families: ['providerSetup', 'providerSetupCancellation'],
+    });
+    const cancellations = getMachineFlockProviderSetupCancellations(rows);
+    for (const setup of Object.values(getMachineFlockProviderSetups(rows))) {
+      if (cancellations[setup.id]) continue;
+      if (
+        setup.machineId === machineId &&
+        setup.config.cliType === cliType &&
+        setup.config.agentType === agentType
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   async findSoleAgentConfig(
     cliType: AgentConfigCliType,
     agentType: string,
