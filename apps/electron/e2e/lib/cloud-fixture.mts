@@ -152,7 +152,7 @@ export interface CloudAcceptanceFixture {
   readAppServerPid(): Promise<number | null>
   trackPid(label: string, pid: number | null | undefined): void
   getStateSnapshot(): Promise<Record<string, unknown>>
-  saveFailureArtifacts(prefix: string): Promise<string>
+  saveFailureArtifacts(prefix: string, error?: unknown): Promise<string>
   dispose(failed: boolean): Promise<{ strayPids: Array<{ label: string; pid: number }> }>
 }
 
@@ -636,7 +636,15 @@ export async function createCloudAcceptanceFixture(
         LODY_DESKTOP_APP_SERVER: '1',
         LODY_CLI_RUNTIME: 'rust-strict',
         LODY_E2E: '1',
-        ...(options.showWindow !== false && process.env.LODY_E2E_SHOW_WINDOW !== '0'
+        // Default to hidden on macOS (avoids stealing focus) and headed desktops;
+        // default to shown under headless Linux Xvfb so Chromium does not throttle
+        // hidden-window compositor/wheel frames.
+        ...(options.showWindow === true ||
+        process.env.LODY_E2E_SHOW_WINDOW === '1' ||
+        (options.showWindow !== false &&
+          process.env.LODY_E2E_SHOW_WINDOW !== '0' &&
+          process.platform === 'linux' &&
+          !process.env.DISPLAY)
           ? { LODY_E2E_SHOW_WINDOW: '1' }
           : {}),
         ...externalEnv,
@@ -869,9 +877,21 @@ export async function createCloudAcceptanceFixture(
       }
       return result
     },
-    async saveFailureArtifacts(prefix: string) {
+    async saveFailureArtifacts(prefix: string, error?: unknown) {
       artifactsSaved = true
       await mkdir(artifactDir, { recursive: true })
+      const resolvedErr = error ?? options.testInfo.error
+      const failureError =
+        resolvedErr instanceof Error
+          ? resolvedErr.stack || resolvedErr.message
+          : resolvedErr && typeof resolvedErr === 'object' && 'message' in resolvedErr
+            ? String(
+                (resolvedErr as { stack?: unknown; message?: unknown }).stack ??
+                  (resolvedErr as { message?: unknown }).message
+              )
+            : resolvedErr !== undefined && resolvedErr !== null
+              ? String(resolvedErr)
+              : null
       const git = readGitInfo(repoRoot)
       const faultEvents = proxy.getFaultLog()
       const faultReplayPath = join(artifactDir, 'fault-sequence.json')
@@ -1014,7 +1034,8 @@ export async function createCloudAcceptanceFixture(
         acpEvents: acpRaw,
         proxyRequests,
         faultEvents,
-        backendEvents
+        backendEvents,
+        failureError
       })
       await writeFile(
         join(artifactDir, 'timeline.jsonl'),

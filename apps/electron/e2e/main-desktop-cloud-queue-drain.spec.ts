@@ -240,7 +240,7 @@ async function createHarness() {
         LODY_DESKTOP_APP_SERVER: '1',
         LODY_CLI_RUNTIME: 'rust-strict',
         LODY_E2E: '1',
-        LODY_E2E_SHOW_WINDOW: '1',
+        ...(process.env.LODY_E2E_SHOW_WINDOW === '1' ? { LODY_E2E_SHOW_WINDOW: '1' } : {}),
         ...resolveLocalCliHostEnv(),
         LODY_E2E_SELFHOST_URL: url,
         LODY_E2EE_DEV_CUSTODY: '1',

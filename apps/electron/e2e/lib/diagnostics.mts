@@ -35,6 +35,7 @@ export interface DiagnosisReport {
   lastAcpEvent: PipelineStageEvent | null
   lastProxyRequests: PipelineStageEvent[]
   envFaultReason: string | null
+  failureError: string | null
   summary: string
 }
 
@@ -170,6 +171,10 @@ export function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`
 }
 
+export function escapePlaywrightGrep(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
 export function formatRerunCommand(params: {
   seed: string
   backend: 'mock' | 'external'
@@ -199,7 +204,7 @@ export function formatRerunCommand(params: {
     '--spec',
     params.spec,
     '--grep',
-    params.grep,
+    escapePlaywrightGrep(params.grep),
     '--app-server-bin',
     params.appServerBin,
     '--rust-cli-bin',
@@ -295,6 +300,7 @@ export function buildMergedTimeline(input: {
   proxyRequests?: readonly ProxyRequestRecord[]
   faultEvents?: readonly FaultEventRecord[]
   backendEvents?: readonly PipelineStageEvent[]
+  failureError?: string | null
   referenceTsMs?: number
 }): { events: PipelineStageEvent[]; diagnosis: DiagnosisReport } {
   const events: PipelineStageEvent[] = []
@@ -427,10 +433,32 @@ export function buildMergedTimeline(input: {
     }
   })
 
+  // Track the latest confirmed ui_reply_visible per sessionId so a turn-ID-keyed
+  // daemon event (e.g. acp_prompt_send) is not falsely reported as stalled when
+  // its session already rendered a reply afterward.
+  const latestUiReplyBySession = new Map<string, number>()
+  for (const ev of events) {
+    if (ev.stage === 'ui_reply_visible' && ev.sessionId && ev.tsMs > 0) {
+      const prev = latestUiReplyBySession.get(ev.sessionId) ?? 0
+      if (ev.tsMs > prev) latestUiReplyBySession.set(ev.sessionId, ev.tsMs)
+    }
+  }
+
   // Prefer incomplete message correlations (those that haven't reached ui_reply_visible) sorted by staleness.
   // Deprioritize bare session-new-only ACP sessions when any message-level correlation is incomplete.
   const incomplete = correlations
-    .filter((c) => !c.stagesSeen.includes('ui_reply_visible'))
+    .filter((c) => {
+      if (c.stagesSeen.includes('ui_reply_visible')) return false
+      if (
+        !c.stagesSeen.includes('ui_send_click') &&
+        c.sessionId &&
+        c.lastTsMs > 0 &&
+        (latestUiReplyBySession.get(c.sessionId) ?? 0) >= c.lastTsMs
+      ) {
+        return false
+      }
+      return true
+    })
     .sort((a, b) => b.stalledMs - a.stalledMs)
   const isMessageLevel = (c: TimelineCorrelation) =>
     c.stagesSeen.some(
@@ -442,12 +470,7 @@ export function buildMergedTimeline(input: {
     )
   const incompleteUiMessages = incomplete.filter((c) => c.stagesSeen.includes('ui_send_click'))
   const incompleteMessages = incomplete.filter(isMessageLevel)
-  const primaryStall =
-    incompleteUiMessages[0] ??
-    incompleteMessages[0] ??
-    incomplete[0] ??
-    correlations[correlations.length - 1] ??
-    null
+  const primaryStall = incompleteUiMessages[0] ?? incompleteMessages[0] ?? incomplete[0] ?? null
 
   const acpOnly = events.filter((e) => e.source === 'acp')
   const lastAcpEvent = acpOnly.length > 0 ? acpOnly[acpOnly.length - 1]! : null
@@ -455,6 +478,15 @@ export function buildMergedTimeline(input: {
 
   const envFaultEvent = events.find((e) => e.stage === 'memory_pressure_blocked')
   const envFaultReason = envFaultEvent ? 'memory_pressure_blocked' : null
+  const failureError = input.failureError?.trim() ? redactText(input.failureError.trim()) : null
+  const failureHeadline = failureError
+    ? failureError
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .slice(0, 3)
+        .join(' | ')
+    : null
 
   let summary = 'No correlated pipeline events were captured.'
   if (envFaultReason === 'memory_pressure_blocked') {
@@ -471,6 +503,11 @@ export function buildMergedTimeline(input: {
           : 'unknown'
       summary += ` Last ACP event: "${lastAcpEvent.stage}" (stalled ${acpStallSec}s${lastAcpEvent.marker ? `, marker=${lastAcpEvent.marker}` : ''}).`
     }
+    if (failureHeadline) {
+      summary += ` Failure: ${failureHeadline}`
+    }
+  } else if (failureHeadline) {
+    summary = `Failed with assertion/step error (no message pipeline stall detected): ${failureHeadline}`
   } else if (lastAcpEvent) {
     const stallMs = lastAcpEvent.tsMs > 0 ? Math.max(0, referenceTsMs - lastAcpEvent.tsMs) : 0
     summary = `No message-correlated events; last ACP event: "${lastAcpEvent.stage}" stalled for ${(stallMs / 1000).toFixed(1)}s.`
@@ -487,6 +524,7 @@ export function buildMergedTimeline(input: {
       lastAcpEvent,
       lastProxyRequests,
       envFaultReason,
+      failureError,
       summary
     }
   }
@@ -500,6 +538,9 @@ export function renderDiagnosisMarkdown(diagnosis: DiagnosisReport, rerunCommand
     `- Summary: ${diagnosis.summary}`,
     ''
   ]
+  if (diagnosis.failureError) {
+    lines.push('## Failure Error', '', '```text', diagnosis.failureError, '```', '')
+  }
   if (rerunCommand) {
     lines.push('## Repro Command', '', '```bash', rerunCommand, '```', '')
   }

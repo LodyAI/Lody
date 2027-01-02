@@ -573,7 +573,7 @@ test('main desktop cloud: plaintext workspace Roost login, sidebar, history, sen
     expect(d.canonicalBusyErrors).toEqual([])
   } catch (error) {
     failed = true
-    await d.saveFailureArtifacts('failure-cloud-roost')
+    await d.saveFailureArtifacts('failure-cloud-roost', error)
     throw error
   } finally {
     await d.dispose(failed)
@@ -768,7 +768,7 @@ test('main desktop cloud: legacy historyBackend=loro session coexists with Roost
     expect(d.canonicalBusyErrors).toEqual([])
   } catch (error) {
     failed = true
-    await d.saveFailureArtifacts('failure-cloud-legacy-loro')
+    await d.saveFailureArtifacts('failure-cloud-legacy-loro', error)
     throw error
   } finally {
     await d.dispose(failed)
@@ -1022,7 +1022,7 @@ test('main desktop cloud: immediate stop before first reply chunk cancels ACP an
     expect(d.canonicalBusyErrors).toEqual([])
   } catch (error) {
     failed = true
-    await d.saveFailureArtifacts('failure-cloud-immediate-stop')
+    await d.saveFailureArtifacts('failure-cloud-immediate-stop', error)
     throw error
   } finally {
     await d.dispose(failed)
@@ -1141,7 +1141,7 @@ test('main desktop cloud: queue edit, reorder, withdraw, and auto-execute on tur
     expect(d.canonicalBusyErrors).toEqual([])
   } catch (error) {
     failed = true
-    await d.saveFailureArtifacts('failure-cloud-queue')
+    await d.saveFailureArtifacts('failure-cloud-queue', error)
     throw error
   } finally {
     await d.dispose(failed)
@@ -1221,7 +1221,7 @@ test('main desktop cloud: interrupt-and-send (no-steer agent) cancels active tur
     expect(d.canonicalBusyErrors).toEqual([])
   } catch (error) {
     failed = true
-    await d.saveFailureArtifacts('failure-cloud-interrupt-and-send')
+    await d.saveFailureArtifacts('failure-cloud-interrupt-and-send', error)
     throw error
   } finally {
     await d.dispose(failed)
@@ -1304,7 +1304,7 @@ test('main desktop cloud: queue promote cancels active turn and delivers queued 
     expect(d.canonicalBusyErrors).toEqual([])
   } catch (error) {
     failed = true
-    await d.saveFailureArtifacts('failure-cloud-queue-promote')
+    await d.saveFailureArtifacts('failure-cloud-queue-promote', error)
     throw error
   } finally {
     await d.dispose(failed)
@@ -1382,7 +1382,7 @@ test('main desktop cloud: steer injects into live held turn without starting a n
     expect(d.canonicalBusyErrors).toEqual([])
   } catch (error) {
     failed = true
-    await d.saveFailureArtifacts('failure-cloud-steer')
+    await d.saveFailureArtifacts('failure-cloud-steer', error)
     throw error
   } finally {
     await d.dispose(failed)
@@ -1486,7 +1486,7 @@ test('main desktop cloud: image and plain file attachments preserve exact SHA-25
     expect(d.canonicalBusyErrors).toEqual([])
   } catch (error) {
     failed = true
-    await d.saveFailureArtifacts('failure-cloud-attachments')
+    await d.saveFailureArtifacts('failure-cloud-attachments', error)
     throw error
   } finally {
     await d.dispose(failed)
@@ -1636,7 +1636,7 @@ test('main desktop cloud: rename, pin, mark unread/read, archive, and restore pe
     expect(d.canonicalBusyErrors).toEqual([])
   } catch (error) {
     failed = true
-    await d.saveFailureArtifacts('failure-cloud-session-ops')
+    await d.saveFailureArtifacts('failure-cloud-session-ops', error)
     throw error
   } finally {
     await d.dispose(failed)
@@ -1732,7 +1732,7 @@ test('main desktop cloud: relaunch after Electron SIGKILL reclaims orphaned lody
     expect(d.canonicalBusyErrors).toEqual([])
   } catch (error) {
     failed = true
-    await d.saveFailureArtifacts('failure-cloud-sigkill-orphan')
+    await d.saveFailureArtifacts('failure-cloud-sigkill-orphan', error)
     throw error
   } finally {
     await d.dispose(failed)

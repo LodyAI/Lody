@@ -13,10 +13,16 @@ import {
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
 import { DEFAULT_RUST_LOG_FILTER } from './lib/cloud-fixture.mts'
-import { collectEnvironmentInfo, readGitInfo } from './lib/diagnostics.mts'
+import {
+  buildMergedTimeline,
+  collectEnvironmentInfo,
+  formatRerunCommand,
+  readGitInfo,
+  renderDiagnosisMarkdown
+} from './lib/diagnostics.mts'
 import { selectProject as selectProjectShared } from './lib/host-endpoint.mts'
-import { redactText } from './lib/redact.mts'
-import { createSeededRng, deriveCaseSeed, resolveRoundSeed } from './lib/rng.mts'
+import { redactText, redactValue } from './lib/redact.mts'
+import { caseSlug, createSeededRng, deriveCaseSeed, resolveRoundSeed } from './lib/rng.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -297,7 +303,7 @@ interface DesktopClient {
     workspaceSlug?: string
   }): Promise<Page>
   configureLocalAgent(options?: { acpEventLogPath?: string }): Promise<{ projectName: string }>
-  saveFailureArtifacts(prefix: string): Promise<void>
+  saveFailureArtifacts(prefix: string, error?: unknown): Promise<void>
   dispose(failed: boolean): Promise<void>
 }
 
@@ -480,53 +486,167 @@ async function createDesktopClient(ctx: SelfhostContext, label: string): Promise
       await selectProject(page, project.name)
       return { projectName: project.name }
     },
-    async saveFailureArtifacts(prefix: string) {
+    async saveFailureArtifacts(prefix: string, error?: unknown) {
+      const info = test.info()
+      const roundSeed = resolveRoundSeed()
+      const caseName = info.title
+      const repeatLabel = process.env.LODY_ACCEPTANCE_REPEAT_INDEX?.trim() || '1'
+      const archiveDir = process.env.LODY_ACCEPTANCE_ROUND_DIR?.trim()
+        ? join(
+            process.env.LODY_ACCEPTANCE_ROUND_DIR.trim(),
+            `${caseSlug(caseName)}-r${repeatLabel}`
+          )
+        : info.outputDir
+      await mkdir(archiveDir, { recursive: true })
+      const resolvedErr = error ?? info.error
+      const failureError =
+        resolvedErr instanceof Error
+          ? resolvedErr.stack || resolvedErr.message
+          : resolvedErr && typeof resolvedErr === 'object' && 'message' in resolvedErr
+            ? String(
+                (resolvedErr as { stack?: unknown; message?: unknown }).stack ??
+                  (resolvedErr as { message?: unknown }).message
+              )
+            : resolvedErr !== undefined && resolvedErr !== null
+              ? String(resolvedErr)
+              : null
+
       for (const [index, win] of (client.app?.windows() ?? []).entries()) {
-        const shotPath = test.info().outputPath(`${prefix}-${label}-${index}.png`)
+        const shotPath = info.outputPath(`${prefix}-${label}-${index}.png`)
         await win
           .screenshot({ path: shotPath, timeout: 5000 })
-          .then(() =>
-            test.info().attach(`${prefix}-${label}-${index}.png`, {
+          .then(async () => {
+            await info.attach(`${prefix}-${label}-${index}.png`, {
               path: shotPath,
               contentType: 'image/png'
             })
-          )
+            if (archiveDir !== info.outputDir) {
+              await cp(shotPath, join(archiveDir, `${prefix}-${label}-${index}.png`)).catch(
+                () => undefined
+              )
+            }
+          })
           .catch(() => undefined)
       }
       if (existsSync(join(dataDir, 'logs'))) {
-        await cp(join(dataDir, 'logs'), test.info().outputPath(`logs-${label}`), {
+        await cp(join(dataDir, 'logs'), info.outputPath(`logs-${label}`), {
           recursive: true
         }).catch(() => undefined)
+        if (archiveDir !== info.outputDir) {
+          await cp(join(dataDir, 'logs'), join(archiveDir, `logs-${label}`), {
+            recursive: true
+          }).catch(() => undefined)
+        }
       }
       if (existsSync(consoleLogPath)) {
         const raw = await readFile(consoleLogPath, 'utf8').catch(() => '')
-        await writeFile(
-          test.info().outputPath(`console-${label}.log`),
-          redactText(raw),
-          'utf8'
-        ).catch(() => undefined)
+        const redacted = redactText(raw)
+        await writeFile(info.outputPath(`console-${label}.log`), redacted, 'utf8').catch(
+          () => undefined
+        )
+        if (archiveDir !== info.outputDir) {
+          await writeFile(join(archiveDir, `console-${label}.log`), redacted, 'utf8').catch(
+            () => undefined
+          )
+        }
       }
       if (ctx.server.dataDir && existsSync(join(ctx.server.dataDir, 'logs'))) {
-        await cp(
-          join(ctx.server.dataDir, 'logs'),
-          test.info().outputPath(`remote-daemon-logs-${label}`),
-          {
-            recursive: true
-          }
-        ).catch(() => undefined)
+        await cp(join(ctx.server.dataDir, 'logs'), info.outputPath(`remote-daemon-logs-${label}`), {
+          recursive: true
+        }).catch(() => undefined)
+        if (archiveDir !== info.outputDir) {
+          await cp(
+            join(ctx.server.dataDir, 'logs'),
+            join(archiveDir, `remote-daemon-logs-${label}`),
+            {
+              recursive: true
+            }
+          ).catch(() => undefined)
+        }
       }
-      const roundSeed = resolveRoundSeed()
-      const caseName = test.info().title
+      let acpRaw: Record<string, unknown>[] = []
+      if (ctx.acpEventLogPath && existsSync(ctx.acpEventLogPath)) {
+        const raw = await readFile(ctx.acpEventLogPath, 'utf8').catch(() => '')
+        if (archiveDir !== info.outputDir) {
+          await writeFile(join(archiveDir, 'acp-events.jsonl'), redactText(raw), 'utf8').catch(
+            () => undefined
+          )
+        }
+        acpRaw = raw
+          .split('\n')
+          .filter(Boolean)
+          .flatMap((line) => {
+            try {
+              return [JSON.parse(line) as Record<string, unknown>]
+            } catch {
+              return []
+            }
+          })
+      }
+      const git = readGitInfo(repoRoot)
+      const rerunCommand = formatRerunCommand({
+        seed: roundSeed,
+        backend: 'mock',
+        spec: 'main-desktop-cloud-multi.spec.ts',
+        grep: caseName,
+        appServerBin,
+        rustCliBin,
+        scriptedAcpBin,
+        electronDir,
+        commit: git.commit
+      })
       const envInfo = collectEnvironmentInfo({
         roundSeed,
         caseSeed: deriveCaseSeed(roundSeed, caseName),
         caseName,
         label,
-        git: readGitInfo(repoRoot)
+        git,
+        rerunCommand
       })
       await writeFile(
-        test.info().outputPath(`environment-${label}.json`),
+        info.outputPath(`environment-${label}.json`),
         `${JSON.stringify(envInfo, null, 2)}\n`,
+        'utf8'
+      ).catch(() => undefined)
+      const readLines = async (dir: string) => {
+        if (!existsSync(dir)) return []
+        const files = (await readdir(dir)).filter((n) => /^daemon-.*\.jsonl$/.test(n)).sort()
+        const contents = await Promise.all(
+          files.map((n) => readFile(join(dir, n), 'utf8').catch(() => ''))
+        )
+        return contents.join('\n').split('\n').filter(Boolean)
+      }
+      const daemonLines = await readLines(join(dataDir, 'logs'))
+      const remoteDaemonLines = ctx.server.dataDir
+        ? await readLines(join(ctx.server.dataDir, 'logs'))
+        : []
+      const { events, diagnosis } = buildMergedTimeline({
+        daemonLines,
+        remoteDaemonLines,
+        acpEvents: acpRaw,
+        failureError
+      })
+      await writeFile(join(archiveDir, 'repro.txt'), `${rerunCommand}\n`, 'utf8').catch(
+        () => undefined
+      )
+      await writeFile(
+        join(archiveDir, 'environment.json'),
+        `${JSON.stringify(envInfo, null, 2)}\n`,
+        'utf8'
+      ).catch(() => undefined)
+      await writeFile(
+        join(archiveDir, 'timeline.jsonl'),
+        `${events.map((e) => JSON.stringify(redactValue(e))).join('\n')}${events.length ? '\n' : ''}`,
+        'utf8'
+      ).catch(() => undefined)
+      await writeFile(
+        join(archiveDir, 'diagnosis.json'),
+        `${JSON.stringify(redactValue(diagnosis), null, 2)}\n`,
+        'utf8'
+      ).catch(() => undefined)
+      await writeFile(
+        join(archiveDir, 'diagnosis.md'),
+        redactText(renderDiagnosisMarkdown(diagnosis, rerunCommand)),
         'utf8'
       ).catch(() => undefined)
     },
@@ -719,7 +839,7 @@ for (const format of ['roost', 'loro'] as const) {
       expect(d.reactErrors).toEqual([])
     } catch (error) {
       failed = true
-      await d.saveFailureArtifacts(`failure-multi-window-${format}`)
+      await d.saveFailureArtifacts(`failure-multi-window-${format}`, error)
       throw error
     } finally {
       await d.dispose(failed)
@@ -914,7 +1034,7 @@ test('workspace switch & sign-out/sign-in: no data leak, releases old views, res
     expect(d.reactErrors).toEqual([])
   } catch (error) {
     failed = true
-    await d.saveFailureArtifacts('failure-workspace-switch-relogin')
+    await d.saveFailureArtifacts('failure-workspace-switch-relogin', error)
     throw error
   } finally {
     await d.dispose(failed)
@@ -1202,8 +1322,8 @@ for (const format of ['roost', 'loro'] as const) {
       expect(b.reactErrors).toEqual([])
     } catch (error) {
       failed = true
-      await a.saveFailureArtifacts(`failure-two-desktops-${format}`)
-      await b.saveFailureArtifacts(`failure-two-desktops-${format}`)
+      await a.saveFailureArtifacts(`failure-two-desktops-${format}`, error)
+      await b.saveFailureArtifacts(`failure-two-desktops-${format}`, error)
       if (existsSync(ctx.acpEventLogPath)) {
         await cp(
           ctx.acpEventLogPath,
@@ -1498,7 +1618,7 @@ for (const format of ['roost', 'loro'] as const) {
       expect(d.reactErrors).toEqual([])
     } catch (error) {
       failed = true
-      await d.saveFailureArtifacts(`failure-remote-daemon-${format}`)
+      await d.saveFailureArtifacts(`failure-remote-daemon-${format}`, error)
       if (existsSync(join(ctx.server.dataDir, 'logs'))) {
         await cp(
           join(ctx.server.dataDir, 'logs'),

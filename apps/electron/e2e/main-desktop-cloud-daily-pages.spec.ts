@@ -1292,7 +1292,7 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
         if (await rightToggle.isVisible().catch(() => false)) {
           await rightToggle.click()
         } else {
-          await page!.keyboard.press('Control+Alt+b')
+          await page!.keyboard.press('ControlOrMeta+Alt+b')
         }
         await page!.waitForTimeout(1200)
       }
@@ -1321,7 +1321,7 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
             .isVisible()
             .catch(() => false))
         ) {
-          await page!.keyboard.press('Control+Alt+b')
+          await page!.keyboard.press('ControlOrMeta+Alt+b')
           await page!.waitForTimeout(800)
         }
       }
