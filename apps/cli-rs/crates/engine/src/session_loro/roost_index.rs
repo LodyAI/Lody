@@ -798,6 +798,7 @@ pub(super) fn ensure_roost_index_caught_up(
         .next()
         .flatten();
         let Some((mut meta, mut expected_meta_bytes)) = decode_index_meta(raw_meta_opt) else {
+            roost_repair::set_projection_reason("catchup_no_meta");
             return Ok(IndexCatchupOutcome::UseFullProjection);
         };
         let reply_meta = read_reply_meta(hub, workspace_id, room)?;
@@ -824,6 +825,7 @@ pub(super) fn ensure_roost_index_caught_up(
                     if roost_repair::read_room_event_cursor(hub, workspace_id, room)?
                         .is_some_and(|stream_cursor| meta.event_cursor > stream_cursor)
                     {
+                        roost_repair::set_projection_reason("catchup_cursor_ahead");
                         return Ok(IndexCatchupOutcome::UseFullProjection);
                     }
                     return Err(err);
@@ -861,6 +863,7 @@ pub(super) fn ensure_roost_index_caught_up(
 
             if !events_page_contiguous(events, meta.event_cursor, next_cursor, has_more, page_limit)
             {
+                roost_repair::set_projection_reason("catchup_events_not_contiguous");
                 return Ok(IndexCatchupOutcome::UseFullProjection);
             }
             if events.is_empty() {
@@ -1309,6 +1312,7 @@ pub(super) fn ensure_roost_index_caught_up(
                     page_limit = (events.len() / 2).max(1);
                     continue;
                 }
+                roost_repair::set_projection_reason("catchup_atomic_changes_overflow");
                 return Ok(IndexCatchupOutcome::UseFullProjection);
             }
 
@@ -1362,7 +1366,7 @@ pub(super) enum IndexedRpcTurnLookup {
 /// `entry_id` has `finished == true` or numeric `endedAt`, else `Found`/`Missing`
 /// for `entry_id`, falling back to full scan when `lody_rs_reply_v1` is absent or
 /// behind `meta.event_cursor` or any edge case leaves exactness uncertain.
-pub(in crate::session_loro) enum RoostPendingDelta {
+pub(crate) enum RoostPendingDelta {
     Unchanged,
     Applied {
         next_cursor: u64,
@@ -1383,6 +1387,10 @@ pub(super) fn read_pending_delta(
     max_events: usize,
     existing_candidates: &std::collections::BTreeSet<String>,
 ) -> PortResult<RoostPendingDelta> {
+    let log_delta_full = |reason: &'static str| {
+        lody_telemetry::tracing::debug!(room_id = %room.id, reason, "Roost pending delta fallback");
+        RoostPendingDelta::NeedFullScan
+    };
     let page_limit = max_events.max(1);
     let Some(ev_val) = roost_read_query(
         hub,
@@ -1397,14 +1405,14 @@ pub(super) fn read_pending_delta(
         return Ok(RoostPendingDelta::Unchanged);
     };
     let Some(events) = ev_val.get("events").and_then(Value::as_array) else {
-        return Ok(RoostPendingDelta::NeedFullScan);
+        return Ok(log_delta_full("delta_missing_events"));
     };
     let Some(next_cursor) = ev_val
         .get("next_cursor")
         .and_then(Value::as_str)
         .and_then(|s| s.parse::<u64>().ok())
     else {
-        return Ok(RoostPendingDelta::NeedFullScan);
+        return Ok(log_delta_full("delta_missing_next_cursor"));
     };
     let has_more = ev_val
         .get("has_more")
@@ -1412,7 +1420,7 @@ pub(super) fn read_pending_delta(
         .unwrap_or(false);
     if has_more || !events_page_contiguous(events, after_cursor, next_cursor, has_more, page_limit)
     {
-        return Ok(RoostPendingDelta::NeedFullScan);
+        return Ok(log_delta_full("delta_has_more_or_non_contiguous"));
     }
     if events.is_empty() {
         return Ok(RoostPendingDelta::Unchanged);
@@ -1439,7 +1447,7 @@ pub(super) fn read_pending_delta(
     let mut raw_turns = Vec::with_capacity(unique_turn_ids.len());
     read_raw_turn_batch(hub, workspace_id, room, &unique_turn_ids, &mut raw_turns)?;
     if raw_turns.len() != unique_turn_ids.len() {
-        return Ok(RoostPendingDelta::NeedFullScan);
+        return Ok(log_delta_full("delta_raw_turn_missing"));
     }
 
     let mut touched_user_biz_ids: Vec<String> = Vec::new();
@@ -1455,8 +1463,11 @@ pub(super) fn read_pending_delta(
 
     for turn in raw_turns {
         match parse_lody_envelope(&turn) {
-            Ok(Some(ParsedEnvelope::Supersession { .. })) | Err(_) => {
-                return Ok(RoostPendingDelta::NeedFullScan);
+            Ok(Some(ParsedEnvelope::Supersession { .. })) => {
+                return Ok(log_delta_full("delta_envelope_supersession"));
+            }
+            Err(_) => {
+                return Ok(log_delta_full("delta_envelope_parse_err"));
             }
             Ok(Some(ParsedEnvelope::PermissionResponse { .. })) => {}
             Ok(Some(ParsedEnvelope::Message {
@@ -1479,7 +1490,7 @@ pub(super) fn read_pending_delta(
                         );
                     }
                 }
-                Ok(None) | Err(_) => return Ok(RoostPendingDelta::NeedFullScan),
+                Ok(None) | Err(_) => return Ok(log_delta_full("delta_non_envelope_unclassified")),
             },
         }
     }
@@ -1489,7 +1500,7 @@ pub(super) fn read_pending_delta(
         let mut primaries = Vec::with_capacity(primary_list.len());
         read_raw_turn_batch(hub, workspace_id, room, &primary_list, &mut primaries)?;
         if primaries.len() != primary_list.len() {
-            return Ok(RoostPendingDelta::NeedFullScan);
+            return Ok(log_delta_full("delta_state_primary_missing"));
         }
         for primary in primaries {
             match parse_lody_envelope(&primary) {
@@ -1509,9 +1520,11 @@ pub(super) fn read_pending_delta(
                             );
                         }
                     }
-                    Ok(None) | Err(_) => return Ok(RoostPendingDelta::NeedFullScan),
+                    Ok(None) | Err(_) => {
+                        return Ok(log_delta_full("delta_state_primary_non_env_unclassified"));
+                    }
                 },
-                _ => return Ok(RoostPendingDelta::NeedFullScan),
+                _ => return Ok(log_delta_full("delta_state_primary_unclassified")),
             }
         }
     }
@@ -1528,7 +1541,41 @@ pub(super) fn read_rpc_turn_lookup_indexed(
     room: &RoomKey,
     entry_id: &str,
 ) -> PortResult<IndexedRpcTurnLookup> {
+    read_reply_lookup_indexed(hub, workspace_id, room, entry_id, false)
+}
+
+/// Returns `Some(true)` if `lody_rs_reply_v1` (in sync with `lody_rs_meta_v1`) proves
+/// a non-superseded assistant entry referencing `user_turn_id` has numeric `endedAt`,
+/// `Some(false)` if it proves none exists, or `None` when uncertain/unavailable.
+pub(super) fn read_completed_assistant_ended_at_indexed(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    user_turn_id: &str,
+) -> PortResult<Option<bool>> {
+    if user_turn_id.is_empty() || user_turn_id.trim() != user_turn_id {
+        return Ok(None);
+    }
+    match read_reply_lookup_indexed(hub, workspace_id, room, user_turn_id, true)? {
+        IndexedRpcTurnLookup::Completed => Ok(Some(true)),
+        IndexedRpcTurnLookup::Missing => Ok(Some(false)),
+        IndexedRpcTurnLookup::Found(_) | IndexedRpcTurnLookup::Fallback => Ok(None),
+    }
+}
+
+fn read_reply_lookup_indexed(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    entry_id: &str,
+    require_ended_at_number: bool,
+) -> PortResult<IndexedRpcTurnLookup> {
     let uid_key = sha256_bytes(entry_id.as_bytes());
+    let log_rpc_fallback = |reason: &'static str| {
+        roost_repair::set_projection_reason(reason);
+        lody_telemetry::tracing::debug!(room_id = %room.id, reason, "Roost rpc turn lookup fallback");
+        IndexedRpcTurnLookup::Fallback
+    };
     let mut inline_backfill_attempted = false;
     let mut attempts = 0usize;
     while attempts < MAX_POINT_READ_RETRIES {
@@ -1537,7 +1584,7 @@ pub(super) fn read_rpc_turn_lookup_indexed(
             expected_meta_bytes,
         } = ensure_roost_index_caught_up(hub, workspace_id, room)?
         else {
-            return Ok(IndexedRpcTurnLookup::Fallback);
+            return Ok(log_rpc_fallback("rpc_catchup_full_projection"));
         };
         let reply_meta = read_reply_meta(hub, workspace_id, room)?;
         let reply_in_sync = match reply_meta.as_ref() {
@@ -1566,7 +1613,14 @@ pub(super) fn read_rpc_turn_lookup_indexed(
             if meta.event_cursor > 0 {
                 spawn_reply_index_backfill(hub, workspace_id, room);
             }
-            return Ok(IndexedRpcTurnLookup::Fallback);
+            let reason = if reply_cursor > meta.event_cursor {
+                "rpc_reply_meta_ahead"
+            } else if inline_backfill_attempted {
+                "rpc_reply_inline_backfill_incomplete"
+            } else {
+                "rpc_reply_meta_lag_large"
+            };
+            return Ok(log_rpc_fallback(reason));
         }
         attempts += 1;
         let reply_bytes = index_read_batch(
@@ -1580,7 +1634,7 @@ pub(super) fn read_rpc_turn_lookup_indexed(
         .flatten();
         if let Some(bytes) = reply_bytes {
             let Ok(reply_tids) = decode_index_json::<Vec<String>>(&bytes, IDX_REPLY_TABLE) else {
-                return Ok(IndexedRpcTurnLookup::Fallback);
+                return Ok(log_rpc_fallback("rpc_reply_decode_err"));
             };
             let mut turn_map = HashMap::new();
             let tid_set: HashSet<String> = reply_tids.iter().cloned().collect();
@@ -1603,12 +1657,17 @@ pub(super) fn read_rpc_turn_lookup_indexed(
                 let Ok(Some(projected)) =
                     project_indexed_turns(hub, workspace_id, room, asst_tid, states, Vec::new())
                 else {
-                    return Ok(IndexedRpcTurnLookup::Fallback);
+                    return Ok(log_rpc_fallback("rpc_reply_project_err"));
+                };
+                let is_completed = if require_ended_at_number {
+                    projected.entry["endedAt"].is_number()
+                } else {
+                    projected.entry["finished"].as_bool() == Some(true)
+                        || projected.entry["endedAt"].is_number()
                 };
                 if projected.entry["role"] == "assistant"
                     && projected.entry["userTurnId"].as_str() == Some(entry_id)
-                    && (projected.entry["finished"].as_bool() == Some(true)
-                        || projected.entry["endedAt"].is_number())
+                    && is_completed
                 {
                     if index_cursor_unchanged(
                         hub,
@@ -1631,6 +1690,9 @@ pub(super) fn read_rpc_turn_lookup_indexed(
             expected_meta_bytes.as_deref(),
         )? {
             continue;
+        }
+        if require_ended_at_number {
+            return Ok(IndexedRpcTurnLookup::Missing);
         }
         return Ok(
             match read_raw_entry_indexed(hub, workspace_id, room, entry_id)? {
@@ -1704,13 +1766,18 @@ pub(super) fn read_raw_entry_indexed(
     entry_id: &str,
 ) -> PortResult<IndexedRawEntry> {
     let biz_key = sha256_bytes(entry_id.as_bytes());
+    let fallback_raw = |reason: &'static str| {
+        roost_repair::set_projection_reason(reason);
+        lody_telemetry::tracing::debug!(room_id = %room.id, reason, "Roost index fallback");
+        IndexedRawEntry::Fallback
+    };
     for _attempt in 0..MAX_POINT_READ_RETRIES {
         let IndexCatchupOutcome::Ready {
             meta,
             expected_meta_bytes,
         } = ensure_roost_index_caught_up(hub, workspace_id, room)?
         else {
-            return Ok(IndexedRawEntry::Fallback);
+            return Ok(fallback_raw("raw_catchup_full_projection"));
         };
         let values = index_read_batch(
             hub,
@@ -1734,23 +1801,23 @@ pub(super) fn read_raw_entry_indexed(
             continue;
         };
         let Ok(biz) = decode_index_json::<RsBizIndex>(biz_bytes, IDX_BIZ_TABLE) else {
-            return Ok(IndexedRawEntry::Fallback);
+            return Ok(fallback_raw("raw_biz_decode_err"));
         };
         if !biz.superseded_turn_ids.is_empty() {
-            return Ok(IndexedRawEntry::Fallback);
+            return Ok(fallback_raw("raw_biz_superseded"));
         }
         let [primary_id] = biz.primary_turn_ids.as_slice() else {
-            return Ok(IndexedRawEntry::Fallback);
+            return Ok(fallback_raw("raw_biz_primary_count_not_one"));
         };
         let perm_turn_ids: Vec<String> = match values.get(1).and_then(|v| v.as_ref()) {
             Some(bytes) => match decode_index_json::<Vec<String>>(bytes, IDX_PERM_TABLE) {
                 Ok(ids) => ids,
-                Err(_) => return Ok(IndexedRawEntry::Fallback),
+                Err(_) => return Ok(fallback_raw("raw_perm_decode_err")),
             },
             None => Vec::new(),
         };
         if perm_turn_ids.len() > 1 {
-            return Ok(IndexedRawEntry::Fallback);
+            return Ok(fallback_raw("raw_perm_count_gt_one"));
         }
         let state_turn_ids: Vec<String> = match index_read_batch(
             hub,
@@ -1764,12 +1831,12 @@ pub(super) fn read_raw_entry_indexed(
         {
             Some(bytes) => match decode_index_json::<Vec<String>>(&bytes, IDX_STATE_TABLE) {
                 Ok(ids) => ids,
-                Err(_) => return Ok(IndexedRawEntry::Fallback),
+                Err(_) => return Ok(fallback_raw("raw_state_decode_err")),
             },
             None => Vec::new(),
         };
         if state_turn_ids.len() > 1 {
-            return Ok(IndexedRawEntry::Fallback);
+            return Ok(fallback_raw("raw_state_count_gt_one"));
         }
         let Ok(found) = project_indexed_turns(
             hub,
@@ -1779,7 +1846,7 @@ pub(super) fn read_raw_entry_indexed(
             state_turn_ids,
             perm_turn_ids,
         ) else {
-            return Ok(IndexedRawEntry::Fallback);
+            return Ok(fallback_raw("raw_project_err"));
         };
         if !index_cursor_unchanged(
             hub,
@@ -1803,17 +1870,17 @@ pub(super) fn read_raw_entry_indexed(
                         .and_then(Value::as_str)
                         .is_some_and(|raw_id| raw_id.trim() != entry_id) =>
             {
-                Ok(IndexedRawEntry::Fallback)
+                Ok(fallback_raw("raw_envelope_id_mismatch"))
             }
             Some(projected)
                 if projected.entry.get("id").and_then(Value::as_str) == Some(entry_id) =>
             {
                 Ok(IndexedRawEntry::Found(projected.entry))
             }
-            _ => Ok(IndexedRawEntry::Fallback),
+            _ => Ok(fallback_raw("raw_entry_id_mismatch")),
         };
     }
-    Ok(IndexedRawEntry::Fallback)
+    Ok(fallback_raw("raw_retries_exhausted"))
 }
 
 pub(super) fn lookup_projected_by_business(

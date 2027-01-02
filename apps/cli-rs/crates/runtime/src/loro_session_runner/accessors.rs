@@ -672,10 +672,26 @@ impl LoroSessionRunner {
                             .is_some_and(|id| id == tid)
                 })
             };
-            let raw_entry = dp
-                .read_history_entries(&ws, &sid, is_roost)
-                .ok()
-                .and_then(find_in);
+            let raw_entry = if is_roost {
+                match dp.roost_read_raw_entry(&ws, &sid, &tid) {
+                    Ok(Some(entry))
+                        if entry.get("role").and_then(serde_json::Value::as_str)
+                            == Some("user") =>
+                    {
+                        Some(entry)
+                    }
+                    Ok(None) => None,
+                    // Mixed user/non-user duplicate ID or read error: keep exact reverse-scan semantics.
+                    Ok(Some(_)) | Err(_) => dp
+                        .read_history_entries(&ws, &sid, true)
+                        .ok()
+                        .and_then(find_in),
+                }
+            } else {
+                dp.read_history_entries(&ws, &sid, false)
+                    .ok()
+                    .and_then(find_in)
+            };
             let meta_fields = dp.read_session_meta_fields_map(&ws, &sid).ok().flatten();
             (raw_entry, meta_fields)
         })

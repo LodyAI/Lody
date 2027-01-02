@@ -580,6 +580,11 @@ impl SessionUsageCoordinator {
         };
         let cli_type = resolve_cli_type(&meta)?;
         let user_id = if is_roost {
+            lody_telemetry::tracing::debug!(
+                session_id,
+                caller = "session_usage",
+                "roost_read_raw_entries caller"
+            );
             data_plane
                 .roost_read_raw_entries(workspace_id, session_id)
                 .ok()

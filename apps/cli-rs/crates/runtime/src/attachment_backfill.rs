@@ -734,6 +734,11 @@ fn read_history_entries(
     is_roost: bool,
 ) -> PortResult<Vec<Value>> {
     if is_roost {
+        lody_telemetry::tracing::debug!(
+            caller = "attachment_backfill",
+            session_id,
+            "roost_read_raw_entries caller"
+        );
         ctx.data_plane
             .roost_read_raw_entries(&ctx.workspace_id, session_id)
     } else {
