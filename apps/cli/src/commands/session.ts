@@ -7223,6 +7223,20 @@ export async function cancelSessionTurn(args: {
     error instanceof MachineOfflineError ||
     (error instanceof LocalDaemonAvailabilityError && error.code === 'DAEMON_NOT_RUNNING');
 
+  const confirmAlreadyStoppedFromSyncedHistory = async (originalError: unknown) => {
+    // Already-stopped cancellation stays idempotent even when the daemon is offline.
+    // Only trust synced session history here; never mistake an unsynced empty cache for stopped.
+    let syncedTurnId: string | undefined;
+    try {
+      syncedTurnId = await resolveTurnIdFromSessionDoc();
+    } catch {
+      throw originalError;
+    }
+    const stopped = alreadyStoppedIfMismatched(syncedTurnId);
+    if (stopped) return stopped;
+    throw originalError;
+  };
+
   const ensureOnlineOrAlreadyStopped = async () => {
     try {
       await ensureTargetMachineNotOffline({
@@ -7234,27 +7248,30 @@ export async function cancelSessionTurn(args: {
       return undefined;
     } catch (error) {
       if (isTargetDaemonOfflineError(error)) {
-        // Already-stopped cancellation stays idempotent even when the daemon is offline.
-        // Only trust synced session history here; never mistake an unsynced empty cache for stopped.
-        let syncedTurnId: string | undefined;
-        try {
-          syncedTurnId = await resolveTurnIdFromSessionDoc();
-        } catch {
-          throw error;
-        }
-        const stopped = alreadyStoppedIfMismatched(syncedTurnId);
-        if (stopped) return stopped;
+        return await confirmAlreadyStoppedFromSyncedHistory(error);
       }
       throw error;
     }
   };
 
+  const isLiveStatusUnansweredOrTimeout = (live: SessionLiveStatusResponse | null): boolean =>
+    !live ||
+    (!live.success &&
+      (live.error === 'e2ee_query_failed: Encrypted machine request timed out.' ||
+        live.error.startsWith('timeout:')));
+
   const resolveTurnIdFromLiveResponse = async (live: SessionLiveStatusResponse | null) => {
-    if (!live) {
-      throw new Error(`Machine ${session.machineId} did not answer the live-status request.`);
-    }
-    if (!live.success) {
-      throw new Error(live.error ?? `Failed to inspect live status for ${sessionId}.`);
+    if (!live || !live.success) {
+      const failure = new Error(
+        live?.error ?? `Machine ${session.machineId} did not answer the live-status request.`
+      );
+      if (isLiveStatusUnansweredOrTimeout(live)) {
+        return {
+          kind: 'stopped' as const,
+          result: await confirmAlreadyStoppedFromSyncedHistory(failure),
+        };
+      }
+      throw failure;
     }
     if (live.activeTurnId) {
       const stopped = alreadyStoppedIfMismatched(live.activeTurnId);

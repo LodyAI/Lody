@@ -759,27 +759,17 @@ describe('Code Collab v3 RPC transport contracts', () => {
 
   it('negotiates optional activeTurnId on session/live-status without weakening strict schemas', () => {
     expect(CURRENT_MACHINE_PROTOCOL_CAPABILITIES.sessionLiveActiveTurn).toBe(1);
-    const reqBase = {
-      machineId: 'machine-1',
-      workspaceId: 'workspace-1',
-      method: 'session/live-status' as const,
-    };
-    expect(
+    const parseReq = (params: Record<string, unknown>) =>
       safeParseLocalMachineRpcRequest(
         JSON.stringify({
-          ...reqBase,
-          params: { sessionId: 'session-1', includeActiveTurnId: true },
+          machineId: 'machine-1',
+          workspaceId: 'workspace-1',
+          method: 'session/live-status',
+          params,
         })
-      ).success
-    ).toBe(true);
-    expect(
-      safeParseLocalMachineRpcRequest(
-        JSON.stringify({
-          ...reqBase,
-          params: { sessionId: 'session-1', includeActiveTurnId: false },
-        })
-      ).success
-    ).toBe(false);
+      ).success;
+    expect(parseReq({ sessionId: 'session-1', includeActiveTurnId: true })).toBe(true);
+    expect(parseReq({ sessionId: 'session-1', includeActiveTurnId: false })).toBe(false);
 
     const resBase = {
       type: 'session/live-status_response' as const,
