@@ -10,6 +10,10 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Effect } from 'effect';
 import { LoroRepo } from 'loro-repo';
+import { LoroDoc } from 'loro-crdt';
+import { createHistoryWriter } from '@lody/shared/history-writer';
+import { createCliSqliteRepoStore } from '@/lib/loro/sqlite-repo-store';
+import { SESSION_LIST_REFRESH_LIMIT } from '@/session/session-execution';
 import { makePromiseRepoNetwork } from '@/lib/loro/promise-repo-network.test-support';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -72,8 +76,9 @@ import {
   runWithSessionCommandEnvironment,
   type DaemonWorkspace,
   type DaemonWorkspaceAccess,
+  type SessionCommandHost,
 } from '@/lib/session-command-environment';
-import type { Logger } from '@/utils/logger';
+import { createLogger, type Logger } from '@/utils/logger';
 import {
   MEMORY_DELETE_TOOL_NAME,
   MEMORY_LIST_TOOL_NAME,
@@ -85,19 +90,6 @@ import {
 import { MemoryRepoService } from '@/memory';
 import { executeDaemonSessionTool } from './daemon-session-tools';
 import { buildLodyMcpServer, runWithMcpSessionContext } from './lody-mcp-server';
-
-const createSilentLogger = (): Logger => ({
-  info: () => {},
-  warn: () => {},
-  error: () => {},
-  success: () => {},
-  debug: () => {},
-  trace: () => {},
-  setLevel: () => {},
-  setDebug: () => {},
-  child: () => createSilentLogger(),
-  close: async () => {},
-});
 
 function testSignal() {
   let resolve: () => void = () => {};
@@ -114,6 +106,7 @@ const ownerUserId = 'synthetic-owner';
 describe('daemon-hosted Session tools in the cloud composition', () => {
   let tempDir: string;
   let originalEnv: NodeJS.ProcessEnv;
+  let logger: Logger;
   let presenceApplication: ReturnType<typeof bindTestPresenceApplication>;
   let manager: LoroDocumentManager;
   let sessionId: SessionId;
@@ -121,7 +114,8 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
 
   beforeEach(async () => {
     vi.spyOn(cloudCliPort, 'canReadSessionForCliRequester').mockResolvedValue(true);
-    presenceApplication = bindTestPresenceApplication(createSilentLogger());
+    logger = createLogger({ level: 'silent' });
+    presenceApplication = bindTestPresenceApplication(logger);
     originalEnv = { ...process.env };
     process.env.LODY_PLATFORM = 'cloud';
     process.env.LODY_AUTH_URL = 'https://daemon-fixture.convex.cloud';
@@ -129,7 +123,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     loadEnv();
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-daemon-tools-'));
     process.env.LODY_DATA_DIR = path.join(tempDir, '.lody');
-    manager = await LoroDocumentManager.create(workspaceId, ownerUserId, createSilentLogger(), {
+    manager = await LoroDocumentManager.create(workspaceId, ownerUserId, logger, {
       keepWorkspaceCatalogJoined: true,
     });
     await manager.registerMachine(machineId, {
@@ -161,6 +155,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     vi.useRealTimers();
     await manager.cleanUp({ fast: true });
     await presenceApplication.closeLegacy();
+    await logger.close();
     process.env = originalEnv;
     loadEnv();
     await fs.rm(tempDir, { recursive: true, force: true });
@@ -197,7 +192,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     });
   }
 
-  function createEnvironment() {
+  function createEnvironment(overrides: Partial<SessionCommandHost> = {}) {
     return createLocalSessionCommandEnvironment({
       manager,
       workspaceId,
@@ -224,6 +219,10 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
           throw new Error('No cancellation');
         },
         dispatchSession: async () => {},
+        withdrawQueuedInput: async () => {
+          throw new Error('Unexpected withdrawal');
+        },
+        ...overrides,
       },
     });
   }
@@ -338,7 +337,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       workspaceId,
       sessionId,
       selectedIds: [id],
-      logger: createSilentLogger(),
+      logger,
     });
     expect(select(undefined)).toMatchObject({
       servers: [{ name: 'Synthetic MCP', command: 'synthetic-command' }],
@@ -378,7 +377,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       await persistRemoteCatalogReceipt();
       await manager.repo.flush();
       await manager.cleanUp({ fast: true });
-      manager = await LoroDocumentManager.create(workspaceId, ownerUserId, createSilentLogger(), {
+      manager = await LoroDocumentManager.create(workspaceId, ownerUserId, logger, {
         keepWorkspaceCatalogJoined: true,
         streamsTokens: {} as never,
       });
@@ -473,7 +472,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       const agentConfigId = await manager.createAgentConfig('custom', 'claude', machineId, 'Agent');
       await manager.repo.flush();
       await manager.cleanUp({ fast: true });
-      manager = await LoroDocumentManager.create(workspaceId, ownerUserId, createSilentLogger(), {
+      manager = await LoroDocumentManager.create(workspaceId, ownerUserId, logger, {
         keepWorkspaceCatalogJoined: true,
         streamsTokens: {} as never,
       });
@@ -809,9 +808,23 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
 
   it('lists and reads session status from the daemon replica without starting Streams sync', async () => {
     stubCreateOptionsReaders();
-    vi.spyOn(commandRuntime, 'withMachineRpcClient').mockRejectedValue(
-      new Error('Live status unavailable')
-    );
+    const rpc = vi
+      .spyOn(commandRuntime, 'withMachineRpcClient')
+      .mockRejectedValue(new Error('No loopback'));
+    const details: boolean[] = [];
+    daemon.host = createEnvironment({
+      readLiveStatus: async (id, includeActivity) => {
+        details.push(includeActivity);
+        return {
+          type: 'session/live-status_response',
+          success: true,
+          machineId,
+          sessionId: id,
+          state: 'running',
+          observedAtMs: Date.now(),
+        };
+      },
+    }).host;
     const { metaSync, flockSync } = rejectStreamsSync();
 
     const listed = await runWithDaemonWorkspace(daemon, () =>
@@ -823,9 +836,11 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
 
     expect(metaSync).not.toHaveBeenCalled();
     expect(flockSync).not.toHaveBeenCalled();
+    expect(rpc).not.toHaveBeenCalled();
+    expect(details).toEqual([false, true]);
     expect(listed.isError, JSON.stringify(listed)).not.toBe(true);
     expect(JSON.parse(listed.content[0]?.text ?? '{}')).toMatchObject({
-      items: [expect.objectContaining({ id: sessionId })],
+      items: [expect.objectContaining({ id: sessionId, executionState: 'busy' })],
     });
     expect(status.isError, JSON.stringify(status)).not.toBe(true);
     expect(JSON.parse(status.content[0]?.text ?? '{}')).toMatchObject({
@@ -1174,40 +1189,179 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     return remoteSessionId;
   }
 
-  /** A joined Streams room whose first sync completes only when the test says so. */
-  function stubRemoteRoom(remoteSessionId: SessionId) {
-    const remoteRoomId = getSessionRoomId(remoteSessionId);
-    const joinDocRoom = manager.repo.joinDocRoom.bind(manager.repo);
-    const rooms: Array<{ released: boolean; firstSync: ReturnType<typeof testSignal> }> = [];
-    vi.spyOn(manager.repo, 'joinDocRoom').mockImplementation(async (roomId, ...rest) => {
-      if (roomId !== remoteRoomId) return await joinDocRoom(roomId, ...rest);
-      const tracked = { released: false, firstSync: testSignal() };
-      rooms.push(tracked);
-      const binding = {
-        status: 'joined' as const,
-        firstSyncedWithRemote: tracked.firstSync.promise,
-        onStatusChange: () => () => {},
-        waitUntilSynced: async () => {},
-      };
+  /** Gate only the transport. Promise Repo still owns real room leases and documents. */
+  async function holdRemoteRooms(...ids: SessionId[]) {
+    const remote = new Set(ids.map(getSessionRoomId));
+    const transport = makePromiseRepoNetwork().transport();
+    const join = transport.joinDocRoom;
+    const rooms: Array<{
+      id: string;
+      released: boolean;
+      firstSync: ReturnType<typeof testSignal>;
+    }> = [];
+    transport.joinDocRoom = (id, ...args) => {
+      const sub = join(id, ...args);
+      if (!remote.has(id)) return sub;
+      const room = { id, released: false, firstSync: testSignal() };
+      rooms.push(room);
       return {
-        subscription: () => binding,
-        unsubscribe: () => {
-          tracked.released = true;
+        ...sub,
+        firstSyncedWithRemote: room.firstSync.promise,
+        unsubscribe() {
+          room.released = true;
+          sub.unsubscribe();
         },
-      } as unknown as Awaited<ReturnType<typeof joinDocRoom>>;
-    });
+      };
+    };
+    await manager.repo.addTransport('streams', transport);
     return rooms;
   }
 
   const callTool = (name: string, args: Record<string, unknown>) =>
     runWithDaemonWorkspace(daemon, () => executeDaemonSessionTool(context(), name, args));
 
+  it('resumes each page exactly once when activity timestamps round to the same millisecond', async () => {
+    stubCreateOptionsReaders();
+    const source = (await manager.repo.getDocMeta(getSessionRoomId(sessionId)))?.meta;
+    if (!source) throw new Error('Missing source session');
+    const ids = ['case-A', 'case_a', 'case-b'] as SessionId[];
+    for (const [i, id] of ids.entries()) {
+      await manager.repo.upsertDocMeta(getSessionRoomId(id), {
+        ...source,
+        id,
+        isArchived: true,
+        lastMessageAt: 1_000.9 - i / 3,
+      });
+    }
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    for (const _ of ids) {
+      const page = await callTool('lody_session_list', { archive: 'archived', limit: 1, cursor });
+      expect(page.isError, JSON.stringify(page)).not.toBe(true);
+      const result = JSON.parse(page.content[0]?.text ?? '{}');
+      expect(result.items).toHaveLength(1);
+      seen.push(result.items[0].id);
+      cursor = result.nextCursor;
+    }
+    expect(seen).toEqual(ids.toSorted((a, b) => b.localeCompare(a)));
+    expect(cursor).toBeUndefined();
+  });
+
+  it('lists changes to archived history and queues without a metadata signal or a live owner', async () => {
+    stubCreateOptionsReaders();
+    vi.spyOn(commandRuntime, 'withMachineRpcClient').mockRejectedValue(new Error('Unavailable'));
+    const docId = getSessionRoomId(sessionId);
+    await manager.repo.upsertDocMeta(docId, { isArchived: true, historyBackend: 'loro' });
+    await manager.repo.flush();
+    const sibling = await createCliSqliteRepoStore(workspaceId);
+    const doc = new LoroDoc();
+    const history = createHistoryWriter(doc);
+    const timestamp = '2026-11-01T00:00:00.000Z';
+    const save = () =>
+      sibling.storageAdapter.save({
+        type: 'doc-snapshot',
+        docId,
+        snapshot: doc.export({ mode: 'snapshot' }),
+      });
+    const busy = async () => {
+      const page = await callTool('lody_session_list', { archive: 'any', executionState: 'busy' });
+      expect(page.isError, JSON.stringify(page)).not.toBe(true);
+      return JSON.parse(page.content[0]?.text ?? '{}').items.map((item: { id: string }) => item.id);
+    };
+    try {
+      const row = { timestamp, items: [], fileDiff: [] };
+      history.append({ ...row, id: 'started', role: 'assistant', finished: false });
+      for (const id of ['a', 'b', 'c'])
+        history.append({ ...row, id, role: 'user', status: 'handled' });
+      await save();
+      expect(await busy()).toEqual([sessionId]);
+      expect(await busy()).toEqual([sessionId]);
+      expect(manager.peekSessionDoc(sessionId)).toBeUndefined();
+
+      // A newer completed assistant overrides the older unfinished one.
+      history.append({ ...row, id: 'complete', role: 'assistant', finished: true });
+      await save();
+      expect(await busy()).toEqual([]);
+
+      // An earlier explicit sync can leave a bare Repo handle. The sibling
+      // appends after the snapshot without changing that snapshot's digest.
+      await manager.repo.openPersistedDoc(docId);
+      const from = doc.version();
+      history.append({ ...row, id: 'resumed', role: 'assistant', finished: false });
+      await sibling.storageAdapter.save({
+        type: 'doc-update',
+        docId,
+        update: doc.export({ mode: 'update', from }),
+      });
+      expect(await busy()).toEqual([sessionId]);
+      expect(manager.peekSessionDoc(sessionId)).toBeUndefined();
+
+      await manager.releaseTransientDoc(docId);
+      const live = await manager.getOrCreateSessionDoc(sessionId);
+      const backend = await createSessionBackend(live, { historyBackend: 'loro' });
+      await backend.appendHistoryTurn({ ...row, id: 'done', role: 'assistant', finished: true });
+      const lastAccess = manager.cachedSessionDocLastAccessMs(sessionId)!;
+      vi.useFakeTimers({ toFake: ['Date'], now: lastAccess + 60_000 });
+      expect(await busy()).toEqual([]);
+      await live.pushMessageQueue({
+        task: 'queued',
+        userId: ownerUserId,
+        userTurnId: 'queue-only',
+        timestamp,
+        project: undefined,
+        operationId: undefined,
+        isEditing: undefined,
+        editingStartedAt: undefined,
+        e2eeIntent: undefined,
+      });
+      expect(await busy()).toEqual([sessionId]);
+      expect(manager.peekSessionDoc(sessionId)).toBe(live);
+      expect(manager.cachedSessionDocLastAccessMs(sessionId)).toBe(lastAccess);
+    } finally {
+      vi.useRealTimers();
+      doc.free();
+      sibling.sqliteStore.close();
+    }
+  });
+
+  it('bounds overlapping list refreshes while a known-id read can still join and all rooms drain', async () => {
+    stubCreateOptionsReaders();
+    vi.spyOn(commandRuntime, 'withMachineRpcClient').mockRejectedValue(new Error('Unavailable'));
+    const ids = [await createRemoteSession()];
+    while (ids.length < SESSION_LIST_REFRESH_LIMIT * 3)
+      ids.push(
+        await manager.createSession('synthetic-other-machine' as MachineId, 'custom', 'claude')
+      );
+    await manager.repo.flush();
+    const rooms = await holdRemoteRooms(...ids);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const scan = () => callTool('lody_session_list', { archive: 'any', executionState: 'busy' });
+    const pages = await Promise.all([scan(), scan(), scan()]);
+    for (const page of pages) expect(page.isError, JSON.stringify(page)).not.toBe(true);
+    const joined = new Set(rooms.map((room) => room.id));
+    expect(joined.size).toBe(SESSION_LIST_REFRESH_LIMIT);
+    expect(rooms).toHaveLength(joined.size);
+    const other = ids.find((id) => !joined.has(getSessionRoomId(id)));
+    if (!other) throw new Error('Missing unscanned remote Session');
+    const history = callTool('lody_session_history', { sessionId: other });
+    await vi.waitFor(() => expect(rooms.at(-1)?.id).toBe(getSessionRoomId(other)));
+    // The direct history request now owns its wait. A following scan must
+    // still finish from the same replica before the network is released.
+    expect((await scan()).isError).not.toBe(true);
+    expect(rooms).toHaveLength(SESSION_LIST_REFRESH_LIMIT + 1);
+    expect(rooms.some((room) => room.released)).toBe(false);
+    for (const room of rooms) room.firstSync.resolve();
+    expect((await history).isError).not.toBe(true);
+    await vi.waitFor(() => expect(rooms.every((room) => room.released)).toBe(true));
+    expect(manager.getConnectedRoomCount()).toBe(0);
+  });
+
   it("reads another Machine's Sessions without keeping their rooms joined", async () => {
     // #2194: these reads joined other Machines' Session rooms for the life of
     // the daemon, so a room that never synced kept retrying forever.
     stubCreateOptionsReaders();
     const remoteSessionId = await createRemoteSession();
-    const rooms = stubRemoteRoom(remoteSessionId);
+    const rooms = await holdRemoteRooms(remoteSessionId);
     const cachedBefore = manager.getConnectedRoomCount();
 
     // Status does not wait for the room, but keeps it while its first sync runs.
@@ -1234,15 +1388,15 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     });
     rooms[2]!.firstSync.resolve();
     await vi.waitFor(() => expect(rooms[2]!.released).toBe(true));
-    // Only this Machine's own listed Session joined the shared cache.
-    expect(manager.getConnectedRoomCount()).toBe(cachedBefore + 1);
+    // A list must not arm local writers or keep idle execution wrappers either.
+    expect(manager.getConnectedRoomCount()).toBe(cachedBefore);
   });
 
   it('answers history from the replica when a remote first sync stalls, then releases the room', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     stubCreateOptionsReaders();
     const remoteSessionId = await createRemoteSession();
-    const rooms = stubRemoteRoom(remoteSessionId);
+    const rooms = await holdRemoteRooms(remoteSessionId);
 
     const historyCall = callTool('lody_session_history', { sessionId: remoteSessionId });
     await vi.waitFor(() => expect(rooms).toHaveLength(1));
@@ -1267,15 +1421,16 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     await vi.waitFor(() => expect(rooms[0]!.released).toBe(true));
     // The next read joins again, so a recovered room can still reach the replica.
     const again = callTool('lody_session_history', { sessionId: remoteSessionId });
-    await vi.waitFor(() => expect(rooms).toHaveLength(3));
-    rooms[2]!.firstSync.resolve();
+    await vi.waitFor(() => expect(rooms).toHaveLength(2));
+    rooms[1]!.firstSync.resolve();
     expect((await again).isError).not.toBe(true);
+    await vi.waitFor(() => expect(rooms[1]?.released).toBe(true));
   });
 
   it('keeps a completed remote history read when its temporary wrapper cleanup fails', async () => {
     stubCreateOptionsReaders();
     const remoteSessionId = await createRemoteSession();
-    const rooms = stubRemoteRoom(remoteSessionId);
+    const rooms = await holdRemoteRooms(remoteSessionId);
     const destroy = SessionDocument.prototype.destroy;
     vi.spyOn(SessionDocument.prototype, 'destroy').mockImplementationOnce(
       async function (this: SessionDocument, options) {
@@ -1300,6 +1455,8 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
   it('isolates one unreadable Session from list and status siblings', async () => {
     stubCreateOptionsReaders();
     const remoteSessionId = await createRemoteSession();
+    // A live holder rules out the detached SQLite path for both observations.
+    await manager.getOrCreateSessionDoc(remoteSessionId);
     const original = new Error('Synthetic Session doc read failure');
     const readTransiently = manager.readSessionDocTransiently.bind(manager);
     let failing = true;
@@ -1375,16 +1532,35 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     });
   });
 
-  it('releases a retained remote room when this Machine adopts the Session doc', async () => {
+  it('returns a late room lease after a nonblocking list and live takeover', async () => {
     stubCreateOptionsReaders();
     const remoteSessionId = await createRemoteSession();
-    const rooms = stubRemoteRoom(remoteSessionId);
-    await callTool('lody_session_status_many', { sessionIds: [remoteSessionId] });
-    expect(rooms.map((room) => room.released)).toEqual([false]);
+    const rooms = await holdRemoteRooms(remoteSessionId);
+    const joined = testSignal();
+    const gate = testSignal();
+    const join = manager.repo.joinDocRoom.bind(manager.repo);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const joins = vi.spyOn(manager.repo, 'joinDocRoom').mockImplementationOnce(async (...args) => {
+      const room = await join(...args);
+      joined.resolve();
+      await gate.promise;
+      return room;
+    });
 
-    // A live owner takes the doc over; the transient room must not linger.
-    await manager.getOrCreateSessionDoc(remoteSessionId);
-    expect(rooms[0]!.released).toBe(true);
+    // Hold the SDK lease itself. The scan and live takeover must still return.
+    const listed = await callTool('lody_session_list', {});
+    expect(listed.isError).not.toBe(true);
+    await joined.promise;
+    // An overdue join still holds its slot until the SDK returns its lease.
+    await vi.advanceTimersByTimeAsync(TRANSIENT_DOC_ROOM_RETAIN_MS + 1);
+    expect((await callTool('lody_session_list', {})).isError).not.toBe(true);
+    expect(joins).toHaveBeenCalledTimes(1);
+    const live = await manager.getOrCreateSessionDoc(remoteSessionId);
+    expect(rooms).toHaveLength(1);
+    gate.resolve();
+    await manager.cleanSessionDoc(remoteSessionId, { preserveStatus: true });
+    await vi.waitFor(() => expect(rooms[0]?.released).toBe(true));
+    expect(live.isDestroyed).toBe(true);
   });
 
   it('wakes sleeping Cloud Machines across create/chat while keeping discovery and status non-waking', async () => {
@@ -1803,27 +1979,10 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     await seedRoles();
     vi.spyOn(manager, 'syncMetaOrThrow').mockRejectedValue(new Error('Metadata unavailable'));
     vi.spyOn(manager, 'syncFlockDocOrThrow').mockRejectedValue(new Error('Flock unavailable'));
-    const environment = createLocalSessionCommandEnvironment({
-      manager,
-      workspaceId,
-      machineId,
-      machineName: 'Daemon',
-      userId: ownerUserId,
-      host: {
-        readInvocation: daemon.readInvocation,
-        readLiveStatus: async () => {
-          throw new Error('Unexpected live status');
-        },
-        readActiveTurnId: () => undefined,
-        steerSession: async () => {
-          throw new Error('Unexpected steer');
-        },
-        cancelSession: async () => {
-          throw new Error('Unexpected cancellation');
-        },
-        dispatchSession: async () => {
-          throw new Error('Unexpected dispatch');
-        },
+    const environment = createEnvironment({
+      readInvocation: daemon.readInvocation,
+      dispatchSession: async () => {
+        throw new Error('Unexpected dispatch');
       },
     });
     await runWithSessionCommandEnvironment(environment, async () => {
@@ -1869,34 +2028,9 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       for (const session of sessions)
         await manager.repo.upsertDocMeta(getSessionRoomId(session.id), session);
 
-      const environment = createLocalSessionCommandEnvironment({
-        manager,
-        workspaceId,
-        machineId,
-        machineName: 'Daemon',
-        userId: ownerUserId,
-        host: {
-          readInvocation: (id) => ({
-            type: 'session/active-invocation-context',
-            active: true,
-            sessionId: id,
-            requesterUserId: ownerUserId,
-            sourceTurnId: 'synthetic-turn',
-            inputConfig: { cliType: 'custom', agentType: 'claude' },
-          }),
-          readLiveStatus: async () => {
-            throw new Error('Archive must not request live status');
-          },
-          readActiveTurnId: () => undefined,
-          steerSession: async () => {
-            throw new Error('Archive must not steer a Session');
-          },
-          cancelSession: async () => {
-            throw new Error('Archive is observed, not a cancellation request');
-          },
-          dispatchSession: async () => {
-            throw new Error('Archive must not dispatch a Session');
-          },
+      const environment = createEnvironment({
+        dispatchSession: async () => {
+          throw new Error('Archive must not dispatch a Session');
         },
       });
       if (composition === 'cloud') {
@@ -2319,7 +2453,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
 
   it('returns syncing uncertainty for a detached cold catalog and reads normally after its baseline', async () => {
     await manager.cleanUp({ fast: true });
-    manager = await LoroDocumentManager.create(workspaceId, ownerUserId, createSilentLogger(), {
+    manager = await LoroDocumentManager.create(workspaceId, ownerUserId, logger, {
       keepWorkspaceCatalogJoined: true,
       streamsTokens: {
         createTokenProvider: () => Effect.die(new Error('No real cloud token in this fixture')),
@@ -2693,7 +2827,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     const handled: string[] = [];
     const control = new LocalControlHandler({
       machineId,
-      logger: createSilentLogger(),
+      logger,
       dispatchSession: async () => {
         throw new Error('Unexpected session control');
       },
@@ -5690,7 +5824,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         machineId,
         userId: ownerUserId,
         cloudMemory: null,
-        logger: createSilentLogger(),
+        logger,
       });
 
     const withMemoryDaemon = (

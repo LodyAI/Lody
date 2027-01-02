@@ -334,8 +334,13 @@ describe('CLI Streams checkpoints are bound to the replica that loaded them', ()
       const cancelled = Promise.withResolvers<void>();
       let signal: AbortSignal | null | undefined;
       let headers = new Headers();
-      const server = createStreamsServer(snapshot, (url, _, init) => {
-        if (!url.pathname.endsWith('/bootstrap') || signal) return;
+      // Recovery may also bootstrap the workspace Meta room. Only the target
+      // document owns this deadline, body and retry count.
+      const target = `/${encodeURIComponent(getLoroStreamIdForDocId(workspaceId, docId))}/bootstrap`;
+      let attempts = 0;
+      createStreamsServer(snapshot, (url, _, init) => {
+        if (!url.pathname.endsWith(target)) return;
+        if (++attempts > 1) return;
         signal = init?.signal;
         headers = new Headers(init?.headers);
         return new Response(
@@ -409,7 +414,7 @@ describe('CLI Streams checkpoints are bound to the replica that loaded them', ()
       expect(doc.getText('t').toString()).toBe(mode === 'slow' ? 'complete' : '');
       expect((await syncDoc(reopened, docId, doc)).ok).toBe(true);
       expect(doc.getText('t').toString()).toBe('complete');
-      expect(server.bootstraps()).toBe(mode === 'slow' ? 1 : 2);
+      expect(attempts).toBe(mode === 'slow' ? 1 : 2);
       expect(await fs.readdir(path.join(cli.store.baseDir, 'command-reads'))).toEqual([]);
     }
   );

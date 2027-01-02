@@ -1,6 +1,11 @@
 export { CliSupervisor } from './supervisor.js';
 export { formatCommandForDisplay } from './command-display.js';
-export { fetchCliRuntimeState, type FetchCliRuntimeStateOptions } from './health-check.js';
+export {
+  fetchCliRuntimeState,
+  probeHostRuntime,
+  type HostRuntimeProbe,
+  type FetchCliRuntimeStateOptions,
+} from './health-check.js';
 export { buildRetryDelay, FailureWindow, isAlreadyRunningOutcome } from './retry.js';
 export {
   appendOutputTail,

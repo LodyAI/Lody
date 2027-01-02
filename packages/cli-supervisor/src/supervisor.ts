@@ -8,6 +8,7 @@ import {
   terminateChildTreeLegacy,
   type ProcessFacadeOptions,
 } from '@lody/shared/node/process';
+import { DEFAULT_PROBE_TIMEOUT_MS, runtimeMatchesHost } from './health-check.js';
 import { buildRetryDelay, FailureWindow, isAlreadyRunningOutcome } from './retry.js';
 import type {
   CliRunResult,
@@ -27,7 +28,6 @@ function phaseFromRuntime(runtime: CliRuntimeState): SupervisorPhase {
 }
 
 const DEFAULT_PROBE_INTERVAL_MS = 1_000;
-const DEFAULT_PROBE_TIMEOUT_MS = 800;
 const DEFAULT_PROBE_FAILURE_THRESHOLD = 3;
 const OWNED_PROBE_TIMEOUT_GRACE_MS = 8_000;
 const DEFAULT_MIN_RETRY_MS = 1_000;
@@ -51,17 +51,6 @@ type ActiveRun = {
 
 function isChildProcessRunning(child: ChildProcess | null): boolean {
   return child !== null && !hasExited(child);
-}
-
-function runtimeMatchesHost(runtime: CliRuntimeState, host: SupervisorHostIdentity): boolean {
-  if (host.mode === 'foreground') {
-    return runtime.pid === host.pid && runtime.supervisor === undefined;
-  }
-  return (
-    runtime.supervisor?.instanceId === host.instanceId &&
-    runtime.supervisor.pid === host.pid &&
-    runtime.supervisor.launchMode === host.mode
-  );
 }
 
 function sameHostIdentity(left: SupervisorHostIdentity, right: SupervisorHostIdentity): boolean {
