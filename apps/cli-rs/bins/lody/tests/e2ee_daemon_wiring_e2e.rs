@@ -1886,11 +1886,7 @@ async fn restore_fails_closed_on_legacy_ts_layout_and_binding_conflict_and_selec
         .expect("prepare bundle");
     let hub = lody_engine::LoroEngineHub::in_memory(MachineId("m-failclosed".to_string()));
     bundle.keyring_bridge.attach_hub(hub);
-    let restored = bundle
-        .controller
-        .restore_persisted_workspaces()
-        .await
-        .expect("restore fail-closed without panic");
+    let restored = bundle.controller.restore_persisted_workspaces().await;
     assert!(restored.is_empty());
 
     assert_eq!(

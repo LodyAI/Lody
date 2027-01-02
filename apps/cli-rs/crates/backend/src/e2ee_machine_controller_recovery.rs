@@ -67,16 +67,15 @@ impl E2eeMachineLifecycleController {
     /// directories for legacy TypeScript layouts or `binding.json` conflicts/corruption
     /// (failing closed without ever downgrading to plaintext), and unlocks valid
     /// custody containers to re-push keyrings into `E2eeKeyringBridgePort`.
-    pub async fn restore_persisted_workspaces(&self) -> PortResult<Vec<String>> {
+    /// Per-workspace failures are logged and isolated via `record_incompatible_workspace`
+    /// so healthy workspaces and the daemon still start.
+    pub async fn restore_persisted_workspaces(&self) -> Vec<String> {
         self.restore_selected_workspaces(None).await
     }
 
     /// Restore only the explicitly selected account/workspace on a headless machine.
-    pub async fn restore_selected_workspaces(
-        &self,
-        selected: Option<(&str, &str)>,
-    ) -> PortResult<Vec<String>> {
-        self.resume_pending_wipes().await?;
+    pub async fn restore_selected_workspaces(&self, selected: Option<(&str, &str)>) -> Vec<String> {
+        let wipe_outcome = self.resume_pending_wipes_for_restore().await;
 
         let index = self.read_controller_index();
         self.scan_legacy_or_corrupt_directories(&index).await;
@@ -90,19 +89,57 @@ impl E2eeMachineLifecycleController {
             {
                 continue;
             }
+            let account_hash = sha256_hex(&entry.account_id);
+            let acc_prefix = Some(account_hash.chars().take(12).collect::<String>());
+            if wipe_outcome.blocked_all
+                || wipe_outcome.blocked_account_hashes.contains(&account_hash)
+                || wipe_outcome.blocked_workspaces.contains(&ws_id)
+            {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %ws_id,
+                    "skipping mount for workspace with unresolved or unreadable pending_wipe.json"
+                );
+                if !self.incompatible_workspaces.read().contains_key(&ws_id) {
+                    self.record_incompatible_workspace(
+                        &ws_id,
+                        acc_prefix,
+                        "pending_wipe_blocked",
+                        "pending_wipe.json scan failed for this workspace or account".to_string(),
+                        false,
+                    )
+                    .await;
+                }
+                continue;
+            }
             let ws_lock = self.workspace_lock(&ws_id);
             let _gate = ws_lock.lock().await;
             if self.workspaces.read().contains_key(&ws_id) {
                 restored.push(ws_id);
                 continue;
             }
-            if Box::pin(self.restore_single_workspace(&ws_id, &entry)).await? {
-                restored.push(ws_id);
+            match Box::pin(self.restore_single_workspace(&ws_id, &entry)).await {
+                Ok(true) => restored.push(ws_id),
+                Ok(false) => {}
+                Err(err) => {
+                    lody_telemetry::tracing::warn!(
+                        workspace_id = %ws_id,
+                        error = %err.message,
+                        "failed to restore encrypted workspace; isolating workspace"
+                    );
+                    self.record_incompatible_workspace(
+                        &ws_id,
+                        acc_prefix,
+                        "local_data_incompatible",
+                        format!("restore failed: {}", err.message),
+                        false,
+                    )
+                    .await;
+                }
             }
         }
 
         self.bump_state_watch();
-        Ok(restored)
+        restored
     }
 
     async fn scan_legacy_or_corrupt_directories(&self, index: &ControllerIndexDisk) {
@@ -160,7 +197,12 @@ impl E2eeMachineLifecycleController {
         ws_id: &str,
         entry: &PersistedWorkspaceIndexEntry,
     ) -> PortResult<bool> {
-        let acc_prefix = Some(sha256_hex(&entry.account_id)[..12].to_string());
+        let acc_prefix = Some(
+            sha256_hex(&entry.account_id)
+                .chars()
+                .take(12)
+                .collect::<String>(),
+        );
         if self
             .cfg
             .wipe_fence
@@ -321,7 +363,7 @@ impl E2eeMachineLifecycleController {
                     self.cfg.clock.now_epoch_ms().as_u64(),
                 )
                 .await?;
-            drop(self.resume_pending_wipes().await?);
+            drop(self.resume_pending_wipes().await);
             return Ok(false);
         }
 
@@ -499,7 +541,7 @@ impl E2eeMachineLifecycleController {
                         self.cfg.clock.now_epoch_ms().as_u64(),
                     )
                     .await?;
-                self.resume_pending_wipes().await.map(|_| ())?;
+                drop(self.resume_pending_wipes().await);
                 return Ok(false);
             }
             Err(err) => {
@@ -556,7 +598,7 @@ impl E2eeMachineLifecycleController {
         Ok(true)
     }
 
-    async fn record_incompatible_workspace(
+    pub(super) async fn record_incompatible_workspace(
         &self,
         workspace_id: &str,
         account_hash_prefix: Option<String>,
@@ -1542,10 +1584,31 @@ impl E2eeMachineLifecycleController {
             .data_dir
             .join(E2EE_DIR_NAME)
             .join(CONTROLLER_INDEX_FILE);
-        fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return ControllerIndexDisk::default();
+            }
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to read e2ee controller-index.json; treating index as empty"
+                );
+                return ControllerIndexDisk::default();
+            }
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(index) => index,
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to parse e2ee controller-index.json; treating index as empty"
+                );
+                ControllerIndexDisk::default()
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

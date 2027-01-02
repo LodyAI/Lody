@@ -1486,10 +1486,7 @@ mod custody_prepare_tests {
             .await
             .expect("record pending wipe");
 
-        let wiped = ctrl
-            .resume_pending_wipes()
-            .await
-            .expect("resume pending wipes");
+        let wiped = ctrl.resume_pending_wipes().await;
         assert_eq!(wiped, vec!["ws-wipe".to_string()]);
         assert!(
             !plugins_dir.exists(),

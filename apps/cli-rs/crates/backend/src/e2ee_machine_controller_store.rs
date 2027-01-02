@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use super::{E2eePendingWipeRecord, E2eeRemovedTombstone, E2eeWipeFencePort};
+use super::{BadPendingWipeMarker, E2eePendingWipeRecord, E2eeRemovedTombstone, E2eeWipeFencePort};
 use async_trait::async_trait;
 use lody_core::e2ee::retained_binding::identity_directory;
 use lody_ports::{PortError, PortErrorKind, PortResult};
@@ -68,34 +68,101 @@ impl E2eeWipeFencePort for LocalFsE2eeWipeFence {
         atomic_write_private_file(&dir.join(PENDING_WIPE_FILE), &bytes)
     }
 
-    async fn list_pending_wipes(&self) -> PortResult<Vec<E2eePendingWipeRecord>> {
+    async fn list_pending_wipes(&self) -> Vec<Result<E2eePendingWipeRecord, BadPendingWipeMarker>> {
         let e2ee_dir = self.data_dir.join(E2EE_DIR_NAME);
         if !e2ee_dir.exists() {
-            return Ok(Vec::new());
+            return Vec::new();
         }
         let mut out = Vec::new();
-        let Ok(accounts) = fs::read_dir(&e2ee_dir) else {
-            return Ok(Vec::new());
+        let accounts = match fs::read_dir(&e2ee_dir) {
+            Ok(iter) => iter,
+            Err(err) => {
+                out.push(Err(BadPendingWipeMarker {
+                    account_hash: None,
+                    workspace_id: None,
+                    error: format!("read e2ee directory failed: {err}"),
+                }));
+                return out;
+            }
         };
-        for acc in accounts.flatten() {
+        for acc in accounts {
+            let acc = match acc {
+                Ok(entry) => entry,
+                Err(err) => {
+                    out.push(Err(BadPendingWipeMarker {
+                        account_hash: None,
+                        workspace_id: None,
+                        error: format!("read e2ee account entry failed: {err}"),
+                    }));
+                    continue;
+                }
+            };
             let acc_path = acc.path();
+            let acc_hash = acc.file_name().to_string_lossy().into_owned();
             if !acc_path.is_dir() {
                 continue;
             }
-            let Ok(workspaces) = fs::read_dir(&acc_path) else {
-                continue;
+            let workspaces = match fs::read_dir(&acc_path) {
+                Ok(iter) => iter,
+                Err(err) => {
+                    out.push(Err(BadPendingWipeMarker {
+                        account_hash: Some(acc_hash),
+                        workspace_id: None,
+                        error: format!("read account e2ee directory failed: {err}"),
+                    }));
+                    continue;
+                }
             };
-            for ws in workspaces.flatten() {
+            for ws in workspaces {
+                let ws = match ws {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        out.push(Err(BadPendingWipeMarker {
+                            account_hash: Some(acc_hash.clone()),
+                            workspace_id: None,
+                            error: format!("read workspace e2ee entry failed: {err}"),
+                        }));
+                        continue;
+                    }
+                };
+                let ws_id = ws.file_name().to_string_lossy().into_owned();
                 let marker = ws.path().join(PENDING_WIPE_FILE);
-                if marker.is_file()
-                    && let Ok(bytes) = fs::read(&marker)
-                    && let Ok(rec) = serde_json::from_slice::<E2eePendingWipeRecord>(&bytes)
-                {
-                    out.push(rec);
+                match fs::symlink_metadata(&marker) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        out.push(Err(BadPendingWipeMarker {
+                            account_hash: Some(acc_hash.clone()),
+                            workspace_id: Some(ws_id),
+                            error: format!("stat pending_wipe.json failed: {err}"),
+                        }));
+                        continue;
+                    }
+                    Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                        out.push(Err(BadPendingWipeMarker {
+                            account_hash: Some(acc_hash.clone()),
+                            workspace_id: Some(ws_id),
+                            error: "pending_wipe.json is not a regular file".to_string(),
+                        }));
+                        continue;
+                    }
+                    Ok(_) => {}
+                }
+                match fs::read(&marker)
+                    .map_err(|err| format!("read pending_wipe.json failed: {err}"))
+                    .and_then(|bytes| {
+                        serde_json::from_slice::<E2eePendingWipeRecord>(&bytes)
+                            .map_err(|err| format!("invalid pending_wipe.json: {err}"))
+                    }) {
+                    Ok(rec) => out.push(Ok(rec)),
+                    Err(error) => out.push(Err(BadPendingWipeMarker {
+                        account_hash: Some(acc_hash.clone()),
+                        workspace_id: Some(ws_id),
+                        error,
+                    })),
                 }
             }
         }
-        Ok(out)
+        out
     }
 
     async fn finalize_removed_tombstone(

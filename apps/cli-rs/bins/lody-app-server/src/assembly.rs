@@ -538,13 +538,10 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
         let mut guard = InFlightDaemonGuard::new(Arc::clone(&runtime));
 
         #[cfg(feature = "connected")]
-        if let Some(ref bundle) = wired_e2ee
-            && let Err(err) = bundle
+        if let Some(ref bundle) = wired_e2ee {
+            let _restored = bundle
                 .bind_and_restore(&runtime, Arc::clone(&engine_hub), None)
-                .await
-        {
-            guard.abort_and_shutdown().await;
-            return Err(err);
+                .await;
         }
 
         for ws in &self.config.mirror_workspaces {

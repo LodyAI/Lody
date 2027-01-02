@@ -1373,15 +1373,19 @@ async fn e2ee_controller_local_pairing_grace_upgrade_revocation_and_reset() {
     let wipe_err = ctrl_rev.sync_workspace_e2ee(ws_revoke).await.unwrap_err();
     assert_eq!(wipe_err.kind, PortErrorKind::Unavailable);
     // Drop failed -> pending_wipe stays intact for retry, removed.json NOT created yet!
-    let pending_list = wipe_fence.list_pending_wipes().await.unwrap();
-    assert!(pending_list.iter().any(|p| p.workspace_id == ws_revoke));
+    let pending_list = wipe_fence.list_pending_wipes().await;
+    assert!(
+        pending_list
+            .iter()
+            .any(|entry| matches!(entry, Ok(p) if p.workspace_id == ws_revoke))
+    );
     assert!(!wipe_fence.is_removed(account_id, ws_revoke).await.unwrap());
     assert!(!ctrl_rev.allows_remote_pulls(ws_revoke).unwrap());
 
     // Retry via resume_pending_wipes() -> finishes drop, deletes custody/binding, writes removed.json!
-    let resumed = ctrl_rev.resume_pending_wipes().await.unwrap();
+    let resumed = ctrl_rev.resume_pending_wipes().await;
     assert_eq!(resumed, vec![ws_revoke.to_string()]);
-    assert!(wipe_fence.list_pending_wipes().await.unwrap().is_empty());
+    assert!(wipe_fence.list_pending_wipes().await.is_empty());
     assert!(wipe_fence.is_removed(account_id, ws_revoke).await.unwrap());
     assert!(
         read_retained_binding(tmp.path(), account_id, ws_revoke)
@@ -1587,7 +1591,7 @@ async fn local_pairing_after_ts_restores_the_rust_device_and_preserves_ts_files(
     let restart = || LedgerReadFixture::start_controller(&fx.tmp, &fx.clock, &fx.origin);
     let restored = restart();
     assert_eq!(
-        restored.restore_persisted_workspaces().await.unwrap(),
+        restored.restore_persisted_workspaces().await,
         [LEDGER_READ_WS]
     );
     assert_eq!(
@@ -1612,13 +1616,7 @@ async fn local_pairing_after_ts_restores_the_rust_device_and_preserves_ts_files(
             .await
             .is_err()
     );
-    assert!(
-        restart()
-            .restore_persisted_workspaces()
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(restart().restore_persisted_workspaces().await.is_empty());
 }
 
 #[tokio::test]
@@ -1637,7 +1635,7 @@ async fn pre_upgrade_local_activation_with_ts_custody_needs_no_remote_bootstrap(
     std::fs::write(dir.join(format!("custody/{genesis}.machine.device")), b"TS").unwrap();
     let restarted = LedgerReadFixture::start_controller(&fx.tmp, &fx.clock, &fx.origin);
     assert_eq!(
-        restarted.restore_persisted_workspaces().await.unwrap(),
+        restarted.restore_persisted_workspaces().await,
         [LEDGER_READ_WS]
     );
     restarted
@@ -1857,11 +1855,7 @@ async fn e2ee_controller_joins_concurrent_ledger_reads_and_forgets_them_on_resta
         controller: LedgerReadFixture::start_controller(&fx.tmp, &fx.clock, &fx.origin),
         ..fx
     };
-    restarted
-        .controller
-        .restore_persisted_workspaces()
-        .await
-        .unwrap();
+    restarted.controller.restore_persisted_workspaces().await;
     assert!(
         restarted
             .controller
@@ -1896,7 +1890,7 @@ async fn e2ee_controller_leaves_an_older_versions_upgrade_halt_after_a_restart()
     std::fs::write(&state_file, serde_json::to_vec(&state).unwrap()).unwrap();
 
     let restarted = LedgerReadFixture::start_controller(&fx.tmp, &fx.clock, &fx.origin);
-    restarted.restore_persisted_workspaces().await.unwrap();
+    restarted.restore_persisted_workspaces().await;
     assert!(
         matches!(
             restarted.mount_state(LEDGER_READ_WS),
@@ -2030,7 +2024,6 @@ async fn check_remote_offer(upgrade: bool, hold_mail: bool) {
         controller
             .restore_selected_workspaces(Some((account_id, ws_id)))
             .await
-            .unwrap()
     };
     if upgrade {
         std::fs::create_dir_all(id_dir.join("custody")).unwrap();
@@ -2710,4 +2703,78 @@ async fn e2ee_controller_local_activate_maps_e2ee_not_authenticated_to_account_u
             ..
         }
     ));
+}
+
+#[tokio::test]
+async fn restore_isolates_corrupt_pending_wipe_and_failed_drop_while_mounting_healthy_workspace() {
+    let fx = LedgerReadFixture::new().await;
+    drop(fx.controller);
+    let account_id = "acc-e2ee-reads";
+    let ws_corrupt = "ws_corrupt_pending";
+    let ws_drop_fail = "ws_drop_fail_pending";
+
+    // Plant a corrupt pending_wipe.json marker and an index entry for ws_corrupt.
+    let corrupt_dir = identity_directory(fx.tmp.path(), account_id, ws_corrupt).unwrap();
+    std::fs::create_dir_all(&corrupt_dir).unwrap();
+    std::fs::write(corrupt_dir.join("pending_wipe.json"), b"{corrupt").unwrap();
+
+    // Plant a valid pending_wipe.json marker for ws_drop_fail whose namespace drop fails.
+    let drop_fail_dir = identity_directory(fx.tmp.path(), account_id, ws_drop_fail).unwrap();
+    std::fs::create_dir_all(&drop_fail_dir).unwrap();
+    let wipe_fence = LocalFsE2eeWipeFence::new(fx.tmp.path());
+    wipe_fence
+        .mark_pending_wipe(
+            account_id,
+            ws_drop_fail,
+            "device_revoked",
+            None,
+            None,
+            None,
+            1_700_000_000_123,
+        )
+        .await
+        .unwrap();
+
+    // Add both failing workspaces into controller-index.json alongside the healthy workspace.
+    let index_path = fx.tmp.path().join("e2ee/controller-index.json");
+    let mut index: Value = serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
+    let template = index["workspaces"][LEDGER_READ_WS].clone();
+    for ws in [ws_corrupt, ws_drop_fail] {
+        let mut entry = template.clone();
+        entry["workspaceId"] = json!(ws);
+        index["workspaces"][ws] = entry;
+    }
+    std::fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
+
+    let bridge = Arc::new(RecordingKeyringBridge::default());
+    bridge.fail_next_drop.store(true, Ordering::SeqCst);
+    let mut cfg = E2eeMachineControllerConfig::new(
+        build_test_profile(&fx.origin),
+        fx.tmp.path().to_path_buf(),
+        "machine-e2ee-reads",
+        Arc::clone(&fx.clock) as Arc<dyn ClockPort>,
+    );
+    cfg.custody_mode = ControllerCustodyMode::DeterministicDev;
+    cfg.auth_token = Some("clerk-tok-1".to_string());
+    cfg.keyring_bridge = Arc::clone(&bridge) as Arc<dyn E2eeKeyringBridgePort>;
+    let restarted = E2eeMachineLifecycleController::new(cfg).unwrap();
+
+    let restored = restarted.restore_persisted_workspaces().await;
+    assert_eq!(restored, vec![LEDGER_READ_WS.to_string()]);
+
+    let summary = restarted.doctor_summary();
+    let workspaces = summary["workspaces"].as_array().unwrap();
+    for (ws, expected_state) in [
+        (ws_corrupt, "pending_wipe_unreadable"),
+        (ws_drop_fail, "pending_wipe_failed"),
+    ] {
+        let entry = workspaces
+            .iter()
+            .find(|item| item["workspaceId"] == ws)
+            .expect("bad workspace must be recorded in doctor summary");
+        assert_eq!(entry["state"], expected_state);
+        assert_eq!(entry["isFailClosed"], true);
+        assert_eq!(entry["allowsReads"], false);
+        assert_eq!(entry["allowsWrites"], false);
+    }
 }
