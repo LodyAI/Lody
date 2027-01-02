@@ -659,6 +659,23 @@ describe('builtin agent static contracts', () => {
       getStaticBuiltinAcpCapabilities('builtin', 'kimi', { kimiPath: '/opt/kimi' })
     ).toBeUndefined();
   });
+
+  it('keeps static Claude model labels free of hardcoded versions', () => {
+    const capability = getStaticBuiltinAcpCapabilities('builtin', 'claude');
+    const modelOptions =
+      capability?.configOptions.find((option) => option.id === 'model')?.options ?? [];
+    const texts = [
+      ...(capability?.models ?? []).flatMap((model) => [model.name, model.description ?? '']),
+      ...modelOptions.flatMap((option) => [option.name, option.description ?? '']),
+    ];
+    expect(capability?.models.length).toBeGreaterThan(0);
+    expect(modelOptions.length).toBeGreaterThan(0);
+    expect(
+      texts.filter(
+        (text) => /\d+\.\d+/.test(text) || /\b(?:Opus|Sonnet|Haiku|Fable)\s+\d+\b/i.test(text)
+      )
+    ).toEqual([]);
+  });
 });
 
 describe('multi-tier speed options', () => {
