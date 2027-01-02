@@ -582,7 +582,11 @@ fn live_daemon_mounts_mcp_stdio_fallback_and_serves_desktop_project_control_rout
         "LODY_MCP_HTTP_DISABLED=1 must fall back to lody mcp-stdio without StorageLease contention"
     );
 
-    let marker_file = home_dir.join("automation-ready.txt");
+    // Projectless chat sessions execute in `<data_dir>/chats/<session_id>` (see
+    // `resolve_automation_session_workdir` after a7a211d61e), not `HOME`.
+    let marker_dir = data_dir.join("chats").join("stdio-parent-1");
+    fs::create_dir_all(&marker_dir).unwrap();
+    let marker_file = marker_dir.join("automation-ready.txt");
     let (auto_status, auto_reg_body) = send_unix_http(
         control_sock,
         "POST",
