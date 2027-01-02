@@ -4,7 +4,6 @@ from pathlib import Path
 import argparse, hashlib, json, os, re, shutil, subprocess, sys, tempfile, urllib.request
 ROOT=Path(__file__).resolve().parents[3]
 HERE=Path(__file__).resolve().parent
-SKILL=ROOT/'.agents/skills/verify-session-execution'
 TLC_SHA='936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88'
 TLC_URL='https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar'
 def require(condition,message):
@@ -54,7 +53,7 @@ def main():
  parser.add_argument('--prepare-tools',action='store_true',help='Install the locked verifier dependencies into the external tools directory.')
  parser.add_argument('--out',type=Path)
  args=parser.parse_args()
- coverage=json.loads((SKILL/'coverage.json').read_text())
+ coverage=json.loads((HERE/'coverage.json').read_text())
  for entry in coverage['sources']:
   file=ROOT/entry['path'];require(file.is_file(),f'Missing source: {file}')
   require(hashlib.sha256(file.read_bytes()).hexdigest()==entry['sha256'],f'Stale mapping: {entry["path"]}. Review code/model before updating coverage.')
@@ -62,26 +61,26 @@ def main():
  require(not tools.is_relative_to(ROOT),'Keep verification dependencies outside the repository.')
  if args.prepare_tools:
   tools.mkdir(parents=True,exist_ok=True)
-  for old,new in [('toolchain.package.json','package.json'),('toolchain.lock.json','package-lock.json')]:shutil.copyfile(SKILL/old,tools/new)
+  for old,new in [('toolchain.package.json','package.json'),('toolchain.lock.json','package-lock.json')]:shutil.copyfile(HERE/old,tools/new)
   subprocess.run(['npm','ci','--no-audit','--no-fund','--prefix',str(tools),'--workspaces=false'],check=True,timeout=300,cwd=tools)
  require((tools/'node_modules/effect/package.json').exists(),'Verifier dependencies missing. Run this command with --prepare-tools once, or pass --tools with the locked dependencies.')
  out=args.out.resolve() if args.out else Path(tempfile.mkdtemp(prefix='lody-inbox-check-'))
  require(not out.is_relative_to(ROOT),'Keep raw check output outside the repository.')
  if args.out:out.mkdir(parents=True,exist_ok=False)
  print('Artifacts:',out,flush=True)
- java,jar=tlc_tools();source=(SKILL/'Model.tla').read_text();results={}
+ java,jar=tlc_tools();source=(HERE/'Model.tla').read_text();results={}
  for profile in ['safety','progress']:
-  result=run_tlc(java,jar,source,(SKILL/(profile+'.cfg')).read_text(),out/profile)
+  result=run_tlc(java,jar,source,(HERE/(profile+'.cfg')).read_text(),out/profile)
   require(result['exit'] in (0,12,13),f'TLC tool/spec error in {profile}; inspect its tlc.out')
   require(result['distinctStates'] is not None,f'TLC did not finish {profile}')
   results[profile]={'result':'PASS' if result['exit']==0 else 'FAIL','distinctStates':result['distinctStates'],'exit':result['exit']}
   print(profile,results[profile],flush=True)
  require(results['safety']['result']=='PASS','Current safety profile failed; inspect counterexample.')
- legacy=run_tlc(java,jar,source,(SKILL/'legacy-progress.cfg').read_text(),out/'legacy-progress')
+ legacy=run_tlc(java,jar,source,(HERE/'legacy-progress.cfg').read_text(),out/'legacy-progress')
  require(legacy['exit']==13 and 'Temporal properties were violated' in legacy['output'],'Old scanner failure was not caught.')
  results['legacyProgressMutation']={'result':'CAUGHT','distinctStates':legacy['distinctStates']}
  mutations=[]
- for prop,body,config in model_mutations(source,(SKILL/'safety.cfg').read_text()):
+ for prop,body,config in model_mutations(source,(HERE/'safety.cfg').read_text()):
   result=run_tlc(java,jar,body,config,out/'model-mutations'/prop)
   require(result['exit']==12 and f'Invariant {prop} is violated' in result['output'],f'Model mutation missed {prop}')
   mutations.append({'property':prop,'result':'CAUGHT'})

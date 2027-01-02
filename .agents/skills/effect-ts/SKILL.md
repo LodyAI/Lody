@@ -1,14 +1,14 @@
 ---
 name: effect-ts
-description: Assess, implement, review or debug native Effect v4 TypeScript workflows in Lody using version-matched references and lifecycle behavior contracts.
+description: Assess, implement, review or debug native Effect v4 TypeScript workflows in Lody using version-matched references and lifecycle behavior contracts. Includes a reference for explicit Effect v3 to v4 migrations.
 ---
 
 # Native Effect work in Lody
 
 Use this skill before assessing a native migration, choosing its structure or
-changing Effect lifecycle behavior. Lody already uses v4; ordinary Promise-to-Effect
-refactoring does not invoke the [v3-to-v4 skill](../effect-v3-to-v4/SKILL.md).
-Use that skill only for an explicitly scoped version migration.
+changing Effect lifecycle behavior. Lody already uses v4. Open the
+[v3-to-v4 reference](references/v3-to-v4.md) only for an explicit version
+migration. Ordinary Promise-to-Effect refactoring stays in the modes below.
 
 ## Resolve the reference and scope
 

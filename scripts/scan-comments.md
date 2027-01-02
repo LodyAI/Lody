@@ -1,19 +1,15 @@
----
-name: delete-comment
-description: Audit code comments in a scope, classify each as Tautology, Excuse, Stale, or Decision Record, delete the removable ones, and relocate durable rationale. Use for comment audits, comment cleanup passes, or any request to reduce or review comments.
----
+# Audit code comments
 
-# Delete comments
-
-A repeatable, manual comment audit. `scripts/scan-comments.mjs` finds and
-counts prose comments; nothing enforces a comment count.
+The [scanner](scan-comments.mjs) reports ranges and counts for manual review.
+Run it from the repository root. Counts help select a sample and impose no quota.
+For a review-only request, report candidates and leave the code unchanged.
 
 ## Census
 
 1. `node scripts/scan-comments.mjs --report` for per-scope counts.
 2. `node scripts/scan-comments.mjs --dump <dir>` to list comments with
-   file and line ranges. The scanner is string/template/regex-aware; trust its
-   ranges, never `grep //`.
+   file and line ranges. Include a trailing slash, as in `apps/cli/src/`, to
+   avoid matching similarly named directories.
 3. Weighted sample: the heaviest files per scope plus a spread across file
    kinds (source, tests, UI, libs).
 
@@ -22,15 +18,14 @@ counts prose comments; nothing enforces a comment count.
 - **Tautology** (restates the next line: "Increment counter", section labels,
   decorative banners): delete.
 - **Stale** (describes removed behavior or expired compat windows): delete;
-  if the dead *code* also remains, report it, don't silently remove it.
+  if the dead _code_ also remains, report it, don't silently remove it.
 - **Excuse** (excuses a hack, or a TODO/FIXME with no owner): delete; record
   the underlying follow-up in the PR body or a note. Only file an issue when
   the user explicitly asks.
 - **Decision Record** (non-obvious why: lifecycle, compat, containment): check
   for an existing durable home first — scoped `AGENTS.md`, `.agents/docs/`,
-  linked notes. If covered, delete as redundant. If not, move a condensed
-  version into the nearest `AGENTS.md` that has word-ceiling headroom
-  (`scripts/docs/agents-budgets.json`); watch `pnpm run docs status`.
+  linked notes. Preserve unique rationale in its [owning document](../.agents/README.md#where-content-goes)
+  before removing duplication.
 
 ## Exempt, never delete by policy
 

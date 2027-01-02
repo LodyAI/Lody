@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the delivery/output/shared-writer slices of the single Session Inbox verification skill."""
+"""Check the delivery/output/shared-writer slices of Session Inbox verification."""
 from pathlib import Path
 import argparse,hashlib,json,re,subprocess,sys,tempfile
 import check as base
@@ -12,8 +12,8 @@ def main():
  parser.add_argument('--source-only',action='store_true',help='Run real-source witnesses only; do not claim model verification.')
  parser.add_argument('--safety-only',action='store_true',help='Use TLC DFID at maximum depth 100, omit temporal properties, and report liveness as NOT RUN. Avoids TLC BFS local RMI.')
  args=parser.parse_args();root=args.root.resolve();here=Path(__file__).resolve().parent
- skill=root/'.agents/skills/verify-session-execution'
- coverage=json.loads((skill/'expanded-coverage.json').read_text())
+ models=root/'.agents/verification/state-machines'
+ coverage=json.loads((models/'expanded-coverage.json').read_text())
  for entry in coverage['sources']:
   file=root/entry['path'];assert hashlib.sha256(file.read_bytes()).hexdigest()==entry['sha256'],'Stale expanded mapping: '+entry['path']
  out=args.out.resolve() if args.out else Path(tempfile.mkdtemp(prefix='lody-inbox-expanded-'))
@@ -24,7 +24,7 @@ def main():
   java,jar=base.tlc_tools()
   for module,name in PROFILES:
    if args.safety_only and name=='delivery-progress':continue
-   config=(skill/(name+'.cfg')).read_text();folder=out/name;source=(skill/(module+'.tla')).read_text().replace('---- MODULE '+module+' ----','---- MODULE Model ----',1)
+   config=(models/(name+'.cfg')).read_text();folder=out/name;source=(models/(module+'.tla')).read_text().replace('---- MODULE '+module+' ----','---- MODULE Model ----',1)
    if args.safety_only:
     # Explicitly omit liveness. A finite depth limit alone is not a proof: require
     # TLC's completion message, or a concrete invariant/deadlock counterexample.
@@ -43,8 +43,8 @@ def main():
    print(name,{k:results[name][k] for k in ('result','distinctStates','exit','temporalChecked')},flush=True)
  if not args.source_only and not args.safety_only:
   for module,name,exit_code in [('Delivery','delivery-legacy-negative-ack',12),('OutputGate','gate-legacy',11),('OutputGate','gate-late-write-mutant',12),('OutputGate','gate-timeout-abort-mutant',12),('BusyScan','busy-scan-mutant',12)]:
-   source=(skill/(module+'.tla')).read_text().replace('---- MODULE '+module+' ----','---- MODULE Model ----',1)
-   result=base.run_tlc(java,jar,source,(skill/(name+'.cfg')).read_text(),out/name)
+   source=(models/(module+'.tla')).read_text().replace('---- MODULE '+module+' ----','---- MODULE Model ----',1)
+   result=base.run_tlc(java,jar,source,(models/(name+'.cfg')).read_text(),out/name)
    assert result['exit']==exit_code,'Broken model behavior was not caught: '+name
    results[name]={'result':'CAUGHT','exit':result['exit'],'distinctStates':result['distinctStates']}
  for file,variant in [('sync-replay.mjs','current'),('decision-replay.mjs','current')]:
