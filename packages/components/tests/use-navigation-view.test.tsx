@@ -777,4 +777,158 @@ describe('useNavigationView', () => {
       vi.useRealTimers();
     }
   });
+
+  it('preserves existing groups/roots and retries watchGroups with bounded backoff when reopen fails', async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = createFakeNavigationTransport();
+      const origWatchGroups = harness.transport.watchGroups;
+      let failRemaining = 0;
+      let attempts = 0;
+      harness.transport.watchGroups = async (params, onEvent) => {
+        attempts += 1;
+        if (failRemaining > 0) {
+          failRemaining -= 1;
+          throw new Error('busy');
+        }
+        return origWatchGroups(params, onEvent);
+      };
+
+      const { getCurrent } = await mountNavigationView({
+        transport: harness.transport,
+        list: DEFAULT_LIST,
+        initialExpandedGroups: ['focus'],
+      });
+      await act(async () => {
+        harness.groupWatches[0]!.emit({
+          kind: 'snapshot',
+          page: makePage(1, [makeGroup({ key: 'focus', label: 'Focus v1' })]),
+        });
+      });
+      await act(async () => {
+        harness.rootWatches[0]!.emit({
+          kind: 'snapshot',
+          page: makePage(1, [makeSession({ id: 's-1', title: 'Kept session' })]),
+        });
+      });
+      expect(getCurrent().groups?.items[0]?.label).toBe('Focus v1');
+      expect(getCurrent().rootsByGroup.focus?.items[0]?.id).toBe('s-1');
+
+      // Transient close followed by 6 consecutive open failures (> backoff table length 4).
+      failRemaining = 6;
+      const beforeClose = attempts;
+      await act(async () => {
+        harness.groupWatches[0]!.emit({ kind: 'closed', reason: 'bridge_disconnected' });
+      });
+      // Old content must stay visible while waiting to reopen.
+      expect(getCurrent().groups?.items[0]?.label).toBe('Focus v1');
+      expect(getCurrent().rootsByGroup.focus?.items[0]?.id).toBe('s-1');
+
+      for (const delay of [250, 750, 2_000, 5_000, 5_000, 5_000]) {
+        const before = attempts;
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(delay - 1);
+        });
+        expect(attempts).toBe(before);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(1);
+        });
+        expect(attempts).toBe(before + 1);
+        expect(getCurrent().groups?.items[0]?.label).toBe('Focus v1');
+        expect(getCurrent().rootsByGroup.focus?.items[0]?.id).toBe('s-1');
+      }
+      expect(attempts).toBe(beforeClose + 6);
+
+      // 7th attempt succeeds (unlimited retries) and delivers updated rows on same layout.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+      expect(attempts).toBe(beforeClose + 7);
+      const latestGroupWatch = harness.groupWatches[harness.groupWatches.length - 1]!;
+      await act(async () => {
+        latestGroupWatch.emit({
+          kind: 'snapshot',
+          page: makePage(1, [makeGroup({ key: 'focus', label: 'Focus v2' })]),
+        });
+      });
+      expect(getCurrent().groups?.items[0]?.label).toBe('Focus v2');
+      expect(getCurrent().error).toBeNull();
+      expect(harness.rootWatches.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops retrying watchGroups on unauthorized, unsupported, or unmount', async () => {
+    vi.useFakeTimers();
+    try {
+      // 1. Rejected with unauthorized code.
+      const unauthHarness = createFakeNavigationTransport();
+      const unauthSpy = vi.fn(async () => {
+        throw Object.assign(new Error('denied'), { code: 'unauthorized' });
+      });
+      unauthHarness.transport.watchGroups = unauthSpy;
+      const unauthView = await mountNavigationView({
+        transport: unauthHarness.transport,
+        list: DEFAULT_LIST,
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(unauthSpy).toHaveBeenCalledTimes(1);
+      expect(unauthView.getCurrent().isInvalidated).toBe(true);
+      await act(async () => {
+        mountedRoot?.unmount();
+      });
+      mountedRoot = null;
+      mountedContainer?.remove();
+      mountedContainer = null;
+
+      // 2. Rejected with unsupported code.
+      const unsupHarness = createFakeNavigationTransport();
+      const unsupSpy = vi.fn(async () => {
+        throw Object.assign(new Error('unsupported'), { code: 'unsupported' });
+      });
+      unsupHarness.transport.watchGroups = unsupSpy;
+      const unsupView = await mountNavigationView({
+        transport: unsupHarness.transport,
+        list: DEFAULT_LIST,
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(unsupSpy).toHaveBeenCalledTimes(1);
+      expect(unsupView.getCurrent().error).toBeTruthy();
+      await act(async () => {
+        mountedRoot?.unmount();
+      });
+      mountedRoot = null;
+      mountedContainer?.remove();
+      mountedContainer = null;
+
+      // 3. Transient failure followed by caller unmount cancels pending retry timer.
+      const cancelHarness = createFakeNavigationTransport();
+      const cancelSpy = vi.fn(async () => {
+        throw new Error('busy');
+      });
+      cancelHarness.transport.watchGroups = cancelSpy;
+      await mountNavigationView({
+        transport: cancelHarness.transport,
+        list: DEFAULT_LIST,
+      });
+      expect(cancelSpy).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        mountedRoot?.unmount();
+      });
+      mountedRoot = null;
+      mountedContainer?.remove();
+      mountedContainer = null;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(cancelSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

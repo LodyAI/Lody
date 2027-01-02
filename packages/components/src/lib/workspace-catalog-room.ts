@@ -470,6 +470,8 @@ function startRoom(runtime: WorkspaceRuntime, room: SharedCatalogRoom): void {
       const isUnauthorizedReason = (reason?: string) =>
         typeof reason === 'string' &&
         /\bunauthorized\b|\bforbidden\b|\boutside the window scope\b|\brevoked\b/i.test(reason);
+      const isUnsupportedReason = (reason?: string) =>
+        typeof reason === 'string' && /\bunsupported\b/i.test(reason);
 
       const handle = await dataTransport.watchWorkspaceCatalog((event) => {
         if (room.cancelled || watchStopped) return;
@@ -497,6 +499,12 @@ function startRoom(runtime: WorkspaceRuntime, room: SharedCatalogRoom): void {
                 emit(room, { ...room.snapshot, failed: true });
               }
               break;
+            }
+            if (isUnsupportedReason(event.reason)) {
+              break;
+            }
+            if (room.snapshot.loaded && room.snapshot.synced) {
+              emit(room, { ...room.snapshot, synced: false });
             }
             const delay = event.reason === 'scope_rebound' ? 250 : room.retryDelay;
             room.retryDelay = Math.min(room.retryDelay * 2, 30_000);
@@ -528,13 +536,23 @@ function startRoom(runtime: WorkspaceRuntime, room: SharedCatalogRoom): void {
       const code =
         error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
       const unauthorized =
-        code === 'unauthorized' || code === 'forbidden' || code === -32006 || code === -32002;
+        code === 'unauthorized' ||
+        code === 'forbidden' ||
+        code === -32006 ||
+        code === -32002 ||
+        (error instanceof Error &&
+          /\bunauthorized\b|\bforbidden\b|\boutside the window scope\b|\brevoked\b/i.test(
+            error.message
+          ));
       if (!room.snapshot.loaded) {
         emit(room, { ...room.snapshot, failed: true });
-        if (!unauthorized) {
-          room.retryTimer = setTimeout(() => startRoom(runtime, room), room.retryDelay);
-          room.retryDelay = Math.min(room.retryDelay * 2, 30_000);
-        }
+      } else if (room.snapshot.synced) {
+        emit(room, { ...room.snapshot, synced: false });
+      }
+      if (!unauthorized) {
+        clearTimeout(room.retryTimer);
+        room.retryTimer = setTimeout(() => startRoom(runtime, room), room.retryDelay);
+        room.retryDelay = Math.min(room.retryDelay * 2, 30_000);
       }
     } finally {
       room.inFlight = false;

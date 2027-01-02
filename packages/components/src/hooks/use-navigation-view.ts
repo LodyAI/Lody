@@ -7,6 +7,7 @@ import type {
   SessionPullRequestCiState,
   SessionPullRequestReadiness,
 } from '@lody/shared';
+import { isCanonicalUnsupportedError } from '@/providers/canonical-app-server-registry';
 import type { SessionSharingState } from '@/lib/session-sharing';
 import type {
   SidebarUpdatedItem,
@@ -564,6 +565,7 @@ export function useNavigationView({
   const [isLoading, setIsLoading] = useState(isActive);
   const [error, setError] = useState<unknown>(null);
   const [resyncNonce, setResyncNonce] = useState(0);
+  const [groupsReconnectTick, setGroupsReconnectTick] = useState(0);
 
   const listRef = useRef<NavigationList>(list);
   listRef.current = list;
@@ -577,6 +579,8 @@ export function useNavigationView({
   const staleResyncCountRef = useRef(0);
   const resyncedLayoutRef = useRef<number | null>(null);
   const lastQueryKeyRef = useRef<string>('');
+  const lastTransportRef = useRef<CanonicalNavigationTransport | null>(null);
+  const lastEnabledRef = useRef<boolean>(false);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reconnectAttemptRef = useRef(0);
 
@@ -649,6 +653,10 @@ export function useNavigationView({
         handleInvalidated();
         return;
       }
+      if (typeof reason === 'string' && /\bunsupported\b/i.test(reason)) {
+        clearReconnectTimer();
+        return;
+      }
       if (!mountedRef.current || invalidatedRef.current || reconnectTimerRef.current !== null) {
         return;
       }
@@ -664,7 +672,7 @@ export function useNavigationView({
         setResyncNonce((n) => n + 1);
       }, delayMs);
     },
-    [handleInvalidated]
+    [clearReconnectTimer, handleInvalidated]
   );
 
   const applyLayoutChange = useCallback(
@@ -720,25 +728,34 @@ export function useNavigationView({
   // Mount exactly 1 bounded watch on NavigationPart::Groups per active list/transport.
   useEffect(() => {
     const queryKey = `${listKey}\0${clampedLimit}`;
+    const queryChanged =
+      lastQueryKeyRef.current !== queryKey ||
+      lastTransportRef.current !== transport ||
+      lastEnabledRef.current !== enabled;
+    const isReconnect = !queryChanged && Boolean(transport) && enabled;
     if (lastQueryKeyRef.current !== queryKey) {
       lastQueryKeyRef.current = queryKey;
       staleResyncCountRef.current = 0;
       resyncedLayoutRef.current = null;
     }
+    lastTransportRef.current = transport;
+    lastEnabledRef.current = enabled;
 
     const epoch = (epochRef.current += 1);
     invalidatedRef.current = false;
-    layoutRevisionRef.current = null;
     closeAllWatches();
-    groupsStateRef.current = null;
-    rootsStateRef.current = {};
-    childrenStateRef.current = {};
-    setGroups(null);
-    setRootsByGroup({});
-    setChildrenByParent({});
-    setLayoutRevision(null);
-    setIsInvalidated(false);
-    setError(null);
+    if (!isReconnect) {
+      layoutRevisionRef.current = null;
+      groupsStateRef.current = null;
+      rootsStateRef.current = {};
+      childrenStateRef.current = {};
+      setGroups(null);
+      setRootsByGroup({});
+      setChildrenByParent({});
+      setLayoutRevision(null);
+      setIsInvalidated(false);
+      setError(null);
+    }
 
     if (!transport || !enabled) {
       clearReconnectTimer();
@@ -747,7 +764,7 @@ export function useNavigationView({
       return;
     }
 
-    setIsLoading(true);
+    setIsLoading(!isReconnect || groupsStateRef.current === null);
 
     const entry: ActiveWatchEntry = {
       epoch,
@@ -803,6 +820,9 @@ export function useNavigationView({
             groupsStateRef.current = nextSlice;
             setLayoutRevision(page.layoutRevision);
             setGroups(nextSlice);
+            if (isReconnect && prevLayout === page.layoutRevision) {
+              setGroupsReconnectTick((n) => n + 1);
+            }
             setIsLoading(false);
             setError(null);
             break;
@@ -856,12 +876,28 @@ export function useNavigationView({
       .catch((err) => {
         if (!isLive()) return;
         const code = err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined;
-        if (code === 'unauthorized' || code === 'forbidden' || code === -32006 || code === -32002) {
+        if (
+          code === 'unauthorized' ||
+          code === 'forbidden' ||
+          code === -32006 ||
+          code === -32002 ||
+          (err instanceof Error &&
+            /\bunauthorized\b|\bforbidden\b|\boutside the window scope\b|\brevoked\b/i.test(
+              err.message
+            ))
+        ) {
           handleInvalidated();
+          return;
+        }
+        if (isCanonicalUnsupportedError(err)) {
+          clearReconnectTimer();
+          setError(err);
+          setIsLoading(false);
           return;
         }
         setError(err);
         setIsLoading(false);
+        handleWatchClosed();
       });
 
     return () => {
@@ -1041,6 +1077,7 @@ export function useNavigationView({
     clampedLimit,
     layoutRevision,
     expandedGroups,
+    groupsReconnectTick,
     isInvalidated,
     handleInvalidated,
     handleWatchClosed,
@@ -1085,7 +1122,9 @@ export function useNavigationView({
       ) {
         closeEntry(entry);
         childrenWatchesRef.current.delete(parentId);
-        removedParents.push(parentId);
+        if (!eligibleParents.has(parentId)) {
+          removedParents.push(parentId);
+        }
       }
     }
     if (removedParents.length > 0) {
@@ -1226,6 +1265,7 @@ export function useNavigationView({
     clampedLimit,
     layoutRevision,
     parentsWithChildrenKey,
+    groupsReconnectTick,
     isInvalidated,
     handleInvalidated,
     handleWatchClosed,

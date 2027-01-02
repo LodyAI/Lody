@@ -467,5 +467,195 @@ describe('tour-repo', () => {
         vi.useRealTimers();
       }
     });
+
+    it('preserves loaded rows and retries canonical watchWorkspaceCatalog with bounded backoff when reopen fails', async () => {
+      vi.useFakeTimers();
+      const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        const callbacks: Array<(event: any) => void> = [];
+        let failRemaining = 0;
+        const watchWorkspaceCatalog = vi.fn(async (onEvent: (event: any) => void) => {
+          if (failRemaining > 0) {
+            failRemaining -= 1;
+            throw new Error('busy');
+          }
+          callbacks.push(onEvent);
+          const idx = callbacks.length;
+          onEvent({
+            kind: 'snapshot',
+            revision: idx,
+            consistency: 'live',
+            items: [
+              {
+                kind: 'pinSection',
+                id: `ps-${idx}`,
+                label: `Pinned ${idx}`,
+                orderKey: '0A',
+                collapsedByDefault: false,
+                revision: idx,
+              },
+            ],
+          });
+          return { close: vi.fn() };
+        });
+
+        setCanonicalWorkspaceTransportProvider({
+          createHistoryTransport: () => null,
+          createWorkspaceDataTransport: () => ({
+            readRuntimeState: async () => null,
+            watchWorkspaceCatalog,
+            watchMachineFlock: async () => ({ close: vi.fn() }),
+            watchSchedules: async () => ({ close: vi.fn() }),
+            watchBots: async () => ({ close: vi.fn() }),
+            watchInteractions: async () => ({ close: vi.fn() }),
+            readSessionMeta: async () => null,
+          }),
+        });
+
+        const runtime = {
+          workspaceId: 'ws-canonical-cat-reopen-fail',
+          repo: { openFlockDoc: vi.fn() },
+        } as unknown as WorkspaceRuntime;
+        const snapshots: WorkspaceCatalogSnapshot[] = [];
+        const lease = acquireWorkspaceCatalog(runtime, (snap) => snapshots.push(snap));
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(watchWorkspaceCatalog).toHaveBeenCalledTimes(1);
+        expect((snapshots.at(-1) ?? lease.snapshot).pinSections[0]?.id).toBe('ps-1');
+        expect((snapshots.at(-1) ?? lease.snapshot).synced).toBe(true);
+
+        // Close transiently, then fail 6 consecutive reopens (exceeds backoff ramp).
+        failRemaining = 6;
+        callbacks[0]!({ kind: 'closed', reason: 'bridge_disconnected' });
+
+        // First reopen after close happens at 1000ms and fails.
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(watchWorkspaceCatalog).toHaveBeenCalledTimes(2);
+        expect(snapshots.at(-1)?.pinSections[0]?.id).toBe('ps-1');
+        expect(snapshots.at(-1)?.loaded).toBe(true);
+        expect(snapshots.at(-1)?.synced).toBe(false);
+
+        for (const delay of [2_000, 4_000, 8_000, 16_000, 30_000]) {
+          const before = watchWorkspaceCatalog.mock.calls.length;
+          await vi.advanceTimersByTimeAsync(delay - 1);
+          expect(watchWorkspaceCatalog).toHaveBeenCalledTimes(before);
+          await vi.advanceTimersByTimeAsync(1);
+          expect(watchWorkspaceCatalog).toHaveBeenCalledTimes(before + 1);
+          expect(snapshots.at(-1)?.pinSections[0]?.id).toBe('ps-1');
+          expect(snapshots.at(-1)?.loaded).toBe(true);
+        }
+
+        // Next attempt (capped at 30_000ms) succeeds and refreshes rows.
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(watchWorkspaceCatalog).toHaveBeenCalledTimes(8);
+        expect(snapshots.at(-1)?.pinSections[0]?.id).toBe('ps-2');
+        expect(snapshots.at(-1)?.synced).toBe(true);
+        lease.release();
+      } finally {
+        log.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
+    it('stops retrying canonical watchWorkspaceCatalog on unauthorized, unsupported close, or release', async () => {
+      vi.useFakeTimers();
+      const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      try {
+        // 1. Rejected with unauthorized.
+        const unauthWatch = vi.fn(async () => {
+          throw Object.assign(new Error('forbidden'), { code: 'forbidden' });
+        });
+        setCanonicalWorkspaceTransportProvider({
+          createHistoryTransport: () => null,
+          createWorkspaceDataTransport: () => ({
+            readRuntimeState: async () => null,
+            watchWorkspaceCatalog: unauthWatch,
+            watchMachineFlock: async () => ({ close: vi.fn() }),
+            watchSchedules: async () => ({ close: vi.fn() }),
+            watchBots: async () => ({ close: vi.fn() }),
+            watchInteractions: async () => ({ close: vi.fn() }),
+            readSessionMeta: async () => null,
+          }),
+        });
+        const unauthLease = acquireWorkspaceCatalog(
+          {
+            workspaceId: 'ws-cat-unauth',
+            repo: { openFlockDoc: vi.fn() },
+          } as unknown as WorkspaceRuntime,
+          () => {}
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(unauthWatch).toHaveBeenCalledTimes(1);
+        unauthLease.release();
+
+        // 2. Closed with unsupported reason stops retrying permanently.
+        let onUnsup!: (event: any) => void;
+        const unsupCloseWatch = vi.fn(async (cb: (event: any) => void) => {
+          onUnsup = cb;
+          return { close: vi.fn() };
+        });
+        setCanonicalWorkspaceTransportProvider({
+          createHistoryTransport: () => null,
+          createWorkspaceDataTransport: () => ({
+            readRuntimeState: async () => null,
+            watchWorkspaceCatalog: unsupCloseWatch,
+            watchMachineFlock: async () => ({ close: vi.fn() }),
+            watchSchedules: async () => ({ close: vi.fn() }),
+            watchBots: async () => ({ close: vi.fn() }),
+            watchInteractions: async () => ({ close: vi.fn() }),
+            readSessionMeta: async () => null,
+          }),
+        });
+        const unsupLease = acquireWorkspaceCatalog(
+          {
+            workspaceId: 'ws-cat-unsup-close',
+            repo: { openFlockDoc: vi.fn() },
+          } as unknown as WorkspaceRuntime,
+          () => {}
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(unsupCloseWatch).toHaveBeenCalledTimes(1);
+        onUnsup({ kind: 'closed', reason: 'unsupported' });
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(unsupCloseWatch).toHaveBeenCalledTimes(1);
+        unsupLease.release();
+
+        // 3. Transient failure followed by release() stops retries cleanly.
+        const releaseWatch = vi.fn(async () => {
+          throw new Error('busy');
+        });
+        setCanonicalWorkspaceTransportProvider({
+          createHistoryTransport: () => null,
+          createWorkspaceDataTransport: () => ({
+            readRuntimeState: async () => null,
+            watchWorkspaceCatalog: releaseWatch,
+            watchMachineFlock: async () => ({ close: vi.fn() }),
+            watchSchedules: async () => ({ close: vi.fn() }),
+            watchBots: async () => ({ close: vi.fn() }),
+            watchInteractions: async () => ({ close: vi.fn() }),
+            readSessionMeta: async () => null,
+          }),
+        });
+        const relLease = acquireWorkspaceCatalog(
+          {
+            workspaceId: 'ws-cat-release',
+            repo: { openFlockDoc: vi.fn() },
+          } as unknown as WorkspaceRuntime,
+          () => {}
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(releaseWatch).toHaveBeenCalledTimes(1);
+        relLease.release();
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(releaseWatch).toHaveBeenCalledTimes(1);
+      } finally {
+        log.mockRestore();
+        vi.useRealTimers();
+      }
+    });
   });
 });
