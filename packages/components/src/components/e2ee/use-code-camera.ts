@@ -9,7 +9,7 @@ export function useCodeCamera(active: boolean, busy: boolean, onCode: (code: str
   const read = useRef<string | null>(null);
   /** The last code, while it is none of Lody's. */
   const [unknown, setUnknown] = useState<string | null>(null);
-  const { video, state } = useQrCamera(active, (text) => {
+  const { video, state, retry } = useQrCamera(active, (text) => {
     if (busy || text === read.current) return false;
     read.current = text;
     const wrong = localCodeError(text) !== null;
@@ -20,6 +20,7 @@ export function useCodeCamera(active: boolean, busy: boolean, onCode: (code: str
   return {
     video,
     state,
+    retry,
     blocked: state === 'denied' || state === 'unavailable',
     unknown,
     reset: () => {

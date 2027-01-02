@@ -35,7 +35,7 @@ export function E2eeAskForCode({
   /** What to open on that device. */
   workspaceName: string;
   email: string;
-} & Omit<ComponentProps<typeof E2eeDeviceCodeStep>, 'scan' | 'typed' | 'action'>) {
+} & Omit<ComponentProps<typeof E2eeDeviceCodeStep>, 'scan' | 'typed' | 'action' | 'handheld'>) {
   const { t } = useTranslation();
   if (purpose === 'app') {
     const place = handheld ? 'phone' : 'computer';
@@ -91,6 +91,7 @@ export function E2eeAskForCode({
     return (
       <E2eeDeviceCodeStep
         {...step}
+        handheld={handheld}
         scan={
           canScan
             ? {
@@ -112,7 +113,7 @@ export function E2eeAskForCode({
             />
           ),
           // Switching from a QR code or camera is explicit. An unsolicited input must not steal focus.
-          autoFocus: canScan || (phone && canShowCode),
+          autoFocus: (handheld && canScan) || (phone && canShowCode),
         }}
       />
     );
@@ -120,6 +121,7 @@ export function E2eeAskForCode({
   return (
     <E2eeDeviceCodeStep
       {...step}
+      handheld={handheld}
       scan={
         canScan
           ? {

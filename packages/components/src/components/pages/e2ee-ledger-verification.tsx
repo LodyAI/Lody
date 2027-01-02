@@ -256,10 +256,13 @@ async function openScanCamera() {
 /** Reads QR frames until one decodes, then releases the camera. A denied, absent or
  * busy camera reports `unavailable`; callers keep a manual fallback. The stream is
  * reopened when the page returns from the background or the track ends. A caller that
- * answers `false` keeps the camera on, for a code that may not be the wanted one. */
+ * answers `false` keeps the camera on, for a code that may not be the wanted one.
+ * `retry` asks for the camera once more: a computer's page stays visible while the person
+ * changes its settings. */
 export function useQrCamera(active: boolean, onCode: (text: string) => void | false) {
   const video = useRef<HTMLVideoElement>(null);
   const [state, setState] = useState<CameraState>('idle');
+  const [attempt, setAttempt] = useState(0);
   const latest = useRef(onCode);
   latest.current = onCode;
   useEffect(() => {
@@ -387,8 +390,8 @@ export function useQrCamera(active: boolean, onCode: (text: string) => void | fa
     document.addEventListener('visibilitychange', wake);
     start();
     return stop;
-  }, [active]);
-  return { video, state };
+  }, [active, attempt]);
+  return { video, state, retry: () => setAttempt((count) => count + 1) };
 }
 
 function VerifyDialog(props: {

@@ -208,8 +208,10 @@ export function E2eeAutomaticPairingInboxHost({
     );
   const workspace = useAtomValue(activeWorkspaceRuntimeAtom);
   const handheld = useIsHandheldScanner();
-  const canScan = handheld && cameraSupported();
-  const firstMode: DeviceCodeMode = canScan ? 'ask' : 'type';
+  const canScan = cameraSupported();
+  /** A computer has the keyboard at hand, so there the camera is the other way. */
+  const scansFirst = handheld && canScan;
+  const firstMode: DeviceCodeMode = scansFirst ? 'ask' : 'type';
   const canShowCode = canAddPhone(runtime);
   const canTakeCode = Boolean(runtime?.inspectAccountPairing && runtime.approveAccountPairing);
   const letsIn = opens.length > 0 && canTakeCode;
@@ -763,13 +765,13 @@ export function E2eeAutomaticPairingInboxHost({
           ...device,
           checked,
           review: () => review(id),
-          ...(canScan && !checked && !device.phone
+          ...(scansFirst && !checked && !device.phone
             ? { scan: () => review(id, 'scan'), type: () => review(id, 'type') }
             : {}),
           ...(refusable ? { refuse: () => refuseWaiting(id) } : {}),
         } satisfies E2eeWaitingDevice,
       })),
-    [canScan, devices, refuseWaiting, review]
+    [scansFirst, devices, refuseWaiting, review]
   );
   const requestsUi = useMemo((): E2eeDeviceRequestsUi => {
     const next = waitingDevices.find((item) => !item.asking);
@@ -871,7 +873,7 @@ export function E2eeAutomaticPairingInboxHost({
           email={email}
           mode={view.mode}
           onMode={(mode) => turn({ view: { ...view, mode } })}
-          canScan={canScan}
+          canScan={canScan && (handheld || purpose === 'computer')}
           code={entered.text}
           onEdit={(value) => edit(subject, { text: value, error: undefined })}
           onCode={(code) => void check(code)}
@@ -883,7 +885,8 @@ export function E2eeAutomaticPairingInboxHost({
               {request ? (
                 <E2eeNamedButton
                   variant="ghost"
-                  size="medium"
+                  // The size of what stands beside it: scanning, or this device's own code.
+                  size={purpose === 'computer' ? 'small' : 'medium'}
                   data-testid="e2ee-approval-not-mine"
                   onClick={() => void refuse(purpose, request)}
                 >

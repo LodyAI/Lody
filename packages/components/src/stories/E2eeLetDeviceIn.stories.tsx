@@ -28,7 +28,7 @@ const ACCOUNT = 'story-lin';
 const refusal = (code: string) => Object.assign(new Error(`e2ee_${code}`), { code });
 
 type HostProps = {
-  /** Where the person is: phones scan, computers show and take typed codes. */
+  /** Where the person is: phones scan, computers show and take typed codes, or scan too. */
   on: 'computer' | 'phone';
   /** A new device that announced itself. */
   asks?: 'phone' | 'computer';
@@ -311,6 +311,33 @@ export const SeveralWait: Story = {
 
 /** On a computer the code is typed or pasted. */
 export const ComputerAsks: Story = { args: { asks: 'computer' } };
+/** A camera is there, so scanning is offered beside typing. */
+export const ComputerAsksWithCamera: Story = {
+  args: { asks: 'computer' },
+  beforeEach: () => syntheticCamera(''),
+};
+/** The other computer's screen is held up to this one's camera. */
+export const ComputerScan: Story = {
+  args: { asks: 'computer' },
+  beforeEach: () => syntheticCamera(''),
+  play: steps(click('e2ee-approval-scan-start')),
+};
+export const ComputerScanNotLody: Story = {
+  args: { asks: 'computer' },
+  beforeEach: () => syntheticCamera('https://example.invalid/menu'),
+  play: steps(click('e2ee-approval-scan-start')),
+};
+/** The camera read the code: the same question as after typing it. */
+export const ComputerScanned: Story = {
+  args: { asks: 'computer' },
+  beforeEach: () => syntheticCamera(`lody://pair/${CODE.replaceAll('-', '')}`),
+  play: steps(click('e2ee-approval-scan-start')),
+};
+export const ComputerCameraOff: Story = {
+  args: { asks: 'computer' },
+  beforeEach: () => syntheticCamera(null),
+  play: steps(click('e2ee-approval-scan-start')),
+};
 /** No request uses the code any more. */
 export const ComputerCodeUnknown: Story = {
   args: { asks: 'computer', code: 'unknown' },
@@ -345,6 +372,10 @@ export const RequestOver: Story = {
 };
 export const ComputerIsIn: Story = { args: { asks: 'computer' }, play: steps(enterCode, allow) };
 export const AddComputer: Story = { play: steps(click('story-addComputer')) };
+export const AddComputerWithCamera: Story = {
+  beforeEach: () => syntheticCamera(''),
+  play: steps(click('story-addComputer')),
+};
 export const MoveToApp: Story = { play: steps(click('story-moveToApp')) };
 export const ComputerWaits: Story = { args: { asks: 'computer' }, play: steps(close) };
 

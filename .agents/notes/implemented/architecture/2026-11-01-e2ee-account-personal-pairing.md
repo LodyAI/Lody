@@ -333,6 +333,12 @@ The owner approved §11 of the [post-quantum decision](2026-12-03-e2ee-pq-signat
 
 Runtime tests in `packages/e2ee-client/test/account-pairing.test.ts` and component tests in `packages/components/tests/e2ee-account-pairing*.test.tsx` cover the request that never sends its code to the relay, refusal before a code, a code from no request, workspace deselection, retries and the multi-window refusal. Real-camera scanning and packaged apps are unverified.
 
+## A computer scans another computer (2027-01-02)
+
+Typing 28 characters was the only way between two computers. The owner was offered a camera scan, or other ways that need a new protocol, and chose the scan. A computer whose browser has a camera interface now offers **Scan QR code** beside typing a new computer's code. This replaces the earlier rule that computers only show codes. The scanned text goes through the same `verifyAutomaticPairingCode` or `inspectAccountPairing` check as a typed one, so the protocol and the separate Allow step are unchanged.
+
+Typing stays first, because the question opens by itself and must not ask for the camera unprompted. A phone's code and the app's code on the same computer are still typed. A new computer never scans to join. The preview is mirrored on a computer, since its camera faces the person. Whether a camera exists is known only once it opens; without one, or without permission, the same step offers another try and typing. Real webcams and the packaged app are unverified.
+
 ## Adding a phone from a computer (2026-12-10)
 
 The owner was offered (A) after the scan, one more click on the computer to allow the phone, or (B) scanning alone admits the phone, and answered "ok A". The accepted proposal also said that scanning happens inside Lody, the system camera is not supported for now, and the phone gets scan entries on its home screen and on the page where it waits to join. This brings back the code a computer shows, but not Instant QR: a captured code only lets a device of the same account ask.

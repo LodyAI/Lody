@@ -946,8 +946,10 @@ describe('QR camera', () => {
       value: { getUserMedia },
     });
     const states: string[] = [];
+    let again = () => {};
     function Probe() {
-      const { video, state } = useQrCamera(true, () => {});
+      const { video, state, retry } = useQrCamera(true, () => {});
+      again = retry;
       states.push(state);
       return <video ref={video} />;
     }
@@ -958,6 +960,7 @@ describe('QR camera', () => {
     for (let turn = 0; turn < 5; turn++) await act(async () => {});
     return {
       states,
+      retry: () => act(async () => again()),
       unmount: async () => {
         await act(async () => probeRoot.unmount());
         host.remove();
@@ -967,7 +970,7 @@ describe('QR camera', () => {
   };
   const failure = (name: string) => Object.assign(new Error(name), { name });
 
-  it('never asks a camera that was denied a second time', async () => {
+  it('asks a camera that was denied a second time only when the person tries again', async () => {
     const asked: MediaStreamConstraints[] = [];
     const probe = await mount(async (constraints) => {
       asked.push(constraints);
@@ -978,6 +981,9 @@ describe('QR camera', () => {
       facingMode: { ideal: 'environment' },
       width: { ideal: 720 },
     });
+    expect(probe.states.at(-1)).toBe('denied');
+    await probe.retry();
+    expect(asked).toHaveLength(2);
     expect(probe.states.at(-1)).toBe('denied');
     await probe.unmount();
   });

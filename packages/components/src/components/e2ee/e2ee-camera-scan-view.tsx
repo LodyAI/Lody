@@ -6,6 +6,7 @@ import { Button } from '@lody/ui/button';
 import { dialog as dialogTokens } from '@lody/ui/dialog/dialog.tokens.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text as type } from '@lody/ui/tokens/scales.stylex';
+import { useIsHandheldScanner } from '@/hooks/use-mobile';
 import { E2eeCodeCamera } from './e2ee-code-camera';
 import { E2eeCameraPermissionArt } from './e2ee-illustrations';
 import { E2eeProblemLine } from './e2ee-problem-line';
@@ -61,6 +62,7 @@ export function E2eeCameraScanView({
 }) {
   const { t } = useTranslation();
   const { state, blocked } = camera;
+  const handheld = useIsHandheldScanner();
   const actionSize = dialog ? undefined : ('large' as const);
   const status = busy ? (
     <E2eeWaitingLine>{t('e2ee.letIn.checking')}</E2eeWaitingLine>
@@ -70,8 +72,19 @@ export function E2eeCameraScanView({
   return (
     <E2eeStep
       dialog={dialog}
-      title={t(blocked ? 'e2ee.letIn.camera.title' : 'e2ee.letIn.point')}
-      text={blocked && t(`e2ee.letIn.camera.${state}`)}
+      title={t(
+        blocked
+          ? 'e2ee.letIn.camera.title'
+          : handheld
+            ? 'e2ee.letIn.point'
+            : 'e2ee.letIn.camera.computer.point'
+      )}
+      text={
+        blocked
+          ? t(handheld ? `e2ee.letIn.camera.${state}` : `e2ee.letIn.camera.computer.${state}`)
+          : // A phone said so before the camera opened.
+            !handheld && t('e2ee.letIn.neverScan')
+      }
       actions={
         blocked && (
           <Button size={actionSize} data-testid={typeTestId} onClick={onType}>
@@ -83,6 +96,16 @@ export function E2eeCameraScanView({
       links={
         <>
           {leadingLinks}
+          {blocked && !handheld && (
+            <Button
+              variant="ghost"
+              size="medium"
+              data-testid="e2ee-camera-retry"
+              onClick={camera.retry}
+            >
+              {t('e2ee.letIn.partial.again')}
+            </Button>
+          )}
           {!blocked && (
             <Button variant="ghost" size="medium" data-testid={typeTestId} onClick={onType}>
               {t('e2ee.letIn.type')}

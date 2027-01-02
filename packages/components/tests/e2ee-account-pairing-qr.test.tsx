@@ -568,6 +568,57 @@ describe('instant QR join and form-factor pairing', () => {
     }
   });
 
+  it('on a computer starts with typing and can scan the new computer’s code instead', async () => {
+    const restoreCamera = withCamera();
+    const scanned = `lody://pair/${CODE.replace(/-/g, '')}`;
+    const checked: [string, string][] = [];
+    const approved: string[] = [];
+    const runtime = {
+      pendingAutomaticPairing: async () => [review],
+      verifyAutomaticPairingCode: async (id: string, code: string) => {
+        checked.push([id, code]);
+        return verifiedReview;
+      },
+      approveAutomaticPairing: async (id: string, ids?: readonly string[]) => {
+        approved.push(id);
+        return admitted(ids);
+      },
+      declineAutomaticPairing: async () => {},
+    } as unknown as E2eeWorkspaceRuntime;
+    const find = (testId: string) => document.querySelector(`[data-testid="${testId}"]`);
+    try {
+      await act(async () =>
+        root.render(
+          <ForceDesktopLayoutProvider>
+            <E2eeAutomaticPairingInbox runtime={runtime} />
+          </ForceDesktopLayoutProvider>
+        )
+      );
+      await flush();
+      // It opened by itself, so neither the camera nor the focus is taken.
+      expect(qr.scan).toBeNull();
+      expect(find('e2ee-approval-code')).not.toBeNull();
+      expect(document.activeElement).not.toBe(find('e2ee-approval-code'));
+      await press('e2ee-approval-scan-start');
+      expect(find('e2ee-approval-scan')).not.toBeNull();
+      expect(document.body.textContent).toContain('e2ee.letIn.neverScan');
+      await press('e2ee-approval-type');
+      expect(find('e2ee-approval-scan')).toBeNull();
+      expect(find('e2ee-approval-code')).not.toBeNull();
+      await press('e2ee-approval-scan-start');
+      await act(async () => qr.scan!(scanned));
+      await flush();
+      expect(checked).toEqual([['request', scanned]]);
+      // Scanning signs nothing.
+      expect(approved).toEqual([]);
+      await press('e2ee-approval-authorize');
+      await flush();
+      expect(approved).toEqual(['request']);
+    } finally {
+      restoreCamera();
+    }
+  });
+
   it.each(['phone', 'computer'] as const)(
     'on a new %s says which other device to open, and who shows the code',
     async (form) => {
