@@ -12,12 +12,17 @@ import {
 import { canReadSessionForCliRequester } from '@/lib/cloud-cli-port';
 import { LODY_AUTH_URL } from '@/utils/const';
 import {
+  createBotChildWatchDoc,
+  deleteBotChildWatchFromBotFlock,
   isContainedSession,
   isBotSession,
+  readBotChildWatchesFromBotFlock,
   readSessionBotContextKind,
+  readSessionBotId,
   type MemoryBinding,
   type ScheduleCommand,
 } from '@lody/shared';
+import { upsertBotChildWatchInRepo, withBotStateFlockWrite } from '@/bot/bot-catalog';
 import {
   COLLAB_REQUEST_ALLOWED_MCP_TOOLS,
   isToolAllowedForBotExposure,
@@ -964,6 +969,12 @@ const SessionChatToolInputSchema = z
         `Quote messages with their recorded authors. The source defaults to this Session. Longer quotes show the first and last ${MAX_QUOTE_CHARS / 2} characters with a source reference. Unreadable messages are marked unverified.`
       ),
     attachments: InputAttachmentPathsSchema,
+    notifyOnResponse: z
+      .boolean()
+      .optional()
+      .describe(
+        'Bot sessions only: when true, arm a one-shot durable settle/block wake on this target session; when false, disarm any armed watch.'
+      ),
     wait: z
       .boolean()
       .optional()
@@ -4977,6 +4988,54 @@ const assertTriggerTurnDelegationAllowed = async (args: {
   });
 };
 
+const applySessionChatNotifyOnResponse = async (args: {
+  manager: LoroDocumentManager;
+  workspaceId: WorkspaceId;
+  currentSession: SessionMeta;
+  targetSession: SessionMeta;
+  notifyOnResponse: boolean | undefined;
+}): Promise<void> => {
+  if (args.notifyOnResponse === undefined || !isBotSession(args.currentSession)) return;
+  const botId = readSessionBotId(args.currentSession);
+  if (!botId) return;
+  const ownerUserId = args.currentSession.userId?.trim();
+  if (!ownerUserId) return;
+  if (args.targetSession.userId && args.targetSession.userId !== ownerUserId) return;
+  const childSessionId = args.targetSession.id as SessionId;
+  if (args.notifyOnResponse === false) {
+    await withBotStateFlockWrite(args.manager.repo, args.workspaceId, botId, (flock) => {
+      const existing = readBotChildWatchesFromBotFlock(flock)[childSessionId];
+      if (!existing || existing.parentSessionId !== args.currentSession.id) return false;
+      return deleteBotChildWatchFromBotFlock(flock, childSessionId);
+    });
+    return;
+  }
+  await upsertBotChildWatchInRepo(
+    args.manager.repo,
+    args.workspaceId,
+    botId,
+    childSessionId,
+    (existing) => {
+      if (
+        existing &&
+        existing.status === 'armed' &&
+        existing.parentSessionId !== args.currentSession.id
+      ) {
+        return existing;
+      }
+      return createBotChildWatchDoc({
+        childSessionId,
+        parentSessionId: args.currentSession.id as SessionId,
+        botId,
+        ownerUserId,
+        notifyOnResponse: true,
+        watchId: randomUUID(),
+        now: getServerNow(),
+      });
+    }
+  );
+};
+
 const startSessionChatOperation = async (args: SessionChatToolInput): Promise<unknown> => {
   if (!args.operationId) {
     throw new Error('operationId is required');
@@ -5266,6 +5325,15 @@ const startSessionChatOperation = async (args: SessionChatToolInput): Promise<un
           materializationClaimToken
         )
       );
+      if (targetSession && args.notifyOnResponse !== undefined) {
+        await applySessionChatNotifyOnResponse({
+          manager,
+          workspaceId: workspace.id as WorkspaceId,
+          currentSession,
+          targetSession,
+          notifyOnResponse: args.notifyOnResponse,
+        });
+      }
       const snapshot = await snapshotOperation(ctx.sessionId as SessionId, args.operationId!);
       // Response-only receipt: never persisted, so older readers are unaffected.
       return result.delivery ? { ...snapshot, delivery: result.delivery } : snapshot;
@@ -7664,6 +7732,13 @@ export function buildSessionToolServer(
             undefined,
             toDelegatedSessionRequester(invoking.identity)
           );
+          await applySessionChatNotifyOnResponse({
+            manager,
+            workspaceId: workspace.id as WorkspaceId,
+            currentSession,
+            targetSession,
+            notifyOnResponse: args.notifyOnResponse,
+          });
           const response = {
             ok: true,
             sessionId: result.sessionId,

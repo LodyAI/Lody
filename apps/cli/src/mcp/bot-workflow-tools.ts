@@ -5,24 +5,20 @@ import {
   BOT_PROMISE_MAX_RESCHEDULES,
   buildWatchedPrKey,
   closeBotPromise,
-  createBotChildWatchDoc,
   createBotPromiseDoc,
   createDefaultBoardStatuses,
   createDefaultBotPrWatchGuard,
   deleteBotBoardFromBotFlock,
-  deleteBotChildWatchFromBotFlock,
   deleteBotTicketFromBotFlock,
   findUnresolvedTicketBlockers,
   getServerNow,
   getSessionRoomId,
   groupWatchedPrStacks,
-  hasFailedLatestTurn,
   normalizeBotBoardEntityId,
   normalizeBotPromiseId,
   normalizeGitHubRepoFullName,
   parseGitHubPrCoordinate,
   readBotBoardsFromBotFlock,
-  readBotChildWatchesFromBotFlock,
   readBotTicketsFromBotFlock,
   readSessionBotId,
   rescheduleBotPromise,
@@ -46,11 +42,9 @@ import { resolveSessionLinkId } from '@lody/shared/session-link';
 import {
   deleteBotWatchedPrInRepo,
   readBotBoardsFromRepo,
-  readBotChildWatchesFromRepo,
   readBotPromisesFromRepo,
   readBotTicketsFromRepo,
   readBotWatchedPrsFromRepo,
-  upsertBotChildWatchInRepo,
   upsertBotPromiseInRepo,
   upsertBotWatchedPrInRepo,
   withBotStateFlockWrite,
@@ -79,7 +73,6 @@ import {
   BOT_PR_TOOL_NAME,
   BOT_PROMISE_TOOL_NAME,
   BOT_TICKET_TOOL_NAME,
-  BOT_WATCH_CHILD_TOOL_NAME,
 } from '@/bot/bot-tools-policy';
 import { getAliveDocMeta } from '@/lib/loro/repo-existence';
 import type { DaemonWorkspace } from '@/lib/session-command-environment';
@@ -147,33 +140,6 @@ export interface RegisterBotWorkflowToolsDeps {
   readonly jsonTextResult: (payload: unknown) => CallToolResult;
   readonly mcpErrorResult: (error: unknown) => CallToolResult;
 }
-
-const WatchChildInputSchema = z
-  .object({
-    action: z
-      .enum(['watch', 'cancel', 'list'])
-      .describe('"watch" arms a durable one-shot wake; "cancel" disarms; "list" shows watches.'),
-    childSessionId: z
-      .string()
-      .trim()
-      .min(1)
-      .max(240)
-      .optional()
-      .describe('Target child sessionId or lody://session/<id> URI.'),
-    notifyOnResponse: z
-      .boolean()
-      .optional()
-      .describe(
-        'When true (default), wake this Bot once when the child completes, fails, or blocks.'
-      ),
-    note: z
-      .string()
-      .trim()
-      .max(500)
-      .optional()
-      .describe('Optional note included in the wake prompt.'),
-  })
-  .strict();
 
 const PromiseInputSchema = z
   .object({
@@ -602,117 +568,6 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
     jsonTextResult,
     mcpErrorResult,
   } = deps;
-
-  if (isToolAllowed(BOT_WATCH_CHILD_TOOL_NAME)) {
-    registerSessionTool(
-      BOT_WATCH_CHILD_TOOL_NAME,
-      {
-        summary: 'Subscribe to a one-shot wake when a child conversation settles or blocks',
-        title: 'Watch child session',
-        description:
-          'Arm a durable one-shot wake (`notifyOnResponse`) for a child session so this Bot wakes once when the child completes or fails (and once when it blocks), even if sleeping. Actions: watch, cancel, list.',
-        inputSchema: WatchChildInputSchema,
-        exemptFromHelp: true,
-      },
-      async (args) => {
-        try {
-          const context = await resolveBotToolContext({
-            toolName: BOT_WATCH_CHILD_TOOL_NAME,
-            requireBotSession: true,
-            resolveCallerBot: true,
-          });
-          const { botId, ownerUserId } = requireOwnerBot(context, BOT_WATCH_CHILD_TOOL_NAME);
-          if (args.action === 'list') {
-            const watches = await readBotChildWatchesFromRepo(
-              context.daemon.manager.repo,
-              context.workspaceId,
-              botId
-            );
-            return jsonTextResult({ ok: true, watches: Object.values(watches) });
-          }
-          if (!args.childSessionId) throw new Error('childSessionId is required');
-          const childSessionId = resolveSessionLinkId(
-            args.childSessionId,
-            context.workspaceId
-          ) as SessionId;
-          if (args.action === 'cancel') {
-            const removed = await withBotStateFlockWrite(
-              context.daemon.manager.repo,
-              context.workspaceId,
-              botId,
-              (flock) => {
-                const existing = readBotChildWatchesFromBotFlock(flock)[childSessionId];
-                if (!existing) return false;
-                if (existing.parentSessionId !== context.sessionId) {
-                  throw new Error('Cannot cancel a watch owned by another parent session');
-                }
-                return deleteBotChildWatchFromBotFlock(flock, childSessionId);
-              }
-            );
-            return jsonTextResult({ ok: true, childSessionId, cancelled: removed });
-          }
-          const childMeta = await getAliveDocMeta<SessionMeta>(
-            context.daemon.manager,
-            getSessionRoomId(childSessionId)
-          ).catch(() => undefined);
-          if (!childMeta) throw new Error(`Child session not found: ${childSessionId}`);
-          if (childMeta.userId && childMeta.userId !== ownerUserId) {
-            throw new Error('Cannot watch a session owned by another user');
-          }
-          const isBlocked =
-            childMeta.status?.type === 'requestPermission' ||
-            childMeta.bot?.turnState === 'blocked';
-          const settledReason = hasFailedLatestTurn(childMeta)
-            ? 'failed'
-            : !isBlocked &&
-                childMeta.status?.type === 'idle' &&
-                Boolean(childMeta.lastHandledUserMsgId) &&
-                childMeta.lastHandledUserMsgId === childMeta.latestUserMsgId
-              ? 'completed'
-              : null;
-          if (settledReason) {
-            // Do not arm a watch for an already-settled turn (avoids spurious wakes).
-            return jsonTextResult({
-              ok: true,
-              alreadySettled: true,
-              settledReason,
-              childSessionId,
-            });
-          }
-          const watch = await upsertBotChildWatchInRepo(
-            context.daemon.manager.repo,
-            context.workspaceId,
-            botId,
-            childSessionId,
-            (existing) => {
-              if (
-                existing &&
-                existing.status === 'armed' &&
-                existing.parentSessionId !== context.sessionId
-              ) {
-                throw new Error(
-                  `Child session ${childSessionId} is already watched by another parent session`
-                );
-              }
-              return createBotChildWatchDoc({
-                childSessionId,
-                parentSessionId: context.sessionId,
-                botId,
-                ownerUserId,
-                notifyOnResponse: args.notifyOnResponse,
-                note: args.note,
-                watchId: randomUUID(),
-                now: getServerNow(),
-              });
-            }
-          );
-          return jsonTextResult({ ok: true, watch, alreadySettled: false });
-        } catch (error) {
-          return mcpErrorResult(error);
-        }
-      }
-    );
-  }
 
   if (isToolAllowed(BOT_PROMISE_TOOL_NAME)) {
     registerSessionTool(

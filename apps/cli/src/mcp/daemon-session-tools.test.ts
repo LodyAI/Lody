@@ -3373,6 +3373,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
             'lody_bot_inbox',
             'lody_bot_question',
             'lody_bot_work_item',
+            'lody_bot_watch_child',
             'lody_bot_trigger',
             'lody_bot_connector',
             'lody_bot_manage',
@@ -3387,13 +3388,16 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
             'lody_bot_react',
             'lody_bot_inbox',
             'lody_bot_question',
-            'lody_bot_work_item',
+            'lody_bot_promise',
+            'lody_bot_board',
+            'lody_bot_ticket',
+            'lody_bot_pr',
             'lody_bot_trigger',
             'lody_bot_connector',
             'lody_bot_manage',
             'lody_bot_request',
           ],
-          exclude: [],
+          exclude: ['lody_bot_work_item', 'lody_bot_watch_child'],
         },
         {
           exposure: 'owner_specialist',
@@ -3403,24 +3407,24 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
             'lody_bot_react',
             'lody_bot_inbox',
             'lody_bot_question',
-            'lody_bot_work_item',
+            'lody_bot_promise',
+            'lody_bot_board',
+            'lody_bot_ticket',
+            'lody_bot_pr',
             'lody_bot_trigger',
             'lody_bot_connector',
             'lody_bot_manage',
           ],
-          exclude: ['lody_bot_request'],
+          exclude: ['lody_bot_request', 'lody_bot_work_item', 'lody_bot_watch_child'],
         },
         {
           exposure: 'member',
-          include: [
-            'lody_bot_send_message',
-            'lody_bot_set_status',
-            'lody_bot_react',
-            'lody_bot_work_item',
-          ],
+          include: ['lody_bot_send_message', 'lody_bot_set_status', 'lody_bot_react'],
           exclude: [
             'lody_bot_inbox',
             'lody_bot_question',
+            'lody_bot_work_item',
+            'lody_bot_watch_child',
             'lody_bot_trigger',
             'lody_bot_connector',
             'lody_bot_manage',
@@ -3429,10 +3433,12 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         },
         {
           exposure: 'trigger',
-          include: ['lody_bot_send_message', 'lody_bot_inbox', 'lody_bot_work_item'],
+          include: ['lody_bot_send_message', 'lody_bot_inbox', 'lody_bot_promise'],
           exclude: [
             'lody_bot_set_status',
             'lody_bot_react',
+            'lody_bot_work_item',
+            'lody_bot_watch_child',
             'lody_bot_trigger',
             'lody_bot_connector',
             'lody_bot_manage',
@@ -3444,12 +3450,14 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
           include: [
             'lody_bot_send_message',
             'lody_bot_inbox',
-            'lody_bot_work_item',
+            'lody_bot_promise',
             'lody_session_create',
           ],
           exclude: [
             'lody_bot_set_status',
             'lody_bot_react',
+            'lody_bot_work_item',
+            'lody_bot_watch_child',
             'lody_bot_trigger',
             'lody_bot_connector',
             'lody_bot_manage',
@@ -3857,74 +3865,11 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         });
       }
 
-      const rejectedForeign = await call('lody_bot_work_item', {
-        workItemId: implSessionId,
-        members: [{ sessionId: foreignSessionId, role: 'review' }],
-      });
-      expect(rejectedForeign.isError).toBe(true);
-      expect(JSON.stringify(rejectedForeign.content)).toContain(
-        'Cannot group a conversation owned by another user: child-foreign-group'
-      );
-
-      const groupResult = await call('lody_bot_work_item', {
-        workItemId: `lody://session/${implSessionId}?workspace=${workspaceId}`,
-        title: 'ACP submodule token refresh',
-        mode: 'direct',
-        members: [
-          {
-            sessionId: `lody://session/${implSessionId}?workspace=${workspaceId}`,
-            role: 'implement',
-          },
-          { sessionId: reviewSessionId, role: 'review' },
-        ],
-        externalRefs: [
-          { kind: 'linear_issue', label: 'ENG-204', uri: 'https://linear.app/lody/issue/ENG-204' },
-        ],
-      });
-      expect(groupResult.isError, JSON.stringify(groupResult.content)).not.toBe(true);
-      expect((await sessionDoc.getDocState())?.workItems?.[implSessionId]).toMatchObject({
-        id: implSessionId,
-        title: 'ACP submodule token refresh',
-        mode: 'direct',
-        externalRefs: [
-          { kind: 'linear_issue', label: 'ENG-204', uri: 'https://linear.app/lody/issue/ENG-204' },
-        ],
-      });
-
-      const proposedRes = await call('lody_bot_work_item', {
-        workItemId: 'wi-proposed-card',
-        title: 'Confirm cache migration plan',
-        stage: 'proposed',
-        summary: 'Migrate local cache index before enabling multi-window sync.',
-        pendingAction: 'Confirm whether to run automatic migration on startup.',
-      });
-      expect(proposedRes.isError, JSON.stringify(proposedRes.content)).not.toBe(true);
-      expect((await sessionDoc.getDocState())?.workItems?.['wi-proposed-card']).toMatchObject({
-        id: 'wi-proposed-card',
-        stage: 'proposed',
-        pendingAction: 'Confirm whether to run automatic migration on startup.',
-      });
-
-      const startedRes = await call('lody_bot_work_item', {
-        workItemId: 'wi-proposed-card',
-        stage: 'working',
-        progressNote: 'Dispatched implementation worker for cache index migration.',
-      });
-      expect(startedRes.isError, JSON.stringify(startedRes.content)).not.toBe(true);
-      const startedItem = (await sessionDoc.getDocState())?.workItems?.['wi-proposed-card'];
-      expect(startedItem).toMatchObject({
-        id: 'wi-proposed-card',
-        stage: 'working',
-        progressNote: 'Dispatched implementation worker for cache index migration.',
-      });
-      expect(startedItem?.pendingAction).toBeUndefined();
-      expect((await manager.repo.getDocMeta(getSessionRoomId(implSessionId)))?.meta).toMatchObject({
-        workItemId: implSessionId,
-        workItemRole: 'implement',
-      });
-      expect(
-        (await manager.repo.getDocMeta(getSessionRoomId(reviewSessionId)))?.meta
-      ).toMatchObject({ workItemId: implSessionId, workItemRole: 'review' });
+      for (const sid of [implSessionId, reviewSessionId]) {
+        await manager.repo.upsertDocMeta(getSessionRoomId(sid), {
+          workItemId: implSessionId,
+        });
+      }
 
       await backend.openAssistantTurn({
         turnId: 'assistant:user-grouped-turn',
@@ -4380,38 +4325,6 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
           status: { type: 'idle' },
           isArchived: false,
           createdAt: '2026-12-06T00:02:00.000Z',
-        });
-        const teammateWorkItemRes = await call(
-          'lody_bot_work_item',
-          {
-            workItemId: 'wi-shared-team',
-            title: 'Shared release follow-up',
-            stage: 'working',
-            members: [{ sessionId: teammateChildId, role: 'verify' }],
-          },
-          nonOwnerDaemon,
-          sharedThreadId
-        );
-        expect(teammateWorkItemRes.isError, JSON.stringify(teammateWorkItemRes.content)).not.toBe(
-          true
-        );
-        const rejectedForeignOnShared = await call(
-          'lody_bot_work_item',
-          {
-            workItemId: 'wi-shared-team',
-            members: [{ sessionId: unrelatedForeignId, role: 'hijack' }],
-          },
-          nonOwnerDaemon,
-          sharedThreadId
-        );
-        expect(rejectedForeignOnShared.isError).toBe(true);
-        const botStateFlock = await manager.repo.openFlockDoc(
-          getBotStateFlockDocId(workspaceId, specialistBotId)
-        );
-        expect(readBotWorkItemsFromBotFlock(botStateFlock.flock)['wi-shared-team']).toMatchObject({
-          id: 'wi-shared-team',
-          title: 'Shared release follow-up',
-          stage: 'working',
         });
       } finally {
         await triggerService.dispose();

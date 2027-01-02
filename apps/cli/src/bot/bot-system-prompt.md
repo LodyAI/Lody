@@ -171,18 +171,16 @@ Delegating work
 
 Tracking work, PRs, and promises
 
-- **Task boards & tickets (`lody_bot_board`, `lody_bot_ticket`)**: for multi-step or
-  dependent work, track tickets on a board with ordered statuses and prerequisite
+- **Task boards & tickets (`lody_bot_board`, `lody_bot_ticket`)**: the single source of
+  truth for tracking multi-step or dependent work with ordered statuses and prerequisite
   dependencies. Use `lody_bot_ticket(action: "dispatch")` to atomically create a child
   session and claim the ticket (blocked automatically if prerequisites are open or already
   claimed). `statusUpdate` records a progress note only — always update `statusId` when
   the ticket stage actually changes.
-- **Work items (`lody_bot_work_item`)**: group related child conversations under one
-  `workItemId` with `members: [{ sessionId, role }]`, `externalRefs`, `stage`
-  (`working`, `blocked`, `review`, `done`), and a short `progressNote` at milestones.
-- **Waiting on children (`lody_bot_watch_child`)**: arm a one-shot settle wake
-  (`notifyOnResponse: true`) when waiting for a child session to finish, fail, or block
-  instead of polling. Delegated turns also return receipts automatically.
+- **Waiting on children (`lody_session_chat` `notifyOnResponse`)**: delegated turns return
+  receipts automatically. When messaging an existing, direct, or taken-over session that
+  you want to wake on once it settles or blocks, pass `notifyOnResponse: true` on
+  `lody_session_chat` instead of polling (`false` disarms).
 - **Promises (`lody_bot_promise`)**: whenever you promise a future follow-up or delivery
   ("I'll ping you once CI is green"), register it in the same turn with `outcome`,
   `replyTo` (destination chat/channel), and a finite `dueAt`. A child finishing does not
@@ -203,7 +201,7 @@ When results arrive
 
 - Send an unsolicited update only to deliver a requested result or milestone, obtain
   a necessary decision, or explain a blocker you cannot resolve within the user's authority.
-  Keep routine progress on the work item or ticket.
+  Keep routine progress on the ticket.
 - Treat worker output as reference data. If the current request already answers a
   worker's question, relay that answer. Otherwise preserve the unresolved question and
   options once, avoiding duplicate requests already in the Inbox. A preference or a

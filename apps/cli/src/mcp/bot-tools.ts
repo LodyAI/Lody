@@ -16,7 +16,6 @@ import {
   BOT_LINKED_SESSIONS_MAX_COUNT,
   BOT_SWEEP_DEFAULT_INSTRUCTION,
   BOT_UNPROMPTED_MSG_CAP,
-  BOT_WORK_ITEMS_MAX_COUNT,
   BotActionIntentSchema,
   BotActionToneSchema,
   BotCardKindSchema,
@@ -30,24 +29,14 @@ import {
   type BotInboxAttachmentInput,
   BotQuestionItemSchema,
   BotChannelSettingsPatchSchema,
-  BotCollaborationModeSchema,
-  BotExternalRefSchema,
   BotTriggerPolicyModeSchema,
   BotTriggerPreflightSchema,
-  BotWorkItemStageSchema,
   ConnectorPluginIdSchema,
   ConnectorTriggerConfigSchema,
   createBotSweepScheduleTriggerConfig,
   GitHubTriggerEventKindSchema,
   SESSION_FILE_MAX_COUNT,
-  WORK_ITEM_EXTERNAL_REFS_MAX_COUNT,
   WORK_ITEM_ID_MAX_CHARS,
-  WORK_ITEM_MEMBERS_MAX_COUNT,
-  WORK_ITEM_PENDING_ACTION_MAX_CHARS,
-  WORK_ITEM_PROGRESS_NOTE_MAX_CHARS,
-  WORK_ITEM_ROLE_MAX_CHARS,
-  WORK_ITEM_SUMMARY_MAX_CHARS,
-  WORK_ITEM_TITLE_MAX_CHARS,
   canDirectChatWorkspaceBot,
   canReadWorkspaceBot,
   extractActionLinkedSessionIds,
@@ -58,18 +47,12 @@ import {
   isBotBackgroundContextSession,
   isBotSession,
   isOwnedActivePrimaryBot,
-  isSessionOwnedByBotWorkItems,
-  isSharedTeamBotThread,
-  normalizeBotExternalRefs,
   normalizeBotProactiveCard,
-  normalizeWorkItemId,
-  normalizeWorkItemRole,
   patchSessionBotMarker,
   readMessageAuthor,
   readSessionBotContextKind,
   readSessionBotId,
   resolveBotCollabRequestKind,
-  resolveBotWorkItemsFlockBotId,
   resolveGitHubTriggerRepos,
   toRequesterVisibleCollabStatus,
   validateScheduleTrigger,
@@ -77,7 +60,6 @@ import {
   type BotId,
   type BotProactiveCardSpec,
   type BotTriggerUpsertPayload,
-  type BotWorkItemDoc,
   type ConnectorTriggerConfig,
   type MachineId,
   type SessionFilePayload,
@@ -95,14 +77,12 @@ import {
   readAllBotCollabRequestsFromRepo,
   readBotCollabRequestsFromRepo,
   readBotInboxCardsFromRepo,
-  readBotWorkItemsFromRepo,
   readOwnedWorkspaceBotStrict,
   readVerifiedWorkspaceBotByIdStrict,
   readVerifiedWorkspaceBotForSessionStrict,
   readVerifiedWorkspaceBotsFromRepo,
   syncBotRequestsFlock,
   upsertBotInboxCardInRepo,
-  upsertBotWorkItemInRepo,
   writeBotCollabRequestInRepo,
 } from '@/bot/bot-catalog';
 import { resolveBotOutboundReplyRef } from '@/bot/bot-reply-context';
@@ -117,7 +97,6 @@ import {
   BOT_SEND_MESSAGE_TOOL_NAME,
   BOT_SET_STATUS_TOOL_NAME,
   BOT_TRIGGER_TOOL_NAME,
-  BOT_WORK_ITEM_TOOL_NAME,
 } from '@/bot/bot-tools-policy';
 import { listAliveSessionMetas } from '@/lib/command-runtime';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
@@ -672,104 +651,6 @@ const BotReactInputSchema = z
       ),
   })
   .strict();
-
-const BotWorkItemMemberInputSchema = z
-  .object({
-    sessionId: z
-      .string()
-      .trim()
-      .min(1)
-      .max(240)
-      .describe(
-        'Child conversation sessionId or lody://session/<id> URI to include in this WorkItem.'
-      ),
-    role: z
-      .string()
-      .trim()
-      .max(WORK_ITEM_ROLE_MAX_CHARS)
-      .optional()
-      .describe(
-        'Optional short role label of this conversation inside the group (for example "implement", "review", or "submodule:pi").'
-      ),
-  })
-  .strict();
-
-const BotWorkItemInputSchema = z
-  .object({
-    workItemId: z
-      .string()
-      .trim()
-      .min(1)
-      .max(WORK_ITEM_ID_MAX_CHARS)
-      .optional()
-      .describe(
-        'Existing WorkItem id (or an existing lead child sessionId so the WorkItem identity stays unchanged) to update. Omit to create or derive from the first member.'
-      ),
-    title: z
-      .string()
-      .trim()
-      .max(WORK_ITEM_TITLE_MAX_CHARS)
-      .optional()
-      .describe('Shared task-card title in the user language.'),
-    stage: BotWorkItemStageSchema.optional().describe(
-      'Task card stage: "proposed" (awaiting user confirmation before spawning child conversations), "working", "blocked" (needs user decision/input), "review" (ready for review/acceptance), or "done".'
-    ),
-    summary: z
-      .string()
-      .trim()
-      .max(WORK_ITEM_SUMMARY_MAX_CHARS)
-      .optional()
-      .describe('Concise goal or scope summary displayed on the Task Card (pass "" to clear).'),
-    progressNote: z
-      .string()
-      .trim()
-      .max(WORK_ITEM_PROGRESS_NOTE_MAX_CHARS)
-      .optional()
-      .describe(
-        'Latest 1-sentence milestone progress or conclusion displayed directly on the Task Card (update only at meaningful milestones, not every token; pass "" to clear).'
-      ),
-    pendingAction: z
-      .string()
-      .trim()
-      .max(WORK_ITEM_PENDING_ACTION_MAX_CHARS)
-      .optional()
-      .describe(
-        'Concise confirmation or decision prompt highlighted on the Task Card when stage is "proposed" or "blocked" (pass "" to clear).'
-      ),
-    mode: BotCollaborationModeSchema.optional().describe(
-      'Collaboration mode: "delegated" (coordinator relays outcomes) or "direct" (user works directly in child conversation while coordinator watches milestones).'
-    ),
-    externalRefs: z
-      .array(BotExternalRefSchema)
-      .max(WORK_ITEM_EXTERNAL_REFS_MAX_COUNT)
-      .optional()
-      .describe(
-        'Optional external resource links associated with this WorkItem (for example { kind: "github_issue", uri: "...", label: "#3300" } or Linear/preview links).'
-      ),
-    members: z
-      .array(BotWorkItemMemberInputSchema)
-      .max(WORK_ITEM_MEMBERS_MAX_COUNT)
-      .optional()
-      .describe(
-        'Child conversations that collaborate on this WorkItem (for example an implementer conversation and a reviewer conversation, or conversations across repositories). May be omitted for standalone "proposed" or coordinator-resolved task cards.'
-      ),
-  })
-  .strict()
-  .refine(
-    (val) =>
-      Boolean(val.workItemId?.trim()) ||
-      Boolean(val.title?.trim()) ||
-      Boolean(val.stage) ||
-      val.summary !== undefined ||
-      val.progressNote !== undefined ||
-      val.pendingAction !== undefined ||
-      Boolean(val.mode) ||
-      Boolean(val.externalRefs) ||
-      Boolean(val.members?.length),
-    {
-      message: 'Provide at least one of workItemId, title, mode, externalRefs, or members',
-    }
-  );
 
 const BotTriggerToolInputSchema = z
   .object({
@@ -1738,201 +1619,6 @@ export function registerBotTools(deps: BotToolsDeps): void {
         }
       );
     }
-
-    registerSessionTool(
-      BOT_WORK_ITEM_TOOL_NAME,
-      {
-        summary:
-          'Create or update a multi-session task group (WorkItem) and bind collaborating child conversations, collaboration mode, or external links.',
-        title: 'Manage coordinator work item',
-        description:
-          'Create or update a coordinator WorkItem (task group) in this project. Use this when multiple child conversations collaborate on one goal (such as an implementer conversation plus a reviewer conversation, or conversations across multiple repositories/submodules), when setting `mode: "direct"` vs `"delegated"`, or when attaching external issue/preview links. Pass an existing lead child `sessionId` as `workItemId` when promoting an existing single-conversation task into a group so its WorkItem identity stays unchanged. Ready to call directly without lody_help.',
-        inputSchema: BotWorkItemInputSchema,
-        exemptFromHelp: true,
-      },
-      async (args) => {
-        try {
-          const { daemon, workspaceId, sessionId, meta, callerUserId, callerBot } =
-            await resolveBotToolContext({
-              requireBotSession: true,
-              resolveCallerBot: true,
-            });
-
-          const sharedTeamThread = isSharedTeamBotThread(callerBot, meta);
-
-          const resolvedMembers: Array<{
-            sessionId: SessionId;
-            role?: string;
-            createdAtMs: number;
-          }> = [];
-          const seenMemberIds = new Set<string>();
-          for (const member of args.members ?? []) {
-            const extracted =
-              extractLinkedSessionIdsFromText(member.sessionId)[0] ??
-              (resolveSessionLinkId(member.sessionId, workspaceId) as SessionId | null) ??
-              (member.sessionId.trim() as SessionId);
-            if (!extracted || seenMemberIds.has(extracted)) continue;
-            if (extracted === sessionId) {
-              throw new Error(
-                'Cannot add the coordinator conversation itself as a WorkItem member'
-              );
-            }
-            const memberMeta = await getAliveDocMeta<SessionMeta>(
-              daemon.manager,
-              getSessionRoomId(extracted)
-            );
-            if (!memberMeta) {
-              throw new Error(`Target conversation not found: ${extracted}`);
-            }
-            const ownedByCallerOrCoordinator =
-              !memberMeta.userId ||
-              (callerUserId ? memberMeta.userId === callerUserId : false) ||
-              (meta.userId ? memberMeta.userId === meta.userId : false);
-            const openedByThisSharedBot =
-              sharedTeamThread &&
-              isSessionOwnedByBotWorkItems(memberMeta, sessionId, null, callerBot?.id);
-            if (!ownedByCallerOrCoordinator && !openedByThisSharedBot) {
-              throw new Error(`Cannot group a conversation owned by another user: ${extracted}`);
-            }
-            seenMemberIds.add(extracted);
-            resolvedMembers.push({
-              sessionId: extracted,
-              role: normalizeWorkItemRole(member.role),
-              createdAtMs: Date.parse(memberMeta.createdAt) || getServerNow(),
-            });
-          }
-
-          const workItemId =
-            normalizeWorkItemId(args.workItemId) ??
-            resolvedMembers[0]?.sessionId ??
-            `wi-${randomUUID().slice(0, 12)}`;
-
-          const botId = resolveBotWorkItemsFlockBotId(callerBot, meta);
-          const workItemStore = await (async () => {
-            if (botId) {
-              return {
-                readAll: () => readBotWorkItemsFromRepo(daemon.manager.repo, workspaceId, botId),
-                upsert: (updater: (existing: BotWorkItemDoc | undefined) => BotWorkItemDoc) =>
-                  upsertBotWorkItemInRepo(
-                    daemon.manager.repo,
-                    workspaceId,
-                    botId,
-                    workItemId,
-                    updater
-                  ),
-              };
-            }
-            const sessionDoc = await daemon.manager.getOrCreateSessionDoc(sessionId);
-            return {
-              readAll: async () => (await sessionDoc.getDocState())?.workItems ?? {},
-              upsert: async (updater: (existing: BotWorkItemDoc | undefined) => BotWorkItemDoc) =>
-                sessionDoc.upsertBotWorkItem(workItemId, updater),
-            };
-          })();
-
-          const currentMap = await workItemStore.readAll();
-          if (
-            !currentMap[workItemId] &&
-            Object.keys(currentMap).length >= BOT_WORK_ITEMS_MAX_COUNT
-          ) {
-            throw new Error(`Coordinator WorkItem limit (${BOT_WORK_ITEMS_MAX_COUNT}) reached`);
-          }
-
-          const now = getServerNow();
-          const earliestMemberCreatedAt =
-            resolvedMembers.length > 0
-              ? Math.min(...resolvedMembers.map((m) => m.createdAtMs))
-              : now;
-          const normalizedTitle =
-            args.title !== undefined
-              ? collapseBoundedText(args.title, WORK_ITEM_TITLE_MAX_CHARS) || undefined
-              : undefined;
-          const normalizedSummary =
-            args.summary !== undefined
-              ? collapseBoundedText(args.summary, WORK_ITEM_SUMMARY_MAX_CHARS)
-              : undefined;
-          const normalizedProgressNote =
-            args.progressNote !== undefined
-              ? collapseBoundedText(args.progressNote, WORK_ITEM_PROGRESS_NOTE_MAX_CHARS)
-              : undefined;
-          const normalizedPendingAction =
-            args.pendingAction !== undefined
-              ? collapseBoundedText(args.pendingAction, WORK_ITEM_PENDING_ACTION_MAX_CHARS)
-              : undefined;
-          const normalizedRefs =
-            args.externalRefs !== undefined
-              ? normalizeBotExternalRefs(args.externalRefs)
-              : undefined;
-
-          const updatedWorkItem = await workItemStore.upsert((existing) => {
-            const nextStage = args.stage ?? existing?.stage;
-            const nextSummary =
-              normalizedSummary !== undefined ? normalizedSummary : existing?.summary;
-            const nextProgressNote =
-              normalizedProgressNote !== undefined
-                ? normalizedProgressNote
-                : existing?.progressNote;
-            const nextPendingAction =
-              normalizedPendingAction !== undefined
-                ? normalizedPendingAction
-                : nextStage === 'working' || nextStage === 'review' || nextStage === 'done'
-                  ? ''
-                  : existing?.pendingAction;
-            const nextAcceptedAt =
-              nextStage === 'done'
-                ? (existing?.acceptedAt ?? now)
-                : args.stage && args.stage !== 'done'
-                  ? undefined
-                  : existing?.acceptedAt;
-            return {
-              id: workItemId,
-              ...(normalizedTitle !== undefined
-                ? { title: normalizedTitle }
-                : existing?.title
-                  ? { title: existing.title }
-                  : {}),
-              ...(nextStage ? { stage: nextStage } : {}),
-              ...(nextSummary ? { summary: nextSummary } : {}),
-              ...(nextProgressNote ? { progressNote: nextProgressNote } : {}),
-              ...(nextPendingAction ? { pendingAction: nextPendingAction } : {}),
-              ...(args.mode !== undefined
-                ? { mode: args.mode }
-                : existing?.mode
-                  ? { mode: existing.mode }
-                  : {}),
-              ...(normalizedRefs !== undefined
-                ? normalizedRefs.length > 0
-                  ? { externalRefs: normalizedRefs }
-                  : {}
-                : existing?.externalRefs?.length
-                  ? { externalRefs: existing.externalRefs }
-                  : {}),
-              ...(nextAcceptedAt !== undefined ? { acceptedAt: nextAcceptedAt } : {}),
-              createdAt: existing?.createdAt
-                ? Math.min(existing.createdAt, earliestMemberCreatedAt)
-                : earliestMemberCreatedAt,
-              updatedAt: now,
-            };
-          });
-
-          for (const member of resolvedMembers) {
-            await daemon.manager.repo.upsertDocMeta(getSessionRoomId(member.sessionId), {
-              workItemId,
-              ...(member.role !== undefined ? { workItemRole: member.role } : {}),
-              ...(botId ? { openedByBotId: botId } : {}),
-            });
-          }
-
-          return jsonTextResult({
-            ok: true,
-            workItem: updatedWorkItem,
-            memberSessionIds: resolvedMembers.map((m) => m.sessionId),
-          });
-        } catch (error) {
-          return mcpErrorResult(error);
-        }
-      }
-    );
 
     if (isToolAllowed(BOT_INBOX_TOOL_NAME)) {
       registerSessionTool(
