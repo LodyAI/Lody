@@ -616,7 +616,8 @@ test('main desktop cloud queue drain: 20+ rounds of stop-then-queue and paused q
         await sendBtn.click()
         await expect.poll(() => existsSync(join(hold, 'entered')), { timeout: 30000 }).toBe(true)
 
-        const submitsBeforeQueue = await countCompletedInputSubmits(h.dataDir)
+        const submitsBeforeQueue =
+          format === 'roost' ? await countCompletedInputSubmits(h.dataDir) : 0
 
         await composer.fill(`[MARK:${p1Tok}]`)
         await expect(sendBtn).toBeEnabled({ timeout: 15000 })
@@ -626,12 +627,16 @@ test('main desktop cloud queue drain: 20+ rounds of stop-then-queue and paused q
         await expect(sendBtn).toBeEnabled({ timeout: 15000 })
         await sendBtn.click()
 
-        await expect
-          .poll(() => countCompletedInputSubmits(h.dataDir), {
-            timeout: 30000,
-            intervals: [100, 250]
-          })
-          .toBeGreaterThanOrEqual(submitsBeforeQueue + 2)
+        // Only canonical roost sessions send queued prompts via input/submit; legacy loro
+        // sessions queue locally via addSessionHistory without emitting input/submit RPCs.
+        if (format === 'roost') {
+          await expect
+            .poll(() => countCompletedInputSubmits(h.dataDir), {
+              timeout: 30000,
+              intervals: [100, 250]
+            })
+            .toBeGreaterThanOrEqual(submitsBeforeQueue + 2)
+        }
         await pageWaitForQueueText(p, p1Tok, p2Tok)
         await expect(stopBtn).toBeVisible({ timeout: 15000 })
         await stopBtn.click()
