@@ -60,6 +60,7 @@ pub const FEATURE_METHODS: &[&str] = &[
     "code-collab/open-current-diff",
     "code-collab/open-all-changes-diff",
     "session/cancel",
+    "session/terminate",
     "session/steer",
     "session/queue-operation",
     "session/dispatch-turn",

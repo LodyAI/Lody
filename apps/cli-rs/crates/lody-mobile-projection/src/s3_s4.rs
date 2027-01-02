@@ -746,6 +746,15 @@ pub struct ForkSessionParams {
     pub destination: Option<ForkSessionDestination>,
     #[serde(default)]
     pub acknowledge_dirty_source: Option<bool>,
+    #[serde(default)]
+    pub target_placement: Option<ForkSessionPlacement>,
+}
+
+/// Where the forked child opens: a Side Chat of the source conversation instead of a Tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ForkSessionPlacement {
+    SidePanel,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
