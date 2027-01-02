@@ -81,6 +81,12 @@
       "lane": "extended"
     },
     {
+      "file": "main-desktop-cloud-daily-gaps.spec.ts",
+      "migrated": false,
+      "expectedCases": 1,
+      "lane": "extended"
+    },
+    {
       "file": "main-desktop-cloud-stable-interop.spec.ts",
       "migrated": false,
       "expectedCases": 12,
@@ -341,6 +347,23 @@
       "matrix": {
         "roost": {
           "mock": { "spec": "main-desktop-cloud-daily-pages.spec.ts", "case": "daily pages" },
+          "external": null
+        },
+        "loro": {
+          "mock": null,
+          "external": null
+        }
+      }
+    },
+    {
+      "id": "daily_gaps",
+      "label": "Local attachment preview/download, rich input send/offline/restart, 10k in-session search jump",
+      "matrix": {
+        "roost": {
+          "mock": {
+            "spec": "main-desktop-cloud-daily-gaps.spec.ts",
+            "case": "daily gaps probe"
+          },
           "external": null
         },
         "loro": {

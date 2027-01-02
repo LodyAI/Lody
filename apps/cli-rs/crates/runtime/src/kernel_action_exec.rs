@@ -120,6 +120,7 @@ impl Drop for InFlightTurnGuard {
     fn drop(&mut self) {
         let mut guard = self.slot.lock();
         guard.in_flight_turn_id = None;
+        guard.in_flight_turn_settled = false;
         guard.in_flight_human_requester = None;
         guard.input_owner = None;
         guard.sync_work_hold(&self.session_id);
@@ -141,6 +142,8 @@ pub(crate) struct SessionSlot {
     pub drain_active: bool,
     pub drain_rescan_requested: bool,
     pub doc_repair_requested: bool,
+    pub late_repair_cursor: Option<u64>,
+    pub late_repair_awaiting_ids: std::collections::BTreeSet<String>,
     pub interrupt_cancel: bool,
     pub queued_inputs: usize,
     pub is_roost: bool,
@@ -165,6 +168,9 @@ pub(crate) struct SessionSlot {
     pub last_acp_failure: Option<lody_ports::AcpFailure>,
     pub active_assistant_id: Option<String>,
     pub in_flight_turn_id: Option<String>,
+    /// True once `SettlingCompleted` released the turn slot to `Idle`, while
+    /// `in_flight_turn_id` remains set for teardown guards until `InFlightTurnGuard` drops.
+    pub in_flight_turn_settled: bool,
     pub in_flight_human_requester: Option<lody_ports::UserId>,
     /// Original assistant and user for a run with at least one owned input.
     /// The engine revalidates ownership on every durable transition.
@@ -207,6 +213,8 @@ impl SessionSlot {
             drain_active: false,
             drain_rescan_requested: false,
             doc_repair_requested: false,
+            late_repair_cursor: None,
+            late_repair_awaiting_ids: std::collections::BTreeSet::new(),
             interrupt_cancel: false,
             queued_inputs: 0,
             is_roost: false,
@@ -229,6 +237,7 @@ impl SessionSlot {
             last_acp_failure: None,
             active_assistant_id: None,
             in_flight_turn_id: None,
+            in_flight_turn_settled: false,
             in_flight_human_requester: None,
             input_owner: None,
             pre_submit_canceled_turn_id: None,

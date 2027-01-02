@@ -2274,6 +2274,12 @@ pub trait DataPlaneSyncPort: Send + Sync {
             .rev()
             .find(|entry| entry.get("id").and_then(Value::as_str) == Some(entry_id)))
     }
+    /// Plaintext event cursor (`None` when unavailable/encrypted).
+    fn roost_read_event_cursor(&self, _ws: &WorkspaceId, _sid: &str) -> PortResult<Option<u64>> { Ok(None) }
+    /// User business IDs touched since `after_cursor` for plaintext late-repair (`NeedFullScan` when uncertain).
+    fn roost_read_late_repair_delta(&self, _ws: &WorkspaceId, _sid: &str, _after: u64, _max: usize, _known: &std::collections::BTreeSet<String>) -> PortResult<RoostLateRepairDelta> { Ok(RoostLateRepairDelta::NeedFullScan) }
+    /// `Some(true)` if an indexed plaintext assistant for `user_turn_id` has numeric `endedAt`, `Some(false)` if confirmed none, `None` when uncertain.
+    fn roost_has_completed_assistant_ended_at(&self, _ws: &WorkspaceId, _sid: &str, _tid: &str) -> PortResult<Option<bool>> { Ok(None) }
 
     fn roost_read_raw_entry_records(
         &self,
@@ -2710,6 +2716,8 @@ pub struct AgentRepublishStep {
     pub next_timer_ms: Option<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoostLateRepairDelta { Unchanged, Applied { next_cursor: u64, touched_user_biz_ids: Vec<String> }, NeedFullScan }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoostRawEntryRecord {

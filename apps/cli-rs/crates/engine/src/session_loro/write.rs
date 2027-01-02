@@ -74,13 +74,19 @@ fn find_roost_user_turn(
         }
         // Mixed user/non-user duplicate history: the latest entry for `turn_id` is not a user
         // turn, so fall back to the full reverse scan to avoid missing an older user entry.
-        Some(_) => Ok(roost_read_raw_entries(hub, workspace_id, session_id)?
-            .into_iter()
-            .rev()
-            .find(|existing| {
-                existing.get("role").and_then(Value::as_str) == Some("user")
-                    && existing.get("id").and_then(Value::as_str) == Some(turn_id)
-            })),
+        Some(_) => {
+            let _proj_guard = super::enter_projection_reason(
+                "write::find_roost_user_turn",
+                "duplicate_non_user_latest",
+            );
+            Ok(roost_read_raw_entries(hub, workspace_id, session_id)?
+                .into_iter()
+                .rev()
+                .find(|existing| {
+                    existing.get("role").and_then(Value::as_str) == Some("user")
+                        && existing.get("id").and_then(Value::as_str) == Some(turn_id)
+                }))
+        }
     }
 }
 
@@ -390,15 +396,16 @@ pub(crate) fn commit_mq_withdraw_only(
     }
     let doc_lock = hub.session_doc_lock(workspace_id, session_id);
     let _doc_guard = doc_lock.lock();
-    if is_roost
-        && !target_turn_id.is_empty()
-        && roost_read_raw_entries(hub, workspace_id, session_id)?
-            .iter()
-            .any(|entry| {
-                entry.get("role").and_then(Value::as_str) == Some("user")
-                    && entry.get("id").and_then(Value::as_str) == Some(target_turn_id)
-            })
-    {
+    if is_roost && !target_turn_id.is_empty() && {
+        let _proj_guard =
+            super::enter_projection_reason("write::commit_mq_withdraw_only", "check_turn_started");
+        roost_read_raw_entries(hub, workspace_id, session_id)?
+    }
+    .iter()
+    .any(|entry| {
+        entry.get("role").and_then(Value::as_str) == Some("user")
+            && entry.get("id").and_then(Value::as_str) == Some(target_turn_id)
+    }) {
         return Ok(user_draft.map(|_| "already_started".to_owned()));
     }
     let (room, doc) = load_session_doc(hub, workspace_id, session_id)?;

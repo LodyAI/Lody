@@ -105,7 +105,7 @@ for (const size of [
   { width: 1090, height: 688 },
   { width: 390, height: 600 },
 ]) {
-  test(`workspace creation keeps its back and resume actions reachable at ${size.width}px`, async ({
+  test(`workspace creation keeps its back, resume and create actions reachable at ${size.width}px`, async ({
     page,
     browserName,
   }) => {
@@ -114,6 +114,7 @@ for (const size of [
     const root = page.getByTestId('create-workspace-page');
     await expect(root).toBeVisible({ timeout: 30_000 });
     await expectHittable(page, /Back to previous workspace/);
+    await expectHittable(page, /^Continue$/);
     expect(await root.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
 
     // Use actual wheel input: auto-scrolling a locator can move a clipped shell.
@@ -123,7 +124,7 @@ for (const size of [
     await expect
       .poll(() => root.evaluate((el) => Math.abs(el.scrollHeight - el.clientHeight - el.scrollTop)))
       .toBeLessThanOrEqual(1);
-    await expectHittable(page, /Continue saved creation/);
+    await expectHittable(page, /Create workspace/);
 
     await page.mouse.wheel(0, -10000);
     await expect.poll(() => root.evaluate((el) => el.scrollTop)).toBe(0);

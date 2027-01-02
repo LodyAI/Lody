@@ -552,15 +552,16 @@ pub(crate) fn read_loro_session_history_entry(
 
 mod roost;
 pub(crate) use roost::{
-    RoostExportRead, RoostRpcTurnLookup, RoostStoredEntry, roost_append_raw_entry,
-    roost_copy_history, roost_export_visible_entries, roost_read_raw_entries, roost_read_raw_entry,
+    RoostExportRead, RoostPendingDelta, RoostRpcTurnLookup, RoostStoredEntry,
+    enter_projection_reason, roost_append_raw_entry, roost_copy_history,
+    roost_export_visible_entries, roost_has_completed_assistant_ended_at, roost_read_event_cursor,
+    roost_read_pending_delta, roost_read_raw_entries, roost_read_raw_entry,
     roost_read_raw_entry_records, roost_read_rpc_turn_lookup, roost_read_stored_entries,
     roost_replace_raw_entries, roost_upsert_raw_entry, roost_upsert_raw_entry_with_seal,
 };
 use roost::{
-    RoostPendingDelta, retry_roost_locked_write, roost_append_raw_entry_locked,
-    roost_find_queued_turn_status, roost_promote_pending_apply_user_turn_locked,
-    roost_read_event_cursor, roost_read_pending_delta, roost_replace_tail_locked,
+    retry_roost_locked_write, roost_append_raw_entry_locked, roost_find_queued_turn_status,
+    roost_promote_pending_apply_user_turn_locked, roost_replace_tail_locked,
     roost_update_entry_by_id_locked, roost_upsert_raw_entry_locked,
 };
 #[cfg(test)]
@@ -1207,6 +1208,7 @@ fn mutate_roost_session_entries_locked(
             machine_id,
             encryption,
         } => {
+            let _proj_guard = enter_projection_reason("session_loro::FlipLocalFileToR2", "scan");
             let entries = roost_read_stored_entries(hub, workspace_id, session_id)?;
             let mut flipped = false;
             for stored in &entries {
@@ -1249,6 +1251,8 @@ fn mutate_roost_session_entries_locked(
             width,
             height,
         } => {
+            let _proj_guard =
+                enter_projection_reason("session_loro::PromoteLocalImageToR2", "scan");
             let entries = roost_read_stored_entries(hub, workspace_id, session_id)?;
             let mut promoted = false;
             for stored in &entries {
@@ -1402,6 +1406,7 @@ fn mutate_roost_session_entries_locked(
             event,
             now_ms,
         } => {
+            let _proj_guard = enter_projection_reason("session_loro::ApplySubagentEvent", "scan");
             let mut entries: Vec<Value> = roost_read_stored_entries(hub, workspace_id, session_id)?
                 .into_iter()
                 .map(|stored| stored.entry)
@@ -1581,6 +1586,8 @@ fn mutate_roost_session_entries_locked(
             notice_id, entry, ..
         } => retry_roost_locked_write(
             || {
+                let _proj_guard =
+                    enter_projection_reason("session_loro::UpsertSystemNotice", "scan");
                 let entries = roost_read_raw_entries(hub, workspace_id, session_id)?;
                 if !entries.iter().any(|e| {
                     e.get("id")
@@ -1602,6 +1609,8 @@ fn mutate_roost_session_entries_locked(
             meta,
         } => retry_roost_locked_write(
             || {
+                let _proj_guard =
+                    enter_projection_reason("session_loro::UpsertTurnSystemNotice", "scan");
                 let entries = roost_read_raw_entries(hub, workspace_id, session_id)?;
                 if roost_system_notice_exists(&entries, notice_id, user_turn_id.as_deref(), name) {
                     return Ok(None);
@@ -1625,6 +1634,7 @@ fn mutate_roost_session_entries_locked(
             timestamp,
         } => retry_roost_locked_write(
             || {
+                let _proj_guard = enter_projection_reason("session_loro::UpsertThreadGoal", "scan");
                 let mut entries = roost_read_raw_entries(hub, workspace_id, session_id)?;
                 let changed = apply_upsert_thread_goal_entries(
                     &mut entries,
@@ -1654,6 +1664,7 @@ fn mutate_roost_session_entries_locked(
             updated_at,
         } => retry_roost_locked_write(
             || {
+                let _proj_guard = enter_projection_reason("session_loro::ClearThreadGoal", "scan");
                 let mut entries = roost_read_raw_entries(hub, workspace_id, session_id)?;
                 let changed = apply_clear_thread_goal_entries(&mut entries, thread_id, *updated_at);
                 let matched = !changed.is_empty();
@@ -1673,6 +1684,10 @@ fn mutate_roost_session_entries_locked(
         LoroSessionDocMutation::EnsurePreparedHistoryEntries { entries } => {
             retry_roost_locked_write(
                 || {
+                    let _proj_guard = enter_projection_reason(
+                        "session_loro::EnsurePreparedHistoryEntries",
+                        "scan",
+                    );
                     let existing = roost_read_raw_entries(hub, workspace_id, session_id)?;
                     let mut last_inserted = None;
                     for entry in entries {

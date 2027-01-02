@@ -350,6 +350,11 @@ impl DaemonRuntime {
             if history_backend == Some("roost") {
                 self.sync_remote_roost_history_for_read(workspace_id, session_id)
                     .await;
+                lody_telemetry::tracing::debug!(
+                    caller = "mcp_session_read",
+                    session_id,
+                    "roost_read_raw_entries caller"
+                );
                 let raw = dp.roost_read_raw_entries(workspace_id, session_id)?;
                 entries = normalize_raw_history_entries(raw, &now_iso);
                 if let Ok(Some(doc)) = dp.read_session_doc_snapshot_fields(workspace_id, session_id)

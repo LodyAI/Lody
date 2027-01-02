@@ -37,6 +37,30 @@ impl OriginProvider {
     }
 }
 
+struct CacheLock(File);
+
+impl CacheLock {
+    fn acquire(path: &Path, provider: OriginProvider) -> PortResult<Self> {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(unavailable(provider))?;
+        file.try_lock()
+            .map_err(|_| PortError::retryable(format!("{} cache busy", provider.label()), None))?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for CacheLock {
+    fn drop(&mut self) {
+        // Closing alone keeps the lock while a child being spawned still shares the file.
+        drop(self.0.unlock());
+    }
+}
+
 struct OriginCheckout<'a> {
     provider: OriginProvider,
     repo_id: &'a str,
@@ -427,15 +451,7 @@ impl GitWorktreeManager {
         let dir = fs::canonicalize(dir).map_err(unavailable(provider))?;
         let lock_path = dir.join("worktree.lock");
         reject_symlink(&lock_path, provider)?;
-        let lock = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_path)
-            .map_err(unavailable(provider))?;
-        lock.try_lock()
-            .map_err(|_| PortError::retryable(format!("{label} cache busy"), None))?;
+        let _lock = CacheLock::acquire(&lock_path, provider)?;
         let bare = dir.join("bare.git");
         let wt = match checkout.worktree_path {
             Some(path) => path.to_path_buf(),
@@ -612,6 +628,19 @@ impl GitWorktreeManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_lock_releases_while_a_spawning_child_still_holds_the_handle() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("worktree.lock");
+        let held = CacheLock::acquire(&path, OriginProvider::GitLab).unwrap();
+        assert!(CacheLock::acquire(&path, OriginProvider::GitLab).is_err());
+        // Another thread's child shares the open file between fork and exec.
+        let inherited = held.0.try_clone().unwrap();
+        drop(held);
+        assert!(CacheLock::acquire(&path, OriginProvider::GitLab).is_ok());
+        drop(inherited);
+    }
 
     fn git(dir: &Path, args: &[&str]) -> PortResult<String> {
         run_git(dir, args, None, OriginProvider::GitHub)
