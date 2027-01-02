@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::fs::{self, File, Metadata};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -199,6 +199,38 @@ fn read_chunk(file: &mut File, offset: usize, len: usize) -> Result<Vec<u8>, std
     Ok(buf)
 }
 
+/// Checks file type BEFORE calling `open()` so named pipes (FIFOs), sockets,
+/// and device nodes can never block a worker thread. On Unix, also opens with
+/// `O_NONBLOCK` so a regular-file-to-FIFO swap between `metadata()` and `open()`
+/// still cannot block.
+fn open_regular_file_nonblocking(
+    path: &Path,
+    permission_code: &'static str,
+) -> Result<(File, Metadata), &'static str> {
+    let map_err = |err: &std::io::Error| match err.kind() {
+        ErrorKind::NotFound | ErrorKind::NotADirectory => "file_not_found",
+        ErrorKind::PermissionDenied => permission_code,
+        _ => "transient_io",
+    };
+    let pre_meta = fs::metadata(path).map_err(|err| map_err(&err))?;
+    if !pre_meta.is_file() {
+        return Err("not_a_file");
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let file = opts.open(path).map_err(|err| map_err(&err))?;
+    let before = file.metadata().map_err(|err| map_err(&err))?;
+    if !before.is_file() {
+        return Err("not_a_file");
+    }
+    Ok((file, before))
+}
+
 /// Implements TS `downloadLocalAttachment` for authenticated local/plaintext callers.
 pub(crate) fn download_local_attachment(
     machine_id: &str,
@@ -223,20 +255,10 @@ pub(crate) fn download_local_attachment(
         }
         Err(_) => return download_err("transient_io"),
     };
-    let mut file = match File::open(&canonical) {
-        Ok(file) => file,
-        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            return download_err("file_not_found");
-        }
-        Err(_) => return download_err("transient_io"),
+    let (mut file, meta) = match open_regular_file_nonblocking(&canonical, "transient_io") {
+        Ok(pair) => pair,
+        Err(code) => return download_err(code),
     };
-    let meta = match file.metadata() {
-        Ok(meta) => meta,
-        Err(_) => return download_err("transient_io"),
-    };
-    if !meta.is_file() {
-        return download_err("not_a_file");
-    }
     let size_u64 = meta.len();
     if size_u64 > FILE_DOWNLOAD_MAX_BYTES as u64 {
         return download_err("too_large");
@@ -310,6 +332,7 @@ fn build_remote_lexical_candidates(
 fn resolve_remote_download_path(
     canonical_root: &Path,
     requested_path: &str,
+    sensitive: &super::remote_sensitive_path::RemoteSensitiveMatcher,
 ) -> Result<(PathBuf, String), &'static str> {
     if requested_path.contains('\0') {
         return Err("invalid_path");
@@ -323,7 +346,6 @@ fn resolve_remote_download_path(
     if candidates.is_empty() {
         return Err("invalid_path");
     }
-    let session_roots = [canonical_root.to_path_buf()];
 
     let mut matched_candidate: Option<PathBuf> = None;
     let mut real_target: Option<PathBuf> = None;
@@ -344,12 +366,10 @@ fn resolve_remote_download_path(
     let (Some(matched_candidate), Some(real_target)) = (matched_candidate, real_target) else {
         // Check sensitive-path denial across ALL candidates (and symlink-followed
         // deepest existing ancestors) before exposing absence or OS I/O errors.
-        if candidates.iter().any(|candidate| {
-            super::remote_sensitive_path::is_remote_sensitive_absolute_path(
-                candidate,
-                &session_roots,
-            )
-        }) {
+        if candidates
+            .iter()
+            .any(|candidate| sensitive.is_sensitive_abs(candidate))
+        {
             return Err("path_not_allowed");
         }
         return Err(match non_missing_err {
@@ -359,12 +379,7 @@ fn resolve_remote_download_path(
         });
     };
 
-    if super::remote_sensitive_path::is_remote_sensitive_absolute_path(&real_target, &session_roots)
-        || super::remote_sensitive_path::is_remote_sensitive_absolute_path(
-            &matched_candidate,
-            &session_roots,
-        )
-    {
+    if sensitive.is_sensitive_abs(&real_target) || sensitive.is_sensitive_abs(&matched_candidate) {
         return Err("path_not_allowed");
     }
 
@@ -406,31 +421,26 @@ pub(crate) fn download_remote_file_chunk(
         Ok(path) => path,
         Err(_) => return download_err("workspace_root_unavailable"),
     };
+    // Build the sensitive-path matcher ONCE per download request; post-open
+    // verification still re-canonicalizes every candidate and the real target.
+    let sensitive = super::remote_sensitive_path::RemoteSensitiveMatcher::for_root(&canonical_root);
     let (canonical_target, reported_path) =
-        match resolve_remote_download_path(&canonical_root, requested_path) {
+        match resolve_remote_download_path(&canonical_root, requested_path, &sensitive) {
             Ok(pair) => pair,
             Err(code) => return download_err(code),
         };
-    let mut file = match File::open(&canonical_target) {
-        Ok(file) => file,
-        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            return download_err("file_not_found");
-        }
-        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-            return download_err("permission_denied");
-        }
-        Err(_) => return download_err("transient_io"),
-    };
-    let before = match file.metadata() {
-        Ok(meta) => meta,
-        Err(_) => return download_err("transient_io"),
-    };
+    let (mut file, before) =
+        match open_regular_file_nonblocking(&canonical_target, "permission_denied") {
+            Ok(pair) => pair,
+            Err(code) => return download_err(code),
+        };
     // Recheck resolution, sensitive policy, and device/inode after open so a
     // replaced symlink cannot redirect the read to another file or secret.
-    let (current_target, _) = match resolve_remote_download_path(&canonical_root, requested_path) {
-        Ok(pair) => pair,
-        Err(_) => return download_err("path_not_allowed"),
-    };
+    let (current_target, _) =
+        match resolve_remote_download_path(&canonical_root, requested_path, &sensitive) {
+            Ok(pair) => pair,
+            Err(_) => return download_err("path_not_allowed"),
+        };
     if current_target != canonical_target
         || fs::canonicalize(&canonical_target).ok().as_ref() != Some(&canonical_target)
     {
@@ -523,20 +533,11 @@ pub(crate) fn download_workspace_file_chunk(
     if !canonical_target.starts_with(&canonical_root) {
         return download_err("path_not_allowed");
     }
-    let mut file = match File::open(&canonical_target) {
-        Ok(file) => file,
-        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            return download_err("file_not_found");
-        }
-        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-            return download_err("path_not_allowed");
-        }
-        Err(_) => return download_err("transient_io"),
-    };
-    let before = match file.metadata() {
-        Ok(meta) => meta,
-        Err(_) => return download_err("transient_io"),
-    };
+    let (mut file, before) =
+        match open_regular_file_nonblocking(&canonical_target, "path_not_allowed") {
+            Ok(pair) => pair,
+            Err(code) => return download_err(code),
+        };
     // Recheck canonical target and device/inode after open to block symlink swaps.
     let current = match fs::canonicalize(&joined) {
         Ok(path) => path,
@@ -900,5 +901,51 @@ mod tests {
             build_remote_lexical_candidates(" notes.md ", ws, Some(home)),
             vec![ws.join(" notes.md "), ws.join("notes.md")]
         );
+    }
+
+    #[test]
+    fn remote_download_builds_matcher_once_per_chunk_request() {
+        struct AllowAll;
+        impl EntitlementPort for AllowAll {
+            fn workspace_entitlement(
+                &self,
+                _: &WorkspaceId,
+            ) -> lody_app::PortResult<lody_app::EntitlementStatus> {
+                Ok(lody_app::EntitlementStatus::Active)
+            }
+            fn allows_large_file_download(&self, _: &WorkspaceId) -> lody_app::PortResult<bool> {
+                Ok(true)
+            }
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("note.txt");
+        fs::write(&file, b"hello").unwrap();
+        let ws = WorkspaceId("ws_once".to_string());
+
+        super::super::remote_sensitive_path::reset_matcher_build_count();
+        let res = download_remote_file_chunk(Some(&AllowAll), &ws, tmp.path(), "note.txt", 0, None);
+        assert_eq!(res["status"], "ok", "{res}");
+        assert_eq!(
+            super::super::remote_sensitive_path::matcher_build_count(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_nonblocking_rejects_fifo_without_blocking() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let fifo = tmp.path().join("pipe.fifo");
+        let status = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(open_regular_file_nonblocking(&fifo, "permission_denied").map(|_| ()));
+        });
+        let res = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("open_regular_file_nonblocking blocked on FIFO");
+        assert_eq!(res, Err("not_a_file"));
     }
 }

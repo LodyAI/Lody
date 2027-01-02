@@ -1008,16 +1008,14 @@ impl DiffV3Engine<'_> {
                     }
                 };
                 if self.root.is_remote {
+                    let sensitive = super::remote_sensitive_path::RemoteSensitiveMatcher::for_root(
+                        &self.root.root,
+                    );
                     list.entries.retain(|item| {
-                        !super::remote_sensitive_path::is_remote_sensitive_path(
-                            &self.root.root,
-                            &item.path,
-                        ) && item.previous_path.as_deref().is_none_or(|prev| {
-                            !super::remote_sensitive_path::is_remote_sensitive_path(
-                                &self.root.root,
-                                prev,
-                            )
-                        })
+                        !sensitive.is_sensitive_rel(&self.root.root, &item.path)
+                            && item.previous_path.as_deref().is_none_or(|prev| {
+                                !sensitive.is_sensitive_rel(&self.root.root, prev)
+                            })
                     });
                 }
                 let fingerprint = fingerprint_git_list(
@@ -1059,12 +1057,9 @@ impl DiffV3Engine<'_> {
         let had_more = raw.truncated;
         let mut items = filter_non_git_descriptors_for_root(raw.entries, root_id);
         if self.root.is_remote {
-            items.retain(|item| {
-                !super::remote_sensitive_path::is_remote_sensitive_path(
-                    &self.root.root,
-                    &item.relative_path,
-                )
-            });
+            let sensitive =
+                super::remote_sensitive_path::RemoteSensitiveMatcher::for_root(&self.root.root);
+            items.retain(|item| !sensitive.is_sensitive_rel(&self.root.root, &item.relative_path));
         }
         items.sort_by(|a, b| a.relative_path.as_bytes().cmp(b.relative_path.as_bytes()));
         let truncated = had_more || items.len() > MAX_DIFF_ENTRIES;
@@ -1112,12 +1107,9 @@ impl DiffV3Engine<'_> {
         let had_more = raw_files.truncated;
         let mut items = filter_turn_descriptors_for_root(raw_files.entries, root_id);
         if self.root.is_remote {
-            items.retain(|item| {
-                !super::remote_sensitive_path::is_remote_sensitive_path(
-                    &self.root.root,
-                    &item.relative_path,
-                )
-            });
+            let sensitive =
+                super::remote_sensitive_path::RemoteSensitiveMatcher::for_root(&self.root.root);
+            items.retain(|item| !sensitive.is_sensitive_rel(&self.root.root, &item.relative_path));
         }
         items.sort_by(|a, b| a.relative_path.as_bytes().cmp(b.relative_path.as_bytes()));
         let truncated = had_more || items.len() > MAX_DIFF_ENTRIES;

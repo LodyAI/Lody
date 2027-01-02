@@ -856,6 +856,55 @@ fn remote_download_blocks_sensitive_paths_and_symlinks() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn fifo_returns_not_a_file_without_blocking_on_remote_local_and_encrypted_paths() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let h = Arc::new(Harness::new(true));
+    let fifo = h.repo_root.join("pipe.fifo");
+    let status = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
+    assert!(status.success(), "mkfifo failed");
+
+    let assert_no_block = |label: &str, caller: VerifiedPrincipal, params: Value| {
+        let h = Arc::clone(&h);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(h.call(&caller, "file/download-chunk", params));
+        });
+        let res = rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("{label} blocked on FIFO"));
+        assert_eq!(res["status"], "error", "{label}: {res}");
+        assert_eq!(res["code"], "not_a_file", "{label}: {res}");
+    };
+
+    // Remote ConnectedMember (download_remote_file_chunk)
+    assert_no_block(
+        "remote",
+        h.remote_member(),
+        json!({ "sessionId": h.sid.0, "path": "pipe.fifo", "offset": 0 }),
+    );
+    // EncryptedMember (download_workspace_file_chunk)
+    assert_no_block(
+        "encrypted_workspace",
+        h.encrypted_member(),
+        json!({ "sessionId": h.sid.0, "path": "pipe.fifo", "offset": 0 }),
+    );
+    // LocalHost attachment (download_local_attachment)
+    assert_no_block(
+        "local_attachment",
+        h.local_caller(),
+        json!({
+            "sessionId": h.sid.0,
+            "path": "pipe.fifo",
+            "attachment": attachment_json(&h.machine_id.0, &fifo, "pipe.fifo", 0),
+            "offset": 0,
+        }),
+    );
+}
+
 #[test]
 fn markdown_file_links_discovers_contained_worktrees_and_blocks_escapes_and_e2ee() {
     let h = Harness::new(true);

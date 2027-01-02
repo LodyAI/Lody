@@ -548,7 +548,22 @@ fn collect_linked_rule_targets(
     }
 }
 
-struct CompiledMatcher {
+#[cfg(test)]
+thread_local! {
+    static MATCHER_BUILD_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn reset_matcher_build_count() {
+    MATCHER_BUILD_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn matcher_build_count() -> usize {
+    MATCHER_BUILD_COUNT.with(|c| c.get())
+}
+
+pub(super) struct RemoteSensitiveMatcher {
     home_segs: Vec<Vec<String>>,
     xdg_config_segs: Vec<Vec<String>>,
     xdg_data_segs: Vec<Vec<String>>,
@@ -563,8 +578,19 @@ struct CompiledMatcher {
     linked_secret_segs: BTreeSet<Vec<String>>,
 }
 
-impl CompiledMatcher {
-    fn build(env: &RemoteSensitiveEnv, session_roots: &[PathBuf]) -> Self {
+impl RemoteSensitiveMatcher {
+    pub(super) fn for_root(canonical_root: &Path) -> Self {
+        Self::for_roots(&[canonical_root.to_path_buf()])
+    }
+
+    pub(super) fn for_roots(session_roots: &[PathBuf]) -> Self {
+        Self::with_env(session_roots, &RemoteSensitiveEnv::from_process())
+    }
+
+    pub(super) fn with_env(session_roots: &[PathBuf], env: &RemoteSensitiveEnv) -> Self {
+        #[cfg(test)]
+        MATCHER_BUILD_COUNT.with(|c| c.set(c.get() + 1));
+
         let to_segs = |roots: &[PathBuf]| {
             roots
                 .iter()
@@ -850,37 +876,47 @@ impl CompiledMatcher {
 
         false
     }
+    /// Checks an absolute path (lexically AND after following symlinks / deepest
+    /// existing ancestor) using this pre-built request-scoped matcher.
+    pub(super) fn is_sensitive_abs(&self, candidate: &Path) -> bool {
+        if self.is_sensitive(candidate) {
+            return true;
+        }
+        if let Some(resolved) = resolve_target_following_links(candidate)
+            && self.is_sensitive(&resolved)
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Checks a workspace-relative path using this pre-built request-scoped matcher.
+    pub(super) fn is_sensitive_rel(&self, canonical_root: &Path, rel_path: &str) -> bool {
+        if rel_path.is_empty() {
+            return false;
+        }
+        let rel_segs: Vec<String> = rel_path
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+        if is_sensitive_relative_segments(&rel_segs) {
+            return true;
+        }
+        let lexical = canonical_root.join(rel_path);
+        self.is_sensitive_abs(&lexical)
+    }
 }
 
 /// Returns `true` if an absolute path (lexically OR after following symlinks and
 /// deepest existing ancestors) hits the remote sensitive-path denylist.
+#[cfg(test)]
 pub(super) fn is_remote_sensitive_absolute_path_with_env(
     candidate: &Path,
     session_roots: &[PathBuf],
     env: &RemoteSensitiveEnv,
 ) -> bool {
-    let matcher = CompiledMatcher::build(env, session_roots);
-    if matcher.is_sensitive(candidate) {
-        return true;
-    }
-    if let Some(resolved) = resolve_target_following_links(candidate)
-        && matcher.is_sensitive(&resolved)
-    {
-        return true;
-    }
-    false
-}
-
-/// Process-env wrapper for `is_remote_sensitive_absolute_path_with_env`.
-pub(super) fn is_remote_sensitive_absolute_path(
-    candidate: &Path,
-    session_roots: &[PathBuf],
-) -> bool {
-    is_remote_sensitive_absolute_path_with_env(
-        candidate,
-        session_roots,
-        &RemoteSensitiveEnv::from_process(),
-    )
+    RemoteSensitiveMatcher::with_env(session_roots, env).is_sensitive_abs(candidate)
 }
 
 /// Returns `true` if `rel_path` under `canonical_root` matches the remote sensitive-path
@@ -889,6 +925,9 @@ pub(super) fn is_remote_sensitive_absolute_path(
 ///
 /// Works identically for existing AND non-existing paths so remote callers cannot probe
 /// existence of hidden sensitive files via `Missing` vs `Unavailable`.
+///
+/// Callers checking more than one path in a single request MUST construct a
+/// `RemoteSensitiveMatcher` once and reuse it across the loop.
 pub(super) fn is_remote_sensitive_path(canonical_root: &Path, rel_path: &str) -> bool {
     if rel_path.is_empty() {
         return false;
@@ -903,7 +942,7 @@ pub(super) fn is_remote_sensitive_path(canonical_root: &Path, rel_path: &str) ->
     }
 
     let lexical = canonical_root.join(rel_path);
-    is_remote_sensitive_absolute_path(&lexical, &[canonical_root.to_path_buf()])
+    RemoteSensitiveMatcher::for_root(canonical_root).is_sensitive_abs(&lexical)
 }
 
 #[cfg(test)]
@@ -1076,5 +1115,59 @@ mod tests {
             &[],
             &env
         ));
+    }
+
+    #[test]
+    fn reuses_single_matcher_build_and_allows_normal_workspaces_and_project_dotfiles() {
+        let tmp = TempDir::new().unwrap();
+        let env = make_env(&tmp);
+        let home = env.home_dir.clone().unwrap();
+        let data = env.lody_data_dir.clone().unwrap();
+
+        let workspaces = [
+            home.join(".lody/repos/demo"),
+            home.join(".lody/chats/sess_1"),
+            home.join("projects/app"),
+            data.join("my-custom-workspace"),
+        ];
+        for ws in &workspaces {
+            fs::create_dir_all(ws.join(".config")).unwrap();
+            fs::write(ws.join("main.rs"), "fn main() {}\n").unwrap();
+            fs::write(ws.join(".env"), "FOO=bar\n").unwrap();
+            fs::write(ws.join(".config/app.json"), "{}\n").unwrap();
+        }
+
+        // Single matcher build handles N files across all workspace locations.
+        reset_matcher_build_count();
+        let matcher = RemoteSensitiveMatcher::with_env(&workspaces, &env);
+        for ws in &workspaces {
+            for rel in ["main.rs", ".env", ".config/app.json"] {
+                assert!(
+                    !matcher.is_sensitive_rel(ws, rel),
+                    "expected allowed: {}/{}",
+                    ws.display(),
+                    rel
+                );
+            }
+            for i in 0..100 {
+                let rel = format!("src/file_{i}.rs");
+                assert!(!matcher.is_sensitive_rel(ws, &rel));
+            }
+        }
+        assert_eq!(matcher_build_count(), 1);
+
+        // Home-level `.env`, `~/.config/gcloud`, and `~/.lody/credentials.json` stay blocked.
+        for blocked in [
+            home.join(".env"),
+            home.join(".config/gcloud/credentials.db"),
+            home.join(".lody/credentials.json"),
+            data.join("credentials.json"),
+        ] {
+            assert!(
+                matcher.is_sensitive_abs(&blocked),
+                "expected blocked: {}",
+                blocked.display()
+            );
+        }
     }
 }
