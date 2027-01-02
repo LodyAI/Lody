@@ -164,3 +164,30 @@ export function useWorkspaceBotSessionIndex() {
     ...botIndex,
   };
 }
+
+export function resolveSessionAttentionState(
+  session: Pick<SessionMeta, 'id' | 'awaitingUserSince' | 'createdAt'>,
+  activity: { readonly isWaitingPermission: boolean; readonly latestMessageAt?: number },
+  sendState: string | null
+): {
+  readonly awaitingUserSince: number | null;
+  readonly isFailed: boolean;
+  readonly isWaitingPermission: boolean;
+  readonly needsAttention: boolean;
+  readonly createdAt: number;
+} {
+  const awaitingUserSince =
+    typeof session.awaitingUserSince === 'number' && session.awaitingUserSince > 0
+      ? session.awaitingUserSince
+      : null;
+  const isFailed = sendState === 'failed';
+  const isWaitingPermission = activity.isWaitingPermission;
+  return {
+    awaitingUserSince,
+    isFailed,
+    isWaitingPermission,
+    needsAttention: isFailed || isWaitingPermission || awaitingUserSince !== null,
+    createdAt:
+      awaitingUserSince ?? activity.latestMessageAt ?? (Date.parse(session.createdAt) || 0),
+  };
+}

@@ -98,6 +98,7 @@ import {
 import { useSessionSearch } from '@/components/sessions/session-search-context';
 import { ConversationColumn } from '@/components/shared/conversation-column';
 import { currentWorkspaceIdAtom } from '@/atoms';
+import { useBotInboxCards } from '@/hooks/use-bot-inbox-cards';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { useWorkspaceSenderProfile } from '@/hooks/use-workspace-sender-profile';
 import { writeTextToClipboard } from '@/lib/clipboard';
@@ -124,6 +125,8 @@ import { themeColors } from '../../style/theme-colors.stylex';
 import { themeDuration, themeEasing } from '../../style/theme-scale.stylex';
 import { BotProactiveCard } from './bot-action-bar';
 import {
+  BOT_CARD_DISMISSED_ACTION_ID,
+  BOT_CUSTOM_FEEDBACK_ACTION_ID,
   buildSupersededBotCardKeys,
   formatBotBubbleKey,
   resolveBotProactiveCard,
@@ -992,24 +995,51 @@ export function BotReplyBubble({
 function BotProactiveCardRow({
   messageId,
   entry,
+  sessionId,
 }: {
   messageId: string;
   entry: Extract<MessageContent, { type: 'bot_message' }>;
+  sessionId: SessionId;
 }) {
   const { t } = useTranslation();
   const coordinator = useBotConversation();
+  const { cards: inboxCards } = useBotInboxCards({ enabled: true });
   const supersededCards = useContext(CoordinatorSupersededCardsContext);
   const isSuperseded = Boolean(supersededCards?.has(formatBotBubbleKey(messageId, entry.id)));
+  const storeCard = entry.inboxCardId ? inboxCards[entry.inboxCardId] : undefined;
+  const effectiveEntry = useMemo(() => {
+    if (!storeCard) return entry;
+    const actionResolutions = { ...(entry.actionResolutions ?? {}) };
+    if (storeCard.resolution?.optionId) {
+      actionResolutions[storeCard.resolution.optionId] = {
+        status: 'executed',
+        resolvedAt: storeCard.resolution.resolvedAt,
+        ...(storeCard.resolution.note ? { summary: storeCard.resolution.note } : {}),
+      };
+    } else if (storeCard.status === 'closed') {
+      actionResolutions[BOT_CARD_DISMISSED_ACTION_ID] = {
+        status: 'dismissed',
+        resolvedAt: storeCard.resolution?.resolvedAt ?? storeCard.resolvedAt ?? storeCard.updatedAt,
+      };
+    } else if (storeCard.status === 'resolved' && storeCard.resolution?.note) {
+      actionResolutions[BOT_CUSTOM_FEEDBACK_ACTION_ID] = {
+        status: 'executed',
+        resolvedAt: storeCard.resolution.resolvedAt,
+        summary: storeCard.resolution.note,
+      };
+    }
+    return { ...entry, actionResolutions };
+  }, [entry, storeCard]);
   const resolvedCard = useMemo(
     () =>
       resolveBotProactiveCard({
-        entry,
+        entry: effectiveEntry,
         tasksById: coordinator?.tasks ?? new Map(),
         supportedCommands: coordinator?.supportedActionCommands,
         translate: (key, fallback, options) =>
           String(t(key as never, { defaultValue: fallback, ...options } as never)),
       }),
-    [coordinator?.supportedActionCommands, coordinator?.tasks, entry, t]
+    [coordinator?.supportedActionCommands, coordinator?.tasks, effectiveEntry, t]
   );
 
   if (!resolvedCard) return null;
@@ -1018,6 +1048,8 @@ function BotProactiveCardRow({
     <div {...stylex.props(styles.avatarAlignedSlot)}>
       <BotProactiveCard
         card={resolvedCard}
+        attachments={storeCard?.attachments}
+        sessionId={sessionId}
         hasBubbleBody={hasBotBubbleBody(entry)}
         superseded={isSuperseded}
         onCustomReply={
@@ -2186,7 +2218,11 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
                 }
               />
             ) : content.kind === 'bot_card' ? (
-              <BotProactiveCardRow messageId={row.item.message.id} entry={content.entry} />
+              <BotProactiveCardRow
+                messageId={row.item.message.id}
+                entry={content.entry}
+                sessionId={sessionId}
+              />
             ) : content.kind === 'bot_question' ? (
               <BotQuestionCard
                 question={{

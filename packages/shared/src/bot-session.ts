@@ -1,5 +1,5 @@
 import { getBuiltinAgentByAgentType, type AcpCapabilityCacheEntry } from './ai';
-import { normalizeBoundedText, normalizeNonNegativeTimestamp } from './bot-normalize';
+import { normalizeBoundedText } from './bot-normalize';
 import type { AgentConfigId, BotId, MachineId } from './ids';
 import { machineSupportsBotSessions } from './machine-protocol-capabilities';
 import type {
@@ -10,7 +10,6 @@ import type {
   SessionMeta,
   SessionToCreate,
 } from './schema';
-const BOT_PENDING_DECISION_TITLE_MAX_CHARS = 80;
 const BOT_USER_ACTION_REQUIRED_MAX_CHARS = 60;
 
 /**
@@ -21,8 +20,6 @@ export const createSessionBotMarker = (options?: {
   botId?: BotId | string | null;
   contextKind?: SessionBotContextKind | null;
   contextKey?: string | null;
-  pendingDecisionAt?: number | null;
-  pendingDecisionTitle?: string | null;
   turnState?: SessionBotTurnState | null;
   userActionRequired?: string | null;
 }): SessionBotMarker => {
@@ -35,14 +32,6 @@ export const createSessionBotMarker = (options?: {
       ? options.contextKind
       : undefined;
   const contextKey = options?.contextKey?.trim();
-  const rawPendingDecisionAt = normalizeNonNegativeTimestamp(options?.pendingDecisionAt);
-  const pendingDecisionAt =
-    rawPendingDecisionAt !== undefined && rawPendingDecisionAt > 0
-      ? rawPendingDecisionAt
-      : undefined;
-  const pendingDecisionTitle = pendingDecisionAt
-    ? normalizeBoundedText(options?.pendingDecisionTitle, BOT_PENDING_DECISION_TITLE_MAX_CHARS)
-    : undefined;
   const turnState =
     options?.turnState === 'working' ||
     options?.turnState === 'blocked' ||
@@ -59,8 +48,6 @@ export const createSessionBotMarker = (options?: {
     ...(botId ? { botId: botId as BotId } : {}),
     ...(contextKind && contextKind !== 'chat' ? { contextKind } : {}),
     ...(contextKey ? { contextKey } : {}),
-    ...(pendingDecisionAt ? { pendingDecisionAt } : {}),
-    ...(pendingDecisionTitle ? { pendingDecisionTitle } : {}),
     ...(turnState ? { turnState } : {}),
     ...(userActionRequired ? { userActionRequired } : {}),
   };
@@ -75,8 +62,6 @@ export const patchSessionBotMarker = (
   existing: SessionBotMarker | null | undefined,
   patch: {
     readonly botId?: BotId;
-    readonly pendingDecisionAt?: number | null;
-    readonly pendingDecisionTitle?: string | null;
     readonly turnState?: SessionBotTurnState | null;
     readonly userActionRequired?: string | null;
   }
@@ -85,12 +70,6 @@ export const patchSessionBotMarker = (
     botId: patch.botId !== undefined ? patch.botId : existing?.botId,
     contextKind: existing?.contextKind,
     contextKey: existing?.contextKey,
-    pendingDecisionAt:
-      patch.pendingDecisionAt === undefined ? existing?.pendingDecisionAt : patch.pendingDecisionAt,
-    pendingDecisionTitle:
-      patch.pendingDecisionTitle === undefined
-        ? existing?.pendingDecisionTitle
-        : patch.pendingDecisionTitle,
     turnState: patch.turnState === undefined ? existing?.turnState : patch.turnState,
     userActionRequired:
       patch.userActionRequired === undefined
@@ -150,20 +129,6 @@ export const readSessionBotTurnState = (
     ...(turnState ? { turnState } : {}),
     ...(userActionRequired ? { userActionRequired } : {}),
   };
-};
-
-/** Reads the transient pending-decision alert hint from a Bot session's metadata. */
-export const readSessionPendingDecision = (
-  meta: Pick<SessionMeta, 'bot'> | null | undefined
-): { at: number; title?: string } | null => {
-  if (readSessionBotKind(meta) !== 'v1') return null;
-  const at = normalizeNonNegativeTimestamp(meta?.bot?.pendingDecisionAt);
-  if (at === undefined || at <= 0) return null;
-  const title = normalizeBoundedText(
-    meta?.bot?.pendingDecisionTitle,
-    BOT_PENDING_DECISION_TITLE_MAX_CHARS
-  );
-  return { at, ...(title ? { title } : {}) };
 };
 
 /** Agent ID / type prefixes minted by the unpackaged desktop E2E bridge (`seedCustomAgent`). */

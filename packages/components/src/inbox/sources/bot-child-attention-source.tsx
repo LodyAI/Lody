@@ -7,7 +7,7 @@ import { resolveBotAvatarUrl } from '@/hooks/use-workspace-bots-catalog';
 import { isSessionInMyScope } from '@/lib/session-visibility';
 import { useRegisterInboxSource } from '../inbox-context';
 import type { InboxItem } from '../types';
-import { useWorkspaceBotSessionIndex } from './shared';
+import { resolveSessionAttentionState, useWorkspaceBotSessionIndex } from './shared';
 
 const LazyOffscreenSessionAttentionDetailView = lazy(() =>
   import('./offscreen-session-attention-detail-view').then((m) => ({
@@ -45,15 +45,10 @@ export function BotChildAttentionSource() {
         liveSessionStatuses
       );
       const sendState = sendStates[session.id] ?? null;
-      const awaitingUserSince =
-        typeof session.awaitingUserSince === 'number' && session.awaitingUserSince > 0
-          ? session.awaitingUserSince
-          : null;
-      const isFailed = sendState === 'failed';
-      const isWaitingPermission = activity.isWaitingPermission;
-      if (!isFailed && !isWaitingPermission && awaitingUserSince === null) continue;
-      const createdAt =
-        awaitingUserSince ?? activity.latestMessageAt ?? (Date.parse(session.createdAt) || 0);
+      const attention = resolveSessionAttentionState(session, activity, sendState);
+      const { awaitingUserSince, isFailed, needsAttention } = attention;
+      if (!needsAttention) continue;
+      const createdAt = attention.createdAt;
       const isViewingTask = currentRouteTarget === session.id;
       const isViewingBot =
         currentRouteTarget === ownerBot.bot.id || currentRouteTarget === ownerBot.session.id;

@@ -388,6 +388,12 @@ export class BotInboxService {
     if (existing.forUserId !== this.deps.userId) {
       return response(sessionId, { ok: false, error: 'Inbox card access denied' });
     }
+    if (existing.subjectRef?.startsWith('collab_request:')) {
+      return response(sessionId, {
+        ok: false,
+        error: 'Collaboration request cards settle through the collaboration RPC',
+      });
+    }
     if (sessionBotId && existing.botId !== sessionBotId) {
       return response(sessionId, { ok: false, error: 'Inbox card belongs to another Bot' });
     }

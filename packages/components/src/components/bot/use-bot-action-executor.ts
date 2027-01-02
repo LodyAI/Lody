@@ -201,7 +201,8 @@ export function useBotActionExecutor(options: {
       resolution: BotActionResolution,
       inboxCardId?: string
     ) => {
-      if (inboxCardId && runtime && currentWorkspaceId) {
+      if (inboxCardId) {
+        if (!runtime || !currentWorkspaceId) return;
         const meta = store.get(sessionMetaAtomFamily(getSessionRoomId(coordinatorSessionId))) as
           | SessionMeta
           | undefined;
@@ -230,6 +231,7 @@ export function useBotActionExecutor(options: {
         if (!settled.ok) {
           throw new Error(settled.error ?? 'Failed to settle Bot Inbox card');
         }
+        return;
       }
       if (!runtime) return;
       await runtime.sendResources.withSessionStore(coordinatorSessionId, async (sessionStore) => {

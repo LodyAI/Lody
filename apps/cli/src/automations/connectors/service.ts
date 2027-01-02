@@ -12,7 +12,6 @@ import {
   isBotSession,
   isLoroRepoDocDeleted,
   normalizeBotExternalRefs,
-  patchSessionBotMarker,
   resolveEffectivePrimaryChatDelivery,
   schedulePolicyTriggerId,
   type BotChannelSettings,
@@ -2299,21 +2298,6 @@ export class BotTriggerService {
 
       if (args.escalateNeedsYou) {
         await primaryDoc.setLastMessageAt(args.now);
-        const decisionTitle = (
-          args.receiptMeta.card?.title?.trim() ||
-          args.receiptMeta.summary ||
-          args.receiptMeta.triggerTitle
-        )
-          .slice(0, 80)
-          .trim();
-        const resolvedBotId = args.botId ?? primaryMeta.bot?.botId;
-        await this.deps.manager.repo.upsertDocMeta(getSessionRoomId(args.primarySessionId), {
-          bot: patchSessionBotMarker(primaryMeta.bot, {
-            ...(resolvedBotId ? { botId: resolvedBotId } : {}),
-            pendingDecisionAt: args.now,
-            ...(decisionTitle ? { pendingDecisionTitle: decisionTitle } : {}),
-          }),
-        });
       }
       await this.deps.manager.repo.flush();
     } catch (error) {

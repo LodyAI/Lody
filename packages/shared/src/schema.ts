@@ -610,10 +610,6 @@ export type SessionBotMarker = {
   contextKind?: SessionBotContextKind;
   /** Stable routing key for reusable background contexts (e.g. `trigger:<triggerId>`). */
   contextKey?: string;
-  /** Timestamp (ms) of the latest decision/action card emitted by this Bot for cross-view alerts. */
-  pendingDecisionAt?: number;
-  /** Bounded single-line title of that pending decision card (<= 80 chars). */
-  pendingDecisionTitle?: string;
   /** Persisted Bot turn intent set by `lody_bot_send_message` block/sleep semantics. */
   turnState?: SessionBotTurnState;
   /** Terse sidebar status phrase shown while `turnState === 'blocked'`. */

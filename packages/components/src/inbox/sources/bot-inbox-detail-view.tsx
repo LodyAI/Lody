@@ -1,5 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
-import type { BotInboxCardDoc, MachineId, WorkspaceId } from '@lody/shared';
+import type { BotId, BotInboxCardDoc, MachineId, SessionId, WorkspaceId } from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
@@ -7,6 +7,7 @@ import { Clock, ExternalLink } from 'lucide-react';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { BotAttachmentList } from '@/components/bot/bot-attachment-list';
+import { sendBotCollabRequestAction } from '@/components/bot/bot-collab-shared';
 import { sendBotInboxAction } from '@/lib/bot-inbox-client';
 import { openExternalUrl } from '@/lib/native-browser';
 
@@ -279,6 +280,36 @@ export function BotInboxDetailView({
     card.kind === 'secret' ||
     card.kind === 'pr_gate' ||
     card.kind === 'question';
+  const collabRequestId = card.subjectRef?.startsWith('collab_request:')
+    ? card.subjectRef.slice('collab_request:'.length)
+    : null;
+
+  const runCollab = async (optionId: string) => {
+    if (!collabRequestId || busy) return;
+    setBusy(true);
+    setError(null);
+    const base = { toBotId: card.botId as BotId, requestId: collabRequestId };
+    const action =
+      optionId === 'approve'
+        ? { kind: 'approve' as const, ...base, reviewBeforeSend: false }
+        : optionId === 'draft'
+          ? { kind: 'approve' as const, ...base, reviewBeforeSend: true }
+          : optionId === 'decline'
+            ? { kind: 'reject' as const, ...base }
+            : { kind: 'acknowledge' as const, ...base };
+    const response = await sendBotCollabRequestAction({
+      bot: { machineId, activeSessionId: card.sourceSessionId as SessionId },
+      workspaceId,
+      action,
+      t,
+    });
+    setBusy(false);
+    if (!response) {
+      setError(t('inbox.bot.actionFailed', 'Could not update this card'));
+      return;
+    }
+    onDone();
+  };
 
   const run = async (action: Parameters<typeof sendBotInboxAction>[0]['action']) => {
     if (busy) return;
@@ -394,7 +425,9 @@ export function BotInboxDetailView({
                   type="button"
                   disabled={busy}
                   onClick={() =>
-                    void run({ kind: 'resolve', cardId: card.id, optionId: option.id })
+                    collabRequestId
+                      ? void runCollab(option.id)
+                      : void run({ kind: 'resolve', cardId: card.id, optionId: option.id })
                   }
                   {...stylex.props(styles.option, option.recommended && styles.optionPrimary)}
                 >
@@ -413,80 +446,89 @@ export function BotInboxDetailView({
               ))}
             </div>
           ) : null}
+          {collabRequestId ? null : (
+            <>
+              <textarea
+                value={note}
+                onChange={(event) => setNote(event.target.value)}
+                placeholder={t('inbox.bot.notePlaceholder', 'Add a note or answer…')}
+                {...stylex.props(styles.note)}
+              />
 
-          <textarea
-            value={note}
-            onChange={(event) => setNote(event.target.value)}
-            placeholder={t('inbox.bot.notePlaceholder', 'Add a note or answer…')}
-            {...stylex.props(styles.note)}
-          />
-
-          <div {...stylex.props(styles.footer)}>
-            <div {...stylex.props(styles.footerLeft)}>
-              <Button
-                size="small"
-                variant={note.trim().length > 0 ? 'primary' : 'secondary'}
-                disabled={busy || note.trim().length === 0}
-                onClick={() => void run({ kind: 'resolve', cardId: card.id, note: note.trim() })}
-              >
-                {t('inbox.bot.reply', 'Reply')}
-              </Button>
-              <div {...stylex.props(styles.snoozeGroup)}>
-                <span {...stylex.props(styles.snoozeLabel)}>
-                  <Clock size={12} aria-hidden="true" />
-                  {t('inbox.bot.snoozeLabel', 'Snooze')}
-                </span>
-                <Button
-                  size="small"
-                  variant="secondary"
-                  disabled={busy}
-                  onClick={() =>
-                    void run({ kind: 'snooze', cardId: card.id, until: snoozeUntil('hour') })
-                  }
-                >
-                  {t('inbox.bot.snoozeOneHour', '1h')}
-                </Button>
-                <Button
-                  size="small"
-                  variant="secondary"
-                  disabled={busy}
-                  onClick={() =>
-                    void run({ kind: 'snooze', cardId: card.id, until: snoozeUntil('tomorrow') })
-                  }
-                >
-                  {t('inbox.bot.snoozeTomorrow', 'Tomorrow')}
-                </Button>
-                <Button
-                  size="small"
-                  variant="secondary"
-                  disabled={busy}
-                  onClick={() =>
-                    void run({ kind: 'snooze', cardId: card.id, until: snoozeUntil('monday') })
-                  }
-                >
-                  {t('inbox.bot.snoozeMonday', 'Monday')}
-                </Button>
-                {card.status === 'snoozed' ? (
+              <div {...stylex.props(styles.footer)}>
+                <div {...stylex.props(styles.footerLeft)}>
                   <Button
                     size="small"
-                    variant="secondary"
-                    disabled={busy}
-                    onClick={() => void run({ kind: 'unsnooze', cardId: card.id })}
+                    variant={note.trim().length > 0 ? 'primary' : 'secondary'}
+                    disabled={busy || note.trim().length === 0}
+                    onClick={() =>
+                      void run({ kind: 'resolve', cardId: card.id, note: note.trim() })
+                    }
                   >
-                    {t('inbox.bot.unsnooze', 'Unsnooze')}
+                    {t('inbox.bot.reply', 'Reply')}
                   </Button>
-                ) : null}
+                  <div {...stylex.props(styles.snoozeGroup)}>
+                    <span {...stylex.props(styles.snoozeLabel)}>
+                      <Clock size={12} aria-hidden="true" />
+                      {t('inbox.bot.snoozeLabel', 'Snooze')}
+                    </span>
+                    <Button
+                      size="small"
+                      variant="secondary"
+                      disabled={busy}
+                      onClick={() =>
+                        void run({ kind: 'snooze', cardId: card.id, until: snoozeUntil('hour') })
+                      }
+                    >
+                      {t('inbox.bot.snoozeOneHour', '1h')}
+                    </Button>
+                    <Button
+                      size="small"
+                      variant="secondary"
+                      disabled={busy}
+                      onClick={() =>
+                        void run({
+                          kind: 'snooze',
+                          cardId: card.id,
+                          until: snoozeUntil('tomorrow'),
+                        })
+                      }
+                    >
+                      {t('inbox.bot.snoozeTomorrow', 'Tomorrow')}
+                    </Button>
+                    <Button
+                      size="small"
+                      variant="secondary"
+                      disabled={busy}
+                      onClick={() =>
+                        void run({ kind: 'snooze', cardId: card.id, until: snoozeUntil('monday') })
+                      }
+                    >
+                      {t('inbox.bot.snoozeMonday', 'Monday')}
+                    </Button>
+                    {card.status === 'snoozed' ? (
+                      <Button
+                        size="small"
+                        variant="secondary"
+                        disabled={busy}
+                        onClick={() => void run({ kind: 'unsnooze', cardId: card.id })}
+                      >
+                        {t('inbox.bot.unsnooze', 'Unsnooze')}
+                      </Button>
+                    ) : null}
+                  </div>
+                </div>
+                <Button
+                  size="small"
+                  variant="ghost"
+                  disabled={busy}
+                  onClick={() => void run({ kind: 'dismiss', cardId: card.id })}
+                >
+                  {t('inbox.bot.dismiss', 'Dismiss')}
+                </Button>
               </div>
-            </div>
-            <Button
-              size="small"
-              variant="ghost"
-              disabled={busy}
-              onClick={() => void run({ kind: 'dismiss', cardId: card.id })}
-            >
-              {t('inbox.bot.dismiss', 'Dismiss')}
-            </Button>
-          </div>
+            </>
+          )}
         </>
       )}
 
