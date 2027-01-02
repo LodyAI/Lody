@@ -580,7 +580,7 @@ export function startApplication(
     setWindowsTrayAvailable(windowsTrayService.start())
     const startLocalAgent = async () => {
       if (appServerCutover.enabled) {
-        await appServerRuntime.start().catch(() => false)
+        await appServerRuntime.start({ retryOnFailure: nextBuild }).catch(() => false)
         if (isAppQuitting()) return
         if (appServerRuntime.isHostControlActive) {
           await appServerRuntime.initializeWorkspaceAndAgent(() =>
@@ -594,6 +594,7 @@ export function startApplication(
           )
           return
         }
+        appServerRuntime.cancelColdStartRetry()
       }
       cliService.autoStart(getMainWindow()?.webContents ?? undefined)
     }

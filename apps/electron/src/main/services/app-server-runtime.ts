@@ -381,12 +381,32 @@ type StartInternalOutcome =
   | { readonly ok: true }
   | { readonly ok: false; readonly failure?: StartFailure; readonly handled?: boolean }
 
+export const MAX_RECOVERY_BACKOFF_MS = 30_000
+
+/** Computes progressive exponential retry backoff capped at `maxDelayMs` (default 30s). */
+export function computeRetryBackoffMs(
+  attempts: number,
+  backoffStepsMs: readonly number[],
+  maxDelayMs = MAX_RECOVERY_BACKOFF_MS
+): number {
+  if (attempts <= 0) return 0
+  const baseSteps = backoffStepsMs.length > 0 ? backoffStepsMs : [250, 1000, 3000]
+  const idx = attempts - 1
+  if (idx < baseSteps.length) {
+    return Math.min(Math.max(baseSteps[idx] ?? 3000, 0), maxDelayMs)
+  }
+  const lastBase = Math.max(baseSteps[baseSteps.length - 1] ?? 3000, 1)
+  const extraSteps = idx - (baseSteps.length - 1)
+  return Math.min(lastBase * 2 ** Math.min(extraSteps, 16), maxDelayMs)
+}
+
 export type RuntimeState =
   | { readonly kind: 'stopped'; readonly failure: StartFailure | null }
   | {
       readonly kind: 'starting'
       readonly generation: number
       readonly promise: Promise<boolean>
+      readonly previousFailure: StartFailure | null
       releaseSpawn?: () => Promise<void>
     }
   | ActiveRuntimeState
@@ -453,14 +473,21 @@ function getSpawnedHandle(state: ActiveRuntimeState): SpawnedAppServerHandle | n
   return state.ownership.kind === 'spawned' ? state.ownership.handle : null
 }
 
-function stoppedFailureEvent(state: RuntimeState): BridgeRecoveryEvent | null {
-  if (state.kind !== 'stopped' || !state.failure) return null
+function failureToRecoveryEvent(failure: StartFailure | null): BridgeRecoveryEvent | null {
+  if (!failure) return null
   return {
-    reason: state.failure.reason,
-    fatal: state.failure.fatal,
-    crashCount: state.failure.attempts,
-    ...(state.failure.detail ? { detail: state.failure.detail } : {})
+    reason: failure.reason,
+    fatal: failure.fatal,
+    crashCount: failure.attempts,
+    ...(failure.detail ? { detail: failure.detail } : {})
   }
+}
+
+function activeOrPendingFailureEvent(state: RuntimeState): BridgeRecoveryEvent | null {
+  if (state.kind === 'active') return state.recoveryRequired
+  if (state.kind === 'stopped') return failureToRecoveryEvent(state.failure)
+  if (state.kind === 'starting') return failureToRecoveryEvent(state.previousFailure)
+  return null
 }
 
 function isSpawnedServerExited(state: ActiveRuntimeState): boolean {
@@ -867,6 +894,7 @@ export class AppServerRuntime {
   private coldStartFailures = 0
   private coldStartRetryTimer: ReturnType<typeof setTimeout> | null = null
   private lastColdStartReadAutoStart: (() => boolean) | null = null
+  private lastNotifiedRecovery: { readonly reason: string; readonly fatal: boolean } | null = null
   private stableResetTimer: ReturnType<typeof setTimeout> | null = null
   private unsubscribeEarlyPortAcquire: (() => void) | null = null
   private readonly pendingPortAcquires = new Map<
@@ -1182,12 +1210,43 @@ export class AppServerRuntime {
       activeAgentTurns: active?.activeAgentTurns ?? null,
       runningServerVersion: active?.runningServerVersion ?? null,
       targetServerVersion: active?.targetServerVersion ?? null,
-      recovery: active?.recoveryRequired ?? stoppedFailureEvent(this.state)
+      recovery: activeOrPendingFailureEvent(this.state)
     }
   }
 
   private currentRecoveryEvent(): BridgeRecoveryEvent | null {
-    return this.activeState?.recoveryRequired ?? stoppedFailureEvent(this.state)
+    return activeOrPendingFailureEvent(this.state)
+  }
+
+  private notifyRecoveryEvent(
+    event: BridgeRecoveryEvent | null,
+    targetState?: ActiveRuntimeState
+  ): void {
+    if (targetState) {
+      targetState.recoveryRequired = event
+    }
+    if (event === null) {
+      if (this.lastNotifiedRecovery !== null) {
+        this.lastNotifiedRecovery = null
+        this.onRecoveryStateChanged?.(null)
+      }
+      return
+    }
+    if (
+      this.lastNotifiedRecovery !== null &&
+      this.lastNotifiedRecovery.reason === event.reason &&
+      this.lastNotifiedRecovery.fatal === event.fatal
+    ) {
+      return
+    }
+    this.lastNotifiedRecovery = { reason: event.reason, fatal: event.fatal }
+    this.onRecoveryStateChanged?.(event)
+    this.onRecoveryRequired?.(event)
+  }
+
+  /** Cancels any pending automatic cold-start retry (e.g. when falling back to the legacy backend). */
+  cancelColdStartRetry(): void {
+    this.clearColdStartRetryTimer()
   }
 
   private clearColdStartRetryTimer(): void {
@@ -1209,21 +1268,15 @@ export class AppServerRuntime {
 
   private scheduleColdStartRetry(failure: StartFailure): void {
     this.clearColdStartRetryTimer()
-    const event: BridgeRecoveryEvent = {
-      reason: failure.reason,
-      fatal: failure.fatal,
-      crashCount: failure.attempts,
-      ...(failure.detail ? { detail: failure.detail } : {})
-    }
+    const event = failureToRecoveryEvent(failure)
+    if (!event) return
     this.logWarn('[app-server-runtime] initial app-server start failed; scheduling retry', event)
-    this.onRecoveryStateChanged?.(event)
-    this.onRecoveryRequired?.(event)
-    const idx = Math.min(Math.max(failure.attempts - 1, 0), this.recoveryBackoffMs.length - 1)
-    const delayMs = Math.min(this.recoveryBackoffMs[idx] ?? 3000, 30_000)
+    this.notifyRecoveryEvent(event)
+    const delayMs = computeRetryBackoffMs(failure.attempts, this.recoveryBackoffMs)
     const timer = setTimeout(() => {
       this.coldStartRetryTimer = null
       if (this.state.kind !== 'stopped' || !this.getCutoverSwitch().enabled) return
-      void this.start()
+      void this.start({ retryOnFailure: true })
         .then(async (ok) => {
           if (!ok || !this.isHostControlActive) return
           const readAutoStart =
@@ -1319,8 +1372,15 @@ export class AppServerRuntime {
   private setRecoveryRequired(state: ActiveRuntimeState, event: BridgeRecoveryEvent | null): void {
     const unchanged = sameRecoveryEvent(state.recoveryRequired, event)
     state.recoveryRequired = event
+    if (event === null) {
+      if (this.lastNotifiedRecovery !== null || !unchanged) {
+        this.lastNotifiedRecovery = null
+        this.onRecoveryStateChanged?.(null)
+      }
+      return
+    }
     if (!unchanged) {
-      this.onRecoveryStateChanged?.(event)
+      this.notifyRecoveryEvent(event, state)
     }
   }
 
@@ -1435,8 +1495,7 @@ export class AppServerRuntime {
       // Transient reconnect/restore failures never consume process-crash budget.
       this.transientRecoveryFailures += 1
       logCount = this.transientRecoveryFailures
-      const idx = Math.min(this.transientRecoveryFailures - 1, this.recoveryBackoffMs.length - 1)
-      delayMs = Math.min(this.recoveryBackoffMs[idx] ?? 3000, 30_000)
+      delayMs = computeRetryBackoffMs(this.transientRecoveryFailures, this.recoveryBackoffMs)
       if (this.transientRecoveryFailures >= 3) {
         const event: BridgeRecoveryEvent = {
           reason,
@@ -1445,8 +1504,7 @@ export class AppServerRuntime {
           detail: reason
         }
         this.logWarn('[app-server-runtime] transient recovery failures; retrying with cap', event)
-        this.setRecoveryRequired(state, event)
-        this.onRecoveryRequired?.(event)
+        this.notifyRecoveryEvent(event, state)
       }
     } else {
       this.clearStableResetTimer()
@@ -1460,8 +1518,7 @@ export class AppServerRuntime {
           detail: reason
         }
         this.logWarn('[app-server-runtime] app-server recovery circuit breaker opened', event)
-        this.setRecoveryRequired(state, event)
-        this.onRecoveryRequired?.(event)
+        this.notifyRecoveryEvent(event, state)
         return
       }
       delayMs = decision.delayMs
@@ -1476,8 +1533,7 @@ export class AppServerRuntime {
           '[app-server-runtime] app-server recovery breaker cooling down before retry',
           event
         )
-        this.setRecoveryRequired(state, event)
-        this.onRecoveryRequired?.(event)
+        this.notifyRecoveryEvent(event, state)
       }
     }
 
@@ -2116,13 +2172,15 @@ export class AppServerRuntime {
    * graceful hot-handoff when an older `lody-app-server` is already running.
    * When disabled (default Stable), performs zero work and spawns zero processes.
    */
-  async start(): Promise<boolean> {
+  async start(options?: { readonly retryOnFailure?: boolean }): Promise<boolean> {
     if (this.state.kind === 'shutting_down' && this.state.startupRelease) return false
     if (this.state.kind === 'active') return true
     if (this.state.kind === 'starting') {
       return await this.state.promise
     }
+    const retryOnFailure = options?.retryOnFailure ?? isNextBuildEnabled()
     this.clearColdStartRetryTimer()
+    const previousFailure = this.state.kind === 'stopped' ? this.state.failure : null
     const gen = ++this.startGeneration
     let resolveStart!: (ok: boolean) => void
     let rejectStart!: (error: unknown) => void
@@ -2131,8 +2189,8 @@ export class AppServerRuntime {
       rejectStart = reject
     })
     let outcome: StartInternalOutcome = { ok: false }
-    this.state = { kind: 'starting', generation: gen, promise }
-    this.startInternal(gen)
+    this.state = { kind: 'starting', generation: gen, promise, previousFailure }
+    this.startInternal(gen, retryOnFailure)
       .then(
         (res) => {
           outcome = res
@@ -2154,7 +2212,14 @@ export class AppServerRuntime {
           const failure = !outcome.ok ? (outcome.failure ?? null) : null
           this.state = { kind: 'stopped', failure }
           if (failure && !outcome.handled) {
-            this.scheduleColdStartRetry(failure)
+            if (retryOnFailure) {
+              this.scheduleColdStartRetry(failure)
+            } else {
+              const event = failureToRecoveryEvent(failure)
+              if (event) this.notifyRecoveryEvent(event)
+            }
+          } else if (!failure && previousFailure !== null) {
+            this.notifyRecoveryEvent(null)
           }
         } else if (this.state.kind === 'active' && this.state.generation === gen) {
           this.state.startPromise = null
@@ -2657,7 +2722,10 @@ export class AppServerRuntime {
     return exited
   }
 
-  private async startInternal(gen: number): Promise<StartInternalOutcome> {
+  private async startInternal(
+    gen: number,
+    retryOnFailure: boolean
+  ): Promise<StartInternalOutcome> {
     const cutover = this.getCutoverSwitch()
     if (!cutover.enabled) {
       return { ok: false }
@@ -2951,7 +3019,6 @@ export class AppServerRuntime {
     this.clearColdStartRetryTimer()
     this.clearStableResetTimer()
     this.transientRecoveryFailures = 0
-    this.coldStartFailures = 0
     this.serverCrashTracker.reset()
     const resolveConfig = async (): Promise<AppServerBridgeConfig> => {
       const currentState = this.activeState
@@ -3026,6 +3093,7 @@ export class AppServerRuntime {
         const current = this.activeState
         if (current && current.generation === gen) {
           this.setRecoveryRequired(current, event)
+          return
         }
         this.onRecoveryRequired?.(event)
       }
@@ -3057,8 +3125,8 @@ export class AppServerRuntime {
       unsubscribers: []
     }
     this.state = activeState
-    if (previousRecovery !== null) {
-      this.onRecoveryStateChanged?.(null)
+    if (previousRecovery !== null || this.lastNotifiedRecovery !== null) {
+      this.notifyRecoveryEvent(null, activeState)
     }
     this.disarmEarlyPortBroker()
     activeState.unregisterBroker = this.registerPortBroker(manager, () => this.resolveWindowScope())
@@ -3069,6 +3137,7 @@ export class AppServerRuntime {
     try {
       await manager.start()
       if (this.startGeneration === gen) {
+        this.coldStartFailures = 0
         return { ok: true }
       }
       return { ok: false }
@@ -3082,7 +3151,12 @@ export class AppServerRuntime {
       if (this.state.kind === 'stopped' && this.startGeneration === gen + 1) {
         this.coldStartFailures = failure.attempts
         this.state = { kind: 'stopped', failure }
-        this.scheduleColdStartRetry(failure)
+        if (retryOnFailure) {
+          this.scheduleColdStartRetry(failure)
+        } else {
+          const event = failureToRecoveryEvent(failure)
+          if (event) this.notifyRecoveryEvent(event)
+        }
       }
       return { ok: false, failure, handled: true }
     }
@@ -3791,9 +3865,10 @@ export class AppServerRuntime {
 
     try {
       if (
-        (active && active.recoveryRequired !== null) ||
-        stoppedFailureEvent(previousState) !== null
+        activeOrPendingFailureEvent(previousState) !== null ||
+        this.lastNotifiedRecovery !== null
       ) {
+        this.lastNotifiedRecovery = null
         this.onRecoveryStateChanged?.(null)
       }
 
