@@ -312,4 +312,3 @@ async fn rpc_offer_before_meta_becomes_visible_dispatches_once_after_meta_scan()
         .expect("runner shut down");
     Ok(())
 }
-
