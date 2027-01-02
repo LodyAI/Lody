@@ -8,12 +8,24 @@ export interface ManifestSpecEntry {
   lane: 'core' | 'extended' | 'canonical' | 'scale'
   /** Defaults to 'cloud' when omitted. */
   buildMode?: 'cloud' | 'local'
+  /** Clarifies whether scale/benchmark specs synthesize data or require real user data. */
+  dataKind?: 'synthetic' | 'synthetic_scale' | 'real_data_required'
+  note?: string
 }
 
-export interface MatrixCell {
+export interface MatrixTestCell {
   spec: string
   case: string
+  notApplicable?: false
+  note?: string
 }
+
+export interface MatrixNotApplicableCell {
+  notApplicable: true
+  reason: string
+}
+
+export type MatrixCell = MatrixTestCell | MatrixNotApplicableCell
 
 export interface CriticalPathEntry {
   id: string
@@ -22,6 +34,8 @@ export interface CriticalPathEntry {
     roost: { mock: MatrixCell | null; external: MatrixCell | null }
     loro: { mock: MatrixCell | null; external: MatrixCell | null }
   }
+  /** Explains which interface is missing when an external cell is null. */
+  externalMissingInterface?: { roost?: string; loro?: string }
 }
 
 export interface CriticalPathManifest {
@@ -36,10 +50,13 @@ export interface CoverageGap {
   format: 'roost' | 'loro'
   backend: 'mock' | 'external'
   reason: 'unmapped' | 'not_run' | 'not_applicable' | 'skipped' | 'failed'
+  detail?: string
 }
 
 export interface CoverageReport {
   totalCells: number
+  applicableCells: number
+  notApplicableCells: number
   mappedCells: number
   coveredCells: number
   gaps: CoverageGap[]
@@ -67,6 +84,8 @@ export function evaluateCriticalPathCoverage(params: {
   const { manifest, executedSpecs, activeBackend, allowSkipSpecs } = params
   const gaps: CoverageGap[] = []
   let totalCells = 0
+  let applicableCells = 0
+  let notApplicableCells = 0
   let mappedCells = 0
   let coveredCells = 0
 
@@ -75,13 +94,32 @@ export function evaluateCriticalPathCoverage(params: {
       for (const backend of ['mock', 'external'] as const) {
         totalCells += 1
         const cell = pathEntry.matrix[format][backend]
+        if (cell && cell.notApplicable === true) {
+          notApplicableCells += 1
+          continue
+        }
+        applicableCells += 1
         if (!cell) {
-          gaps.push({ pathId: pathEntry.id, format, backend, reason: 'unmapped' })
+          const detail =
+            backend === 'external' ? pathEntry.externalMissingInterface?.[format] : undefined
+          gaps.push({
+            pathId: pathEntry.id,
+            format,
+            backend,
+            reason: 'unmapped',
+            ...(detail ? { detail } : {})
+          })
           continue
         }
         mappedCells += 1
         if (backend !== activeBackend) {
-          gaps.push({ pathId: pathEntry.id, format, backend, reason: 'not_run' })
+          gaps.push({
+            pathId: pathEntry.id,
+            format,
+            backend,
+            reason: 'not_run',
+            ...(cell.note ? { detail: cell.note } : {})
+          })
           continue
         }
         const results = executedSpecs.get(cell.spec)
@@ -126,5 +164,13 @@ export function evaluateCriticalPathCoverage(params: {
     }
   }
 
-  return { totalCells, mappedCells, coveredCells, gaps, specCountMismatches }
+  return {
+    totalCells,
+    applicableCells,
+    notApplicableCells,
+    mappedCells,
+    coveredCells,
+    gaps,
+    specCountMismatches
+  }
 }

@@ -661,8 +661,9 @@ test('cloud disconnect and fault recovery: legacy loro session', async ({}, test
   await runRecoverySuite('loro', testInfo)
 })
 
-async function withRoostDesktop(
+async function withDesktop(
   testInfo: TestInfo,
+  options: { roost: boolean },
   body: (
     d: CloudAcceptanceFixture,
     page: Page,
@@ -672,7 +673,7 @@ async function withRoostDesktop(
   const d = await createRecoveryFixture(testInfo)
   let failed = false
   try {
-    const page = await d.signInAndOpenWorkspace({ roost: true })
+    const page = await d.signInAndOpenWorkspace({ roost: options.roost })
     await d.configure()
     await body(d, page, async (text, marker) => {
       await page.locator(COMPOSER_SELECTOR).first().fill(text)
@@ -695,8 +696,19 @@ async function withRoostDesktop(
   }
 }
 
-test('approvals in a conversation created this run survive a disconnect and reach the agent', ({}, testInfo) =>
-  withRoostDesktop(testInfo, async (d, page, send) => {
+function withRoostDesktop(
+  testInfo: TestInfo,
+  body: (
+    d: CloudAcceptanceFixture,
+    page: Page,
+    send: (text: string, marker?: string) => Promise<void>
+  ) => Promise<void>
+) {
+  return withDesktop(testInfo, { roost: true }, body)
+}
+
+async function runApprovalsDisconnectTest(testInfo: TestInfo, roost: boolean) {
+  return withDesktop(testInfo, { roost }, async (d, page, send) => {
     const view = page.locator('[data-conversation-scroll-engine]')
     const seedMarker = d.rng.token('seed')
     await send(`[MARK:${seedMarker}]`, seedMarker)
@@ -746,90 +758,116 @@ test('approvals in a conversation created this run survive a disconnect and reac
         },
         { timeoutMs: 15000 }
       )
+      const outcomes = (await d.readAcpEvents()).filter(
+        (e) => e.event === 'permission-outcome' && e.marker === marker
+      )
+      expect(outcomes).toHaveLength(1)
+      expect(outcomes[0]?.outcome).toBe(outcome)
       await expect(page.getByTestId('composer-stop')).toHaveCount(0, { timeout: 20000 })
     }
-  }))
+  })
+}
+
+async function runNewConversationDisconnectTest(
+  testInfo: TestInfo,
+  roost: boolean,
+  cut: 'before' | 'during'
+) {
+  const mode = roost ? 'roost' : 'loro'
+  return withDesktop(testInfo, { roost }, async (d, page, send) => {
+    const marker = d.rng.token('new-offline')
+    const traceBeforeCreate = (await d.readDaemonLines()).length
+    const droppedBefore = d.proxy.getDroppedOrRejected()
+    if (cut === 'before') d.proxy.setOffline(true, 'new-conv-before-send')
+    await send(`[MARK:${marker}]`, marker)
+    if (cut === 'during') {
+      // Event-driven disconnect: wait until the first proxy request after clicking Send or immediate cut.
+      d.proxy.armRule({
+        id: 'cut-during-new-conv',
+        match: { kind: 'http' },
+        afterCount: 1,
+        count: 1,
+        action: 'drop_socket'
+      })
+      await d
+        .waitFor(
+          'event-driven disconnect rule to fire during new conversation create',
+          () => d.proxy.getFaultLog().some((f) => f.ruleId === 'cut-during-new-conv'),
+          { timeoutMs: 10000 }
+        )
+        .catch(() => undefined)
+      d.proxy.setOffline(true, 'new-conv-during-send')
+    }
+    await d.waitFor(
+      'proxy to observe at least one dropped/rejected connection while offline',
+      () => d.proxy.getDroppedOrRejected() > droppedBefore,
+      { timeoutMs: 15000 }
+    )
+    d.proxy.setOffline(false, 'new-conv-restore')
+    await d.waitFor(
+      `ACP prompt-start count=1 for marker=${marker}`,
+      async () => (await countPrompts(d, marker)) === 1,
+      { timeoutMs: 60000 }
+    )
+    await d.waitFor(
+      `UI reply visible for marker=${marker}`,
+      () =>
+        page
+          .locator('[data-conversation-scroll-engine]')
+          .getByText(`Echo: [MARK:${marker}]`)
+          .first()
+          .isVisible()
+          .catch(() => false),
+      { timeoutMs: 20000 }
+    )
+    d.recordUiEvent('ui_reply_visible', { marker })
+    const currentSessionId = routePath(page).split('/').at(-1)
+    await d.assertSendChannel({
+      traceBefore: traceBeforeCreate,
+      sessionId: currentSessionId,
+      sessionFormat: mode,
+      kind: 'plain',
+      label: `new-conv-${mode}-${cut}-roleless`
+    })
+    // Verify a subsequent turn on the existing role-less session also stays on its expected channel.
+    const followupMarker = d.rng.token('followup-roleless')
+    const traceBeforeFollowup = (await d.readDaemonLines()).length
+    await send(`[MARK:${followupMarker}]`, followupMarker)
+    await d.waitFor(
+      `ACP prompt-start count=1 for followup marker=${followupMarker}`,
+      async () => (await countPrompts(d, followupMarker)) === 1,
+      { timeoutMs: 60000 }
+    )
+    await d.assertSendChannel({
+      traceBefore: traceBeforeFollowup,
+      sessionId: currentSessionId,
+      sessionFormat: mode,
+      kind: 'plain',
+      label: `followup-${mode}-${cut}-roleless`
+    })
+    // Explicit absence window: verify no duplicate prompt fires after recovery settles.
+    await observeAbsenceWindow(
+      5000,
+      `verify no duplicate prompt-start fires for marker=${marker} after recovery`,
+      (ev) => d.recordBackendEvent(ev.stage, ev.detail)
+    )
+    expect(await countPrompts(d, marker)).toBe(1)
+    expect(await countPrompts(d, followupMarker)).toBe(1)
+  })
+}
+
+test('approvals in a conversation created this run survive a disconnect and reach the agent', ({}, testInfo) =>
+  runApprovalsDisconnectTest(testInfo, true))
+
+test('approvals in a legacy loro conversation survive a disconnect and reach the agent', ({}, testInfo) =>
+  runApprovalsDisconnectTest(testInfo, false))
 
 for (const cut of ['before', 'during'] as const) {
   test(`a new conversation started ${cut} a disconnect is delivered exactly once`, ({}, testInfo) =>
-    withRoostDesktop(testInfo, async (d, page, send) => {
-      const marker = d.rng.token('new-offline')
-      const traceBeforeCreate = (await d.readDaemonLines()).length
-      const droppedBefore = d.proxy.getDroppedOrRejected()
-      if (cut === 'before') d.proxy.setOffline(true, 'new-conv-before-send')
-      await send(`[MARK:${marker}]`, marker)
-      if (cut === 'during') {
-        // Event-driven disconnect: wait until the first proxy request after clicking Send or immediate cut.
-        d.proxy.armRule({
-          id: 'cut-during-new-conv',
-          match: { kind: 'http' },
-          afterCount: 1,
-          count: 1,
-          action: 'drop_socket'
-        })
-        await d
-          .waitFor(
-            'event-driven disconnect rule to fire during new conversation create',
-            () => d.proxy.getFaultLog().some((f) => f.ruleId === 'cut-during-new-conv'),
-            { timeoutMs: 10000 }
-          )
-          .catch(() => undefined)
-        d.proxy.setOffline(true, 'new-conv-during-send')
-      }
-      await d.waitFor(
-        'proxy to observe at least one dropped/rejected connection while offline',
-        () => d.proxy.getDroppedOrRejected() > droppedBefore,
-        { timeoutMs: 15000 }
-      )
-      d.proxy.setOffline(false, 'new-conv-restore')
-      await d.waitFor(
-        `ACP prompt-start count=1 for marker=${marker}`,
-        async () => (await countPrompts(d, marker)) === 1,
-        { timeoutMs: 60000 }
-      )
-      await d.waitFor(
-        `UI reply visible for marker=${marker}`,
-        () =>
-          page
-            .locator('[data-conversation-scroll-engine]')
-            .getByText(`Echo: [MARK:${marker}]`)
-            .first()
-            .isVisible()
-            .catch(() => false),
-        { timeoutMs: 20000 }
-      )
-      d.recordUiEvent('ui_reply_visible', { marker })
-      const currentSessionId = routePath(page).split('/').at(-1)
-      await d.assertSendChannel({
-        traceBefore: traceBeforeCreate,
-        sessionId: currentSessionId,
-        kind: 'plain',
-        label: `new-conv-${cut}-roleless`
-      })
-      // Verify a subsequent turn on the existing role-less session also stays on canonical input/submit.
-      const followupMarker = d.rng.token('followup-roleless')
-      const traceBeforeFollowup = (await d.readDaemonLines()).length
-      await send(`[MARK:${followupMarker}]`, followupMarker)
-      await d.waitFor(
-        `ACP prompt-start count=1 for followup marker=${followupMarker}`,
-        async () => (await countPrompts(d, followupMarker)) === 1,
-        { timeoutMs: 60000 }
-      )
-      await d.assertSendChannel({
-        traceBefore: traceBeforeFollowup,
-        sessionId: currentSessionId,
-        kind: 'plain',
-        label: `followup-${cut}-roleless`
-      })
-      // Explicit absence window: verify no duplicate prompt fires after recovery settles.
-      await observeAbsenceWindow(
-        5000,
-        `verify no duplicate prompt-start fires for marker=${marker} after recovery`,
-        (ev) => d.recordBackendEvent(ev.stage, ev.detail)
-      )
-      expect(await countPrompts(d, marker)).toBe(1)
-      expect(await countPrompts(d, followupMarker)).toBe(1)
-    }))
+    runNewConversationDisconnectTest(testInfo, true, cut))
+
+  test(`a new legacy loro conversation started ${cut} a disconnect is delivered exactly once`, ({}, testInfo) =>
+    runNewConversationDisconnectTest(testInfo, false, cut))
 }
 
 test('transient visibility outage on cold start recovers automatically without latching native_doc_read_denied', async ({}, testInfo) => {

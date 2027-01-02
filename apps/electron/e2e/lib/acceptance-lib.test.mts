@@ -519,10 +519,81 @@ test('critical-path manifest reports coverage gaps and spec count mismatches', (
   })
   assert.ok(report.coveredCells >= 2)
   assert.ok(report.gaps.length > 0)
-  // Expected 6 cases in recovery spec, only 2 executed -> must report mismatch.
+  // Expected 9 cases in recovery spec, only 2 executed -> must report mismatch.
   assert.deepEqual(report.specCountMismatches, [
-    { file: 'main-desktop-cloud-recovery.spec.ts', expected: 6, actual: 2, executed: 2 }
+    { file: 'main-desktop-cloud-recovery.spec.ts', expected: 9, actual: 2, executed: 2 }
   ])
+})
+
+test('critical-path manifest excludes not_applicable cells from denominator and keeps external mapped cells not_run on mock', () => {
+  const manifest = loadCriticalPathManifest(join(import.meta.dirname, '..', 'critical-paths.json'))
+  const report = evaluateCriticalPathCoverage({
+    manifest,
+    executedSpecs: new Map([
+      [
+        'main-desktop-cloud-recovery.spec.ts',
+        [
+          {
+            title:
+              'approvals in a legacy loro conversation survive a disconnect and reach the agent',
+            status: 'passed'
+          },
+          {
+            title:
+              'a new legacy loro conversation started before a disconnect is delivered exactly once',
+            status: 'passed'
+          }
+        ]
+      ]
+    ]),
+    activeBackend: 'mock'
+  })
+
+  // daily_pages_and_parity/loro is marked notApplicable on both mock and external.
+  assert.equal(report.notApplicableCells, 2)
+  assert.equal(report.applicableCells, report.totalCells - 2)
+  assert.equal(
+    report.gaps.some((g) => g.pathId === 'daily_pages_and_parity' && g.format === 'loro'),
+    false
+  )
+
+  // offline_new_conversation/loro & approvals_across_disconnect/loro are covered on mock.
+  assert.equal(
+    report.gaps.some(
+      (g) => g.pathId === 'offline_new_conversation' && g.format === 'loro' && g.backend === 'mock'
+    ),
+    false
+  )
+  assert.equal(
+    report.gaps.some(
+      (g) =>
+        g.pathId === 'approvals_across_disconnect' && g.format === 'loro' && g.backend === 'mock'
+    ),
+    false
+  )
+
+  // External mapped cells must remain not_run when running mock.
+  const extRecoveryGap = report.gaps.find(
+    (g) => g.pathId === 'disconnect_recovery' && g.format === 'roost' && g.backend === 'external'
+  )
+  assert.equal(extRecoveryGap?.reason, 'not_run')
+
+  // Unmapped external cells must explain which interface is missing.
+  const extForkGap = report.gaps.find(
+    (g) => g.pathId === 'fork_and_errors' && g.format === 'roost' && g.backend === 'external'
+  )
+  assert.equal(extForkGap?.reason, 'unmapped')
+  assert.ok(extForkGap?.detail?.includes('setBillingEntitlement'))
+
+  // daily_gaps expectedCases matches roost + loro tests (2), and large-real is marked synthetic_scale.
+  assert.equal(
+    manifest.specs.find((s) => s.file === 'main-desktop-cloud-daily-gaps.spec.ts')?.expectedCases,
+    2
+  )
+  assert.equal(
+    manifest.specs.find((s) => s.file === 'main-desktop-cloud-large-real.spec.ts')?.dataKind,
+    'synthetic_scale'
+  )
 })
 
 test('preflight checks stable-interop artifacts and classifies unregistered skips as failures', async () => {

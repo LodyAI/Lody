@@ -209,16 +209,19 @@ async function readDaemonHistory(socketPath: string, token: string, payloadObj: 
 
 test.setTimeout(360000)
 
-test('daily gaps probe: (1) local_attachment preview/download, (2) rich input send/offline/restart, (3) 10k search jump', async () => {
+async function runDailyGapsProbe(format: 'roost' | 'loro') {
+  const isRoost = format === 'roost'
+  const fmtHex = (label: string, len = 8) => derivedHex(isRoost ? label : `loro:${label}`, len)
   await import('../scripts/node-test-ts-resolve.mjs')
   const { startMobileSelfhostServer } =
     await import('../../cli-rs/parity-e2e/mobile-selfhost-server.mts')
   const { createIsolatedE2eeSandbox, readDaemonInfo } =
     await import('../../cli-rs/parity-e2e/e2ee-e2e-lib.mts')
-  const { Flock } = await import('../../cli-rs/parity-e2e/harness.mts')
+  const { Flock, LoroDoc } = await import('../../cli-rs/parity-e2e/harness.mts')
   const { streamsSnapshotCodec } =
     await import('../../../packages/shared/src/streams-snapshot-codec.ts')
   const streamsFlock = await import('../../cli/node_modules/@loro-dev/streams-crdt/dist/flock.js')
+  const streamsLoro = await import('../../cli/node_modules/@loro-dev/streams-crdt/dist/loro.js')
 
   const server = await startMobileSelfhostServer({
     port: 0,
@@ -406,6 +409,42 @@ test('daily gaps probe: (1) local_attachment preview/download, (2) rich input se
   }
 
   const streamAuth = async () => 'parity-cloud-streams-token'
+  const writeLoroHistory = async (sessionId: string, entries: Array<Record<string, unknown>>) => {
+    const loroDoc = new LoroDoc()
+    const historyList = loroDoc.getList('history')
+    const chunkSize = 500
+    for (let start = 0; start < entries.length; start += chunkSize) {
+      const end = Math.min(entries.length, start + chunkSize)
+      for (let i = start; i < end; i += 1) {
+        historyList.push(entries[i]!)
+      }
+      loroDoc.commit()
+    }
+    const streamId = `${workspaceId}:s:${sessionId}`
+    const loroStreamUrl = `${server.riverrunOrigin}/ds/lody/${encodeURIComponent(streamId)}`
+    const ensureResp = await fetch(loroStreamUrl, {
+      method: 'PUT',
+      headers: {
+        'content-type': 'application/octet-stream',
+        authorization: `Bearer ${await streamAuth()}`
+      }
+    })
+    if (![200, 201, 409].includes(ensureResp.status)) {
+      throw new Error(`PUT ${loroStreamUrl} failed: ${ensureResp.status}`)
+    }
+    await ensureResp.arrayBuffer()
+    const crdt = new streamsLoro.StreamsCrdt({
+      streamUrl: loroStreamUrl,
+      adapter: streamsLoro.createLoroDocAdapter(loroDoc),
+      snapshotCodec: streamsSnapshotCodec,
+      auth: streamAuth
+    })
+    await crdt.join()
+    const syncRes = await crdt.sync()
+    if (!syncRes.ok)
+      throw new Error(`loro history sync failed (${sessionId}): ${JSON.stringify(syncRes)}`)
+    await crdt.close?.()
+  }
   const metaStreamUrl = `${server.riverrunOrigin}/ds/lody/${encodeURIComponent(`${workspaceId}:meta`)}`
   const writeMeta = async (sessions: Array<{ id: string; meta: Record<string, unknown> }>) => {
     const ensure = await fetch(metaStreamUrl, {
@@ -418,7 +457,7 @@ test('daily gaps probe: (1) local_attachment preview/download, (2) rich input se
     if (![200, 201, 409].includes(ensure.status))
       throw new Error(`PUT meta failed ${ensure.status}`)
     await ensure.arrayBuffer()
-    const flock = new Flock(`gaps-seed-${derivedHex('flock')}`)
+    const flock = new Flock(`gaps-seed-${fmtHex('flock')}`)
     const crdt = new streamsFlock.StreamsCrdt({
       streamUrl: metaStreamUrl,
       adapter: streamsFlock.createFlockAdapter(flock),
@@ -448,20 +487,20 @@ test('daily gaps probe: (1) local_attachment preview/download, (2) rich input se
 
   // Real local files for gap 1 (on remote machine + desktop local machine).
   const remoteFilePath = join(server.dataDir, 'remote-local-att.txt')
-  const remoteFileContent = `remote-att-${derivedHex('remote-file')}`
+  const remoteFileContent = `remote-att-${fmtHex('remote-file')}`
   await writeFile(remoteFilePath, remoteFileContent, 'utf8')
 
   const localFilePath = join(tmpRoot, 'desktop-local-att.txt')
-  const localFileContent = `local-att-${derivedHex('local-file')}`
+  const localFileContent = `local-att-${fmtHex('local-file')}`
   await writeFile(localFilePath, localFileContent, 'utf8')
 
   const localPngPath = join(tmpRoot, 'desktop-local-img.png')
   await writeFile(localPngPath, makeSolidPng(20, 140, 220))
 
-  const attSessionId = `gap-att-${derivedHex('att-sid')}`
-  const richSessionId = `gap-rich-${derivedHex('rich-sid')}`
-  const searchSessionId = `gap-search10k-${derivedHex('search-sid')}`
-  const earlyNeedle = `EARLYNEEDLE_${derivedHex('needle', 10)}`
+  const attSessionId = `gap-att-${fmtHex('att-sid')}`
+  const richSessionId = `gap-rich-${fmtHex('rich-sid')}`
+  const searchSessionId = `gap-search10k-${fmtHex('search-sid')}`
+  const earlyNeedle = `EARLYNEEDLE_${fmtHex('needle', 10)}`
 
   let failed = false
   try {
@@ -469,11 +508,11 @@ test('daily gaps probe: (1) local_attachment preview/download, (2) rich input se
     const p = await launch()
     await invoke('auth.signInWithDevEmailPassword', { email, password, rememberMe: true })
     await invoke('auth.setActive', { organizationId: workspaceId })
-    await p.evaluate(() => {
+    await p.evaluate((enableRoost) => {
       localStorage.setItem('lody-language', JSON.stringify('en'))
       localStorage.setItem('lody-developer-mode-enabled', 'true')
-      localStorage.setItem('lody-roost-history-enabled', 'true')
-    })
+      localStorage.setItem('lody-roost-history-enabled', enableRoost ? 'true' : 'false')
+    }, isRoost)
     await p.reload()
     await waitForRuntimeReady(p)
     await bridge('navigate', `/${workspaceSlug}/chat`)
@@ -528,7 +567,7 @@ test('daily gaps probe: (1) local_attachment preview/download, (2) rich input se
           lastActivityAt: nowMs + 1000,
           lastReadAt: nowMs + 1000,
           status: { type: 'idle' },
-          historyBackend: 'roost',
+          historyBackend: format,
           latestUserMsgId: 'gap-att-u1',
           lastHandledUserMsgId: 'gap-att-u1',
           project: primaryProject
@@ -553,7 +592,7 @@ test('daily gaps probe: (1) local_attachment preview/download, (2) rich input se
           lastActivityAt: nowMs + 3000,
           lastReadAt: nowMs + 3000,
           status: { type: 'idle' },
-          historyBackend: 'roost',
+          historyBackend: format,
           latestUserMsgId: 'gap-rich-u2',
           lastHandledUserMsgId: 'gap-rich-u2',
           project: primaryProject
@@ -578,7 +617,7 @@ test('daily gaps probe: (1) local_attachment preview/download, (2) rich input se
           lastActivityAt: nowMs + 10_004_000,
           lastReadAt: nowMs + 10_004_000,
           status: { type: 'idle' },
-          historyBackend: 'roost',
+          historyBackend: format,
           latestUserMsgId: 's10k-msg-09998',
           lastHandledUserMsgId: 's10k-msg-09998',
           project: primaryProject
@@ -627,21 +666,25 @@ test('daily gaps probe: (1) local_attachment preview/download, (2) rich input se
         ]
       }
     ]
-    await expect
-      .poll(
-        async () => {
-          try {
-            await copyHistory(attSessionId, attHistory)
-            return 'ok'
-          } catch (e) {
-            return e instanceof Error ? e.message : String(e)
-          }
-        },
-        { timeout: 30000, intervals: [250, 500, 1000] }
-      )
-      .toBe('ok')
+    if (isRoost) {
+      await expect
+        .poll(
+          async () => {
+            try {
+              await copyHistory(attSessionId, attHistory)
+              return 'ok'
+            } catch (e) {
+              return e instanceof Error ? e.message : String(e)
+            }
+          },
+          { timeout: 30000, intervals: [250, 500, 1000] }
+        )
+        .toBe('ok')
+    } else {
+      await writeLoroHistory(attSessionId, attHistory)
+    }
 
-    // ---- Seed Gap 2: rich blocks in Roost history ----
+    // ---- Seed Gap 2: rich blocks in session history ----
     const richHistory: Array<Record<string, unknown>> = [
       {
         id: 'gap-rich-u1',
@@ -692,11 +735,16 @@ test('daily gaps probe: (1) local_attachment preview/download, (2) rich input se
         ]
       }
     ]
-    await copyHistory(richSessionId, richHistory)
+    if (isRoost) {
+      await copyHistory(richSessionId, richHistory)
+    } else {
+      await writeLoroHistory(richSessionId, richHistory)
+    }
 
-    // ---- Seed Gap 3: 10,000-message Roost session with early needle at index 4 ----
+    // ---- Seed Gap 3: 10,000-message session with early needle at index 4 ----
     const total = 10000
     const batchSize = 500
+    const loroSearchEntries: Array<Record<string, unknown>> = []
     for (let start = 0; start < total; start += batchSize) {
       const batch: Array<Record<string, unknown>> = []
       const count = Math.min(batchSize, total - start)
@@ -731,7 +779,14 @@ test('daily gaps probe: (1) local_attachment preview/download, (2) rich input se
           })
         }
       }
-      await copyHistory(searchSessionId, batch)
+      if (isRoost) {
+        await copyHistory(searchSessionId, batch)
+      } else {
+        loroSearchEntries.push(...batch)
+      }
+    }
+    if (!isRoost) {
+      await writeLoroHistory(searchSessionId, loroSearchEntries)
     }
 
     const stepFailures: Array<{ step: string; error: string }> = []
@@ -798,14 +853,14 @@ test('daily gaps probe: (1) local_attachment preview/download, (2) rich input se
       ).length
     }
     // Create a file in projectDir so @mention autocomplete picks it up.
-    const mentionFileName = `gap-mention-${derivedHex('mention-file')}.txt`
+    const mentionFileName = `gap-mention-${fmtHex('mention-file')}.txt`
     await writeFile(join(server.projectDir, mentionFileName), 'mention body\n', 'utf8')
     const composer = p
       .locator('#chat-prompt:visible, [data-keyboard-nav="composer"]:visible')
       .first()
     const sendBtn = p.locator('[data-testid="composer-send"]:visible').first()
-    const richOnlineTag = `RICH_ONLINE_${derivedHex('rich-on')}`
-    const richOfflineTag = `RICH_OFFLINE_${derivedHex('rich-off')}`
+    const richOnlineTag = `RICH_ONLINE_${fmtHex('rich-on')}`
+    const richOfflineTag = `RICH_OFFLINE_${fmtHex('rich-off')}`
 
     // Helper: insert a real @file mention span via composer popup so send takes legacy fallback.
     const sendMentionMessage = async (tag: string) => {
@@ -1073,19 +1128,19 @@ test('daily gaps probe: (1) local_attachment preview/download, (2) rich input se
         'offline rich message not visible after cold restart'
       )
     }
-    console.log('[gaps] pageErrors=', JSON.stringify(pageErrors))
+    console.log(`[gaps:${format}] pageErrors=`, JSON.stringify(pageErrors))
     if (pageErrors.length > 0) {
       recordStepFailure('pageErrors', JSON.stringify(pageErrors))
     }
     expect(
       stepFailures,
-      `daily-gaps step failures (${stepFailures.length}): ${JSON.stringify(stepFailures, null, 2)}`
+      `daily-gaps (${format}) step failures (${stepFailures.length}): ${JSON.stringify(stepFailures, null, 2)}`
     ).toEqual([])
   } catch (err) {
     failed = true
     for (const [i, win] of (app?.windows() ?? []).entries()) {
       await win
-        .screenshot({ path: test.info().outputPath(`gaps-fail-${i}.png`), timeout: 5000 })
+        .screenshot({ path: test.info().outputPath(`gaps-${format}-fail-${i}.png`), timeout: 5000 })
         .catch(() => undefined)
     }
     throw err
@@ -1096,4 +1151,12 @@ test('daily gaps probe: (1) local_attachment preview/download, (2) rich input se
       await rm(tmpRoot, { recursive: true, force: true }).catch(() => undefined)
     }
   }
+}
+
+test('daily gaps probe: (1) local_attachment preview/download, (2) rich input send/offline/restart, (3) 10k search jump', async () => {
+  await runDailyGapsProbe('roost')
+})
+
+test('daily gaps probe (loro): (1) local_attachment preview/download, (2) rich input send/offline/restart, (3) 10k search jump', async () => {
+  await runDailyGapsProbe('loro')
 })
