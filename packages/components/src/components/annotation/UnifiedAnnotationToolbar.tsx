@@ -321,8 +321,7 @@ export function UnifiedAnnotationToolbar({
       ? t('sessions.annotation.deleteSelected', 'Delete selected mark')
       : t('sessions.annotation.clearAll', 'Clear drawing');
 
-  const resolvedSubmitLabel =
-    submitLabel ?? t('sessions.fileViewer.selection.addToChat', 'Add to chat');
+  const resolvedSubmitLabel = submitLabel ?? t('sessions.fileViewer.selection.add', 'Add to chat');
   const pinCount = controller.state.pins.length;
 
   return (
