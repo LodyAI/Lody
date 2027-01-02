@@ -1000,7 +1000,9 @@ impl LoroSessionRunner {
                     let interrupt = std::mem::take(&mut guard.interrupt_cancel);
                     (cancel_sig || cancelled, interrupt)
                 };
-                skip_auto_promote = was_cancelled && !was_interrupt;
+                // A message accepted after Stop has already lifted the pause.
+                skip_auto_promote =
+                    was_cancelled && !was_interrupt && slot.lock().state.inbox.paused;
                 if !skip_auto_promote
                     && !self.shutdown_token.is_cancelled()
                     && self

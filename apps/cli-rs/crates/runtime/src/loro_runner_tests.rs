@@ -2223,7 +2223,14 @@ async fn drain_pending_check_releases_slot_lock_and_honors_stop() -> PortResult<
     run_pending_read_unlocks_slot_case("s_pending_stop", true).await
 }
 
-async fn run_enqueue_after_stop_case(sid: &str, hold_active_drain: bool) -> PortResult<()> {
+#[derive(Clone, Copy, PartialEq)]
+enum EnqueueAfterStop {
+    BeforeCancelledTurnEnds,
+    DuringTrailingCheck,
+    Idle,
+}
+
+async fn run_enqueue_after_stop_case(sid: &str, when: EnqueueAfterStop) -> PortResult<()> {
     use lody_ports::input_queue::{QueueBody, QueueCommand, QueueRequest, QueueStep};
     use std::sync::atomic::Ordering;
 
@@ -2269,7 +2276,7 @@ async fn run_enqueue_after_stop_case(sid: &str, hold_active_drain: bool) -> Port
         .await?;
     assert_eq!(prior_receipt.state, "accepted");
 
-    let pending_gate = if hold_active_drain {
+    let pending_gate = if when == EnqueueAfterStop::DuringTrailingCheck {
         Some(gated.arm_pending_exit_gate())
     } else {
         None
@@ -2282,11 +2289,21 @@ async fn run_enqueue_after_stop_case(sid: &str, hold_active_drain: bool) -> Port
     .expect("Stop applied");
     assert!(stop.paused_inbox);
     let sink = acp.next_sink();
-    sink.on_acp_event(lody_ports::AcpInboundEvent::PromptFinished {
-        stop_reason: "cancelled".to_string(),
-    });
+    let finish_cancelled = || {
+        sink.on_acp_event(lody_ports::AcpInboundEvent::PromptFinished {
+            stop_reason: "cancelled".to_string(),
+        });
+    };
+    if when != EnqueueAfterStop::BeforeCancelledTurnEnds {
+        finish_cancelled();
+    }
 
-    let (release_opt, mut active) = if let Some((release, entered)) = pending_gate {
+    let (release_opt, mut active) = if when == EnqueueAfterStop::BeforeCancelledTurnEnds {
+        let guard = slot.lock();
+        assert!(guard.drain_active);
+        assert!(guard.state.inbox.paused);
+        (None, guard.drain_active_tx.subscribe())
+    } else if let Some((release, entered)) = pending_gate {
         tokio::time::timeout(bound, entered)
             .await
             .expect("cancelled drain paused at trailing pending check")
@@ -2316,6 +2333,9 @@ async fn run_enqueue_after_stop_case(sid: &str, hold_active_drain: bool) -> Port
         .decide_queue_operation(&ws, &enqueue_req("t_after_stop", "after-stop"))
         .await?;
     assert_eq!(after_receipt.state, "accepted");
+    if when == EnqueueAfterStop::BeforeCancelledTurnEnds {
+        finish_cancelled();
+    }
     if let Some(release) = release_opt {
         assert!(*active.borrow(), "rescan keeps the active drain alive");
         release.send(()).expect("pending exit gate still waiting");
@@ -2365,13 +2385,27 @@ async fn run_enqueue_after_stop_case(sid: &str, hold_active_drain: bool) -> Port
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn new_owned_queue_enqueue_after_stop_drains_on_rescan_while_prior_paused_row_stays_paused()
 -> PortResult<()> {
-    run_enqueue_after_stop_case("s_enqueue_after_stop_rescan", true).await
+    run_enqueue_after_stop_case(
+        "s_enqueue_after_stop_rescan",
+        EnqueueAfterStop::DuringTrailingCheck,
+    )
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn new_owned_queue_enqueue_after_stop_drains_when_idle_while_prior_paused_row_stays_paused()
 -> PortResult<()> {
-    run_enqueue_after_stop_case("s_enqueue_after_stop_idle", false).await
+    run_enqueue_after_stop_case("s_enqueue_after_stop_idle", EnqueueAfterStop::Idle).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owned_queue_enqueue_before_cancelled_turn_ends_drains_while_prior_row_stays_paused()
+-> PortResult<()> {
+    run_enqueue_after_stop_case(
+        "s_enqueue_before_cancelled_turn_ends",
+        EnqueueAfterStop::BeforeCancelledTurnEnds,
+    )
+    .await
 }
 
 #[cfg(test)]
