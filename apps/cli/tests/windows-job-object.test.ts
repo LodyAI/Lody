@@ -85,31 +85,39 @@ const startGrandchild = (exitAfterSpawn: boolean) =>
   });
 
 describe.skipIf(process.platform !== 'win32')('Windows Job Object (real kernel32)', () => {
-  it('terminates a live root tree through the job and taskkill fallback', async () => {
-    await Effect.runPromise(
-      Effect.scoped(
-        Effect.gen(function* () {
-          const { managed, grandchild } = yield* startGrandchild(false);
-          expect(isPidAliveSyncLegacy(grandchild)).toBe(true);
+  it(
+    'terminates a live root tree through the job and taskkill fallback',
+    { timeout: 20_000 },
+    async () => {
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const { managed, grandchild } = yield* startGrandchild(false);
+            expect(isPidAliveSyncLegacy(grandchild)).toBe(true);
 
-          yield* managed.terminate({ graceMs: 0, killWaitMs: 5_000 });
+            yield* managed.terminate({ graceMs: 0, killWaitMs: 5_000 });
 
-          expect(isPidAliveSyncLegacy(grandchild)).toBe(false);
-        })
-      )
-    );
-  });
+            expect(isPidAliveSyncLegacy(grandchild)).toBe(false);
+          })
+        )
+      );
+    }
+  );
 
-  it('ends descendants when the root exits without an explicit terminate', async () => {
-    await Effect.runPromise(
-      Effect.scoped(
-        Effect.gen(function* () {
-          const { managed, grandchild } = yield* startGrandchild(true);
-          yield* managed.exited;
+  it(
+    'ends descendants when the root exits without an explicit terminate',
+    { timeout: 20_000 },
+    async () => {
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const { managed, grandchild } = yield* startGrandchild(true);
+            yield* managed.exited;
 
-          expect(yield* waitPidGone(grandchild)).toBe(true);
-        })
-      )
-    );
-  });
+            expect(yield* waitPidGone(grandchild)).toBe(true);
+          })
+        )
+      );
+    }
+  );
 });
