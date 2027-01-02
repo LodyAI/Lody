@@ -32,9 +32,11 @@ pub(in crate::session_loro) use roost_cas::{
 pub(crate) use roost_copy::roost_copy_history;
 pub(crate) use roost_index::ReplyBackfillRegistry;
 pub(in crate::session_loro) use roost_repair::repair_roost_user_turn_status_if_matches;
-pub(in crate::session_loro) use roost_repair::roost_read_event_cursor;
 #[cfg(test)]
 pub(in crate::session_loro) use roost_repair::roost_test_take_projection_count;
+pub(in crate::session_loro) use roost_repair::{
+    RoostPendingDelta, roost_read_event_cursor, roost_read_pending_delta,
+};
 #[cfg(test)]
 pub(in crate::session_loro) use roost_repair::{
     roost_test_append_cancel_state_with_owner, roost_test_create_turn_with_owner,

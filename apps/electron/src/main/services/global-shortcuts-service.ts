@@ -1,6 +1,7 @@
-import { globalShortcut } from 'electron'
+import { app, globalShortcut } from 'electron'
 import Conf from 'conf'
 import { createSettingsStoreWithFallback } from '../settings-store-core'
+import { desktopInstallationProfile } from '../platform'
 import {
   GLOBAL_SHORTCUT_DEFAULTS,
   bindingToElectronAccelerator,
@@ -57,7 +58,12 @@ export class GlobalShortcutsService {
   private readonly store = createSettingsStoreWithFallback<GlobalShortcutsSchema>(
     () =>
       new ConfConstructor<GlobalShortcutsSchema>({
-        projectName: 'lody-desktop',
+        ...(desktopInstallationProfile.isolateLocalPreferencesToUserData
+          ? {
+              cwd: app.getPath('userData'),
+              projectName: desktopInstallationProfile.desktopIpcNamespace
+            }
+          : { projectName: 'lody-desktop' }),
         configName: 'global-shortcuts',
         defaults: { overrides: {} },
         schema: {
@@ -89,6 +95,9 @@ export class GlobalShortcutsService {
 
   /** Register every shortcut at its effective binding. Call once after `app.whenReady`. */
   registerAll(): void {
+    if (desktopInstallationProfile.isolateLocalPreferencesToUserData) {
+      return
+    }
     for (const def of this.definitions) {
       const binding = this.effectiveBinding(def.id)
       if (binding === null) continue

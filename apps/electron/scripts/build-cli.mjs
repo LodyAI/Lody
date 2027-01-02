@@ -4,6 +4,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { resolveElectronReleaseProfile } from '../release-profile.mjs'
 import { resolveCloudElectronUpdateConfig } from '../sparkle-packaging.mjs'
+import { NEXT_TEST_CHANNEL } from '../next-test-identity.mjs'
 
 const electronDir = fileURLToPath(new URL('../', import.meta.url))
 
@@ -29,12 +30,14 @@ if (process.env.VITE_LODY_PLATFORM === 'cloud') {
     baseVersion: pkg.version,
     env: process.env
   })
-  resolveCloudElectronUpdateConfig({
-    environment,
-    releaseChannel: releaseProfile.channel,
-    updateBaseUrl: process.env.VITE_ELECTRON_UPDATE_URL,
-    configuredChannel: process.env.VITE_ELECTRON_UPDATE_CHANNEL
-  })
+  if (releaseProfile.channel !== NEXT_TEST_CHANNEL) {
+    resolveCloudElectronUpdateConfig({
+      environment,
+      releaseChannel: releaseProfile.channel,
+      updateBaseUrl: process.env.VITE_ELECTRON_UPDATE_URL,
+      configuredChannel: process.env.VITE_ELECTRON_UPDATE_CHANNEL
+    })
+  }
 }
 
 const childEnv = {

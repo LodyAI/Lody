@@ -830,6 +830,139 @@ pub(crate) fn delete_requester_session_operations(
     Ok(deleted_ops + deleted_retired)
 }
 
+pub(crate) const DAY_MS: i64 = 24 * 60 * 60 * 1_000;
+pub(crate) const TERMINAL_RETENTION_MS: i64 = 7 * DAY_MS;
+
+fn should_skip_cleanup(conn: &Connection, now_ms: i64, force: bool) -> PortResult<bool> {
+    if force {
+        return Ok(false);
+    }
+    let prior: Option<String> = conn
+        .query_row(
+            "SELECT value FROM orchestration_meta WHERE key = 'last_cleanup_at_ms'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_sql_err)?;
+    let prior_ms = match prior {
+        None => Some(0_f64),
+        Some(raw) => raw.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
+    };
+    Ok(matches!(prior_ms, Some(prev) if (now_ms as f64) - prev < DAY_MS as f64))
+}
+
+fn cleanup_expired_inbox_tx(tx: &rusqlite::Transaction<'_>) -> PortResult<()> {
+    let expired_batches: Vec<String> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT b.batch_id FROM inbox_batches b
+                 WHERE b.state IN ('settled','unknown','superseded') AND NOT EXISTS (
+                   SELECT 1 FROM inbox_members m JOIN inbox_results r USING(sequence)
+                   JOIN operations o ON o.requester_session_id = r.session_id
+                     AND o.operation_id = r.operation_id
+                   WHERE m.batch_id = b.batch_id
+                 )",
+            )
+            .map_err(map_sql_err)?;
+        let mapped = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(map_sql_err)?;
+        let mut out = Vec::new();
+        for item in mapped {
+            out.push(item.map_err(map_sql_err)?);
+        }
+        out
+    };
+    for batch_id in expired_batches {
+        tx.execute(
+            "DELETE FROM inbox_members WHERE batch_id = ?1",
+            params![&batch_id],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM inbox_intents WHERE batch_id = ?1",
+            params![&batch_id],
+        )
+        .map_err(map_sql_err)?;
+        tx.execute(
+            "DELETE FROM inbox_batches WHERE batch_id = ?1",
+            params![&batch_id],
+        )
+        .map_err(map_sql_err)?;
+    }
+    tx.execute_batch(
+        "DELETE FROM inbox_results WHERE consumed = 1
+           AND NOT EXISTS (
+             SELECT 1 FROM operations o
+             WHERE o.requester_session_id = inbox_results.session_id
+               AND o.operation_id = inbox_results.operation_id
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM inbox_members m WHERE m.sequence = inbox_results.sequence
+           );
+         DELETE FROM inbox_read_turns WHERE NOT EXISTS (
+           SELECT 1 FROM inbox_results r
+           WHERE r.workspace_id = inbox_read_turns.workspace_id
+             AND r.session_id = inbox_read_turns.session_id
+             AND r.user_id = inbox_read_turns.user_id
+             AND r.consumed = 0 AND r.claim IS NULL
+         );
+         UPDATE inbox_intents SET input_json = '{}' WHERE state NOT IN ('pending','prepared');",
+    )
+    .map_err(map_sql_err)?;
+    Ok(())
+}
+
+/// Prunes settled, consumed operations older than 7 days (at most once per 24h unless `force`).
+///
+/// Matches Stable `operation-store.ts` `cleanupExpired` + `inbox/sqlite.ts` `cleanupExpired`.
+/// Deleting finished rows fires `operations_retire_id` so retired IDs remain blocked from replay.
+pub(crate) fn cleanup_expired_operations(
+    conn: &mut Connection,
+    now_ms: i64,
+    force: bool,
+) -> PortResult<usize> {
+    if should_skip_cleanup(conn, now_ms, force)? {
+        return Ok(0);
+    }
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_sql_err)?;
+    if should_skip_cleanup(&tx, now_ms, force)? {
+        tx.commit().map_err(map_sql_err)?;
+        return Ok(0);
+    }
+    let cutoff = format_iso_millis(now_ms.saturating_sub(TERMINAL_RETENTION_MS));
+    let deleted_ops = tx
+        .execute(
+            "DELETE FROM operations
+             WHERE state = 'finished'
+               AND (kind NOT IN ('session_create', 'session_create_many', 'session_chat', 'session_chat_many') OR EXISTS (
+                 SELECT 1 FROM operation_progress_settlements p
+                 WHERE p.requester_session_id = operations.requester_session_id
+                   AND p.operation_id = operations.operation_id
+               ))
+               AND EXISTS (
+                 SELECT 1 FROM inbox_results r
+                 WHERE r.session_id = operations.requester_session_id
+                   AND r.operation_id = operations.operation_id
+                   AND r.consumed = 1 AND r.consumed_at < ?1
+               )",
+            params![&cutoff],
+        )
+        .map_err(map_sql_err)?;
+    cleanup_expired_inbox_tx(&tx)?;
+    tx.execute(
+        "INSERT INTO orchestration_meta (key, value) VALUES ('last_cleanup_at_ms', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![now_ms.to_string()],
+    )
+    .map_err(map_sql_err)?;
+    tx.commit().map_err(map_sql_err)?;
+    Ok(deleted_ops)
+}
+
 #[cfg(test)]
 mod delete_session_tests {
     use super::*;
@@ -886,5 +1019,269 @@ mod delete_session_tests {
         assert_eq!(count_ops, 0);
         assert_eq!(count_retired, 0);
         assert_eq!(count_keep, 1);
+    }
+
+    fn seed_op_with_result(
+        conn: &Connection,
+        op_id: &str,
+        kind: &str,
+        state: &str,
+        consumed: i64,
+        consumed_at: Option<&str>,
+        settled: bool,
+        seq: i64,
+    ) {
+        conn.execute(
+            "INSERT INTO operations (
+                workspace_id, owner_machine_id, requester_session_id, requester_user_id,
+                operation_id, kind, fingerprint, canonical_command_json, frozen_config_json,
+                initiator_chain_depth, created_at, deadline_at, state, items_json
+            ) VALUES ('ws', 'm1', 'sess-1', 'u1', ?1, ?2, 'fp', '{}', '{}', 0, '2026-01-01T00:00:00.000Z', '2026-01-01T00:10:00.000Z', ?3, '[]')",
+            params![op_id, kind, state],
+        )
+        .expect("insert op");
+        if settled {
+            conn.execute(
+                "INSERT INTO operation_progress_settlements (requester_session_id, operation_id)
+                 VALUES ('sess-1', ?1)",
+                params![op_id],
+            )
+            .expect("insert settlement");
+        }
+        conn.execute(
+            "INSERT INTO inbox_results (
+                sequence, workspace_id, session_id, user_id, operation_id, operation_kind,
+                created_at, completed_at, chain_depth, completion_json, consumed, consumed_at
+            ) VALUES (?1, 'ws', 'sess-1', 'u1', ?2, ?3, '2026-01-01T00:00:00.000Z', '2026-01-01T00:01:00.000Z', 0, '{}', ?4, ?5)",
+            params![seq, op_id, kind, consumed, consumed_at],
+        )
+        .expect("insert inbox result");
+    }
+
+    fn op_exists(conn: &Connection, op_id: &str) -> bool {
+        conn.query_row(
+            "SELECT 1 FROM operations WHERE requester_session_id = 'sess-1' AND operation_id = ?1",
+            params![op_id],
+            |_| Ok(()),
+        )
+        .optional()
+        .expect("query op")
+        .is_some()
+    }
+
+    #[test]
+    fn cleanup_expired_respects_7d_boundary_24h_throttle_and_keeps_live_rows() {
+        let base_ms: i64 = 1_767_225_600_000; // 2026-01-01T00:00:00.000Z
+        let base_iso = format_iso_millis(base_ms);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store =
+            crate::SqliteStore::open(crate::SqliteDataLayout::new(dir.path())).expect("open store");
+        {
+            let mut conn = store.conn.lock();
+            conn.execute(
+                "DELETE FROM orchestration_meta WHERE key = 'last_cleanup_at_ms'",
+                [],
+            )
+            .expect("reset cleanup meta");
+            // Eligible once strictly past 7 days: finished, settled, consumed at base_ms.
+            seed_op_with_result(
+                &conn,
+                "op-expired",
+                "session_chat",
+                "finished",
+                1,
+                Some(&base_iso),
+                true,
+                1,
+            );
+            // Very old (same base_ms), but still active -> MUST survive.
+            seed_op_with_result(
+                &conn,
+                "op-active-old",
+                "session_chat",
+                "active",
+                1,
+                Some(&base_iso),
+                true,
+                2,
+            );
+            // Very old, finished + settled, but unconsumed -> MUST survive.
+            seed_op_with_result(
+                &conn,
+                "op-unconsumed-old",
+                "session_chat",
+                "finished",
+                0,
+                None,
+                true,
+                3,
+            );
+            // Very old, finished + consumed, but missing progress settlement -> MUST survive.
+            seed_op_with_result(
+                &conn,
+                "op-unsettled-old",
+                "session_chat",
+                "finished",
+                1,
+                Some(&base_iso),
+                false,
+                4,
+            );
+            // Pending vs settled inbox_intents + read turns + batches.
+            conn.execute(
+                "INSERT INTO inbox_batches (batch_id, workspace_id, session_id, user_id, input_id, kind, config_json, revision, owner, watermark, member_count, chain_depth, state)
+                 VALUES ('b-settled', 'ws', 'sess-1', 'u1', 'in-1', 'auto', '{}', 1, 'm1', 1, 1, 0, 'settled'),
+                        ('b-live', 'ws', 'sess-1', 'u1', 'in-2', 'auto', '{}', 1, 'm1', 1, 1, 0, 'prepared')",
+                [],
+            )
+            .expect("insert batches");
+            conn.execute(
+                "INSERT INTO inbox_members (batch_id, sequence) VALUES ('b-settled', 1)",
+                [],
+            )
+            .expect("insert member");
+            conn.execute(
+                "INSERT INTO inbox_intents (intent_id, workspace_id, session_id, user_id, execution_id, watermark, input_json, batch_id, state)
+                 VALUES ('i-settled', 'ws', 'sess-1', 'u1', 'ex-1', 1, '{\"secret\":1}', 'b-settled', 'settled'),
+                        ('i-pending', 'ws', 'sess-1', 'u1', 'ex-2', 1, '{\"keep\":1}', 'b-live', 'pending')",
+                [],
+            )
+            .expect("insert intents");
+            conn.execute(
+                "INSERT INTO inbox_read_turns (workspace_id, session_id, user_id, target_session_id, assistant_turn_id)
+                 VALUES ('ws', 'sess-1', 'u1', 't-1', 'a-1'),
+                        ('ws', 'sess-dead', 'u1', 't-2', 'a-2')",
+                [],
+            )
+            .expect("insert read turns");
+
+            // At exact 7-day boundary (consumed_at == cutoff), nothing is pruned yet.
+            let deleted_exact =
+                cleanup_expired_operations(&mut conn, base_ms + TERMINAL_RETENTION_MS, false)
+                    .expect("cleanup at boundary");
+            assert_eq!(deleted_exact, 0);
+            assert!(op_exists(&conn, "op-expired"));
+
+            // Just 1ms past 7 days, BUT within 24h of prior cleanup -> throttled!
+            let deleted_throttled =
+                cleanup_expired_operations(&mut conn, base_ms + TERMINAL_RETENTION_MS + 1, false)
+                    .expect("throttled cleanup");
+            assert_eq!(deleted_throttled, 0);
+            assert!(op_exists(&conn, "op-expired"));
+
+            // After 24h have elapsed, cleanup executes and prunes ONLY op-expired.
+            let deleted_after_day = cleanup_expired_operations(
+                &mut conn,
+                base_ms + TERMINAL_RETENTION_MS + DAY_MS,
+                false,
+            )
+            .expect("cleanup after day");
+            assert_eq!(deleted_after_day, 1);
+            assert!(!op_exists(&conn, "op-expired"));
+            assert!(op_exists(&conn, "op-active-old"));
+            assert!(op_exists(&conn, "op-unconsumed-old"));
+            assert!(op_exists(&conn, "op-unsettled-old"));
+
+            // Settled batch/member/result and dead read turn are pruned; live ones survive.
+            let b_settled: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM inbox_batches WHERE batch_id = 'b-settled'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let b_live: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM inbox_batches WHERE batch_id = 'b-live'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let i_pending_json: String = conn
+                .query_row(
+                    "SELECT input_json FROM inbox_intents WHERE intent_id = 'i-pending'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let rt_live: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM inbox_read_turns WHERE session_id = 'sess-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let rt_dead: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM inbox_read_turns WHERE session_id = 'sess-dead'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(b_settled, 0);
+            assert_eq!(b_live, 1);
+            assert_eq!(i_pending_json, "{\"keep\":1}");
+            assert_eq!(rt_live, 1);
+            assert_eq!(rt_dead, 0);
+        }
+
+        // Reopen store after pruning: retired operation ID MUST still block replay.
+        drop(store);
+        let reopened =
+            crate::SqliteStore::open(crate::SqliteDataLayout::new(dir.path())).expect("reopen");
+        use lody_ports::InboxStorePort as _;
+        let outcome = reopened
+            .accept_or_match_operation(&AcceptOperationRequest {
+                workspace_id: lody_ports::WorkspaceId("ws".into()),
+                owner_machine_id: "m1".into(),
+                requester_session_id: lody_ports::SessionId("sess-1".into()),
+                requester_user_id: lody_ports::UserId("u1".into()),
+                operation_id: "op-expired".into(),
+                kind: OperationKind::SessionChat,
+                fingerprint: "fp".into(),
+                canonical_command_json: "{}".into(),
+                frozen_config_json: "{}".into(),
+                initiator_chain_depth: 0,
+                created_at_ms: base_ms + TERMINAL_RETENTION_MS + DAY_MS + 1000,
+                deadline_at_ms: base_ms + TERMINAL_RETENTION_MS + DAY_MS + 61_000,
+                initial_items: Vec::new(),
+            })
+            .expect("accept retired");
+        assert_eq!(outcome, AcceptOperationOutcome::Retired);
+    }
+
+    #[test]
+    fn get_operation_triggers_cleanup_using_injected_clock() {
+        use lody_ports::{ClockPort, InboxStorePort as _, VirtualClock};
+        let base_ms: u64 = 1_767_225_600_000;
+        let base_iso = format_iso_millis(base_ms as i64);
+        let clock = std::sync::Arc::new(VirtualClock::new(base_ms));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::SqliteStore::open(crate::SqliteDataLayout::new(dir.path()))
+            .expect("open store")
+            .with_clock(std::sync::Arc::clone(&clock) as std::sync::Arc<dyn ClockPort>);
+        {
+            let conn = store.conn.lock();
+            conn.execute(
+                "DELETE FROM orchestration_meta WHERE key = 'last_cleanup_at_ms'",
+                [],
+            )
+            .expect("reset cleanup meta");
+            seed_op_with_result(
+                &conn,
+                "op-clock-expired",
+                "session_chat",
+                "finished",
+                1,
+                Some(&base_iso),
+                true,
+                1,
+            );
+        }
+        clock.advance_ms((TERMINAL_RETENTION_MS + 1) as u64);
+        let found = store
+            .get_operation_for_requester("sess-1", "op-clock-expired")
+            .expect("get operation");
+        assert!(found.is_none());
     }
 }

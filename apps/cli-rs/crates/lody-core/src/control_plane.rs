@@ -2,7 +2,8 @@ use crate::profile::{BackendCapabilities, ServerProfile};
 use async_trait::async_trait;
 use lody_ports::{
     CloudMachineWakeDecision, CloudMachineWakeRequest, EntitlementStatus, IceServerConfig,
-    IrohRelaySet, MachineAccessCheck, MachineAccessDecision, MachineId, PortError, PortResult,
+    IrohRelaySet, MachineAccessCheck, MachineAccessDecision, MachineId, ManagedGithubToken,
+    ManagedGithubTokenErrorCode, ManagedGithubTokenOutcome, PortError, PortErrorKind, PortResult,
     PullRequestAssociation, ScmProviderKind, ScmRepoCredential, SessionId, StreamsSyncToken,
     UserId, WorkspaceId,
 };
@@ -151,6 +152,55 @@ pub trait ScmControlPort: Send + Sync {
         requester: &UserId,
         machine_id: &MachineId,
     ) -> PortResult<ScmRepoCredential>;
+
+    /// Issues a managed GitHub poll token with expiry, rate-limit scope, and typed error codes.
+    async fn issue_managed_github_poll_token(
+        &self,
+        workspace_id: &WorkspaceId,
+        repo_full_name: &str,
+        requester: &UserId,
+        machine_id: &MachineId,
+        _invalidated_personal_token: Option<&str>,
+    ) -> PortResult<ManagedGithubTokenOutcome> {
+        match self
+            .issue_repo_write_token(workspace_id, repo_full_name, requester, machine_id)
+            .await
+        {
+            Ok(cred) => Ok(ManagedGithubTokenOutcome::Issued(ManagedGithubToken::new(
+                cred.token,
+                None,
+                cred.source,
+                None,
+            ))),
+            Err(err)
+                if err.kind == PortErrorKind::Unauthorized || err.disposition.is_auth_revoked() =>
+            {
+                Ok(ManagedGithubTokenOutcome::Rejected {
+                    code: ManagedGithubTokenErrorCode::Unauthorized,
+                    message: err.message,
+                })
+            }
+            Err(err) if err.kind == PortErrorKind::Forbidden => {
+                Ok(ManagedGithubTokenOutcome::Rejected {
+                    code: ManagedGithubTokenErrorCode::RepoNotAuthorized,
+                    message: err.message,
+                })
+            }
+            Err(err) if err.kind == PortErrorKind::NotFound => {
+                Ok(ManagedGithubTokenOutcome::Rejected {
+                    code: ManagedGithubTokenErrorCode::RepoNotLinked,
+                    message: err.message,
+                })
+            }
+            Err(err) if err.kind == PortErrorKind::CapabilityUnavailable => {
+                Ok(ManagedGithubTokenOutcome::Rejected {
+                    code: ManagedGithubTokenErrorCode::PersonalUnavailable,
+                    message: err.message,
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
 
     /// Associates a pull request with a session in the control plane.
     async fn associate_pull_request(

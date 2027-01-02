@@ -848,11 +848,21 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
             }
             let rejected =
                 crate::turn_robustness::apply_turn_config_options_with_warnings(&port, turn).await;
-            if !rejected.is_empty() {
+            let effective_agent_type = turn
+                .agent_type
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(meta.agent_type.as_str());
+            let warning_keys = crate::turn_robustness::filter_user_visible_config_warnings(
+                effective_agent_type,
+                turn,
+                &rejected,
+            );
+            if !warning_keys.is_empty() {
                 crate::turn_robustness::record_config_warning_notice(
                     sink,
                     &turn.turn_id,
-                    &rejected,
+                    &warning_keys,
                 )
                 .await;
             }

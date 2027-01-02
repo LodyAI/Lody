@@ -239,7 +239,7 @@ describe('applyAcpSessionRunConfig', () => {
     expect(vi.mocked(logger.debug).mock.calls.flat().join('\n')).not.toContain('private-value');
   });
 
-  it.each(['codex', 'claude'])(
+  it.each(['codex', 'claude', 'sorbet'])(
     'exposes %s model rejection while suppressing effort, Fast, and Plan warnings',
     async (agentType) => {
       const reject = vi.fn(async () => {
@@ -592,6 +592,86 @@ describe('applyAcpSessionRunConfig', () => {
       logger: createLogger(),
     });
     expect(calls).toEqual(['model:claude-opus', 'opt:thought_level=high']);
+
+    // For Sorbet, switching to a non-reasoning model (omitting thought_level) or a model that
+    // does not offer the previous thinking level skips doomed setSessionConfigOption RPCs cleanly.
+    const sorbetCalls: string[] = [];
+    let currentSorbetModel = 'claude-opus';
+    const sorbetClient = {
+      isCreated: () => true,
+      getAvailableCommands: () => [],
+      getConfigOptions: () =>
+        currentSorbetModel === 'gpt-4.1-non-reasoning'
+          ? [
+              {
+                id: 'model',
+                category: 'model',
+                type: 'select',
+                currentValue: currentSorbetModel,
+                options: [],
+              },
+            ]
+          : [
+              {
+                id: 'model',
+                category: 'model',
+                type: 'select',
+                currentValue: currentSorbetModel,
+                options: [],
+              },
+              {
+                id: 'thought_level',
+                category: 'thought_level',
+                type: 'select',
+                currentValue: 'high',
+                options: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }],
+              },
+            ],
+      unstable_setSessionModel: vi.fn(async (_sid: string, modelId: string) => {
+        currentSorbetModel = modelId;
+        sorbetCalls.push(`model:${modelId}`);
+      }),
+      setSessionConfigOption: vi.fn(async (_sid: string, configId: string, value: unknown) => {
+        sorbetCalls.push(`opt:${configId}=${String(value)}`);
+      }),
+    } as unknown as AgentClient;
+
+    const omittedResult = await applyAcpSessionRunConfig({
+      session: {
+        sessionId: 'session-sorbet-non-reasoning' as SessionId,
+        acpSessionId: 'acp-sorbet-1' as ACPSessionId,
+        agentClient: sorbetClient,
+      },
+      config: {
+        cliType: 'builtin',
+        agentType: 'sorbet',
+        modelId: 'gpt-4.1-non-reasoning',
+        configOptionValues: { thought_level: 'high' },
+      },
+      logger: createLogger(),
+    });
+    expect(sorbetCalls).toEqual(['model:gpt-4.1-non-reasoning']);
+    expect(omittedResult.rejectedSelections).toEqual([]);
+    expect(omittedResult.warningSelections).toEqual([]);
+
+    sorbetCalls.length = 0;
+    const unsupportedRungResult = await applyAcpSessionRunConfig({
+      session: {
+        sessionId: 'session-sorbet-clamped' as SessionId,
+        acpSessionId: 'acp-sorbet-2' as ACPSessionId,
+        agentClient: sorbetClient,
+      },
+      config: {
+        cliType: 'builtin',
+        agentType: 'sorbet',
+        modelId: 'claude-sonnet',
+        configOptionValues: { thought_level: 'xhigh' },
+      },
+      logger: createLogger(),
+    });
+    expect(sorbetCalls).toEqual(['model:claude-sonnet']);
+    expect(unsupportedRungResult.rejectedSelections).toEqual([]);
+    expect(unsupportedRungResult.warningSelections).toEqual([]);
   });
 
   it('re-applies all matching options when inbound config notifications are still pending', async () => {

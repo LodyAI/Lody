@@ -651,6 +651,8 @@ mod tests {
             .write()
             .attach(&ws, WorkspaceSecurityMode::Plaintext, &root_token)
             .unwrap();
+        // Discovery wakes the workspace supervisor, whose own poller would add GitHub queries.
+        root_token.cancel();
 
         let now = 1_700_000_000_000i64;
         let two_days_ago = now - 2 * 24 * 60 * 60_000;

@@ -7,7 +7,13 @@ import type { PlatformKind } from '@lody/shared/platform-kind'
 import { desktopInstallationProfile, isLocalPlatform, mainPlatformKind } from './platform'
 import { resolveBundledAppServerBinary } from './services/app-server-binary'
 
-export type AppServerCutoverChannel = 'local' | 'stable' | 'staging' | 'nightly' | 'canary'
+export type AppServerCutoverChannel =
+  | 'local'
+  | 'stable'
+  | 'staging'
+  | 'nightly'
+  | 'canary'
+  | 'next-test'
 
 export type AppServerCutoverSource = 'environment' | 'setting' | 'default'
 
@@ -131,7 +137,8 @@ export function isCutoverSettingAvailable(
   platform: NodeJS.Platform = process.platform
 ): boolean {
   return (
-    (channel === 'nightly' || channel === 'canary') && CUTOVER_SETTING_PLATFORMS.includes(platform)
+    (channel === 'nightly' || channel === 'canary' || channel === 'next-test') &&
+    CUTOVER_SETTING_PLATFORMS.includes(platform)
   )
 }
 
@@ -173,7 +180,10 @@ export function resolveAppServerCutoverSwitch(
   const channel = options.channel ?? 'stable'
   const settingEnables =
     options.settingEnables ?? isCutoverSettingAvailable(channel, options.platform)
-  const defaultEnabled = channel === 'stable' ? false : (options.defaultEnabled ?? false)
+  const defaultEnabled =
+    channel === 'stable'
+      ? false
+      : (options.defaultEnabled ?? (channel === 'next-test' && settingEnables))
 
   const envFlag = env[APP_SERVER_DESKTOP_ENV]?.trim()
   if (envFlag === '1' || envFlag === '0') {
@@ -216,7 +226,10 @@ function resolvedChannelOptions(): Required<
     channelOverride?.settingEnables ??
     (isCutoverSettingAvailable(channel, channelOverride?.platform ?? process.platform) &&
       resolveBundledAppServerBinary() !== null)
-  const defaultEnabled = channel === 'stable' ? false : (channelOverride?.defaultEnabled ?? false)
+  const defaultEnabled =
+    channel === 'stable'
+      ? false
+      : (channelOverride?.defaultEnabled ?? (channel === 'next-test' && settingEnables))
   return { channel, settingEnables, defaultEnabled }
 }
 

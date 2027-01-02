@@ -194,6 +194,7 @@ async fn archive_after_merge_emits_event_waits_for_contained_group_and_archives_
         scope_key: format!("{}:{}", ws.0, uid.0),
         interval_ms: 10_000,
         token: Some("tok".to_string()),
+        native_credentials: false,
     };
 
     // First poll: open PR establishes checkpoint without emitting a merged event.

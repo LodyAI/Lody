@@ -12,6 +12,7 @@ import {
   resolveElectronReleaseProfile,
   resolveLinuxNightlyArtifactArch
 } from './release-profile.mjs'
+import { NEXT_TEST_CHANNEL } from './next-test-identity.mjs'
 import {
   assertBuiltElectronUpdateConfig,
   isMacPackaging,
@@ -46,27 +47,40 @@ export function createCloudPackagingPlan({
     baseVersion: cloudPackage.version,
     env
   })
+  const isNextTest = releaseProfile.channel === NEXT_TEST_CHANNEL
   const version = releaseProfile.version
   const electronBuilderArguments = packageArguments.filter(
     (argument) => argument !== '--' && argument !== '--staging' && argument !== '--production'
   )
-  if (
-    !electronBuilderArguments.some(
-      (arg) => arg === '--publish' || arg === '-p' || arg.startsWith('--publish=')
-    )
+  const publishFlagIndex = electronBuilderArguments.findIndex(
+    (arg) => arg === '--publish' || arg === '-p' || arg.startsWith('--publish=')
   )
+  if (publishFlagIndex === -1) {
     electronBuilderArguments.push('--publish', 'never')
+  } else if (isNextTest) {
+    const inline = electronBuilderArguments[publishFlagIndex].includes('=')
+    const publishPolicy = inline
+      ? electronBuilderArguments[publishFlagIndex].split('=')[1]
+      : electronBuilderArguments[publishFlagIndex + 1]
+    if (publishPolicy !== 'never') {
+      throw new Error(
+        `[next-test] Lody Next Test is local-only and requires --publish never (received ${JSON.stringify(publishPolicy)})`
+      )
+    }
+  }
   const linuxArtifactArch = resolveLinuxNightlyArtifactArch(electronBuilderArguments)
   const macPackaging = isMacPackaging(electronBuilderArguments, process.platform)
   const sparkleArch = macPackaging
     ? requireAppleSiliconMacPackaging(electronBuilderArguments, process.arch)
     : undefined
-  const updateConfig = resolveCloudElectronUpdateConfig({
-    environment: updateEnvironment,
-    releaseChannel: releaseProfile.channel,
-    updateBaseUrl: env.VITE_ELECTRON_UPDATE_URL,
-    configuredChannel: env.VITE_ELECTRON_UPDATE_CHANNEL
-  })
+  const updateConfig = isNextTest
+    ? { disabled: true, url: null, channel: null }
+    : resolveCloudElectronUpdateConfig({
+        environment: updateEnvironment,
+        releaseChannel: releaseProfile.channel,
+        updateBaseUrl: env.VITE_ELECTRON_UPDATE_URL,
+        configuredChannel: env.VITE_ELECTRON_UPDATE_CHANNEL
+      })
   const builtUpdateConfigPath = path.join(
     repoRoot,
     'apps',
@@ -76,13 +90,21 @@ export function createCloudPackagingPlan({
     'electron-update-config.json'
   )
   const builtUpdateConfig = JSON.parse(readFileSync(builtUpdateConfigPath, 'utf8'))
-  assertBuiltElectronUpdateConfig(updateConfig, builtUpdateConfig)
+  if (isNextTest) {
+    if (builtUpdateConfig?.disabled !== true) {
+      throw new Error(
+        '[next-test] Built Electron output must have auto-update disabled; rebuild before packaging'
+      )
+    }
+  } else {
+    assertBuiltElectronUpdateConfig(updateConfig, builtUpdateConfig)
+  }
   assertBuiltReleaseProfile(releaseProfile, builtUpdateConfig.releaseProfile)
   const bundledCliProfilePath = path.join(
     repoRoot,
     'apps/electron/resources/cli/lody-desktop-build.json'
   )
-  if (releaseProfile.channel === 'nightly' || existsSync(bundledCliProfilePath)) {
+  if (releaseProfile.channel === 'nightly' || isNextTest || existsSync(bundledCliProfilePath)) {
     const bundledCliProfile = JSON.parse(readFileSync(bundledCliProfilePath, 'utf8'))
     assertBuiltReleaseProfile(releaseProfile, bundledCliProfile)
   }
@@ -95,18 +117,18 @@ export function createCloudPackagingPlan({
     baseConfigPath,
     repoRoot,
     version,
-    includeReleaseInfo: !isStaging && releaseProfile.channel !== 'nightly',
+    includeReleaseInfo: !isStaging && releaseProfile.channel !== 'nightly' && !isNextTest,
     updateBaseUrl: updateConfig.url,
     updateChannel: updateConfig.channel,
     releaseProfile,
     linuxArtifactArch
   })
-  if (macPackaging) generatedConfig.afterPack = cloudAfterPackPath
+  if (macPackaging && !isNextTest) generatedConfig.afterPack = cloudAfterPackPath
   const architectures = electronBuilderArguments.includes('--universal')
     ? ['universal']
     : ['arm64', 'x64'].filter((arch) => electronBuilderArguments.includes(`--${arch}`))
   const plan = passkeyPackagingPlan({
-    enabled: env.LODY_ENABLE_PASSKEY,
+    enabled: isNextTest ? undefined : env.LODY_ENABLE_PASSKEY,
     macPackaging,
     appId: generatedConfig.appId ?? 'ai.lody.desktop',
     addonDirectory: env.LODY_PASSKEY_ADDON_DIR,
@@ -132,6 +154,7 @@ export function createCloudPackagingPlan({
     generatedConfig,
     electronBuilderArguments,
     macPackaging,
+    isNextTest,
     prepackaged: electronBuilderArguments.includes('--prepackaged'),
     sparkleArch,
     updateConfig,
@@ -156,6 +179,7 @@ export function runCloudPackaging() {
   const {
     electronBuilderArguments,
     macPackaging,
+    isNextTest,
     prepackaged,
     sparkleArch,
     updateConfig,
@@ -170,7 +194,7 @@ export function runCloudPackaging() {
   }
 
   const runner = resolvePnpmRunner()
-  if (macPackaging && !prepackaged) {
+  if (macPackaging && !prepackaged && !isNextTest) {
     console.log(`[package-electron] rebuilding Sparkle native addon (${sparkleArch})`)
     const sparkleRebuild = spawnSync(
       runner.command,
@@ -216,8 +240,12 @@ export function runCloudPackaging() {
         ...(process.env.CSC_NAME
           ? { CSC_NAME: process.env.CSC_NAME.replace(/^Developer ID Application:\s*/u, '') }
           : {}),
-        LODY_SPARKLE_PACKAGE_ENVIRONMENT: updateEnvironment,
-        LODY_SPARKLE_UPDATE_BASE_URL: updateConfig.url
+        ...(isNextTest
+          ? {}
+          : {
+              LODY_SPARKLE_PACKAGE_ENVIRONMENT: updateEnvironment,
+              LODY_SPARKLE_UPDATE_BASE_URL: updateConfig.url
+            })
       },
       shell: runner.shell,
       stdio: 'inherit'

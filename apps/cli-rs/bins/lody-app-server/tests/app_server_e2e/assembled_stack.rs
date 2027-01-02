@@ -2126,3 +2126,735 @@ async fn next_status_only_reports_the_attached_local_window_and_rechecks_ownersh
 #[cfg(feature = "desktop-next")]
 #[path = "assembled_stack_roost_page.rs"]
 mod next_roost_page;
+
+#[cfg(feature = "connected")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_github_token_end_to_end_discovery_status_ci_automation_delivery_and_logout() {
+    use lody_agent::{ManagedArtifactInstaller, StdioAcpLauncher};
+    use lody_app::ApplicationService;
+    use lody_backend::{CloudCredentials, ControlBackendPortAdapter, ConvexControlBackend};
+    use lody_core::ServerProfile;
+    use lody_engine::{
+        EngineScheduleRepo, FlockProjectStore, LoroEngineHub, RepoEngineClient, RoostHistoryStore,
+    };
+    use lody_ports::{
+        AutomationRegistrationInput, AutomationSandboxPort, AutomationStorePort,
+        AutomationWaitState, AutomationWorkspaceScope, BackendPort, ClockPort, DataPlaneRoom,
+        DataPlaneSyncPort, EnginePort, GithubPollerClientPort, InboxStorePort, MachineIdentityPort,
+        ManagedArtifactSource, PrPollerStorePort, ScheduleLedgerPort, ScheduleRepoPort, SessionId,
+        SessionMetaSnapshot, SessionRunStatus, StorageLeaseMode, UserId, WorkspaceId,
+        WorkspaceSecurityMode,
+    };
+    use lody_runtime::{
+        DaemonDependencies, DaemonRuntime, HttpGithubPollerClient, PortablePtyManager,
+    };
+    use lody_sandbox::QuickJsAutomationSandbox;
+    use lody_sqlite::{
+        LocalMachineIdentityStore, MachineIdentityConfig, SqliteAutomationStore, SqliteDataLayout,
+        SqlitePrPollerStore, SqliteScheduleLedgerStore, SqliteStore,
+    };
+    use lody_worktree::{GitWorktreeManager, LocalTurnDiffStore};
+    use parking_lot::Mutex;
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    const SECRET_TOK_V1: &str = "ghs_managed_e2e_secret_v1";
+    const SECRET_TOK_V2: &str = "ghs_managed_e2e_secret_v2";
+    const SECRET_TOK_B: &str = "ghs_managed_e2e_secret_user_b";
+
+    async fn spawn_http_server(
+        handler: impl Fn(String, String, BTreeMap<String, String>, String) -> (u16, String)
+        + Send
+        + Sync
+        + 'static,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handler = Arc::new(handler);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(8192);
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut lines = head.split("\r\n");
+                    let req_line = lines.next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET").to_string();
+                    let path = parts.next().unwrap_or("/").to_string();
+                    let mut headers = BTreeMap::new();
+                    let mut content_len = 0usize;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            let kl = k.trim().to_ascii_lowercase();
+                            let vv = v.trim().to_string();
+                            if kl == "content-length" {
+                                content_len = vv.parse().unwrap_or(0);
+                            }
+                            headers.insert(kl, vv);
+                        }
+                    }
+                    while buf.len() < header_end + content_len {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = String::from_utf8_lossy(
+                        &buf[header_end..(header_end + content_len).min(buf.len())],
+                    )
+                    .to_string();
+                    let (status, resp_body) = handler(method, path, headers, body);
+                    let reason = match status {
+                        200 => "OK",
+                        401 => "Unauthorized",
+                        404 => "Not Found",
+                        _ => "Error",
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    drop(stream.write_all(resp.as_bytes()).await);
+                    drop(stream.shutdown().await);
+                });
+            }
+        });
+        (format!("http://{addr}"), task)
+    }
+
+    // 1. Mock Convex server implementing github:getOperationAccessTokenByRepoNameForCli + associatePullRequestForCli.
+    let convex_token_to_issue = Arc::new(Mutex::new(SECRET_TOK_V1.to_string()));
+    let convex_token_calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let convex_assoc_calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let c_tok = Arc::clone(&convex_token_to_issue);
+    let c_calls = Arc::clone(&convex_token_calls);
+    let c_assoc = Arc::clone(&convex_assoc_calls);
+    let (convex_origin, convex_srv) = spawn_http_server(move |_method, path, _headers, body| {
+        if path != "/api/action" && path != "/api/query" {
+            return (404, json!({ "error": "not found" }).to_string());
+        }
+        let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        let action = parsed["path"].as_str().unwrap_or("");
+        let args = parsed["args"].clone();
+        match action {
+            "machines:canUseMachineFromCliToken" | "machines:canRequestMachineFromCliToken" => (
+                200,
+                json!({
+                    "status": "success",
+                    "value": { "allowed": true, "requesterUserId": "user_alice" }
+                })
+                .to_string(),
+            ),
+            "github:getOperationAccessTokenByRepoNameForCli" => {
+                c_calls.lock().push(args.clone());
+                let requester = args["requesterUserId"].as_str().unwrap_or("");
+                let tok = if requester == "user_bob" {
+                    SECRET_TOK_B.to_string()
+                } else {
+                    c_tok.lock().clone()
+                };
+                (
+                    200,
+                    json!({
+                        "status": "success",
+                        "value": {
+                            "success": true,
+                            "token": tok,
+                            "expiresAt": "2099-01-01T00:00:00.000Z",
+                            "tokenSource": "app",
+                            "rateLimitScope": format!("github:installation:e2e-{requester}")
+                        }
+                    })
+                    .to_string(),
+                )
+            }
+            "github:associatePullRequestForCli" => {
+                c_assoc.lock().push(args);
+                (
+                    200,
+                    json!({ "status": "success", "value": { "ok": true } }).to_string(),
+                )
+            }
+            _ => (
+                404,
+                json!({ "status": "error", "errorMessage": "unknown action" }).to_string(),
+            ),
+        }
+    })
+    .await;
+
+    // 2. Mock GitHub server strictly requiring Bearer token for private repo acme/private-e2e.
+    let gh_required_token = Arc::new(Mutex::new(SECRET_TOK_V1.to_string()));
+    let gh_seen_auth_headers = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let gh_poll_count = Arc::new(AtomicUsize::new(0));
+    let gh_req = Arc::clone(&gh_required_token);
+    let gh_auths = Arc::clone(&gh_seen_auth_headers);
+    let gh_cnt = Arc::clone(&gh_poll_count);
+    let (gh_origin, gh_srv) = spawn_http_server(move |method, path, headers, body| {
+        let auth = headers.get("authorization").cloned();
+        gh_auths.lock().push(auth.clone());
+        let expected = format!("Bearer {}", *gh_req.lock());
+        if auth.as_deref() != Some(expected.as_str()) {
+            return (401, json!({ "message": "Bad credentials" }).to_string());
+        }
+        gh_cnt.fetch_add(1, Ordering::SeqCst);
+        if method == "POST" && path == "/graphql" {
+            let pr_node = json!({
+                "number": 101,
+                "url": "https://github.com/acme/private-e2e/pull/101",
+                "state": "OPEN",
+                "isDraft": false,
+                "updatedAt": "2027-01-01T10:00:00Z",
+                "headRefName": "feat/priv-e2e",
+                "headRefOid": "sha_priv_fail_1",
+                "headRepository": { "nameWithOwner": "acme/private-e2e" },
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "isMergeQueueEnabled": false,
+                "isInMergeQueue": false,
+                "mergeQueueEntry": null,
+                "commits": {
+                    "nodes": [{
+                        "commit": { "statusCheckRollup": { "state": "FAILURE" } }
+                    }]
+                },
+                "timelineItems": { "nodes": [] }
+            });
+            if body.contains("PrPollSingle") {
+                return (
+                    200,
+                    json!({ "data": { "repository": { "pullRequest": pr_node } } }).to_string(),
+                );
+            }
+            return (
+                200,
+                json!({
+                    "data": {
+                        "repository": {
+                            "d0o": { "nodes": [pr_node] },
+                            "d0t": { "nodes": [] }
+                        }
+                    }
+                })
+                .to_string(),
+            );
+        }
+        if method == "GET" && path.starts_with("/repos/acme/private-e2e/actions/runs") {
+            return (
+                200,
+                json!({
+                    "total_count": 1,
+                    "workflow_runs": [{
+                        "id": 9001,
+                        "name": "Private CI",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "head_sha": "sha_priv_fail_1",
+                        "html_url": "https://github.com/acme/private-e2e/actions/runs/9001",
+                        "run_attempt": 1,
+                        "updated_at": "2027-01-01T10:00:05Z",
+                        "repository": { "full_name": "acme/private-e2e" },
+                        "head_repository": { "full_name": "acme/private-e2e" },
+                        "head_branch": "feat/priv-e2e",
+                        "pull_requests": [{ "number": 101 }]
+                    }]
+                })
+                .to_string(),
+            );
+        }
+        (404, json!({ "message": "not found" }).to_string())
+    })
+    .await;
+
+    // 3. Assemble ALL REAL production adapters: ConvexControlBackend + ControlBackendPortAdapter +
+    //    DaemonRuntime + HttpGithubPollerClient + QuickJsAutomationSandbox + LoroEngineHub + SQLite.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("mkdir");
+    let ws = WorkspaceId("ws_plain_cloud_e2e".to_string());
+    let sid = SessionId("00000000-0000-4000-8000-000000000101".to_string());
+    let sid_deliver = SessionId("00000000-0000-4000-8000-000000000102".to_string());
+    let clock = Arc::new(VirtualClock::new(1_800_000_000_000));
+
+    let identity_store = Arc::new(
+        LocalMachineIdentityStore::new(MachineIdentityConfig {
+            data_dir: data_dir.clone(),
+            is_default_data_dir: false,
+            namespace: "e2e".to_string(),
+            user_identity: "e2e-user".to_string(),
+            state_anchor_dir: Some(data_dir.clone()),
+            platform: "test",
+        })
+        .with_clock(Arc::clone(&clock) as Arc<dyn ClockPort>),
+    );
+    let mid = identity_store
+        .get_or_create_machine_id()
+        .expect("machine id");
+
+    let profile = ServerProfile::from_discovery_json(
+        "https://lody.ai",
+        &json!({
+            "schemaVersion": 1,
+            "instanceId": "lody-cloud",
+            "controlApiUrl": convex_origin,
+            "authIssuerUrl": convex_origin,
+            "authMethods": [{ "kind": "personal_access_token" }],
+            "capabilities": {
+                "features": { "capabilities": ["cloudSync", "scmIntegration"] },
+                "rpcSecretV2": false
+            }
+        })
+        .to_string(),
+        Default::default(),
+    )
+    .expect("profile");
+    let convex_backend = Arc::new(
+        ConvexControlBackend::from_profile(
+            profile,
+            Some("cli_tok_alice".to_string()),
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+        )
+        .expect("convex backend"),
+    );
+    convex_backend
+        .set_cli_credentials(Some(CloudCredentials {
+            token: "cli_tok_alice".to_string(),
+            user_id: Some("user_alice".to_string()),
+            machine_id: Some(mid.0.clone()),
+            machine_name: Some("mac-e2e".to_string()),
+        }))
+        .expect("set alice creds");
+
+    let backend_port: Arc<dyn BackendPort> =
+        Arc::new(ControlBackendPortAdapter::new(Arc::clone(&convex_backend)));
+    let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).expect("hub");
+    let layout = SqliteDataLayout::with_machine_id(&data_dir, mid.0.clone());
+    let sqlite = Arc::new(SqliteStore::open(layout.clone()).expect("sqlite store"));
+    let sched_ledger =
+        Arc::new(SqliteScheduleLedgerStore::open(&layout.schedules_db()).expect("sched ledger"));
+    let auto_store = Arc::new(SqliteAutomationStore::new(layout.clone()));
+    let pr_poller_store =
+        Arc::new(SqlitePrPollerStore::open(layout.pr_poller_db()).expect("poller db"));
+    let diff_store = Arc::new(LocalTurnDiffStore::new(&data_dir));
+
+    let runtime = DaemonRuntime::new(DaemonDependencies {
+        machine_id: mid.clone(),
+        identity: identity_store as Arc<dyn MachineIdentityPort>,
+        default_cwd: tmp.path().to_path_buf(),
+        shell_command: ("/bin/sh".to_string(), vec!["-lc".to_string()]),
+        agent_env_builder: Arc::new(|_| BTreeMap::new()),
+        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+        storage_lease_mode: StorageLeaseMode::OnlineHost,
+        engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
+        history: Arc::new(RoostHistoryStore::new(Arc::clone(&hub))),
+        inbox: sqlite as Arc<dyn InboxStorePort>,
+        projects: Arc::new(FlockProjectStore::local(Arc::clone(&hub))),
+        schedule_repo: Arc::new(
+            EngineScheduleRepo::new(Arc::clone(&hub))
+                .with_clock(Arc::clone(&clock) as Arc<dyn ClockPort>),
+        ) as Arc<dyn ScheduleRepoPort>,
+        schedule_ledger: sched_ledger as Arc<dyn ScheduleLedgerPort>,
+        automation_store: Arc::clone(&auto_store) as Arc<dyn AutomationStorePort>,
+        automation_sandbox: Arc::new(
+            QuickJsAutomationSandbox::default()
+                .with_clock(Arc::clone(&clock) as Arc<dyn ClockPort>),
+        ) as Arc<dyn AutomationSandboxPort>,
+        pr_poller_store: Arc::clone(&pr_poller_store) as Arc<dyn PrPollerStorePort>,
+        github_poller: Arc::new(
+            HttpGithubPollerClient::new(gh_origin)
+                .with_clock(Arc::clone(&clock) as Arc<dyn ClockPort>),
+        ) as Arc<dyn GithubPollerClientPort>,
+        diff_store,
+        artifacts: Arc::new(ManagedArtifactInstaller::with_install_root(
+            ManagedArtifactSource::Disabled,
+            data_dir.join("runtimes"),
+        )),
+        acp: Arc::new(StdioAcpLauncher::new(2)),
+        pty: Arc::new(PortablePtyManager::new()),
+        worktree: Arc::new(GitWorktreeManager::new(tmp.path().join("wt"))),
+        backend: Some(backend_port),
+        clock: Arc::clone(&clock) as Arc<dyn ClockPort>,
+        ids: Arc::new(SequentialIdGenerator::new(1)),
+        storage_lease: None,
+    })
+    .with_data_dir(data_dir.clone())
+    .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>)
+    .with_ambient_github_token_resolver(Arc::new(|| None));
+    convex_backend.set_credential_change_hook(Some(runtime.managed_github_token_purge_hook()));
+
+    // Seed two sessions in the plain cloud workspace:
+    // - `sid`: branch `feat/priv-e2e` on private repo `acme/private-e2e` with REAL QuickJS automation
+    //   reading BOTH `ctx.read('github.pullRequests')` and `ctx.read('github.workflowRuns')`.
+    // - `sid_deliver`: linked PR #101 with `autoDeliver: { fixCi: true }` policy rule.
+    let engine_client = RepoEngineClient::new(Arc::clone(&hub));
+    let alice = UserId("user_alice".to_string());
+    for (session_id, linked) in [
+        (&sid, Vec::new()),
+        (
+            &sid_deliver,
+            vec![lody_ports::SessionPullRequestLink {
+                url: "https://github.com/acme/private-e2e/pull/101".to_string(),
+                status: "open".to_string(),
+            }],
+        ),
+    ] {
+        engine_client
+            .upsert_session_meta(&SessionMetaSnapshot {
+                workspace_id: ws.clone(),
+                session_id: session_id.clone(),
+                root_session_id: session_id.clone(),
+                owner_user_id: alice.clone(),
+                owner_machine_id: mid.clone(),
+                deleted: false,
+                local_project_id: None,
+                base_branch: None,
+                title: Some("Private PR E2E".to_string()),
+                status: SessionRunStatus::Idle,
+                queue_paused: false,
+                queued_count: 0,
+                agent_config_id: None,
+                agent_config_fingerprint: None,
+                latest_user_msg_id: None,
+                last_handled_user_msg_id: None,
+                linked_pull_requests: linked,
+            })
+            .expect("upsert meta");
+    }
+    let mut s1_fields = BTreeMap::new();
+    s1_fields.insert("machineId".to_string(), json!(mid.0));
+    s1_fields.insert("userId".to_string(), json!("user_alice"));
+    s1_fields.insert("branchName".to_string(), json!("feat/priv-e2e"));
+    s1_fields.insert("lastMessageAt".to_string(), json!(1_800_000_000_000i64));
+    s1_fields.insert(
+        "project".to_string(),
+        json!({ "kind": "github", "repoFullName": "acme/private-e2e" }),
+    );
+    hub.update_loro_session_meta_fields(&ws, &sid.0, &s1_fields)
+        .expect("seed s1");
+
+    let mut s2_fields = BTreeMap::new();
+    s2_fields.insert("machineId".to_string(), json!(mid.0));
+    s2_fields.insert("userId".to_string(), json!("user_alice"));
+    s2_fields.insert("branchName".to_string(), json!("feat/priv-e2e"));
+    s2_fields.insert("lastMessageAt".to_string(), json!(1_800_000_000_000i64));
+    s2_fields.insert(
+        "project".to_string(),
+        json!({ "kind": "github", "repoFullName": "acme/private-e2e" }),
+    );
+    s2_fields.insert("historyBackend".to_string(), json!("roost"));
+    s2_fields.insert(
+        "pullRequests".to_string(),
+        json!([{ "url": "https://github.com/acme/private-e2e/pull/101", "status": "open" }]),
+    );
+    hub.update_loro_session_meta_fields(&ws, &sid_deliver.0, &s2_fields)
+        .expect("seed s2");
+    hub.roost_append_raw_entry(
+        &ws,
+        &sid_deliver.0,
+        &json!({
+            "id": "m-init-s2",
+            "role": "user",
+            "content": "initial message",
+            "createdAt": 1_800_000_000_000i64
+        }),
+    )
+    .expect("seed s2 roost");
+
+    let auto_scope = AutomationWorkspaceScope {
+        machine_id: mid.clone(),
+        workspace_id: ws.clone(),
+    };
+    let wait = auto_store
+        .register_wait(
+            &auto_scope,
+            &sid,
+            &alice,
+            &AutomationRegistrationInput {
+                program: r#"async ({ ctx }) => {
+                    const prs = await ctx.read('github.pullRequests');
+                    const hasFailedPr = Array.isArray(prs.value) && prs.value.some(
+                        (p) => p.status === 'open' && p.observation && p.observation.checks === 'failed'
+                    );
+                    if (!hasFailedPr) return false;
+                    const { value } = await ctx.read('github.workflowRuns');
+                    if (value.status !== 'observed') return false;
+                    const failed = value.pullRequests.flatMap((pr) =>
+                        pr.runs.filter((run) => run.status === 'completed' && run.conclusion === 'failure')
+                    );
+                    if (!failed.length) return false;
+                    return {
+                        resumeText: 'Private CI failed via managed token',
+                        payload: { prCount: prs.value.length, failedRunId: failed[0].id }
+                    };
+                }"#
+                .to_string(),
+                key: Some("watch-private-ci".to_string()),
+                reason: Some("wait for private repo CI".to_string()),
+                interval_ms: 5_000,
+                expires_at: None,
+            },
+            1_800_000_000_000,
+        )
+        .expect("register wait");
+
+    auto_store
+        .configure_session_settings(
+            &auto_scope,
+            &sid_deliver,
+            &alice,
+            &json!({ "autoDeliver": { "fixCi": true, "resolveConflicts": false, "merge": false } }),
+            1_800_000_000_000,
+        )
+        .expect("configure auto-deliver");
+
+    // Attach workspace -> starts production supervisor (PR discovery + PR status + CI + Automation + Auto-delivery)!
+    runtime
+        .attach_workspace(&ws, Some(WorkspaceSecurityMode::Plaintext))
+        .expect("attach plaintext cloud workspace");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let s1_meta = hub
+            .read_session_meta_fields_map(&ws, &sid.0)
+            .expect("read s1")
+            .unwrap_or_default();
+        let pr_linked = s1_meta
+            .get("pullRequests")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().any(|p| {
+                    p.get("url").and_then(Value::as_str)
+                        == Some("https://github.com/acme/private-e2e/pull/101")
+                })
+            });
+        let assoc_done = !convex_assoc_calls.lock().is_empty();
+        let wait_matched = auto_store
+            .get_wait(&auto_scope, &wait.id)
+            .expect("get wait")
+            .is_some_and(|w| w.state == AutomationWaitState::Matched);
+        let s2_meta = hub
+            .read_session_meta_fields_map(&ws, &sid_deliver.0)
+            .expect("read s2")
+            .unwrap_or_default();
+        let delivery_triggered = s2_meta
+            .get("autoDelivery")
+            .and_then(Value::as_object)
+            .is_some_and(|ad| ad.get("state").is_some() || ad.get("step").is_some())
+            || auto_store
+                .actionable_receipts(&auto_scope, i64::MAX, 32)
+                .expect("receipts")
+                .iter()
+                .any(|r| r.session_id.as_ref() == Some(&sid_deliver));
+        if pr_linked && assoc_done && wait_matched && delivery_triggered {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for E2E convergence: pr_linked={pr_linked}, assoc_done={assoc_done}, wait_matched={wait_matched}, delivery_triggered={delivery_triggered}, s2_auto_delivery={:?}, convex_calls={}, gh_polls={}",
+            s2_meta.get("autoDelivery"),
+            convex_token_calls.lock().len(),
+            gh_poll_count.load(Ordering::SeqCst),
+        );
+        clock.advance_ms(20_000);
+        runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Verify exact automation wake receipt (from REAL QuickJS ctx.read('github.pullRequests') +
+    // ctx.read('github.workflowRuns')) and auto-delivery fix-CI trigger on private PR #101!
+    {
+        let matched_wait = auto_store
+            .get_wait(&auto_scope, &wait.id)
+            .expect("get matched wait")
+            .expect("wait exists");
+        assert_eq!(matched_wait.state, AutomationWaitState::Matched);
+        let inv_id = matched_wait
+            .invocation_id
+            .expect("matched wait invocation receipt id");
+        let receipt = auto_store
+            .get_receipt(&auto_scope, &inv_id)
+            .expect("get receipt")
+            .expect("receipt exists");
+        assert_eq!(
+            receipt.event["data"]["resumeText"],
+            "Private CI failed via managed token"
+        );
+        assert_eq!(receipt.event["data"]["payload"]["prCount"], 1);
+        assert_eq!(receipt.event["data"]["payload"]["failedRunId"], 9001);
+
+        let s2_meta = hub
+            .read_session_meta_fields_map(&ws, &sid_deliver.0)
+            .expect("read s2")
+            .unwrap_or_default();
+        let ad = s2_meta
+            .get("autoDelivery")
+            .expect("autoDelivery status written to SessionMeta");
+        assert_eq!(
+            ad["prUrl"], "https://github.com/acme/private-e2e/pull/101",
+            "auto-deliver must track private PR #101: {ad}"
+        );
+        assert_eq!(
+            s2_meta["pullRequestState"]["https://github.com/acme/private-e2e/pull/101"]["s"],
+            "f",
+            "private PR failed CI status must be projected to SessionMeta.pullRequestState: {:?}",
+            s2_meta.get("pullRequestState")
+        );
+        let auto_db_path = layout.automation_db_for_workspace(&mid.0, &ws.0);
+        let conn = rusqlite::Connection::open(&auto_db_path).expect("open automation db");
+        let delivery_payload: String = conn
+            .query_row(
+                "SELECT payload FROM receipts WHERE event_source = 'lody/auto-delivery' LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("auto-delivery receipt created for failed private PR CI");
+        let delivery_rec: lody_ports::AutomationReceiptRecord =
+            serde_json::from_str(&delivery_payload).expect("decode delivery receipt");
+        assert_eq!(delivery_rec.session_id.as_ref(), Some(&sid_deliver));
+        let delivery_prompt = delivery_rec.intent["action"]["parameters"]["input"]["resumeText"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            delivery_prompt.contains("https://github.com/acme/private-e2e/pull/101")
+                && delivery_prompt.to_ascii_lowercase().contains("ci"),
+            "expected fix_ci delivery prompt for private PR #101, got: {delivery_prompt}"
+        );
+    }
+
+    // Verify Convex received exact getOperationAccessTokenByRepoNameForCli + associatePullRequestForCli payloads!
+    {
+        let calls = convex_token_calls.lock();
+        assert!(
+            !calls.is_empty(),
+            "expected managed token issuance via Convex"
+        );
+        assert_eq!(calls[0]["workspaceId"], ws.0);
+        assert_eq!(calls[0]["repoFullName"], "acme/private-e2e");
+        assert_eq!(calls[0]["requesterUserId"], "user_alice");
+        assert_eq!(calls[0]["machineId"], mid.0);
+        assert_eq!(calls[0]["operation"], "write");
+        let assocs = convex_assoc_calls.lock();
+        assert_eq!(assocs[0]["repoFullName"], "acme/private-e2e");
+        assert_eq!(assocs[0]["prNumber"], 101);
+        assert_eq!(assocs[0]["branch"], "feat/priv-e2e");
+    }
+
+    // 4. Verify 401 token rotation recovery on live HttpGithubPollerClient + ManagedGithubTokenStore!
+    *convex_token_to_issue.lock() = SECRET_TOK_V2.to_string();
+    *gh_required_token.lock() = SECRET_TOK_V2.to_string();
+    clock.advance_ms(60_000);
+    let targets = lody_runtime::collect_workspace_pr_poll_targets(&runtime, &ws).await;
+    assert!(!targets.is_empty());
+    let rotated =
+        lody_runtime::poll_github_targets(&runtime, &targets, clock.now_epoch_ms().as_i64())
+            .await
+            .expect("401 rotation poll");
+    assert!(rotated.polled >= 1 && rotated.failed == 0, "{rotated:?}");
+    assert!(
+        gh_seen_auth_headers
+            .lock()
+            .iter()
+            .any(|h| h.as_deref() == Some(&format!("Bearer {SECRET_TOK_V2}"))),
+        "poller must invalidate v1 on 401, fetch v2 from Convex, and retry"
+    );
+
+    // 5. Account switch Alice -> Bob purges immediately and re-issues under requesterUserId = user_bob!
+    *gh_required_token.lock() = SECRET_TOK_B.to_string();
+    convex_backend
+        .set_cli_credentials(Some(CloudCredentials {
+            token: "cli_tok_bob".to_string(),
+            user_id: Some("user_bob".to_string()),
+            machine_id: Some(mid.0.clone()),
+            machine_name: Some("mac-e2e".to_string()),
+        }))
+        .expect("switch to bob");
+    clock.advance_ms(60_000);
+    let switched =
+        lody_runtime::poll_github_targets(&runtime, &targets, clock.now_epoch_ms().as_i64())
+            .await
+            .expect("bob poll");
+    assert!(switched.polled >= 1 && switched.failed == 0, "{switched:?}");
+    assert!(
+        convex_token_calls
+            .lock()
+            .iter()
+            .any(|c| c["requesterUserId"] == "user_bob"),
+        "account switch must mint token scoped to user_bob"
+    );
+
+    // 6. Logout purges immediately. The supervisor polls concurrently, so a pass that resolved
+    // its credential before logout may still finish; once it drains, no request carries one.
+    convex_backend.set_cli_credentials(None).expect("logout");
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut clean_rounds = 0;
+        while clean_rounds < 3 {
+            let seen = gh_seen_auth_headers.lock().len();
+            clock.advance_ms(60 * 60_000);
+            let after_logout = lody_runtime::poll_github_targets(
+                &runtime,
+                &targets,
+                clock.now_epoch_ms().as_i64(),
+            )
+            .await
+            .expect("logged out poll");
+            assert_eq!(after_logout.polled, 0, "logged-out private poll must fail");
+            let headers = gh_seen_auth_headers.lock()[seen..].to_vec();
+            if headers.iter().any(Option::is_some) {
+                clean_rounds = 0;
+            } else if !headers.is_empty() {
+                clean_rounds += 1;
+            }
+        }
+    })
+    .await
+    .expect("logged-out polls must stop carrying an Authorization header");
+
+    // 7. Shutdown cleanly & verify ZERO managed token bytes exist anywhere on disk (SQLite/Loro/logs)!
+    runtime.shutdown().await;
+    convex_srv.abort();
+    gh_srv.abort();
+
+    fn assert_no_secret_on_disk(dir: &Path, needles: &[&str]) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p: PathBuf = entry.path();
+            if p.is_dir() {
+                assert_no_secret_on_disk(&p, needles);
+            } else if let Ok(bytes) = fs::read(&p) {
+                for needle in needles {
+                    assert!(
+                        !bytes.windows(needle.len()).any(|w| w == needle.as_bytes()),
+                        "managed GitHub token leaked to disk at {}",
+                        p.display()
+                    );
+                }
+            }
+        }
+    }
+    assert_no_secret_on_disk(tmp.path(), &[SECRET_TOK_V1, SECRET_TOK_V2, SECRET_TOK_B]);
+}

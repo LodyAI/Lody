@@ -1913,6 +1913,7 @@ pub async fn collect_workspace_gitlab_mr_poll_targets(
                 discovery_branch: None,
                 local_project_id: None,
                 discovery_repos: Vec::new(),
+                native_github_repos: std::collections::BTreeSet::new(),
                 last_message_at_ms: None,
             });
         }

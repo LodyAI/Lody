@@ -1,0 +1,820 @@
+import { randomUUID } from 'node:crypto'
+import { channel } from 'node:diagnostics_channel'
+import { existsSync } from 'node:fs'
+import { appendFile, cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { createServer } from 'node:net'
+import { dirname, join, resolve } from 'node:path'
+import {
+  test,
+  expect,
+  _electron,
+  type ElectronApplication,
+  type Page
+} from '../../../e2e/node_modules/@playwright/test'
+
+const electronDir = resolve(__dirname, '..')
+const repoRoot = resolve(electronDir, '../..')
+const mainEntry = join(electronDir, 'out/main/index.js')
+const executablePath = require('electron') as string
+
+const defaultTargetBin = (name: string) =>
+  join(repoRoot, 'apps/cli-rs/target/main-desktop-cloud/debug', name)
+const appServerBin = process.env.LODY_APP_SERVER_BIN?.trim() || defaultTargetBin('lody-app-server')
+const rustCliBin =
+  process.env.LODY_PARITY_RUST_BIN?.trim() ||
+  process.env.LODY_RUST_CLI_BIN?.trim() ||
+  defaultTargetBin('lody')
+const scriptedAcpBin =
+  process.env.LODY_SCRIPTED_ACP_BIN?.trim() || join(dirname(appServerBin), 'lody-scripted-acp')
+
+const COMPOSER_SELECTOR = '#chat-prompt, [data-keyboard-nav="composer"]'
+const VISIBLE_COMPOSER_SELECTOR = '#chat-prompt:visible, [data-keyboard-nav="composer"]:visible'
+const RUST_LOG_FILTER =
+  'warn,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_runtime::loro_session_runner=debug,lody_runtime::loro_session_lifecycle=debug,lody_engine::session_loro::queue=debug,lody_engine::session_loro::input_queue=debug'
+
+const ROUNDS_PER_FORMAT = Math.max(1, Number(process.env.LODY_QUEUE_DRAIN_ROUNDS || '10'))
+const PAUSED_CHECK_ROUNDS_PER_FORMAT = 2
+
+test.setTimeout(600000)
+
+type SessionFormat = 'roost' | 'loro'
+type MsgState = 'executed' | 'queued-paused-visible' | 'queued-visible' | 'lost'
+
+interface AcpEvent {
+  pid: number
+  event: string
+  session_id?: string
+  mode?: string
+  marker?: string
+  outcome?: string
+  stop_reason?: string
+}
+
+interface DrainRoundResult {
+  format: SessionFormat
+  pattern: 'stop_then_queue_drain' | 'queue_two_stop_resume' | 'soak_exact_400ms_race'
+  round: number
+  sessionId: string
+  stopApplied?: boolean
+  messages: Record<string, { marker: string; state: MsgState; acpStarts: number; detail?: string }>
+}
+
+function getFreePort(): Promise<number> {
+  return new Promise((resolvePort, reject) => {
+    const server = createServer()
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address()
+      if (!addr || typeof addr === 'string') {
+        server.close(() => reject(new Error('Failed to bind ephemeral port')))
+        return
+      }
+      server.close(() => resolvePort(addr.port))
+    })
+    server.on('error', reject)
+  })
+}
+
+async function writeAtomic(filePath: string, content: string): Promise<void> {
+  const tmp = `${filePath}.${randomUUID()}.tmp`
+  await writeFile(tmp, content, 'utf8')
+  const { rename } = await import('node:fs/promises')
+  await rename(tmp, filePath)
+}
+
+async function readAcpEvents(eventLogPath: string): Promise<AcpEvent[]> {
+  if (!existsSync(eventLogPath)) return []
+  const raw = await readFile(eventLogPath, 'utf8').catch(() => '')
+  return raw
+    .split('\n')
+    .filter(Boolean)
+    .flatMap((line) => {
+      try {
+        return [JSON.parse(line) as AcpEvent]
+      } catch {
+        return []
+      }
+    })
+}
+
+function countMarkerStarts(events: AcpEvent[], marker: string): number {
+  return events.filter(
+    (e) => e.event === 'prompt-start' && e.mode !== 'title' && e.marker === marker
+  ).length
+}
+
+async function closeDesktopApp(app: ElectronApplication, quitTimeoutMs = 20000): Promise<void> {
+  const child = app.process()
+  const timer = setTimeout(() => child.kill('SIGKILL'), quitTimeoutMs)
+  try {
+    await app.close()
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function readQueuePanelInfo(page: Page): Promise<{
+  visible: boolean
+  text: string
+  pausedTagCount: number
+}> {
+  return page.evaluate(() => {
+    const region = document.querySelector<HTMLElement>(
+      '[data-message-queue], [data-testid="message-queue"]'
+    )
+    const pausedTagCount = document.querySelectorAll('[data-queue-paused-tag]').length
+    if (region) {
+      return {
+        visible: true,
+        text: region.innerText.replace(/\s+/g, ' ').trim(),
+        pausedTagCount
+      }
+    }
+    // Fallback: look for collapsible trigger containing "Up next" / "Paused drafts"
+    const triggers = [...document.querySelectorAll<HTMLElement>('button')]
+    const qBtn = triggers.find((b) =>
+      /up next|paused drafts|\d+\s+queued|\d+\s+paused/i.test(b.innerText || '')
+    )
+    if (qBtn) {
+      const container = qBtn.closest('section, aside, div')?.parentElement ?? qBtn
+      return {
+        visible: true,
+        text: container.innerText.replace(/\s+/g, ' ').trim().slice(0, 600),
+        pausedTagCount
+      }
+    }
+    return { visible: false, text: '', pausedTagCount }
+  })
+}
+
+async function classifyMessage(
+  page: Page,
+  eventLogPath: string,
+  marker: string
+): Promise<{ state: MsgState; acpStarts: number; detail?: string }> {
+  const evs = await readAcpEvents(eventLogPath)
+  const starts = countMarkerStarts(evs, marker)
+  if (starts > 0) {
+    return { state: 'executed', acpStarts: starts }
+  }
+  const q = await readQueuePanelInfo(page)
+  const inDom = await page
+    .getByText(`[MARK:${marker}]`, { exact: false })
+    .first()
+    .isVisible()
+    .catch(() => false)
+  if (inDom || q.text.includes(marker)) {
+    if (q.pausedTagCount > 0 || /paused/i.test(q.text)) {
+      return { state: 'queued-paused-visible', acpStarts: 0, detail: q.text.slice(0, 200) }
+    }
+    return { state: 'queued-visible', acpStarts: 0, detail: q.text.slice(0, 200) }
+  }
+  return { state: 'lost', acpStarts: 0, detail: q.text.slice(0, 200) }
+}
+
+async function createHarness() {
+  await import('../scripts/node-test-ts-resolve.mjs')
+  const { startMobileSelfhostServer } =
+    await import('../../cli-rs/parity-e2e/mobile-selfhost-server.mts')
+  const { createIsolatedE2eeSandbox } = await import('../../cli-rs/parity-e2e/e2ee-e2e-lib.mts')
+
+  const server = await startMobileSelfhostServer({
+    port: 0,
+    httpOnly: true,
+    publicUrl: '',
+    startDaemon: false,
+    seedE2ee: false
+  })
+  const {
+    convexUrl: url,
+    workspaceId,
+    workspaceSlug,
+    testAccount: { email, password }
+  } = server.readyInfo
+
+  const box = createIsolatedE2eeSandbox()
+  box.own(server.close)
+  const tmpRoot = box.root
+  const dataDir = box.dataDir
+  const homeDir = join(tmpRoot, 'home')
+  const profileDir = join(tmpRoot, 'profile')
+  const xdgStateDir = join(tmpRoot, 'xdg-state')
+  const consoleLogPath = join(tmpRoot, 'console.log')
+  await mkdir(homeDir, { recursive: true })
+  await mkdir(profileDir, { recursive: true })
+  await mkdir(xdgStateDir, { recursive: true })
+  await writeFile(
+    join(profileDir, 'onboarding-state.json'),
+    JSON.stringify({ completed: true }, null, 2),
+    'utf8'
+  )
+
+  const requests = channel('http.server.request.start')
+  const observe = (event: unknown) => {
+    const { request, response } = event as { request: IncomingMessage; response: ServerResponse }
+    if (request.socket.localPort !== Number(new URL(url).port)) return
+    if (request.headers.origin === 'null' || request.headers.origin === 'file://') {
+      response.setHeader('Access-Control-Allow-Origin', request.headers.origin)
+      response.setHeader('Access-Control-Allow-Credentials', 'true')
+      response.setHeader(
+        'Access-Control-Allow-Methods',
+        'GET, POST, PUT, HEAD, PATCH, DELETE, OPTIONS'
+      )
+      response.setHeader(
+        'Access-Control-Allow-Headers',
+        request.headers['access-control-request-headers'] ?? 'Content-Type'
+      )
+      response.setHeader(
+        'Access-Control-Expose-Headers',
+        'Set-Better-Auth-Cookie, Stream-Next-Offset, Stream-Up-To-Date, Stream-End-Offset, Stream-Server-Time-Ms, Stream-SSE-Data-Encoding'
+      )
+    }
+  }
+  requests.subscribe(observe)
+
+  let app: ElectronApplication | undefined
+  let page: Page | undefined
+  const pageErrors: string[] = []
+  const reactErrors: string[] = []
+
+  const h = {
+    server,
+    tmpRoot,
+    dataDir,
+    workspaceId,
+    workspaceSlug,
+    pageErrors,
+    reactErrors,
+    get page() {
+      return page!
+    },
+    async launch() {
+      const localHostPort = await getFreePort()
+      const env = box.env({
+        HOME: homeDir,
+        XDG_STATE_HOME: xdgStateDir,
+        LODY_PLATFORM: 'cloud',
+        LODY_DESKTOP_APP_SERVER: '1',
+        LODY_CLI_RUNTIME: 'rust-strict',
+        LODY_E2E: '1',
+        LODY_E2E_SHOW_WINDOW: '1',
+        LODY_E2E_LOCAL_CLI_HOST_PORT: String(localHostPort),
+        LODY_E2E_SELFHOST_URL: url,
+        LODY_E2EE_DEV_CUSTODY: '1',
+        LODY_APP_SERVER_BIN: appServerBin,
+        LODY_RUST_CLI_BIN: rustCliBin,
+        LODY_PARITY_RUST_BIN: rustCliBin,
+        LODY_SCRIPTED_ACP_BIN: scriptedAcpBin,
+        LODY_ELECTRON_USER_DATA_DIR: profileDir,
+        LODY_ELECTRON_PLAINTEXT_AUTH_STORAGE: '1',
+        LODY_ELECTRON_DISABLE_SHELL_ENV: '1',
+        LODY_ELECTRON_DISABLE_SYSTEM_PROXY_ENV: '1',
+        RUST_LOG: RUST_LOG_FILTER
+      })
+      delete env.LODY_NEXT
+
+      app = await _electron.launch({
+        executablePath,
+        cwd: electronDir,
+        env,
+        args: [
+          ...(process.platform === 'linux' && (process.env.CI || process.getuid?.() === 0)
+            ? ['--no-sandbox', '--disable-dev-shm-usage']
+            : []),
+          mainEntry,
+          '--user-data-dir=' + profileDir,
+          '--lang=en-US',
+          '--disable-background-networking',
+          '--no-proxy-server',
+          '--use-mock-keychain',
+          '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1'
+        ],
+        timeout: 60000
+      })
+      const electronCtx = app.context()
+      electronCtx.on('weberror', (err) => {
+        pageErrors.push(err.error().message)
+      })
+      electronCtx.on('console', (msg) => {
+        const text = msg.text()
+        if (
+          msg.type() === 'error' &&
+          /react error|react-dom|react\.dev\/errors|error occurred in the </i.test(text)
+        ) {
+          reactErrors.push(text)
+        }
+        void appendFile(consoleLogPath, `[queue-drain][${msg.type()}] ${text}\n`)
+      })
+
+      page = await app.firstWindow({ timeout: 60000 })
+      page.on('dialog', (dialog) => {
+        const action = dialog.type() === 'beforeunload' ? dialog.accept() : dialog.dismiss()
+        void action.catch(() => undefined)
+      })
+      await page.waitForFunction(() => !!Reflect.get(window, 'ipc'), undefined, { timeout: 30000 })
+      await expect
+        .poll(() => h.invoke('app.getAppServerBridgeStatus'), { timeout: 30000 })
+        .toMatchObject({ active: true, bridgeReady: true, ownership: 'spawned' })
+      return page
+    },
+    async invoke<T = unknown>(ipcChannel: string, ...args: unknown[]): Promise<T> {
+      await page!.waitForFunction(() => !!Reflect.get(window, 'ipc'))
+      return page!.evaluate(
+        ({ ipcChannel, args }) =>
+          (
+            window as unknown as {
+              ipc: { invoke: (c: string, ...a: unknown[]) => Promise<unknown> }
+            }
+          ).ipc.invoke(ipcChannel, ...args),
+        { ipcChannel, args }
+      ) as Promise<T>
+    },
+    async bridge<T = unknown>(method: string, ...args: unknown[]): Promise<T> {
+      return page!.evaluate(
+        ({ method, args }) =>
+          (
+            window as unknown as {
+              __LODY_E2E_BRIDGE__: Record<string, (...a: unknown[]) => unknown>
+            }
+          ).__LODY_E2E_BRIDGE__[method](...args),
+        { method, args }
+      ) as Promise<T>
+    },
+    async signInAndSetup() {
+      const p = await h.launch()
+      await h.invoke('auth.signInWithDevEmailPassword', {
+        email,
+        password,
+        rememberMe: true
+      })
+      await h.invoke('auth.setActive', { organizationId: workspaceId })
+      await p.evaluate(() => {
+        localStorage.setItem('lody-language', JSON.stringify('en'))
+        localStorage.setItem('lody-developer-mode-enabled', 'true')
+        localStorage.setItem('lody-roost-history-enabled', 'true')
+        localStorage.setItem('lody-queued-message-behavior', JSON.stringify('queue'))
+      })
+      await p.reload()
+      await p.waitForFunction(
+        () =>
+          (
+            window as unknown as {
+              __LODY_E2E_BRIDGE__?: { getState: () => { runtimeReady?: boolean } }
+            }
+          ).__LODY_E2E_BRIDGE__?.getState().runtimeReady,
+        undefined,
+        { timeout: 45000 }
+      )
+      await h.bridge('navigate', `/${workspaceSlug}/chat`)
+      await expect
+        .poll(() => h.bridge('getState'), { timeout: 45000 })
+        .toMatchObject({ workspaceId, runtimeReady: true })
+      await expect.poll(() => h.bridge('isAgentStoreReady'), { timeout: 25000 }).toBe(true)
+      const project = await h.bridge<{ name: string }>('addLocalProject', server.projectDir)
+      await h.bridge('seedCustomAgent', {
+        name: 'Desktop Scripted ACP',
+        command: scriptedAcpBin,
+        args: ['--behave', 'next-options', '--event-log', server.acpEventLogPath]
+      })
+      return { page: p, projectName: project.name }
+    },
+    async setRoostEnabled(enabled: boolean) {
+      await page!.evaluate((val) => {
+        localStorage.setItem('lody-roost-history-enabled', val ? 'true' : 'false')
+        localStorage.setItem('lody-queued-message-behavior', JSON.stringify('queue'))
+      }, enabled)
+      await page!.reload()
+      await page!.waitForFunction(
+        () =>
+          (
+            window as unknown as {
+              __LODY_E2E_BRIDGE__?: { getState: () => { runtimeReady?: boolean } }
+            }
+          ).__LODY_E2E_BRIDGE__?.getState().runtimeReady,
+        undefined,
+        { timeout: 45000 }
+      )
+      await h.bridge('navigate', `/${workspaceSlug}/chat`)
+      await expect
+        .poll(() => h.bridge('getState'), { timeout: 45000 })
+        .toMatchObject({ workspaceId, runtimeReady: true })
+      await expect.poll(() => h.bridge('isAgentStoreReady'), { timeout: 25000 }).toBe(true)
+    },
+    async createSession(format: SessionFormat, projectName: string): Promise<string> {
+      const p = page!
+      await h.bridge('navigate', `/${workspaceSlug}/chat`)
+      const pick = p.getByRole('button', { name: 'Select a project' })
+      if (await pick.isVisible().catch(() => false)) {
+        await pick.click()
+        await p.getByPlaceholder('Search projects').fill(projectName)
+        await p.getByText(projectName, { exact: true }).first().click({ timeout: 5000 })
+      }
+      await expect(p.getByRole('button', { name: projectName, exact: true })).toBeVisible({
+        timeout: 15000
+      })
+      const initMarker = `init-${format}-${randomUUID().slice(0, 8)}`
+      await p.locator(COMPOSER_SELECTOR).first().fill(`[MARK:${initMarker}]`)
+      await expect(p.getByTestId('composer-send').first()).toBeEnabled({ timeout: 20000 })
+      await p.getByTestId('composer-send').first().click()
+      await expect(p).toHaveURL(new RegExp(`#/[^/]+/sessions/([^/?]+)`), { timeout: 30000 })
+      const match = /#\/[^/]+\/sessions\/([^/?]+)/.exec(p.url())
+      expect(match?.[1]).toBeTruthy()
+      const sid = match![1]!
+      const viewport = p.locator('[data-conversation-scroll-engine]').first()
+      await expect(
+        viewport.getByText(`Echo: [MARK:${initMarker}]`, { exact: false }).first()
+      ).toBeVisible({ timeout: 30000 })
+      await expect(p.getByTestId('composer-stop').first()).toBeHidden({ timeout: 20000 })
+      return sid
+    },
+    async navigateToSession(sid: string) {
+      const p = page!
+      await h.bridge('navigate', `/${workspaceSlug}/sessions/${sid}`)
+      await expect(p).toHaveURL(new RegExp(`#/[^/]+/sessions/${sid}(?:\\?.*)?$`, 'u'), {
+        timeout: 30000
+      })
+      const streamLocator = p.locator(`[data-window-session-stream-ready="${sid}"]`)
+      if (!(await streamLocator.isVisible().catch(() => false))) {
+        const firstTab = p.locator('[role="tab"]').first()
+        if (await firstTab.isVisible().catch(() => false)) {
+          await firstTab.click()
+        }
+      }
+      await expect(streamLocator).toBeVisible({ timeout: 30000 })
+      await expect(p.locator(VISIBLE_COMPOSER_SELECTOR).first()).toBeEditable({ timeout: 20000 })
+    },
+    async saveArtifacts(prefix: string) {
+      for (const [index, win] of (app?.windows() ?? []).entries()) {
+        await win
+          .screenshot({ path: test.info().outputPath(`${prefix}-${index}.png`), timeout: 5000 })
+          .catch(() => undefined)
+      }
+      if (existsSync(join(dataDir, 'logs'))) {
+        await cp(join(dataDir, 'logs'), test.info().outputPath('logs'), {
+          recursive: true
+        }).catch(() => undefined)
+      }
+      if (existsSync(consoleLogPath)) {
+        await cp(consoleLogPath, test.info().outputPath('console.log')).catch(() => undefined)
+      }
+    },
+    async dispose(failed: boolean) {
+      requests.unsubscribe(observe)
+      if (app) {
+        await closeDesktopApp(app).catch(() => undefined)
+      }
+      await box.close().catch(() => undefined)
+      if (!failed && process.env.LODY_E2E_KEEP_TMP !== '1') {
+        await rm(tmpRoot, { recursive: true, force: true }).catch(() => undefined)
+      } else if (failed) {
+        console.log('[queue-drain] preserved temp root:', tmpRoot)
+      }
+    }
+  }
+  return h
+}
+
+test('main desktop cloud queue drain: 20+ rounds of stop-then-queue and paused queue UI/resume across roost & loro', async () => {
+  const h = await createHarness()
+  let failed = false
+  const results: DrainRoundResult[] = []
+
+  try {
+    const { projectName } = await h.signInAndSetup()
+    const p = h.page
+    const composer = p.locator(VISIBLE_COMPOSER_SELECTOR).first()
+    const sendBtn = p.getByTestId('composer-send').first()
+    const stopBtn = p.getByTestId('composer-stop').first()
+    const viewport = p.locator('[data-conversation-scroll-engine]').first()
+
+    for (const format of ['roost', 'loro'] as const) {
+      await h.setRoostEnabled(format === 'roost')
+      const sids = [
+        await h.createSession(format, projectName),
+        await h.createSession(format, projectName)
+      ]
+
+      // Pattern A: Exact soak Op 3 (stop_stream) -> Op 4 (queue_drain) on same session.
+      for (let round = 1; round <= ROUNDS_PER_FORMAT; round += 1) {
+        const sid = sids[round % sids.length]!
+        const stopTok = `qd-stop-${format}-r${round}-${randomUUID().slice(0, 6)}`
+        const q1Tok = `qd-q1-${format}-r${round}-${randomUUID().slice(0, 6)}`
+        const q2Tok = `qd-q2-${format}-r${round}-${randomUUID().slice(0, 6)}`
+        const q3Tok = `qd-q3-${format}-r${round}-${randomUUID().slice(0, 6)}`
+        const stopHold = join(h.tmpRoot, `qd-stop-hold-${randomUUID()}`)
+        const q1Hold = join(h.tmpRoot, `qd-q1-hold-${randomUUID()}`)
+        const rel = `qdrel-${randomUUID().slice(0, 6)}`
+
+        await h.navigateToSession(sid)
+
+        // Step 1: Send held message & click Stop (empty queue).
+        await composer.fill(`[MARK:${stopTok}] [SCRIPTED:HOLD:${stopHold}]`)
+        await expect(sendBtn).toBeEnabled({ timeout: 20000 })
+        await sendBtn.click()
+        await expect
+          .poll(() => existsSync(join(stopHold, 'entered')), { timeout: 30000 })
+          .toBe(true)
+        await expect(stopBtn).toBeVisible({ timeout: 15000 })
+        await stopBtn.click()
+        await expect(stopBtn).toBeHidden({ timeout: 30000 })
+        await writeAtomic(join(stopHold, 'release'), 'after-stop').catch(() => undefined)
+
+        // Step 2: Send q1 (held) while idle, then queue q2 & q3 while q1 holds, then release q1.
+        await composer.fill(`[MARK:${q1Tok}] [SCRIPTED:HOLD:${q1Hold}]`)
+        await expect(sendBtn).toBeEnabled({ timeout: 20000 })
+        await sendBtn.click()
+        await expect.poll(() => existsSync(join(q1Hold, 'entered')), { timeout: 30000 }).toBe(true)
+
+        await composer.fill(`[MARK:${q2Tok}]`)
+        await expect(sendBtn).toBeEnabled({ timeout: 15000 })
+        await sendBtn.click()
+
+        await composer.fill(`[MARK:${q3Tok}]`)
+        await expect(sendBtn).toBeEnabled({ timeout: 15000 })
+        await sendBtn.click()
+
+        await pageWaitForQueueText(p, q2Tok, q3Tok)
+        await writeAtomic(join(q1Hold, 'release'), rel)
+        await expect(
+          viewport.getByText(`Hold released: ${rel}`, { exact: false }).first()
+        ).toBeVisible({
+          timeout: 45000
+        })
+
+        // Wait up to 25s for q2 and q3 to drain automatically.
+        await expect
+          .poll(
+            async () => {
+              const evs = await readAcpEvents(h.server.acpEventLogPath)
+              return countMarkerStarts(evs, q2Tok) >= 1 && countMarkerStarts(evs, q3Tok) >= 1
+            },
+            { timeout: 25000, intervals: [250, 500] }
+          )
+          .toBe(true)
+          .catch(() => undefined)
+        await expect(stopBtn)
+          .toBeHidden({ timeout: 20000 })
+          .catch(() => undefined)
+
+        results.push({
+          format,
+          pattern: 'stop_then_queue_drain',
+          round,
+          sessionId: sid,
+          stopApplied: true,
+          messages: {
+            q1: { marker: q1Tok, ...(await classifyMessage(p, h.server.acpEventLogPath, q1Tok)) },
+            q2: { marker: q2Tok, ...(await classifyMessage(p, h.server.acpEventLogPath, q2Tok)) },
+            q3: { marker: q3Tok, ...(await classifyMessage(p, h.server.acpEventLogPath, q3Tok)) }
+          }
+        })
+      }
+
+      // Pattern B: Queue 2 while running -> Stop -> verify Paused UI & no auto-drain -> manual resume of 1st.
+      for (let round = 1; round <= PAUSED_CHECK_ROUNDS_PER_FORMAT; round += 1) {
+        const sid = sids[0]!
+        const p0Tok = `qp-p0-${format}-r${round}-${randomUUID().slice(0, 6)}`
+        const p1Tok = `qp-p1-${format}-r${round}-${randomUUID().slice(0, 6)}`
+        const p2Tok = `qp-p2-${format}-r${round}-${randomUUID().slice(0, 6)}`
+        const hold = join(h.tmpRoot, `qp-hold-${randomUUID()}`)
+
+        await h.navigateToSession(sid)
+        await composer.fill(`[MARK:${p0Tok}] [SCRIPTED:HOLD:${hold}]`)
+        await expect(sendBtn).toBeEnabled({ timeout: 20000 })
+        await sendBtn.click()
+        await expect.poll(() => existsSync(join(hold, 'entered')), { timeout: 30000 }).toBe(true)
+
+        await composer.fill(`[MARK:${p1Tok}]`)
+        await expect(sendBtn).toBeEnabled({ timeout: 15000 })
+        await sendBtn.click()
+
+        await composer.fill(`[MARK:${p2Tok}]`)
+        await expect(sendBtn).toBeEnabled({ timeout: 15000 })
+        await sendBtn.click()
+
+        await pageWaitForQueueText(p, p1Tok, p2Tok)
+        await expect(stopBtn).toBeVisible({ timeout: 15000 })
+        await stopBtn.click()
+        await expect(stopBtn).toBeHidden({ timeout: 30000 })
+        await writeAtomic(join(hold, 'release'), 'after-paused-stop').catch(() => undefined)
+
+        // Expand queue if collapsed and verify Paused drafts / Paused tag is visible.
+        const expandBtn = p.getByRole('button', { name: /paused drafts|up next/i }).first()
+        if (await expandBtn.isVisible({ timeout: 5000 }).catch(() => false)) {
+          const ariaExpanded = await expandBtn.getAttribute('aria-expanded')
+          if (ariaExpanded === 'false') {
+            await expandBtn.click()
+          }
+        }
+        await expect(p.getByText(/paused/i).first()).toBeVisible({ timeout: 15000 })
+        await p.waitForTimeout(1500)
+
+        const preResumeEvs = await readAcpEvents(h.server.acpEventLogPath)
+        const p1Auto = countMarkerStarts(preResumeEvs, p1Tok)
+        const p2Auto = countMarkerStarts(preResumeEvs, p2Tok)
+
+        // Manually resume/send the first paused draft via its Send button (or More -> Send).
+        const p1Row = p.locator('li, [data-sortable-id], div').filter({ hasText: p1Tok }).last()
+        const sendRowBtn = p.getByRole('button', { name: /^Send$/i }).first()
+        if (await sendRowBtn.isVisible({ timeout: 3000 }).catch(() => false)) {
+          await sendRowBtn.click()
+        } else {
+          await p1Row.locator('button[aria-haspopup="menu"]').first().click()
+          await p
+            .getByRole('menuitem', { name: /^Send$/i })
+            .first()
+            .click()
+        }
+
+        await expect
+          .poll(
+            async () => countMarkerStarts(await readAcpEvents(h.server.acpEventLogPath), p1Tok),
+            { timeout: 30000, intervals: [250, 500] }
+          )
+          .toBe(1)
+        await expect(stopBtn)
+          .toBeHidden({ timeout: 20000 })
+          .catch(() => undefined)
+        await p.waitForTimeout(1000)
+
+        const p1Res = await classifyMessage(p, h.server.acpEventLogPath, p1Tok)
+        const p2Res = await classifyMessage(p, h.server.acpEventLogPath, p2Tok)
+        results.push({
+          format,
+          pattern: 'queue_two_stop_resume',
+          round,
+          sessionId: sid,
+          stopApplied: p1Auto === 0 && p2Auto === 0,
+          messages: {
+            p1: {
+              ...p1Res,
+              marker: p1Tok,
+              detail: `autoStartsBeforeResume=${p1Auto}`
+            },
+            p2: {
+              ...p2Res,
+              marker: p2Tok,
+              detail: `autoStartsBeforeResume=${p2Auto}; ${p2Res.detail ?? ''}`
+            }
+          }
+        })
+
+        // Clean up p2 by removing it from the queue so next round starts clean.
+        const removeBtn = p.getByRole('button', { name: /remove|delete/i }).first()
+        if (await removeBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
+          await removeBtn.click().catch(() => undefined)
+        } else {
+          const moreBtn = p
+            .locator('[data-queue-paused-tag]')
+            .first()
+            .locator(
+              'xpath=ancestor::*[.//button[@aria-haspopup="menu"]][1]//button[@aria-haspopup="menu"]'
+            )
+            .first()
+          if (await moreBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
+            await moreBtn.click().catch(() => undefined)
+            await p
+              .getByRole('menuitem', { name: /remove|delete/i })
+              .first()
+              .click()
+              .catch(() => undefined)
+          }
+        }
+      }
+
+      // Pattern C: Exact soak Op 3 (Stop) -> switch away & back -> Op 4 (send q1, queue q2, wait 400ms, release q1).
+      for (let round = 1; round <= ROUNDS_PER_FORMAT; round += 1) {
+        const sid = sids[round % sids.length]!
+        const otherSid = sids[(round + 1) % sids.length]!
+        const stopTok = `sc-stop-${format}-r${round}-${randomUUID().slice(0, 6)}`
+        const q1Tok = `sc-q1-${format}-r${round}-${randomUUID().slice(0, 6)}`
+        const q2Tok = `sc-q2-${format}-r${round}-${randomUUID().slice(0, 6)}`
+        const stopHold = join(h.tmpRoot, `sc-stop-hold-${randomUUID()}`)
+        const q1Hold = join(h.tmpRoot, `sc-q1-hold-${randomUUID()}`)
+        const rel = `screl-${randomUUID().slice(0, 6)}`
+
+        await h.navigateToSession(sid)
+        await composer.fill(`[MARK:${stopTok}] [SCRIPTED:HOLD:${stopHold}]`)
+        await expect(sendBtn).toBeEnabled({ timeout: 20000 })
+        await sendBtn.click()
+        await expect
+          .poll(() => existsSync(join(stopHold, 'entered')), { timeout: 30000 })
+          .toBe(true)
+        await expect(stopBtn).toBeVisible({ timeout: 15000 })
+        await stopBtn.click()
+        await expect(stopBtn).toBeHidden({ timeout: 30000 })
+        await writeAtomic(join(stopHold, 'release'), 'after-stop').catch(() => undefined)
+
+        // Switch away to another session and back (like soak rounds between Op 3 and Op 4).
+        await h.navigateToSession(otherSid)
+        await h.navigateToSession(sid)
+
+        await composer.fill(`[MARK:${q1Tok}] [SCRIPTED:HOLD:${q1Hold}]`)
+        await expect(sendBtn).toBeEnabled({ timeout: 20000 })
+        await sendBtn.click()
+        await expect.poll(() => existsSync(join(q1Hold, 'entered')), { timeout: 30000 }).toBe(true)
+
+        await composer.fill(`[MARK:${q2Tok}]`)
+        await expect(sendBtn).toBeEnabled({ timeout: 15000 })
+        await sendBtn.click()
+        // Exact soak timing: wait only 400ms before releasing q1 (do NOT wait for queue row DOM first).
+        await p.waitForTimeout(400)
+        await writeAtomic(join(q1Hold, 'release'), rel)
+        await expect(
+          viewport.getByText(`Hold released: ${rel}`, { exact: false }).first()
+        ).toBeVisible({
+          timeout: 45000
+        })
+
+        await expect
+          .poll(
+            async () => countMarkerStarts(await readAcpEvents(h.server.acpEventLogPath), q2Tok),
+            { timeout: 25000, intervals: [250, 500] }
+          )
+          .toBeGreaterThanOrEqual(1)
+          .catch(() => undefined)
+        await expect(stopBtn)
+          .toBeHidden({ timeout: 20000 })
+          .catch(() => undefined)
+
+        results.push({
+          format,
+          pattern: 'soak_exact_400ms_race',
+          round,
+          sessionId: sid,
+          stopApplied: true,
+          messages: {
+            q1: { marker: q1Tok, ...(await classifyMessage(p, h.server.acpEventLogPath, q1Tok)) },
+            q2: { marker: q2Tok, ...(await classifyMessage(p, h.server.acpEventLogPath, q2Tok)) }
+          }
+        })
+      }
+    }
+
+    console.log('[queue-drain-summary]', JSON.stringify(results, null, 2))
+    await writeFile(
+      test.info().outputPath('queue-drain-summary.json'),
+      JSON.stringify(results, null, 2),
+      'utf8'
+    ).catch(() => undefined)
+
+    // Assert every Pattern A and Pattern C message executed exactly once.
+    const patternAFailures = results
+      .filter((r) => r.pattern === 'stop_then_queue_drain' || r.pattern === 'soak_exact_400ms_race')
+      .flatMap((r) =>
+        Object.entries(r.messages)
+          .filter(([, m]) => m.state !== 'executed' || m.acpStarts !== 1)
+          .map(
+            ([key, m]) =>
+              `${r.format} ${r.pattern} r${r.round} ${key}: ${m.state} (starts=${m.acpStarts}) ${m.detail ?? ''}`
+          )
+      )
+    const patternBFailures = results
+      .filter((r) => r.pattern === 'queue_two_stop_resume')
+      .flatMap((r) => {
+        const errs: string[] = []
+        if (!r.stopApplied)
+          errs.push(`${r.format} r${r.round}: paused draft auto-executed before manual resume`)
+        if (r.messages.p1!.state !== 'executed' || r.messages.p1!.acpStarts !== 1) {
+          errs.push(
+            `${r.format} r${r.round} p1: expected executed(1), got ${r.messages.p1!.state}(${r.messages.p1!.acpStarts})`
+          )
+        }
+        if (r.messages.p2!.state !== 'queued-paused-visible') {
+          errs.push(
+            `${r.format} r${r.round} p2: expected queued-paused-visible, got ${r.messages.p2!.state} ${r.messages.p2!.detail ?? ''}`
+          )
+        }
+        return errs
+      })
+
+    expect(patternAFailures, 'Pattern A (stop -> send q1 -> queue q2,q3 -> drain)').toEqual([])
+    expect(
+      patternBFailures,
+      'Pattern B (queue 2 -> stop -> paused UI -> manual resume 1st)'
+    ).toEqual([])
+    expect(h.pageErrors).toEqual([])
+    expect(h.reactErrors).toEqual([])
+  } catch (err) {
+    failed = true
+    await h.saveArtifacts('failure-queue-drain')
+    throw err
+  } finally {
+    await h.dispose(failed)
+  }
+})
+
+async function pageWaitForQueueText(page: Page, tokA: string, tokB: string): Promise<void> {
+  // Expand the queue panel if collapsed so both queued items are visible in DOM checks.
+  const trigger = page.getByRole('button', { name: /up next|paused drafts|\d+\s+queued/i }).first()
+  await expect(trigger).toBeVisible({ timeout: 15000 })
+  if ((await trigger.getAttribute('aria-expanded')) === 'false') {
+    await trigger.click()
+  }
+  await expect(page.getByText(`[MARK:${tokA}]`, { exact: false }).first()).toBeVisible({
+    timeout: 15000
+  })
+  await expect(page.getByText(`[MARK:${tokB}]`, { exact: false }).first()).toBeVisible({
+    timeout: 15000
+  })
+}

@@ -5585,7 +5585,9 @@ export class SessionExecutionService {
         // the notice lets the UI count down and align the automatic retry with
         // the reset instead of hammering a still-exhausted quota.
         const resetAt =
-          failureReason === 'acp_quota_exhausted' ? extractCapacityResetAt(error) : undefined;
+          failureReason === 'acp_quota_exhausted' || failureReason === 'acp_provider_overloaded'
+            ? extractCapacityResetAt(error)
+            : undefined;
         await tryRecordChatFailure(
           failureReason,
           recordedMessage,

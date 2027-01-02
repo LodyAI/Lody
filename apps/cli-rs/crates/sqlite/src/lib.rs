@@ -194,6 +194,30 @@ const SYNTHETIC_TURN_RESULT_OP_PREFIX: &str = "__lody_turn:";
 pub struct SqliteStore {
     layout: SqliteDataLayout,
     conn: Mutex<Connection>,
+    clock: Option<std::sync::Arc<dyn lody_ports::ClockPort>>,
+}
+
+impl SqliteStore {
+    pub fn with_clock(mut self, clock: std::sync::Arc<dyn lody_ports::ClockPort>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    fn current_epoch_ms(&self, conn: &Connection) -> PortResult<i64> {
+        if let Some(clock) = &self.clock {
+            return Ok(i64::try_from(clock.now_epoch_ms().as_u64()).unwrap_or(i64::MAX));
+        }
+        sql_epoch_ms(conn)
+    }
+}
+
+fn sql_epoch_ms(conn: &Connection) -> PortResult<i64> {
+    conn.query_row(
+        "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(map_sql_err)
 }
 
 #[cfg_attr(not(unix), allow(unused_variables))]
@@ -674,11 +698,17 @@ impl SqliteStore {
         ensure_sqlite_column(&conn, "inbox_results", "consumed_at", "TEXT")?;
         ensure_sqlite_column(&conn, "inbox_inputs", "cancellation_reason", "TEXT")?;
         restrict_private_db_files(&db_path);
+        // Match Stable OperationStore: prune previously expired rows before
+        // recovering interrupted batches so a freshly recovered `unknown` batch
+        // stays observable until the next 24h maintenance window.
+        let now_ms = sql_epoch_ms(&conn)?;
+        operations::cleanup_expired_operations(&mut conn, now_ms, false)?;
         recover_interrupted_inbox_batches(&mut conn)?;
 
         Ok(Self {
             layout,
             conn: Mutex::new(conn),
+            clock: None,
         })
     }
 
@@ -1949,7 +1979,10 @@ impl InboxStorePort for SqliteStore {
         req: &lody_ports::AcceptOperationRequest,
     ) -> PortResult<lody_ports::AcceptOperationOutcome> {
         let mut conn = self.conn.lock();
-        operations::accept_or_match_operation(&mut conn, req)
+        let now_ms = self.current_epoch_ms(&conn)?;
+        let accepted = operations::accept_or_match_operation(&mut conn, req)?;
+        operations::cleanup_expired_operations(&mut conn, now_ms, false)?;
+        Ok(accepted)
     }
 
     fn get_operation_for_requester(
@@ -1958,6 +1991,8 @@ impl InboxStorePort for SqliteStore {
         operation_id: &str,
     ) -> PortResult<Option<lody_ports::StoredOperationRecord>> {
         let mut conn = self.conn.lock();
+        let now_ms = self.current_epoch_ms(&conn)?;
+        operations::cleanup_expired_operations(&mut conn, now_ms, false)?;
         operations::get_operation_for_requester(&mut conn, requester_session_id, operation_id)
     }
 

@@ -5,6 +5,7 @@ use lody_ports::{
     GithubPullRequestSnapshot, GithubWorkflowRunItem, GithubWorkflowRunsSnapshot, VirtualClock,
 };
 use serde_json::{Value, json};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -67,6 +68,7 @@ const PR_GRAPHQL_FIELDS: &str = r#"number
 pub struct HttpGithubPollerClient {
     api_base: String,
     proxy_url: Option<String>,
+    ca_bundle_path: Option<PathBuf>,
     timeout: Duration,
     clock: Arc<dyn ClockPort>,
 }
@@ -82,6 +84,7 @@ impl HttpGithubPollerClient {
         Self {
             api_base: api_base.into().trim_end_matches('/').to_string(),
             proxy_url: None,
+            ca_bundle_path: None,
             timeout: Duration::from_secs(15),
             clock: Arc::new(VirtualClock::default()),
         }
@@ -89,6 +92,11 @@ impl HttpGithubPollerClient {
 
     pub fn with_proxy_url(mut self, proxy_url: Option<String>) -> Self {
         self.proxy_url = proxy_url;
+        self
+    }
+
+    pub fn with_ca_bundle(mut self, ca_bundle_path: Option<PathBuf>) -> Self {
+        self.ca_bundle_path = ca_bundle_path;
         self
     }
 
@@ -105,6 +113,22 @@ impl HttpGithubPollerClient {
             && let Ok(proxy) = reqwest::Proxy::all(proxy_raw)
         {
             builder = builder.proxy(proxy);
+        }
+        if let Some(ca_path) = &self.ca_bundle_path {
+            let pem = std::fs::read(ca_path).map_err(|e| GithubPollError {
+                kind: "network".to_string(),
+                retry_after_ms: None,
+                message: format!("failed to read custom CA bundle: {e}"),
+            })?;
+            let certs =
+                reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| GithubPollError {
+                    kind: "network".to_string(),
+                    retry_after_ms: None,
+                    message: format!("failed to parse custom CA bundle: {e}"),
+                })?;
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
         }
         builder.build().map_err(|e| GithubPollError {
             kind: "network".to_string(),
@@ -168,11 +192,18 @@ impl HttpGithubPollerClient {
                     message: format!("GitHub API rate limited ({status})"),
                 });
             }
-            if status.as_u16() == 401 || status.as_u16() == 403 {
+            if status.as_u16() == 401 {
+                return Err(GithubPollError {
+                    kind: "token_invalid".to_string(),
+                    retry_after_ms: None,
+                    message: format!("GitHub API unauthorized ({status})"),
+                });
+            }
+            if status.as_u16() == 403 {
                 return Err(GithubPollError {
                     kind: "auth".to_string(),
                     retry_after_ms: None,
-                    message: format!("GitHub API unauthorized ({status})"),
+                    message: format!("GitHub API forbidden ({status})"),
                 });
             }
             if status.as_u16() == 404 || status.as_u16() == 410 {
@@ -455,7 +486,14 @@ fn check_graphql_errors(body: &Value) -> Result<(), GithubPollError> {
                         message: msg,
                     });
                 }
-                "BAD_CREDENTIALS" | "UNAUTHENTICATED" | "FORBIDDEN" => {
+                "BAD_CREDENTIALS" | "UNAUTHENTICATED" => {
+                    return Err(GithubPollError {
+                        kind: "token_invalid".to_string(),
+                        retry_after_ms: None,
+                        message: msg,
+                    });
+                }
+                "FORBIDDEN" => {
                     return Err(GithubPollError {
                         kind: "auth".to_string(),
                         retry_after_ms: None,

@@ -302,6 +302,7 @@ async fn github_branch_discovery_queries_branch_name_links_pr_and_never_queries_
         last_message_at_ms: None,
         is_high_lane: false,
         has_terminal_current_pr: false,
+        native_credentials: false,
     });
     assert_eq!(
         poller_store.read_target_last_success(&t_key).unwrap(),
@@ -388,6 +389,7 @@ async fn github_discovery_drops_stale_result_on_inflight_branch_switch_without_s
         last_message_at_ms: None,
         is_high_lane: false,
         has_terminal_current_pr: false,
+        native_credentials: false,
     });
     assert_eq!(
         poller_store.read_target_last_success(&old_key).unwrap(),
@@ -433,6 +435,7 @@ fn apply_discovery_respects_unlink_explicit_priority_and_archive() {
         last_message_at_ms: None,
         is_high_lane: false,
         has_terminal_current_pr: false,
+        native_credentials: false,
     };
     let out = apply_discovery_results(
         &rt,
@@ -1249,6 +1252,7 @@ fn discovery_checkpoints_preserve_merge_queue_failure_and_skip_older_updates() {
         last_message_at_ms: None,
         is_high_lane: true,
         has_terminal_current_pr: false,
+        native_credentials: false,
     };
     let snap = GithubPullRequestSnapshot {
         url: "https://github.com/acme/widget/pull/99".to_owned(),
@@ -1305,4 +1309,598 @@ fn discovery_checkpoints_preserve_merge_queue_failure_and_skip_older_updates() {
         still_stored["data"]["mergeQueueFailure"]["commitSha"],
         "mq-99"
     );
+}
+
+#[tokio::test]
+async fn private_github_repo_polls_and_discovers_via_managed_token_without_ambient_gh() {
+    use crate::pr_poller_runner::{collect_workspace_pr_poll_targets, poll_github_targets};
+    use lody_ports::{
+        AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
+        ControlPlanePort, MachineAccessCheck, MachineAccessDecision, PlatformCapability, PortError,
+        PortErrorKind, ProfileId, PullRequestAssociation, ScmProviderKind, ScmProviderPort,
+        ScmRepoCredential, StreamsSyncToken, WellKnownDiscoveryDocument, WorkspaceSecurityMode,
+    };
+
+    const MANAGED_TOKEN: &str = "ghs_managed_private_tok_1";
+
+    struct ManagedBackendStub {
+        profile: BackendProfile,
+        user_id: Mutex<Option<UserId>>,
+        issued_count: AtomicUsize,
+    }
+    impl ControlPlanePort for ManagedBackendStub {
+        fn verify_machine_access(
+            &self,
+            _check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+        fn register_machine(&self, _ws: &WorkspaceId, _mid: &MachineId) -> PortResult<()> {
+            Ok(())
+        }
+        fn mint_streams_sync_token(&self, _ws: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+            Err(PortError::capability_unavailable("streams"))
+        }
+        fn verify_session_history_read(
+            &self,
+            _ws: &WorkspaceId,
+            _mid: &MachineId,
+            _sid: &SessionId,
+            _tok: &str,
+        ) -> PortResult<bool> {
+            Ok(true)
+        }
+        fn has_authenticated_session(&self) -> Option<bool> {
+            Some(self.user_id.lock().is_some())
+        }
+        fn cached_authenticated_user_id(&self) -> Option<UserId> {
+            self.user_id.lock().clone()
+        }
+        fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
+            Ok(self.user_id.lock().clone())
+        }
+    }
+    impl ScmProviderPort for ManagedBackendStub {
+        fn provider_kind(&self) -> &ScmProviderKind {
+            &ScmProviderKind::GitHubCloud
+        }
+        fn issue_repo_write_token(
+            &self,
+            _ws: &WorkspaceId,
+            _repo: &str,
+            _requester: &UserId,
+            _mid: &MachineId,
+        ) -> PortResult<ScmRepoCredential> {
+            self.issued_count.fetch_add(1, Ordering::SeqCst);
+            Ok(ScmRepoCredential {
+                provider: ScmProviderKind::GitHubCloud,
+                token: MANAGED_TOKEN.to_owned(),
+                source: "app".to_owned(),
+            })
+        }
+        fn associate_pull_request(&self, _assoc: &PullRequestAssociation) -> PortResult<bool> {
+            Ok(true)
+        }
+    }
+    impl BackendPort for ManagedBackendStub {
+        fn profile(&self) -> &BackendProfile {
+            &self.profile
+        }
+        fn control_plane(&self) -> &dyn ControlPlanePort {
+            self
+        }
+        fn scm_provider(&self) -> Option<&dyn ScmProviderPort> {
+            Some(self)
+        }
+    }
+
+    struct PrivateRepoGithubStub {
+        seen_tokens: Arc<Mutex<Vec<Option<String>>>>,
+    }
+    impl GithubPollerClientPort for PrivateRepoGithubStub {
+        fn fetch_pull_request(
+            &self,
+            repository: &str,
+            pr_number: u64,
+            token: Option<&str>,
+        ) -> Result<GithubPullRequestSnapshot, GithubPollError> {
+            self.seen_tokens.lock().push(token.map(ToOwned::to_owned));
+            if token != Some(MANAGED_TOKEN) {
+                return Err(GithubPollError {
+                    kind: "auth".to_owned(),
+                    retry_after_ms: None,
+                    message: "private repo requires auth".to_owned(),
+                });
+            }
+            Ok(GithubPullRequestSnapshot {
+                url: format!("https://github.com/{repository}/pull/{pr_number}"),
+                repository: repository.to_owned(),
+                pr_number,
+                state: "open".to_owned(),
+                draft: false,
+                merged: false,
+                head_sha: "sha_priv_1".to_owned(),
+                branch: Some("feat/priv".to_owned()),
+                head_repository: Some(repository.to_owned()),
+                updated_at_ms: 1_700_000_010_000,
+                ci_state: Some("f".to_owned()),
+                ci_state_unknown: false,
+                head_ci_state: None,
+                merge_state: Some("c".to_owned()),
+                merge_queue_enabled: false,
+                queued_for_merge: false,
+                merge_queue_failure: None,
+            })
+        }
+        fn fetch_workflow_runs(
+            &self,
+            repository: &str,
+            head_sha: &str,
+            token: Option<&str>,
+        ) -> Result<GithubWorkflowRunsSnapshot, GithubPollError> {
+            self.seen_tokens.lock().push(token.map(ToOwned::to_owned));
+            if token != Some(MANAGED_TOKEN) {
+                return Err(GithubPollError {
+                    kind: "auth".to_owned(),
+                    retry_after_ms: None,
+                    message: "private repo actions require auth".to_owned(),
+                });
+            }
+            Ok(GithubWorkflowRunsSnapshot {
+                repository: repository.to_owned(),
+                head_sha: head_sha.to_owned(),
+                revision: "wf-rev-1".to_owned(),
+                observed_at_ms: 1_700_000_020_000,
+                gap: None,
+                runs: vec![lody_ports::GithubWorkflowRunItem {
+                    id: 777,
+                    name: "CI".to_owned(),
+                    status: "completed".to_owned(),
+                    conclusion: Some("failure".to_owned()),
+                    head_sha: head_sha.to_owned(),
+                    html_url: Some("https://github.com/acme/private-repo/actions/runs/777".into()),
+                    run_attempt: Some(1),
+                    updated_at_ms: Some(1_700_000_020_000),
+                    head_repository: Some(repository.to_owned()),
+                    branch: Some("feat/priv".to_owned()),
+                    pr_numbers: vec![42],
+                }],
+            })
+        }
+        fn discover_pull_requests_by_branch(
+            &self,
+            repository: &str,
+            branch: &str,
+            token: Option<&str>,
+        ) -> Result<Vec<GithubPullRequestSnapshot>, GithubPollError> {
+            self.seen_tokens.lock().push(token.map(ToOwned::to_owned));
+            if token != Some(MANAGED_TOKEN) {
+                return Err(GithubPollError {
+                    kind: "auth".to_owned(),
+                    retry_after_ms: None,
+                    message: "private repo discovery requires auth".to_owned(),
+                });
+            }
+            Ok(vec![GithubPullRequestSnapshot {
+                url: format!("https://github.com/{repository}/pull/42"),
+                repository: repository.to_owned(),
+                pr_number: 42,
+                state: "open".to_owned(),
+                draft: false,
+                merged: false,
+                head_sha: "sha_priv_1".to_owned(),
+                branch: Some(branch.to_owned()),
+                head_repository: Some(repository.to_owned()),
+                updated_at_ms: 1_700_000_010_000,
+                ci_state: Some("f".to_owned()),
+                ci_state_unknown: false,
+                head_ci_state: None,
+                merge_state: Some("c".to_owned()),
+                merge_queue_enabled: false,
+                queued_for_merge: false,
+                merge_queue_failure: None,
+            }])
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let seen_tokens = Arc::new(Mutex::new(Vec::new()));
+    let gh_client = Arc::new(PrivateRepoGithubStub {
+        seen_tokens: Arc::clone(&seen_tokens),
+    });
+    let backend = Arc::new(ManagedBackendStub {
+        profile: BackendProfile {
+            profile_id: ProfileId("lody-cloud".to_owned()),
+            server_origin: "https://lody.ai".to_owned(),
+            discovery: WellKnownDiscoveryDocument {
+                schema_version: 1,
+                instance_id: "lody-cloud".to_owned(),
+                control_api_url: "https://convex.test".to_owned(),
+                auth_issuer_url: "https://auth.test".to_owned(),
+                site_origin: None,
+                auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: CapabilitySet::new([
+                    PlatformCapability::CloudSync,
+                    PlatformCapability::ScmIntegration,
+                ]),
+            },
+            network: BackendNetworkPolicy::default(),
+        },
+        user_id: Mutex::new(Some(UserId("u_cloud_1".to_owned()))),
+        issued_count: AtomicUsize::new(0),
+    });
+
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let mid = MachineId("mach_disc".to_owned());
+    let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
+    let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_700_000_000_000));
+    let auto_store = Arc::new(SqliteAutomationStore::new(SqliteDataLayout::new(
+        tmp.path().join("auto"),
+    )));
+    let poller_store =
+        Arc::new(SqlitePrPollerStore::open(tmp.path().join("pr-poller.sqlite")).unwrap());
+    let deps = DaemonDependencies {
+        default_cwd: tmp.path().to_path_buf(),
+        engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
+        projects: Arc::new(MemProjects::default()),
+        worktree: Arc::new(GitWorktreeManager::new(tmp.path().join("wt"))),
+        clock: Arc::clone(&clock),
+        ids: Arc::new(SequentialIdGenerator::new(1)),
+        automation_store: Arc::clone(&auto_store) as Arc<dyn AutomationStorePort>,
+        pr_poller_store: Arc::clone(&poller_store) as Arc<dyn PrPollerStorePort>,
+        github_poller: gh_client,
+        backend: Some(Arc::clone(&backend) as Arc<dyn BackendPort>),
+        ..crate::test_support::noop_deps(mid.clone())
+    };
+    let mut rt = DaemonRuntime::new(deps)
+        .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>)
+        .with_ambient_github_token_resolver(Arc::new(|| None));
+    rt.project_catalog_data_dir = Some(data_dir);
+
+    let ws = WorkspaceId("ws_plain_cloud_1".to_owned());
+    rt.attach_workspace(&ws, Some(WorkspaceSecurityMode::Plaintext))
+        .unwrap();
+    seed_session(
+        &hub,
+        &ws,
+        "s-priv-1",
+        json!({
+            "project": { "kind": "github", "repoFullName": "acme/private-repo" },
+            "branchName": "feat/priv",
+            "lastMessageAt": 1_700_000_000_000i64,
+        }),
+    );
+
+    let disc = discover_github_branches(&rt, &ws, 1_700_000_010_000)
+        .await
+        .expect("discovery pass");
+    assert_eq!(
+        disc.polled, 1,
+        "private repo PR must be discovered via managed token"
+    );
+    assert_eq!(disc.failed, 0);
+
+    let targets = collect_workspace_pr_poll_targets(&rt, &ws).await;
+    assert_eq!(targets.len(), 1, "discovered PR must become a poll target");
+    let poll = poll_github_targets(&rt, &targets, 1_700_000_020_000)
+        .await
+        .expect("poll pass");
+    assert_eq!(
+        poll.polled, 1,
+        "private repo PR status & CI must poll via managed token"
+    );
+    assert_eq!(poll.failed, 0);
+    assert_eq!(
+        backend.issued_count.load(Ordering::SeqCst),
+        1,
+        "managed token should be cached across discovery + status + workflow polling"
+    );
+    let _ = PortErrorKind::Unauthorized;
+}
+
+#[tokio::test]
+async fn managed_github_token_401_invalidates_and_retries_once_for_discovery_and_status() {
+    use crate::pr_poller_runner::{collect_workspace_pr_poll_targets, poll_github_targets};
+    use lody_ports::{
+        AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
+        ControlPlanePort, MachineAccessCheck, MachineAccessDecision, ManagedGithubToken,
+        ManagedGithubTokenOutcome, PlatformCapability, PortError, ProfileId,
+        PullRequestAssociation, ScmProviderKind, ScmProviderPort, ScmRepoCredential,
+        StreamsSyncToken, WellKnownDiscoveryDocument, WorkspaceSecurityMode,
+    };
+    use std::collections::VecDeque;
+
+    struct RotatingBackendStub {
+        profile: BackendProfile,
+        tokens: Mutex<VecDeque<ManagedGithubToken>>,
+        seen_invalidated: Mutex<Vec<Option<String>>>,
+    }
+    impl ControlPlanePort for RotatingBackendStub {
+        fn verify_machine_access(
+            &self,
+            _: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+        fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+            Ok(())
+        }
+        fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+            Err(PortError::capability_unavailable("streams"))
+        }
+        fn verify_session_history_read(
+            &self,
+            _: &WorkspaceId,
+            _: &MachineId,
+            _: &SessionId,
+            _: &str,
+        ) -> PortResult<bool> {
+            Ok(true)
+        }
+        fn has_authenticated_session(&self) -> Option<bool> {
+            Some(true)
+        }
+        fn cached_authenticated_user_id(&self) -> Option<UserId> {
+            Some(UserId("u_rot".to_owned()))
+        }
+    }
+    impl ScmProviderPort for RotatingBackendStub {
+        fn provider_kind(&self) -> &ScmProviderKind {
+            &ScmProviderKind::GitHubCloud
+        }
+        fn issue_repo_write_token(
+            &self,
+            _: &WorkspaceId,
+            _: &str,
+            _: &UserId,
+            _: &MachineId,
+        ) -> PortResult<ScmRepoCredential> {
+            Err(PortError::capability_unavailable("unused"))
+        }
+        fn issue_managed_github_poll_token(
+            &self,
+            _: &WorkspaceId,
+            _: &str,
+            _: &UserId,
+            _: &MachineId,
+            invalidated_personal_token: Option<&str>,
+        ) -> PortResult<ManagedGithubTokenOutcome> {
+            self.seen_invalidated
+                .lock()
+                .push(invalidated_personal_token.map(ToOwned::to_owned));
+            let next = self.tokens.lock().pop_front().expect("queued token");
+            Ok(ManagedGithubTokenOutcome::Issued(next))
+        }
+        fn associate_pull_request(&self, _: &PullRequestAssociation) -> PortResult<bool> {
+            Ok(true)
+        }
+    }
+    impl BackendPort for RotatingBackendStub {
+        fn profile(&self) -> &BackendProfile {
+            &self.profile
+        }
+        fn control_plane(&self) -> &dyn ControlPlanePort {
+            self
+        }
+        fn scm_provider(&self) -> Option<&dyn ScmProviderPort> {
+            Some(self)
+        }
+    }
+
+    struct RejectFirstTokenGithub {
+        active_token: Mutex<&'static str>,
+    }
+    impl GithubPollerClientPort for RejectFirstTokenGithub {
+        fn fetch_pull_request(
+            &self,
+            repository: &str,
+            pr_number: u64,
+            token: Option<&str>,
+        ) -> Result<GithubPullRequestSnapshot, GithubPollError> {
+            if token != Some(*self.active_token.lock()) {
+                return Err(GithubPollError {
+                    kind: "token_invalid".to_owned(),
+                    retry_after_ms: None,
+                    message: "401 bad credentials".to_owned(),
+                });
+            }
+            Ok(GithubPullRequestSnapshot {
+                url: format!("https://github.com/{repository}/pull/{pr_number}"),
+                repository: repository.to_owned(),
+                pr_number,
+                state: "open".to_owned(),
+                draft: false,
+                merged: false,
+                head_sha: "sha_rot".to_owned(),
+                branch: Some("feat/rot".to_owned()),
+                head_repository: Some(repository.to_owned()),
+                updated_at_ms: 1_700_000_020_000,
+                ci_state: Some("s".to_owned()),
+                ci_state_unknown: false,
+                head_ci_state: None,
+                merge_state: Some("c".to_owned()),
+                merge_queue_enabled: false,
+                queued_for_merge: false,
+                merge_queue_failure: None,
+            })
+        }
+        fn fetch_workflow_runs(
+            &self,
+            repository: &str,
+            head_sha: &str,
+            token: Option<&str>,
+        ) -> Result<GithubWorkflowRunsSnapshot, GithubPollError> {
+            if token != Some(*self.active_token.lock()) {
+                return Err(GithubPollError {
+                    kind: "token_invalid".to_owned(),
+                    retry_after_ms: None,
+                    message: "401 bad credentials".to_owned(),
+                });
+            }
+            Ok(GithubWorkflowRunsSnapshot {
+                repository: repository.to_owned(),
+                head_sha: head_sha.to_owned(),
+                revision: "wf-rot".to_owned(),
+                observed_at_ms: 1_700_000_020_000,
+                gap: None,
+                runs: Vec::new(),
+            })
+        }
+        fn discover_pull_requests_by_branch(
+            &self,
+            repository: &str,
+            branch: &str,
+            token: Option<&str>,
+        ) -> Result<Vec<GithubPullRequestSnapshot>, GithubPollError> {
+            if token != Some(*self.active_token.lock()) {
+                return Err(GithubPollError {
+                    kind: "token_invalid".to_owned(),
+                    retry_after_ms: None,
+                    message: "401 bad credentials".to_owned(),
+                });
+            }
+            Ok(vec![GithubPullRequestSnapshot {
+                url: format!("https://github.com/{repository}/pull/88"),
+                repository: repository.to_owned(),
+                pr_number: 88,
+                state: "open".to_owned(),
+                draft: false,
+                merged: false,
+                head_sha: "sha_rot".to_owned(),
+                branch: Some(branch.to_owned()),
+                head_repository: Some(repository.to_owned()),
+                updated_at_ms: 1_700_000_010_000,
+                ci_state: Some("s".to_owned()),
+                ci_state_unknown: false,
+                head_ci_state: None,
+                merge_state: Some("c".to_owned()),
+                merge_queue_enabled: false,
+                queued_for_merge: false,
+                merge_queue_failure: None,
+            }])
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let gh_client = Arc::new(RejectFirstTokenGithub {
+        active_token: Mutex::new("ghs_app_v2"),
+    });
+    let backend = Arc::new(RotatingBackendStub {
+        profile: BackendProfile {
+            profile_id: ProfileId("lody-cloud".to_owned()),
+            server_origin: "https://lody.ai".to_owned(),
+            discovery: WellKnownDiscoveryDocument {
+                schema_version: 1,
+                instance_id: "lody-cloud".to_owned(),
+                control_api_url: "https://convex.test".to_owned(),
+                auth_issuer_url: "https://auth.test".to_owned(),
+                site_origin: None,
+                auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: CapabilitySet::new([
+                    PlatformCapability::CloudSync,
+                    PlatformCapability::ScmIntegration,
+                ]),
+            },
+            network: BackendNetworkPolicy::default(),
+        },
+        tokens: Mutex::new(VecDeque::from([
+            // 1. Stale personal token rejected on discovery -> invalidatedPersonalToken sent.
+            ManagedGithubToken::new(
+                "gho_stale_personal".to_owned(),
+                None,
+                "personal".to_owned(),
+                Some("github:user:rot".to_owned()),
+            ),
+            // 2. Replacement App token succeeds on discovery retry.
+            ManagedGithubToken::new(
+                "ghs_app_v2".to_owned(),
+                None,
+                "app".to_owned(),
+                Some("github:installation:2".to_owned()),
+            ),
+            // 3. Rotated App token succeeds on status retry after v2 expires.
+            ManagedGithubToken::new(
+                "ghs_app_v3".to_owned(),
+                None,
+                "app".to_owned(),
+                Some("github:installation:2".to_owned()),
+            ),
+        ])),
+        seen_invalidated: Mutex::new(Vec::new()),
+    });
+
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let mid = MachineId("mach_disc".to_owned());
+    let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
+    let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_700_000_000_000));
+    let auto_store = Arc::new(SqliteAutomationStore::new(SqliteDataLayout::new(
+        tmp.path().join("auto"),
+    )));
+    let poller_store =
+        Arc::new(SqlitePrPollerStore::open(tmp.path().join("pr-poller.sqlite")).unwrap());
+    let deps = DaemonDependencies {
+        default_cwd: tmp.path().to_path_buf(),
+        engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
+        projects: Arc::new(MemProjects::default()),
+        worktree: Arc::new(GitWorktreeManager::new(tmp.path().join("wt"))),
+        clock: Arc::clone(&clock),
+        ids: Arc::new(SequentialIdGenerator::new(1)),
+        automation_store: Arc::clone(&auto_store) as Arc<dyn AutomationStorePort>,
+        pr_poller_store: Arc::clone(&poller_store) as Arc<dyn PrPollerStorePort>,
+        github_poller: Arc::clone(&gh_client) as Arc<dyn GithubPollerClientPort>,
+        backend: Some(Arc::clone(&backend) as Arc<dyn BackendPort>),
+        ..crate::test_support::noop_deps(mid.clone())
+    };
+    let mut rt = DaemonRuntime::new(deps)
+        .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>)
+        .with_ambient_github_token_resolver(Arc::new(|| None));
+    rt.project_catalog_data_dir = Some(data_dir);
+
+    let ws = WorkspaceId("ws_rot_1".to_owned());
+    rt.attach_workspace(&ws, Some(WorkspaceSecurityMode::Plaintext))
+        .unwrap();
+    seed_session(
+        &hub,
+        &ws,
+        "s-rot-1",
+        json!({
+            "project": { "kind": "github", "repoFullName": "acme/rot-priv" },
+            "branchName": "feat/rot",
+            "lastMessageAt": 1_700_000_000_000i64,
+        }),
+    );
+
+    // Discovery hits 401 on gho_stale_personal, invalidates it, sends invalidatedPersonalToken,
+    // gets ghs_app_v2, and succeeds on the single retry.
+    let disc = discover_github_branches(&rt, &ws, 1_700_000_010_000)
+        .await
+        .expect("discovery rotation");
+    assert_eq!(disc.polled, 1);
+    assert_eq!(disc.failed, 0);
+    assert_eq!(
+        *backend.seen_invalidated.lock(),
+        vec![None, Some("gho_stale_personal".to_owned())]
+    );
+
+    // Now rotate server active token to ghs_app_v3 -> PR status poll hits 401 on cached v2,
+    // invalidates v2, fetches v3, and succeeds on single retry!
+    *gh_client.active_token.lock() = "ghs_app_v3";
+    let targets = collect_workspace_pr_poll_targets(&rt, &ws).await;
+    let poll = poll_github_targets(&rt, &targets, 1_700_000_020_000)
+        .await
+        .expect("status rotation");
+    assert_eq!(poll.polled, 1);
+    assert_eq!(poll.failed, 0);
 }

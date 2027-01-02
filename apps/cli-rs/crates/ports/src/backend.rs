@@ -412,6 +412,71 @@ pub struct ScmRepoCredential {
     pub source: String,
 }
 
+/// Typed rejection code from `github:getOperationAccessTokenByRepoNameForCli`,
+/// matching TS `GitHubTokenErrorCode` without message-string parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedGithubTokenErrorCode {
+    Unauthorized,
+    NotAMember,
+    RepoNotLinked,
+    RepoNotAuthorized,
+    InstallationNotFound,
+    PersonalUnavailable,
+    TokenGenerationFailed,
+    Transient,
+}
+
+/// Memory-only managed GitHub poll token with zeroized drop and redacted `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ManagedGithubToken {
+    token: zeroize::Zeroizing<String>,
+    pub expires_at_ms: Option<u64>,
+    pub token_source: String,
+    pub rate_limit_scope: Option<String>,
+}
+
+impl ManagedGithubToken {
+    pub fn new(
+        token: String,
+        expires_at_ms: Option<u64>,
+        token_source: String,
+        rate_limit_scope: Option<String>,
+    ) -> Self {
+        Self {
+            token: zeroize::Zeroizing::new(token),
+            expires_at_ms,
+            token_source,
+            rate_limit_scope,
+        }
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+}
+
+impl std::fmt::Debug for ManagedGithubToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManagedGithubToken")
+            .field("token", &"[REDACTED]")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("token_source", &self.token_source)
+            .field("rate_limit_scope", &self.rate_limit_scope)
+            .finish()
+    }
+}
+
+/// Outcome of a cloud-managed GitHub poll token request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManagedGithubTokenOutcome {
+    Issued(ManagedGithubToken),
+    Rejected {
+        code: ManagedGithubTokenErrorCode,
+        message: String,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullRequestAssociation {
     pub workspace_id: WorkspaceId,
@@ -432,6 +497,50 @@ pub trait ScmProviderPort: Send + Sync {
         requester: &UserId,
         machine_id: &MachineId,
     ) -> PortResult<ScmRepoCredential>;
+    fn issue_managed_github_poll_token(
+        &self,
+        workspace_id: &WorkspaceId,
+        repo_full_name: &str,
+        requester: &UserId,
+        machine_id: &MachineId,
+        _invalidated_personal_token: Option<&str>,
+    ) -> PortResult<ManagedGithubTokenOutcome> {
+        match self.issue_repo_write_token(workspace_id, repo_full_name, requester, machine_id) {
+            Ok(cred) => Ok(ManagedGithubTokenOutcome::Issued(ManagedGithubToken::new(
+                cred.token,
+                None,
+                cred.source,
+                None,
+            ))),
+            Err(err)
+                if err.kind == PortErrorKind::Unauthorized || err.disposition.is_auth_revoked() =>
+            {
+                Ok(ManagedGithubTokenOutcome::Rejected {
+                    code: ManagedGithubTokenErrorCode::Unauthorized,
+                    message: err.message,
+                })
+            }
+            Err(err) if err.kind == PortErrorKind::Forbidden => {
+                Ok(ManagedGithubTokenOutcome::Rejected {
+                    code: ManagedGithubTokenErrorCode::RepoNotAuthorized,
+                    message: err.message,
+                })
+            }
+            Err(err) if err.kind == PortErrorKind::NotFound => {
+                Ok(ManagedGithubTokenOutcome::Rejected {
+                    code: ManagedGithubTokenErrorCode::RepoNotLinked,
+                    message: err.message,
+                })
+            }
+            Err(err) if err.kind == PortErrorKind::CapabilityUnavailable => {
+                Ok(ManagedGithubTokenOutcome::Rejected {
+                    code: ManagedGithubTokenErrorCode::PersonalUnavailable,
+                    message: err.message,
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
     fn associate_pull_request(&self, association: &PullRequestAssociation) -> PortResult<bool>;
 }
 

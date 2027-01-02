@@ -15,39 +15,33 @@ Replacement rules: [shared](../../../../../packages/shared/AGENTS.md#session-his
 
 ## Opening a doc pulls its stream
 
-New wrappers from `LoroDocumentManager.getOrCreateSessionDoc()` start a subscription
-and full stream sync in `SessionDocument.init()`, retained until `cleanSessionDoc`.
+`getOrCreateSessionDoc()` starts full sync in `SessionDocument.init()` until `cleanSessionDoc`.
 
-Rules:
-
-- Renderer metadata is imported into the meta Flock with no transport; the
-  metadata live monitor must start at repo init (`ready()`), or
-  `getDocMeta` stays stale and dispatch misses `latestUserMsgId`.
-- Never open every workspace doc (e.g. via `listAliveRoomIds`). Thousands of
-  historical rooms would stall startup and flood Streams.
-- Bulk/startup/recovery scans must first filter to candidates through indexes
-  that do not join rooms: `repo.getDocMeta(roomId)` meta records, the `e/`
-  existence index (`lib/loro/repo-existence.ts`), or a purpose-built local index
-  (example: `session/session-fork-operation-store.ts`). Open docs only for the
-  filtered candidates, under a concurrency bound (`mapWithConcurrency`, 4).
-- Observation reads of another Machine's Session use
-  `LoroDocumentManager.readSessionDocTransiently`: it reads a cached doc in
-  place, otherwise opens a temporary wrapper outside `sessions` and destroys it.
-  The room stays joined only until its first sync or `TRANSIENT_DOC_ROOM_RETAIN_MS`,
-  so slow rooms still converge and no one-off read holds the room forever. A
-  failed wrapper cleanup never replaces the completed read
-  ([rationale](../../../../../.agents/notes/implemented/bug-fix/2026-11-02-cross-machine-read-room-lifetime.md)).
-- Read-only reports on an idle native Session use `openIdleSessionReader`; check-then-write
-  calls take a replica ([boundary](../../../../../.agents/docs/native-workspace-meta.md#daemon-replicas-only-for-running-sessions)).
-- To drop a doc you opened for inspection, first prove no other holder adopted
-  it: `LoroDocumentManager.sessions` is a shared cache with **no refcounting**,
-  and `cleanSessionDoc`/`destroy` disposes every holder's mirror/subscriptions
-  (the dispatch watcher's `watchedSessions` guard blocks re-subscription). When you cannot
-  prove sole ownership, leave the doc cached. Never call
-  `repo.unloadDoc`/`unloadDocRoom` on a live wrapper directly either (the room
-  binding would leak; see `SessionDocument.destroy` in `doc.ts`), and never let
-  teardown write status/meta for docs that must stay hidden (e.g. unfinished
-  fork targets).
+- Start the metadata live monitor at Repo `ready()`. Renderer imports bypass
+  transport, so stale `getDocMeta` misses `latestUserMsgId`.
+- Never open every room. Bulk, startup and recovery scans filter first via
+  `repo.getDocMeta`, the `e/` index (`repo-existence.ts`) or local indexes like
+  `session/session-fork-operation-store.ts`. Open candidates four at a time.
+- `readSessionDocTransiently` reuses live docs or destroys its own wrapper.
+  Keep one shared bridge from before join through first sync or
+  `TRANSIENT_DOC_ROOM_RETAIN_MS`. Return late leases before unloading.
+  Cleanup errors never replace reads ([rationale](../../../../../.agents/notes/implemented/bug-fix/2026-11-02-cross-machine-read-room-lifetime.md)).
+- Lists never adopt idle wrappers, renew GC clocks or wait for foreground sync.
+  Lend only initialized views. Stop lending and drain readers before disposal.
+  Cancelled joins count against the list limit until their SDK leases return.
+  Direct reads bypass this limit.
+  Both Roost directory calls carry list intent, even on a cached backend.
+- Cache only busy bits. For unowned plaintext Loro, verify the snapshot digest
+  and absence of deltas in one SQLite transaction. Forget failed reads and
+  drop shared promises on settlement. Live Loro requires unchanged
+  committed frontiers and op count. Never infer Roost history from control versions.
+- Idle native reports use `openIdleSessionReader`. Check-then-write requires a
+  [replica](../../../../../.agents/docs/native-workspace-meta.md#daemon-replicas-only-for-running-sessions).
+- `sessions` has no refcounts. Unless sole ownership is proven, leave docs cached.
+  `cleanSessionDoc` or `destroy` breaks other holders' subscriptions and
+  `watchedSessions` prevents reattachment. Direct `repo.unloadDoc` or
+  `unloadDocRoom` on live wrappers leaks room bindings. Teardown must never
+  publish status or metadata for hidden docs such as unfinished forks.
 
 Room enumeration follows the metadata activation index: `../../session/AGENTS.md`.
 

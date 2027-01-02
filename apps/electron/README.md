@@ -266,3 +266,24 @@ Run `node apps/electron/scripts/verify-runtime-dependencies.mjs` from the reposi
 root to check the installed production graph using Electron Builder's traversal
 collector. This checks dependency selection, including transitive dependencies;
 full packaging and native afterPack probes remain required release validation.
+
+## Lody Next Test isolated packaging
+
+`pnpm --dir apps/electron run package:next-test:dir` produces a local-only unpacked
+`Lody Next Test` app (`releaseChannel: 'next-test'`) that can run side by side with
+installed Lody channels without touching them:
+
+- Identity: `appId` `ai.lody.desktop.next-test`, product name `Lody Next Test`,
+  macOS Keychain service `Lody Next Test Safe Storage`, `userData` under
+  `<appData>/Lody Next Test`, and data directory under `<appData>/Lody Next Test Data`
+  (outside `~/.lody*`).
+- Isolation: opts out of `CLOUD_DESKTOP_LOCK` (port 17790), keeps its own
+  `requestSingleInstanceLock()` and data-dir host lease, scopes window/shortcut
+  preferences inside `userData`, registers no URL schemes (`CFBundleURLTypes` omitted),
+  and hard-disables auto-update (no `app-update.yml`, `SUFeedURL`, or Sparkle framework).
+- Fail-closed gates: refused in CI or with any `--publish` policy other than `never`;
+  `eb-before-pack.mjs`, `eb-after-pack.mjs`, and `desktop-bootstrap.ts` refuse to pack
+  or start if any isolation invariant is missing or overlaps an existing channel.
+- Sign-in without URL scheme registration: click **Open browser to sign in**, copy the
+  callback link from **Open Lody Desktop**, and paste it into the login screen's
+  callback input (or terminal stdin if launched from a shell).

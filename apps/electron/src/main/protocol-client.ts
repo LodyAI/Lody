@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { LODY_PROTOCOLS } from '@lody/shared/session-link'
+import { desktopInstallationProfile } from './platform'
 
 type ProtocolRegistrationLogger = (message: string, meta?: Record<string, unknown>) => void
 
@@ -15,6 +16,8 @@ interface RegisterProtocolClientOptions {
   log: ProtocolRegistrationLogger
   /** Only an explicit user action may change the common resource handler. */
   makeDefault?: boolean
+  /** Local test builds must never register or claim any OS URL protocol. */
+  disabled?: boolean
 }
 
 interface DesktopIntegrationCommandResult {
@@ -247,6 +250,9 @@ function registerLinuxAppImageProtocolHandler({
 let installationOptions: RegisterProtocolClientOptions | null = null
 
 export function setDefaultLodyProtocolClient(): boolean {
+  if (desktopInstallationProfile.disableProtocolRegistration || installationOptions?.disabled) {
+    return false
+  }
   const appEntry = resolveDefaultAppEntryPath()
   const result =
     !app.isPackaged && appEntry
@@ -258,6 +264,9 @@ export function setDefaultLodyProtocolClient(): boolean {
 }
 
 export function isDefaultLodyProtocolClient(): boolean {
+  if (desktopInstallationProfile.disableProtocolRegistration || installationOptions?.disabled) {
+    return false
+  }
   const appEntry = resolveDefaultAppEntryPath()
   return !app.isPackaged && appEntry
     ? app.isDefaultProtocolClient('lody', process.execPath, [appEntry])
@@ -267,6 +276,10 @@ export function isDefaultLodyProtocolClient(): boolean {
 export function registerLodyProtocolClient(options: RegisterProtocolClientOptions): void {
   installationOptions = options
   const { protocol, log } = options
+  if (desktopInstallationProfile.disableProtocolRegistration || options.disabled) {
+    log('registerLodyProtocolClient disabled for isolated test build', { protocol })
+    return
+  }
   if (!app.isPackaged && process.env.LODY_E2E === '1') {
     log('registerLodyProtocolClient skipped for E2E', { protocol })
     return

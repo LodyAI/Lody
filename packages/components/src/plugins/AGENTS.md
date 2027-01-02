@@ -1,0 +1,7 @@
+# Client plugins
+
+Compiled workspace built-ins in `builtins/catalog.ts` receive a digest from `builtinDigest(pluginId)` and default disabled when listed in `BUILTIN_DEFAULT_ENABLED`. Code that resolves daemon-side installations for a built-in extension must filter out compiled client entries through `pluginMachineInstallations` (`isBuiltinClientDigest`) so workspace rows are never treated as machine halves.
+
+Bundled internal extensions have no `clientDigest` on daemon catalog rows; `readPluginCatalog` permits `reserveSession` when `clientDigest` is absent and omits `clientDigest` from `plugin/session-create` params so it matches `apps/cli/src/plugins/AGENTS.md`. Both the client manifest and the machine manifest in `apps/cli/src/plugins/internal/index.ts` must declare `sessions.write` for `lody.sessions.create` to succeed.
+
+In `builtins/feedback-triage`, key machine-scoped deck and settings forms by `machineId` so switching machines never leaks unsaved drafts or pending operations across machines. Optimistic card decisions stay hidden across tab switches while in flight, reuse an already-created `sessionId` if `applyCardAction` fails after `sessions.create` succeeds, and roll back inline without a modal while preserving that card's custom reply text. Global deck shortcuts (`ArrowLeft`, `ArrowRight`, `S`, `/`) must yield whenever `ownsArrowKeys` matches or an IME composition is active.

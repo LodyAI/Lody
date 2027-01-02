@@ -9074,7 +9074,9 @@
   "harness.models.subagentTitle": "Модель субагента",
   "harness.models.effortTitle": "Глубина рассуждений",
   "harness.models.mainHint": "Новые диалоги начинаются с этой модели. Её всегда можно сменить в поле ввода.",
+  "harness.models.mainMissingHint": "Ранее выбранная модель сейчас недоступна; новые диалоги будут использовать доступную модель, пока вы не выберете другую.",
   "harness.models.subagentHint": "Выполняет поиск, сводки и параллельные задачи. Сохраняется на этом устройстве.",
+  "harness.models.subagentMissingHint": "Сохранённая модель субагента сейчас недоступна; субагенты будут использовать основную модель, пока вы не выберете другую.",
   "harness.models.subagentPlaceholder": "Как основная модель",
   "harness.models.effortHint": "Начальный уровень для новых диалогов; высокий думает дольше и стоит дороже.",
   "harness.models.effortNotAdvertised": "Не поддерживается текущим агентом.",
@@ -9117,6 +9119,7 @@
   "harness.permissions.requiresSandbox": "Требуется системная песочница на этом устройстве.",
   "harness.permissions.sandboxUnavailableTitle": "Песочница недоступна на {{name}}",
   "harness.permissions.sandboxUnavailableBody": "Системная песочница недоступна на {{name}}, поэтому сессии работают без изоляции, а автоматическая проверка отключена. Установите недостающие системные зависимости на этой машине, чтобы снова включить её.",
+  "harness.permissions.sandboxUnavailableWindowsBody": "Системная песочница пока не поддерживается в Windows, поэтому сессии на {{name}} работают без изоляции, а автоматическая проверка отключена.",
   "harness.permissions.networkHint": "Исходящие сетевые запросы инструментов и оболочки. Сохраняется на устройстве.",
   "harness.permissions.networkAllowlist": "Белый список",
   "harness.permissions.networkOpen": "Открытая",
@@ -9495,6 +9498,7 @@
   "harness.plugins.alwaysAvailable": "Всегда доступно",
   "harness.permissions.reviewerTitle": "Модель-рецензент",
   "harness.permissions.reviewerHint": "Одобряет или эскалирует действия инструментов при автоматической проверке. По умолчанию используется текущая модель сессии, если не выбрана отдельная модель-проверяющий. Сохраняется на этой машине.",
+  "harness.permissions.reviewerMissingHint": "Сохранённая модель-рецензент сейчас недоступна; автоматическая проверка будет использовать текущую модель сессии, пока вы не выберете другую.",
   "harness.permissions.allowedDomains": "Разрешённые домены",
   "harness.permissions.allowedDomainsHint": "Домены, доступные инструментам и командам, когда сеть работает по белому списку.",
   "harness.permissions.removeDomainAria": "Удалить {{domain}}",
@@ -11213,5 +11217,7 @@
   "sessions.messageQueue.pausedTitle": "Приостановленные черновики",
   "sessions.messageQueue.pausedCount": "Приостановлено: {{count}}",
   "sessions.messageQueue.pausedTag": "Пауза",
-  "sessions.editPendingSendSavedToDraft": "Восстановлено в черновик поля ввода. Появится после закрытия запроса."
+  "sessions.editPendingSendSavedToDraft": "Восстановлено в черновик поля ввода. Появится после закрытия запроса.",
+  "extensions.feedbackTriage.title": "Разбор отзывов",
+  "extensions.feedbackTriage.cardDescription": "Колода карточек со свайпами для разбора GitHub Issues, PR и отзывов пользователей после анализа агентом, со встроенными MCP-инструментами и настраиваемыми действиями."
 }

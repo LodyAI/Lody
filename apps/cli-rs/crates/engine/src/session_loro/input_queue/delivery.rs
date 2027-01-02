@@ -117,6 +117,55 @@ fn ready(entry: &Value, r: &QueueReceipt) -> bool {
         && ordinary_copy(entry, r)
 }
 
+fn filter_pending_with_ctx(
+    doc: &LoroDoc,
+    ctx: &QueueContext<'_>,
+    machine_id: &str,
+    meta: &Value,
+    gate: &Admission<'_>,
+    entry: &Value,
+    id: &str,
+) -> Option<LoroPendingUserTurn> {
+    if !entry["queueRevisionId"].is_string() {
+        let status = gate.ready_status(entry, id)?;
+        return (!reserved(doc, id)).then(|| pending_input(entry, id, status));
+    }
+    if !matches!(entry["status"].as_str(), Some("prepared" | "pending_apply"))
+        || gate.retired(id)
+        || meta["machineId"] != machine_id
+        || ctx.user_id.is_empty()
+    {
+        return None;
+    }
+    let r = exact(doc, ctx, meta["historyBackend"] == "roost", entry, id).ok()?;
+    ready(entry, &r).then(|| pending_input(entry, id, lody_ports::input_queue::OWNED_INPUT_READY))
+}
+
+pub(in crate::session_loro) fn filter_pending_entry(
+    hub: &LoroEngineHub,
+    ws: &WorkspaceId,
+    sid: &str,
+    doc: &LoroDoc,
+    meta: &Value,
+    entry: &Value,
+    id: &str,
+) -> Option<LoroPendingUserTurn> {
+    let gate = Admission::new(meta, &ws.0);
+    if doc.get_map(HEADS).is_empty() {
+        return Some(pending_input(entry, id, gate.ready_status(entry, id)?));
+    }
+    let machine = hub.machine_id();
+    let ctx = QueueContext {
+        workspace_id: ws,
+        session_id: sid,
+        machine_id: &machine.0,
+        user_id: meta["userId"].as_str().unwrap_or_default(),
+        now_ms: 0,
+        timestamp: "",
+    };
+    filter_pending_with_ctx(doc, &ctx, &machine.0, meta, &gate, entry, id)
+}
+
 /// Use the last stored copy of each input. Preserve the legacy admission
 /// order, including in a mixed history. Never admit a reserved ID via a late
 /// legacy copy or use an unrelated latestUserMsgId as its activation.
@@ -142,20 +191,7 @@ pub(in crate::session_loro) fn filter_pending(
     };
     let gate = Admission::new(meta, &ws.0);
     super::super::admission::matching_inputs(&rows.history, |entry, id| {
-        if !entry["queueRevisionId"].is_string() {
-            let status = gate.ready_status(entry, id)?;
-            return (!reserved(doc, id)).then(|| pending_input(entry, id, status));
-        }
-        if !matches!(entry["status"].as_str(), Some("prepared" | "pending_apply"))
-            || gate.retired(id)
-            || meta["machineId"] != machine.0
-            || ctx.user_id.is_empty()
-        {
-            return None;
-        }
-        let r = exact(doc, &ctx, meta["historyBackend"] == "roost", entry, id).ok()?;
-        ready(entry, &r)
-            .then(|| pending_input(entry, id, lody_ports::input_queue::OWNED_INPUT_READY))
+        filter_pending_with_ctx(doc, &ctx, &machine.0, meta, &gate, entry, id)
     })
 }
 

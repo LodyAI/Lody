@@ -170,7 +170,7 @@ void test('staging puts lody-app-server beside lody for Nightly and never for St
   }
 })
 
-void test('a Nightly whose lody-app-server did not build still packages, without the binary', () => {
+void test('a Nightly whose lody-app-server is missing fails loudly in both beforePack staging and afterPack verification', () => {
   const root = makeTempDir('lody-app-server-missing-')
   try {
     const stageDir = path.join(root, 'stage')
@@ -179,44 +179,76 @@ void test('a Nightly whose lody-app-server did not build still packages, without
     mkdirSync(destDir, { recursive: true })
     // CI sets the stage directory for every target; a failed build leaves it empty.
     const env = { LODY_APP_SERVER_STAGE_DIR: stageDir }
-    const result = stageAppServerBinaryForTarget({
-      platform: 'linux',
-      arch: 'x64',
-      channel: 'nightly',
-      destDir,
-      env,
-      repoRoot: root
-    })
-    assert.equal(result.staged, false)
-    assert.equal(result.missing, true)
+    assert.throws(
+      () =>
+        stageAppServerBinaryForTarget({
+          platform: 'linux',
+          arch: 'x64',
+          channel: 'nightly',
+          destDir,
+          env,
+          repoRoot: root
+        }),
+      /\[app-server\] Missing required lody-app-server binary \(lody-app-server\) for nightly linux-x64/
+    )
+    assert.throws(
+      () =>
+        stageAppServerBinaryForTarget({
+          platform: 'darwin',
+          arch: 'arm64',
+          channel: 'nightly',
+          destDir,
+          env,
+          repoRoot: root
+        }),
+      /\[app-server\] Missing required lody-app-server binary \(lody-app-server\) for nightly darwin-arm64/
+    )
     assert.equal(existsSync(path.join(destDir, 'lody-app-server')), false)
 
-    // Packages that never carry it are not reported as missing it.
-    for (const channel of ['stable', 'staging']) {
+    // Packages that never carry it (Stable, Staging, Local, Windows) are unaffected and do not fail.
+    for (const [channel, platform] of [
+      ['stable', 'linux'],
+      ['staging', 'darwin'],
+      ['local', 'darwin'],
+      ['nightly', 'win32']
+    ]) {
       const other = stageAppServerBinaryForTarget({
-        platform: 'linux',
+        platform,
         arch: 'x64',
         channel,
         destDir,
         env,
         repoRoot: root
       })
-      assert.equal(other.missing ?? false, false, channel)
+      assert.equal(other.staged, false, `${channel}/${platform}`)
+      assert.equal(other.missing ?? false, false, `${channel}/${platform}`)
     }
 
-    // afterPack accepts the absence.
+    // afterPack fails loudly when Nightly macOS/Linux is missing lody-app-server.
     const resourcesDir = path.join(root, 'Resources')
     const packedCliDir = path.join(resourcesDir, 'app.asar.unpacked', 'resources', 'cli')
     mkdirSync(packedCliDir, { recursive: true })
-    const check = assertPackagedAppServerBinary({
+    assert.throws(
+      () =>
+        assertPackagedAppServerBinary({
+          packedCliDir,
+          resourcesDir,
+          platform: 'linux',
+          arch: 'x64',
+          channel: 'nightly'
+        }),
+      /\[app-server\] missing packaged lody-app-server binary at expected asarUnpack path/
+    )
+    // Windows Nightly does not ship lody-app-server and remains unaffected.
+    const winCheck = assertPackagedAppServerBinary({
       packedCliDir,
       resourcesDir,
-      platform: 'linux',
+      platform: 'win32',
       arch: 'x64',
       channel: 'nightly'
     })
-    assert.equal(check.present, false)
-    assert.equal(check.shipped, true)
+    assert.equal(winCheck.present, false)
+    assert.equal(winCheck.shipped, false)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

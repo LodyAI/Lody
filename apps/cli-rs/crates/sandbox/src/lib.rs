@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod plugin;
+mod program_syntax;
 
 use lody_ports::{
     AutomationEvidenceEntry, AutomationHostOps, AutomationMatchResult, AutomationProgramContext,
@@ -599,24 +600,26 @@ impl AutomationSandboxPort for QuickJsAutomationSandbox {
         _context: &AutomationProgramContext,
     ) -> PortResult<()> {
         validate_program_size(source)?;
+        let expr = program_syntax::extract_condition_expression(source)?;
         let (rt, timed_out) = self.build_runtime(self.validate_timeout)?;
         let ctx = Context::full(&rt)
             .map_err(|e| PortError::new(PortErrorKind::Internal, format!("quickjs ctx: {e}")))?;
-        let wrapped = format!("(\n{source}\n)");
+        let wrapped = format!("return (\n{expr}\n);");
         ctx.with(|qctx| {
             qctx.globals()
                 .set("__lodyProgramSource", wrapped)
                 .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-            let eval_res: Result<String, rquickjs::Error> = qctx.eval(
+            // Parse with `Function(...)` so validation never executes user code.
+            let compile_res: Result<String, rquickjs::Error> = qctx.eval(
                 r#"
                 (() => {
-                  const fn = (0, eval)(__lodyProgramSource);
-                  return typeof fn;
+                  const factory = new Function(__lodyProgramSource);
+                  return typeof factory;
                 })()
                 "#,
             );
             let is_timeout = *timed_out.lock();
-            let kind = extract_js_error(&qctx, eval_res, is_timeout)?;
+            let kind = extract_js_error(&qctx, compile_res, is_timeout)?;
             if kind != "function" {
                 return Err(PortError::new(
                     PortErrorKind::InvalidInput,
@@ -634,6 +637,8 @@ impl AutomationSandboxPort for QuickJsAutomationSandbox {
         host_ops: Arc<dyn AutomationHostOps>,
     ) -> PortResult<AutomationProgramEvaluation> {
         validate_program_size(source)?;
+        let expr = program_syntax::extract_condition_expression(source)?;
+        let wrapped_expr = format!("(\n{expr}\n)");
         let eval_timeout_ms = u64::try_from(self.eval_timeout.as_millis()).unwrap_or(u64::MAX);
         let eval_deadline = self.clock.now_monotonic_ms().add_ms(eval_timeout_ms);
         let eval_clock = Arc::clone(&self.clock);
@@ -778,7 +783,7 @@ impl AutomationSandboxPort for QuickJsAutomationSandbox {
                         .set("__lodyHostBridge", bridge)
                         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
                     globals
-                        .set("__lodyProgramSource", format!("(\n{source}\n)"))
+                        .set("__lodyProgramSource", wrapped_expr)
                         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
                     globals
                         .set(
@@ -1028,5 +1033,195 @@ mod tests {
             "unexpected error: {}",
             err.message
         );
+    }
+
+    #[test]
+    fn validates_and_evaluates_all_repo_automation_examples_and_matches_stable_syntax_rules() {
+        use lody_ports::AutomationReadObservation;
+
+        struct ExampleHostOps;
+        impl AutomationHostOps for ExampleHostOps {
+            fn read_resource(
+                &self,
+                resource: &str,
+                _query: &Value,
+            ) -> PortResult<AutomationReadObservation> {
+                match resource {
+                    "github.workflowRuns" => Ok(AutomationReadObservation {
+                        value: json!({
+                            "status": "observed",
+                            "pullRequests": [{
+                                "prUrl": "https://github.com/acme/repo/pull/1",
+                                "headSha": "deadbeef",
+                                "runs": [{
+                                    "id": 9001,
+                                    "runId": 9001,
+                                    "status": "completed",
+                                    "conclusion": "failure"
+                                }]
+                            }]
+                        }),
+                        observed_at: 1_700_000_000_000,
+                        evidence: Vec::new(),
+                    }),
+                    "events" => Ok(AutomationReadObservation {
+                        value: json!([{
+                            "type": "build.result",
+                            "data": { "status": "ready", "failedTests": 0 }
+                        }]),
+                        observed_at: 1_700_000_000_000,
+                        evidence: Vec::new(),
+                    }),
+                    _ => Ok(AutomationReadObservation {
+                        value: json!({}),
+                        observed_at: 1_700_000_000_000,
+                        evidence: Vec::new(),
+                    }),
+                }
+            }
+            fn session_workdir(&self) -> Option<PathBuf> {
+                None
+            }
+            fn command_env(&self) -> BTreeMap<String, String> {
+                BTreeMap::new()
+            }
+        }
+
+        let sandbox = QuickJsAutomationSandbox::default();
+        let ctx = AutomationProgramContext {
+            session_id: lody_ports::SessionId("s-syntax".to_string()),
+            workspace_id: lody_ports::WorkspaceId("ws-syntax".to_string()),
+            now_ms: 1_700_000_000_000,
+        };
+        let ops: Arc<dyn AutomationHostOps> = Arc::new(ExampleHostOps);
+
+        // 1. Every file under apps/cli/src/automations/examples/ must validate AND evaluate cleanly.
+        let examples_dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../cli/src/automations/examples");
+        let mut example_files: Vec<PathBuf> = std::fs::read_dir(&examples_dir)
+            .expect("read apps/cli/src/automations/examples")
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("js"))
+            .collect();
+        example_files.sort();
+        assert!(
+            example_files.len() >= 2,
+            "expected wait-for-ci.js and wait-for-event.js in {}",
+            examples_dir.display()
+        );
+        for path in &example_files {
+            let source = std::fs::read_to_string(path).expect("read example");
+            sandbox
+                .validate_program(&source, &ctx)
+                .unwrap_or_else(|e| panic!("validate failed for {}: {e}", path.display()));
+            let eval = sandbox
+                .evaluate_program(&source, &ctx, Arc::clone(&ops))
+                .unwrap_or_else(|e| panic!("evaluate failed for {}: {e}", path.display()));
+            assert!(
+                eval.matched.is_some(),
+                "expected example {} to match mock host ops",
+                path.display()
+            );
+        }
+
+        // 2. Valid single-function forms accepted by Stable's Acorn conditionSource().
+        let valid_cases = [
+            ("plain_arrow", "async ({ ctx }) => { return false; }"),
+            ("trailing_semi", "async ({ ctx }) => { return false; };"),
+            ("trailing_semi_comment", "async () => false; // comment\n"),
+            (
+                "trailing_line_comment_no_nl",
+                "async () => false // no newline",
+            ),
+            (
+                "leading_trailing_comments",
+                "/* a */\n// b\nasync ({ ctx }) => { return false; } /* c */ ; /* d */\n",
+            ),
+            (
+                "paren_arrow_semi",
+                "(async ({ ctx }) => { return false; });",
+            ),
+            ("double_paren_arrow", "((() => false));"),
+            ("paren_func_expr", "(function ({ ctx }) { return false; });"),
+            (
+                "paren_async_func_expr",
+                "(async function check({ ctx }) { return false; });",
+            ),
+            ("single_ident_arrow", "ctx => false;"),
+            ("async_single_ident", "async ctx => false;"),
+            ("param_named_async", "async => false;"),
+            ("paren_param_named_async", "(async => false);"),
+            (
+                "concise_obj_semi",
+                r#"async ({ ctx }) => ({ resumeText: "ok" });"#,
+            ),
+            ("curried_arrow", "a => b => false;"),
+            (
+                "string_with_semi_brace",
+                r#"async ({ ctx }) => { const s = "});"; return false; };"#,
+            ),
+            (
+                "template_with_expr",
+                "async ({ ctx }) => { const s = `${1 + (2)};`; return false; };",
+            ),
+            (
+                "regex_with_brace",
+                r#"async ({ ctx }) => { const r = /\};/g; return false; };"#,
+            ),
+        ];
+        for (name, src) in valid_cases {
+            sandbox
+                .validate_program(src, &ctx)
+                .unwrap_or_else(|e| panic!("valid case `{name}` failed validate: {e}"));
+        }
+        // Also evaluate a trailing-semicolon parenthesized function expression end-to-end.
+        let eval_fn = sandbox
+            .evaluate_program(
+                "/* lead */ (async function ({ ctx }) { await ctx.read('events', {}); return false; }); // tail",
+                &ctx,
+                Arc::clone(&ops),
+            )
+            .expect("parenthesized async function expression evaluates");
+        assert_eq!(eval_fn.matched, None);
+
+        // 3. Invalid forms rejected by Stable's Acorn conditionSource() (and must NEVER execute user code).
+        let invalid_cases = [
+            ("double_semi", "() => false;;"),
+            ("double_semi_space", "() => false; ;"),
+            ("leading_semi", "; () => false;"),
+            ("two_stmts_semi", "const x = 1; () => false;"),
+            ("two_arrows", "() => false; () => true;"),
+            ("asi_two_stmts", "() => false\nfoo()"),
+            ("func_decl", "function foo() { return false; }"),
+            ("async_func_decl", "async function foo() { return false; }"),
+            ("iife_arrow", "(() => () => false)()"),
+            ("iife_side_effect_loop", "(() => { while (true) {} })()"),
+            ("iife_func", "(function() { return () => false; })()"),
+            ("comma_seq", "(1, () => false)"),
+            ("comma_two_arrows", "() => 1, () => 2"),
+            ("comma_in_paren", "(() => 1, () => 2)"),
+            ("logical_or", "(() => false) || (() => true)"),
+            ("ternary", "true ? () => false : () => true"),
+            ("assign", "x = () => false"),
+            ("new_func", r#"new Function("return false")"#),
+            ("number", "42"),
+            ("object", "({ a: 1 })"),
+            ("empty_comment", "   /* only comment */  "),
+            ("async_newline", "async\n() => false"),
+            ("invalid_syntax", "async ({ ctx }) => {"),
+            ("trailing_junk", "async ({ ctx }) => { return false; } foo"),
+        ];
+        for (name, src) in invalid_cases {
+            assert!(
+                sandbox.validate_program(src, &ctx).is_err(),
+                "invalid case `{name}` must be rejected by validate_program: {src}"
+            );
+            assert!(
+                sandbox
+                    .evaluate_program(src, &ctx, Arc::clone(&ops))
+                    .is_err(),
+                "invalid case `{name}` must be rejected by evaluate_program: {src}"
+            );
+        }
     }
 }

@@ -32,7 +32,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const TS_BASELINE_COMMIT = '3878436b569d637749037c9a0eaf06d582f6c6ea';
-const EXPECTED_ROOST_REV = '591dafc5ba05803f17b087104e310150f133790a';
+const EXPECTED_ROOST_REV = '4a915e8615afec99c0a44bb215241eb5f86e9b7f';
 const EXPECTED_ROOST_VERSION = '0.4.0';
 const EXPECTED_STREAMS_CLIENT_VERSION = '0.17.2';
 const EXPECTED_ACP_CORE_REV = '9fc8d81d3bcda55a731d8ceea297b195f09b3109';

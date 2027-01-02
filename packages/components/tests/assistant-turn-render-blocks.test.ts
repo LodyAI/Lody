@@ -6,7 +6,10 @@ import {
   type SessionHistoryParsed,
   type SessionId,
 } from '@lody/shared';
-import { buildAssistantTurnRenderLayout } from '../src/components/ai-gui/assistant-turn-render-blocks';
+import {
+  buildAssistantTurnRenderLayout,
+  hasCollapsibleFinalAssistantContent,
+} from '../src/components/ai-gui/assistant-turn-render-blocks';
 import { buildAssistantMessageRenderItems } from '../src/components/ai-gui/assistant-message-render-items';
 import {
   collectSessionImageGalleryEntries,
@@ -227,8 +230,16 @@ describe('worked-group-collapse-gate', () => {
   // Mirror of the gate predicate in view.tsx.
   const hasVisibleFinalContent = (items: MessageContent[], isTurnFinished: boolean): boolean => {
     const { blocks, workBlockKeys } = buildAssistantTurnRenderLayout('m1', items, isTurnFinished);
-    return blocks.some((block) => !workBlockKeys.has(block.key));
+    return hasCollapsibleFinalAssistantContent(blocks, workBlockKeys);
   };
+
+  const systemNotice = (): MessageContent =>
+    ({
+      type: 'system_notice',
+      kind: 'chat_failed',
+      reason: 'acp_internal_error',
+      message: 'Turn failed',
+    }) as unknown as MessageContent;
 
   describe('Worked for … collapse gate (buildAssistantTurnRenderLayout)', () => {
     it('interrupted turn with only tool work and no final text has no visible tail → do not collapse', () => {
@@ -242,6 +253,13 @@ describe('worked-group-collapse-gate', () => {
 
     it('text followed by unfinished tool work has no answer tail → do not collapse', () => {
       expect(hasVisibleFinalContent([text('the answer'), toolCall()], true)).toBe(false);
+    });
+
+    it('failed turn with tool work and only a trailing system_notice has no answer tail → do not collapse', () => {
+      expect(hasVisibleFinalContent([toolCall(), toolCall(), systemNotice()], true)).toBe(false);
+      expect(hasVisibleFinalContent([toolCall(), text('final answer'), systemNotice()], true)).toBe(
+        true
+      );
     });
 
     it('streaming turn keeps its work region so the reader can fold it, with no visible tail', () => {

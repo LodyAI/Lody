@@ -79,6 +79,156 @@ pub(crate) fn current_workflow_pull_requests(
         .collect()
 }
 
+fn workflow_run_matches_pr(
+    item: &Value,
+    head_sha: &str,
+    repository_lower: &str,
+    pr_number: u64,
+    pr_branch: Option<&str>,
+) -> bool {
+    let Some(obj) = item.as_object() else {
+        return false;
+    };
+    if obj
+        .get("headSha")
+        .and_then(Value::as_str)
+        .is_some_and(|sha| sha != head_sha)
+    {
+        return false;
+    }
+    if obj
+        .get("repository")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|repo| !repo.eq_ignore_ascii_case(repository_lower))
+    {
+        return false;
+    }
+    match obj.get("headRepository") {
+        Some(Value::Null) => return false,
+        Some(Value::String(hr)) if !hr.is_empty() && !hr.eq_ignore_ascii_case(repository_lower) => {
+            return false;
+        }
+        _ => {}
+    }
+    if let Some(expected_branch) = pr_branch {
+        let pr_numbers_arr = obj.get("prNumbers").and_then(Value::as_array);
+        let run_branch = obj.get("branch").and_then(Value::as_str);
+        let has_scoping_evidence = pr_numbers_arr.is_some_and(|arr| !arr.is_empty())
+            || run_branch.is_some()
+            || (matches!(obj.get("branch"), Some(Value::Null)) && pr_numbers_arr.is_some());
+        if has_scoping_evidence {
+            let matches_pr =
+                pr_numbers_arr.is_some_and(|arr| arr.iter().any(|n| n.as_u64() == Some(pr_number)));
+            let matches_branch = run_branch == Some(expected_branch);
+            if !matches_pr && !matches_branch {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn project_workflow_run(
+    item: &Value,
+    fallback_run_id: Option<u64>,
+    default_repository_lower: &str,
+    head_sha: &str,
+) -> Option<Value> {
+    let obj = item.as_object()?;
+    let mut out = obj.clone();
+
+    if let Some(run_id) = obj
+        .get("runId")
+        .and_then(Value::as_u64)
+        .or_else(|| obj.get("id").and_then(Value::as_u64))
+        .or(fallback_run_id)
+    {
+        out.insert("runId".to_string(), Value::from(run_id));
+    }
+
+    if let Some(attempt) = obj
+        .get("attempt")
+        .and_then(Value::as_u64)
+        .or_else(|| obj.get("runAttempt").and_then(Value::as_u64))
+    {
+        out.insert("attempt".to_string(), Value::from(attempt));
+    }
+
+    if let Some(workflow_id) = obj
+        .get("workflowId")
+        .or_else(|| obj.get("workflow_id"))
+        .and_then(Value::as_u64)
+    {
+        out.insert("workflowId".to_string(), Value::from(workflow_id));
+    }
+
+    if obj
+        .get("headSha")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        out.insert("headSha".to_string(), Value::String(head_sha.to_string()));
+    }
+
+    let branch = obj
+        .get("branch")
+        .and_then(Value::as_str)
+        .map(|s| Value::String(s.to_string()))
+        .unwrap_or(Value::Null);
+    out.insert("branch".to_string(), branch);
+
+    let conclusion = obj
+        .get("conclusion")
+        .and_then(Value::as_str)
+        .map(|s| Value::String(s.to_string()))
+        .unwrap_or(Value::Null);
+    out.insert("conclusion".to_string(), conclusion);
+
+    if let Some(updated_at) = obj
+        .get("updatedAt")
+        .and_then(Value::as_i64)
+        .or_else(|| obj.get("updatedAtMs").and_then(Value::as_i64))
+    {
+        out.insert("updatedAt".to_string(), Value::from(updated_at));
+    }
+
+    if let Some(url) = obj
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            obj.get("htmlUrl")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+    {
+        out.insert("url".to_string(), Value::String(url.to_string()));
+    }
+
+    let repo_lower = obj
+        .get("repository")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| default_repository_lower.to_string());
+    out.insert("repository".to_string(), Value::String(repo_lower));
+
+    let head_repo = obj
+        .get("headRepository")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| Value::String(s.to_ascii_lowercase()))
+        .unwrap_or(Value::Null);
+    out.insert("headRepository".to_string(), head_repo);
+
+    if !matches!(obj.get("prNumbers"), Some(Value::Array(_))) {
+        out.insert("prNumbers".to_string(), Value::Array(Vec::new()));
+    }
+
+    Some(Value::Object(out))
+}
+
 struct ManagedRunEntry {
     gen_id: u64,
     cancel_tx: watch::Sender<bool>,
@@ -691,6 +841,8 @@ impl RuntimeAutomationHostOps {
 
             out.push(json!({
                 "url": link.url,
+                "status": link.status,
+                "observation": cp_obj.cloned().map(Value::Object),
                 "linkStatus": link.status,
                 "repository": repository,
                 "prNumber": pr_number,
@@ -898,16 +1050,22 @@ impl RuntimeAutomationHostOps {
                     evidence: Vec::new(),
                 });
             }
-            let runs: Vec<Value> = match wf_obj.get("runs") {
-                Some(Value::Array(arr)) => arr.clone(),
+            let repository_lower = repository.to_ascii_lowercase();
+            let run_default_repository = wf_obj
+                .get("repository")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| repository_lower.clone());
+            let pr_branch = pr_obj
+                .get("branch")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let raw_runs: Vec<(Option<u64>, &Value)> = match wf_obj.get("runs") {
+                Some(Value::Array(arr)) => arr.iter().map(|item| (None, item)).collect(),
                 Some(Value::Object(map)) => map
-                    .values()
-                    .filter(|item| {
-                        item.get("headSha")
-                            .and_then(Value::as_str)
-                            .is_none_or(|s| s == head_sha)
-                    })
-                    .cloned()
+                    .iter()
+                    .map(|(key, item)| (key.parse::<u64>().ok(), item))
                     .collect(),
                 _ => {
                     return Ok(AutomationReadObservation {
@@ -920,6 +1078,27 @@ impl RuntimeAutomationHostOps {
                     });
                 }
             };
+            let mut runs: Vec<Value> = raw_runs
+                .into_iter()
+                .filter(|(_, item)| {
+                    workflow_run_matches_pr(item, head_sha, &repository_lower, pr_number, pr_branch)
+                })
+                .filter_map(|(fallback_id, item)| {
+                    project_workflow_run(item, fallback_id, &run_default_repository, head_sha)
+                })
+                .collect();
+            runs.sort_by_key(|run| {
+                (
+                    run.get("runId")
+                        .or_else(|| run.get("id"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(u64::MAX),
+                    run.get("attempt")
+                        .or_else(|| run.get("runAttempt"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                )
+            });
             if runs.is_empty() {
                 return Ok(AutomationReadObservation {
                     value: json!({
@@ -946,7 +1125,7 @@ impl RuntimeAutomationHostOps {
             pull_requests.push(json!({
                 "url": link.url,
                 "prUrl": link.url,
-                "repository": repository,
+                "repository": repository_lower,
                 "prNumber": pr_number,
                 "headSha": head_sha,
                 "runs": runs,
@@ -2053,5 +2232,688 @@ mod tests {
             Some(true)
         );
         runtime.shutdown().await;
+    }
+
+    #[test]
+    fn read_pull_requests_exposes_stable_status_and_observation_fields() {
+        use lody_ports::{MachineId, UserId};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let auto_store = Arc::new(lody_sqlite::SqliteAutomationStore::new(
+            lody_sqlite::SqliteDataLayout::new(tmp.path().join("auto")),
+        ));
+        let deps = Arc::new(DaemonDependencies {
+            automation_store: Arc::clone(&auto_store) as Arc<dyn lody_ports::AutomationStorePort>,
+            ..crate::test_support::noop_deps(MachineId("m-auto".to_string()))
+        });
+        let ws = WorkspaceId("ws-auto".to_string());
+        let sid = SessionId("s-auto".to_string());
+        let scope = AutomationWorkspaceScope {
+            machine_id: deps.machine_id.clone(),
+            workspace_id: ws.clone(),
+        };
+        let url = "https://github.com/acme/private-repo/pull/42";
+        let cp_id = pull_request_checkpoint_id(&sid.0, url);
+        deps.automation_store
+            .write_source_checkpoint(
+                &scope,
+                &cp_id,
+                &json!({
+                    "revision": "rev-1",
+                    "observedAt": 1_700_000_020_000i64,
+                    "data": {
+                        "repository": "acme/private-repo",
+                        "prNumber": 42,
+                        "state": "open",
+                        "status": "open",
+                        "checks": "failed",
+                        "headSha": "sha_42",
+                    }
+                }),
+            )
+            .expect("write pr checkpoint");
+        let meta = SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            root_session_id: sid.clone(),
+            owner_user_id: UserId("u-1".to_string()),
+            owner_machine_id: deps.machine_id.clone(),
+            deleted: false,
+            local_project_id: None,
+            base_branch: None,
+            title: None,
+            status: lody_ports::SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: None,
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: vec![lody_ports::SessionPullRequestLink {
+                url: url.to_string(),
+                status: "open".to_string(),
+            }],
+        };
+        let ops = RuntimeAutomationHostOps {
+            deps,
+            scope,
+            session_id: sid,
+            now_ms: 1_700_000_025_000,
+            workdir: None,
+            command_env: BTreeMap::new(),
+            session_meta: Some(meta),
+            session_read_json: json!({}),
+            session_group_json: json!({}),
+        };
+        let obs = ops
+            .read_resource("github.pullRequests", &json!({}))
+            .expect("read github.pullRequests");
+        let items = obs.value.as_array().expect("array");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["url"], url);
+        assert_eq!(items[0]["status"], "open");
+        assert_eq!(items[0]["observation"]["checks"], "failed");
+        assert_eq!(items[0]["observation"]["headSha"], "sha_42");
+        assert_eq!(items[0]["observedAt"], 1_700_000_020_000i64);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_workflow_runs_projects_github_md_fields_and_preserves_legacy_from_real_github_response()
+     {
+        use crate::github_poller::HttpGithubPollerClient;
+        use crate::pr_poller_runner::build_github_pr_checkpoint;
+        use lody_ports::{
+            GithubPollerClientPort as _, GithubPullRequestSnapshot, MachineId, UserId, VirtualClock,
+        };
+
+        const HEAD_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const PR_URL: &str = "https://github.com/LodyAI/Lody/pull/4499";
+        const NOW_MS: i64 = 1_797_342_700_000;
+
+        let github_runs_response = json!({
+            "total_count": 5,
+            "workflow_runs": [
+                {
+                    "id": 10002,
+                    "name": "Lint",
+                    "run_attempt": 1,
+                    "workflow_id": 88,
+                    "head_sha": HEAD_SHA,
+                    "head_branch": "feat/ci-parity",
+                    "status": "in_progress",
+                    "conclusion": null,
+                    "updated_at": "2026-12-15T13:50:30Z",
+                    "html_url": "https://github.com/LodyAI/Lody/actions/runs/10002",
+                    "repository": { "full_name": "LodyAI/Lody" },
+                    "head_repository": { "full_name": "LodyAI/Lody" },
+                    "pull_requests": []
+                },
+                {
+                    "id": 9001,
+                    "name": "CI",
+                    "run_attempt": 2,
+                    "workflow_id": 42,
+                    "head_sha": HEAD_SHA,
+                    "head_branch": "feat/ci-parity",
+                    "status": "completed",
+                    "conclusion": "failure",
+                    "updated_at": "2026-12-15T13:49:00Z",
+                    "html_url": "https://github.com/LodyAI/Lody/actions/runs/9001",
+                    "repository": { "full_name": "LodyAI/Lody" },
+                    "head_repository": { "full_name": "LodyAI/Lody" },
+                    "pull_requests": [{ "number": 4499 }]
+                },
+                {
+                    "id": 9500,
+                    "name": "Release Check",
+                    "run_attempt": 1,
+                    "workflow_id": 99,
+                    "head_sha": HEAD_SHA,
+                    "head_branch": null,
+                    "status": "completed",
+                    "conclusion": "cancelled",
+                    "updated_at": "2026-12-15T13:49:30Z",
+                    "html_url": "https://github.com/LodyAI/Lody/actions/runs/9500",
+                    "repository": { "full_name": "LodyAI/Lody" },
+                    "head_repository": { "full_name": "LodyAI/Lody" },
+                    "pull_requests": [{ "number": 4499 }]
+                },
+                {
+                    "id": 9600,
+                    "name": "Fork CI",
+                    "run_attempt": 1,
+                    "workflow_id": 101,
+                    "head_sha": HEAD_SHA,
+                    "head_branch": "feat/ci-parity",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "updated_at": "2026-12-15T13:48:00Z",
+                    "html_url": "https://github.com/LodyAI/Lody/actions/runs/9600",
+                    "repository": { "full_name": "LodyAI/Lody" },
+                    "head_repository": { "full_name": "ForkUser/Lody" },
+                    "pull_requests": []
+                },
+                {
+                    "id": 9700,
+                    "name": "Other Branch CI",
+                    "run_attempt": 1,
+                    "workflow_id": 102,
+                    "head_sha": HEAD_SHA,
+                    "head_branch": "other-branch",
+                    "status": "completed",
+                    "conclusion": "success",
+                    "updated_at": "2026-12-15T13:48:30Z",
+                    "html_url": "https://github.com/LodyAI/Lody/actions/runs/9700",
+                    "repository": { "full_name": "LodyAI/Lody" },
+                    "head_repository": { "full_name": "LodyAI/Lody" },
+                    "pull_requests": []
+                }
+            ]
+        });
+
+        let payload = Arc::new(github_runs_response);
+        let app = axum::Router::new().route(
+            "/repos/{owner}/{repo}/actions/runs",
+            axum::routing::get({
+                let payload = Arc::clone(&payload);
+                move || {
+                    let payload = Arc::clone(&payload);
+                    async move { axum::Json((*payload).clone()) }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock github");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let wf_snap = tokio::task::spawn_blocking(move || {
+            HttpGithubPollerClient::new(format!("http://{addr}"))
+                .with_clock(Arc::new(VirtualClock::new((NOW_MS - 1_000) as u64)))
+                .fetch_workflow_runs("LodyAI/Lody", HEAD_SHA, None)
+        })
+        .await
+        .expect("join")
+        .expect("fetch_workflow_runs");
+        server.abort();
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let auto_store = Arc::new(lody_sqlite::SqliteAutomationStore::new(
+            lody_sqlite::SqliteDataLayout::new(tmp.path().join("auto")),
+        ));
+        let deps = Arc::new(DaemonDependencies {
+            automation_store: Arc::clone(&auto_store) as Arc<dyn lody_ports::AutomationStorePort>,
+            ..crate::test_support::noop_deps(MachineId("m-wf-next".to_string()))
+        });
+        let ws = WorkspaceId("ws-wf-next".to_string());
+        let sid = SessionId("s-wf-next".to_string());
+        let scope = AutomationWorkspaceScope {
+            machine_id: deps.machine_id.clone(),
+            workspace_id: ws.clone(),
+        };
+
+        let pr_cp = build_github_pr_checkpoint(
+            &GithubPullRequestSnapshot {
+                url: PR_URL.to_string(),
+                repository: "LodyAI/Lody".to_string(),
+                pr_number: 4499,
+                state: "open".to_string(),
+                draft: false,
+                merged: false,
+                head_sha: HEAD_SHA.to_string(),
+                branch: Some("feat/ci-parity".to_string()),
+                head_repository: Some("LodyAI/Lody".to_string()),
+                updated_at_ms: 1_797_342_500_000,
+                ..Default::default()
+            },
+            NOW_MS - 2_000,
+        );
+        deps.automation_store
+            .write_source_checkpoint(&scope, &pull_request_checkpoint_id(&sid.0, PR_URL), &pr_cp)
+            .expect("write pr checkpoint");
+
+        let wf_cp_id = workflow_checkpoint_id(&sid.0, &wf_snap.repository, &wf_snap.head_sha);
+        let wf_cp = json!({
+            "revision": wf_snap.revision,
+            "observedAt": wf_snap.observed_at_ms,
+            "data": {
+                "repository": wf_snap.repository,
+                "headSha": wf_snap.head_sha,
+                "gap": wf_snap.gap,
+                "runs": wf_snap.runs,
+            }
+        });
+        deps.automation_store
+            .write_source_checkpoint(&scope, &wf_cp_id, &wf_cp)
+            .expect("write wf checkpoint");
+
+        let ops = RuntimeAutomationHostOps {
+            deps: Arc::clone(&deps),
+            scope: scope.clone(),
+            session_id: sid.clone(),
+            now_ms: NOW_MS,
+            workdir: None,
+            command_env: BTreeMap::new(),
+            session_meta: Some(SessionMetaSnapshot {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                root_session_id: sid.clone(),
+                owner_user_id: UserId("u-1".to_string()),
+                owner_machine_id: deps.machine_id.clone(),
+                deleted: false,
+                local_project_id: None,
+                base_branch: None,
+                title: None,
+                status: lody_ports::SessionRunStatus::Idle,
+                queue_paused: false,
+                queued_count: 0,
+                agent_config_id: None,
+                agent_config_fingerprint: None,
+                latest_user_msg_id: None,
+                last_handled_user_msg_id: None,
+                linked_pull_requests: vec![lody_ports::SessionPullRequestLink {
+                    url: PR_URL.to_string(),
+                    status: "open".to_string(),
+                }],
+            }),
+            session_read_json: json!({}),
+            session_group_json: json!({}),
+        };
+
+        let obs = ops
+            .read_resource("github.workflowRuns", &json!({}))
+            .expect("read github.workflowRuns");
+        assert_eq!(obs.value["status"], "observed");
+        assert_eq!(obs.observed_at, NOW_MS - 2_000);
+        assert_eq!(obs.evidence.len(), 1);
+        assert_eq!(obs.evidence[0].revision, wf_snap.revision);
+
+        let prs = obs.value["pullRequests"].as_array().expect("pullRequests");
+        assert_eq!(prs.len(), 1);
+        assert_eq!(prs[0]["prUrl"], PR_URL);
+        assert_eq!(prs[0]["url"], PR_URL);
+        assert_eq!(prs[0]["headSha"], HEAD_SHA);
+        assert_eq!(prs[0]["repository"], "lodyai/lody");
+        assert_eq!(prs[0]["prNumber"], 4499);
+
+        let runs = prs[0]["runs"].as_array().expect("runs");
+        let run_ids: Vec<Option<u64>> = runs
+            .iter()
+            .map(|r| r.get("runId").and_then(Value::as_u64))
+            .collect();
+        assert_eq!(
+            run_ids,
+            vec![Some(9001), Some(9500), Some(10002)],
+            "must exclude fork/other-branch runs and sort numerically by runId: {runs:?}"
+        );
+
+        // Run 9001: completed failure with PR number + attempt 2 + preserved legacy fields
+        assert_eq!(runs[0]["runId"], 9001);
+        assert_eq!(runs[0]["id"], 9001);
+        assert_eq!(runs[0]["name"], "CI");
+        assert_eq!(runs[0]["attempt"], 2);
+        assert_eq!(runs[0]["runAttempt"], 2);
+        assert_eq!(runs[0]["headSha"], HEAD_SHA);
+        assert_eq!(runs[0]["branch"], "feat/ci-parity");
+        assert_eq!(runs[0]["status"], "completed");
+        assert_eq!(runs[0]["conclusion"], "failure");
+        assert_eq!(runs[0]["updatedAt"], 1_797_342_540_000i64);
+        assert_eq!(runs[0]["updatedAtMs"], 1_797_342_540_000i64);
+        assert_eq!(
+            runs[0]["url"],
+            "https://github.com/LodyAI/Lody/actions/runs/9001"
+        );
+        assert_eq!(
+            runs[0]["htmlUrl"],
+            "https://github.com/LodyAI/Lody/actions/runs/9001"
+        );
+        assert_eq!(runs[0]["repository"], "lodyai/lody");
+        assert_eq!(runs[0]["headRepository"], "lodyai/lody");
+        assert_eq!(runs[0]["prNumbers"], json!([4499]));
+        assert!(
+            runs[0].get("workflowId").is_none(),
+            "must not fabricate workflowId when absent from Next checkpoint storage: {}",
+            runs[0]
+        );
+
+        // Run 9500: branch is null, prNumbers includes 4499
+        assert_eq!(runs[1]["runId"], 9500);
+        assert_eq!(runs[1]["attempt"], 1);
+        assert_eq!(runs[1]["branch"], Value::Null);
+        assert_eq!(runs[1]["status"], "completed");
+        assert_eq!(runs[1]["conclusion"], "cancelled");
+        assert_eq!(runs[1]["updatedAt"], 1_797_342_570_000i64);
+        assert_eq!(
+            runs[1]["url"],
+            "https://github.com/LodyAI/Lody/actions/runs/9500"
+        );
+        assert_eq!(runs[1]["repository"], "lodyai/lody");
+        assert_eq!(runs[1]["headRepository"], "lodyai/lody");
+        assert_eq!(runs[1]["prNumbers"], json!([4499]));
+        assert!(runs[1].get("workflowId").is_none());
+
+        // Run 10002: in_progress with conclusion: null and empty prNumbers: []
+        assert_eq!(runs[2]["runId"], 10002);
+        assert_eq!(runs[2]["attempt"], 1);
+        assert_eq!(runs[2]["branch"], "feat/ci-parity");
+        assert_eq!(runs[2]["status"], "in_progress");
+        assert_eq!(runs[2]["conclusion"], Value::Null);
+        assert_eq!(runs[2]["updatedAt"], 1_797_342_630_000i64);
+        assert_eq!(
+            runs[2]["url"],
+            "https://github.com/LodyAI/Lody/actions/runs/10002"
+        );
+        assert_eq!(runs[2]["repository"], "lodyai/lody");
+        assert_eq!(runs[2]["headRepository"], "lodyai/lody");
+        assert_eq!(runs[2]["prNumbers"], json!([]));
+        assert!(runs[2].get("workflowId").is_none());
+
+        // Verify stored checkpoint format & revision remain untouched.
+        let stored_wf = deps
+            .automation_store
+            .read_source_checkpoint(&scope, &wf_cp_id)
+            .expect("read stored")
+            .expect("exists");
+        assert_eq!(stored_wf["revision"], wf_snap.revision);
+        assert!(stored_wf["data"]["runs"].is_array());
+        assert!(stored_wf["data"]["runs"][0].get("runId").is_none());
+    }
+
+    #[test]
+    fn read_workflow_runs_aligns_stable_object_and_next_array_forms_without_fabricating_missing_fields()
+     {
+        use lody_ports::{MachineId, UserId};
+
+        const HEAD_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const PR_URL: &str = "https://github.com/LodyAI/Lody/pull/4499";
+        const NOW_MS: i64 = 1_797_342_700_000;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let auto_store = Arc::new(lody_sqlite::SqliteAutomationStore::new(
+            lody_sqlite::SqliteDataLayout::new(tmp.path().join("auto")),
+        ));
+        let deps = Arc::new(DaemonDependencies {
+            automation_store: Arc::clone(&auto_store) as Arc<dyn lody_ports::AutomationStorePort>,
+            ..crate::test_support::noop_deps(MachineId("m-wf-parity".to_string()))
+        });
+        let ws = WorkspaceId("ws-wf-parity".to_string());
+        let scope = AutomationWorkspaceScope {
+            machine_id: deps.machine_id.clone(),
+            workspace_id: ws.clone(),
+        };
+
+        let make_ops = |sid: &SessionId| RuntimeAutomationHostOps {
+            deps: Arc::clone(&deps),
+            scope: scope.clone(),
+            session_id: sid.clone(),
+            now_ms: NOW_MS,
+            workdir: None,
+            command_env: BTreeMap::new(),
+            session_meta: Some(SessionMetaSnapshot {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                root_session_id: sid.clone(),
+                owner_user_id: UserId("u-1".to_string()),
+                owner_machine_id: deps.machine_id.clone(),
+                deleted: false,
+                local_project_id: None,
+                base_branch: None,
+                title: None,
+                status: lody_ports::SessionRunStatus::Idle,
+                queue_paused: false,
+                queued_count: 0,
+                agent_config_id: None,
+                agent_config_fingerprint: None,
+                latest_user_msg_id: None,
+                last_handled_user_msg_id: None,
+                linked_pull_requests: vec![lody_ports::SessionPullRequestLink {
+                    url: PR_URL.to_string(),
+                    status: "open".to_string(),
+                }],
+            }),
+            session_read_json: json!({}),
+            session_group_json: json!({}),
+        };
+
+        // Session A: Stable object-map checkpoint (matching observeWorkflows() in sources/workflows.ts)
+        let sid_stable = SessionId("s-stable-obj".to_string());
+        deps.automation_store
+            .write_source_checkpoint(
+                &scope,
+                &pull_request_checkpoint_id(&sid_stable.0, PR_URL),
+                &json!({
+                    "revision": "rev-pr-stable",
+                    "observedAt": NOW_MS - 2_000,
+                    "data": {
+                        "provider": "github",
+                        "status": "open",
+                        "repoFullName": "LodyAI/Lody",
+                        "prUrl": PR_URL,
+                        "prNumber": 4499,
+                        "headSha": HEAD_SHA,
+                        "branch": "feat/ci-parity",
+                        "headRepository": "LodyAI/Lody"
+                    }
+                }),
+            )
+            .expect("write stable pr cp");
+        let stable_run = |id: u64,
+                          attempt: u64,
+                          wf_id: u64,
+                          sha: &str,
+                          branch: Option<&str>,
+                          status: &str,
+                          conclusion: Option<&str>,
+                          updated_at: i64,
+                          repo: &str,
+                          head_repo: Option<&str>,
+                          prs: &[u64]| {
+            json!({
+                "runId": id, "attempt": attempt, "workflowId": wf_id, "headSha": sha,
+                "branch": branch, "status": status, "conclusion": conclusion,
+                "updatedAt": updated_at,
+                "url": format!("https://github.com/LodyAI/Lody/actions/runs/{id}"),
+                "repository": repo, "headRepository": head_repo, "prNumbers": prs,
+            })
+        };
+        deps.automation_store
+            .write_source_checkpoint(
+                &scope,
+                &workflow_checkpoint_id(&sid_stable.0, "lodyai/lody", HEAD_SHA),
+                &json!({
+                    "revision": "rev-wf-stable",
+                    "observedAt": NOW_MS - 1_000,
+                    "data": {
+                        "repository": "LodyAI/Lody",
+                        "gap": false,
+                        "runs": {
+                            "10002": stable_run(10002, 1, 88, HEAD_SHA, Some("feat/ci-parity"), "in_progress", None, 1_797_342_630_000, "LodyAI/Lody", Some("LodyAI/Lody"), &[]),
+                            "9001": stable_run(9001, 2, 42, HEAD_SHA, Some("feat/ci-parity"), "completed", Some("failure"), 1_797_342_540_000, "LodyAI/Lody", Some("LodyAI/Lody"), &[4499]),
+                            "9500": stable_run(9500, 1, 99, HEAD_SHA, None, "completed", Some("cancelled"), 1_797_342_570_000, "LodyAI/Lody", Some("LodyAI/Lody"), &[4499]),
+                            "9600": stable_run(9600, 1, 101, HEAD_SHA, Some("feat/ci-parity"), "completed", Some("success"), 1_797_342_480_000, "lodyai/lody", Some("forkuser/lody"), &[]),
+                            "9700": stable_run(9700, 1, 102, HEAD_SHA, Some("other-branch"), "completed", Some("success"), 1_797_342_510_000, "lodyai/lody", Some("lodyai/lody"), &[]),
+                            "9800": stable_run(9800, 1, 103, HEAD_SHA, Some("feat/ci-parity"), "completed", Some("success"), 1_797_342_520_000, "lodyai/lody", None, &[]),
+                            "9900": stable_run(9900, 1, 104, "cccccccccccccccccccccccccccccccccccccccc", Some("feat/ci-parity"), "completed", Some("success"), 1_797_342_530_000, "lodyai/lody", Some("lodyai/lody"), &[4499]),
+                        }
+                    }
+                }),
+            )
+            .expect("write stable wf cp");
+
+        // Session B: Next array checkpoint for the same runs
+        let sid_next = SessionId("s-next-arr".to_string());
+        deps.automation_store
+            .write_source_checkpoint(
+                &scope,
+                &pull_request_checkpoint_id(&sid_next.0, PR_URL),
+                &json!({
+                    "revision": "rev-pr-next",
+                    "observedAt": NOW_MS - 2_000,
+                    "data": {
+                        "url": PR_URL,
+                        "repository": "LodyAI/Lody",
+                        "prNumber": 4499,
+                        "state": "open",
+                        "merged": false,
+                        "headSha": HEAD_SHA,
+                        "branch": "feat/ci-parity",
+                        "headRepository": "LodyAI/Lody"
+                    }
+                }),
+            )
+            .expect("write next pr cp");
+        deps.automation_store
+            .write_source_checkpoint(
+                &scope,
+                &workflow_checkpoint_id(&sid_next.0, "LodyAI/Lody", HEAD_SHA),
+                &json!({
+                    "revision": "rev-wf-next",
+                    "observedAt": NOW_MS - 1_000,
+                    "data": {
+                        "repository": "LodyAI/Lody",
+                        "headSha": HEAD_SHA,
+                        "gap": null,
+                        "runs": [
+                            {
+                                "id": 9001,
+                                "name": "CI",
+                                "status": "completed",
+                                "conclusion": "failure",
+                                "headSha": HEAD_SHA,
+                                "htmlUrl": "https://github.com/LodyAI/Lody/actions/runs/9001",
+                                "runAttempt": 2,
+                                "updatedAtMs": 1_797_342_540_000i64,
+                                "headRepository": "LodyAI/Lody",
+                                "branch": "feat/ci-parity",
+                                "prNumbers": [4499]
+                            },
+                            {
+                                "id": 9500,
+                                "name": "Release Check",
+                                "status": "completed",
+                                "conclusion": "cancelled",
+                                "headSha": HEAD_SHA,
+                                "htmlUrl": "https://github.com/LodyAI/Lody/actions/runs/9500",
+                                "runAttempt": 1,
+                                "updatedAtMs": 1_797_342_570_000i64,
+                                "headRepository": "LodyAI/Lody",
+                                "prNumbers": [4499]
+                            },
+                            {
+                                "id": 10002,
+                                "name": "Lint",
+                                "status": "in_progress",
+                                "headSha": HEAD_SHA,
+                                "htmlUrl": "https://github.com/LodyAI/Lody/actions/runs/10002",
+                                "runAttempt": 1,
+                                "updatedAtMs": 1_797_342_630_000i64,
+                                "headRepository": "LodyAI/Lody",
+                                "branch": "feat/ci-parity"
+                            }
+                        ]
+                    }
+                }),
+            )
+            .expect("write next wf cp");
+
+        let obs_stable = make_ops(&sid_stable)
+            .read_resource("github.workflowRuns", &json!({}))
+            .expect("read stable");
+        let obs_next = make_ops(&sid_next)
+            .read_resource("github.workflowRuns", &json!({}))
+            .expect("read next");
+
+        let runs_stable = obs_stable.value["pullRequests"][0]["runs"]
+            .as_array()
+            .expect("stable runs");
+        let runs_next = obs_next.value["pullRequests"][0]["runs"]
+            .as_array()
+            .expect("next runs");
+        assert_eq!(runs_stable.len(), 3);
+        assert_eq!(runs_next.len(), 3);
+
+        // Stable object form preserves workflowId when stored.
+        assert_eq!(runs_stable[0]["workflowId"], 42);
+        assert_eq!(runs_stable[1]["workflowId"], 99);
+        assert_eq!(runs_stable[2]["workflowId"], 88);
+
+        // All 11 documented fields stored by both forms match identically in value, type, and order.
+        const SHARED_DOC_FIELDS: [&str; 11] = [
+            "runId",
+            "attempt",
+            "headSha",
+            "branch",
+            "status",
+            "conclusion",
+            "updatedAt",
+            "url",
+            "repository",
+            "headRepository",
+            "prNumbers",
+        ];
+        for (idx, (rs, rn)) in runs_stable.iter().zip(runs_next.iter()).enumerate() {
+            for field in SHARED_DOC_FIELDS {
+                assert_eq!(
+                    rs.get(field),
+                    rn.get(field),
+                    "field '{field}' mismatch at run index {idx}: stable={rs} next={rn}"
+                );
+            }
+        }
+
+        // Session C: Sparse object entry must not fabricate missing attempt/workflowId/url/updatedAt.
+        let sid_sparse = SessionId("s-sparse".to_string());
+        deps.automation_store
+            .write_source_checkpoint(
+                &scope,
+                &pull_request_checkpoint_id(&sid_sparse.0, PR_URL),
+                &json!({
+                    "revision": "rev-pr-sparse",
+                    "observedAt": NOW_MS - 2_000,
+                    "data": {
+                        "repoFullName": "LodyAI/Lody",
+                        "status": "open",
+                        "headSha": HEAD_SHA,
+                        "headRepository": "LodyAI/Lody"
+                    }
+                }),
+            )
+            .expect("write sparse pr cp");
+        deps.automation_store
+            .write_source_checkpoint(
+                &scope,
+                &workflow_checkpoint_id(&sid_sparse.0, "lodyai/lody", HEAD_SHA),
+                &json!({
+                    "revision": "rev-wf-sparse",
+                    "observedAt": NOW_MS - 1_000,
+                    "data": {
+                        "repository": "LodyAI/Lody",
+                        "gap": false,
+                        "runs": {
+                            "7777": {
+                                "status": "completed",
+                                "conclusion": "success",
+                                "headSha": HEAD_SHA
+                            }
+                        }
+                    }
+                }),
+            )
+            .expect("write sparse wf cp");
+        let obs_sparse = make_ops(&sid_sparse)
+            .read_resource("github.workflowRuns", &json!({}))
+            .expect("read sparse");
+        let sparse_run = &obs_sparse.value["pullRequests"][0]["runs"][0];
+        assert_eq!(sparse_run["runId"], 7777);
+        assert_eq!(sparse_run["repository"], "lodyai/lody");
+        assert_eq!(sparse_run["branch"], Value::Null);
+        assert_eq!(sparse_run["headRepository"], Value::Null);
+        assert_eq!(sparse_run["prNumbers"], json!([]));
+        assert!(sparse_run.get("attempt").is_none());
+        assert!(sparse_run.get("workflowId").is_none());
+        assert!(sparse_run.get("url").is_none());
+        assert!(sparse_run.get("updatedAt").is_none());
     }
 }

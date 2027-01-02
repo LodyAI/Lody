@@ -56,6 +56,7 @@ import { LoginDitherVisual } from '@/components/login-dither-visual';
 import { LoginExpandingRow, LoginViewSlot } from '@/components/login-view-slot';
 import { formatPasswordValidationFailure, validateNewPassword } from '@/lib/password-validation';
 import { BootShell } from '@/components/boot-shell';
+import { DesktopManualLoginCallbackForm } from '@/components/desktop-manual-login-callback';
 import { LoadingPlaceholder } from '@/components/loading-placeholder';
 import { useStableSession } from '@/hooks/useStableSession';
 import { useKeyboardAwareScrollIntoView } from '@/hooks/use-keyboard-aware-scroll-into-view';
@@ -1762,6 +1763,7 @@ export function LoginPage({
               'Your browser will return you to Lody Desktop after sign-in.'
             )}
       </p>
+      <DesktopManualLoginCallbackForm />
       {localWorkspacesSupported() ? (
         <Button
           type="button"

@@ -12,8 +12,10 @@ import {
   DesktopLogin,
   attachSelftestAuthCallbackStdin,
   isSelftestAuthCallbackStdinEnabled,
+  parseManualLoginCallbackUrl,
   readDesktopLoginCallback,
-  redactNextCloudLoginState
+  redactNextCloudLoginState,
+  submitManualLoginCallbackUrl
 } from '../../main/services/desktop-login.ts'
 import { createAuthQueryStore } from './auth-query-generation.ts'
 import { acquireAuthSessionStore } from '../../../../../packages/components/src/lib/auth-session-store.ts'
@@ -707,4 +709,76 @@ void test('selftest stdin callback bridge stays unpackaged-cloud-only and comple
   assert.equal(focused, 1)
   assert.equal(lines.join('').includes(validToken), false)
   assert.match(lines.join(''), /Browser sign-in succeeded/)
+})
+
+void test('manual login callback submission accepts double-slash and single-slash URLs and validates PKCE state', async () => {
+  const protocols = ['ai.lody.nightly', 'ai.lody.stable', 'lody']
+  assert.equal(
+    parseManualLoginCallbackUrl('ai.lody.nightly://auth/callback#token=tok1', protocols),
+    'tok1'
+  )
+  assert.equal(
+    parseManualLoginCallbackUrl('ai.lody.nightly:/auth/callback#token=tok2', protocols),
+    'tok2'
+  )
+  assert.equal(
+    parseManualLoginCallbackUrl('  "lody:/auth/callback#token=tok3"  ', protocols),
+    'tok3'
+  )
+  assert.equal(
+    parseManualLoginCallbackUrl('https://evil.test/auth/callback#token=tok4', protocols),
+    null
+  )
+  assert.equal(parseManualLoginCallbackUrl('lody://auth/callback?x=1#token=tok5', protocols), null)
+  assert.equal(parseManualLoginCallbackUrl('lody://auth/callback#token=', protocols), null)
+
+  let pendingQuery = null
+  const session = { session: { token: 'manual-sess' }, user: { id: 'u-manual' } }
+  const login = new DesktopLogin({
+    channel: 'nightly',
+    openBrowser: async (query) => {
+      pendingQuery = query
+    },
+    exchange: async () => session,
+    publish: () => {},
+    authenticated: () => {}
+  })
+
+  let focused = 0
+  const submit = (rawUrl) =>
+    submitManualLoginCallbackUrl({
+      rawUrl,
+      protocols,
+      getPhase: () => login.getState().phase,
+      complete: (token) => login.complete(token),
+      focusWindow: () => {
+        focused += 1
+      }
+    })
+
+  assert.deepEqual(await submit('not a url'), { ok: false, error: 'invalid_url' })
+  assert.deepEqual(await submit('ai.lody.nightly://auth/callback#token=tok1'), {
+    ok: false,
+    error: 'not_waiting'
+  })
+
+  await login.start()
+  const wrongStateToken = Buffer.from(
+    JSON.stringify({ identifier: 'id-1', state: 'wrong-state' })
+  ).toString('base64url')
+  assert.deepEqual(await submit(`ai.lody.nightly:/auth/callback#token=${wrongStateToken}`), {
+    ok: false,
+    error: 'state_mismatch'
+  })
+  assert.equal(login.getState().phase, 'waiting')
+
+  const validToken = Buffer.from(
+    JSON.stringify({ identifier: 'id-2', state: pendingQuery.state })
+  ).toString('base64url')
+  assert.deepEqual(await submit(`"ai.lody.nightly:/auth/callback#token=${validToken}"`), {
+    ok: true
+  })
+  assert.equal(login.getState().phase, 'authenticated')
+  assert.equal(login.getState().session, session)
+  assert.equal(focused, 1)
 })

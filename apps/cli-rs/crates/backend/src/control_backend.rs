@@ -21,7 +21,8 @@ use lody_ports::{
     CloudScheduleAlarmDeleteResult, CloudScheduleAlarmUpsertRequest,
     CloudScheduleAlarmUpsertResult, CloudScheduleRequesterCheck, ControlPlanePort, EntitlementPort,
     EntitlementStatus, IceServerConfig, IrohRelaySet, MachineAccessCheck, MachineAccessDecision,
-    MachineId, PlatformCapability, PortError, PortErrorKind, PortResult, PullRequestAssociation,
+    MachineId, ManagedGithubToken, ManagedGithubTokenErrorCode, ManagedGithubTokenOutcome,
+    PlatformCapability, PortError, PortErrorKind, PortResult, PullRequestAssociation,
     ScmProviderKind, ScmProviderPort, ScmRepoCredential, SessionId, SessionUsageReport,
     StreamsSyncToken, UsageReportingPort, UserId, WorkspaceId,
 };
@@ -94,7 +95,11 @@ struct ConvexGitHubOperationTokenReply {
     #[serde(default)]
     token: Option<String>,
     #[serde(default)]
+    expires_at: Option<Value>,
+    #[serde(default)]
     token_source: Option<String>,
+    #[serde(default)]
+    rate_limit_scope: Option<String>,
     #[serde(default)]
     error_code: Option<String>,
     #[serde(default)]
@@ -218,6 +223,7 @@ pub struct ConvexControlBackend {
     default_machine_name: String,
     os: String,
     cli_version: String,
+    credential_change_hook: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 fn build_cloud_env_server_profile(session: &CloudSessionConfig) -> PortResult<ServerProfile> {
@@ -271,6 +277,7 @@ impl ConvexControlBackend {
             default_machine_name: "lody-host".to_string(),
             os: std::env::consts::OS.to_string(),
             cli_version: env!("CARGO_PKG_VERSION").to_string(),
+            credential_change_hook: RwLock::new(None),
         })
     }
 
@@ -319,6 +326,7 @@ impl ConvexControlBackend {
             default_machine_name,
             os: std::env::consts::OS.to_string(),
             cli_version: env!("CARGO_PKG_VERSION").to_string(),
+            credential_change_hook: RwLock::new(None),
         })
     }
 
@@ -440,6 +448,12 @@ impl ConvexControlBackend {
         Arc::clone(&self.convex)
     }
 
+    /// Registers a hook invoked whenever live CLI credentials are cleared (sign-out)
+    /// or switch to a different account, so in-memory caches purge immediately.
+    pub fn set_credential_change_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.credential_change_hook.write() = hook;
+    }
+
     /// Replaces the live CLI credentials used by control-plane calls, or clears them
     /// when `creds` is `None` (sign-out, account switch, or daemon disable).
     pub fn set_cli_credentials(&self, creds: Option<CloudCredentials>) -> PortResult<()> {
@@ -457,8 +471,9 @@ impl ConvexControlBackend {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
+        let identity_changed = next_user.is_none() || prev_user != next_user;
         if let Some(provider) = &self.auth_provider
-            && (next_user.is_none() || prev_user != next_user)
+            && identity_changed
         {
             provider.clear_cache();
         }
@@ -470,6 +485,9 @@ impl ConvexControlBackend {
         });
         let next_client = Arc::new(ConvexAsyncClient::new(next_cfg)?);
         *self.convex.write() = next_client;
+        if identity_changed && let Some(hook) = self.credential_change_hook.read().clone() {
+            hook();
+        }
         Ok(())
     }
 
@@ -878,6 +896,13 @@ impl AuthAndAccessPort for ConvexControlBackend {
     }
 
     fn cached_user_id(&self) -> Option<UserId> {
+        if self
+            .auth_revoked
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            return None;
+        }
         let stored_user_id = self
             .current_convex()
             .config()
@@ -1289,6 +1314,111 @@ impl ScmControlPort for ConvexControlBackend {
             _ => PortError::new(PortErrorKind::Unavailable, message),
         };
         Err(err)
+    }
+
+    async fn issue_managed_github_poll_token(
+        &self,
+        workspace_id: &WorkspaceId,
+        repo_full_name: &str,
+        requester: &UserId,
+        machine_id: &MachineId,
+        invalidated_personal_token: Option<&str>,
+    ) -> PortResult<ManagedGithubTokenOutcome> {
+        if !self.profile.supports(PlatformCapability::ScmIntegration) {
+            return Err(PortError::capability_unavailable("scm_integration"));
+        }
+        let Some(token) = self.optional_token() else {
+            return Ok(ManagedGithubTokenOutcome::Rejected {
+                code: ManagedGithubTokenErrorCode::Unauthorized,
+                message: "missing backend auth token".to_string(),
+            });
+        };
+        let mut args = json!({
+            "workspaceId": workspace_id.0,
+            "repoFullName": repo_full_name,
+            "cliToken": token,
+            "operation": "write",
+            "requesterUserId": requester.0,
+            "machineId": machine_id.0,
+        });
+        if let Some(inv) = invalidated_personal_token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(obj) = args.as_object_mut()
+        {
+            obj.insert(
+                "invalidatedPersonalToken".to_string(),
+                Value::String(inv.to_string()),
+            );
+        }
+        let val = tokio::time::timeout(
+            Duration::from_secs(15),
+            self.current_convex().call_convex(
+                "action",
+                "github:getOperationAccessTokenByRepoNameForCli",
+                args,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            PortError::new(
+                PortErrorKind::Timeout,
+                "getOperationAccessTokenByRepoNameForCli timed out",
+            )
+        })??;
+        let reply: ConvexGitHubOperationTokenReply = serde_json::from_value(val).map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Internal,
+                format!("getOperationAccessTokenByRepoNameForCli decode: {e}"),
+                e,
+            )
+        })?;
+        if reply.success {
+            let repo_token = reply
+                .token
+                .filter(|t| !t.trim().is_empty() && !t.contains(['\r', '\n']))
+                .ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::Internal,
+                        "scm poll token response missing token",
+                    )
+                })?;
+            let expires_at_ms = reply.expires_at.as_ref().and_then(|v| {
+                v.as_u64().or_else(|| {
+                    v.as_str()
+                        .and_then(crate::cloud_auth::parse_rfc3339_epoch_ms)
+                })
+            });
+            let token_source = reply
+                .token_source
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "app".to_string());
+            let rate_limit_scope = reply
+                .rate_limit_scope
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            return Ok(ManagedGithubTokenOutcome::Issued(ManagedGithubToken::new(
+                repo_token,
+                expires_at_ms,
+                token_source,
+                rate_limit_scope,
+            )));
+        }
+        let code = match reply.error_code.as_deref() {
+            Some("unauthorized") => ManagedGithubTokenErrorCode::Unauthorized,
+            Some("not_a_member") => ManagedGithubTokenErrorCode::NotAMember,
+            Some("repo_not_linked") => ManagedGithubTokenErrorCode::RepoNotLinked,
+            Some("repo_not_authorized") => ManagedGithubTokenErrorCode::RepoNotAuthorized,
+            Some("installation_not_found") => ManagedGithubTokenErrorCode::InstallationNotFound,
+            Some("personal_unavailable") => ManagedGithubTokenErrorCode::PersonalUnavailable,
+            Some("token_generation_failed") => ManagedGithubTokenErrorCode::TokenGenerationFailed,
+            _ => ManagedGithubTokenErrorCode::Transient,
+        };
+        let message = reply
+            .error_message
+            .unwrap_or_else(|| "scm token issuance rejected".to_string());
+        Ok(ManagedGithubTokenOutcome::Rejected { code, message })
     }
 
     async fn associate_pull_request(
@@ -2279,6 +2409,27 @@ impl ScmProviderPort for ControlBackendPortAdapter {
             repo_full_name,
             requester,
             machine_id,
+        ))
+    }
+
+    fn issue_managed_github_poll_token(
+        &self,
+        workspace_id: &WorkspaceId,
+        repo_full_name: &str,
+        requester: &UserId,
+        machine_id: &MachineId,
+        invalidated_personal_token: Option<&str>,
+    ) -> PortResult<ManagedGithubTokenOutcome> {
+        let scm = self
+            .control
+            .scm()
+            .ok_or_else(|| PortError::capability_unavailable("scm_integration"))?;
+        Self::run_sync(scm.issue_managed_github_poll_token(
+            workspace_id,
+            repo_full_name,
+            requester,
+            machine_id,
+            invalidated_personal_token,
         ))
     }
 

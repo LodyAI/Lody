@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
 use crate::DaemonRuntime;
+use crate::pr_github_credentials::{
+    ResolvedGithubPollCredential, invalidate_github_poll_credential, resolve_github_poll_credential,
+};
 use lody_app::{PortErrorKind, PortResult, SessionId, StorageLeaseMode, WorkspaceId};
 use lody_kernel::{
     PollTargetCandidate, PrCheckStatus, PrMergeability, PrStatus, RepoCooldownState,
@@ -39,6 +42,9 @@ pub struct PrPollTargetSpec {
     pub scope_key: String,
     pub interval_ms: i64,
     pub token: Option<String>,
+    /// True for local-checkout Project Group members that must skip cloud-managed tokens
+    /// and use ambient host credentials only (parity with TS `nativeCredentials`).
+    pub native_credentials: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -106,6 +112,9 @@ async fn harvest_gh_cli_token() -> Option<String> {
 
 /// Resolves an optional host GitHub token without exposing or logging credentials.
 pub async fn resolve_ambient_github_token(runtime: &DaemonRuntime) -> Option<String> {
+    if let Some(resolver) = runtime.ambient_github_token_override.read().clone() {
+        return resolver();
+    }
     if let Some(tok) = lody_env::github_env_token() {
         return Some(tok);
     }
@@ -179,19 +188,17 @@ pub(crate) fn is_pr_unlinked_in_raw_meta(raw: &serde_json::Map<String, Value>, k
         == Some("u")
 }
 
-async fn append_session_pr_targets(
-    runtime: &DaemonRuntime,
+fn append_session_pr_targets(
     workspace_id: &WorkspaceId,
     sess: MachinePrPollSessionMeta,
     checkpoint_session_ids: Vec<SessionId>,
     is_active_demand: bool,
-    cached_token: &mut Option<Option<String>>,
     targets: &mut Vec<PrPollTargetSpec>,
 ) {
     let scope_key = format!("{}:{}", workspace_id.0, sess.owner_user_id.0);
     let interval_ms = if is_active_demand { 15_000 } else { 60_000 };
     let mut seen_keys = HashSet::new();
-    let mut session_urls = Vec::new();
+    let mut session_urls: Vec<(String, bool)> = Vec::new();
 
     for pr in sess.linked_pull_requests {
         let trimmed = pr.url.trim();
@@ -210,7 +217,10 @@ async fn append_session_pr_targets(
             continue;
         }
         if seen_keys.insert(key) {
-            session_urls.push(pr.url);
+            let native = sess
+                .native_github_repos
+                .contains(&repo.to_ascii_lowercase());
+            session_urls.push((pr.url, native));
         }
     }
 
@@ -220,22 +230,14 @@ async fn append_session_pr_targets(
         };
         let key = canonical_github_pr_key(&repo, num);
         if seen_keys.insert(key) {
-            session_urls.push(canonical_github_pr_url(&repo, num));
+            let native = sess
+                .native_github_repos
+                .contains(&repo.to_ascii_lowercase());
+            session_urls.push((canonical_github_pr_url(&repo, num), native));
         }
     }
 
-    if session_urls.is_empty() {
-        return;
-    }
-    let token = match cached_token {
-        Some(existing) => existing.clone(),
-        None => {
-            let resolved = resolve_ambient_github_token(runtime).await;
-            *cached_token = Some(resolved.clone());
-            resolved
-        }
-    };
-    for pr_url in session_urls {
+    for (pr_url, native_credentials) in session_urls {
         targets.push(PrPollTargetSpec {
             workspace_id: workspace_id.clone(),
             session_id: sess.session_id.clone(),
@@ -243,17 +245,17 @@ async fn append_session_pr_targets(
             pr_url,
             scope_key: scope_key.clone(),
             interval_ms,
-            token: token.clone(),
+            // Credentials resolve lazily per due target (managed first, then ambient fallback).
+            token: None,
+            native_credentials,
         });
     }
 }
 
-async fn append_machine_session_targets(
-    runtime: &DaemonRuntime,
+fn append_machine_session_targets(
     workspace_id: &WorkspaceId,
     mut sessions: Vec<MachinePrPollSessionMeta>,
     active_pr_sessions: &HashSet<SessionId>,
-    cached_token: &mut Option<Option<String>>,
     targets: &mut Vec<PrPollTargetSpec>,
 ) {
     let mut inherited = inherit_parent_pull_requests(&mut sessions);
@@ -278,15 +280,12 @@ async fn append_machine_session_targets(
             .iter()
             .any(|session_id| active_pr_sessions.contains(session_id));
         append_session_pr_targets(
-            runtime,
             workspace_id,
             sess,
             checkpoint_session_ids,
             is_active_demand,
-            cached_token,
             targets,
-        )
-        .await;
+        );
     }
 }
 
@@ -328,7 +327,6 @@ pub async fn collect_workspace_pr_poll_targets(
         .as_ref()
         .map(|r| std::sync::Arc::clone(&r.data_plane));
     let mut targets = Vec::new();
-    let mut cached_token: Option<Option<String>> = None;
 
     if let Some(ref plane) = dp {
         match tokio::task::spawn_blocking({
@@ -341,14 +339,11 @@ pub async fn collect_workspace_pr_poll_targets(
         {
             Ok(Ok(Some(pr_sessions))) => {
                 append_machine_session_targets(
-                    runtime,
                     workspace_id,
                     pr_sessions,
                     &active_pr_sessions,
-                    &mut cached_token,
                     &mut targets,
-                )
-                .await;
+                );
                 return targets;
             }
             Ok(Ok(None)) => {}
@@ -426,18 +421,11 @@ pub async fn collect_workspace_pr_poll_targets(
             discovery_branch: None,
             local_project_id: None,
             discovery_repos: Vec::new(),
+            native_github_repos: std::collections::BTreeSet::new(),
             last_message_at_ms: None,
         });
     }
-    append_machine_session_targets(
-        runtime,
-        workspace_id,
-        sessions,
-        &active_pr_sessions,
-        &mut cached_token,
-        &mut targets,
-    )
-    .await;
+    append_machine_session_targets(workspace_id, sessions, &active_pr_sessions, &mut targets);
 
     targets
 }
@@ -733,6 +721,55 @@ fn reconcile_session_pr_meta(
     )
 }
 
+async fn consume_pr_scope_token(
+    runtime: &DaemonRuntime,
+    scope_key: &str,
+    bucket_cfg: TokenBucketConfig,
+    now_ms: i64,
+) -> PortResult<Option<i64>> {
+    let deps = std::sync::Arc::clone(&runtime.deps);
+    let scope = scope_key.to_string();
+    tokio::task::spawn_blocking(move || -> PortResult<Option<i64>> {
+        let prior_scope = deps
+            .pr_poller_store
+            .read_scope(&scope)?
+            .map(|b| TokenBucketState {
+                tokens: b.tokens,
+                updated_at_ms: b.updated_at_ms,
+                frozen_until_ms: b.frozen_until_ms,
+            });
+        match try_consume_scope_token(prior_scope.as_ref(), bucket_cfg, 1.0, now_ms) {
+            TokenConsumeOutcome::Throttled {
+                next_state,
+                retry_at_ms,
+            } => {
+                deps.pr_poller_store.write_scope(
+                    &scope,
+                    &PrPollerScopeBucket {
+                        tokens: next_state.tokens,
+                        updated_at_ms: next_state.updated_at_ms,
+                        frozen_until_ms: next_state.frozen_until_ms,
+                    },
+                )?;
+                Ok(Some(retry_at_ms))
+            }
+            TokenConsumeOutcome::Granted { next_state } => {
+                deps.pr_poller_store.write_scope(
+                    &scope,
+                    &PrPollerScopeBucket {
+                        tokens: next_state.tokens,
+                        updated_at_ms: next_state.updated_at_ms,
+                        frozen_until_ms: next_state.frozen_until_ms,
+                    },
+                )?;
+                Ok(None)
+            }
+        }
+    })
+    .await
+    .map_err(|e| lody_app::PortError::new(PortErrorKind::Internal, e.to_string()))?
+}
+
 pub async fn poll_github_targets(
     runtime: &DaemonRuntime,
     targets: &[PrPollTargetSpec],
@@ -823,49 +860,25 @@ pub(crate) async fn poll_github_targets_with_association(
         let Some((spec, repo, pr_number, lane)) = parsed_targets.remove(&target_key) else {
             continue;
         };
-        let deps = std::sync::Arc::clone(&runtime.deps);
-        let scope_key = spec.scope_key.clone();
-        let throttled_retry = tokio::task::spawn_blocking(move || -> PortResult<Option<i64>> {
-            let prior_scope =
-                deps.pr_poller_store
-                    .read_scope(&scope_key)?
-                    .map(|b| TokenBucketState {
-                        tokens: b.tokens,
-                        updated_at_ms: b.updated_at_ms,
-                        frozen_until_ms: b.frozen_until_ms,
-                    });
-            match try_consume_scope_token(prior_scope.as_ref(), bucket_cfg, 1.0, now_ms) {
-                TokenConsumeOutcome::Throttled {
-                    next_state,
-                    retry_at_ms,
-                } => {
-                    deps.pr_poller_store.write_scope(
-                        &scope_key,
-                        &PrPollerScopeBucket {
-                            tokens: next_state.tokens,
-                            updated_at_ms: next_state.updated_at_ms,
-                            frozen_until_ms: next_state.frozen_until_ms,
-                        },
-                    )?;
-                    Ok(Some(retry_at_ms))
-                }
-                TokenConsumeOutcome::Granted { next_state } => {
-                    deps.pr_poller_store.write_scope(
-                        &scope_key,
-                        &PrPollerScopeBucket {
-                            tokens: next_state.tokens,
-                            updated_at_ms: next_state.updated_at_ms,
-                            frozen_until_ms: next_state.frozen_until_ms,
-                        },
-                    )?;
-                    Ok(None)
-                }
-            }
-        })
-        .await
-        .map_err(|e| lody_app::PortError::new(PortErrorKind::Internal, e.to_string()))??;
+        let mut active_cred: Option<ResolvedGithubPollCredential> = if spec.token.is_some() {
+            None
+        } else {
+            resolve_github_poll_credential(
+                runtime,
+                &spec.workspace_id,
+                &repo,
+                spec.native_credentials,
+            )
+            .await
+        };
+        let mut effective_scope = active_cred
+            .as_ref()
+            .map(|c| c.credential_scope.clone())
+            .unwrap_or_else(|| spec.scope_key.clone());
 
-        if let Some(retry_at_ms) = throttled_retry {
+        if let Some(retry_at_ms) =
+            consume_pr_scope_token(runtime, &effective_scope, bucket_cfg, now_ms).await?
+        {
             summary.throttled += 1;
             record_next(retry_at_ms);
             continue;
@@ -874,12 +887,52 @@ pub(crate) async fn poll_github_targets_with_association(
         let client = std::sync::Arc::clone(&runtime.deps.github_poller);
         let repo_clone = repo.clone();
         let num = pr_number;
-        let token_clone = spec.token.clone();
-        let pr_res = tokio::task::spawn_blocking(move || {
+        let token_clone = active_cred
+            .as_ref()
+            .map(|c| c.token_str().to_string())
+            .or_else(|| spec.token.clone());
+        let mut pr_res = tokio::task::spawn_blocking(move || {
             client.fetch_pull_request(&repo_clone, num, token_clone.as_deref())
         })
         .await
         .map_err(|e| lody_app::PortError::new(PortErrorKind::Internal, e.to_string()))?;
+
+        // Parity with TS pr-poll-scheduler: on 401/BAD_CREDENTIALS, invalidate the rejected
+        // credential, re-resolve once, check the replacement scope bucket, and retry once.
+        if let Err(ref err) = pr_res
+            && err.kind == "token_invalid"
+            && let Some(failed_cred) = active_cred.take()
+        {
+            invalidate_github_poll_credential(runtime, &spec.workspace_id, &repo, &failed_cred);
+            if let Some(replacement) = resolve_github_poll_credential(
+                runtime,
+                &spec.workspace_id,
+                &repo,
+                spec.native_credentials,
+            )
+            .await
+                && replacement.token_str() != failed_cred.token_str()
+            {
+                let next_scope = replacement.credential_scope.clone();
+                if let Some(retry_at_ms) =
+                    consume_pr_scope_token(runtime, &next_scope, bucket_cfg, now_ms).await?
+                {
+                    summary.throttled += 1;
+                    record_next(retry_at_ms);
+                    continue;
+                }
+                let retry_tok = replacement.token_str().to_string();
+                let client = std::sync::Arc::clone(&runtime.deps.github_poller);
+                let repo_clone = repo.clone();
+                pr_res = tokio::task::spawn_blocking(move || {
+                    client.fetch_pull_request(&repo_clone, num, Some(&retry_tok))
+                })
+                .await
+                .map_err(|e| lody_app::PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                effective_scope = next_scope;
+                active_cred = Some(replacement);
+            }
+        }
 
         let pr_snap = match pr_res {
             Ok(snap) => snap,
@@ -895,7 +948,7 @@ pub(crate) async fn poll_github_targets_with_association(
                 );
                 let deps = std::sync::Arc::clone(&runtime.deps);
                 let lane_c = lane.clone();
-                let scope_key = spec.scope_key.clone();
+                let scope_key = effective_scope.clone();
                 let next_retry_at_ms = tokio::task::spawn_blocking(move || {
                     record_poll_failure_cooldown(&deps, &lane_c, &scope_key, &err, now_ms, true)
                 })
@@ -938,14 +991,27 @@ pub(crate) async fn poll_github_targets_with_association(
             let client = std::sync::Arc::clone(&runtime.deps.github_poller);
             let repo_clone = pr_snap.repository.clone();
             let sha_clone = pr_snap.head_sha.clone();
-            let token_clone = spec.token.clone();
-            Some(
-                tokio::task::spawn_blocking(move || {
-                    client.fetch_workflow_runs(&repo_clone, &sha_clone, token_clone.as_deref())
-                })
-                .await
-                .map_err(|e| lody_app::PortError::new(PortErrorKind::Internal, e.to_string()))?,
-            )
+            let token_clone = active_cred
+                .as_ref()
+                .map(|c| c.token_str().to_string())
+                .or_else(|| spec.token.clone());
+            let res = tokio::task::spawn_blocking(move || {
+                client.fetch_workflow_runs(&repo_clone, &sha_clone, token_clone.as_deref())
+            })
+            .await
+            .map_err(|e| lody_app::PortError::new(PortErrorKind::Internal, e.to_string()))?;
+            if let Err(ref err) = res
+                && err.kind == "token_invalid"
+                && let Some(ref used_cred) = active_cred
+            {
+                invalidate_github_poll_credential(
+                    runtime,
+                    &spec.workspace_id,
+                    &pr_snap.repository,
+                    used_cred,
+                );
+            }
+            Some(res)
         } else {
             None
         };
@@ -956,7 +1022,7 @@ pub(crate) async fn poll_github_targets_with_association(
         let spec_session_id = spec.session_id.clone();
         let spec_pr_url = spec.pr_url.clone();
         let spec_checkpoint_session_ids = spec.checkpoint_session_ids.clone();
-        let spec_scope_key = spec.scope_key.clone();
+        let spec_scope_key = effective_scope;
         let lane_c = lane;
         let actions_lane_c = actions_lane;
         let t_key = target_key;
@@ -1100,7 +1166,10 @@ pub(crate) async fn poll_github_targets_with_association(
                             retry_after_ms = ?err.retry_after_ms,
                             "github workflow runs poll failed"
                         );
-                        if err.kind == "auth" || err.kind == "not_found" {
+                        if err.kind == "auth"
+                            || err.kind == "token_invalid"
+                            || err.kind == "not_found"
+                        {
                             // Actions denial cools only Actions reads so PR lifecycle updates continue.
                             let _actions_retry_at = record_poll_failure_cooldown(
                                 &deps,

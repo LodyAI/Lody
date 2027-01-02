@@ -9,7 +9,7 @@ fn linux_host(arch: &'static str, is_musl: bool) -> HostTarget<'static> {
 }
 
 #[test]
-fn resolves_musl_archives_only_for_claude_code_and_antigravity_on_linux_musl() {
+fn resolves_musl_archives_for_claude_code_and_rejects_antigravity_on_linux_musl() {
     let claude_manifest: MultiPlatformManifest =
         serde_json::from_str(CLAUDE_MANIFEST_JSON).unwrap();
     let agy_manifest: MultiPlatformManifest =
@@ -32,20 +32,6 @@ fn resolves_musl_archives_only_for_claude_code_and_antigravity_on_linux_musl() {
                 .file_name
                 .as_str(),
         ),
-        (
-            "antigravity",
-            "x64",
-            "linux-x64-musl",
-            agy_manifest.artifacts["linux-x64-musl"].file_name.as_str(),
-        ),
-        (
-            "antigravity",
-            "arm64",
-            "linux-arm64-musl",
-            agy_manifest.artifacts["linux-arm64-musl"]
-                .file_name
-                .as_str(),
-        ),
     ] {
         let resolved = resolve_archive_with_host(agent, linux_host(arch, true))
             .expect("known agent")
@@ -53,6 +39,49 @@ fn resolves_musl_archives_only_for_claude_code_and_antigravity_on_linux_musl() {
         assert_eq!(resolved.platform_arch, expected_key);
         assert_eq!(resolved.file_name, expected_file);
     }
+
+    // Antigravity dropped upstream Linux musl artifacts and must report unsupported-platform
+    // instead of falling back to glibc.
+    assert_eq!(
+        agy_manifest.artifacts.keys().cloned().collect::<Vec<_>>(),
+        vec![
+            "darwin-arm64",
+            "linux-arm64",
+            "linux-x64",
+            "win32-arm64",
+            "win32-x64",
+        ]
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let registry = InFlightRegistry::default();
+    for (arch, expected_key) in [("x64", "linux-x64-musl"), ("arm64", "linux-arm64-musl")] {
+        let unsupported = resolve_archive_with_host("antigravity", linux_host(arch, true))
+            .expect("known agent")
+            .expect_err("musl must not fall back to glibc");
+        assert_eq!(unsupported, expected_key);
+
+        let status = query_acp_binary_status_with_host(
+            &registry,
+            temp.path(),
+            "antigravity",
+            linux_host(arch, true),
+        );
+        assert_eq!(status.status, "unsupported-platform");
+        assert_eq!(status.platform_arch.as_deref(), Some(expected_key));
+    }
+
+    // macOS Intel is retired and has no pinned Antigravity archive.
+    let intel_unsupported = resolve_archive_with_host(
+        "antigravity",
+        HostTarget {
+            platform: "darwin",
+            arch: "x64",
+            is_musl: false,
+        },
+    )
+    .expect("known agent")
+    .expect_err("darwin-x64 must be unsupported");
+    assert_eq!(intel_unsupported, "darwin-x64");
 
     // Non-musl Linux keeps glibc archive keys.
     let claude_glibc = resolve_archive_with_host("claude-code", linux_host("x64", false))
@@ -64,14 +93,43 @@ fn resolves_musl_archives_only_for_claude_code_and_antigravity_on_linux_musl() {
         claude_manifest.artifacts["linux-x64"].file_name
     );
 
-    let agy_glibc = resolve_archive_with_host("antigravity", linux_host("arm64", false))
-        .unwrap()
-        .unwrap();
-    assert_eq!(agy_glibc.platform_arch, "linux-arm64");
-    assert_eq!(
-        agy_glibc.file_name,
-        agy_manifest.artifacts["linux-arm64"].file_name
-    );
+    for (host, expected_key) in [
+        (
+            HostTarget {
+                platform: "darwin",
+                arch: "arm64",
+                is_musl: false,
+            },
+            "darwin-arm64",
+        ),
+        (linux_host("x64", false), "linux-x64"),
+        (linux_host("arm64", false), "linux-arm64"),
+        (
+            HostTarget {
+                platform: "win32",
+                arch: "x64",
+                is_musl: false,
+            },
+            "win32-x64",
+        ),
+        (
+            HostTarget {
+                platform: "win32",
+                arch: "arm64",
+                is_musl: false,
+            },
+            "win32-arm64",
+        ),
+    ] {
+        let resolved = resolve_archive_with_host("antigravity", host)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.platform_arch, expected_key);
+        assert_eq!(
+            resolved.file_name,
+            agy_manifest.artifacts[expected_key].file_name
+        );
+    }
 
     // Other runtimes are unaffected by musl host detection.
     for (agent, expected_platform) in [

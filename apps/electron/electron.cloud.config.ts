@@ -25,6 +25,7 @@ import { emojibaseAssetsPlugin } from '../../packages/components/vite-emojibase-
 import { cloudRendererCspHtmlPlugin } from './renderer-csp'
 import { resolveCloudElectronUpdateConfig } from './sparkle-packaging.mjs'
 import { resolveElectronReleaseProfile } from './release-profile.mjs'
+import { NEXT_TEST_CHANNEL } from './next-test-identity.mjs'
 
 const electronDir = __dirname
 const electronWorkspaceDeps = Object.keys(
@@ -113,14 +114,22 @@ export default function cloudConfig({ mode }: { command: string; mode: string })
       `Electron Vite mode selects ${buildMode} but the environment selects ${declaredEnvironment}`
     )
   }
-  const electronUpdateConfig = resolveCloudElectronUpdateConfig({
-    environment: buildMode,
-    releaseChannel: releaseProfile.channel,
-    updateBaseUrl: buildEnv.VITE_ELECTRON_UPDATE_URL,
-    configuredChannel: buildEnv.VITE_ELECTRON_UPDATE_CHANNEL
-  })
-  buildEnv.VITE_ELECTRON_UPDATE_URL = electronUpdateConfig.url
-  buildEnv.VITE_ELECTRON_UPDATE_CHANNEL = electronUpdateConfig.channel
+  const isNextTest = releaseProfile.channel === NEXT_TEST_CHANNEL
+  const electronUpdateConfig = isNextTest
+    ? { disabled: true, url: null, channel: null }
+    : resolveCloudElectronUpdateConfig({
+        environment: buildMode,
+        releaseChannel: releaseProfile.channel,
+        updateBaseUrl: buildEnv.VITE_ELECTRON_UPDATE_URL,
+        configuredChannel: buildEnv.VITE_ELECTRON_UPDATE_CHANNEL
+      })
+  if (isNextTest) {
+    delete buildEnv.VITE_ELECTRON_UPDATE_URL
+    delete buildEnv.VITE_ELECTRON_UPDATE_CHANNEL
+  } else {
+    buildEnv.VITE_ELECTRON_UPDATE_URL = electronUpdateConfig.url
+    buildEnv.VITE_ELECTRON_UPDATE_CHANNEL = electronUpdateConfig.channel
+  }
   const runtimeEnv = buildEnv
   const requestedPlatform = runtimeEnv.VITE_LODY_PLATFORM?.trim()
   if (requestedPlatform && requestedPlatform !== 'cloud') {
@@ -165,7 +174,7 @@ export default function cloudConfig({ mode }: { command: string; mode: string })
       root: electronDir,
       resolve: {
         alias:
-          releaseProfile.channel === 'nightly'
+          releaseProfile.channel === 'nightly' || releaseProfile.channel === NEXT_TEST_CHANNEL
             ? [
                 ...['../../resources/icon.png?asset', '../../build/icon-mac.padded.png?asset'].map(
                   (find) => ({

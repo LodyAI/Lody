@@ -66,6 +66,7 @@ import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { formatErrorMessage } from '@/utils/format-error';
 import { getCliHttpFetch } from '@/utils/http-transport';
 import type { Logger } from '@/utils/logger';
+import { SESSION_LIST_REFRESH_LIMIT, type SessionListRead } from './session-execution';
 import { closeRoostNativeClient } from './roost-native-client-close';
 import {
   ROOST_STREAMS_EXPLICIT_CURSOR_TABLE,
@@ -587,15 +588,18 @@ async function fileExists(path: string): Promise<boolean> {
   }
 }
 
-type RemoteReadRoom = {
+type ReadReplica = {
   readonly sessionId: SessionId;
   readonly localStreamId: string;
-  readonly physicalStreamId: string;
   readonly streamUrl: string;
   readonly remoteId: Uint8Array;
-  readonly scope: ExplicitSyncScope;
   readonly localStream: RoostNodeStream;
   readonly history: NodeLodyHistory;
+};
+
+// Only a joined room can wait for the network or request another page.
+type RemoteReadRoom = ReadReplica & {
+  readonly scope: ExplicitSyncScope;
   readonly roomScope: Scope.Closeable;
   readonly closeAbortController: AbortController;
   readonly stream: ExplicitDurableStream;
@@ -621,11 +625,13 @@ type RemoteReadRoom = {
   closeDeferred: Deferred.Deferred<boolean> | undefined;
 };
 
+type RoomReadOptions = { readonly timeoutMs?: number; readonly sync?: boolean } | SessionListRead;
+
 export interface RoostRemoteReadSync {
   readonly withRoom: <A>(
     sessionId: SessionId,
     fn: (handle: RoostRemoteReadRoomHandle) => Promise<A>,
-    options?: { readonly timeoutMs?: number; readonly sync?: boolean }
+    options?: RoomReadOptions
   ) => Effect.Effect<A, unknown>;
   readonly subscribe: (
     sessionId: SessionId,
@@ -683,6 +689,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
   let abortedJoinCleanupFailed = false;
 
   const rooms = new Map<SessionId, RemoteReadRoom>();
+  const warming = new Set<SessionId>();
   const closingRooms = new Set<RemoteReadRoom>();
   const joiningAbortControllers = new Set<AbortController>();
   const roomLocks = new Map<SessionId, Semaphore.Semaphore>();
@@ -1430,6 +1437,27 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
       }
     });
 
+  const openReplica = (sessionId: SessionId, lease: RoostRemoteReadClientLease): ReadReplica => {
+    const physicalStreamId = getLoroSessionHistoryStreamId(options.workspaceId, sessionId);
+    const localStreamId = roostRemoteLocalStreamId(options.workspaceId, sessionId);
+    const streamUrl = createLoroStreamUrl({
+      bucketId,
+      streamId: physicalStreamId,
+      baseUrl: options.streamsBaseUrl,
+    });
+    const remoteId = roostStreamsSyncRemoteId(bucketId, physicalStreamId);
+    const localStream = lease.client.stream(localStreamId);
+    const history = NodeLodyHistory.readOnly(localStream);
+    return {
+      sessionId,
+      localStreamId,
+      streamUrl,
+      remoteId,
+      localStream,
+      history,
+    };
+  };
+
   const joinRoomLocked = (sessionId: SessionId): Effect.Effect<RemoteReadRoom, unknown> =>
     Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
@@ -1463,17 +1491,9 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
           const refusedAfterPurge = activeRefusal(sessionId);
           if (refusedAfterPurge) return yield* Effect.fail(refusedAfterPurge);
 
-          const physicalStreamId = getLoroSessionHistoryStreamId(options.workspaceId, sessionId);
-          const localStreamId = roostRemoteLocalStreamId(options.workspaceId, sessionId);
-          const streamUrl = createLoroStreamUrl({
-            bucketId,
-            streamId: physicalStreamId,
-            baseUrl: options.streamsBaseUrl,
-          });
-          const remoteId = roostStreamsSyncRemoteId(bucketId, physicalStreamId);
+          const replica = openReplica(sessionId, lease);
+          const { streamUrl, remoteId, localStream, history } = replica;
           const scope: ExplicitSyncScope = { remoteId };
-          const localStream = lease.client.stream(localStreamId);
-          const history = NodeLodyHistory.readOnly(localStream);
           const roomScope = Scope.makeUnsafe('parallel');
           const closeAbortController = new AbortController();
           activeJoinAbortController = closeAbortController;
@@ -1733,14 +1753,8 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
           }
 
           const room: RemoteReadRoom = {
-            sessionId,
-            localStreamId,
-            physicalStreamId,
-            streamUrl,
-            remoteId,
+            ...replica,
             scope,
-            localStream,
-            history,
             roomScope,
             closeAbortController,
             stream: durableStream,
@@ -2099,14 +2113,19 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
       return false;
     });
 
+  const replicaView = (replica: ReadReplica) => ({
+    sessionId: replica.sessionId,
+    localStreamId: replica.localStreamId,
+    streamUrl: replica.streamUrl,
+    localStream: replica.localStream,
+    history: replica.history,
+    readBackwardState: () =>
+      readBackwardState(replica.localStream, replica.remoteId, replica.streamUrl),
+  });
+
   const makeRoomHandle = (room: RemoteReadRoom): RoostRemoteReadRoomHandle => ({
-    sessionId: room.sessionId,
-    localStreamId: room.localStreamId,
-    streamUrl: room.streamUrl,
-    localStream: room.localStream,
-    history: room.history,
+    ...replicaView(room),
     ready: room.initialReadySettled && isRoomHealthy(room.subscription.health),
-    readBackwardState: () => readBackwardState(room.localStream, room.remoteId, room.streamUrl),
     ensureBackwardSatisfied: (isSatisfied) =>
       runTrackedBackward(
         room,
@@ -2145,122 +2164,84 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
       ),
   });
 
-  const makeNonBlockingRoomHandle = (room: RemoteReadRoom): RoostRemoteReadRoomHandle => ({
-    sessionId: room.sessionId,
-    localStreamId: room.localStreamId,
-    streamUrl: room.streamUrl,
-    localStream: room.localStream,
-    history: room.history,
-    ready: false,
-    readBackwardState: () => readBackwardState(room.localStream, room.remoteId, room.streamUrl),
-    ensureBackwardSatisfied: async () => {},
-    ensureBackfilledToStart: async () => {},
-  });
-
-  const makeNonBlockingHandle = (
-    sessionId: SessionId,
-    lease: RoostRemoteReadClientLease
-  ): RoostRemoteReadRoomHandle => {
-    const physicalStreamId = getLoroSessionHistoryStreamId(options.workspaceId, sessionId);
-    const localStreamId = roostRemoteLocalStreamId(options.workspaceId, sessionId);
-    const streamUrl = createLoroStreamUrl({
-      bucketId,
-      streamId: physicalStreamId,
-      baseUrl: options.streamsBaseUrl,
+  // Both resident and cold replicas project their local index exactly once.
+  const readReplica = <A>(
+    replica: ReadReplica,
+    fn: (handle: RoostRemoteReadRoomHandle) => Promise<A>
+  ) =>
+    Effect.gen(function* () {
+      yield* Effect.tryPromise({
+        try: () => replica.history.catchUpIndex(),
+        catch: normalizeReadFailure,
+      });
+      return yield* Effect.tryPromise({
+        try: () =>
+          fn({
+            ...replicaView(replica),
+            ready: false,
+            ensureBackwardSatisfied: async () => {},
+            ensureBackfilledToStart: async () => {},
+          }),
+        catch: (error) => error,
+      });
     });
-    const remoteId = roostStreamsSyncRemoteId(bucketId, physicalStreamId);
-    const localStream = lease.client.stream(localStreamId);
-    const history = NodeLodyHistory.readOnly(localStream);
-    return {
-      sessionId,
-      localStreamId,
-      streamUrl,
-      localStream,
-      history,
-      ready: false,
-      readBackwardState: () => readBackwardState(localStream, remoteId, streamUrl),
-      ensureBackwardSatisfied: async () => {},
-      ensureBackfilledToStart: async () => {},
-    };
-  };
 
   const withRoom = <A>(
     sessionId: SessionId,
     fn: (handle: RoostRemoteReadRoomHandle) => Promise<A>,
-    callOptions?: { readonly timeoutMs?: number; readonly sync?: boolean }
+    callOptions?: RoomReadOptions
   ): Effect.Effect<A, unknown> =>
     Effect.gen(function* () {
       const refused = activeRefusal(sessionId);
       if (refused) return yield* Effect.fail(refused);
       if (closed) return yield* Effect.fail(new RoostCloudHistoryTransportError());
 
-      const timeoutMs = callOptions?.timeoutMs ?? defaultSyncTimeoutMs;
+      const listing = callOptions && 'list' in callOptions;
+      const timeoutMs = listing ? 0 : (callOptions?.timeoutMs ?? defaultSyncTimeoutMs);
+      let acquiredRoom: RemoteReadRoom;
       if (timeoutMs === 0) {
         const existing = rooms.get(sessionId);
-        if (existing && !existing.closed) {
-          if (!existing.initialReadySettled || !isRoomHealthy(existing.subscription.health)) {
-            yield* trackBackground(
-              awaitRoomReady(existing, defaultSyncTimeoutMs).pipe(
-                Effect.catchCause(() => Effect.void)
+        // Reserve before forking. A replica-only scan never joins, queues a
+        // waiter, evicts a reader or renews a resident room's idle deadline.
+        const shouldWarm = listing
+          ? callOptions.list === 'refresh' &&
+            !existing &&
+            rooms.size + warming.size < Math.min(maxResidentRooms, SESSION_LIST_REFRESH_LIMIT)
+          : !existing?.initialReadySettled || !isRoomHealthy(existing.subscription.health);
+        if (shouldWarm && !warming.has(sessionId)) {
+          warming.add(sessionId);
+          yield* trackBackground(
+            ensureRoom(sessionId).pipe(
+              Effect.flatMap((room) => awaitRoomReady(room, defaultSyncTimeoutMs)),
+              Effect.catchCause(() => Effect.void),
+              Effect.ensuring(
+                Effect.sync(() => {
+                  warming.delete(sessionId);
+                })
               )
-            );
-          }
-          return yield* Effect.acquireUseRelease(
-            Effect.sync(() => {
-              existing.activeWaiters += 1;
-              existing.lastActivityAtMs = clock.currentTimeMillisUnsafe();
-              return existing;
-            }),
-            (room) =>
-              Effect.gen(function* () {
-                yield* Effect.tryPromise({
-                  try: () => room.history.catchUpIndex(),
-                  catch: normalizeReadFailure,
-                });
-                return yield* Effect.tryPromise({
-                  try: () => fn(makeNonBlockingRoomHandle(room)),
-                  catch: (error) => error,
-                });
-              }),
-            (room) =>
-              Effect.sync(() => {
-                room.activeWaiters = Math.max(0, room.activeWaiters - 1);
-                room.lastActivityAtMs = clock.currentTimeMillisUnsafe();
-              })
+            )
           );
         }
-        // Non-blocking status/snapshot read: warm the room in background and read local SQLite immediately.
-        yield* trackBackground(
-          ensureRoom(sessionId).pipe(
-            Effect.flatMap((room) => awaitRoomReady(room, defaultSyncTimeoutMs)),
-            Effect.catchCause(() => Effect.void)
-          )
-        );
-        const lease = yield* getClient;
-        const handle = makeNonBlockingHandle(sessionId, lease);
-        yield* Effect.tryPromise({
-          try: () => handle.history.catchUpIndex(),
-          catch: normalizeReadFailure,
-        });
-        return yield* Effect.tryPromise({
-          try: () => fn(handle),
-          catch: (error) => error,
-        });
+        if (!existing || existing.closed)
+          return yield* readReplica(openReplica(sessionId, yield* getClient), fn);
+        acquiredRoom = existing;
+      } else {
+        acquiredRoom = yield* ensureRoom(sessionId);
       }
 
-      const acquiredRoom = yield* ensureRoom(sessionId);
       return yield* Effect.acquireUseRelease(
         Effect.sync(() => {
           acquiredRoom.activeWaiters += 1;
-          acquiredRoom.lastActivityAtMs = clock.currentTimeMillisUnsafe();
+          if (!listing) acquiredRoom.lastActivityAtMs = clock.currentTimeMillisUnsafe();
           return acquiredRoom;
         }),
         (room) =>
           Effect.gen(function* () {
+            if (timeoutMs === 0) return yield* readReplica(room, fn);
             const deadlineAtMs = clock.currentTimeMillisUnsafe() + timeoutMs;
             const remainingMs = () => Math.max(0, deadlineAtMs - clock.currentTimeMillisUnsafe());
             const alreadySynced = yield* awaitRoomReady(room, remainingMs());
-            if (callOptions?.sync && !alreadySynced) {
+            if (!listing && callOptions?.sync && !alreadySynced) {
               yield* confirmRoomSynced(room, remainingMs());
             }
             return yield* Effect.tryPromise({
@@ -2271,7 +2252,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
         (room) =>
           Effect.sync(() => {
             room.activeWaiters = Math.max(0, room.activeWaiters - 1);
-            room.lastActivityAtMs = clock.currentTimeMillisUnsafe();
+            if (!listing) room.lastActivityAtMs = clock.currentTimeMillisUnsafe();
           })
       );
     });
@@ -2621,7 +2602,7 @@ export class RoostRemoteReadSyncLegacy {
   withRoom<A>(
     sessionId: SessionId,
     fn: (handle: RoostRemoteReadRoomHandle) => Promise<A>,
-    options?: { readonly timeoutMs?: number; readonly sync?: boolean }
+    options?: RoomReadOptions
   ): Promise<A> {
     return this.runtime.runPromise(this.service.withRoom(sessionId, fn, options));
   }

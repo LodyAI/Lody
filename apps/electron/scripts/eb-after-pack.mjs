@@ -24,6 +24,14 @@ import {
   resolveBuilderReleaseChannel
 } from './app-server-packaging.mjs'
 import {
+  assertPackagedCanonicalNextWasm,
+  probePackagedCanonicalNextWasm
+} from './build-next-wasm.mjs'
+import {
+  NEXT_TEST_CHANNEL,
+  assertPackagedNextTestArtifactIsolation
+} from '../next-test-identity.mjs'
+import {
   assertPackagedRustCliBinary,
   defaultInheritEntitlementsPath,
   isRustCliPackagingRequired,
@@ -121,6 +129,55 @@ export function prepareAndVerifyPackagedAppServer({
   return appServerCheck
 }
 
+/**
+ * Verifies packaged `lody-next-wasm` inside `app.asar`: always checks structure
+ * (single binary, no duplicate base64-inlined JS chunk, valid WASM magic, wired loader)
+ * and, on matching build hosts, loads and instantiates the WASM directly from `app.asar`.
+ */
+export function prepareAndVerifyPackagedNextWasm({
+  resourcesDir,
+  cliRuntimePath,
+  platform,
+  archName,
+  channel,
+  required,
+  hostPlatform = process.platform,
+  hostArch = process.arch,
+  env = process.env,
+  fsImpl = fs,
+  spawn = spawnSync
+}) {
+  const wasmCheck = assertPackagedCanonicalNextWasm({
+    resourcesDir,
+    channel,
+    required,
+    env,
+    fsImpl
+  })
+  if (!wasmCheck.present) {
+    return { ...wasmCheck, probed: false }
+  }
+  console.log(
+    `[next-wasm] verified packaged app.asar assets: ${wasmCheck.jsFileName} + ${wasmCheck.wasmFileName} (${wasmCheck.wasmByteLength} bytes, no duplicate)`
+  )
+  if (platform === 'mas' || platform !== hostPlatform || archName !== hostArch || !cliRuntimePath) {
+    return { ...wasmCheck, probed: false }
+  }
+  const probe = probePackagedCanonicalNextWasm({
+    cliRuntimePath,
+    resourcesDir,
+    jsFileName: wasmCheck.jsFileName,
+    wasmFileName: wasmCheck.wasmFileName,
+    bgUrlJsFileName: wasmCheck.bgUrlJsFileName,
+    env,
+    spawn
+  })
+  console.log(
+    `[next-wasm-smoke] loaded and instantiated packaged WASM from app.asar (${probe.output})`
+  )
+  return { ...wasmCheck, probed: true }
+}
+
 const ARCH_NAMES = { 0: 'ia32', 1: 'x64', 2: 'armv7l', 3: 'arm64', 4: 'universal' }
 const SMOKE_TIMEOUT_MS = 120_000
 const DEEPSEEK_PACKAGED_ASSETS = [
@@ -178,8 +235,13 @@ export default async function afterPack(context) {
     )
     resourcesDir = path.join(context.appOutDir, 'resources')
   }
+  const releaseChannel = resolveBuilderReleaseChannel(context.packager.config)
   const publicEdKey = process.env.SPARKLE_ED_PUBLIC_KEY
-  if (typeof publicEdKey === 'string' && shouldInjectSparklePublicKey({ platform, publicEdKey })) {
+  if (
+    releaseChannel !== NEXT_TEST_CHANNEL &&
+    typeof publicEdKey === 'string' &&
+    shouldInjectSparklePublicKey({ platform, publicEdKey })
+  ) {
     const plistPath = sparkleInfoPlistPath({
       appOutDir: context.appOutDir,
       productFilename
@@ -308,8 +370,28 @@ export default async function afterPack(context) {
     resourcesDir,
     platform,
     archName,
-    channel: resolveBuilderReleaseChannel(context.packager.config)
+    channel: releaseChannel
   })
+  const nextWasmCheck = assertPackagedCanonicalNextWasm({
+    resourcesDir,
+    channel: releaseChannel
+  })
+  if (nextWasmCheck.present) {
+    console.log(
+      `[next-wasm] verified packaged app.asar assets: ${nextWasmCheck.jsFileName} + ${nextWasmCheck.wasmFileName} (${nextWasmCheck.wasmByteLength} bytes, no duplicate)`
+    )
+  }
+  if (releaseChannel === NEXT_TEST_CHANNEL) {
+    assertPackagedNextTestArtifactIsolation({
+      appOutDir: context.appOutDir,
+      resourcesDir,
+      productFilename,
+      platform
+    })
+    console.log(
+      `[next-test] verified isolated packaged artifact (${productFilename}, no URL schemes, no updater)`
+    )
+  }
 
   if (
     shouldAdHocSignSparkleApp({
@@ -462,6 +544,19 @@ export default async function afterPack(context) {
     }
     console.log(
       `[app-server-smoke] packaged lody-app-server --version OK (${appServerSmoke.stdout.trim()})`
+    )
+  }
+
+  if (nextWasmCheck.present) {
+    const nextWasmProbe = probePackagedCanonicalNextWasm({
+      cliRuntimePath,
+      resourcesDir,
+      jsFileName: nextWasmCheck.jsFileName,
+      wasmFileName: nextWasmCheck.wasmFileName,
+      bgUrlJsFileName: nextWasmCheck.bgUrlJsFileName
+    })
+    console.log(
+      `[next-wasm-smoke] loaded and instantiated packaged WASM from app.asar (${nextWasmProbe.output})`
     )
   }
 

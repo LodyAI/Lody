@@ -156,3 +156,44 @@ test('retired LODY_NEXT=1 is rejected and standard builds keep main.tsx inputs w
     /Parallel LODY_NEXT renderer shell has been retired; build standard main\.tsx Desktop with LODY_REQUIRE_CANONICAL_WASM=1 instead/
   )
 })
+
+test('canonical Wasm requirement defaults on for cloud nightly/canary and stays off for local/stable/staging', async (t) => {
+  const old = { ...process.env }
+  t.after(() => {
+    process.env = old
+  })
+  delete process.env.VITE_LODY_PLATFORM
+  delete process.env.LODY_RELEASE_CHANNEL
+  delete process.env.LODY_REQUIRE_CANONICAL_WASM
+  delete process.env.LODY_NEXT_PACKAGE
+  const local = await config('oss')
+  assert.equal(local.renderer.define.__LODY_REQUIRE_CANONICAL_WASM__, 'false')
+
+  Object.assign(process.env, cloudEnv)
+  delete process.env.LODY_RELEASE_CHANNEL
+  const stable = await config('production')
+  assert.equal(stable.renderer.define.__LODY_REQUIRE_CANONICAL_WASM__, 'false')
+
+  Object.assign(process.env, cloudEnv, {
+    LODY_ENV: 'staging',
+    VITE_ELECTRON_UPDATE_URL: 'https://updates.example.test/staging',
+    VITE_ELECTRON_UPDATE_CHANNEL: 'next'
+  })
+  delete process.env.LODY_RELEASE_CHANNEL
+  const staging = await config('staging')
+  assert.equal(staging.renderer.define.__LODY_REQUIRE_CANONICAL_WASM__, 'false')
+
+  Object.assign(process.env, cloudEnv, {
+    LODY_ENV: 'production',
+    LODY_RELEASE_CHANNEL: 'nightly',
+    LODY_NIGHTLY_VERSION: '0.114.0-nightly.1',
+    LODY_NIGHTLY_BUILD_NUMBER: '1',
+    LODY_SOURCE_SHA: 'a'.repeat(40),
+    LODY_BUILD_TIMESTAMP: '2026-12-21T00:00:00.000Z',
+    LODY_BUILD_RUN_ID: '1',
+    VITE_ELECTRON_UPDATE_URL: 'https://updates.example.test/production/nightly',
+    VITE_ELECTRON_UPDATE_CHANNEL: 'nightly'
+  })
+  const nightly = await config('production')
+  assert.equal(nightly.renderer.define.__LODY_REQUIRE_CANONICAL_WASM__, 'true')
+})

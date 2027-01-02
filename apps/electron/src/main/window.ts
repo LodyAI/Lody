@@ -452,8 +452,12 @@ export function createMainWindow(options: CreateMainWindowOptions): BrowserWindo
             ]),
         // Preload admits the probe channels only when main registered them.
         ...(clientLossProbeEnabled() ? [E2EE_CLIENT_LOSS_PROBE.argument] : []),
-        ...(!app.isPackaged && process.env['LODY_ENABLE_ROOST_DEFAULT'] === '1'
+        ...((!app.isPackaged && process.env['LODY_ENABLE_ROOST_DEFAULT'] === '1') ||
+        desktopInstallationProfile.releaseChannel === 'next-test'
           ? ['--lody-enable-roost-default']
+          : []),
+        ...(desktopInstallationProfile.manualLoginCallbackEnabled
+          ? ['--lody-manual-login-callback']
           : []),
         ...(nativeWorkspaceMetaEnabled() ? [NATIVE_WORKSPACE_META_IPC_ARGUMENT] : []),
         ...(localWorkspacesAvailable()
