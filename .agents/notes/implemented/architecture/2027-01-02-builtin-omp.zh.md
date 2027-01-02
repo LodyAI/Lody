@@ -3,7 +3,7 @@
 Status: implemented
 Translation: current
 
-[English](2027-01-02-builtin-omp.md) · [Lody #5701](https://github.com/LodyAI/Lody/pull/5701) · [适配器固定版本](https://github.com/LodyAI/acp-extension-omp/tree/aa4e4e779262c13cda11a421bdbc9d5326bee71b)
+[English](2027-01-02-builtin-omp.md) · [Lody #5701](https://github.com/LodyAI/Lody/pull/5701) · [适配器固定版本](https://github.com/LodyAI/acp-extension-omp/tree/88e7557e0e42cb3b96b24e389b0c1125fbfcfa74)
 
 ## 摘要
 
@@ -21,4 +21,4 @@ Oh My Pi（OMP）通过 RPC 提供原生会话状态。Lody 的两种 CLI 发行
 
 ## 验证
 
-CLI 发布检查校验适配器的 Zod 依赖，并在空 PATH 下确认适配器身份。桌面端在缺少 OMP 时显示安装指南，安装后重试即可识别已配置的模型。独立 Rust 守护进程也完成了对话并读回历史。适配器的 `smoke`、`contract` 和 `capability-probe` 在 macOS arm64 上使用隔离配置和本机回环模型，分别验证了 CLI 构建产物与解压后的 Rust 内嵌产物，覆盖官方 OMP 19.9.1 和 19.9.2。其他平台、外部模型凭据与后续 OMP 版本尚未验证。
+[CLI 打包检查](../../../../apps/cli/scripts/check-published-bundle-imports.js)校验适配器的 Zod 版本和空 PATH 下的身份。[启动测试](../../../../apps/cli/src/agent/acp-runner.test.ts)覆盖 OMP 缺失和安装后重试。[适配器探针](https://github.com/LodyAI/acp-extension-omp/blob/88e7557e0e42cb3b96b24e389b0c1125fbfcfa74/TESTING.md)验证 CLI 发布包和解压后的 Rust 内嵌资源能否处理会话与历史。实测范围限于 macOS arm64 上的 OMP 19.9.0 至 19.9.2，其他平台、外部模型服务和后续 OMP 版本尚未验证。
