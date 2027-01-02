@@ -35,6 +35,7 @@ synchronous merge endpoint. Local PR summary access still opens GitHub externall
   storage. Any tab can be dragged horizontally across the strip to reorder freely across kinds;
   `sidePanelTabs` is the SINGLE statement of strip order (ordered by `sidePanelTabOrder`) and every
   close handler takes its fallback neighbour from the derived `sidePanelTabIds`.
+  Middle-clicking a closeable tab uses the same close action as its close button.
   The strip shrinks tab labels before it scrolls; the selected tab retains a wider minimum and a
   visible close button. Truncated labels keep their full accessible name and hover title. At the
   minimum widths the strip scrolls, and selecting a tab brings it into view.
