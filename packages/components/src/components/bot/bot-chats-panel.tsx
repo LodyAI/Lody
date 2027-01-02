@@ -596,7 +596,7 @@ export function BotChatAvatarStack({
   const participants = botOnly ? [] : otherMembers.slice(0, 2);
   const totalSlots = 1 + participants.length;
   const scale = size / 36;
-  const avatarSize = size <= 18 ? 16 : size >= 28 ? 28 : 18;
+  const avatarSize = size <= 18 ? 16 : 28;
 
   if (totalSlots < 2) {
     return <BotSidebarAvatar avatarUrl={botAvatarUrl} active={active} size={avatarSize} />;
@@ -637,7 +637,7 @@ export function BotChatAvatarStack({
                 </span>
               )
             ) : (
-              <BotSidebarAvatar avatarUrl={botAvatarUrl} active={active} size={18} />
+              <BotSidebarAvatar avatarUrl={botAvatarUrl} active={active} size={16} />
             )}
           </span>
         );
