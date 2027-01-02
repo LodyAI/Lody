@@ -534,78 +534,81 @@ impl LoroE2eeRuntimeEngine {
         }
 
         let cloud_rpc = self.cloud_rpc();
-        let admit_result =
-            if let (Some(cred_hash), Some(cloud)) = (credential_hash_hex, cloud_rpc.as_ref()) {
-                let (head_hash, _) = pre_custody.checkpoint.ok_or_else(|| {
-                    PortError::new(
-                        PortErrorKind::Conflict,
-                        "missing ledger checkpoint head for member admission",
-                    )
-                })?;
-                let profile = ProtocolProfile::LODY_V1;
-                let digest = verify_admission_evidence(
-                    pre_custody.scope.group_id,
-                    request_id,
-                    user_id,
-                    &key_bundle,
-                    expires_at,
-                    evidence_cbor,
-                )?;
-                let op = Operation::AdmitMember {
-                    membership_id,
-                    request: MemberAdmission {
-                        request_id,
-                        user_id,
-                        key_bundle,
-                        expires_at,
-                        possession_digest: digest,
-                    },
-                };
-                let signature_seed = pre_custody.signature_seed();
-                let (record_cbor, hash) = sign_ordinary_record_with_rng(
-                    &signature_seed,
-                    &pre_custody.device_id,
-                    &head_hash,
-                    &op,
-                    &mut OsCryptoRng,
-                    &profile,
+        let admit_result = if let (Some(cred_hash), Some(cloud)) =
+            (credential_hash_hex, cloud_rpc.as_ref())
+        {
+            let (head_hash, _) = pre_custody.checkpoint.ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Conflict,
+                    "missing ledger checkpoint head for member admission",
                 )
-                .map_err(|e| {
-                    PortError::new(
-                        PortErrorKind::Internal,
-                        format!("sign AdmitMember record: {e}"),
-                    )
-                })?;
-                let reply = cloud
-                    .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesAppendRecord {
-                        workspace_id: workspace_id.0.clone(),
-                        request_id: hex::encode(hash),
-                        record_hex: hex::encode(record_cbor),
-                        credential_hash: Some(cred_hash),
-                        machine_pairing_session_id: None,
-                        evidence_hex: Some(hex::encode(evidence_cbor)),
-                    })
-                    .await?;
-                if reply["status"] != "committed" || reply["recordHash"] != hex::encode(hash) {
-                    Err(PortError::new(
-                        PortErrorKind::Conflict,
-                        "member admission unconfirmed",
-                    ))
-                } else {
-                    Ok(hash)
-                }
-            } else {
-                rt.admit_member(
-                    membership_id,
-                    user_id,
+            })?;
+            let profile = ProtocolProfile::LODY_V1;
+            let digest = verify_admission_evidence(
+                pre_custody.scope.group_id,
+                request_id,
+                user_id,
+                &key_bundle,
+                expires_at,
+                evidence_cbor,
+            )?;
+            let op = Operation::AdmitMember {
+                membership_id,
+                request: MemberAdmission {
                     request_id,
+                    user_id,
                     key_bundle,
-                    evidence_cbor,
                     expires_at,
-                )
-                .await
-                .map_err(|e| self.handle_runtime_err(workspace_id, e))
+                    possession_digest: digest,
+                },
             };
+            let signature_seed = pre_custody.signature_seed();
+            let (record_cbor, hash) = sign_ordinary_record_with_rng(
+                &signature_seed,
+                &pre_custody.device_id,
+                &head_hash,
+                &op,
+                &mut OsCryptoRng,
+                &profile,
+            )
+            .map_err(|e| {
+                PortError::new(
+                    PortErrorKind::Internal,
+                    format!("sign AdmitMember record: {e}"),
+                )
+            })?;
+            let reply = cloud
+                .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesAppendRecord {
+                    workspace_id: workspace_id.0.clone(),
+                    request_id: hex::encode(hash),
+                    record_hex: hex::encode(record_cbor),
+                    credential_hash: Some(cred_hash),
+                    machine_pairing_session_id: None,
+                    evidence_hex: Some(hex::encode(evidence_cbor)),
+                })
+                .await?;
+            if reply.get("status").unwrap_or(&serde_json::Value::Null) != "committed"
+                || reply.get("recordHash").unwrap_or(&serde_json::Value::Null) != &hex::encode(hash)
+            {
+                Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "member admission unconfirmed",
+                ))
+            } else {
+                Ok(hash)
+            }
+        } else {
+            rt.admit_member(
+                membership_id,
+                user_id,
+                request_id,
+                key_bundle,
+                evidence_cbor,
+                expires_at,
+            )
+            .await
+            .map_err(|e| self.handle_runtime_err(workspace_id, e))
+        };
 
         let rec_hash = match admit_result {
             Ok(hash) => hash,

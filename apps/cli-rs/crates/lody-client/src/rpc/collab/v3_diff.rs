@@ -41,8 +41,10 @@ fn diff_source(req: &MobileDiff<'_>) -> Value {
         return json!({"kind":"turn","turnId": turn_id});
     }
     let mut source = json!({"kind":"current"});
-    if let Some(scope) = req.scope {
-        source["scope"] = json!(scope);
+    if let Some(scope) = req.scope
+        && let Some(obj) = source.as_object_mut()
+    {
+        obj.insert("scope".to_owned(), json!(scope));
     }
     source
 }
@@ -53,19 +55,27 @@ async fn call(
     root_id: &str,
     mut params: Value,
 ) -> PortResult<Value> {
-    params["sessionId"] = json!(req.session_id);
-    params["rootId"] = json!(root_id);
-    params["hostInstance"] = json!(ctx.host_instance);
-    params["capabilityGeneration"] = json!(ctx.capability_generation);
+    crate::util::json_set(&mut params, "sessionId", json!(req.session_id))?;
+    crate::util::json_set(&mut params, "rootId", json!(root_id))?;
+    crate::util::json_set(&mut params, "hostInstance", json!(ctx.host_instance))?;
+    crate::util::json_set(
+        &mut params,
+        "capabilityGeneration",
+        json!(ctx.capability_generation),
+    )?;
     let method = if params.get("reads").is_some() {
         parse_v3_diff_read_request(&params).map_err(|_| invalid())?;
         "code-collab/v3-diff-read"
     } else {
-        params["source"] = diff_source(req);
+        crate::util::json_set(&mut params, "source", diff_source(req))?;
         parse_v3_diff_request(&params).map_err(|_| invalid())?;
         "code-collab/v3-diff"
     };
-    params["ownerSessionId"] = json!(req.target.owner_session_id);
+    crate::util::json_set(
+        &mut params,
+        "ownerSessionId",
+        json!(req.target.owner_session_id),
+    )?;
     let value = forward_file_rpc(req.runtime, req.target, method, params).await?;
     check_response(&value)?;
     Ok(value)
@@ -90,7 +100,7 @@ pub(super) async fn load(req: &MobileDiff<'_>, context: &V3Context) -> PortResul
     let root = roots.get(position.index).ok_or_else(stale)?;
     let mut params = json!({"limit":req.limit});
     if let Some(prev) = &position.current {
-        params["cursor"] = json!(prev.cursor);
+        crate::util::json_set(&mut params, "cursor", json!(prev.cursor))?;
     }
     let value = call(req, context, root, params).await?;
     list_page(value, req.limit, &position, roots)
@@ -163,10 +173,10 @@ fn list_page(
         };
         let mut file = json!({"path":path});
         if let Some(add) = row.add {
-            file["add"] = json!(add);
+            crate::util::json_set(&mut file, "add", json!(add))?;
         }
         if let Some(del) = row.del {
-            file["del"] = json!(del);
+            crate::util::json_set(&mut file, "del", json!(del))?;
         }
         files.push(file);
     }
@@ -187,16 +197,20 @@ fn list_page(
         "status":"ok", "base":base, "files":files, "coverage":coverage,
     });
     if next_index < roots.len() {
-        result["nextCursor"] = json!(encode_cursor(&RootCursor {
-            index: next_index,
-            current: page.next_cursor.map(|cursor| ListCursor {
-                cursor,
-                revision: page.revision,
-                comparison_id: page.comparison_id,
-                base: page.base,
-            }),
-            limited,
-        })?);
+        crate::util::json_set(
+            &mut result,
+            "nextCursor",
+            json!(encode_cursor(&RootCursor {
+                index: next_index,
+                current: page.next_cursor.map(|cursor| ListCursor {
+                    cursor,
+                    revision: page.revision,
+                    comparison_id: page.comparison_id,
+                    base: page.base,
+                }),
+                limited,
+            })?),
+        )?;
     }
     Ok(result)
 }
@@ -268,8 +282,10 @@ impl Side {
         for block in blocks {
             let pos = start + data.len() as u64;
             let cap = self.blob.block_bytes.min((end - pos) as usize);
-            if block["totalBytes"].as_u64() != Some(self.blob.raw_bytes)
-                || block["version"].as_str() != Some(self.blob.version.as_str())
+            if block.get("totalBytes").and_then(serde_json::Value::as_u64)
+                != Some(self.blob.raw_bytes)
+                || block.get("version").and_then(serde_json::Value::as_str)
+                    != Some(self.blob.version.as_str())
             {
                 return Err(stale());
             }
@@ -313,7 +329,11 @@ impl Side {
 
 impl DetailCursor {
     fn open(value: Value, path: &str) -> PortResult<Result<Self, DetailStatus>> {
-        let item = &value["details"][0];
+        let item = value
+            .get("details")
+            .and_then(Value::as_array)
+            .and_then(|details| details.first())
+            .ok_or_else(invalid)?;
         if item.get("base").is_none() || item.get("head").is_none() {
             return Err(invalid());
         }
@@ -349,59 +369,81 @@ impl DetailCursor {
 
     fn consume(mut self, response: Option<Value>, base: &str, path: &str) -> PortResult<Value> {
         let mut output = json!({"status":"ok","path":path,"base":base});
+        let Some(output_obj) = output.as_object_mut() else {
+            return Err(invalid());
+        };
         let mut slots = Vec::new();
         for (i, key) in ["old", "new"].into_iter().enumerate() {
-            if let Some(side) = &self.sides[i] {
-                output[key] = json!({"kind":"text","text":""});
-                if side.remaining() > 0 {
+            if let Some(Some(_)) = self.sides.get(i) {
+                output_obj.insert(key.to_owned(), json!({"kind":"text","text":""}));
+                if self
+                    .sides
+                    .get(i)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|s| s.remaining() > 0)
+                {
                     slots.push((i, key));
                 }
             } else {
-                output[key] = json!({"kind":"missing"});
+                output_obj.insert(key.to_owned(), json!({"kind":"missing"}));
             }
         }
         if let Some(reply) = response {
-            let results = reply["results"].as_array().ok_or_else(invalid)?;
+            let results = reply
+                .get("results")
+                .and_then(Value::as_array)
+                .ok_or_else(invalid)?;
             if results.is_empty() || results.len() > slots.len() {
                 return Err(invalid());
             }
             let mut expected_next = (results.len() < slots.len()).then_some(results.len() as u64);
-            let mut total_blocks = 0;
+            let mut total_blocks = 0usize;
             for (index, result) in results.iter().enumerate() {
-                if result["index"].as_u64() != Some(index as u64) {
+                if result.get("index").and_then(Value::as_u64) != Some(index as u64) {
                     return Err(invalid());
                 }
                 if let Some(error) = result.get("error") {
-                    check_response(&json!({"status":"error", "code":error["code"]}))?;
+                    check_response(&json!({"status":"error", "code": error.get("code")}))?;
                     return Err(invalid());
                 }
-                let next = optional_offset(&result["nextOffset"])?;
+                let next = optional_offset(result.get("nextOffset").unwrap_or(&Value::Null))?;
                 if next.is_some() {
-                    if index + 1 != results.len() {
+                    if index.saturating_add(1) != results.len() {
                         return Err(invalid());
                     }
                     expected_next = Some(index as u64);
                 }
-                let blocks = result["blocks"].as_array().ok_or_else(invalid)?;
-                total_blocks += blocks.len();
+                let blocks = result
+                    .get("blocks")
+                    .and_then(Value::as_array)
+                    .ok_or_else(invalid)?;
+                total_blocks = total_blocks.saturating_add(blocks.len());
                 if total_blocks > CODE_COLLAB_V3_MAX_BLOCKS_PER_RESPONSE {
                     return Err(invalid());
                 }
-                let (slot, key) = slots[index];
-                let side = self.sides[slot].as_mut().ok_or_else(invalid)?;
-                output[key]["text"] = Value::String(side.consume(blocks, next)?);
+                let &(slot, key) = slots.get(index).ok_or_else(invalid)?;
+                let side = self
+                    .sides
+                    .get_mut(slot)
+                    .and_then(Option::as_mut)
+                    .ok_or_else(invalid)?;
+                let consumed = side.consume(blocks, next)?;
+                let Some(entry_obj) = output_obj.get_mut(key).and_then(Value::as_object_mut) else {
+                    return Err(invalid());
+                };
+                entry_obj.insert("text".to_owned(), Value::String(consumed));
             }
-            if optional_offset(&reply["nextIndex"])? != expected_next {
+            if optional_offset(reply.get("nextIndex").unwrap_or(&Value::Null))? != expected_next {
                 return Err(invalid());
             }
         } else if !slots.is_empty() {
             return Err(invalid());
         }
         if self.sides.iter().flatten().any(|s| s.remaining() != 0) {
-            output["coverage"] = json!(Coverage::Partial);
-            output["nextCursor"] = json!(encode_cursor(&self)?);
+            output_obj.insert("coverage".to_owned(), json!(Coverage::Partial));
+            output_obj.insert("nextCursor".to_owned(), json!(encode_cursor(&self)?));
         } else {
-            output["coverage"] = json!(Coverage::Complete);
+            output_obj.insert("coverage".to_owned(), json!(Coverage::Complete));
         }
         Ok(output)
     }

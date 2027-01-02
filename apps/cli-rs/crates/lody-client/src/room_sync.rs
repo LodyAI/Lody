@@ -553,7 +553,7 @@ async fn remote_events_after(roost: &RoostHandle, after: u64) -> PortResult<bool
             .await
             .map_err(map_client_err)?;
         let reply = json_from_wire_value(WireValue(page))?;
-        let page = &reply["data"];
+        let page = reply.get("data").unwrap_or(&serde_json::Value::Null);
         let events = page.get("events").and_then(Value::as_array);
         let is_remote = |event: &Value| {
             event.pointer("/change/kind").and_then(Value::as_str) == Some("changed")

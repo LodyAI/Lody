@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::util::{json_get, json_set};
 use lody_mobile_projection::{
     CheckTurnQuotaParams, CheckTurnQuotaResult, ControlTurnAction, ControlTurnParams,
     ControlTurnResult, CreateSessionParams, CreateSessionRejectReason, CreateSessionResult,
@@ -274,7 +275,7 @@ async fn preflight_send_turn(
         .or_else(|| trimmed_str(meta_fields.get("machineId")));
     let session_project = meta_fields
         .get("project")
-        .filter(|p| p["kind"] == "local")
+        .filter(|p| json_get(p, "kind") == "local")
         .and_then(|p| trimmed_str(p.get("localProjectId")));
     let expanded = super::collab::expand_turn_references(
         runtime,
@@ -363,7 +364,13 @@ async fn preflight_send_turn(
         session_root
             .get("history")
             .and_then(Value::as_array)
-            .and_then(|history| history.iter().rev().find(|e| e["role"] == "user").cloned())
+            .and_then(|history| {
+                history
+                    .iter()
+                    .rev()
+                    .find(|e| json_get(e, "role") == "user")
+                    .cloned()
+            })
     };
     let mq_slice = session_root
         .get("mq")
@@ -943,10 +950,10 @@ pub(super) async fn handle_send_turn(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        mq_item["backgroundTaskId"] = json!(cid);
+        json_set(&mut mq_item, "backgroundTaskId", json!(cid))?;
     }
     if let Some(intent) = &e2ee_intent {
-        mq_item["e2eeIntent"] = json!(intent);
+        json_set(&mut mq_item, "e2eeIntent", json!(intent))?;
     }
 
     let (updated_doc, queue_had_items_ahead, doc_had_pending, already_recorded) =
@@ -1826,14 +1833,14 @@ async fn handle_create_session_inner(
         }
         let mut project = json!({"kind":"local", "localProjectId":local_id});
         if parsed.use_worktree == Some(true) {
-            project["useWorktree"] = json!(true);
+            json_set(&mut project, "useWorktree", json!(true))?;
             if let Some(branch) = parsed
                 .branch
                 .as_deref()
                 .map(str::trim)
                 .filter(|b| !b.is_empty())
             {
-                project["branch"] = json!(branch);
+                json_set(&mut project, "branch", json!(branch))?;
             }
         }
         Some(project)
@@ -1898,7 +1905,7 @@ async fn handle_create_session_inner(
     let quotes = parsed.quotes.clone().unwrap_or_default();
     let local_project = project_obj
         .as_ref()
-        .filter(|p| p["kind"] == "local")
+        .filter(|p| json_get(p, "kind") == "local")
         .and_then(|p| trimmed_str(p.get("localProjectId")));
     let expanded_prompt = match super::collab::expand_turn_references(
         runtime,
@@ -2101,7 +2108,7 @@ async fn handle_create_session_inner(
             &machine_id,
             &sid,
             tid,
-            &item["acpSessionConfig"],
+            json_get(item, "acpSessionConfig"),
         )
         .await
         {
@@ -2188,7 +2195,7 @@ async fn handle_create_session_inner(
             now_ms,
             &iso,
             &composed_text,
-            &item["acpSessionConfig"],
+            json_get(item, "acpSessionConfig"),
             trimmed_str(item.get("e2eeIntent")),
             &meta_kv,
         ))
@@ -2222,7 +2229,10 @@ async fn handle_create_session_inner(
             return create_unknown(Some(created));
         }
         if let (Some(item), Some(tid)) = (initial_mq_item.as_ref(), initial_turn_id.as_deref()) {
-            initial_turn_dispatch = Some((tid.to_string(), item["acpSessionConfig"].clone()));
+            initial_turn_dispatch = Some((
+                tid.to_string(),
+                item.get("acpSessionConfig").cloned().unwrap_or(Value::Null),
+            ));
         }
     }
 
@@ -2752,7 +2762,7 @@ pub(super) async fn handle_control_turn(
             "pauseInbox": pause_inbox,
         });
         if super::catalog::is_uuid(&request_id) {
-            wake["cancelId"] = json!(request_id);
+            json_set(&mut wake, "cancelId", json!(request_id))?;
         }
         drop(best_effort_feature_rpc(runtime, &ws, &machine_id, "session/cancel", wake).await);
     }
@@ -2867,7 +2877,7 @@ pub(super) async fn handle_respond_permission(
             )
             .await?;
         if let Some(intent) = trimmed_str(reply.get("e2eeIntent")) {
-            outcome["e2eeIntent"] = json!(intent);
+            json_set(&mut outcome, "e2eeIntent", json!(intent))?;
         }
         Ok(outcome)
     };
@@ -2926,17 +2936,20 @@ pub(super) async fn handle_respond_permission(
             // The daemon stores permissionRequest (or standalone permission_request) as a single
             // LoroValue. Replace it under the read transaction's CAS, preserving request fields.
             let mut answered = existing_perm.clone();
+            let items = history
+                .get(h_idx)
+                .and_then(|row| row.get("items"))
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let cur_item = items.get(i_idx).unwrap_or(&Value::Null);
             let prompt_item = if is_standalone {
-                let items = history[h_idx]
-                    .get("items")
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                merge_standalone_permission_prompt_item(items, &history[h_idx]["items"][i_idx])
+                merge_standalone_permission_prompt_item(items, cur_item)
             } else {
-                history[h_idx]["items"][i_idx].clone()
+                cur_item.clone()
             };
-            answered["outcome"] = sign_outcome(&prompt_item, outcome_val).await?;
+            let signed = sign_outcome(&prompt_item, outcome_val).await?;
+            json_set(&mut answered, "outcome", signed)?;
             let path = if is_standalone {
                 json!(["history", h_idx, "items", i_idx])
             } else {

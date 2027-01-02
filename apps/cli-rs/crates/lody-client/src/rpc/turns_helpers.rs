@@ -257,7 +257,7 @@ pub(super) fn find_active_assistant_turn_id(
     entries
         .iter()
         .rev()
-        .find(|entry| entry["role"] == "assistant")
+        .find(|entry| entry.get("role").unwrap_or(&serde_json::Value::Null) == "assistant")
         .filter(|entry| {
             history_entry_in_flight(entry) && !is_linked_user_turn_canceled(entries, entry)
         })
@@ -333,14 +333,14 @@ pub(super) async fn sign_saved_queue_input(
         .iter()
         .filter_map(|op| {
             let path = op.get("path")?.as_array()?;
-            (op.get("op")?.as_str()? == "set"
-                && path.len() == 3
-                && path[0] == "mq"
-                && path[2] == "acpSessionConfig")
+            let [p0, p1, p2] = path.as_slice() else {
+                return None;
+            };
+            (op.get("op")?.as_str()? == "set" && p0 == "mq" && p2 == "acpSessionConfig")
                 .then(|| {
                     Some((
-                        usize::try_from(path[1].as_u64()?).ok()?,
-                        op["value"].clone(),
+                        usize::try_from(p1.as_u64()?).ok()?,
+                        op.get("value")?.clone(),
                     ))
                 })
                 .flatten()
@@ -612,7 +612,9 @@ pub(super) fn apply_queue_edit(
         Some(Value::Array(blocks)) => blocks,
         _ => Vec::new(),
     };
-    original.retain(|block| block.is_object() && block["type"] != "text");
+    original.retain(|block| {
+        block.is_object() && block.get("type").unwrap_or(&serde_json::Value::Null) != "text"
+    });
     let mut files = if let Some(ids) = retained_ids {
         // The editor orders its selection. Take each source once, even across ID aliases.
         let mut selected = Vec::with_capacity(ids.len());
@@ -701,7 +703,10 @@ pub(super) fn edited_queue_body(
     Ok(lody_ports::input_queue::QueueBody {
         task,
         acp_session_config: Value::Object(cfg),
-        user_name: existing["userName"].as_str().map(String::from),
+        user_name: existing
+            .get("userName")
+            .and_then(serde_json::Value::as_str)
+            .map(String::from),
     })
 }
 
@@ -709,11 +714,14 @@ pub(super) fn queue_remove_ops(idx: usize, mq: &[Value], root: &Value) -> Vec<Va
     let mut ops = vec![json!({
         "op": "arr_splice", "path": ["mq"], "at": idx, "del": 1, "items": []
     })];
-    if root["meta"]["queuePaused"] == true
-        && !mq
-            .iter()
-            .enumerate()
-            .any(|(i, item)| i != idx && item["paused"] == true)
+    if root
+        .get("meta")
+        .and_then(|v| v.get("queuePaused"))
+        .unwrap_or(&serde_json::Value::Null)
+        == true
+        && !mq.iter().enumerate().any(|(i, item)| {
+            i != idx && item.get("paused").unwrap_or(&serde_json::Value::Null) == true
+        })
     {
         ops.push(json!({"op":"set", "path":["meta","queuePaused"], "value":false}));
     }
@@ -731,18 +739,29 @@ pub(super) fn queue_order_ops(
     let mut ops = Vec::new();
     let mut to = 0;
     for id in ordered_ids {
-        let Some(from) = order.iter().position(|&idx| matches(&mq[idx], idx, id)) else {
+        let Some(from) = order
+            .iter()
+            .position(|&idx| mq.get(idx).is_some_and(|item| matches(item, idx, id)))
+        else {
             continue;
         };
-        if std::mem::replace(&mut used[order[from]], true) {
+        let Some(&orig_idx) = order.get(from) else {
+            continue;
+        };
+        let Some(slot) = used.get_mut(orig_idx) else {
+            continue;
+        };
+        if std::mem::replace(slot, true) {
             continue;
         }
         if from != to {
             ops.push(json!({"op":"move", "from":["mq",from], "to":["mq",to]}));
-            let idx = order.remove(from);
-            order.insert(to, idx);
+            if from < order.len() {
+                let idx = order.remove(from);
+                order.insert(to.min(order.len()), idx);
+            }
         }
-        to += 1;
+        to = to.saturating_add(1);
     }
     ops
 }
@@ -813,10 +832,11 @@ pub(super) fn plan_mq_mutation(
             ))
         }
         ManageMessageQueueParams::Save { item_id, .. } => {
-            let Some(idx) = find_idx(item_id) else {
+            let Some(existing) = find_idx(item_id).and_then(|idx| mq.get(idx).map(|e| (idx, e)))
+            else {
                 return Ok((vec![], ManageMessageQueueResultState::Gone, None, None));
             };
-            let existing = &mq[idx];
+            let (idx, existing) = existing;
             let body = edited_queue_body(parsed, existing)?;
             Ok((
                 queue_save_ops(idx, &body.task, &body.acp_session_config),
@@ -829,7 +849,7 @@ pub(super) fn plan_mq_mutation(
             let Some(idx) = find_idx(item_id) else {
                 return Ok((vec![], ManageMessageQueueResultState::Gone, None, None));
             };
-            let turn_id = mq_item_turn_id(&mq[idx]).map(ToOwned::to_owned);
+            let turn_id = mq.get(idx).and_then(mq_item_turn_id).map(ToOwned::to_owned);
             let mut ops = vec![json!({"op":"set", "path":["mq",idx,"paused"], "value":false})];
             ops.extend(queue_edit_ops(idx, None));
             if idx > 0 {
@@ -874,7 +894,7 @@ pub(crate) fn resolve_agent_identity(
     // Omitting either field makes the daemon interpret a custom session as builtin/codex.
     let fields;
     let config = if let Some(row) = rows.iter().find(|row| {
-        row.key.len() == 2 && row.key[0] == "agentConfig" && row.key[1] == agent_config_id
+        matches!(row.key.as_slice(), [k0, k1] if k0 == "agentConfig" && k1 == agent_config_id)
     }) {
         let value = row.value.as_ref()?;
         if value.get("machineId")?.as_str()? != machine_id
@@ -1102,7 +1122,7 @@ pub(super) fn build_permission_outcome(
     let is_codex = !is_lody
         && meta.get("claudeCode").is_none()
         && meta.pointer("/codex/requestUserInput").is_some();
-    outcome["_meta"] = if is_lody {
+    let meta_val = if is_lody {
         json!({ "lody": { "elicitation": { "version": 1, "answers": answers } } })
     } else if is_codex {
         let wrapped: Map<String, Value> = answers
@@ -1118,6 +1138,9 @@ pub(super) fn build_permission_outcome(
     } else {
         json!({ "claudeCode": { "askUserQuestion": { "answers": answers } } })
     };
+    if let Some(obj) = outcome.as_object_mut() {
+        obj.insert("_meta".to_owned(), meta_val);
+    }
     outcome
 }
 

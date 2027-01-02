@@ -7,6 +7,7 @@ use crate::rooms::{
     workspace_flock_id,
 };
 use crate::runtime::LodyClientRuntime;
+use crate::util::json_get;
 use lody_mobile_projection::{
     ArchiveSessionParams, CreationOptionsBuildError, CreationOptionsParams, DeleteSessionParams,
     DeleteSessionResult, LocalProjectsParams, MarkSessionReadParams, MarkSessionUnreadParams,
@@ -302,16 +303,20 @@ pub(super) async fn handle_delete_session(
         ],
     )
     .await?;
-    let main_exists = super::session_delete::live_slot_json(&main_probe[0])
-        .and_then(|v| v.as_bool())
-        == Some(true);
+    let slot_json = |slots: &[Vec<loro_repo_client::loro_repo_types::FlockStateEntry>],
+                     idx: usize| {
+        slots
+            .get(idx)
+            .and_then(|rows| super::session_delete::live_slot_json(rows))
+    };
+    let main_exists = slot_json(&main_probe, 0).and_then(|v| v.as_bool()) == Some(true);
     if !main_exists {
         return Err(PortError::new(
             PortErrorKind::NotFound,
             format!("session_not_found: {}", parsed.session_id),
         ));
     }
-    let governing_parent_id = super::session_delete::live_slot_json(&main_probe[1])
+    let governing_parent_id = slot_json(&main_probe, 1)
         .and_then(|v| v.as_str().map(str::trim).map(ToOwned::to_owned))
         .filter(|p| !p.is_empty());
 
@@ -327,12 +332,10 @@ pub(super) async fn handle_delete_session(
         let (results, _) =
             super::session_delete::read_meta_selectors(runtime, &ws, selectors).await?;
         if let Some(ref pid) = governing_parent_id {
-            let p_base = chunk.len() * TARGET_SELECTOR_STRIDE;
-            let parent_live = super::session_delete::live_slot_json(&results[p_base])
-                .and_then(|v| v.as_bool())
-                == Some(true);
+            let p_base = chunk.len().saturating_mul(TARGET_SELECTOR_STRIDE);
+            let parent_live = slot_json(&results, p_base).and_then(|v| v.as_bool()) == Some(true);
             if parent_live {
-                let p_user_id = super::session_delete::live_slot_json(&results[p_base + 1]);
+                let p_user_id = slot_json(&results, p_base.saturating_add(1));
                 all_parents.insert(
                     pid.clone(),
                     super::session_delete::session_record_from_slots(
@@ -346,10 +349,8 @@ pub(super) async fn handle_delete_session(
             }
         }
         for (idx, id) in chunk.iter().enumerate() {
-            let base = idx * TARGET_SELECTOR_STRIDE;
-            let live = super::session_delete::live_slot_json(&results[base])
-                .and_then(|v| v.as_bool())
-                == Some(true);
+            let base = idx.saturating_mul(TARGET_SELECTOR_STRIDE);
+            let live = slot_json(&results, base).and_then(|v| v.as_bool()) == Some(true);
             if !live {
                 if id == &parsed.session_id {
                     return Err(PortError::new(
@@ -359,12 +360,12 @@ pub(super) async fn handle_delete_session(
                 }
                 continue;
             }
-            let user_id = super::session_delete::live_slot_json(&results[base + 1]);
-            let parent_session_id = super::session_delete::live_slot_json(&results[base + 2]);
-            let machine_id = super::session_delete::live_slot_json(&results[base + 3]);
-            let project = super::session_delete::live_slot_json(&results[base + 4]);
-            let status = super::session_delete::live_slot_json(&results[base + 5]);
-            let archived = super::session_delete::live_slot_json(&results[base + 6])
+            let user_id = slot_json(&results, base.saturating_add(1));
+            let parent_session_id = slot_json(&results, base.saturating_add(2));
+            let machine_id = slot_json(&results, base.saturating_add(3));
+            let project = slot_json(&results, base.saturating_add(4));
+            let status = slot_json(&results, base.saturating_add(5));
+            let archived = slot_json(&results, base.saturating_add(6))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             if !archived && is_meta_status_busy(status.as_ref()) {
@@ -413,12 +414,11 @@ pub(super) async fn handle_delete_session(
 
             let mut parents_by_id = std::collections::HashMap::new();
             if let Some(pid) = chunk_parent_id {
-                let p_base = chunk.len() * TARGET_SELECTOR_STRIDE;
-                let parent_live = super::session_delete::live_slot_json(&results[p_base])
-                    .and_then(|v| v.as_bool())
-                    == Some(true);
+                let p_base = chunk.len().saturating_mul(TARGET_SELECTOR_STRIDE);
+                let parent_live =
+                    slot_json(&results, p_base).and_then(|v| v.as_bool()) == Some(true);
                 if parent_live {
-                    let p_user_id = super::session_delete::live_slot_json(&results[p_base + 1]);
+                    let p_user_id = slot_json(&results, p_base.saturating_add(1));
                     parents_by_id.insert(
                         pid.to_owned(),
                         super::session_delete::session_record_from_slots(
@@ -436,10 +436,8 @@ pub(super) async fn handle_delete_session(
             let mut chunk_records = Vec::with_capacity(chunk.len());
             let mut any_busy = false;
             for (idx, id) in chunk.iter().enumerate() {
-                let base = idx * TARGET_SELECTOR_STRIDE;
-                let live = super::session_delete::live_slot_json(&results[base])
-                    .and_then(|v| v.as_bool())
-                    == Some(true);
+                let base = idx.saturating_mul(TARGET_SELECTOR_STRIDE);
+                let live = slot_json(&results, base).and_then(|v| v.as_bool()) == Some(true);
                 if !live {
                     if id == &parsed.session_id && deleted_ids.is_empty() {
                         return Err(PortError::new(
@@ -449,12 +447,12 @@ pub(super) async fn handle_delete_session(
                     }
                     continue;
                 }
-                let user_id = super::session_delete::live_slot_json(&results[base + 1]);
-                let parent_session_id = super::session_delete::live_slot_json(&results[base + 2]);
-                let machine_id = super::session_delete::live_slot_json(&results[base + 3]);
-                let project = super::session_delete::live_slot_json(&results[base + 4]);
-                let status = super::session_delete::live_slot_json(&results[base + 5]);
-                let archived = super::session_delete::live_slot_json(&results[base + 6])
+                let user_id = slot_json(&results, base.saturating_add(1));
+                let parent_session_id = slot_json(&results, base.saturating_add(2));
+                let machine_id = slot_json(&results, base.saturating_add(3));
+                let project = slot_json(&results, base.saturating_add(4));
+                let status = slot_json(&results, base.saturating_add(5));
+                let archived = slot_json(&results, base.saturating_add(6))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 if !archived && is_meta_status_busy(status.as_ref()) {
@@ -553,18 +551,15 @@ pub(super) async fn handle_delete_session(
                 let mut live_ids = Vec::with_capacity(chunk.len());
                 let mut recs = Vec::with_capacity(chunk.len());
                 for (idx, id) in chunk.iter().enumerate() {
-                    let base = idx * TARGET_SELECTOR_STRIDE;
-                    let live = super::session_delete::live_slot_json(&results[base])
-                        .and_then(|v| v.as_bool())
-                        == Some(true);
+                    let base = idx.saturating_mul(TARGET_SELECTOR_STRIDE);
+                    let live = slot_json(&results, base).and_then(|v| v.as_bool()) == Some(true);
                     if !live {
                         continue;
                     }
-                    let user_id = super::session_delete::live_slot_json(&results[base + 1]);
-                    let parent_session_id =
-                        super::session_delete::live_slot_json(&results[base + 2]);
-                    let machine_id = super::session_delete::live_slot_json(&results[base + 3]);
-                    let project = super::session_delete::live_slot_json(&results[base + 4]);
+                    let user_id = slot_json(&results, base.saturating_add(1));
+                    let parent_session_id = slot_json(&results, base.saturating_add(2));
+                    let machine_id = slot_json(&results, base.saturating_add(3));
+                    let project = slot_json(&results, base.saturating_add(4));
                     live_ids.push(id.clone());
                     recs.push(super::session_delete::session_record_from_slots(
                         id.clone(),
@@ -878,10 +873,10 @@ pub(super) async fn handle_local_projects(
                 } => {
                     let mut req = json!({"type":"local-project/browse-dir","workspaceId":ws.0});
                     if let Some(path) = path {
-                        req["absolutePath"] = json!(path);
+                        crate::util::json_set(&mut req, "absolutePath", json!(path))?;
                     }
                     if let Some(cursor) = cursor {
-                        req["cursor"] = json!(cursor);
+                        crate::util::json_set(&mut req, "cursor", json!(cursor))?;
                     }
                     (machine_id, "directory", req)
                 }
@@ -902,9 +897,17 @@ pub(super) async fn handle_local_projects(
                     "project",
                     json!({"type":"local-project/add","rootPath":path,"workspace":ws.0}),
                 ),
-                _ => unreachable!(),
+                LocalProjectsParams::Cancel { .. } | LocalProjectsParams::Machines { .. } => {
+                    lody_telemetry::tracing::error!(
+                        "unexpected local-project action after dispatch"
+                    );
+                    return Err(PortError::new(
+                        PortErrorKind::Internal,
+                        "unexpected_local_project_action",
+                    ));
+                }
             };
-            request["machineId"] = json!(mid);
+            crate::util::json_set(&mut request, "machineId", json!(mid))?;
             let mut result = best_effort_feature_rpc(
                 runtime,
                 &ws,
@@ -921,10 +924,10 @@ pub(super) async fn handle_local_projects(
             }
             if outcome == "project" {
                 return Ok(
-                    json!({"outcome":outcome,"project":{"id":result["localProjectId"],"name":result["name"],"kind":"local","machineId":mid,"rootPath":result["rootPath"]}}),
+                    json!({"outcome":outcome,"project":{"id":json_get(&result, "localProjectId"),"name":json_get(&result, "name"),"kind":"local","machineId":mid,"rootPath":json_get(&result, "rootPath")}}),
                 );
             }
-            result["outcome"] = json!(outcome);
+            crate::util::json_set(&mut result, "outcome", json!(outcome))?;
             Ok(result)
         }
     }
@@ -1085,8 +1088,8 @@ pub(super) async fn handle_agent_roles(
         ]
         .iter()
         .all(|f| current_json.get(*f) == base.get(*f))
-            && role_targets_signature(&current_json["targets"])
-                == role_targets_signature(&base["targets"]);
+            && role_targets_signature(json_get(&current_json, "targets"))
+                == role_targets_signature(json_get(base, "targets"));
         if !same {
             return Err(role_error("role_conflict"));
         }
@@ -1170,8 +1173,8 @@ fn role_targets_signature(targets: &Value) -> String {
         .flatten()
         .map(|t| {
             json!([
-                t["machineId"],
-                t["agentConfigId"],
+                json_get(t, "machineId"),
+                json_get(t, "agentConfigId"),
                 t.get("alias"),
                 t.get("runConfig")
             ])
@@ -1224,11 +1227,17 @@ fn plan_role_save(
     user_id: &str,
     now: i64,
 ) -> PortResult<Option<Value>> {
-    let fields = &params["fields"];
-    let name = fields["name"].as_str().unwrap_or_default();
-    let description = fields["description"].as_str();
-    let prompt_prefix = fields["promptPrefix"].as_str();
-    let visibility = fields["visibility"].as_str().unwrap_or_default();
+    let fields = json_get(params, "fields");
+    let name = fields
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let description = fields.get("description").and_then(Value::as_str);
+    let prompt_prefix = fields.get("promptPrefix").and_then(Value::as_str);
+    let visibility = fields
+        .get("visibility")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     let emoji = fields.get("emoji").filter(|v| !v.is_null());
     let slug = role_slug(name);
     if slug.is_empty()
@@ -1274,7 +1283,7 @@ fn plan_role_save(
             .ok_or_else(|| role_error("role_invalid"))?;
         let existing: BTreeMap<String, Value> = raw_role_targets(raw)
             .into_iter()
-            .filter_map(|t| Some((t["machineId"].as_str()?.to_string(), t)))
+            .filter_map(|t| Some((t.get("machineId").and_then(Value::as_str)?.to_string(), t)))
             .collect();
         let multi = inputs.len() > 1;
         let mut seen = BTreeSet::new();
@@ -1282,10 +1291,10 @@ fn plan_role_save(
         let mut built = Vec::new();
         for input in inputs {
             let (Some(machine_id), Some(agent_config_id)) = (
-                input["machineId"]
+                json_get(input, "machineId")
                     .as_str()
                     .filter(|s| is_role_identifier(s)),
-                input["agentConfigId"]
+                json_get(input, "agentConfigId")
                     .as_str()
                     .filter(|s| is_role_identifier(s)),
             ) else {
@@ -1295,8 +1304,9 @@ fn plan_role_save(
                 return Err(role_error("role_invalid"));
             }
             let prior = existing.get(machine_id);
-            let binding_changed =
-                prior.is_none_or(|p| p["agentConfigId"].as_str() != Some(agent_config_id));
+            let binding_changed = prior.is_none_or(|p| {
+                p.get("agentConfigId").and_then(Value::as_str) != Some(agent_config_id)
+            });
             if binding_changed
                 && !before
                     .agents
@@ -1306,7 +1316,7 @@ fn plan_role_save(
                 return Err(role_error("role_target_unavailable"));
             }
             let mut run_config = public_role_run_config(input.get("runConfig"));
-            if let Some(memory) = prior.and_then(|p| p["runConfig"].get("memory")) {
+            if let Some(memory) = prior.and_then(|p| json_get(p, "runConfig").get("memory")) {
                 run_config.insert("memory".to_string(), memory.clone());
             }
             let mut entry = serde_json::Map::new();
@@ -1319,7 +1329,7 @@ fn plan_role_save(
             entry.insert("agentConfigId".to_string(), json!(agent_config_id));
             entry.insert("runConfig".to_string(), Value::Object(run_config));
             if multi
-                && let Some(alias) = input["alias"]
+                && let Some(alias) = json_get(input, "alias")
                     .as_str()
                     .map(|a| a.trim().chars().take(60).collect::<String>())
                     .filter(|a| !a.is_empty() && !role_slug(a).is_empty())
@@ -1423,12 +1433,16 @@ fn raw_role_targets(raw: Option<&Value>) -> Vec<Value> {
     let Some(raw) = raw else {
         return Vec::new();
     };
-    if raw["v"] == 2 {
-        return raw["targets"].as_array().cloned().unwrap_or_default();
+    if json_get(raw, "v") == 2 {
+        return raw
+            .get("targets")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
     }
     let mut out = vec![raw.clone()];
     out.extend(
-        raw["additionalTargets"]
+        json_get(raw, "additionalTargets")
             .as_array()
             .cloned()
             .unwrap_or_default(),
@@ -1455,14 +1469,18 @@ pub(super) async fn handle_agent_provider_operation(
     effective_workspace: Option<WorkspaceId>,
     params: Value,
 ) -> PortResult<Value> {
-    let action = params["action"].as_str().unwrap_or_default().to_string();
-    let machine_id = params["machineId"]
+    let action = params
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let machine_id = json_get(&params, "machineId")
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "invalid_params: machineId"))?
         .to_string();
-    let config_id = params["id"]
+    let config_id = json_get(&params, "id")
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -1479,21 +1497,25 @@ pub(super) async fn handle_agent_provider_operation(
             .await
             .and_then(|rows| {
                 rows.into_iter().find_map(|r| {
-                    (r.key.len() == 2
-                        && r.key[0].as_str() == Some("agentConfig")
-                        && r.key[1].as_str() == Some(id))
+                    matches!(r.key.as_slice(), [k0, k1] if k0.as_str() == Some("agentConfig") && k1.as_str() == Some(id))
                     .then_some(r.value)
                     .flatten()
                 })
             })
             .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "provider_not_found"))?,
-        None => json!({ "cliType": params["cliType"], "agentType": params["agentType"] }),
+        None => json!({ "cliType": json_get(&params, "cliType"), "agentType": json_get(&params, "agentType") }),
     };
-    let agent_type = config["agentType"].as_str().unwrap_or_default().to_string();
+    let agent_type = config
+        .get("agentType")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     let (method, rpc_params) = match action.as_str() {
         "binary-status" | "binary-install" => {
-            if !matches!(config["cliType"].as_str(), Some("builtin" | "registry"))
-                || agent_type.is_empty()
+            if !matches!(
+                config.get("cliType").and_then(Value::as_str),
+                Some("builtin" | "registry")
+            ) || agent_type.is_empty()
             {
                 return Err(PortError::new(
                     PortErrorKind::InvalidInput,
@@ -1532,12 +1554,12 @@ pub(super) async fn handle_agent_provider_operation(
     };
     if action != "pi-extension-scan" {
         let bound = if action == "rate-limits-refresh" {
-            value["configId"].as_str() == config_id
+            value.get("configId").and_then(Value::as_str) == config_id
         } else {
-            value["agentType"].as_str() == Some(agent_type.as_str())
+            value.get("agentType").and_then(Value::as_str) == Some(agent_type.as_str())
         };
-        if value["type"].as_str() != Some(&format!("{method}_response"))
-            || value["machineId"].as_str() != Some(machine_id.as_str())
+        if value.get("type").and_then(Value::as_str) != Some(&format!("{method}_response"))
+            || value.get("machineId").and_then(Value::as_str) != Some(machine_id.as_str())
             || !bound
         {
             return Err(PortError::new(
@@ -1546,10 +1568,10 @@ pub(super) async fn handle_agent_provider_operation(
             ));
         }
     }
-    let success = value["success"] == true;
+    let success = json_get(&value, "success") == true;
     let mut result = json!({ "action": action, "success": success });
     if !success {
-        result["errorCode"] = json!("provider_operation_failed");
+        crate::util::json_set(&mut result, "errorCode", json!("provider_operation_failed"))?;
     }
     match action.as_str() {
         "binary-status" => {
@@ -1561,31 +1583,47 @@ pub(super) async fn handle_agent_provider_operation(
                 "incompatible-host",
                 "error",
             ];
-            let status = value["status"].as_str().filter(|s| STATUSES.contains(s));
+            let status = value
+                .get("status")
+                .and_then(Value::as_str)
+                .filter(|s| STATUSES.contains(s));
             let status = status.ok_or_else(|| {
                 PortError::new(PortErrorKind::Internal, "provider_response_mismatch")
             })?;
-            result["status"] = json!(status);
+            crate::util::json_set(&mut result, "status", json!(status))?;
         }
-        "binary-install" if success => result["status"] = json!("installed"),
+        "binary-install" if success => {
+            crate::util::json_set(&mut result, "status", json!("installed"))?;
+        }
         "pi-extension-scan" => {
-            let extensions: Vec<Value> = value["discovery"]["extensions"]
-                .as_array()
+            let extensions: Vec<Value> = value
+                .get("discovery")
+                .and_then(|v| v.get("extensions"))
+                .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .filter(|e| e["path"].as_str().is_some_and(|p| !p.is_empty()))
+                .filter(|e| {
+                    e.get("path")
+                        .and_then(Value::as_str)
+                        .is_some_and(|p| !p.is_empty())
+                })
                 .map(|e| {
-                    json!({ "path": e["path"], "name": e["name"].as_str().unwrap_or_default(),
-                            "source": e["source"].as_str().unwrap_or_default() })
+                    json!({
+                        "path": json_get(e, "path"),
+                        "name": e.get("name").and_then(Value::as_str).unwrap_or_default(),
+                        "source": e.get("source").and_then(Value::as_str).unwrap_or_default(),
+                    })
                 })
                 .collect();
-            result["extensions"] = Value::Array(extensions);
+            crate::util::json_set(&mut result, "extensions", Value::Array(extensions))?;
         }
         _ => {}
     }
     for name in ["version", "current", "required"] {
-        if let Some(v) = value[name].as_str() {
-            result[name] = json!(v);
+        if let Some(v) = value.get(name).and_then(Value::as_str)
+            && let Some(obj) = result.as_object_mut()
+        {
+            obj.insert(name.to_owned(), json!(v));
         }
     }
     Ok(result)
@@ -1677,31 +1715,35 @@ async fn agent_config_call(
     operation: &str,
     mut payload: Value,
 ) -> PortResult<Value> {
-    payload["machineId"] = json!(machine_id);
-    payload["operation"] = json!(operation);
-    payload["isOwner"] = json!(true);
+    crate::util::json_set(&mut payload, "machineId", json!(machine_id))?;
+    crate::util::json_set(&mut payload, "operation", json!(operation))?;
+    crate::util::json_set(&mut payload, "isOwner", json!(true))?;
     let reply = runtime
         .e2ee_engine()
         .agent_config_rpc_typed(ws, machine_id, operation, payload)
         .await
         .map_err(|_| provider_error("machine_unavailable"))?;
-    if reply["blocked"] == true {
-        return Err(provider_error(if reply["agentBlock"] == "outdated" {
-            "machine_outdated"
-        } else {
-            "setting_read_only"
-        }));
+    if json_get(&reply, "blocked") == true {
+        return Err(provider_error(
+            if json_get(&reply, "agentBlock") == "outdated" {
+                "machine_outdated"
+            } else {
+                "setting_read_only"
+            },
+        ));
     }
-    let outcome = reply["outcome"].clone();
-    if outcome["ok"] == true {
+    let outcome = reply.get("outcome").cloned().unwrap_or(Value::Null);
+    if json_get(&outcome, "ok") == true {
         return Ok(outcome);
     }
-    Err(provider_error(match outcome["code"].as_str() {
-        Some("conflict") => "provider_conflict",
-        Some("not-found") => "provider_not_found",
-        Some("invalid") => "invalid_provider",
-        _ => "machine_unavailable",
-    }))
+    Err(provider_error(
+        match outcome.get("code").and_then(Value::as_str) {
+            Some("conflict") => "provider_conflict",
+            Some("not-found") => "provider_not_found",
+            Some("invalid") => "invalid_provider",
+            _ => "machine_unavailable",
+        },
+    ))
 }
 
 async fn agent_config_view(
@@ -1711,28 +1753,29 @@ async fn agent_config_view(
     id: &str,
 ) -> PortResult<Value> {
     let listed = agent_config_call(runtime, ws, machine_id, "list", json!({})).await?;
-    listed["configs"]
+    json_get(&listed, "configs")
         .as_array()
         .into_iter()
         .flatten()
-        .find(|c| c["id"] == id)
+        .find(|c| json_get(c, "id") == id)
         .cloned()
         .ok_or_else(|| provider_error("provider_conflict"))
 }
 
 /// `sameProvider` in `provider-machine-change.ts`: the user's edit started from `base`.
 fn same_machine_provider(view: &Value, base: &Value) -> PortResult<()> {
-    let launch = &view["customAcp"];
-    let base_command = text_of(&base["command"]);
+    let launch = json_get(view, "customAcp");
+    let base_command = text_of(json_get(base, "command"));
     let args = launch.get("args").cloned().unwrap_or_else(|| json!([]));
-    let same = view["id"] == base["id"]
-        && view["machineId"] == base["machineId"]
-        && text_of(&view["name"]) == text_of(&base["name"])
-        && text_of(&view["prompt"]) == text_of(&base["prompt"])
-        && view["cliType"] == base["cliType"]
-        && view["agentType"] == base["agentType"]
+    let same = json_get(view, "id") == json_get(base, "id")
+        && json_get(view, "machineId") == json_get(base, "machineId")
+        && text_of(json_get(view, "name")) == text_of(json_get(base, "name"))
+        && text_of(json_get(view, "prompt")) == text_of(json_get(base, "prompt"))
+        && json_get(view, "cliType") == json_get(base, "cliType")
+        && json_get(view, "agentType") == json_get(base, "agentType")
         && (base_command.is_empty()
-            || (text_of(&launch["command"]) == base_command && args == base["args"]));
+            || (text_of(json_get(launch, "command")) == base_command
+                && &args == json_get(base, "args")));
     if same {
         Ok(())
     } else {
@@ -1761,7 +1804,7 @@ fn same_displayed_provider(
         "args",
     ]
     .iter()
-    .all(|k| shown[*k] == base[*k]);
+    .all(|k| shown.get(k) == base.get(k));
     if same {
         Ok(())
     } else {
@@ -1770,40 +1813,70 @@ fn same_displayed_provider(
 }
 
 fn provider_review(view: &Value) -> Value {
-    let launch = &view["customAcp"];
+    let launch = json_get(view, "customAcp");
     let mut review = json!({
-        "id": view["id"], "name": text_of(&view["name"]), "revision": view["revision"],
-        "cliType": text_of(&view["cliType"]), "agentType": text_of(&view["agentType"]),
-        "runtime": view["runtimeOverrides"].as_object().into_iter().flatten().map(|(k, v)| {
+        "id": json_get(view, "id"), "name": text_of(json_get(view, "name")), "revision": json_get(view, "revision"),
+        "cliType": text_of(json_get(view, "cliType")), "agentType": text_of(json_get(view, "agentType")),
+        "runtime": view.get("runtimeOverrides").and_then(Value::as_object).into_iter().flatten().map(|(k, v)| {
             v.as_str().map_or_else(|| format!("{k}: {v}"), |s| format!("{k}: {s}"))
         }).collect::<Vec<_>>(),
-        "env": view["env"].as_object().into_iter().flatten().map(|(name, entry)| {
-            entry["value"].as_str().map_or_else(|| json!({ "name": name }),
+        "env": view.get("env").and_then(Value::as_object).into_iter().flatten().map(|(name, entry)| {
+            entry.get("value").and_then(Value::as_str).map_or_else(|| json!({ "name": name }),
                 |v| json!({ "name": name, "value": v }))
         }).collect::<Vec<_>>(),
     });
-    let command = text_of(&launch["command"]);
+    let command = text_of(json_get(launch, "command"));
     if !command.is_empty() {
         let mut parts = vec![command.to_string()];
         parts.extend(
-            launch["args"]
+            json_get(launch, "args")
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
                 .map(ToOwned::to_owned),
         );
-        review["command"] = json!(parts.join(" "));
+        if let Some(obj) = review.as_object_mut() {
+            obj.insert("command".to_owned(), json!(parts.join(" ")));
+        }
     }
-    if view["codexAuth"]["mode"] == "api-key" && !text_of(&view["codexAuth"]["baseUrl"]).is_empty()
+    if view
+        .get("codexAuth")
+        .and_then(|v| v.get("mode"))
+        .unwrap_or(&Value::Null)
+        == "api-key"
+        && !text_of(
+            view.get("codexAuth")
+                .and_then(|v| v.get("baseUrl"))
+                .unwrap_or(&Value::Null),
+        )
+        .is_empty()
     {
-        review["endpoint"] = view["codexAuth"]["baseUrl"].clone();
+        if let Some(obj) = review.as_object_mut() {
+            obj.insert(
+                "endpoint".to_owned(),
+                view.get("codexAuth")
+                    .and_then(|v| v.get("baseUrl"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            );
+        }
     }
-    if !text_of(&view["magpieGatewayUrl"]).is_empty() {
-        review["gateway"] = view["magpieGatewayUrl"].clone();
+    if !text_of(json_get(view, "magpieGatewayUrl")).is_empty() {
+        if let Some(obj) = review.as_object_mut() {
+            obj.insert(
+                "gateway".to_owned(),
+                view.get("magpieGatewayUrl").cloned().unwrap_or(Value::Null),
+            );
+        }
     }
-    if !text_of(&view["prompt"]).is_empty() {
-        review["prompt"] = view["prompt"].clone();
+    if !text_of(json_get(view, "prompt")).is_empty() {
+        if let Some(obj) = review.as_object_mut() {
+            obj.insert(
+                "prompt".to_owned(),
+                view.get("prompt").cloned().unwrap_or(Value::Null),
+            );
+        }
     }
     review
 }
@@ -1833,16 +1906,16 @@ async fn change_through_machine(
     }
     let mid = machine.item.id.as_str();
     let call = |op: &'static str, payload: Value| agent_config_call(runtime, ws, mid, op, payload);
-    let action = text_of(&params["action"]);
+    let action = text_of(json_get(params, "action"));
     match action {
         "reviewRead" => {
-            let id = text_of(&params["id"]);
+            let id = text_of(json_get(params, "id"));
             let listed = call("list", json!({})).await?;
-            let view = listed["pendingReview"]
+            let view = json_get(&listed, "pendingReview")
                 .as_array()
                 .into_iter()
                 .flatten()
-                .find(|v| v["id"] == id)
+                .find(|v| json_get(v, "id") == id)
                 .ok_or_else(|| provider_error("provider_conflict"))?;
             return Ok(AgentChange {
                 review: Some(provider_review(view)),
@@ -1850,11 +1923,11 @@ async fn change_through_machine(
             });
         }
         "review" => {
-            let id = text_of(&params["id"]).to_string();
-            let decision = text_of(&params["decision"]);
+            let id = text_of(json_get(params, "id")).to_string();
+            let decision = text_of(json_get(params, "decision"));
             call(
                 "review",
-                json!({ "id": id, "expectedRevision": params["revision"], "decision": decision }),
+                json!({ "id": id, "expectedRevision": json_get(params, "revision"), "decision": decision }),
             )
             .await?;
             return Ok(if decision == "keep" {
@@ -1873,8 +1946,8 @@ async fn change_through_machine(
             if !machine.item.supports_setup {
                 return Err(provider_error("provider_setup_unsupported"));
             }
-            let setup = &params["setup"];
-            let id = text_of(&setup["id"]).to_string();
+            let setup = json_get(params, "setup");
+            let id = text_of(json_get(setup, "id")).to_string();
             let retry = action == "retrySetup";
             let mut change = AgentChange {
                 remove_setup: Some(id.clone()),
@@ -1888,8 +1961,8 @@ async fn change_through_machine(
                     .find(|s| s.id == id)
                     .filter(|s| {
                         s.can_retry
-                            && Some(s.attempt) == setup["attempt"].as_u64()
-                            && s.status == text_of(&setup["status"])
+                            && Some(s.attempt) == setup.get("attempt").and_then(Value::as_u64)
+                            && s.status == text_of(json_get(setup, "status"))
                     })
                     .ok_or_else(|| provider_error("provider_conflict"))?;
                 let mut next = current.clone();
@@ -1910,16 +1983,16 @@ async fn change_through_machine(
             return Ok(change);
         }
         "delete" => {
-            let base = &params["base"];
-            let view = agent_config_view(runtime, ws, mid, text_of(&base["id"])).await?;
+            let base = json_get(params, "base");
+            let view = agent_config_view(runtime, ws, mid, text_of(json_get(base, "id"))).await?;
             same_machine_provider(&view, base)?;
             call(
                 "delete",
-                json!({ "id": view["id"], "expectedRevision": view["revision"] }),
+                json!({ "id": json_get(&view, "id"), "expectedRevision": json_get(&view, "revision") }),
             )
             .await?;
             return Ok(AgentChange {
-                remove_provider: Some(text_of(&view["id"]).to_string()),
+                remove_provider: Some(text_of(json_get(&view, "id")).to_string()),
                 ..AgentChange::default()
             });
         }
@@ -1932,11 +2005,11 @@ async fn change_through_machine(
         }
     }
 
-    let fields = &params["fields"];
-    let id = text_of(&params["id"]).to_string();
+    let fields = json_get(params, "fields");
+    let id = text_of(json_get(params, "id")).to_string();
     let base = params.get("base").filter(|b| !b.is_null());
-    let name = text_of(&fields["name"]).trim().to_string();
-    let field_args: Vec<String> = fields["args"]
+    let name = text_of(json_get(fields, "name")).trim().to_string();
+    let field_args: Vec<String> = json_get(fields, "args")
         .as_array()
         .into_iter()
         .flatten()
@@ -1952,24 +2025,31 @@ async fn change_through_machine(
     if has_nul || name.is_empty() {
         return Err(provider_error("invalid_provider"));
     }
-    let cli_type = text_of(&fields["cliType"]).to_string();
-    let agent_type = text_of(&fields["agentType"]).to_string();
+    let cli_type = text_of(json_get(fields, "cliType")).to_string();
+    let agent_type = text_of(json_get(fields, "agentType")).to_string();
     let mut hidden = BTreeSet::new();
     let mut view_revision = None;
     let mut config = if let Some(base) = base {
-        if base["machineId"] != mid || base["id"] != id.as_str() {
+        if json_get(base, "machineId") != mid || json_get(base, "id") != id.as_str() {
             return Err(provider_error("provider_conflict"));
         }
         let view = agent_config_view(runtime, ws, mid, &id).await?;
         same_machine_provider(&view, base)?;
-        if cli_type != text_of(&base["cliType"]) || agent_type != text_of(&base["agentType"]) {
+        if cli_type != text_of(json_get(base, "cliType"))
+            || agent_type != text_of(json_get(base, "agentType"))
+        {
             return Err(provider_error("provider_identity_immutable"));
         }
-        view_revision = view["revision"].as_u64();
+        view_revision = view.get("revision").and_then(Value::as_u64);
         let mut config = view.clone();
         let mut readable = serde_json::Map::new();
-        for (key, entry) in view["env"].as_object().into_iter().flatten() {
-            match entry["value"].as_str() {
+        for (key, entry) in view
+            .get("env")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            match entry.get("value").and_then(Value::as_str) {
                 Some(v) => {
                     readable.insert(key.clone(), json!(v));
                 }
@@ -1981,7 +2061,7 @@ async fn change_through_machine(
         if let Some(obj) = config.as_object_mut() {
             obj.remove("revision");
         }
-        config["env"] = Value::Object(readable);
+        crate::util::json_set(&mut config, "env", Value::Object(readable))?;
         config
     } else {
         if !is_uuid(&id) {
@@ -2011,50 +2091,81 @@ async fn change_through_machine(
     let advanced = ["description", "envPatch", "runtimeOverrides"];
     if base.is_some()
         && advanced.iter().any(|k| !fields[*k].is_null())
-        && fields["detailRevision"].as_str() != view_revision.map(|r| r.to_string()).as_deref()
+        && fields.get("detailRevision").and_then(Value::as_str)
+            != view_revision.map(|r| r.to_string()).as_deref()
     {
         return Err(provider_error("provider_conflict"));
     }
-    if let Some(description) = fields["description"].as_str() {
-        config["description"] = json!(description);
+    if let Some(description) = fields.get("description").and_then(Value::as_str) {
+        crate::util::json_set(&mut config, "description", json!(description))?;
     }
-    let patch = fields["envPatch"].as_object().cloned().unwrap_or_default();
+    let patch = fields
+        .get("envPatch")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
     for (key, value) in &patch {
         match value {
             Value::Null => {
-                if let Some(env) = config["env"].as_object_mut() {
+                if let Some(env) = config.get_mut("env").and_then(Value::as_object_mut) {
                     env.remove(key);
                 }
             }
-            Value::String(s) if !s.contains('\0') => config["env"][key] = json!(s),
+            Value::String(s) if !s.contains('\0') => {
+                let Some(env) = config.get_mut("env").and_then(Value::as_object_mut) else {
+                    return Err(provider_error("invalid_provider_env"));
+                };
+                env.insert(key.clone(), json!(s));
+            }
             _ => return Err(provider_error("invalid_provider_env")),
         }
     }
-    if let Some(overrides) = fields["runtimeOverrides"].as_object() {
+    if let Some(overrides) = fields.get("runtimeOverrides").and_then(Value::as_object) {
         let kept: serde_json::Map<String, Value> = overrides
             .iter()
             .filter(|(k, v)| PROVIDER_OVERRIDE_KEYS.contains(&k.as_str()) && !v.is_null())
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        config["runtimeOverrides"] = Value::Object(kept);
+        crate::util::json_set(&mut config, "runtimeOverrides", Value::Object(kept))?;
     }
-    config["name"] = json!(name);
-    config["prompt"] = json!(text_of(&fields["prompt"]));
-    let command = text_of(&fields["command"]).trim().to_string();
+    crate::util::json_set(&mut config, "name", json!(name))?;
+    crate::util::json_set(
+        &mut config,
+        "prompt",
+        json!(text_of(json_get(fields, "prompt"))),
+    )?;
+    let command = text_of(json_get(fields, "command")).trim().to_string();
     if cli_type == "custom" {
         if !command.is_empty() {
-            let mut launch = config["customAcp"].as_object().cloned().unwrap_or_default();
+            let mut launch = config
+                .get("customAcp")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
             launch.insert("command".to_string(), json!(command));
             launch.insert("args".to_string(), json!(field_args));
-            config["customAcp"] = Value::Object(launch);
-        } else if base.is_none() || text_of(&config["customAcp"]["command"]).is_empty() {
+            crate::util::json_set(&mut config, "customAcp", Value::Object(launch))?;
+        } else if base.is_none()
+            || text_of(
+                config
+                    .get("customAcp")
+                    .and_then(|v| v.get("command"))
+                    .unwrap_or(&Value::Null),
+            )
+            .is_empty()
+        {
             return Err(provider_error("invalid_provider_command"));
         }
     } else if !command.is_empty() || !field_args.is_empty() {
         return Err(provider_error("invalid_provider_command"));
     }
     let mut env = serde_json::Map::new();
-    for (key, value) in config["env"].as_object().into_iter().flatten() {
+    for (key, value) in config
+        .get("env")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
         env.insert(key.clone(), json!(text_of(value)));
     }
     for key in &hidden {
@@ -2062,8 +2173,8 @@ async fn change_through_machine(
             env.insert(key.clone(), Value::Null);
         }
     }
-    config["env"] = Value::Object(env);
-    let has_override = config["runtimeOverrides"]
+    crate::util::json_set(&mut config, "env", Value::Object(env))?;
+    let has_override = json_get(&config, "runtimeOverrides")
         .as_object()
         .into_iter()
         .flatten()
@@ -2077,9 +2188,9 @@ async fn change_through_machine(
         && cli_type == "builtin"
         && machine.item.supports_setup
         && agent_type != "deepseek"
-        && (!has_override || !config["codexAuth"].is_null());
+        && (!has_override || !config.get("codexAuth").is_none_or(Value::is_null));
     let expected_revision = match base {
-        Some(_) => fields["detailRevision"]
+        Some(_) => json_get(fields, "detailRevision")
             .as_str()
             .and_then(|r| r.parse::<u64>().ok())
             .filter(|r| *r > 0)
@@ -2089,19 +2200,19 @@ async fn change_through_machine(
     };
     let mut payload = json!({ "expectedRevision": expected_revision, "config": config });
     if setup {
-        payload["setup"] = json!(true);
+        crate::util::json_set(&mut payload, "setup", json!(true))?;
     }
     call("save", payload).await?;
-    let launch = &config["customAcp"];
+    let launch = json_get(&config, "customAcp");
     let provider = lody_mobile_projection::ProviderItem {
         id: id.clone(),
         machine_id: mid.to_string(),
         name: name.clone(),
-        prompt: text_of(&config["prompt"]).to_string(),
+        prompt: text_of(json_get(&config, "prompt")).to_string(),
         cli_type,
-        agent_type: text_of(&config["agentType"]).to_string(),
-        command: text_of(&launch["command"]).to_string(),
-        args: launch["args"]
+        agent_type: text_of(json_get(&config, "agentType")).to_string(),
+        command: text_of(json_get(launch, "command")).to_string(),
+        args: json_get(launch, "args")
             .as_array()
             .into_iter()
             .flatten()
@@ -2170,14 +2281,24 @@ async fn agent_providers_change(
     user_id: Option<&str>,
     params: &Value,
 ) -> PortResult<lody_mobile_projection::AgentProvidersResult> {
-    let action = text_of(&params["action"]);
+    let action = text_of(json_get(params, "action"));
     if action != "reviewRead" {
         require_writable(runtime, ws)?;
     }
     let selected = match action {
-        "delete" | "refresh" => text_of(&params["base"]["machineId"]),
-        "retrySetup" | "deleteSetup" => text_of(&params["setup"]["machineId"]),
-        _ => text_of(&params["machineId"]),
+        "delete" | "refresh" => text_of(
+            params
+                .get("base")
+                .and_then(|v| v.get("machineId"))
+                .unwrap_or(&Value::Null),
+        ),
+        "retrySetup" | "deleteSetup" => text_of(
+            params
+                .get("setup")
+                .and_then(|v| v.get("machineId"))
+                .unwrap_or(&Value::Null),
+        ),
+        _ => text_of(json_get(params, "machineId")),
     }
     .to_string();
     let mut rows = snap.machine_rows.clone();
@@ -2200,12 +2321,12 @@ async fn agent_providers_change(
         if !machine.item.online {
             return Err(provider_error("machine_unavailable"));
         }
-        let base = &params["base"];
+        let base = json_get(params, "base");
         same_displayed_provider(
             result
                 .providers
                 .iter()
-                .find(|p| p.id == text_of(&base["id"])),
+                .find(|p| p.id == text_of(json_get(base, "id"))),
             base,
         )?;
         let value = best_effort_feature_rpc(
@@ -2213,19 +2334,19 @@ async fn agent_providers_change(
             ws,
             &selected,
             "machine/acp-capabilities-refresh",
-            json!({ "configId": base["id"], "force": true }),
+            json!({ "configId": json_get(base, "id"), "force": true }),
         )
         .await
         .map_err(|_| provider_error("provider_refresh_unknown"))?;
-        if value["machineId"] != selected.as_str()
-            || value["configId"] != base["id"]
-            || value["cliType"] != base["cliType"]
-            || value["agentType"] != base["agentType"]
+        if json_get(&value, "machineId") != selected.as_str()
+            || json_get(&value, "configId") != json_get(base, "id")
+            || json_get(&value, "cliType") != json_get(base, "cliType")
+            || json_get(&value, "agentType") != json_get(base, "agentType")
         {
             return Err(provider_error("provider_refresh_failed"));
         }
-        let auth_required = value["authRequired"] == true;
-        if value["success"] != true && !auth_required {
+        let auth_required = json_get(&value, "authRequired") == true;
+        if json_get(&value, "success") != true && !auth_required {
             return Err(provider_error("provider_refresh_failed"));
         }
         result.auth_required = Some(auth_required);
@@ -2291,19 +2412,22 @@ async fn read_provider_target(
     };
     let row = |kind: &str| {
         rows.iter()
-            .find(|r| r.key.len() == 2 && r.key[0] == kind && r.key[1] == id.as_str())
+            .find(|r| matches!(r.key.as_slice(), [k0, k1] if k0 == kind && k1 == id.as_str()))
             .and_then(|r| r.value.clone())
             .unwrap_or(Value::Null)
     };
     let direct = row("agentConfig");
-    let pending = direct["id"] != id.as_str();
+    let pending = json_get(&direct, "id") != id.as_str();
     let config = if pending {
-        row("providerSetup")["config"].clone()
+        row("providerSetup")
+            .get("config")
+            .cloned()
+            .unwrap_or(Value::Null)
     } else {
         direct
     };
-    if config["id"] != id.as_str()
-        || config["machineId"] != machine_id.as_str()
+    if json_get(&config, "id") != id.as_str()
+        || json_get(&config, "machineId") != machine_id.as_str()
         || !row("providerSetupCancellation").is_null()
     {
         return Err(provider_error("provider_not_found"));
@@ -2314,7 +2438,11 @@ async fn read_provider_target(
     Ok(ProviderTarget {
         ws,
         coord,
-        rate_limits_query: capability["rateLimits"]["query"] == true,
+        rate_limits_query: capability
+            .get("rateLimits")
+            .and_then(|v| v.get("query"))
+            .unwrap_or(&Value::Null)
+            == true,
         capability,
         machine_id,
         id,
@@ -2336,7 +2464,9 @@ fn provider_capabilities(raw: &Value, config: &Value) -> Value {
             .iter()
             .any(|w| lower.contains(w))
             || lower.match_indices("api").any(|(i, _)| {
-                let rest = &lower[i + 3..];
+                let Some(rest) = lower.get(i.saturating_add(3)..) else {
+                    return false;
+                };
                 rest.starts_with("key") || rest.get(1..).is_some_and(|r| r.starts_with("key"))
             })
     };
@@ -2345,11 +2475,13 @@ fn provider_capabilities(raw: &Value, config: &Value) -> Value {
             .into_iter()
             .flatten()
             .filter_map(|item| {
-                let id = item[id_key].as_str().or_else(|| item["value"].as_str())?;
+                let id = item[id_key]
+                    .as_str()
+                    .or_else(|| item.get("value").and_then(Value::as_str))?;
                 (!id.is_empty()).then(|| {
-                    let name = item["name"]
+                    let name = json_get(item, "name")
                         .as_str()
-                        .or_else(|| item["label"].as_str())
+                        .or_else(|| item.get("label").and_then(Value::as_str))
                         .filter(|n| !n.is_empty())
                         .unwrap_or(id);
                     json!({ "id": id, "name": name })
@@ -2357,48 +2489,57 @@ fn provider_capabilities(raw: &Value, config: &Value) -> Value {
             })
             .collect()
     };
-    let auth_methods: Vec<Value> = raw["authMethods"]
+    let auth_methods: Vec<Value> = json_get(raw, "authMethods")
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|m| m["type"] == "agent" && !text_of(&m["id"]).is_empty())
+        .filter(|m| json_get(m, "type") == "agent" && !text_of(json_get(m, "id")).is_empty())
         .map(|m| {
-            let id = text_of(&m["id"]);
-            let name = m["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(id);
+            let id = text_of(json_get(m, "id"));
+            let name = m
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|n| !n.is_empty())
+                .unwrap_or(id);
             json!({ "id": id.chars().take(1024).collect::<String>(),
                     "name": name.chars().take(4096).collect::<String>() })
         })
         .collect();
-    let options: Vec<Value> = raw["configOptions"]
+    let options: Vec<Value> = json_get(raw, "configOptions")
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|o| !text_of(&o["id"]).is_empty() && !sensitive(text_of(&o["id"])))
+        .filter(|o| !text_of(json_get(o, "id")).is_empty() && !sensitive(text_of(json_get(o, "id"))))
         .map(|o| {
-            let id = text_of(&o["id"]);
+            let id = text_of(json_get(o, "id"));
             let mut option = json!({
                 "id": id,
-                "name": o["name"].as_str().filter(|n| !n.is_empty()).unwrap_or(id),
-                "type": if o["type"] == "boolean" { "boolean" } else { "select" },
-                "choices": o["options"].as_array().into_iter().flatten().flat_map(|item| {
-                    if item["options"].is_array() {
-                        choices(&item["options"], "id")
+                "name": o.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or(id),
+                "type": if json_get(o, "type") == "boolean" { "boolean" } else { "select" },
+                "choices": o.get("options").and_then(Value::as_array).into_iter().flatten().flat_map(|item| {
+                    if item.get("options").is_some_and(Value::is_array) {
+                        choices(json_get(item, "options"), "id")
                     } else {
                         choices(&json!([item]), "id")
                     }
                 }).collect::<Vec<_>>(),
             });
-            if o["currentValue"].is_string() || o["currentValue"].is_boolean() {
-                option["value"] = o["currentValue"].clone();
+            if o.get("currentValue").is_some_and(Value::is_string) || o.get("currentValue").is_some_and(Value::is_boolean) {
+                if let Some(obj) = option.as_object_mut() {
+        obj.insert(
+            "value".to_owned(),
+            o.get("currentValue").cloned().unwrap_or(Value::Null),
+        );
+    }
             }
             option
         })
         .collect();
     json!({
-        "models": choices(&raw["models"], "modelId"),
-        "modes": choices(&raw["modes"], "id"),
-        "sessionTitle": raw["sessionTitle"] == true
-            && !(config["cliType"] == "builtin" && config["agentType"] == "codex"),
+        "models": choices(json_get(raw, "models"), "modelId"),
+        "modes": choices(json_get(raw, "modes"), "id"),
+        "sessionTitle": json_get(raw, "sessionTitle") == true
+            && !(json_get(config, "cliType") == "builtin" && json_get(config, "agentType") == "codex"),
         "authMethods": auth_methods,
         "options": options,
     })
@@ -2419,8 +2560,15 @@ pub(super) async fn handle_agent_provider_detail(
         && let Ok(view) =
             agent_config_view(runtime, &target.ws, &target.machine_id, &target.id).await
     {
-        revision = view["revision"].as_u64().map(|r| r.to_string());
-        let names = view["env"].as_object().cloned().unwrap_or_default();
+        revision = view
+            .get("revision")
+            .and_then(Value::as_u64)
+            .map(|r| r.to_string());
+        let names = view
+            .get("env")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
         env_keys = Some(
             names
                 .keys()
@@ -2429,12 +2577,20 @@ pub(super) async fn handle_agent_provider_detail(
         );
         let readable: serde_json::Map<String, Value> = names
             .iter()
-            .filter_map(|(k, e)| e["value"].as_str().map(|v| (k.clone(), json!(v))))
+            .filter_map(|(k, e)| {
+                e.get("value")
+                    .and_then(Value::as_str)
+                    .map(|v| (k.clone(), json!(v)))
+            })
             .collect();
         config = view;
-        config["env"] = Value::Object(readable);
+        crate::util::json_set(&mut config, "env", Value::Object(readable))?;
     }
-    let env = config["env"].as_object().cloned().unwrap_or_default();
+    let env = config
+        .get("env")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
     let endpoints: Vec<Value> = env
         .iter()
         .filter(|(k, _)| PROVIDER_ENDPOINT_KEYS.contains(&k.as_str()))
@@ -2452,13 +2608,16 @@ pub(super) async fn handle_agent_provider_detail(
         .collect();
     let mut overrides = serde_json::Map::new();
     for key in PROVIDER_OVERRIDE_KEYS {
-        let value = &config["runtimeOverrides"][key];
+        let value = config
+            .get("runtimeOverrides")
+            .and_then(|v| v.get(key))
+            .unwrap_or(&Value::Null);
         if !(value.is_null() || key == "codexPath" && text_of(value).starts_with('\0')) {
             overrides.insert(key.to_string(), value.clone());
         }
     }
-    let cli_type = text_of(&config["cliType"]);
-    let agent_type = text_of(&config["agentType"]);
+    let cli_type = text_of(json_get(&config, "cliType"));
+    let agent_type = text_of(json_get(&config, "agentType"));
     let protocol = &target.protocol;
     let supports_rate_limits =
         protocol_number(protocol, "providerRateLimitsRefresh") >= 1.0 && target.rate_limits_query;
@@ -2492,11 +2651,11 @@ pub(super) async fn handle_agent_provider_detail(
             unavailable.push(json!({ "action": action, "reason": reason }));
         }
     }
-    let title = &config["titleGeneration"];
+    let title = json_get(&config, "titleGeneration");
     let title_generation = if title.is_null() {
         Value::Null
     } else {
-        let values: serde_json::Map<String, Value> = title["configOptionValues"]
+        let values: serde_json::Map<String, Value> = json_get(title, "configOptionValues")
             .as_object()
             .into_iter()
             .flatten()
@@ -2526,7 +2685,7 @@ pub(super) async fn handle_agent_provider_detail(
             use sha2::Digest;
             hex::encode(sha2::Sha256::digest(config.to_string().as_bytes()))
         }),
-        "description": text_of(&config["description"]),
+        "description": text_of(json_get(&config, "description")),
         "env": env_keys.unwrap_or_else(|| env.iter()
             .map(|(k, v)| json!({ "key": k, "hasValue": !text_of(v).is_empty() })).collect()),
         "endpoints": endpoints,
@@ -2541,11 +2700,12 @@ pub(super) async fn handle_agent_provider_detail(
         "supportsRateLimitsRefresh": supports_rate_limits,
         "unavailableActions": unavailable,
     });
-    let codex = &config["codexAuth"];
+    let codex = json_get(&config, "codexAuth");
     if codex.is_object()
-        && (codex["mode"] != "api-key" || text_of(&codex["baseUrl"]).starts_with("https://"))
+        && (json_get(codex, "mode") != "api-key"
+            || text_of(json_get(codex, "baseUrl")).starts_with("https://"))
     {
-        detail["codexAuth"] = codex.clone();
+        crate::util::json_set(&mut detail, "codexAuth", codex.clone())?;
     }
     Ok(detail)
 }
@@ -2576,23 +2736,27 @@ pub(super) async fn handle_agent_provider_probe(
     )
     .await
     .map_err(|_| provider_error("provider_refresh_unknown"))?;
-    if value["machineId"] != target.machine_id.as_str()
-        || value["configId"] != target.id.as_str()
-        || value["cliType"] != target.config["cliType"]
-        || value["agentType"] != target.config["agentType"]
+    if json_get(&value, "machineId") != target.machine_id.as_str()
+        || json_get(&value, "configId") != target.id.as_str()
+        || json_get(&value, "cliType") != json_get(&target.config, "cliType")
+        || json_get(&value, "agentType") != json_get(&target.config, "agentType")
     {
         return Err(provider_error("provider_refresh_failed"));
     }
-    let mut capability = value["capability"].clone();
+    let mut capability = value.get("capability").cloned().unwrap_or(Value::Null);
     if !capability.is_object() {
         capability = json!({});
     }
-    if !value["authMethods"].is_null() {
-        capability["authMethods"] = value["authMethods"].clone();
+    if !value.get("authMethods").is_none_or(Value::is_null) {
+        crate::util::json_set(
+            &mut capability,
+            "authMethods",
+            value.get("authMethods").cloned().unwrap_or(Value::Null),
+        )?;
     }
     Ok(json!({
-        "success": value["success"] == true,
-        "authRequired": value["authRequired"] == true,
+        "success": json_get(&value, "success") == true,
+        "authRequired": json_get(&value, "authRequired") == true,
         "capabilities": provider_capabilities(&capability, &target.config),
     }))
 }
@@ -2606,21 +2770,21 @@ fn auth_state(flow_id: &str, status: &str) -> Value {
 
 fn auth_terminal(state: &Value) -> bool {
     matches!(
-        state["status"].as_str(),
+        state.get("status").and_then(Value::as_str),
         Some("authenticated" | "cancelled" | "error")
     )
 }
 
 /// The final `machine/acp-authenticate` reply as the flow's state (`accept` with `final`).
 fn auth_final_state(flow_id: &str, value: &Value) -> Option<Value> {
-    if value["disposition"] == "input-accepted" {
+    if json_get(value, "disposition") == "input-accepted" {
         return None;
     }
-    let status = match value["disposition"].as_str() {
+    let status = match value.get("disposition").and_then(Value::as_str) {
         Some("authenticated")
-            if value["success"] == true
-                && value["authRequired"] != true
-                && value["capabilitiesRefreshed"] != false =>
+            if json_get(value, "success") == true
+                && json_get(value, "authRequired") != true
+                && json_get(value, "capabilitiesRefreshed") != false =>
         {
             "authenticated"
         }
@@ -2629,17 +2793,25 @@ fn auth_final_state(flow_id: &str, value: &Value) -> Option<Value> {
         _ => "error",
     };
     let mut state = auth_state(flow_id, status);
-    state["methods"] = provider_capabilities(
-        &json!({ "authMethods": value["authMethods"] }),
+    let methods = provider_capabilities(
+        &json!({ "authMethods": json_get(value, "authMethods") }),
         &json!({}),
-    )["authMethods"]
-        .clone();
-    if status == "error" {
-        state["errorCode"] = json!(if value["authRequired"] == true {
-            "provider_auth_required"
-        } else {
-            "provider_auth_failed"
-        });
+    )
+    .get("authMethods")
+    .cloned()
+    .unwrap_or(Value::Null);
+    if let Some(obj) = state.as_object_mut() {
+        obj.insert("methods".to_owned(), methods);
+        if status == "error" {
+            obj.insert(
+                "errorCode".to_owned(),
+                json!(if json_get(value, "authRequired") == true {
+                    "provider_auth_required"
+                } else {
+                    "provider_auth_failed"
+                }),
+            );
+        }
     }
     Some(state)
 }
@@ -2654,7 +2826,7 @@ pub(super) async fn handle_agent_provider_auth(
 ) -> PortResult<Value> {
     let flow_id = super::trimmed_str(params.get("flowId"))
         .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "invalid_params: flowId"))?;
-    let action = text_of(&params["action"]).to_string();
+    let action = text_of(json_get(&params, "action")).to_string();
     let Some(ref ws_for_gate) = effective_workspace else {
         return Err(PortError::new(
             PortErrorKind::InvalidInput,
@@ -2663,7 +2835,7 @@ pub(super) async fn handle_agent_provider_auth(
     };
     pregate_workspace_write(runtime, ws_for_gate).await?;
     let target = read_provider_target(runtime, effective_workspace, &params).await?;
-    if target.config["cliType"] != "builtin"
+    if json_get(&target.config, "cliType") != "builtin"
         && protocol_number(&target.protocol, "acpProtocolAuthentication") < 2.0
     {
         return Err(provider_error("provider_auth_unsupported"));
@@ -2681,7 +2853,7 @@ pub(super) async fn handle_agent_provider_auth(
             if let Some((_, state)) = existing {
                 return Ok(state);
             }
-            if !params["methodId"].is_null()
+            if !params.get("methodId").is_none_or(Value::is_null)
                 && protocol_number(&target.protocol, "acpAuthenticationMethodSelection") < 1.0
             {
                 return Err(provider_error("provider_auth_method_unsupported"));
@@ -2695,7 +2867,8 @@ pub(super) async fn handle_agent_provider_auth(
                 if guard.values().any(|(s, st)| {
                     s == &scope
                         && !auth_terminal(st)
-                        && !(st["status"] == "method-required" && st["interactionId"].is_null())
+                        && !(json_get(st, "status") == "method-required"
+                            && st.get("interactionId").is_none_or(Value::is_null))
                 }) {
                     return Err(provider_error("provider_auth_running"));
                 }
@@ -2711,13 +2884,17 @@ pub(super) async fn handle_agent_provider_auth(
             }
             let mut request = json!({ "action": "start", "requestId": flow_id,
                 "configId": target.id, "rpcSecretVersion": 2 });
-            if let Some(method) = params["methodId"].as_str() {
-                request["methodId"] = json!(method);
+            if let Some(method) = params.get("methodId").and_then(Value::as_str) {
+                crate::util::json_set(&mut request, "methodId", json!(method))?;
             }
             let rpc = runtime.host_bridge_arc();
             let ws = target.ws.clone();
             let machine_id = target.machine_id.clone();
-            let agent_type = target.config["agentType"].clone();
+            let agent_type = target
+                .config
+                .get("agentType")
+                .cloned()
+                .unwrap_or(Value::Null);
             let coord = Arc::clone(&target.coord);
             tokio::spawn(async move {
                 let reply = match rpc.remote_machine_rpc() {
@@ -2739,16 +2916,18 @@ pub(super) async fn handle_agent_provider_auth(
                 };
                 let next = match reply {
                     Ok(value)
-                        if value["machineId"] == machine_id.as_str()
-                            && value["agentType"] == agent_type
-                            && value["requestId"] == flow_id.as_str()
-                            && value["type"] == "machine/acp-authenticate_response" =>
+                        if json_get(&value, "machineId") == machine_id.as_str()
+                            && json_get(&value, "agentType") == &agent_type
+                            && json_get(&value, "requestId") == flow_id.as_str()
+                            && json_get(&value, "type") == "machine/acp-authenticate_response" =>
                     {
                         auth_final_state(&flow_id, &value)
                     }
                     _ => {
                         let mut state = auth_state(&flow_id, "error");
-                        state["errorCode"] = json!("provider_auth_unknown");
+                        if let Some(obj) = state.as_object_mut() {
+                            obj.insert("errorCode".to_owned(), json!("provider_auth_unknown"));
+                        }
                         Some(state)
                     }
                 };
@@ -2790,7 +2969,9 @@ pub(super) async fn handle_agent_provider_auth(
                 Ok(value) => auth_final_state(&flow_id, &value).unwrap_or(state),
                 Err(_) => {
                     let mut state = auth_state(&flow_id, "error");
-                    state["errorCode"] = json!("provider_auth_unknown");
+                    if let Some(obj) = state.as_object_mut() {
+                        obj.insert("errorCode".to_owned(), json!("provider_auth_unknown"));
+                    }
                     state
                 }
             };

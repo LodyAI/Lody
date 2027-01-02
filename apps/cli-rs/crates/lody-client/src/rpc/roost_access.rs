@@ -82,9 +82,7 @@ fn parse_positive_protocol_version(value: Option<&Value>) -> u64 {
 pub(crate) fn is_doc_soft_deleted(meta_rows: &[FlockRow], doc_id: &str) -> bool {
     let mut e_val: Option<&Value> = None;
     for row in meta_rows {
-        if row.key.len() == 2
-            && row.key[0].as_str() == Some("e")
-            && row.key[1].as_str() == Some(doc_id)
+        if matches!(row.key.as_slice(), [k0, k1] if k0.as_str() == Some("e") && k1.as_str() == Some(doc_id))
         {
             e_val = row.value.as_ref();
         }
@@ -120,14 +118,16 @@ pub(crate) fn machine_fields_from_rows(
         let Some(val) = row.value.as_ref() else {
             continue;
         };
-        if row.key.len() == 2
-            && row.key[0].as_str() == Some("protocolCapabilities")
-            && let Some(cap_name) = row.key[1].as_str()
+        if let [k0, k1] = row.key.as_slice()
+            && k0.as_str() == Some("protocolCapabilities")
+            && let Some(cap_name) = k1.as_str()
         {
             caps.insert(cap_name.to_string(), val.clone());
             saw_direct = true;
             direct_null = false;
-        } else if row.key.len() == 1 && row.key[0].as_str() == Some("protocolCapabilities") {
+        } else if let [k0] = row.key.as_slice()
+            && k0.as_str() == Some("protocolCapabilities")
+        {
             if let Some(obj) = val.as_object() {
                 caps.clear();
                 for (k, v) in obj {

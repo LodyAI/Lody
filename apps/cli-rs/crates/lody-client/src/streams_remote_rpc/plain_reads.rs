@@ -213,7 +213,7 @@ fn access_snapshot(rows: &Value, machine: &str) -> PortResult<Option<Snapshot>> 
         .as_array()
         .ok_or_else(invalid)?
         .iter()
-        .filter(|r| r["machineId"] == machine);
+        .filter(|r| r.get("machineId").unwrap_or(&serde_json::Value::Null) == machine);
     let row = matches.next().ok_or_else(rejected)?;
     if matches.next().is_some() {
         return Err(rejected());
@@ -546,7 +546,11 @@ impl ReadTarget {
     fn authorize(&self, method: &str, params: &Value) -> PortResult<()> {
         let caps = &self.snapshot.capabilities;
         let capability = match method {
-            "code-collab/v3-query" if params["kind"] == "file" => caps.code_collab_v3_streams_files,
+            "code-collab/v3-query"
+                if params.get("kind").unwrap_or(&serde_json::Value::Null) == "file" =>
+            {
+                caps.code_collab_v3_streams_files
+            }
             "code-collab/v3-query" => caps.code_collab_v3_streams_browse,
             "code-collab/v3-read" => caps.code_collab_v3_streams_files,
             "code-collab/v3-diff" if params.get("path").is_some() => {
@@ -557,8 +561,14 @@ impl ReadTarget {
             _ => None,
         };
         if capability != Some(1)
-            || params["hostInstance"] != self.snapshot.host_instance
-            || params["capabilityGeneration"] != self.snapshot.capability_generation
+            || params
+                .get("hostInstance")
+                .unwrap_or(&serde_json::Value::Null)
+                != &self.snapshot.host_instance
+            || params
+                .get("capabilityGeneration")
+                .unwrap_or(&Value::Null)
+                != self.snapshot.capability_generation
         {
             return Err(rejected());
         }
@@ -578,7 +588,9 @@ impl ReadTarget {
         if request_owner(method, &mut params)?.as_deref() != Some(owner) || !valid_id(owner) {
             return Err(rejected());
         }
-        let sid = params["sessionId"]
+        let sid = params
+            .get("sessionId")
+            .unwrap_or(&serde_json::Value::Null)
             .as_str()
             .filter(|s| valid_id(s))
             .ok_or_else(rejected)?
@@ -725,7 +737,9 @@ impl ReadTarget {
             self.check(rt, &reads, expires).await?;
             let (next, body) = reads.http.read(&res, token, &offset).await?;
             if let Some(result) = open_reply(&body, &id, &self.machine, method, &cipher)? {
-                if result["status"] == "error" && result["code"] == "context_mismatch" {
+                if result.get("status").unwrap_or(&serde_json::Value::Null) == "error"
+                    && result.get("code").unwrap_or(&serde_json::Value::Null) == "context_mismatch"
+                {
                     self.check_inner(rt, &reads, expires, true).await?;
                     self.context_mismatched.store(true, Ordering::SeqCst);
                     self.session
@@ -763,13 +777,20 @@ fn open_reply(
         let response: Value = serde_json::from_str(raw.get()).map_err(|_| invalid())?;
         // Other workspace members can write here. Never trust an unsigned error
         // or let one fake reply hide the authenticated result later in a batch.
-        if response["id"] == id
-            && response["jsonrpc"] == "2.0"
-            && response["rpcVersion"] == "1"
-            && response["machineId"] == machine
-            && response["method"] == method
+        if response.get("id").unwrap_or(&serde_json::Value::Null) == id
+            && response.get("jsonrpc").unwrap_or(&serde_json::Value::Null) == "2.0"
+            && response
+                .get("rpcVersion")
+                .unwrap_or(&serde_json::Value::Null)
+                == "1"
+            && response
+                .get("machineId")
+                .unwrap_or(&serde_json::Value::Null)
+                == machine
+            && response.get("method").unwrap_or(&serde_json::Value::Null) == method
             && response.get("error").is_none()
-            && let Ok(result) = cipher.open(&response["result"])
+            && let Ok(result) =
+                cipher.open(response.get("result").unwrap_or(&serde_json::Value::Null))
         {
             return Ok(Some(result));
         }

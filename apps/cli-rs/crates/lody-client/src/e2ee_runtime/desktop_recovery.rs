@@ -456,7 +456,13 @@ async fn desktop_unlock_vault(
         (Some(f), _, _) => VaultUnlockCred::File(f),
         (_, Some(pw), _) => VaultUnlockCred::Password(pw),
         (_, _, Some(pk)) => VaultUnlockCred::Passkey(pk),
-        _ => unreachable!(),
+        (None, None, None) => {
+            lody_telemetry::tracing::error!("desktop unlock resolved with no credential variant");
+            return Err(PortError::new(
+                PortErrorKind::Internal,
+                "missing_unlock_credential",
+            ));
+        }
     };
     let vault = open_cloud_vault(cloud, &vault_id, &locator, &cred)
         .await
@@ -783,10 +789,18 @@ impl LoroE2eeRuntimeEngine {
             "uncovered": uncovered,
         });
         if let Some(m) = methods {
-            out["methods"] = serde_json::to_value(m).unwrap_or(Value::Null);
+            crate::util::json_set(
+                &mut out,
+                "methods",
+                serde_json::to_value(m).unwrap_or(Value::Null),
+            )?;
         }
         if let Some(rm) = rep_methods {
-            out["replacingMethods"] = serde_json::to_value(rm).unwrap_or(Value::Null);
+            crate::util::json_set(
+                &mut out,
+                "replacingMethods",
+                serde_json::to_value(rm).unwrap_or(Value::Null),
+            )?;
         }
         Ok(out)
     }
@@ -1162,7 +1176,15 @@ impl LoroE2eeRuntimeEngine {
         keep_ids: Option<&[[u8; 32]]>,
     ) -> PortResult<()> {
         for (idx, item) in covered.iter().enumerate() {
-            let keep_r = keep_ids.map_or([0u8; 32], |k| k[idx]);
+            let keep_r = match keep_ids {
+                None => [0u8; 32],
+                Some(k) => *k.get(idx).ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::Internal,
+                        "keep_ids shorter than covered workspaces",
+                    )
+                })?,
+            };
             Box::pin(self.revoke_recovery_devices(
                 cloud,
                 &item.ws,
@@ -1475,7 +1497,7 @@ impl LoroE2eeRuntimeEngine {
                 "outcome": if attempt.is_ok() { "Committed" } else { "Failed" },
             });
             if attempt.is_ok_and(|partial| partial) {
-                item["partialEpochKey"] = json!(true);
+                crate::util::json_set(&mut item, "partialEpochKey", json!(true))?;
             }
             results.push(item);
         }

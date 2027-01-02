@@ -656,8 +656,10 @@ pub(crate) async fn fetch_roost_turns_batch(
                     )
                 {
                     let mid = batch.len() / 2;
-                    let right = batch[mid..].to_vec();
-                    let left = batch[..mid].to_vec();
+                    let (left, right) = match batch.split_at_checked(mid) {
+                        Some((l, r)) => (l.to_vec(), r.to_vec()),
+                        None => return Err(RoostReadError::Port(mapped)),
+                    };
                     stack.push(right);
                     stack.push(left);
                     continue;

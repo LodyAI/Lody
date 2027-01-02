@@ -154,13 +154,13 @@ async fn load_device_notes(
 
     let mut notes: BTreeMap<String, DecryptedDeviceNote> = BTreeMap::new();
     for entry in rows {
-        if entry.key.len() != 2 {
-            continue;
-        }
-        let Ok(Value::String(family)) = json_from_wire_value(entry.key[0].clone()) else {
+        let [k0, k1] = entry.key.as_slice() else {
             continue;
         };
-        let Ok(Value::String(device_id)) = json_from_wire_value(entry.key[1].clone()) else {
+        let Ok(Value::String(family)) = json_from_wire_value(k0.clone()) else {
+            continue;
+        };
+        let Ok(Value::String(device_id)) = json_from_wire_value(k1.clone()) else {
             continue;
         };
         if !is_lowercase_hex_64(&device_id) {
@@ -233,9 +233,11 @@ struct ProjectedSnapshot {
 pub(super) fn format_safety_number_from_bytes(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut parts = Vec::with_capacity(6);
-    for i in 0..6 {
-        let val = ((u32::from(digest[i * 2]) << 8) | u32::from(digest[i * 2 + 1])) % 100_000;
-        parts.push(format!("{val:05}"));
+    for pair in digest.chunks_exact(2).take(6) {
+        if let [hi, lo] = *pair {
+            let val = ((u32::from(hi) << 8) | u32::from(lo)) % 100_000;
+            parts.push(format!("{val:05}"));
+        }
     }
     parts.join(" ")
 }
@@ -915,7 +917,7 @@ async fn sample_runtime_and_project(
     });
 
     if phase == LEGACY_PHASE {
-        json_state["reason"] = json!(LEGACY_REASON);
+        crate::util::json_set(&mut json_state, "reason", json!(LEGACY_REASON))?;
     }
 
     let safety_number = device_id.as_deref().and_then(safety_number_from_hex);

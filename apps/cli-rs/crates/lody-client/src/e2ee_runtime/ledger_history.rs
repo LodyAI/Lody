@@ -257,7 +257,7 @@ fn project_rust_ledger_history_records(
             Some(format!("Member {ord}"))
         } else {
             let hex_mid = hex::encode(m);
-            Some(format!("Member {}", &hex_mid[..8.min(hex_mid.len())]))
+            Some(format!("Member {}", hex_mid.get(..8).unwrap_or(&hex_mid)))
         }
     };
 
@@ -586,9 +586,19 @@ pub(super) async fn s5_ledger_history(
                     cursor: cursor.clone(),
                 })
                 .await?;
-            let page_genesis = reply["genesisHash"].as_str().unwrap_or("");
-            let page_ckpt_len = reply["checkpoint"]["length"].as_u64();
-            let page_ckpt_head = reply["checkpoint"]["headHash"].as_str().unwrap_or("");
+            let page_genesis = reply
+                .get("genesisHash")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let page_ckpt_len = reply
+                .get("checkpoint")
+                .and_then(|v| v.get("length"))
+                .and_then(serde_json::Value::as_u64);
+            let page_ckpt_head = reply
+                .get("checkpoint")
+                .and_then(|v| v.get("headHash"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
             if !page_genesis.eq_ignore_ascii_case(&genesis_hash)
                 || page_ckpt_len != Some(ckpt.length)
                 || !page_ckpt_head.eq_ignore_ascii_case(&head_hash)
@@ -598,7 +608,9 @@ pub(super) async fn s5_ledger_history(
                     "e2ee_audit_endpoint_conflict",
                 ));
             }
-            let batch = reply["recordsHex"]
+            let batch = reply
+                .get("recordsHex")
+                .unwrap_or(&serde_json::Value::Null)
                 .as_array()
                 .filter(|arr| !arr.is_empty())
                 .ok_or_else(|| PortError::new(PortErrorKind::Forbidden, "e2ee_audit_empty_page"))?;
@@ -612,7 +624,7 @@ pub(super) async fn s5_ledger_history(
                 let idx = all_records.len() as u64;
                 all_records.push((idx, bytes, raw_hex.to_string()));
             }
-            match reply["nextCursor"].as_str() {
+            match reply.get("nextCursor").and_then(serde_json::Value::as_str) {
                 None => break,
                 Some(next) if Some(next) == cursor.as_deref() => {
                     return Err(PortError::new(
@@ -630,8 +642,14 @@ pub(super) async fn s5_ledger_history(
                 "e2ee_audit_endpoint_conflict",
             ));
         }
+        let Some((_, tip_bytes, _)) = all_records.last() else {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_audit_endpoint_conflict",
+            ));
+        };
         let prof = ProtocolProfile::LODY_V1;
-        let last_hash = hash_record_bytes(&all_records[all_records.len() - 1].1, &prof)
+        let last_hash = hash_record_bytes(tip_bytes, &prof)
             .map_err(|_| PortError::new(PortErrorKind::Forbidden, "e2ee_audit_verify_failed"))?;
         if last_hash != ckpt.head {
             return Err(PortError::new(

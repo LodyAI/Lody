@@ -423,20 +423,28 @@ impl NextPairing {
             .ok_or_else(denied)?;
         if record.summary.status != AccountPairingStatus::Pending
             || request.direction != PairingDirection::RequesterShows
-            || request.rows.len() != 1
-            || hex::encode(request.rows[0].genesis) != self.genesis
+            || !matches!(request.rows.as_slice(), [only] if hex::encode(only.genesis) == self.genesis)
         {
             return Err(denied());
         }
         let preview = engine
             .handle_desktop_inspect_account_pairing(&payload)
             .await?;
-        let rows = preview["workspaces"].as_array().ok_or_else(denied)?;
-        let device = preview["deviceName"].as_str().ok_or_else(denied)?;
+        let rows = preview
+            .get("workspaces")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(denied)?;
+        let device = preview
+            .get("deviceName")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(denied)?;
         if rows.len() != 1
-            || rows[0]["workspaceId"] != self.workspace.0
-            || rows[0]["admitted"] == true
-            || preview["requestId"] != record.summary.request_id
+            || rows.first().is_none_or(|r| {
+                r.get("workspaceId").unwrap_or(&Value::Null) != &self.workspace.0
+                    || r.get("admitted").unwrap_or(&Value::Null) == true
+            })
+            || preview.get("requestId").unwrap_or(&serde_json::Value::Null)
+                != &record.summary.request_id
             || device.trim().is_empty()
             || device.chars().any(char::is_control)
             || device.chars().count() > 128
@@ -483,11 +491,16 @@ impl NextPairing {
         self.check(engine).await?;
         if approve {
             let out = Box::pin(engine.approve_account_pairing(&payload, Some(self))).await?;
-            let delivered = out["workspaces"].as_array().is_some_and(|rows| {
-                rows.len() == 1
-                    && rows[0]["workspaceId"] == self.workspace.0
-                    && rows[0]["outcome"] == "admitted"
-            });
+            let delivered = out
+                .get("workspaces")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|rows| {
+                    rows.len() == 1
+                        && rows.first().is_some_and(|r| {
+                            r.get("workspaceId").unwrap_or(&Value::Null) == &self.workspace.0
+                                && r.get("outcome").unwrap_or(&Value::Null) == "admitted"
+                        })
+                });
             return Ok(if delivered {
                 PairingState::Approved
             } else {
@@ -542,15 +555,24 @@ impl NextPairing {
                     Some(self),
                 ))
                 .await?;
-                let Value::String(code) = value["pairingString"].take() else {
+                let Some(Value::String(code)) = value.get_mut("pairingString").map(Value::take)
+                else {
                     return Err(denied());
                 };
-                let expires_at = value["expiresAt"].as_u64().ok_or_else(denied)?;
+                let expires_at = value
+                    .get("expiresAt")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(denied)?;
                 self.deadline.set(expires_at).map_err(|_| denied())?;
                 PairingEvent::Show {
                     code: Zeroizing::new(code),
                     expires_at,
-                    verification: verification(value["lookupId"].as_str().ok_or_else(denied)?)?,
+                    verification: verification(
+                        value
+                            .get("lookupId")
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or_else(denied)?,
+                    )?,
                 }
             }
             PairingStep::Check => {

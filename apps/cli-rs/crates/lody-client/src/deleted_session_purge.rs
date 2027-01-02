@@ -63,10 +63,10 @@ pub(crate) fn is_session_explicitly_deleted_in_rows(rows: &FlockRowMap, session_
 pub(crate) fn collect_explicitly_deleted_sessions(rows: &FlockRowMap) -> Vec<SessionId> {
     let mut deleted = Vec::new();
     for (key, value) in rows.values() {
-        if key.len() == 2
-            && key[0].as_str() == Some("e")
+        if let [k0, k1] = key.as_slice()
+            && k0.as_str() == Some("e")
             && value == &Value::Bool(false)
-            && let Some(sid) = key[1].as_str().and_then(parse_session_id_from_doc_id)
+            && let Some(sid) = k1.as_str().and_then(parse_session_id_from_doc_id)
         {
             deleted.push(SessionId(sid.to_string()));
         }
@@ -81,14 +81,13 @@ pub(crate) fn extract_meta_delta_session_existence(
     let mut deleted = Vec::new();
     let mut active_or_cleared = Vec::new();
     for entry in &delta.entries {
-        if entry.key.len() != 2 || entry.key[0].0.as_str() != Some("e") {
+        let [k0, k1] = entry.key.as_slice() else {
+            continue;
+        };
+        if k0.0.as_str() != Some("e") {
             continue;
         }
-        let Some(sid) = entry.key[1]
-            .0
-            .as_str()
-            .and_then(parse_session_id_from_doc_id)
-        else {
+        let Some(sid) = k1.0.as_str().and_then(parse_session_id_from_doc_id) else {
             continue;
         };
         let sid = SessionId(sid.to_string());
@@ -110,10 +109,13 @@ pub(crate) fn extract_meta_ops_session_existence(
     for op in ops {
         match op {
             FlockOp::Put { key, value } => {
-                if key.len() != 2 || key[0].0.as_str() != Some("e") {
+                let [k0, k1] = key.as_slice() else {
+                    continue;
+                };
+                if k0.0.as_str() != Some("e") {
                     continue;
                 }
-                let Some(sid) = key[1].0.as_str().and_then(parse_session_id_from_doc_id) else {
+                let Some(sid) = k1.0.as_str().and_then(parse_session_id_from_doc_id) else {
                     continue;
                 };
                 let sid = SessionId(sid.to_string());
@@ -124,10 +126,13 @@ pub(crate) fn extract_meta_ops_session_existence(
                 }
             }
             FlockOp::Delete { key } => {
-                if key.len() != 2 || key[0].0.as_str() != Some("e") {
+                let [k0, k1] = key.as_slice() else {
+                    continue;
+                };
+                if k0.0.as_str() != Some("e") {
                     continue;
                 }
-                if let Some(sid) = key[1].0.as_str().and_then(parse_session_id_from_doc_id) {
+                if let Some(sid) = k1.0.as_str().and_then(parse_session_id_from_doc_id) {
                     active_or_cleared.push(SessionId(sid.to_string()));
                 }
             }

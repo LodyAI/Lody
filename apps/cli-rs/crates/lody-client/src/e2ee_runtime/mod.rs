@@ -87,15 +87,19 @@ pub(super) fn encode_account_id_bytes(
         return None;
     }
     let mut output = [0u8; 32];
-    output[0] = u8::try_from(raw.len()).ok()?;
+    let Some(len_slot) = output.first_mut() else {
+        return None;
+    };
+    *len_slot = u8::try_from(raw.len()).ok()?;
     for (index, character) in raw.iter().enumerate() {
         let digit = ACCOUNT_ID_ALPHABET
             .iter()
             .position(|candidate| candidate == character)?;
         for offset in 0..5 {
-            let bit_idx = index * 5 + offset;
+            let bit_idx = index.checked_mul(5)?.checked_add(offset)?;
             if (digit >> (4 - offset)) & 1 != 0 {
-                output[1 + bit_idx / 8] |= 1 << (7 - bit_idx % 8);
+                let slot = output.get_mut(1 + bit_idx / 8)?;
+                *slot |= 1 << (7 - bit_idx % 8);
             }
         }
     }
@@ -118,16 +122,16 @@ pub(super) fn ledger_user_id_from_account_id(
 pub(super) fn account_id_from_ledger_user_id(
     user_id: &loro_e2ee::loro_e2ee_core::protocol::ledger::types::UserId,
 ) -> Option<String> {
-    let char_len = usize::from(user_id[0]);
+    let (&first, payload) = user_id.split_first()?;
+    let char_len = usize::from(first);
     if char_len == 0 || char_len > ACCOUNT_ID_MAX_CHARS {
         return None;
     }
-    let payload = &user_id[1..];
-    let total_bits = char_len * 5;
-    for bit_idx in total_bits..(payload.len() * 8) {
+    let total_bits = char_len.checked_mul(5)?;
+    for bit_idx in total_bits..(payload.len().saturating_mul(8)) {
         let byte_idx = bit_idx / 8;
         let bit_in_byte = 7 - bit_idx % 8;
-        if payload[byte_idx] & (1 << bit_in_byte) != 0 {
+        if payload.get(byte_idx)? & (1 << bit_in_byte) != 0 {
             return None;
         }
     }
@@ -135,12 +139,12 @@ pub(super) fn account_id_from_ledger_user_id(
     for index in 0..char_len {
         let mut digit = 0usize;
         for offset in 0..5 {
-            let bit_idx = index * 5 + offset;
+            let bit_idx = index.checked_mul(5)?.checked_add(offset)?;
             let byte_idx = bit_idx / 8;
             let bit_in_byte = 7 - bit_idx % 8;
-            digit = (digit << 1) | usize::from((payload[byte_idx] >> bit_in_byte) & 1);
+            digit = (digit << 1) | usize::from((payload.get(byte_idx)? >> bit_in_byte) & 1);
         }
-        output.push(char::from(ACCOUNT_ID_ALPHABET[digit]));
+        output.push(char::from(*ACCOUNT_ID_ALPHABET.get(digit)?));
     }
     (encode_account_id_bytes(&output).as_ref() == Some(user_id)).then_some(output)
 }

@@ -1041,7 +1041,7 @@ async fn handle_read_page(
             // The regular body reader handles these and older hosts.
             let mut budget = vec![0; MAX_INLINE_TURN_BYTES];
             if serde_json::to_writer(&mut budget[..], &newest.entry).is_ok() {
-                page["appendTurn"] = newest.entry;
+                crate::util::json_set(&mut page, "appendTurn", newest.entry)?;
             }
         }
         Ok(page)

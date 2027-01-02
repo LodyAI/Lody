@@ -69,10 +69,14 @@ pub(super) fn build_steer_user_row(input: SteerUserRowInput<'_>) -> Value {
         "finished": true,
     });
     if let Some(intent) = input.e2ee_intent.map(str::trim).filter(|s| !s.is_empty()) {
-        row["e2eeIntent"] = json!(intent);
+        if let Some(obj) = row.as_object_mut() {
+            obj.insert("e2eeIntent".to_owned(), json!(intent));
+        }
     }
     if let Some(derived) = input.derived_from.filter(|v| v.is_object()) {
-        row["derivedFrom"] = derived.clone();
+        if let Some(obj) = row.as_object_mut() {
+            obj.insert("derivedFrom".to_owned(), derived.clone());
+        }
     }
     row
 }
@@ -309,7 +313,9 @@ fn interrupt_target<'a>(
         return Err("machine_unavailable");
     }
     let id = parsed.message_id.as_deref().unwrap_or_default().trim();
-    let (index, item) = root["mq"]
+    let (index, item) = root
+        .get("mq")
+        .unwrap_or(&serde_json::Value::Null)
         .as_array()
         .into_iter()
         .flatten()
@@ -321,10 +327,14 @@ fn interrupt_target<'a>(
                     || item.get("$cid").and_then(Value::as_str) == Some(id))
         })
         .ok_or("message_not_queued")?;
-    if item["isEditing"] == true || (index != 0 && item["paused"] != true) {
+    if item.get("isEditing").unwrap_or(&serde_json::Value::Null) == true
+        || (index != 0 && item.get("paused").unwrap_or(&serde_json::Value::Null) != true)
+    {
         return Err("message_not_first");
     }
-    if !item["acpSessionConfig"].is_object()
+    if !item
+        .get("acpSessionConfig")
+        .is_some_and(serde_json::Value::is_object)
         || lody_mobile_projection::mq_item_turn_id(item).is_none()
     {
         return Err("invalid_queue");
@@ -359,18 +369,22 @@ pub(super) async fn interrupt_queued_input(
     let mut identity = resolve_promoted_mq_turn_identity(runtime, item, "", now).await?;
     // An earlier resend can itself have been paused by a later Stop. Derive
     // this attempt from the currently retired ID, as the native JS client does.
-    if item["paused"] == true
+    if item.get("paused").unwrap_or(&serde_json::Value::Null) == true
         && let Some(retired) = lody_mobile_projection::mq_item_turn_id(item)
     {
         identity.turn_id = format!("queue-resend:{retired}");
     }
     let id = &identity.turn_id;
-    if root["history"]
+    if root
+        .get("history")
+        .unwrap_or(&serde_json::Value::Null)
         .as_array()
         .into_iter()
         .flatten()
-        .any(|row| row["id"] == *id)
-        || root["mq"]
+        .any(|row| row.get("id").unwrap_or(&Value::Null) == id)
+        || root
+            .get("mq")
+            .unwrap_or(&serde_json::Value::Null)
             .as_array()
             .into_iter()
             .flatten()
@@ -380,10 +394,13 @@ pub(super) async fn interrupt_queued_input(
         return Ok(refused("message_not_queued"));
     }
     let mut ops = Vec::new();
-    if item["paused"] == true {
+    if item.get("paused").unwrap_or(&serde_json::Value::Null) == true {
         // Stop tombstoned the old ID. Re-author and sign the resumed draft,
         // atomically with the move, against the snapshot validated above.
-        let mut config = item["acpSessionConfig"].clone();
+        let mut config = item
+            .get("acpSessionConfig")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
         if let Some(fields) = config.as_object_mut() {
             for key in [
                 "_lodyDeliveryKind",
@@ -423,13 +440,21 @@ pub(super) async fn interrupt_queued_input(
     }
     // A human queue created before receipts were supported may still need
     // one to resume the Inbox. Never claim another user's or derived input.
-    if item["paused"] == true
-        || (root["humanInputReceipts"].get(id).is_none()
-            && item["derivedFrom"].is_null()
-            && item["author"]
+    if item.get("paused").unwrap_or(&serde_json::Value::Null) == true
+        || (root
+            .get("humanInputReceipts")
+            .unwrap_or(&serde_json::Value::Null)
+            .get(id)
+            .is_none()
+            && item
+                .get("derivedFrom")
+                .is_none_or(serde_json::Value::is_null)
+            && item
+                .get("author")
+                .unwrap_or(&serde_json::Value::Null)
                 .get("kind")
                 .is_none_or(|kind| kind == "human")
-            && item["userId"] == identity.user_id
+            && item.get("userId").unwrap_or(&Value::Null) == &identity.user_id
             && identity.user_id == require_user_id(runtime, None).await?)
     {
         push_map_entry_set_op(
@@ -440,7 +465,12 @@ pub(super) async fn interrupt_queued_input(
             json!({"userId": identity.user_id}),
         );
     }
-    if root["meta"]["queuePaused"] == true {
+    if root
+        .get("meta")
+        .and_then(|v| v.get("queuePaused"))
+        .unwrap_or(&serde_json::Value::Null)
+        == true
+    {
         ops.push(json!({"op":"set","path":["meta","queuePaused"],"value":false}));
     }
     if !ops.is_empty() && apply_doc_patch_cas(doc, ops, tx).await?.is_err() {
@@ -456,7 +486,8 @@ pub(super) async fn interrupt_queued_input(
     );
     match tokio::time::timeout(std::time::Duration::from_secs(5), cancel).await {
         Ok(Ok(reply))
-            if reply["success"] == true && reply.get("sessionId").is_none_or(|v| v == &sid.0) =>
+            if reply.get("success").unwrap_or(&serde_json::Value::Null) == true
+                && reply.get("sessionId").is_none_or(|v| v == &sid.0) =>
         {
             Ok(ControlTurnResult::Applied)
         }
@@ -670,8 +701,8 @@ fn plan_commit_applied_steer_ops(
             e.get("role").and_then(Value::as_str) == Some("user")
                 && e.get("id").and_then(Value::as_str) == Some(turn_id)
         })
+        && let Some(entry) = h_arr.get(h_idx)
     {
-        let entry = &h_arr[h_idx];
         let cur_status = entry.get("status").and_then(Value::as_str);
         if cur_status.is_none() || cur_status == Some("pending_apply") {
             ops.push(json!({
@@ -716,8 +747,10 @@ fn plan_commit_applied_steer_ops(
         }
     } else {
         let mut committed = user_row.clone();
-        committed["status"] = json!("processing");
-        committed["read"] = json!(true);
+        if let Some(obj) = committed.as_object_mut() {
+            obj.insert("status".to_owned(), json!("processing"));
+            obj.insert("read".to_owned(), json!(true));
+        }
         if let Some(ic) = committed
             .get_mut("inputConfig")
             .and_then(Value::as_object_mut)

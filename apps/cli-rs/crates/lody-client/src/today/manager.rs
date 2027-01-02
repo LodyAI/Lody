@@ -1273,8 +1273,8 @@ impl TodayManager {
         );
 
         let mut markdown_with_ancestors = None;
-        if include_ancestors && ids.len() == 1 && fragments.len() == 1 {
-            let target = page.outline.get_node(&ids[0]);
+        if include_ancestors && let ([only_id], [only_frag]) = (ids, fragments.as_slice()) {
+            let target = page.outline.get_node(only_id);
             let mut ancestors: Vec<TodayNodeView> = Vec::new();
             let mut parent_id = target.and_then(|t| t.parent_id);
             let mut seen = BTreeSet::new();
@@ -1289,7 +1289,7 @@ impl TodayManager {
                 ancestors.push(anc);
             }
             if !ancestors.is_empty() {
-                let mut wrapped = fragments[0].clone();
+                let mut wrapped = only_frag.clone();
                 for anc in ancestors {
                     wrapped = TodayFragment {
                         text: anc.text,

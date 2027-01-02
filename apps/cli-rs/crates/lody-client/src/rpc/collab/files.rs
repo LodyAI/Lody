@@ -56,12 +56,16 @@ pub(super) async fn directory(
     let (root, path) = target.mounts.resolve(display, true);
     let mut params = json!({"sessionId":p.session_id,"ownerSessionId":target.owner_session_id,"rootId":root,"path":path,"limit":limit});
     if let Some(c) = &prev {
-        params["cursor"] = json!(c.cursor)
+        crate::util::json_set(&mut params, "cursor", json!(c.cursor))?;
     }
     let method = if let Some(ctx) = v3 {
-        params["hostInstance"] = json!(ctx.host_instance);
-        params["capabilityGeneration"] = json!(ctx.capability_generation);
-        params["kind"] = json!("dir");
+        crate::util::json_set(&mut params, "hostInstance", json!(ctx.host_instance))?;
+        crate::util::json_set(
+            &mut params,
+            "capabilityGeneration",
+            json!(ctx.capability_generation),
+        )?;
+        crate::util::json_set(&mut params, "kind", json!("dir"))?;
         "code-collab/v3-query"
     } else {
         "code-collab/list-dir"
@@ -79,11 +83,13 @@ fn dir_page(
     v3: bool,
     prev: Option<&DirCursor>,
 ) -> PortResult<Value> {
-    let entries = page["entries"]
+    let entries = page
+        .get("entries")
+        .unwrap_or(&serde_json::Value::Null)
         .as_array()
         .filter(|v| v.len() <= limit as usize)
         .ok_or_else(invalid)?;
-    let next = match &page["nextCursor"] {
+    let next = match page.get("nextCursor").unwrap_or(&serde_json::Value::Null) {
         Value::Null => None,
         Value::String(s) if is_valid_v3_opaque_token(s) && (v3 || s.len() <= 64) => Some(s),
         _ => return Err(invalid()),
@@ -93,7 +99,9 @@ fn dir_page(
     }
     let mut limited = prev.is_some_and(|p| p.limited);
     let revision = if v3 {
-        let revision = page["revision"]
+        let revision = page
+            .get("revision")
+            .unwrap_or(&serde_json::Value::Null)
             .as_str()
             .filter(|r| is_valid_v3_opaque_token(r))
             .ok_or_else(invalid)?;
@@ -101,16 +109,22 @@ fn dir_page(
             return Err(stale());
         }
         if page.get("nextCursor").is_none()
-            || !matches!(page["consistency"].as_str(), Some("live" | "snapshot"))
-            || (page["coverage"] == "limited") != page.get("limitedReason").is_some()
+            || !matches!(
+                page.get("consistency").and_then(serde_json::Value::as_str),
+                Some("live" | "snapshot")
+            )
+            || (page.get("coverage").unwrap_or(&serde_json::Value::Null) == "limited")
+                != page.get("limitedReason").is_some()
         {
             return Err(invalid());
         }
-        match page["coverage"].as_str() {
+        match page.get("coverage").and_then(serde_json::Value::as_str) {
             Some("partial") if next.is_some() => {}
             Some("complete") if next.is_none() => {}
             Some("limited")
-                if page["limitedReason"]
+                if page
+                    .get("limitedReason")
+                    .unwrap_or(&serde_json::Value::Null)
                     .as_str()
                     .is_some_and(|r| !r.is_empty()) =>
             {
@@ -120,8 +134,8 @@ fn dir_page(
         }
         Some(revision.to_owned())
     } else {
-        if page["path"].as_str() != Some(path)
-            || page["truncated"].as_bool() != Some(next.is_some())
+        if page.get("path").and_then(serde_json::Value::as_str) != Some(path)
+            || page.get("truncated").and_then(serde_json::Value::as_bool) != Some(next.is_some())
         {
             return Err(invalid());
         }
@@ -130,10 +144,15 @@ fn dir_page(
     let mut projected = Vec::with_capacity(entries.len());
     let mut names = std::collections::HashSet::new();
     for entry in entries {
-        if v3 && entry["error"] == "item_too_large" && page["coverage"] == "limited" {
+        if v3
+            && entry.get("error").unwrap_or(&serde_json::Value::Null) == "item_too_large"
+            && page.get("coverage").unwrap_or(&serde_json::Value::Null) == "limited"
+        {
             continue;
         }
-        let name = entry["name"]
+        let name = entry
+            .get("name")
+            .unwrap_or(&serde_json::Value::Null)
             .as_str()
             .filter(|n| {
                 !n.is_empty()
@@ -155,7 +174,7 @@ fn dir_page(
         if !names.insert(name) {
             return Err(invalid());
         }
-        let kind = match entry["kind"].as_str() {
+        let kind = match entry.get("kind").and_then(serde_json::Value::as_str) {
             Some("file") => "file",
             Some("dir") => "directory",
             Some("symlink" | "special") => {
@@ -176,11 +195,15 @@ fn dir_page(
     let mut result =
         json!({"entries":projected,"truncated":coverage!="complete","coverage":coverage});
     if let Some(cursor) = next {
-        result["nextCursor"] = json!(encode_cursor(&DirCursor {
-            cursor: cursor.clone(),
-            revision,
-            limited
-        })?);
+        crate::util::json_set(
+            &mut result,
+            "nextCursor",
+            json!(encode_cursor(&DirCursor {
+                cursor: cursor.clone(),
+                revision,
+                limited
+            })?),
+        )?;
     }
     Ok(result)
 }
@@ -196,14 +219,22 @@ struct Request<'a> {
 impl Request<'_> {
     async fn call(&self, method: &str, mut params: Value) -> PortResult<Value> {
         let (root, path) = self.target.mounts.resolve(self.path, false);
-        params["ownerSessionId"] = json!(self.target.owner_session_id);
-        params["sessionId"] = json!(self.session);
-        params["hostInstance"] = json!(self.ctx.host_instance);
-        params["capabilityGeneration"] = json!(self.ctx.capability_generation);
-        params["rootId"] = json!(root);
-        params["acceptEncodings"] = json!(["raw", "gzip"]);
+        crate::util::json_set(
+            &mut params,
+            "ownerSessionId",
+            json!(self.target.owner_session_id),
+        )?;
+        crate::util::json_set(&mut params, "sessionId", json!(self.session))?;
+        crate::util::json_set(&mut params, "hostInstance", json!(self.ctx.host_instance))?;
+        crate::util::json_set(
+            &mut params,
+            "capabilityGeneration",
+            json!(self.ctx.capability_generation),
+        )?;
+        crate::util::json_set(&mut params, "rootId", json!(root))?;
+        crate::util::json_set(&mut params, "acceptEncodings", json!(["raw", "gzip"]))?;
         if method == "code-collab/v3-query" {
-            params["path"] = json!(path)
+            crate::util::json_set(&mut params, "path", json!(path))?;
         }
         forward_file_rpc(self.runtime, self.target, method, params).await
     }
@@ -212,7 +243,7 @@ impl Request<'_> {
             "kind":"file","inlineBudgetBytes":98304,"inlineRange":{"offset":offset,"length":WINDOW}
         });
         if let Some(flag) = require_digest {
-            params["requireDigest"] = json!(flag);
+            crate::util::json_set(&mut params, "requireDigest", json!(flag))?;
         }
         self.call("code-collab/v3-query", params).await
     }
@@ -250,7 +281,9 @@ impl Request<'_> {
 }
 
 fn descriptor(raw: &Value, allow_chunked_large_file: bool) -> PortResult<File> {
-    let file: File = serde_json::from_value(raw["file"].clone()).map_err(|_| invalid())?;
+    let file: File =
+        serde_json::from_value(raw.get("file").cloned().unwrap_or(serde_json::Value::Null))
+            .map_err(|_| invalid())?;
     let max = match file.kind {
         Kind::Binary if allow_chunked_large_file => CODE_COLLAB_V3_MAX_FILE_READ_BYTES,
         Kind::Binary => CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES,
@@ -267,21 +300,25 @@ fn descriptor(raw: &Value, allow_chunked_large_file: bool) -> PortResult<File> {
 }
 
 fn window(raw: &Value, key: &str, file: &File, mut cursor: u64, end: u64) -> PortResult<Vec<u8>> {
-    let blocks = raw[key]
-        .as_array()
+    let blocks = raw
+        .get(key)
+        .and_then(Value::as_array)
         .filter(|b| !b.is_empty() && b.len() <= 16)
         .ok_or_else(invalid)?;
     let mut bytes = Vec::new();
     for block in blocks {
-        if block["version"] != file.version || block["totalBytes"] != file.raw_bytes {
+        if block.get("version").unwrap_or(&Value::Null) != &file.version
+            || block.get("totalBytes").unwrap_or(&Value::Null) != file.raw_bytes
+        {
             return Err(stale());
         }
-        let chunk = decode_v3_block(block, cursor, (end - cursor) as usize)?;
-        cursor += chunk.len() as u64;
+        let chunk = decode_v3_block(block, cursor, end.saturating_sub(cursor) as usize)?;
+        cursor = cursor.saturating_add(chunk.len() as u64);
         bytes.extend(chunk);
     }
-    if (cursor == end && !raw["nextOffset"].is_null())
-        || (cursor < end && raw["nextOffset"].as_u64() != Some(cursor))
+    if (cursor == end && !raw.get("nextOffset").is_none_or(serde_json::Value::is_null))
+        || (cursor < end
+            && raw.get("nextOffset").and_then(serde_json::Value::as_u64) != Some(cursor))
     {
         return Err(invalid());
     }
@@ -303,7 +340,9 @@ pub(super) async fn preview(
         ctx,
     };
     let raw = req.query(0, None).await?;
-    if raw["status"] == "error" && raw["code"] == "too_large" {
+    if raw.get("status").unwrap_or(&serde_json::Value::Null) == "error"
+        && raw.get("code").unwrap_or(&serde_json::Value::Null) == "too_large"
+    {
         return Ok(too_large(path));
     }
     check_response(&raw)?;
@@ -319,8 +358,14 @@ pub(super) async fn preview(
     }
     let mut result = json!({"status":"ok","path":path,"kind":file.kind,"bytes":file.raw_bytes});
     match file.kind {
-        Kind::Text => result["text"] = json!(String::from_utf8(bytes).map_err(|_| invalid())?),
-        Kind::Binary => result["base64"] = json!(STANDARD.encode(bytes)),
+        Kind::Text => crate::util::json_set(
+            &mut result,
+            "text",
+            json!(String::from_utf8(bytes).map_err(|_| invalid())?),
+        )?,
+        Kind::Binary => {
+            crate::util::json_set(&mut result, "base64", json!(STANDARD.encode(bytes)))?
+        }
     }
     Ok(result)
 }
@@ -350,7 +395,9 @@ pub(super) async fn chunk(
         (descriptor, token.clone(), None)
     } else {
         let raw = req.query(p.offset, Some(false)).await?;
-        if raw["status"] == "error" && raw["code"] == "too_large" {
+        if raw.get("status").unwrap_or(&serde_json::Value::Null) == "error"
+            && raw.get("code").unwrap_or(&serde_json::Value::Null) == "too_large"
+        {
             return Ok(too_large(path));
         }
         check_response(&raw)?;

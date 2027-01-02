@@ -654,7 +654,7 @@ fn persisted_visibility_path(data_dir: &Path, account_id: &str, workspace_id: &s
     let mut hasher = Sha256::new();
     hasher.update(account_id.as_bytes());
     let digest_hex = hex::encode(hasher.finalize());
-    let account_hash = &digest_hex[..32];
+    let account_hash = digest_hex.get(..32).unwrap_or(&digest_hex);
     let ws_hex = hex::encode(workspace_id.as_bytes());
     data_dir
         .join("cloud-admitted")
@@ -959,7 +959,7 @@ async fn scan_all_meta_sessions_and_machines(
                 }
                 ("m", 3) => {
                     acc.has_m = true;
-                    if let Some(field) = key[2].as_str() {
+                    if let Some(field) = key.get(2).and_then(Value::as_str) {
                         acc.fields.insert(field.to_owned(), value.clone());
                     }
                 }
@@ -985,7 +985,12 @@ async fn scan_all_meta_sessions_and_machines(
         if !acc.is_present() {
             continue;
         }
-        let session_id = doc_id[SESSION_DOC_PREFIX.len()..].to_owned();
+        let Some(session_id) = doc_id
+            .strip_prefix(SESSION_DOC_PREFIX)
+            .map(ToOwned::to_owned)
+        else {
+            continue;
+        };
         if acc.fields.get("historyBackend").and_then(Value::as_str) == Some("roost") {
             roost_session_times.insert(session_id.clone(), parse_meta_activity_ms(&acc.fields));
             roost_session_ids.insert(session_id.clone());
@@ -1004,7 +1009,9 @@ async fn scan_all_meta_sessions_and_machines(
             None => has_m,
         };
         if present {
-            machines_in_meta.insert(doc_id[MACHINE_DOC_PREFIX.len()..].to_owned());
+            if let Some(machine_id) = doc_id.strip_prefix(MACHINE_DOC_PREFIX) {
+                machines_in_meta.insert(machine_id.to_owned());
+            }
         }
     }
 
@@ -1617,7 +1624,19 @@ impl DesktopWindow {
             );
             return Ok(SessionAuthDecision::SessionDenied);
         };
-        let session_id = session_doc_id[SESSION_DOC_PREFIX.len()..].to_owned();
+        let Some(session_id) = session_doc_id
+            .strip_prefix(SESSION_DOC_PREFIX)
+            .map(ToOwned::to_owned)
+        else {
+            lody_telemetry::tracing::error!(
+                workspace_id = %workspace_id.0,
+                session_id = %session_doc_id,
+                access = access.as_str(),
+                reason = "invalid_session_doc_prefix",
+                "desktop session access denied"
+            );
+            return Ok(SessionAuthDecision::SessionDenied);
+        };
         if is_private_session(&session_id) {
             return match self
                 .authorize_private_session(workspace_id, &mode, &session_id, access)

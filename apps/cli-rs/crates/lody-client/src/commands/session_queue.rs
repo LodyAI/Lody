@@ -116,17 +116,21 @@ fn canonical_mq_item(turn_id: &TurnId, payload: &Value, timestamp_ms: u64) -> Po
     if let Some(uid) = non_empty_trimmed_str(payload.get("userId"))
         .or_else(|| non_empty_trimmed_str(payload.get("authorUserId")))
     {
-        item["userId"] = json!(uid);
+        crate::util::json_set(&mut item, "userId", json!(uid))?;
     }
     if let Some(author) = payload.get("author").filter(|v| v.is_object()) {
-        item["author"] = author.clone();
+        crate::util::json_set(&mut item, "author", author.clone())?;
     }
     if let Some(blocks) = payload
         .get("inputBlocks")
         .filter(|v| !v.is_null())
         .or_else(|| mq_item_input_blocks(payload))
     {
-        item["acpSessionConfig"] = json!({ "inputBlocks": blocks });
+        crate::util::json_set(
+            &mut item,
+            "acpSessionConfig",
+            json!({ "inputBlocks": blocks }),
+        )?;
     }
     Ok(item)
 }

@@ -42,11 +42,23 @@ fn build_schedule_item_json(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let machine_id = row["machineId"].as_str().unwrap_or("").to_string();
-    let enabled = row["enabled"].as_bool().unwrap_or(true);
+    let machine_id = row
+        .get("machineId")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let enabled = row
+        .get("enabled")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
     let runtime_row = runtime_row.filter(|r| {
-        r["activationId"] == row["activationId"]
-            && r["observedDefinitionFingerprint"] == row["definitionFingerprint"]
+        r.get("activationId").unwrap_or(&serde_json::Value::Null)
+            == row.get("activationId").unwrap_or(&serde_json::Value::Null)
+            && r.get("observedDefinitionFingerprint")
+                .unwrap_or(&serde_json::Value::Null)
+                == row
+                    .get("definitionFingerprint")
+                    .unwrap_or(&serde_json::Value::Null)
     });
     let state = runtime_row
         .and_then(|r| r.get("state").cloned())
@@ -61,28 +73,28 @@ fn build_schedule_item_json(
     let machine_supported = online_machines.is_empty() || online_machines.contains(&machine_id);
     json!({
         "scheduleId": schedule_id,
-        "title": row["title"].as_str().unwrap_or("Untitled schedule"),
+        "title": row.get("title").and_then(serde_json::Value::as_str).unwrap_or("Untitled schedule"),
         "ownerId": owner_id,
         "isOwner": is_owner,
         "machineId": machine_id,
         "machineName": row.get("machineName").cloned().unwrap_or(Value::Null),
         "machineSupported": machine_supported,
-        "agentConfigId": row["agentConfigId"].as_str().unwrap_or("default"),
+        "agentConfigId": row.get("agentConfigId").and_then(serde_json::Value::as_str).unwrap_or("default"),
         "agentName": row.get("agentName").cloned().unwrap_or(Value::Null),
         "agentType": row.get("agentType").cloned().unwrap_or(Value::Null),
         "enabled": enabled,
-        "scheduledMessage": row["scheduledMessage"].as_bool().unwrap_or(false),
+        "scheduledMessage": row.get("scheduledMessage").and_then(serde_json::Value::as_bool).unwrap_or(false),
         "rule": row.get("trigger").cloned().unwrap_or_else(|| json!({ "kind": "manual" })),
-        "destination": row["destination"]["kind"].as_str().unwrap_or("new_session"),
-        "destinationSessionId": row["destination"].get("sessionId").cloned().unwrap_or(Value::Null),
+        "destination": row.get("destination").and_then(|v| v.get("kind")).and_then(serde_json::Value::as_str).unwrap_or("new_session"),
+        "destinationSessionId": row.get("destination").unwrap_or(&serde_json::Value::Null).get("sessionId").cloned().unwrap_or(Value::Null),
         "projectKind": row.get("projectKind").cloned().unwrap_or(Value::Null),
         "projectKey": row.get("projectKey").cloned().unwrap_or(Value::Null),
         "projectName": row.get("projectName").cloned().unwrap_or(Value::Null),
         "state": state,
-        "lastRunAt": runtime_row.and_then(|r| r["lastDispatch"].get("dispatchedAt").cloned()).unwrap_or(Value::Null),
-        "lastSessionId": runtime_row.and_then(|r| r["lastDispatch"].get("sessionId").cloned()).unwrap_or(Value::Null),
-        "createdAt": row["createdAt"].as_f64().unwrap_or(0.0),
-        "updatedAt": row["updatedAt"].as_f64().unwrap_or(0.0),
+        "lastRunAt": runtime_row.and_then(|r| r.get("lastDispatch").unwrap_or(&serde_json::Value::Null).get("dispatchedAt").cloned()).unwrap_or(Value::Null),
+        "lastSessionId": runtime_row.and_then(|r| r.get("lastDispatch").unwrap_or(&serde_json::Value::Null).get("sessionId").cloned()).unwrap_or(Value::Null),
+        "createdAt": row.get("createdAt").and_then(serde_json::Value::as_f64).unwrap_or(0.0),
+        "updatedAt": row.get("updatedAt").and_then(serde_json::Value::as_f64).unwrap_or(0.0),
     })
 }
 
@@ -158,7 +170,10 @@ pub(super) async fn handle_schedules(
             row,
             runtimes.get(&(
                 sid.clone(),
-                row["machineId"].as_str().unwrap_or_default().to_owned(),
+                row.get("machineId")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
             )),
             current_user.as_deref(),
             &online_machines,
@@ -254,7 +269,9 @@ pub(super) async fn handle_schedule_detail(
             flock_key(&[
                 "runtime",
                 &p.schedule_id,
-                row["machineId"].as_str().unwrap_or_default(),
+                row.get("machineId")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default(),
             ]),
             read_mode(runtime),
         )
@@ -271,9 +288,11 @@ pub(super) async fn handle_schedule_detail(
         .await
         .map(|(_, v)| v)
         .unwrap_or(Value::Null);
-    let prompt = doc_root["prompt"]
+    let prompt = doc_root
+        .get("prompt")
+        .unwrap_or(&serde_json::Value::Null)
         .as_str()
-        .or_else(|| row["prompt"].as_str())
+        .or_else(|| row.get("prompt").and_then(serde_json::Value::as_str))
         .unwrap_or("")
         .to_string();
 
@@ -294,9 +313,9 @@ pub(super) async fn handle_schedule_detail(
     Ok(json!({
         "item": item,
         "prompt": prompt,
-        "modelId": doc_root["definition"]["agent"]["modelId"],
-        "modeId": doc_root["definition"]["agent"]["modeId"],
-        "project": doc_root["definition"]["project"],
+        "modelId": doc_root.get("definition").and_then(|v| v.get("agent")).and_then(|v| v.get("modelId")).unwrap_or(&serde_json::Value::Null),
+        "modeId": doc_root.get("definition").and_then(|v| v.get("agent")).and_then(|v| v.get("modeId")).unwrap_or(&serde_json::Value::Null),
+        "project": doc_root.get("definition").and_then(|v| v.get("project")).unwrap_or(&serde_json::Value::Null),
     }))
 }
 
@@ -340,7 +359,7 @@ pub(super) async fn handle_schedule_command(
     let not_owner = || PortError::new(PortErrorKind::Forbidden, "schedule_not_owner");
     // Tombstone always wins; the definition is retained for history.
     if let Some(tomb) = registry_get(&registry, &["tombstone", &p.schedule_id]).await? {
-        if run || tomb["actorId"].as_str() != Some(actor.as_str()) {
+        if run || tomb.get("actorId").and_then(serde_json::Value::as_str) != Some(actor.as_str()) {
             return Err(if run {
                 PortError::new(PortErrorKind::NotFound, "schedule_not_found")
             } else {
@@ -352,20 +371,20 @@ pub(super) async fn handle_schedule_command(
     let row = registry_get(&registry, &["schedule", &p.schedule_id])
         .await?
         .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "schedule_not_found"))?;
-    if row["ownerId"].as_str() != Some(actor.as_str()) {
+    if row.get("ownerId").and_then(serde_json::Value::as_str) != Some(actor.as_str()) {
         return Err(not_owner());
     }
     let now = now_epoch_ms(runtime);
     let op = if run {
         let request = json!({
             "scheduleId": p.schedule_id, "actorId": actor, "manualRunId": p.request_id,
-            "activationId": row["activationId"], "requestedAt": now,
+            "activationId": row.get("activationId").unwrap_or(&serde_json::Value::Null), "requestedAt": now,
         });
         let key = ["manual", p.schedule_id.as_str(), p.request_id.as_str()];
         if let Some(mut existing) = registry_get(&registry, &key).await? {
-            existing["requestedAt"] = json!(0);
+            crate::util::json_set(&mut existing, "requestedAt", json!(0))?;
             let mut same = request.clone();
-            same["requestedAt"] = json!(0);
+            crate::util::json_set(&mut same, "requestedAt", json!(0))?;
             if existing != same {
                 return Err(PortError::new(PortErrorKind::Conflict, "schedule_conflict"));
             }
@@ -416,11 +435,20 @@ fn non_empty(s: &str) -> Option<&str> {
 fn decode_worktree_config(raw: &Value) -> Value {
     let mut out = serde_json::Map::new();
     for shell in ["bash", "powershell"] {
-        if let Some(script) = raw["scripts"][shell].as_str().filter(|s| !s.is_empty()) {
+        if let Some(script) = raw
+            .get("scripts")
+            .and_then(|s| s.get(shell))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
             out.insert(shell.to_string(), json!(script));
         }
     }
-    if let Some(ms) = raw["timeoutMs"].as_f64().filter(|ms| *ms > 0.0) {
+    if let Some(ms) = raw
+        .get("timeoutMs")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|ms| *ms > 0.0)
+    {
         out.insert("timeoutMs".to_string(), json!(ms.trunc() as i64));
     }
     Value::Object(out)
@@ -435,8 +463,14 @@ fn encode_worktree_config(config: &Value) -> Value {
         }
     }
     let mut payload = json!({ "scripts": scripts });
-    if let Some(ms) = config["timeoutMs"].as_f64().filter(|ms| *ms > 0.0) {
-        payload["timeoutMs"] = json!(ms.trunc() as i64);
+    if let Some(ms) = config
+        .get("timeoutMs")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|ms| *ms > 0.0)
+    {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("timeoutMs".to_owned(), json!(ms.trunc() as i64));
+        }
     }
     payload
 }
@@ -506,27 +540,31 @@ async fn collect_machine_settings(
         let mut agents = Vec::new();
         for row in mf_rows {
             let keys = flock_entry_key_strings(&row);
-            if keys.len() != 2 {
+            let [k0, k1] = keys.as_slice() else {
                 continue;
-            }
+            };
             let Ok(v) = json_from_wire_value(row.value) else {
                 continue;
             };
-            match keys[0].as_str() {
+            match k0.as_str() {
                 "localProject" => {
-                    if let Some(root_path) = v["rootPath"].as_str().filter(|s| !s.is_empty()) {
+                    if let Some(root_path) = v
+                        .get("rootPath")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
                         projects.push(json!({
-                            "id": format!("{mid}:local:{}", keys[1]),
-                            "localProjectId": keys[1],
-                            "name": v["name"].as_str().unwrap_or(&keys[1]),
+                            "id": format!("{mid}:local:{k1}"),
+                            "localProjectId": k1,
+                            "name": v.get("name").and_then(Value::as_str).unwrap_or(k1),
                             "rootPath": root_path,
                         }));
                     }
                 }
                 "agentConfig" => {
                     agents.push(json!({
-                        "id": keys[1],
-                        "name": v["name"].as_str().unwrap_or(&keys[1]),
+                        "id": k1,
+                        "name": v.get("name").and_then(Value::as_str).unwrap_or(k1),
                         "cliType": v.get("cliType").cloned(),
                         "agentType": v.get("agentType").cloned(),
                     }));
@@ -635,10 +673,14 @@ pub(super) async fn handle_machine_settings(
                 json!({"requestId":crate::util::random_uuid_v4()?}),
             )
             .await?;
-            if !(reply["pong"] == true || reply["message"] == "pong") {
+            if !(reply.get("pong").unwrap_or(&serde_json::Value::Null) == true
+                || reply.get("message").unwrap_or(&serde_json::Value::Null) == "pong")
+            {
                 return Err(PortError::new(
                     PortErrorKind::Unavailable,
-                    reply["error"]
+                    reply
+                        .get("error")
+                        .unwrap_or(&serde_json::Value::Null)
                         .as_str()
                         .filter(|e| !e.is_empty())
                         .unwrap_or("machine_ping_failed"),
@@ -656,9 +698,13 @@ async fn project_history_request(
     machine_id: &str,
     mut request: Value,
 ) -> PortResult<Value> {
-    request["workspaceId"] = json!(ws.0);
-    request["machineId"] = json!(machine_id);
-    request["requestedByUserId"] = json!(super::require_user_id(runtime, None).await?);
+    crate::util::json_set(&mut request, "workspaceId", json!(ws.0))?;
+    crate::util::json_set(&mut request, "machineId", json!(machine_id))?;
+    crate::util::json_set(
+        &mut request,
+        "requestedByUserId",
+        json!(super::require_user_id(runtime, None).await?),
+    )?;
     best_effort_feature_rpc(
         runtime,
         ws,
@@ -998,10 +1044,18 @@ pub(super) async fn handle_remote_settings(
     match p.kind {
         RemoteSettingKind::Machine => {
             let ms = collect_machine_settings(runtime, &ws, None).await?;
-            if let Some(arr) = ms["machines"].as_array() {
+            if let Some(arr) = ms.get("machines").and_then(serde_json::Value::as_array) {
                 for m in arr {
-                    let id = m["id"].as_str().unwrap_or("").to_string();
-                    let name = m["name"].as_str().unwrap_or(&id).to_string();
+                    let id = m
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let name = m
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(&id)
+                        .to_string();
                     settings.push(RemoteSetting {
                         kind: RemoteSettingKind::Machine,
                         id,
@@ -1009,7 +1063,10 @@ pub(super) async fn handle_remote_settings(
                         machine_id: None,
                         machine_name: None,
                         read_only: Some(false),
-                        detail: m["os"].as_str().map(ToOwned::to_owned),
+                        detail: m
+                            .get("os")
+                            .and_then(serde_json::Value::as_str)
+                            .map(ToOwned::to_owned),
                         prompt: None,
                     });
                 }
@@ -1036,32 +1093,59 @@ pub(super) async fn handle_remote_settings(
                     settings.push(RemoteSetting {
                         kind: RemoteSettingKind::Agent,
                         id,
-                        name: v["name"].as_str().unwrap_or("").to_string(),
-                        machine_id: v["machineId"].as_str().map(ToOwned::to_owned),
+                        name: v
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        machine_id: v
+                            .get("machineId")
+                            .and_then(serde_json::Value::as_str)
+                            .map(ToOwned::to_owned),
                         machine_name: None,
                         read_only: Some(false),
                         detail: None,
-                        prompt: v["prompt"].as_str().map(ToOwned::to_owned),
+                        prompt: v
+                            .get("prompt")
+                            .and_then(serde_json::Value::as_str)
+                            .map(ToOwned::to_owned),
                     });
                 }
             }
             let ms = collect_machine_settings(runtime, &ws, None).await?;
-            if let Some(arr) = ms["machines"].as_array() {
+            if let Some(arr) = ms.get("machines").and_then(serde_json::Value::as_array) {
                 for m in arr {
-                    let mid = m["id"].as_str().map(ToOwned::to_owned);
-                    let mname = m["name"].as_str().map(ToOwned::to_owned);
-                    if let Some(agents) = m["agents"].as_array() {
+                    let mid = m
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(ToOwned::to_owned);
+                    let mname = m
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(ToOwned::to_owned);
+                    if let Some(agents) = m.get("agents").and_then(serde_json::Value::as_array) {
                         for ag in agents {
-                            let id = ag["id"].as_str().unwrap_or("").to_string();
+                            let id = ag
+                                .get("id")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
                             if seen.insert(id.clone()) {
                                 settings.push(RemoteSetting {
                                     kind: RemoteSettingKind::Agent,
                                     id,
-                                    name: ag["name"].as_str().unwrap_or("").to_string(),
+                                    name: ag
+                                        .get("name")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string(),
                                     machine_id: mid.clone(),
                                     machine_name: mname.clone(),
                                     read_only: Some(false),
-                                    detail: ag["agentType"].as_str().map(ToOwned::to_owned),
+                                    detail: ag
+                                        .get("agentType")
+                                        .and_then(serde_json::Value::as_str)
+                                        .map(ToOwned::to_owned),
                                     prompt: None,
                                 });
                             }
@@ -1269,7 +1353,9 @@ fn build_history_provider_state(
         "agentType": agent_type,
     });
     if let Some(cfg_id) = agent_config_id {
-        provider_ref["agentConfigId"] = json!(cfg_id);
+        if let Some(obj) = provider_ref.as_object_mut() {
+            obj.insert("agentConfigId".to_owned(), json!(cfg_id));
+        }
     }
 
     let provider_key = raw_catalog
@@ -1520,33 +1606,51 @@ fn is_elevated_permission(value: &str) -> bool {
 
 /// `buildScheduleRegistryRow`: the `{ws}:sr` row that publishes a document.
 fn schedule_registry_row(definition: &Value, prompt: &str) -> Value {
-    let agent = &definition["agent"];
-    let elevated = agent["modeId"].as_str().is_some_and(is_elevated_permission)
-        || agent["configOptionValues"]
+    let agent = definition.get("agent").unwrap_or(&serde_json::Value::Null);
+    let elevated = agent
+        .get("modeId")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(is_elevated_permission)
+        || agent
+            .get("configOptionValues")
+            .unwrap_or(&serde_json::Value::Null)
             .as_object()
             .into_iter()
             .flatten()
             .filter_map(|(_, v)| v.as_str())
             .any(is_elevated_permission);
     let mut row = json!({
-        "scheduleId": definition["scheduleId"], "title": definition["title"],
-        "ownerId": definition["ownerId"], "machineId": definition["machineId"],
-        "enabled": definition["enabled"], "activationId": definition["activationId"],
-        "activeFrom": definition["activeFrom"], "trigger": definition["trigger"],
-        "destination": definition["destination"], "agentConfigId": agent["agentConfigId"],
-        "createdAt": definition["createdAt"], "updatedAt": definition["updatedAt"],
+        "scheduleId": definition.get("scheduleId").unwrap_or(&serde_json::Value::Null), "title": definition.get("title").unwrap_or(&serde_json::Value::Null),
+        "ownerId": definition.get("ownerId").unwrap_or(&serde_json::Value::Null), "machineId": definition.get("machineId").unwrap_or(&serde_json::Value::Null),
+        "enabled": definition.get("enabled").unwrap_or(&serde_json::Value::Null), "activationId": definition.get("activationId").unwrap_or(&serde_json::Value::Null),
+        "activeFrom": definition.get("activeFrom").unwrap_or(&serde_json::Value::Null), "trigger": definition.get("trigger").unwrap_or(&serde_json::Value::Null),
+        "destination": definition.get("destination").unwrap_or(&serde_json::Value::Null), "agentConfigId": agent.get("agentConfigId").unwrap_or(&serde_json::Value::Null),
+        "createdAt": definition.get("createdAt").unwrap_or(&serde_json::Value::Null), "updatedAt": definition.get("updatedAt").unwrap_or(&serde_json::Value::Null),
         "elevatedPermissions": elevated,
         "definitionFingerprint": schedule_fingerprint(definition, prompt),
     });
-    let project = &definition["project"];
-    match project["kind"].as_str() {
+    let project = definition.get("project").unwrap_or(&Value::Null);
+    match project.get("kind").and_then(Value::as_str) {
         Some("github") => {
-            row["projectKind"] = json!("github");
-            row["projectKey"] = project["repoFullName"].clone();
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert("projectKind".to_owned(), json!("github"));
+                obj.insert(
+                    "projectKey".to_owned(),
+                    project.get("repoFullName").cloned().unwrap_or(Value::Null),
+                );
+            }
         }
         Some("local") => {
-            row["projectKind"] = json!("local");
-            row["projectKey"] = project["localProjectId"].clone();
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert("projectKind".to_owned(), json!("local"));
+                obj.insert(
+                    "projectKey".to_owned(),
+                    project
+                        .get("localProjectId")
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                );
+            }
         }
         _ => {}
     }
@@ -1575,14 +1679,36 @@ pub(super) async fn read_schedule_document(
         Err(err) if err.kind == PortErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
-    if !root["definition"].is_object() || root["definition"]["scheduleId"] != schedule_id {
+    if !root
+        .get("definition")
+        .is_some_and(serde_json::Value::is_object)
+        || root
+            .get("definition")
+            .and_then(|v| v.get("scheduleId"))
+            .unwrap_or(&serde_json::Value::Null)
+            != schedule_id
+    {
         return Ok(None);
     }
     Ok(Some(ScheduleDocument {
-        definition: root["definition"].clone(),
-        prompt: root["prompt"].as_str().unwrap_or_default().to_string(),
-        timeline: root["timeline"].as_array().cloned().unwrap_or_default(),
-        message: root["message"]["payload"].is_object(),
+        definition: root
+            .get("definition")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+        prompt: root
+            .get("prompt")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        timeline: root
+            .get("timeline")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        message: root
+            .get("message")
+            .and_then(|v| v.get("payload"))
+            .is_some_and(serde_json::Value::is_object),
     }))
 }
 
@@ -1601,7 +1727,13 @@ async fn owned_schedule(
     let (Some(row), Some(document)) = (row, document) else {
         return Err(schedule_error("schedule_not_found"));
     };
-    if row["ownerId"] != actor || document.definition["ownerId"] != actor {
+    if row.get("ownerId").unwrap_or(&serde_json::Value::Null) != actor
+        || document
+            .definition
+            .get("ownerId")
+            .unwrap_or(&serde_json::Value::Null)
+            != actor
+    {
         return Err(schedule_error("schedule_not_owner"));
     }
     Ok(document)
@@ -1614,7 +1746,13 @@ async fn write_schedule_document(
     document: &ScheduleDocument,
     previous_timeline_len: Option<usize>,
 ) -> PortResult<()> {
-    let schedule_id = text_of(&document.definition["scheduleId"]).to_string();
+    let schedule_id = text_of(
+        document
+            .definition
+            .get("scheduleId")
+            .unwrap_or(&serde_json::Value::Null),
+    )
+    .to_string();
     let appended: Vec<&Value> = document
         .timeline
         .iter()
@@ -1666,7 +1804,9 @@ pub(super) async fn save_schedule(
     if !is_schedule_identifier(args.schedule_id) || !is_schedule_identifier(args.activity_id) {
         return Err(schedule_error("schedule_invalid"));
     }
-    let title = text_of(&args.input["title"]).trim().to_string();
+    let title = text_of(args.input.get("title").unwrap_or(&serde_json::Value::Null))
+        .trim()
+        .to_string();
     if title.is_empty() || title.encode_utf16().count() > 200 {
         return Err(schedule_error("schedule_title_invalid"));
     }
@@ -1681,26 +1821,27 @@ pub(super) async fn save_schedule(
         Some(owned_schedule(ns, &registry, args.schedule_id, args.actor).await?)
     };
     let incoming = json!({
-        "title": title, "machineId": args.input["machineId"], "trigger": args.input["trigger"],
-        "agent": args.input["agent"], "project": args.input["project"],
-        "destination": args.input["destination"],
+        "title": title, "machineId": args.input.get("machineId").unwrap_or(&serde_json::Value::Null), "trigger": args.input.get("trigger").unwrap_or(&serde_json::Value::Null),
+        "agent": args.input.get("agent").unwrap_or(&serde_json::Value::Null), "project": args.input.get("project").unwrap_or(&serde_json::Value::Null),
+        "destination": args.input.get("destination").unwrap_or(&serde_json::Value::Null),
     });
-    let prompt = text_of(&args.input["prompt"]).to_string();
+    let prompt = text_of(args.input.get("prompt").unwrap_or(&serde_json::Value::Null)).to_string();
     if let Some(previous) = &previous
         && let Some(prior) = previous
             .timeline
             .iter()
-            .find(|e| e["id"] == args.activity_id)
+            .find(|e| e.get("id").unwrap_or(&serde_json::Value::Null) == &args.activity_id)
     {
         let d = &previous.definition;
-        let stored = json!({ "title": d["title"], "machineId": d["machineId"],
-            "trigger": d["trigger"], "agent": d["agent"], "project": d["project"],
-            "destination": d["destination"], "prompt": previous.prompt });
+        let stored = json!({ "title": d.get("title").unwrap_or(&serde_json::Value::Null), "machineId": d.get("machineId").unwrap_or(&serde_json::Value::Null),
+            "trigger": d.get("trigger").unwrap_or(&serde_json::Value::Null), "agent": d.get("agent").unwrap_or(&serde_json::Value::Null), "project": d.get("project").unwrap_or(&serde_json::Value::Null),
+            "destination": d.get("destination").unwrap_or(&serde_json::Value::Null), "prompt": previous.prompt });
         let mut asked = incoming.clone();
-        asked["prompt"] = json!(prompt);
-        if prior["actorId"] != args.actor
-            || d["ownerId"] != args.actor
-            || prior["kind"] != if args.create { "created" } else { "edited" }
+        crate::util::json_set(&mut asked, "prompt", json!(prompt))?;
+        if prior.get("actorId").unwrap_or(&serde_json::Value::Null) != &args.actor
+            || d.get("ownerId").unwrap_or(&serde_json::Value::Null) != args.actor
+            || prior.get("kind").unwrap_or(&serde_json::Value::Null)
+                != if args.create { "created" } else { "edited" }
             || canonical_schedule(&stored) != canonical_schedule(&asked)
         {
             return Err(schedule_error("schedule_conflict"));
@@ -1722,23 +1863,33 @@ pub(super) async fn save_schedule(
         "scheduleId": args.schedule_id,
         "title": title,
         "ownerId": args.actor,
-        "machineId": incoming["machineId"],
-        "enabled": prior.map_or(Value::Bool(true), |d| d["enabled"].clone()),
+        "machineId": incoming.get("machineId").unwrap_or(&serde_json::Value::Null),
+        "enabled": prior.map_or(Value::Bool(true), |d| d.get("enabled").cloned().unwrap_or(serde_json::Value::Null)),
         "activationId": crate::util::random_uuid_v4()?,
         "activeFrom": args.now,
-        "trigger": incoming["trigger"],
+        "trigger": incoming.get("trigger").unwrap_or(&serde_json::Value::Null),
         "misfirePolicy": policy("misfirePolicy", json!({ "kind": "run_once" })),
         "overlapPolicy": policy("overlapPolicy", json!("queue_one")),
-        "agent": incoming["agent"],
-        "destination": incoming["destination"],
+        "agent": incoming.get("agent").unwrap_or(&serde_json::Value::Null),
+        "destination": incoming.get("destination").unwrap_or(&serde_json::Value::Null),
         "retryPolicy": policy("retryPolicy",
             json!({ "dispatchMaxAttempts": 5, "dispatchMaxAgeMs": 86_400_000 })),
-        "createdAt": prior.map_or(json!(args.now), |d| d["createdAt"].clone()),
+        "createdAt": prior.map_or(json!(args.now), |d| d.get("createdAt").cloned().unwrap_or(serde_json::Value::Null)),
         "updatedAt": args.now,
-        "createdBy": prior.map_or(json!(args.actor), |d| d["createdBy"].clone()),
+        "createdBy": prior.map_or(json!(args.actor), |d| d.get("createdBy").cloned().unwrap_or(serde_json::Value::Null)),
     });
-    if !incoming["project"].is_null() {
-        definition["project"] = incoming["project"].clone();
+    if !incoming
+        .get("project")
+        .is_none_or(serde_json::Value::is_null)
+    {
+        crate::util::json_set(
+            &mut definition,
+            "project",
+            incoming
+                .get("project")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+        )?;
     }
     let previous_len = previous.as_ref().map(|p| p.timeline.len());
     let mut timeline = previous.map(|p| p.timeline).unwrap_or_default();
@@ -1771,17 +1922,27 @@ async fn set_schedule_enabled(
     let mut document = owned_schedule(ns, &registry, schedule_id, actor).await?;
     let kind = if enabled { "resumed" } else { "paused" };
     let len = document.timeline.len();
-    if let Some(prior) = document.timeline.iter().find(|e| e["id"] == request_id) {
-        if prior["kind"] != kind || prior["actorId"] != actor {
+    if let Some(prior) = document
+        .timeline
+        .iter()
+        .find(|e| e.get("id").unwrap_or(&serde_json::Value::Null) == request_id)
+    {
+        if prior.get("kind").unwrap_or(&serde_json::Value::Null) != kind
+            || prior.get("actorId").unwrap_or(&serde_json::Value::Null) != actor
+        {
             return Err(schedule_error("schedule_conflict"));
         }
         return write_schedule_document(ns, &registry, &document, Some(len)).await;
     }
-    document.definition["enabled"] = json!(enabled);
-    document.definition["updatedAt"] = json!(now);
+    crate::util::json_set(&mut document.definition, "enabled", json!(enabled))?;
+    crate::util::json_set(&mut document.definition, "updatedAt", json!(now))?;
     if enabled {
-        document.definition["activationId"] = json!(crate::util::random_uuid_v4()?);
-        document.definition["activeFrom"] = json!(now);
+        crate::util::json_set(
+            &mut document.definition,
+            "activationId",
+            json!(crate::util::random_uuid_v4()?),
+        )?;
+        crate::util::json_set(&mut document.definition, "activeFrom", json!(now))?;
     }
     document.timeline.push(json!({
         "id": request_id, "kind": kind, "actorId": actor, "createdAt": now,
@@ -1811,11 +1972,13 @@ pub(super) fn schedule_trigger_of(
     now: u64,
     previous: Option<&Value>,
 ) -> PortResult<Value> {
-    let time_zone = rule["timeZone"]
+    let time_zone = rule
+        .get("timeZone")
+        .unwrap_or(&serde_json::Value::Null)
         .as_str()
         .filter(|z| !z.is_empty())
         .unwrap_or(zone);
-    let kind = text_of(&rule["kind"]);
+    let kind = text_of(rule.get("kind").unwrap_or(&serde_json::Value::Null));
     let cron = |expression: String| json!({ "kind": "cron", "expression": expression, "timeZone": time_zone });
     let time = || -> PortResult<(i64, i64)> {
         let (hour, minute) = (rule_number(rule, "hour")?, rule_number(rule, "minute")?);
@@ -1846,10 +2009,10 @@ pub(super) fn schedule_trigger_of(
     let next = match kind {
         "manual" => json!({ "kind": "manual" }),
         "once" => json!({ "kind": "once",
-            "at": iso_from_ms(rule["at"].as_f64().unwrap_or(f64::NAN))? }),
+            "at": iso_from_ms(rule.get("at").and_then(serde_json::Value::as_f64).unwrap_or(f64::NAN))? }),
         "unsupported" => {
             return previous
-                .filter(|p| p["kind"] != "manual")
+                .filter(|p| p.get("kind").unwrap_or(&serde_json::Value::Null) != "manual")
                 .cloned()
                 .ok_or_else(|| schedule_error("schedule_trigger_invalid"));
         }
@@ -1867,7 +2030,10 @@ pub(super) fn schedule_trigger_of(
                 cron(expression)
             } else {
                 let every_ms = every * unit_ms;
-                if previous.is_some_and(|p| p["kind"] == "interval" && p["everyMs"] == every_ms) {
+                if previous.is_some_and(|p| {
+                    p.get("kind").unwrap_or(&serde_json::Value::Null) == "interval"
+                        && p.get("everyMs").unwrap_or(&serde_json::Value::Null) == every_ms
+                }) {
                     return previous
                         .cloned()
                         .ok_or_else(|| schedule_error("schedule_trigger_invalid"));
@@ -1892,11 +2058,17 @@ pub(super) fn schedule_trigger_of(
         _ => return Err(schedule_error("schedule_trigger_invalid")),
     };
     if let Some(previous) = previous
-        && previous["kind"] == next["kind"]
-        && previous["kind"] != "manual"
-        && previous["expression"] == next["expression"]
-        && previous["timeZone"] == next["timeZone"]
-        && previous["at"] == next["at"]
+        && previous.get("kind").unwrap_or(&serde_json::Value::Null)
+            == next.get("kind").unwrap_or(&serde_json::Value::Null)
+        && previous.get("kind").unwrap_or(&serde_json::Value::Null) != "manual"
+        && previous
+            .get("expression")
+            .unwrap_or(&serde_json::Value::Null)
+            == next.get("expression").unwrap_or(&serde_json::Value::Null)
+        && previous.get("timeZone").unwrap_or(&serde_json::Value::Null)
+            == next.get("timeZone").unwrap_or(&serde_json::Value::Null)
+        && previous.get("at").unwrap_or(&serde_json::Value::Null)
+            == next.get("at").unwrap_or(&serde_json::Value::Null)
     {
         return Ok(previous.clone());
     }
@@ -1908,9 +2080,14 @@ pub(super) fn schedule_project_ref(project: &Value) -> PortResult<Value> {
     if project.is_null() {
         return Ok(Value::Null);
     }
-    if project["kind"] == "github" {
-        let repo = text_of(&project["repoFullName"]).trim();
-        let branch = text_of(&project["branch"]).trim();
+    if project.get("kind").unwrap_or(&serde_json::Value::Null) == "github" {
+        let repo = text_of(
+            project
+                .get("repoFullName")
+                .unwrap_or(&serde_json::Value::Null),
+        )
+        .trim();
+        let branch = text_of(project.get("branch").unwrap_or(&serde_json::Value::Null)).trim();
         let parts: Vec<&str> = repo.split('/').collect();
         if parts.len() != 2
             || parts
@@ -1922,20 +2099,30 @@ pub(super) fn schedule_project_ref(project: &Value) -> PortResult<Value> {
         }
         return Ok(json!({ "kind": "github", "repoFullName": repo, "branch": branch }));
     }
-    let local = text_of(&project["localProjectId"]).trim();
+    let local = text_of(
+        project
+            .get("localProjectId")
+            .unwrap_or(&serde_json::Value::Null),
+    )
+    .trim();
     if local.is_empty() {
         return Err(invalid());
     }
     let mut out = json!({ "kind": "local", "localProjectId": local });
-    if let Some(branch) = project["branch"]
+    if let Some(branch) = project
+        .get("branch")
+        .unwrap_or(&serde_json::Value::Null)
         .as_str()
         .map(str::trim)
         .filter(|b| !b.is_empty())
     {
-        out["branch"] = json!(branch);
+        crate::util::json_set(&mut out, "branch", json!(branch))?;
     }
-    if let Some(worktree) = project["useWorktree"].as_bool() {
-        out["useWorktree"] = json!(worktree);
+    if let Some(worktree) = project
+        .get("useWorktree")
+        .and_then(serde_json::Value::as_bool)
+    {
+        crate::util::json_set(&mut out, "useWorktree", json!(worktree))?;
     }
     Ok(out)
 }
@@ -1948,40 +2135,65 @@ pub(super) fn schedule_draft_input(
     zone: &str,
     now: u64,
 ) -> PortResult<Value> {
-    if text_of(&draft["prompt"]).is_empty() {
+    if text_of(draft.get("prompt").unwrap_or(&serde_json::Value::Null)).is_empty() {
         return Err(schedule_error("schedule_prompt_invalid"));
     }
-    let agent_config_id = text_of(&draft["agentConfigId"]);
-    let same_agent = prior.is_some_and(|p| p["agent"]["agentConfigId"] == agent_config_id);
+    let agent_config_id = text_of(
+        draft
+            .get("agentConfigId")
+            .unwrap_or(&serde_json::Value::Null),
+    );
+    let same_agent = prior.is_some_and(|p| {
+        p.get("agent")
+            .and_then(|v| v.get("agentConfigId"))
+            .unwrap_or(&serde_json::Value::Null)
+            == agent_config_id
+    });
     let mut agent = json!({ "agentConfigId": agent_config_id });
     if same_agent && let Some(p) = prior {
         for key in ["memory", "configOptionValues"] {
-            if !p["agent"][key].is_null() {
-                agent[key] = p["agent"][key].clone();
+            if let Some(val) = p.get("agent").and_then(|a| a.get(key))
+                && !val.is_null()
+            {
+                crate::util::json_set(&mut agent, key, val.clone())?;
             }
         }
     }
     for key in ["modeId", "modelId"] {
-        if let Some(v) = draft[key].as_str().filter(|v| !v.is_empty()) {
-            agent[key] = json!(v);
+        if let Some(v) = draft
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            && let Some(obj) = agent.as_object_mut()
+        {
+            obj.insert(key.to_owned(), json!(v));
         }
     }
-    let prior_destination = prior.map(|p| &p["destination"]);
+    let prior_destination = prior.map(|p| p.get("destination").unwrap_or(&serde_json::Value::Null));
     let destination = match prior_destination {
-        Some(d) if d["kind"] == "existing_session" => d.clone(),
-        Some(d) if draft["destination"] == "own_session" && d["kind"] == "own_session" => d.clone(),
-        _ if draft["destination"] == "own_session" => json!({ "kind": "own_session", "epoch": 0 }),
+        Some(d) if d.get("kind").unwrap_or(&serde_json::Value::Null) == "existing_session" => {
+            d.clone()
+        }
+        Some(d)
+            if draft.get("destination").unwrap_or(&serde_json::Value::Null) == "own_session"
+                && d.get("kind").unwrap_or(&serde_json::Value::Null) == "own_session" =>
+        {
+            d.clone()
+        }
+        _ if draft.get("destination").unwrap_or(&serde_json::Value::Null) == "own_session" => {
+            json!({ "kind": "own_session", "epoch": 0 })
+        }
         _ => json!({ "kind": "new_session" }),
     };
-    let project = if destination["kind"] == "new_session" {
-        schedule_project_ref(&draft["project"])?
+    let project = if destination.get("kind").unwrap_or(&serde_json::Value::Null) == "new_session" {
+        schedule_project_ref(draft.get("project").unwrap_or(&serde_json::Value::Null))?
     } else {
         Value::Null
     };
     Ok(json!({
-        "title": draft["title"], "prompt": draft["prompt"], "machineId": draft["machineId"],
+        "title": draft.get("title").unwrap_or(&serde_json::Value::Null), "prompt": draft.get("prompt").unwrap_or(&serde_json::Value::Null), "machineId": draft.get("machineId").unwrap_or(&serde_json::Value::Null),
         "agent": agent, "project": project, "destination": destination,
-        "trigger": schedule_trigger_of(&draft["rule"], zone, now, prior.map(|p| &p["trigger"]))?,
+        "trigger": schedule_trigger_of(draft.get("rule").unwrap_or(&serde_json::Value::Null), zone, now, prior.map(|p| p.get("trigger").unwrap_or(&serde_json::Value::Null)))?,
     }))
 }
 
@@ -2016,7 +2228,7 @@ async fn save_schedule_from_draft(
         .draft
         .as_ref()
         .ok_or_else(|| schedule_error("schedule_invalid"))?;
-    let machine_id = text_of(&draft["machineId"]);
+    let machine_id = text_of(draft.get("machineId").unwrap_or(&serde_json::Value::Null));
     let machine_doc_id = format!("machine-{machine_id}");
     let (_, meta_rows) = load_meta_docs_cas(runtime, ws, &[&machine_doc_id]).await?;
     let (owner, zone) = schedule_machine(&meta_rows, machine_id);
@@ -2028,12 +2240,10 @@ async fn save_schedule_from_draft(
         .unwrap_or_default()
         .iter()
         .any(|r| {
-            r.key.len() == 2
-                && r.key[0] == "agentConfig"
-                && r.key[1] == text_of(&draft["agentConfigId"])
+            matches!(r.key.as_slice(), [k0, k1] if k0 == "agentConfig" && k1 == text_of(draft.get("agentConfigId").unwrap_or(&Value::Null)))
                 && r.value
                     .as_ref()
-                    .is_some_and(|v| v["machineId"] == machine_id)
+                    .is_some_and(|v| v.get("machineId").and_then(Value::as_str) == Some(machine_id))
         });
     if !agent_listed {
         return Err(schedule_error("schedule_invalid"));

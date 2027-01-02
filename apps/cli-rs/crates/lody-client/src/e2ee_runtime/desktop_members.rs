@@ -58,7 +58,9 @@ fn delivery_view(delivery: &PersistedKeyDelivery) -> Value {
         },
     });
     if let Some(code) = &delivery.code {
-        view["code"] = json!(code);
+        if let Some(obj) = view.as_object_mut() {
+            obj.insert("code".to_owned(), json!(code));
+        }
     }
     view
 }
@@ -106,8 +108,11 @@ impl LoroE2eeRuntimeEngine {
             .invite_member_typed(ws, mode, random_bytes::<32>()?, expires_at)
             .await?;
         let mut offer = member_offer_json(&ws.0, &body);
-        offer["signature"] = json!(hex::encode(signature));
-        let genesis = offer["genesisHash"].clone();
+        crate::util::json_set(&mut offer, "signature", json!(hex::encode(signature)))?;
+        let genesis = offer
+            .get("genesisHash")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
         let reply = cloud
             .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMembersCreateInvitation {
                 workspace_id: ws.0.clone(),
@@ -116,8 +121,16 @@ impl LoroE2eeRuntimeEngine {
                 email,
             })
             .await?;
-        let stored = &reply["offer"];
-        if stored["workspaceId"] != ws.0.as_str() || stored["genesisHash"] != genesis {
+        let stored = reply.get("offer").unwrap_or(&serde_json::Value::Null);
+        if stored
+            .get("workspaceId")
+            .unwrap_or(&serde_json::Value::Null)
+            != ws.0.as_str()
+            || stored
+                .get("genesisHash")
+                .unwrap_or(&serde_json::Value::Null)
+                != &genesis
+        {
             return Err(conflict());
         }
         Ok(stored.clone())
@@ -145,7 +158,7 @@ impl LoroE2eeRuntimeEngine {
         validate_workspace_id(&ws.0)?;
         let offer = payload
             .get("offer")
-            .filter(|o| o["workspaceId"] == ws.0.as_str())
+            .filter(|o| o.get("workspaceId").unwrap_or(&serde_json::Value::Null) == ws.0.as_str())
             .ok_or_else(invalid_input)?;
         let token = field(offer, "token")?;
         let account_id = self.current_account_id().await?;
@@ -166,7 +179,7 @@ impl LoroE2eeRuntimeEngine {
                         cancel_pending: false,
                     })
                     .await?;
-                if retired["state"] != "cancelled" {
+                if retired.get("state").unwrap_or(&serde_json::Value::Null) != "cancelled" {
                     return Err(PortError::new(
                         PortErrorKind::Conflict,
                         "e2ee_original_join_pending",
@@ -177,12 +190,12 @@ impl LoroE2eeRuntimeEngine {
         }
         let mut params = json!({ "workspaceId": ws.0, "memberOffer": offer.to_string() });
         if let Some(secret) = payload.get("linkSecret").and_then(Value::as_str) {
-            params["shareSecret"] = json!(secret);
+            crate::util::json_set(&mut params, "shareSecret", json!(secret))?;
         }
         let joined = Box::pin(s5_invite_join(self, params, &account_id)).await?;
         // A sign-in change while submitting or resuming must not relabel the original.
         check_join_account(&account_id, &self.current_account_id().await?)?;
-        let state = match joined["status"].as_str() {
+        let state = match joined.get("status").and_then(serde_json::Value::as_str) {
             Some("claimed") => "committed",
             Some(other) => other,
             None => "pending",
@@ -190,7 +203,7 @@ impl LoroE2eeRuntimeEngine {
         Ok(json!({
             "workspaceId": ws.0,
             "accountId": account_id,
-            "requestId": joined["requestId"],
+            "requestId": joined.get("requestId").unwrap_or(&serde_json::Value::Null),
             "state": state,
         }))
     }
@@ -212,7 +225,7 @@ impl LoroE2eeRuntimeEngine {
             "requestId": saved.server_request_id.as_ref().unwrap_or(&saved.request_id_hex),
         });
         if saved.server_request_id.is_none() {
-            pending["submitted"] = json!(false);
+            crate::util::json_set(&mut pending, "submitted", json!(false))?;
         }
         Ok(pending)
     }
@@ -252,10 +265,10 @@ impl LoroE2eeRuntimeEngine {
                 cancel_pending: true,
             })
             .await?;
-        if retired["state"] == "cancelled" {
+        if retired.get("state").unwrap_or(&serde_json::Value::Null) == "cancelled" {
             remove_pending_join_for_workspace(self, &ws.0).await?;
         }
-        Ok(json!({ "state": retired["state"] }))
+        Ok(json!({ "state": retired.get("state").unwrap_or(&serde_json::Value::Null) }))
     }
 
     pub(super) async fn handle_desktop_claim_member_join(
@@ -267,7 +280,9 @@ impl LoroE2eeRuntimeEngine {
         let request_id = field(payload, "requestId")?;
         let anchor = match payload.get("recoveryAnchor").filter(|a| !a.is_null()) {
             Some(anchor) => Some((
-                anchor["checkpointPosition"]
+                anchor
+                    .get("checkpointPosition")
+                    .unwrap_or(&serde_json::Value::Null)
                     .as_u64()
                     .ok_or_else(invalid_input)?,
                 field(anchor, "checkpointHash")?.to_string(),
@@ -296,7 +311,10 @@ impl LoroE2eeRuntimeEngine {
                 request_id: request_id.to_string(),
             })
             .await?;
-        let state = reply["state"].as_str().unwrap_or("pending");
+        let state = reply
+            .get("state")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("pending");
         if matches!(state, "rejected" | "cancelled") {
             if saved.server_request_id.as_deref() == Some(request_id) {
                 remove_pending_join_for_workspace(self, &ws.0).await?;
@@ -338,7 +356,8 @@ impl LoroE2eeRuntimeEngine {
         // One malformed or stale applicant never suppresses the other requests.
         if let Some(items) = reply.get_mut("items").and_then(Value::as_array_mut) {
             items.retain(|item| {
-                item["keyPackageHex"]
+                item.get("keyPackageHex")
+                    .unwrap_or(&serde_json::Value::Null)
                     .as_str()
                     .and_then(|raw| decode_v2_member_key_package(raw).ok())
                     .is_some_and(|package| package.fields.genesis == custody.scope.group_id)
@@ -369,14 +388,29 @@ impl LoroE2eeRuntimeEngine {
                 request_id: request_id.to_string(),
             })
             .await?;
-        if material["workspaceId"] != ws.0.as_str() || material["requestId"] != request_id {
+        if material
+            .get("workspaceId")
+            .unwrap_or(&serde_json::Value::Null)
+            != ws.0.as_str()
+            || material
+                .get("requestId")
+                .unwrap_or(&serde_json::Value::Null)
+                != request_id
+        {
             return Err(conflict());
         }
-        let package =
-            decode_v2_member_key_package(material["keyPackageHex"].as_str().ok_or_else(conflict)?)?;
+        let package = decode_v2_member_key_package(
+            material
+                .get("keyPackageHex")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(conflict)?,
+        )?;
         let applicant = super::account_id_from_ledger_user_id(&package.fields.user_id);
         if package.fields.genesis != custody.scope.group_id
-            || applicant.as_deref() != material["accountId"].as_str()
+            || applicant.as_deref()
+                != material
+                    .get("accountId")
+                    .and_then(serde_json::Value::as_str)
         {
             return Err(conflict());
         }
@@ -436,7 +470,7 @@ impl LoroE2eeRuntimeEngine {
         Ok(json!({
             "admitted": true,
             "keyPending": true,
-            "keyDelivery": delivery.map_or_else(|| json!("pending"), |d| d["state"].clone()),
+            "keyDelivery": delivery.map_or_else(|| json!("pending"), |d| d.get("state").cloned().unwrap_or(serde_json::Value::Null)),
         }))
     }
 

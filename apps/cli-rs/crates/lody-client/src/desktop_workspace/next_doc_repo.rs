@@ -96,7 +96,9 @@ impl Document {
                 }),
             )
             .await?;
-        if result["outcome"] != "committed" || !self.registration(window).await? {
+        if result.get("outcome").unwrap_or(&serde_json::Value::Null) != "committed"
+            || !self.registration(window).await?
+        {
             return Err(unavailable());
         }
         Ok(())

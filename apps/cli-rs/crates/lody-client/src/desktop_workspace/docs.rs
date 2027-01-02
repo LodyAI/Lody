@@ -128,13 +128,12 @@ pub(super) fn is_native_shortcut_doc_id(doc_id: &str) -> bool {
 
 fn is_valid_today_date(value: &str) -> bool {
     let b = value.as_bytes();
-    if b.len() != TODAY_DATE_LEN || b[4] != b'-' || b[7] != b'-' {
+    if b.len() != TODAY_DATE_LEN || b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') {
         return false;
     }
-    if !b[0..4].iter().all(u8::is_ascii_digit)
-        || !b[5..7].iter().all(u8::is_ascii_digit)
-        || !b[8..10].iter().all(u8::is_ascii_digit)
-    {
+    let digits =
+        |r: std::ops::Range<usize>| b.get(r).is_some_and(|s| s.iter().all(u8::is_ascii_digit));
+    if !digits(0..4) || !digits(5..7) || !digits(8..10) {
         return false;
     }
     NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok()
@@ -144,18 +143,22 @@ fn is_native_today_doc_id(doc_id: &str) -> bool {
     let Some(rest) = doc_id.strip_prefix(TODAY_DOC_PREFIX) else {
         return false;
     };
-    if rest.len() < TODAY_DATE_LEN + 2 {
+    let Some(split) = rest.len().checked_sub(TODAY_DATE_LEN) else {
+        return false;
+    };
+    let Some(sep_pos) = split.checked_sub(1) else {
+        return false;
+    };
+    let (Some(date), Some("-"), Some(encoded_user)) = (
+        rest.get(split..),
+        rest.get(sep_pos..split),
+        rest.get(..sep_pos),
+    ) else {
+        return false;
+    };
+    if !is_valid_today_date(date) {
         return false;
     }
-    let split = rest.len() - TODAY_DATE_LEN;
-    if !rest.is_char_boundary(split) || !rest.is_char_boundary(split - 1) {
-        return false;
-    }
-    let date = &rest[split..];
-    if !is_valid_today_date(date) || &rest[split - 1..split] != "-" {
-        return false;
-    }
-    let encoded_user = &rest[..split - 1];
     let Ok(decoded) = percent_encoding::percent_decode_str(encoded_user).decode_utf8() else {
         return false;
     };
@@ -507,7 +510,7 @@ fn authorize_session_patch(ops: &[PatchOpInput], user_id: &str) -> PortResult<()
                     return deny("receipt_user");
                 }
             }
-            3 if path[2].as_key() == Some("userId") => {
+            3 if path.get(2).and_then(|seg| seg.as_key()) == Some("userId") => {
                 if value.as_str() != Some(user_id) {
                     return deny("receipt_user");
                 }

@@ -353,9 +353,18 @@ impl NextCloudHistory {
                 .authorize_history(&self.session, &self.machine)
                 .await
                 .inspect_err(report_input_failure("history"))?;
-            return Ok(reply.result["type"] == "session/cancel_response"
-                && reply.result["sessionId"] == self.session.0
-                && reply.result["success"] == true);
+            return Ok(reply.result.get("type").unwrap_or(&serde_json::Value::Null)
+                == "session/cancel_response"
+                && reply
+                    .result
+                    .get("sessionId")
+                    .unwrap_or(&serde_json::Value::Null)
+                    == &self.session.0
+                && reply
+                    .result
+                    .get("success")
+                    .unwrap_or(&serde_json::Value::Null)
+                    == true);
         }
         let request = json!({
             "sessionId": self.session.0,
@@ -374,9 +383,9 @@ impl NextCloudHistory {
         // No cancellation marker fallback. A transport failure or an old
         // reply lacking the exact response envelope cannot imply success.
         Ok(result.is_ok_and(|reply| {
-            reply["type"] == "session/cancel_response"
-                && reply["sessionId"] == self.session.0
-                && reply["success"] == true
+            reply.get("type").unwrap_or(&serde_json::Value::Null) == "session/cancel_response"
+                && reply.get("sessionId").unwrap_or(&serde_json::Value::Null) == &self.session.0
+                && reply.get("success").unwrap_or(&serde_json::Value::Null) == true
         }))
     }
 
@@ -556,7 +565,12 @@ impl NextCloudHistory {
                 return Err(stale());
             }
         }
-        Ok(root["humanInputReceipts"][id]["userId"] == self.reader.user.0)
+        Ok(root
+            .get("humanInputReceipts")
+            .and_then(|r| r.get(id))
+            .and_then(|r| r.get("userId"))
+            .unwrap_or(&Value::Null)
+            == &self.reader.user.0)
     }
 }
 

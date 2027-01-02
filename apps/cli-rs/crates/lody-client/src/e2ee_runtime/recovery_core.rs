@@ -705,8 +705,9 @@ pub(super) async fn cloud_replacement_state(
         .call_e2ee_endpoint(Ep::E2eeRecoveryVaultReplacementState)
         .await?;
     Ok((
-        trim_non_empty(&r["current"]).map(ToOwned::to_owned),
-        trim_non_empty(&r["replacing"]).map(ToOwned::to_owned),
+        trim_non_empty(r.get("current").unwrap_or(&serde_json::Value::Null)).map(ToOwned::to_owned),
+        trim_non_empty(r.get("replacing").unwrap_or(&serde_json::Value::Null))
+            .map(ToOwned::to_owned),
     ))
 }
 
@@ -958,7 +959,14 @@ fn member_id_hint(item: &Value, account_id: Option<&str>) -> Option<MembershipId
     }
     let acct = account_id.map(str::trim).filter(|s| !s.is_empty())?;
     for m in item.get("members")?.as_array()? {
-        let uid = m["userId"].as_str().or_else(|| m["user"]["id"].as_str());
+        let uid = m
+            .get("userId")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                m.get("user")
+                    .and_then(|v| v.get("id"))
+                    .and_then(serde_json::Value::as_str)
+            });
         if uid == Some(acct)
             && let Some(mid) = decode_member_id_hex(m.get("membershipId").or_else(|| m.get("id")))
         {
@@ -984,17 +992,29 @@ pub(super) async fn list_account_e2ee_workspaces(
         .flatten();
     let mut rows = Vec::new();
     for item in items {
-        let Some(id) = trim_non_empty(&item["id"]).or_else(|| trim_non_empty(&item["workspaceId"]))
+        let Some(id) =
+            trim_non_empty(item.get("id").unwrap_or(&serde_json::Value::Null)).or_else(|| {
+                trim_non_empty(item.get("workspaceId").unwrap_or(&serde_json::Value::Null))
+            })
         else {
             continue;
         };
-        if item["contentMode"].as_str().is_some_and(|m| m != "e2ee") {
+        if item
+            .get("contentMode")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|m| m != "e2ee")
+        {
             continue;
         }
         rows.push(AccountE2eeWorkspaceRow {
             id: id.to_string(),
-            name: trim_non_empty(&item["name"]).unwrap_or(id).to_string(),
-            genesis_hash: trim_non_empty(&item["genesisHash"]).map(ToOwned::to_owned),
+            name: trim_non_empty(item.get("name").unwrap_or(&serde_json::Value::Null))
+                .unwrap_or(id)
+                .to_string(),
+            genesis_hash: trim_non_empty(
+                item.get("genesisHash").unwrap_or(&serde_json::Value::Null),
+            )
+            .map(ToOwned::to_owned),
             member_id_hint: member_id_hint(item, account_id),
         });
     }
@@ -1068,7 +1088,9 @@ pub(super) async fn resolve_genesis_record_bytes(
             limit: Some(1),
         })
         .await?;
-    let rec_hex = page["recordsHex"]
+    let rec_hex = page
+        .get("recordsHex")
+        .unwrap_or(&serde_json::Value::Null)
         .as_array()
         .and_then(|a| a.first())
         .and_then(Value::as_str)
@@ -1110,12 +1132,18 @@ pub(super) async fn fetch_and_verify_ledger_with_position(
                 limit: None,
             })
             .await?;
-        let Some(batch) = reply["recordsHex"].as_array().filter(|b| !b.is_empty()) else {
+        let Some(batch) = reply
+            .get("recordsHex")
+            .and_then(serde_json::Value::as_array)
+            .filter(|b| !b.is_empty())
+        else {
             break;
         };
         from_index = from_index.saturating_add(batch.len());
         // Only the history service can supply the offset for a later "after" read.
-        position = reply["position"]
+        position = reply
+            .get("position")
+            .unwrap_or(&serde_json::Value::Null)
             .as_str()
             .filter(|p| p.starts_with(&format!("p1:{workspace_id}:{from_index}:")))
             .map(str::to_owned);
@@ -1125,16 +1153,18 @@ pub(super) async fn fetch_and_verify_ledger_with_position(
                 .ok_forb("non-string recordHex in ledger history")?;
             all_records.push(hex::decode(h).err_forb("invalid hex record in ledger history")?);
         }
-        if reply["nextCursor"].is_null() {
+        if reply
+            .get("nextCursor")
+            .is_none_or(serde_json::Value::is_null)
+        {
             break;
         }
     }
-    if all_records.is_empty() {
+    let Some(tip_record) = all_records.last() else {
         return Err(nf("workspace ledger history is empty"));
-    }
+    };
     let prof = ProtocolProfile::LODY_V1;
-    let last_hash =
-        hash_record_bytes(&all_records[all_records.len() - 1], &prof).err_forb("hash tip")?;
+    let last_hash = hash_record_bytes(tip_record, &prof).err_forb("hash tip")?;
     let slices: Vec<&[u8]> = all_records.iter().map(Vec::as_slice).collect();
     let view = engine
         .verifier

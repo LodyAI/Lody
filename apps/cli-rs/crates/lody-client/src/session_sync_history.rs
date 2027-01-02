@@ -149,7 +149,10 @@ impl TrackedSession {
         if self.display.first_loaded >= end {
             return;
         }
-        for row in &mut history[self.display.first_loaded..end] {
+        let Some(slice) = history.get_mut(self.display.first_loaded..end) else {
+            return;
+        };
+        for row in slice {
             compact_row(row);
         }
         self.tracker.release_loro_tools_before(end);
@@ -237,7 +240,7 @@ fn append_count(change: &Value, len: usize) -> Option<usize> {
         if index(retain)? != len {
             return None;
         }
-        ops = &ops[1..];
+        ops = ops.get(1..)?;
     } else if len != 0 {
         return None;
     }
@@ -294,7 +297,7 @@ impl Batch {
                 self.history_len = end;
                 continue;
             }
-            let i = index(&path[1])?;
+            let i = index(path.get(1)?)?;
             if i >= self.history_len {
                 return None;
             }
@@ -352,7 +355,7 @@ impl Batch {
                 }
                 continue;
             }
-            let field = path[2].as_str()?;
+            let field = path.get(2)?.as_str()?;
             if field != "items" {
                 self.targets.insert(Target::Field(i, field.into()));
                 continue;
@@ -366,16 +369,18 @@ impl Batch {
             });
             if path.len() == 3 {
                 self.urgent = true;
-                if let Some(n) = append_count(change, *len) {
-                    for j in *len..*len + n {
+                if let Some(n) = append_count(change, *len)
+                    && let Some(end) = len.checked_add(n)
+                {
+                    for j in *len..end {
                         self.targets.insert(Target::Item(i, j));
                     }
-                    *len += n;
+                    *len = end;
                 } else {
                     self.row(i);
                 }
             } else {
-                let j = index(&path[3])?;
+                let j = index(path.get(3)?)?;
                 if j >= *len {
                     self.row(i);
                 } else {
@@ -509,7 +514,13 @@ fn decode_baseline(mut wire: WireValue) -> PortResult<Value> {
         .into_iter()
         .map(|row| json_from_wire_value(WireValue(row)))
         .collect::<PortResult<Vec<_>>>()?;
-    doc["history"] = Value::Array(rows);
+    let Some(obj) = doc.as_object_mut() else {
+        return Err(PortError::new(
+            PortErrorKind::Internal,
+            "session doc root must be a JSON object",
+        ));
+    };
+    obj.insert("history".to_owned(), Value::Array(rows));
     Ok(doc)
 }
 
@@ -523,39 +534,98 @@ fn apply_patch(
     // appends by numeric index, with complete rows before their descendants.
     for (key, mut value) in patch {
         match key {
-            Target::Root(name) => doc[name] = value,
+            Target::Root(name) => {
+                if let Some(obj) = doc.as_object_mut() {
+                    obj.insert(name, value);
+                } else {
+                    lody_telemetry::tracing::error!(
+                        "session doc root is not an object in apply_patch"
+                    );
+                }
+            }
             Target::Row(i) => {
                 if i < first_loaded {
                     compact_row(&mut value);
                 } else if let Some(t) = tracker.as_deref_mut() {
                     t.prepare_loro_row(i, &mut value);
                 }
-                if !doc["history"].is_array() {
-                    doc["history"] = Value::Array(Vec::new());
+                let Some(root_obj) = doc.as_object_mut() else {
+                    lody_telemetry::tracing::error!(
+                        "session doc root is not an object in apply_patch row"
+                    );
+                    continue;
+                };
+                let history_val = root_obj
+                    .entry("history".to_owned())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if !history_val.is_array() {
+                    *history_val = Value::Array(Vec::new());
                 }
-                if let Some(history) = doc["history"].as_array_mut() {
-                    if i == history.len() {
+                if let Some(history) = history_val.as_array_mut() {
+                    if let Some(slot) = history.get_mut(i) {
+                        *slot = value;
+                    } else if i == history.len() {
                         history.push(value);
                     } else {
-                        history[i] = value;
+                        lody_telemetry::tracing::error!(
+                            index = i,
+                            len = history.len(),
+                            "session history patch row index out of bounds"
+                        );
                     }
                 }
             }
-            Target::Field(i, key) => doc["history"][i][key] = value,
-            Target::Item(i, j) => {
-                let items = &mut doc["history"][i]["items"];
-                if !items.is_array() {
-                    *items = Value::Array(Vec::new());
+            Target::Field(i, key) => {
+                if let Some(row_obj) = doc
+                    .get_mut("history")
+                    .and_then(Value::as_array_mut)
+                    .and_then(|h| h.get_mut(i))
+                    .and_then(Value::as_object_mut)
+                {
+                    row_obj.insert(key, value);
+                } else {
+                    lody_telemetry::tracing::error!(
+                        index = i,
+                        "session history patch field target missing"
+                    );
                 }
-                if let Some(items) = items.as_array_mut() {
-                    if j == items.len() {
-                        items.push(value);
-                    } else {
-                        items[j] = value;
+            }
+            Target::Item(i, j) => {
+                let Some(row_val) = doc
+                    .get_mut("history")
+                    .and_then(Value::as_array_mut)
+                    .and_then(|h| h.get_mut(i))
+                else {
+                    lody_telemetry::tracing::error!(
+                        index = i,
+                        "session history patch item row missing"
+                    );
+                    continue;
+                };
+                if let Some(row_obj) = row_val.as_object_mut() {
+                    let items_val = row_obj
+                        .entry("items".to_owned())
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    if !items_val.is_array() {
+                        *items_val = Value::Array(Vec::new());
+                    }
+                    if let Some(items) = items_val.as_array_mut() {
+                        if let Some(slot) = items.get_mut(j) {
+                            *slot = value;
+                        } else if j == items.len() {
+                            items.push(value);
+                        } else {
+                            lody_telemetry::tracing::error!(
+                                row = i,
+                                item = j,
+                                len = items.len(),
+                                "session history patch item index out of bounds"
+                            );
+                        }
                     }
                 }
                 if let Some(t) = tracker.as_deref_mut() {
-                    t.prepare_loro_item(i, &mut doc["history"][i], j);
+                    t.prepare_loro_item(i, row_val, j);
                 }
             }
         }
@@ -697,6 +767,10 @@ impl WorkspaceSessionCoordinator {
                 () = cancel.cancelled() => break,
                 result = read_batch(&handle, &pending) => result,
             };
+            enum ReadyRead {
+                Baseline(TxId, Value),
+                Patch(TxId, BTreeMap<Target, Value>),
+            }
             let result = match read {
                 Ok(ReadResult::Ahead) => {
                     // Let queued notifications catch up. Never publish future list
@@ -717,10 +791,11 @@ impl WorkspaceSessionCoordinator {
                     retry_baseline = true;
                     continue;
                 }
-                Ok(result) => result,
+                Ok(ReadResult::Baseline(tx, doc)) => ReadyRead::Baseline(tx, doc),
+                Ok(ReadResult::Patch(tx, patch)) => ReadyRead::Patch(tx, patch),
             };
             let immediate = !pending.urgent && !pending.rebuild;
-            let silent = matches!(&result, ReadResult::Patch(_, patch) if patch.is_empty());
+            let silent = matches!(&result, ReadyRead::Patch(_, patch) if patch.is_empty());
             let edge = {
                 let mut store = self.store.lock();
                 if store.workspace_e2ee_halt.is_some() || cancel.is_cancelled() {
@@ -737,8 +812,7 @@ impl WorkspaceSessionCoordinator {
                     break;
                 }
                 let room = match &result {
-                    ReadResult::Baseline(tx, _) | ReadResult::Patch(tx, _) => *tx,
-                    _ => unreachable!(),
+                    ReadyRead::Baseline(tx, _) | ReadyRead::Patch(tx, _) => *tx,
                 };
                 if current != captured && st.display.room < Some(room) {
                     pending.rebuild = true;
@@ -752,8 +826,8 @@ impl WorkspaceSessionCoordinator {
                     continue;
                 }
                 match result {
-                    ReadResult::Baseline(_, doc) => st.install_display(doc, Some(room)),
-                    ReadResult::Patch(_, patch) => {
+                    ReadyRead::Baseline(_, doc) => st.install_display(doc, Some(room)),
+                    ReadyRead::Patch(_, patch) => {
                         let Some(doc) = st.doc_value.as_mut() else {
                             continue;
                         };
@@ -766,7 +840,6 @@ impl WorkspaceSessionCoordinator {
                         st.display.room = Some(room);
                         st.display.generation = st.display.generation.wrapping_add(1);
                     }
-                    _ => unreachable!(),
                 }
                 st.is_working
                     && !doc_or_roost_is_working_quick(
@@ -809,15 +882,12 @@ impl WorkspaceSessionCoordinator {
             }
             let history = st.doc_value.as_ref().map_or(&[][..], rows);
             let index = detail_entry_index(history, &params.entry_id).ok_or_else(missing)?;
+            let row = history.get(index).ok_or_else(missing)?;
             if index >= st.display.first_loaded && !st.tracker.has_loro_tools(index) {
-                return build_item_detail_from_row(&history[index], index, &st.tracker, params)
+                return build_item_detail_from_row(row, index, &st.tracker, params)
                     .ok_or_else(missing);
             }
-            (
-                self.display_guard(st),
-                index,
-                history[index].get("id").cloned(),
-            )
+            (self.display_guard(st), index, row.get("id").cloned())
         };
         let handle = session_doc(&self.namespace(), &sid);
         for _ in 0..HISTORY_READ_ATTEMPTS {

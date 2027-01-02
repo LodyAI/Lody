@@ -1681,7 +1681,10 @@ impl LoroE2eeRuntimeEngine {
                 .and_then(|r| r.get("result"))
                 .is_some()
         {
-            outcome = outcome["result"].clone();
+            outcome = outcome
+                .get("result")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
         }
         Ok(json!({ "response": outcome }))
     }

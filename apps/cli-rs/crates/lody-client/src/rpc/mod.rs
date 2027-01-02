@@ -618,9 +618,7 @@ pub(crate) async fn read_machine_acp_capability(
     let find_in_rows = |rows: &[lody_mobile_projection::FlockRow]| -> Option<Value> {
         rows.iter()
             .find(|r| {
-                r.key.len() == 2
-                    && r.key[0].as_str() == Some("acpCapability")
-                    && r.key[1].as_str() == Some(agent_config_id)
+                matches!(r.key.as_slice(), [k0, k1] if k0.as_str() == Some("acpCapability") && k1.as_str() == Some(agent_config_id))
             })
             .and_then(|r| r.value.clone())
     };
@@ -698,10 +696,18 @@ pub(crate) async fn project_control(
     machine_id: &str,
     mut request: Value,
 ) -> PortResult<Value> {
-    request["machineId"] = Value::String(machine_id.to_string());
-    request["workspaceId"] = Value::String(ws.0.clone());
+    crate::util::json_set(
+        &mut request,
+        "machineId",
+        Value::String(machine_id.to_string()),
+    )?;
+    crate::util::json_set(&mut request, "workspaceId", Value::String(ws.0.clone()))?;
     if request.get("requestedByUserId").is_none_or(Value::is_null) {
-        request["requestedByUserId"] = Value::String(require_user_id(runtime, None).await?);
+        crate::util::json_set(
+            &mut request,
+            "requestedByUserId",
+            Value::String(require_user_id(runtime, None).await?),
+        )?;
     }
     let mut reply = best_effort_feature_rpc(
         runtime,
@@ -712,12 +718,18 @@ pub(crate) async fn project_control(
     )
     .await?;
     match reply.get("ok").and_then(Value::as_bool) {
-        Some(true) => Ok(reply["result"].take()),
+        Some(true) => Ok(reply
+            .get_mut("result")
+            .map(Value::take)
+            .unwrap_or(Value::Null)),
         Some(false) => Err(PortError::new(
             PortErrorKind::Unavailable,
-            reply["error"]["code"]
+            reply
+                .get("error")
+                .and_then(|v| v.get("code"))
+                .unwrap_or(&serde_json::Value::Null)
                 .as_str()
-                .or_else(|| reply["error"].as_str())
+                .or_else(|| reply.get("error").and_then(serde_json::Value::as_str))
                 .unwrap_or("project_control_failed")
                 .to_string(),
         )),

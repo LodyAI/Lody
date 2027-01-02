@@ -306,7 +306,7 @@ pub(super) async fn handle_fork_session(
         )
         .await
     {
-        worktree_status = if probe["success"] == true && probe["state"]["git"] == true && probe["localProjectId"] == pid && probe["machineId"] == mid && probe["workspaceId"] == ws.0 {
+        worktree_status = if probe.get("success").unwrap_or(&serde_json::Value::Null) == true && probe.get("state").and_then(|v| v.get("git")).unwrap_or(&serde_json::Value::Null) == true && probe.get("localProjectId").unwrap_or(&serde_json::Value::Null) == &pid && probe.get("machineId").unwrap_or(&serde_json::Value::Null) == &mid && probe.get("workspaceId").unwrap_or(&serde_json::Value::Null) == &ws.0 {
             ForkWorktreeStatus::Available
         } else {
             ForkWorktreeStatus::Unavailable
@@ -371,7 +371,8 @@ pub(super) async fn handle_fork_session(
 
     match best_effort_feature_rpc(runtime, &ws, &mid, "session/fork", rpc_payload).await {
         Ok(reply) => {
-            if reply["disposition"] == "confirmation-required"
+            if reply.get("disposition").unwrap_or(&serde_json::Value::Null)
+                == "confirmation-required"
                 || reply.get("confirmationRequired").and_then(Value::as_bool) == Some(true)
                 || reply.get("state").and_then(Value::as_str) == Some("confirmation_required")
             {
@@ -382,9 +383,15 @@ pub(super) async fn handle_fork_session(
                     },
                 );
             }
-            if reply["success"] != true
-                || reply["sourceSessionId"] != sid.0
-                || reply["targetSessionId"] != target_session_id
+            if reply.get("success").unwrap_or(&serde_json::Value::Null) != true
+                || reply
+                    .get("sourceSessionId")
+                    .unwrap_or(&serde_json::Value::Null)
+                    != &sid.0
+                || reply
+                    .get("targetSessionId")
+                    .unwrap_or(&serde_json::Value::Null)
+                    != &target_session_id
                 || reply.get("error").is_some()
             {
                 let code = reply
@@ -728,10 +735,16 @@ pub(super) async fn handle_edit_session(
                 }
                 Err(err) => return Err(err),
             };
-            if reply["type"] != "session/edit-and-resend_response"
-                || reply["sessionId"] != sid.0
-                || reply["replacementUserTurnId"] != new_turn_id
-                || !reply["success"].is_boolean()
+            if reply.get("type").unwrap_or(&serde_json::Value::Null)
+                != "session/edit-and-resend_response"
+                || reply.get("sessionId").unwrap_or(&serde_json::Value::Null) != &sid.0
+                || reply
+                    .get("replacementUserTurnId")
+                    .unwrap_or(&serde_json::Value::Null)
+                    != &new_turn_id
+                || !reply
+                    .get("success")
+                    .is_some_and(serde_json::Value::is_boolean)
             {
                 if is_roost {
                     return unknown();
@@ -741,11 +754,16 @@ pub(super) async fn handle_edit_session(
                     "invalid_edit_response",
                 ));
             }
-            if reply["success"] != true || reply.get("error").is_some() {
+            if reply.get("success").unwrap_or(&serde_json::Value::Null) != true
+                || reply.get("error").is_some()
+            {
                 return encode_result(
                     "editSession",
                     EditSessionResult::NotSent {
-                        reason: reply["error"]["code"]
+                        reason: reply
+                            .get("error")
+                            .and_then(|v| v.get("code"))
+                            .unwrap_or(&serde_json::Value::Null)
                             .as_str()
                             .unwrap_or("edit_rejected")
                             .to_owned(),
@@ -1091,10 +1109,10 @@ fn collect_conversation_tree_ids(
 ) -> Vec<String> {
     let mut children_by_parent: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for row in meta_rows {
-        if row.key.len() >= 2
-            && row.key[0].as_str() == Some("e")
+        if let [k0, k1, ..] = row.key.as_slice()
+            && k0.as_str() == Some("e")
             && row.value == Some(Value::Bool(true))
-            && let Some(doc_id) = row.key[1].as_str()
+            && let Some(doc_id) = k1.as_str()
             && let Some(sid) = doc_id.strip_prefix("session-")
             && !sid.is_empty()
         {
@@ -1302,10 +1320,10 @@ pub(super) async fn handle_session_live_status(
         )
         .await;
         if let Ok(Ok(reply)) = asked
-            && reply["success"] != false
+            && reply.get("success").unwrap_or(&serde_json::Value::Null) != false
         {
             use lody_mobile_projection::{SessionLiveDetail, SessionLiveSource, SessionLiveState};
-            let busy = match reply["state"].as_str() {
+            let busy = match reply.get("state").and_then(serde_json::Value::as_str) {
                 Some("running") => Some(Some(SessionLiveDetail::Running)),
                 Some("initializing") => Some(Some(SessionLiveDetail::Initializing)),
                 Some("waiting") => Some(Some(SessionLiveDetail::Waiting)),
@@ -1433,16 +1451,21 @@ fn proposal_rule(value: &Value) -> Option<Value> {
     if !value.is_object() {
         return None;
     }
-    let zone = match &value["timeZone"] {
+    let zone = match value.get("timeZone").unwrap_or(&serde_json::Value::Null) {
         Value::Null => None,
         z => Some(bounded_text(z, 100).filter(|z| !z.is_empty())?),
     };
     let clock = || {
-        let hour = rule_integer(&value["hour"], 0, 23)?;
-        let minute = rule_integer(&value["minute"], 0, 59)?;
+        let hour = rule_integer(value.get("hour").unwrap_or(&serde_json::Value::Null), 0, 23)?;
+        let minute = rule_integer(
+            value.get("minute").unwrap_or(&serde_json::Value::Null),
+            0,
+            59,
+        )?;
         let mut out = json!({ "hour": hour, "minute": minute });
         if let Some(zone) = zone {
-            out["timeZone"] = json!(zone);
+            out.as_object_mut()?
+                .insert("timeZone".to_owned(), json!(zone));
         }
         Some(out)
     };
@@ -1459,31 +1482,37 @@ fn proposal_rule(value: &Value) -> Option<Value> {
         out.dedup();
         Some(out)
     };
-    let kind = value["kind"].as_str()?;
+    let kind = value.get("kind").and_then(serde_json::Value::as_str)?;
     let mut rule = match kind {
         "manual" => return Some(json!({ "kind": "manual" })),
         "minutes" | "hours" => {
             return Some(json!({ "kind": kind,
-                "every": rule_integer(&value["every"], 1, 2_147_483_647)? }));
+                "every": rule_integer(value.get("every").unwrap_or(&serde_json::Value::Null), 1, 2_147_483_647)? }));
         }
         "once" => {
-            let at = chrono::DateTime::parse_from_rfc3339(value["at"].as_str()?).ok()?;
+            let at = chrono::DateTime::parse_from_rfc3339(
+                value.get("at").and_then(serde_json::Value::as_str)?,
+            )
+            .ok()?;
             return Some(json!({ "kind": "once", "at": at.timestamp_millis() }));
         }
         "daily" | "weekdays" => clock()?,
         "weekly" => {
             let mut rule = clock()?;
-            rule["weekdays"] = json!(set("weekdays", 0, 6, 7)?);
+            let wd = set("weekdays", 0, 6, 7)?;
+            rule.as_object_mut()?
+                .insert("weekdays".to_owned(), json!(wd));
             rule
         }
         "monthly" => {
             let mut rule = clock()?;
-            rule["days"] = json!(set("days", 1, 31, 31)?);
+            let ds = set("days", 1, 31, 31)?;
+            rule.as_object_mut()?.insert("days".to_owned(), json!(ds));
             rule
         }
         _ => return None,
     };
-    rule["kind"] = json!(kind);
+    rule.as_object_mut()?.insert("kind".to_owned(), json!(kind));
     Some(rule)
 }
 
@@ -1492,48 +1521,75 @@ fn diff_prompt_lines(before: &str, after: &str) -> Option<Vec<Value>> {
     const CONTEXT: usize = 2;
     let a: Vec<&str> = before.split('\n').collect();
     let b: Vec<&str> = after.split('\n').collect();
-    let width = b.len() + 1;
-    if before == after || (a.len() + 1) * width > PROMPT_DIFF_MAX_CELLS {
+    let width = b.len().checked_add(1)?;
+    let cells = a.len().checked_add(1)?.checked_mul(width)?;
+    if before == after || cells > PROMPT_DIFF_MAX_CELLS {
         return None;
     }
-    let mut lcs = vec![0u32; (a.len() + 1) * width];
+    let mut lcs = vec![0u32; cells];
+    let at = |buf: &[u32], i: usize, j: usize| -> u32 {
+        i.checked_mul(width)
+            .and_then(|row| row.checked_add(j))
+            .and_then(|idx| buf.get(idx))
+            .copied()
+            .unwrap_or(0)
+    };
     for i in (0..a.len()).rev() {
         for j in (0..b.len()).rev() {
-            lcs[i * width + j] = if a[i] == b[j] {
-                lcs[(i + 1) * width + j + 1] + 1
+            let next_val = if a.get(i) == b.get(j) {
+                at(&lcs, i.saturating_add(1), j.saturating_add(1)).saturating_add(1)
             } else {
-                lcs[(i + 1) * width + j].max(lcs[i * width + j + 1])
+                at(&lcs, i.saturating_add(1), j).max(at(&lcs, i, j.saturating_add(1)))
             };
+            if let Some(cell) = i
+                .checked_mul(width)
+                .and_then(|row| row.checked_add(j))
+                .and_then(|idx| lcs.get_mut(idx))
+            {
+                *cell = next_val;
+            }
         }
     }
-    let at = |i: usize, j: usize| lcs[i * width + j];
     let mut lines: Vec<(&str, &str)> = Vec::new();
     let (mut i, mut j) = (0, 0);
     while i < a.len() || j < b.len() {
-        if i < a.len() && j < b.len() && a[i] == b[j] {
-            lines.push(("same", a[i]));
-            i += 1;
-            j += 1;
-        } else if j >= b.len() || (i < a.len() && at(i + 1, j) >= at(i, j + 1)) {
-            lines.push(("del", a[i]));
-            i += 1;
+        if let (Some(&ai), Some(&bj)) = (a.get(i), b.get(j))
+            && ai == bj
+        {
+            lines.push(("same", ai));
+            i = i.saturating_add(1);
+            j = j.saturating_add(1);
+        } else if j >= b.len()
+            || (i < a.len() && at(&lcs, i.saturating_add(1), j) >= at(&lcs, i, j.saturating_add(1)))
+        {
+            if let Some(&ai) = a.get(i) {
+                lines.push(("del", ai));
+            }
+            i = i.saturating_add(1);
         } else {
-            lines.push(("add", b[j]));
-            j += 1;
+            if let Some(&bj) = b.get(j) {
+                lines.push(("add", bj));
+            }
+            j = j.saturating_add(1);
         }
     }
     let keep: Vec<bool> = (0..lines.len())
         .map(|index| {
-            lines[index.saturating_sub(CONTEXT)..(index + CONTEXT + 1).min(lines.len())]
-                .iter()
-                .any(|(kind, _)| *kind != "same")
+            let start = index.saturating_sub(CONTEXT);
+            let end = index
+                .saturating_add(CONTEXT)
+                .saturating_add(1)
+                .min(lines.len());
+            lines
+                .get(start..end)
+                .is_some_and(|window| window.iter().any(|(kind, _)| *kind != "same"))
         })
         .collect();
     let mut out = Vec::new();
     for (index, (kind, text)) in lines.iter().enumerate() {
-        if keep[index] {
+        if keep.get(index).copied().unwrap_or(false) {
             out.push(json!({ "kind": kind, "text": text }));
-        } else if index == 0 || keep[index - 1] {
+        } else if index == 0 || keep.get(index.saturating_sub(1)).copied().unwrap_or(false) {
             out.push(json!({ "kind": "gap", "text": "" }));
         }
     }
@@ -1549,22 +1605,26 @@ fn schedule_edit_activity_id(session_id: &str, proposal_id: &str) -> String {
         session_id,
         proposal_id
     ]));
-    let mut hex: Vec<u8> = hex::encode(sha2::Sha256::digest(canonical.as_bytes()))
-        .into_bytes()
-        .into_iter()
-        .take(32)
-        .collect();
-    hex[12] = b'8';
-    let nibble = char::from(hex[16]).to_digit(16).unwrap_or(0);
-    hex[16] = b"0123456789abcdef"[((nibble & 3) | 8) as usize];
-    let v = String::from_utf8_lossy(&hex).to_string();
+    let digest = sha2::Sha256::digest(canonical.as_bytes());
+    let mut raw = [0u8; 16];
+    if let Some(head) = digest.get(..16) {
+        raw.copy_from_slice(head);
+    }
+    // RFC 9562 UUIDv8 version (0x8) and variant (0b10xx) bits.
+    if let Some(b) = raw.get_mut(6) {
+        *b = (*b & 0x0f) | 0x80;
+    }
+    if let Some(b) = raw.get_mut(8) {
+        *b = (*b & 0x3f) | 0x80;
+    }
+    let hex_str = hex::encode(raw);
     format!(
         "{}-{}-{}-{}-{}",
-        &v[0..8],
-        &v[8..12],
-        &v[12..16],
-        &v[16..20],
-        &v[20..32]
+        hex_str.get(0..8).unwrap_or(""),
+        hex_str.get(8..12).unwrap_or(""),
+        hex_str.get(12..16).unwrap_or(""),
+        hex_str.get(16..20).unwrap_or(""),
+        hex_str.get(20..32).unwrap_or("")
     )
 }
 
@@ -1573,18 +1633,23 @@ fn schedule_content_revision(timeline: &[Value]) -> String {
     timeline
         .iter()
         .rev()
-        .find(|e| e["kind"] == "created" || e["kind"] == "edited")
-        .and_then(|e| e["id"].as_str())
+        .find(|e| {
+            e.get("kind").unwrap_or(&serde_json::Value::Null) == "created"
+                || e.get("kind").unwrap_or(&serde_json::Value::Null) == "edited"
+        })
+        .and_then(|e| e.get("id").and_then(serde_json::Value::as_str))
         .unwrap_or_default()
         .to_string()
 }
 
 /// `ruleOf`: a stored trigger as the editor's rule.
 fn schedule_rule_of(trigger: &Value) -> Value {
-    match trigger["kind"].as_str() {
+    match trigger.get("kind").and_then(serde_json::Value::as_str) {
         Some("manual") => return json!({ "kind": "manual" }),
         Some("once") => {
-            if let Some(at) = trigger["at"]
+            if let Some(at) = trigger
+                .get("at")
+                .unwrap_or(&serde_json::Value::Null)
                 .as_str()
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
             {
@@ -1592,7 +1657,10 @@ fn schedule_rule_of(trigger: &Value) -> Value {
             }
         }
         Some("interval") => {
-            let every = trigger["everyMs"].as_i64().unwrap_or(0);
+            let every = trigger
+                .get("everyMs")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
             if every > 0 && every % 3_600_000 == 0 {
                 return json!({ "kind": "hours", "every": every / 3_600_000 });
             }
@@ -1601,8 +1669,17 @@ fn schedule_rule_of(trigger: &Value) -> Value {
             }
         }
         Some("cron") => {
-            let zone = trigger["timeZone"].clone();
-            let fields: Vec<&str> = text_of(&trigger["expression"]).split_whitespace().collect();
+            let zone = trigger
+                .get("timeZone")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let fields: Vec<&str> = text_of(
+                trigger
+                    .get("expression")
+                    .unwrap_or(&serde_json::Value::Null),
+            )
+            .split_whitespace()
+            .collect();
             if let [minute, hour, day, "*", weekday] = fields.as_slice() {
                 let step = |f: &str| f.strip_prefix("*/").and_then(|n| n.parse::<i64>().ok());
                 if let Some(every) =
@@ -1625,18 +1702,30 @@ fn schedule_rule_of(trigger: &Value) -> Value {
                     };
                     let mut rule = base;
                     match (*day, *weekday) {
-                        ("*", "*") => rule["kind"] = json!("daily"),
-                        ("*", "1-5") => rule["kind"] = json!("weekdays"),
+                        ("*", "*") => {
+                            if let Some(obj) = rule.as_object_mut() {
+                                obj.insert("kind".to_owned(), json!("daily"));
+                            }
+                        }
+                        ("*", "1-5") => {
+                            if let Some(obj) = rule.as_object_mut() {
+                                obj.insert("kind".to_owned(), json!("weekdays"));
+                            }
+                        }
                         ("*", w) if nums(w).is_some() => {
-                            rule["kind"] = json!("weekly");
-                            rule["weekdays"] = json!(nums(w));
+                            if let Some(obj) = rule.as_object_mut() {
+                                obj.insert("kind".to_owned(), json!("weekly"));
+                                obj.insert("weekdays".to_owned(), json!(nums(w)));
+                            }
                         }
                         (d, "*") if nums(d).is_some() => {
-                            rule["kind"] = json!("monthly");
-                            rule["days"] = json!(nums(d));
+                            if let Some(obj) = rule.as_object_mut() {
+                                obj.insert("kind".to_owned(), json!("monthly"));
+                                obj.insert("days".to_owned(), json!(nums(d)));
+                            }
                         }
                         _ => {
-                            return json!({ "kind": "unsupported", "summary": trigger["expression"] });
+                            return json!({ "kind": "unsupported", "summary": trigger.get("expression").unwrap_or(&serde_json::Value::Null) });
                         }
                     }
                     return rule;
@@ -1681,9 +1770,13 @@ async fn proposal_notice(
     is_roost: bool,
     pull_fresh: bool,
 ) -> PortResult<(ProposalNoticeStorage, ProposalNotice)> {
-    let sid = SessionId(text_of(&params["sessionId"]).trim().to_string());
-    let entry_id = text_of(&params["entryId"]);
-    let item_id = text_of(&params["itemId"]);
+    let sid = SessionId(
+        text_of(params.get("sessionId").unwrap_or(&serde_json::Value::Null))
+            .trim()
+            .to_string(),
+    );
+    let entry_id = text_of(params.get("entryId").unwrap_or(&serde_json::Value::Null));
+    let item_id = text_of(params.get("itemId").unwrap_or(&serde_json::Value::Null));
     let encrypted = matches!(
         runtime.e2ee_engine().workspace_security_mode(ws),
         WorkspaceSecurityMode::Encrypted { .. }
@@ -1730,15 +1823,21 @@ async fn proposal_notice(
         Err(err) if err.kind == PortErrorKind::Forbidden => return Err(err),
         Err(_) => return Err(proposal_error("session_not_ready")),
     };
-    let history = root["history"].as_array().cloned().unwrap_or_default();
+    let history = root
+        .get("history")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     let found = history.iter().enumerate().find_map(|(i, entry)| {
-        if entry["id"] != entry_id && format!("idx:{i}") != entry_id {
+        if entry.get("id").unwrap_or(&serde_json::Value::Null) != entry_id
+            && format!("idx:{i}") != entry_id
+        {
             return None;
         }
-        let items = entry["items"].as_array()?;
+        let items = entry.get("items").and_then(serde_json::Value::as_array)?;
         items.iter().enumerate().find_map(|(j, item)| {
-            let matches = item["itemId"] == item_id
-                || item["id"] == item_id
+            let matches = item.get("itemId").unwrap_or(&serde_json::Value::Null) == item_id
+                || item.get("id").unwrap_or(&serde_json::Value::Null) == item_id
                 || [
                     format!("idx:{entry_id}:{j}"),
                     format!("idx:{i}:{j}"),
@@ -1746,13 +1845,14 @@ async fn proposal_notice(
                 ]
                 .iter()
                 .any(|candidate| candidate == item_id);
-            (matches && item["type"] == "system_notice").then(|| ProposalNotice {
-                name: text_of(&item["name"]).to_string(),
-                meta: item["meta"].clone(),
-                entry: entry.clone(),
-                entry_index: i,
-                item_index: j,
-            })
+            (matches && item.get("type").unwrap_or(&serde_json::Value::Null) == "system_notice")
+                .then(|| ProposalNotice {
+                    name: text_of(item.get("name").unwrap_or(&serde_json::Value::Null)).to_string(),
+                    meta: item.get("meta").cloned().unwrap_or(serde_json::Value::Null),
+                    entry: entry.clone(),
+                    entry_index: i,
+                    item_index: j,
+                })
         })
     });
     found
@@ -1771,7 +1871,7 @@ async fn confirm_proposal_write(
 ) -> PortResult<()> {
     let (ns, sid, remote_configured) = match storage {
         ProposalNoticeStorage::Loro { ns, sid } => {
-            if patch["outcome"] != "created"
+            if patch.get("outcome").unwrap_or(&serde_json::Value::Null) != "created"
                 || lody_ports::names_local_workspace(&ws.0)
                 || !runtime.remote_streams_configured()
             {
@@ -1786,12 +1886,15 @@ async fn confirm_proposal_write(
             ..
         } => (ns, sid, session_coord.is_remote_configured()),
     };
-    let rooms = match patch["outcome"].as_str() {
+    let rooms = match patch.get("outcome").and_then(serde_json::Value::as_str) {
         Some("saved") => vec![RoomKey::flock(workspace_flock_id(ws))],
         Some("created" | "applied") => {
-            let schedule_id = patch
-                .get("scheduleId")
-                .unwrap_or(&notice.meta["scheduleId"]);
+            let schedule_id = patch.get("scheduleId").unwrap_or(
+                notice
+                    .meta
+                    .get("scheduleId")
+                    .unwrap_or(&serde_json::Value::Null),
+            );
             vec![
                 RoomKey::flock(schedule_registry_flock_id(ws)),
                 RoomKey::doc(schedule_doc_id(text_of(schedule_id))),
@@ -1843,11 +1946,21 @@ async fn write_notice_meta(
         ProposalNoticeStorage::Loro { ns, sid } => {
             let doc = crate::rooms::session_doc(ns, sid);
             let mut meta = notice.meta.clone();
-            for (key, value) in patch.as_object().into_iter().flatten() {
-                meta[key] = value.clone();
+            if let Some(obj) = meta.as_object_mut() {
+                for (key, value) in patch.as_object().into_iter().flatten() {
+                    obj.insert(key.clone(), value.clone());
+                }
             }
             let mut entry = notice.entry.clone();
-            entry["items"][notice.item_index]["meta"] = meta;
+            let Some(item_obj) = entry
+                .get_mut("items")
+                .and_then(Value::as_array_mut)
+                .and_then(|items| items.get_mut(notice.item_index))
+                .and_then(Value::as_object_mut)
+            else {
+                return Err(proposal_error("proposal_unavailable"));
+            };
+            item_obj.insert("meta".to_owned(), meta);
             let ops =
                 json!([{ "op": "set", "path": ["history", notice.entry_index], "value": entry }]);
             let patch = crate::rooms::wire_patch_from_ops(ops)?;
@@ -1918,8 +2031,11 @@ async fn schedule_edit_target(
     meta: &Value,
     user_id: &str,
 ) -> PortResult<EditTarget> {
-    let schedule_id = text_of(&meta["scheduleId"]);
-    let activity_id = schedule_edit_activity_id(session_id, text_of(&meta["proposalId"]));
+    let schedule_id = text_of(meta.get("scheduleId").unwrap_or(&serde_json::Value::Null));
+    let activity_id = schedule_edit_activity_id(
+        session_id,
+        text_of(meta.get("proposalId").unwrap_or(&serde_json::Value::Null)),
+    );
     let ns = runtime.open_namespace(ws).await?;
     let registry = ns.flock(schedule_registry_flock_id(ws));
     let row = registry_get(&registry, &["schedule", schedule_id]).await?;
@@ -1939,26 +2055,40 @@ async fn schedule_edit_target(
             time_zone: "UTC".to_string(),
         });
     };
-    let machine_id = text_of(&document.definition["machineId"]);
+    let machine_id = text_of(
+        document
+            .definition
+            .get("machineId")
+            .unwrap_or(&serde_json::Value::Null),
+    );
     let machine_doc_id = format!("machine-{machine_id}");
     let (_, meta_rows) = load_meta_docs_cas(runtime, ws, &[&machine_doc_id]).await?;
     let (host_owner, zone) = schedule_machine(&meta_rows, machine_id);
-    let is_owner = document.definition["ownerId"] == user_id && row["ownerId"] == user_id;
+    let is_owner = document
+        .definition
+        .get("ownerId")
+        .unwrap_or(&serde_json::Value::Null)
+        == user_id
+        && row.get("ownerId").unwrap_or(&serde_json::Value::Null) == user_id;
     let landed = document
         .timeline
         .iter()
-        .any(|e| e["id"] == activity_id.as_str());
+        .any(|e| e.get("id").unwrap_or(&serde_json::Value::Null) == activity_id.as_str());
     let agent_present = super::read_machine_rows(runtime, ws, machine_id)
         .await
         .unwrap_or_default()
         .iter()
         .any(|r| {
-            r.key.len() == 2
-                && r.key[0] == "agentConfig"
-                && r.key[1] == document.definition["agent"]["agentConfigId"]
+            matches!(r.key.as_slice(), [k0, k1] if k0 == "agentConfig"
+                && k1 == document
+                    .definition
+                    .get("agent")
+                    .and_then(|v| v.get("agentConfigId"))
+                    .unwrap_or(&Value::Null))
         });
     let state = if !landed
-        && schedule_content_revision(&document.timeline) != text_of(&meta["baseActivityId"])
+        && schedule_content_revision(&document.timeline)
+            != text_of(meta.get("baseActivityId").unwrap_or(&Value::Null))
     {
         "stale"
     } else if !is_owner || host_owner != user_id {
@@ -1979,7 +2109,7 @@ async fn schedule_edit_target(
 }
 
 fn edit_patch(meta: &Value) -> PortResult<(Option<String>, Option<String>, Option<Value>)> {
-    let patch = &meta["patch"];
+    let patch = meta.get("patch").unwrap_or(&serde_json::Value::Null);
     let unavailable = || proposal_error("proposal_unavailable");
     if !patch.is_object()
         || patch
@@ -1990,7 +2120,7 @@ fn edit_patch(meta: &Value) -> PortResult<(Option<String>, Option<String>, Optio
     {
         return Err(unavailable());
     }
-    let title = match &patch["title"] {
+    let title = match patch.get("title").unwrap_or(&serde_json::Value::Null) {
         Value::Null => None,
         v => Some(
             bounded_text(v, 200)
@@ -2000,7 +2130,7 @@ fn edit_patch(meta: &Value) -> PortResult<(Option<String>, Option<String>, Optio
                 .to_string(),
         ),
     };
-    let prompt = match &patch["prompt"] {
+    let prompt = match patch.get("prompt").unwrap_or(&serde_json::Value::Null) {
         Value::Null => None,
         v => Some(
             bounded_text(v, 32768)
@@ -2009,7 +2139,7 @@ fn edit_patch(meta: &Value) -> PortResult<(Option<String>, Option<String>, Optio
                 .to_string(),
         ),
     };
-    let rule = match &patch["rule"] {
+    let rule = match patch.get("rule").unwrap_or(&serde_json::Value::Null) {
         Value::Null => None,
         v => Some(proposal_rule(v).ok_or_else(unavailable)?),
     };
@@ -2030,7 +2160,11 @@ pub(super) async fn handle_inspect_proposal(
     let run = async {
         check_workspace_e2ee_read_pregate(runtime, &ws).await?;
         let user_id = super::require_user_id(runtime, None).await?;
-        let sid = SessionId(text_of(&params["sessionId"]).trim().to_string());
+        let sid = SessionId(
+            text_of(params.get("sessionId").unwrap_or(&serde_json::Value::Null))
+                .trim()
+                .to_string(),
+        );
         let (_ws2, _ns, _coord) = resolve_s2_ctx(runtime, Some(ws.clone())).await?;
         let is_roost = match load_session_meta_fields_strict(runtime, &ws, &sid).await {
             Ok((_, fields)) => is_roost_session(&fields),
@@ -2039,8 +2173,18 @@ pub(super) async fn handle_inspect_proposal(
         };
         let (_, notice) = proposal_notice(runtime, &ws, &params, is_roost, false).await?;
         if notice.name != "schedule_edit_proposal"
-            || !proposal_id_ok(&notice.meta["proposalId"])
-            || !proposal_id_ok(&notice.meta["scheduleId"])
+            || !proposal_id_ok(
+                notice
+                    .meta
+                    .get("proposalId")
+                    .unwrap_or(&serde_json::Value::Null),
+            )
+            || !proposal_id_ok(
+                notice
+                    .meta
+                    .get("scheduleId")
+                    .unwrap_or(&serde_json::Value::Null),
+            )
         {
             return Err(proposal_error("proposal_unavailable"));
         }
@@ -2048,7 +2192,7 @@ pub(super) async fn handle_inspect_proposal(
         let target = schedule_edit_target(
             runtime,
             &ws,
-            text_of(&params["sessionId"]),
+            text_of(params.get("sessionId").unwrap_or(&serde_json::Value::Null)),
             &notice.meta,
             &user_id,
         )
@@ -2058,15 +2202,15 @@ pub(super) async fn handle_inspect_proposal(
         };
         let mut result = json!({
             "state": target.state, "isOwner": target.is_owner,
-            "currentTitle": document.definition["title"],
-            "currentRule": schedule_rule_of(&document.definition["trigger"]),
+            "currentTitle": document.definition.get("title").unwrap_or(&serde_json::Value::Null),
+            "currentRule": schedule_rule_of(document.definition.get("trigger").unwrap_or(&serde_json::Value::Null)),
             "timeZone": target.time_zone,
         });
         if let Some(diff) = prompt
             .and_then(|p| diff_prompt_lines(&document.prompt, &p))
             .filter(|d| d.len() <= PROMPT_DIFF_LINES)
         {
-            result["promptDiff"] = json!(diff);
+            crate::util::json_set(&mut result, "promptDiff", json!(diff))?;
         }
         Ok(result)
     };
@@ -2101,12 +2245,17 @@ async fn create_proposed_schedule(
     meta: &Value,
     user_id: &str,
 ) -> PortResult<String> {
-    let proposal_id = text_of(&meta["proposalId"]).to_string();
-    let title = bounded_text(&meta["title"], 200)
+    let proposal_id =
+        text_of(meta.get("proposalId").unwrap_or(&serde_json::Value::Null)).to_string();
+    let title = bounded_text(meta.get("title").unwrap_or(&serde_json::Value::Null), 200)
         .map(str::trim)
         .filter(|t| !t.is_empty());
-    let prompt = bounded_text(&meta["prompt"], 32768).filter(|p| !p.is_empty());
-    let rule = proposal_rule(&meta["rule"]);
+    let prompt = bounded_text(
+        meta.get("prompt").unwrap_or(&serde_json::Value::Null),
+        32768,
+    )
+    .filter(|p| !p.is_empty());
+    let rule = proposal_rule(meta.get("rule").unwrap_or(&serde_json::Value::Null));
     let (Some(title), Some(prompt), Some(rule)) = (title, prompt, rule) else {
         return Err(proposal_error("proposal_unavailable"));
     };
@@ -2127,18 +2276,25 @@ async fn create_proposed_schedule(
             .trim()
             .to_string()
     };
-    let named = &meta["target"];
+    let named = meta.get("target").unwrap_or(&serde_json::Value::Null);
     let session_machine = session_text("machineId");
     let session_agent = session_text("agentConfigId");
-    let agent_config_id = named["agentConfigId"]
+    let agent_config_id = named
+        .get("agentConfigId")
+        .unwrap_or(&serde_json::Value::Null)
         .as_str()
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| session_agent.clone());
-    if named["agentRoleId"].is_string() {
+    if named
+        .get("agentRoleId")
+        .is_some_and(serde_json::Value::is_string)
+    {
         // Role-targeted proposals resolve through the Role's machines.
         return Err(proposal_error("schedule_target_unavailable"));
     }
-    let machine_id = named["machineId"]
+    let machine_id = named
+        .get("machineId")
+        .unwrap_or(&serde_json::Value::Null)
         .as_str()
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| session_machine.clone());
@@ -2148,10 +2304,10 @@ async fn create_proposed_schedule(
     let agent = rows
         .iter()
         .find(|r| {
-            r.key.len() == 2 && r.key[0] == "agentConfig" && r.key[1] == agent_config_id.as_str()
+            matches!(r.key.as_slice(), [k0, k1] if k0 == "agentConfig" && k1 == agent_config_id.as_str())
         })
         .and_then(|r| r.value.clone())
-        .filter(|v| v["machineId"] == machine_id.as_str())
+        .filter(|v| v.get("machineId").unwrap_or(&serde_json::Value::Null) == machine_id.as_str())
         .ok_or_else(|| proposal_error("schedule_target_unavailable"))?;
     let machine_doc_id = format!("machine-{machine_id}");
     let (_, machine_rows) = load_meta_docs_cas(runtime, ws, &[&machine_doc_id]).await?;
@@ -2182,7 +2338,10 @@ async fn create_proposed_schedule(
             )
             .await
             {
-                Ok(Some(user_entry)) => user_entry["inputConfig"].clone(),
+                Ok(Some(user_entry)) => user_entry
+                    .get("inputConfig")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null),
                 Ok(None) => Value::Null,
                 Err(err) => return Err(map_roost_read_error(runtime, ws, err).await),
             }
@@ -2193,25 +2352,34 @@ async fn create_proposed_schedule(
                 Err(err) if err.kind == PortErrorKind::NotFound => Value::Null,
                 Err(err) => return Err(err),
             };
-            root["history"]
+            root.get("history")
+                .unwrap_or(&serde_json::Value::Null)
                 .as_array()
                 .into_iter()
                 .flatten()
                 .rev()
-                .find(|e| e["role"] == "user")
-                .map(|e| e["inputConfig"].clone())
+                .find(|e| e.get("role").unwrap_or(&serde_json::Value::Null) == "user")
+                .map(|e| {
+                    e.get("inputConfig")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null)
+                })
                 .unwrap_or(Value::Null)
         };
         for key in ["modeId", "modelId"] {
-            if let Some(v) = latest[key]
-                .as_str()
+            if let Some(v) = latest
+                .get(key)
+                .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
+                && let Some(obj) = agent_json.as_object_mut()
             {
-                agent_json[key] = json!(v);
+                obj.insert(key.to_owned(), json!(v));
             }
         }
-        let options: serde_json::Map<String, Value> = latest["configOptionValues"]
+        let options: serde_json::Map<String, Value> = latest
+            .get("configOptionValues")
+            .unwrap_or(&serde_json::Value::Null)
             .as_object()
             .into_iter()
             .flatten()
@@ -2219,26 +2387,37 @@ async fn create_proposed_schedule(
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         if !options.is_empty() {
-            agent_json["configOptionValues"] = Value::Object(options);
+            crate::util::json_set(
+                &mut agent_json,
+                "configOptionValues",
+                Value::Object(options),
+            )?;
         }
-    } else if agent["cliType"] == "builtin"
+    } else if agent.get("cliType").unwrap_or(&serde_json::Value::Null) == "builtin"
         && let Some((_, mode)) = BUILTIN_DEFAULT_MODES
             .iter()
-            .find(|(t, _)| agent["agentType"] == *t)
+            .find(|(t, _)| agent.get("agentType").unwrap_or(&serde_json::Value::Null) == *t)
     {
-        agent_json["modeId"] = json!(mode);
+        crate::util::json_set(&mut agent_json, "modeId", json!(mode))?;
     }
-    let destination = match meta["destination"]["kind"].as_str() {
+    let destination = match meta
+        .get("destination")
+        .and_then(|v| v.get("kind"))
+        .and_then(serde_json::Value::as_str)
+    {
         Some("own_session") => json!({ "kind": "own_session", "epoch": 0 }),
         Some("existing_session") => json!({ "kind": "existing_session",
-            "sessionId": meta["destination"]["sessionId"] }),
+            "sessionId": meta.get("destination").and_then(|v| v.get("sessionId")).unwrap_or(&serde_json::Value::Null) }),
         _ => json!({ "kind": "new_session" }),
     };
-    let project = if destination["kind"] == "new_session" {
+    let project = if destination.get("kind").unwrap_or(&serde_json::Value::Null) == "new_session" {
         let repo = session_text("repoFullName");
         let branch = session_text("baseBranch");
         [
-            meta["target"]["project"].clone(),
+            meta.get("target")
+                .and_then(|v| v.get("project"))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
             session.get("project").cloned().unwrap_or(Value::Null),
             json!({ "kind": "github", "repoFullName": repo,
                 "branch": if branch.is_empty() { "main".to_string() } else { branch } }),
@@ -2297,22 +2476,28 @@ async fn apply_schedule_edit(
     let current = &document.definition;
     let now = now_epoch_ms(runtime);
     let trigger = match rule {
-        Some(rule) => {
-            schedule_trigger_of(&rule, &target.time_zone, now, Some(&current["trigger"]))?
-        }
-        None => current["trigger"].clone(),
+        Some(rule) => schedule_trigger_of(
+            &rule,
+            &target.time_zone,
+            now,
+            Some(current.get("trigger").unwrap_or(&serde_json::Value::Null)),
+        )?,
+        None => current
+            .get("trigger")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
     };
     let ns = runtime.open_namespace(ws).await?;
     save_schedule(
         &ns,
         ws,
         ScheduleSave {
-            schedule_id: text_of(&meta["scheduleId"]),
+            schedule_id: text_of(meta.get("scheduleId").unwrap_or(&serde_json::Value::Null)),
             input: json!({
-                "title": title.unwrap_or_else(|| text_of(&current["title"]).to_string()),
+                "title": title.unwrap_or_else(|| text_of(current.get("title").unwrap_or(&serde_json::Value::Null)).to_string()),
                 "prompt": prompt.unwrap_or_else(|| document.prompt.clone()),
-                "machineId": current["machineId"], "agent": current["agent"],
-                "project": current["project"], "destination": current["destination"],
+                "machineId": current.get("machineId").unwrap_or(&serde_json::Value::Null), "agent": current.get("agent").unwrap_or(&serde_json::Value::Null),
+                "project": current.get("project").unwrap_or(&serde_json::Value::Null), "destination": current.get("destination").unwrap_or(&serde_json::Value::Null),
                 "trigger": trigger,
             }),
             actor: user_id,
@@ -2331,52 +2516,59 @@ async fn save_proposed_role(
     meta: &Value,
     user_id: &str,
 ) -> PortResult<()> {
-    let command = &meta["command"];
-    let role_id = text_of(&meta["roleId"]);
+    let command = meta.get("command").unwrap_or(&serde_json::Value::Null);
+    let role_id = text_of(meta.get("roleId").unwrap_or(&serde_json::Value::Null));
     let listed = super::catalog::handle_agent_roles(
         runtime,
         Some(ws.clone()),
         json!({ "action": "list", "workspaceId": ws.0, "userId": user_id }),
     )
     .await?;
-    let current = listed["roles"]
+    let current = listed
+        .get("roles")
+        .unwrap_or(&serde_json::Value::Null)
         .as_array()
         .into_iter()
         .flatten()
-        .find(|r| r["id"] == role_id)
+        .find(|r| r.get("id").unwrap_or(&serde_json::Value::Null) == role_id)
         .cloned();
-    let save = if command["action"] == "create" {
+    let save = if command.get("action").unwrap_or(&serde_json::Value::Null) == "create" {
         if current.is_some() {
             return Ok(());
         }
         json!({
             "action": "save", "workspaceId": ws.0, "userId": user_id, "id": role_id, "base": null,
             "fields": {
-                "name": text_of(&command["name"]),
-                "description": text_of(&command["description"]),
-                "promptPrefix": text_of(&command["promptPrefix"]).trim(),
+                "name": text_of(command.get("name").unwrap_or(&serde_json::Value::Null)),
+                "description": text_of(command.get("description").unwrap_or(&serde_json::Value::Null)),
+                "promptPrefix": text_of(command.get("promptPrefix").unwrap_or(&serde_json::Value::Null)).trim(),
                 "visibility": "private",
             },
-            "targets": [{ "machineId": command["machineId"], "agentConfigId": command["agentConfigId"] }],
+            "targets": [{ "machineId": command.get("machineId").unwrap_or(&serde_json::Value::Null), "agentConfigId": command.get("agentConfigId").unwrap_or(&serde_json::Value::Null) }],
         })
     } else {
         let current = current.ok_or_else(|| proposal_error("proposal_unavailable"))?;
-        if current["ownerUserId"] != user_id {
+        if current
+            .get("ownerUserId")
+            .unwrap_or(&serde_json::Value::Null)
+            != user_id
+        {
             return Err(proposal_error("role_read_only"));
         }
-        let patch = &command["patch"];
+        let patch = command.get("patch").unwrap_or(&serde_json::Value::Null);
         let pick = |k: &str| {
-            patch[k]
-                .as_str()
-                .map_or_else(|| current[k].clone(), |v| json!(v))
+            patch.get(k).and_then(Value::as_str).map_or_else(
+                || current.get(k).cloned().unwrap_or(Value::Null),
+                |v| json!(v),
+            )
         };
         json!({
-            "action": "save", "workspaceId": ws.0, "userId": user_id, "id": current["id"],
+            "action": "save", "workspaceId": ws.0, "userId": user_id, "id": current.get("id").unwrap_or(&serde_json::Value::Null),
             "base": current,
             "fields": {
                 "name": pick("name"), "description": pick("description"),
                 "promptPrefix": text_of(&pick("promptPrefix")).trim(),
-                "visibility": current["visibility"],
+                "visibility": current.get("visibility").unwrap_or(&serde_json::Value::Null),
             },
         })
     };
@@ -2392,7 +2584,7 @@ pub(super) async fn handle_decide_proposal(
     let ws = effective_workspace.ok_or_else(|| {
         PortError::new(PortErrorKind::InvalidInput, "invalid_params: workspaceId")
     })?;
-    let accept = match params["decision"].as_str() {
+    let accept = match params.get("decision").and_then(serde_json::Value::as_str) {
         Some("accept") => true,
         Some("dismiss") => false,
         _ => {
@@ -2402,7 +2594,9 @@ pub(super) async fn handle_decide_proposal(
             ));
         }
     };
-    let session_id = text_of(&params["sessionId"]).trim().to_string();
+    let session_id = text_of(params.get("sessionId").unwrap_or(&serde_json::Value::Null))
+        .trim()
+        .to_string();
     let run = async {
         pregate_workspace_write(runtime, &ws).await?;
         let sid = SessionId(session_id.clone());
@@ -2434,16 +2628,25 @@ pub(super) async fn handle_decide_proposal(
         let meta = &notice.meta;
         match notice.name.as_str() {
             "agent_role_proposal" => {
-                if !proposal_id_ok(&meta["roleId"])
-                    || !proposal_id_ok(&meta["requesterUserId"])
-                    || !meta["command"].is_object()
+                if !proposal_id_ok(meta.get("roleId").unwrap_or(&serde_json::Value::Null))
+                    || !proposal_id_ok(
+                        meta.get("requesterUserId")
+                            .unwrap_or(&serde_json::Value::Null),
+                    )
+                    || !meta
+                        .get("command")
+                        .is_some_and(serde_json::Value::is_object)
                 {
                     return Err(proposal_error("proposal_unavailable"));
                 }
-                if meta["requesterUserId"] != user_id.as_str() {
+                if meta
+                    .get("requesterUserId")
+                    .unwrap_or(&serde_json::Value::Null)
+                    != user_id.as_str()
+                {
                     return Err(proposal_error("proposal_not_requester"));
                 }
-                if let Some(outcome) = meta["outcome"].as_str() {
+                if let Some(outcome) = meta.get("outcome").and_then(serde_json::Value::as_str) {
                     confirm_existing_notice_if_pending(runtime, &ws, &storage).await?;
                     return Ok(json!({ "outcome": outcome }));
                 }
@@ -2462,14 +2665,24 @@ pub(super) async fn handle_decide_proposal(
                 Ok(json!({ "outcome": outcome }))
             }
             "schedule_proposal" => {
-                if !proposal_id_ok(&meta["proposalId"]) {
+                if !proposal_id_ok(meta.get("proposalId").unwrap_or(&serde_json::Value::Null)) {
                     return Err(proposal_error("proposal_unavailable"));
                 }
-                if let Some(outcome) = meta["outcome"].as_str() {
+                if let Some(outcome) = meta.get("outcome").and_then(serde_json::Value::as_str) {
                     confirm_existing_notice_if_pending(runtime, &ws, &storage).await?;
                     let mut result = json!({ "outcome": outcome });
-                    if outcome == "created" && proposal_id_ok(&meta["scheduleId"]) {
-                        result["scheduleId"] = meta["scheduleId"].clone();
+                    if outcome == "created"
+                        && proposal_id_ok(
+                            meta.get("scheduleId").unwrap_or(&serde_json::Value::Null),
+                        )
+                    {
+                        crate::util::json_set(
+                            &mut result,
+                            "scheduleId",
+                            meta.get("scheduleId")
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Null),
+                        )?;
                     }
                     return Ok(result);
                 }
@@ -2497,14 +2710,22 @@ pub(super) async fn handle_decide_proposal(
                 Ok(json!({ "outcome": "created", "scheduleId": schedule_id }))
             }
             "schedule_edit_proposal" => {
-                if !proposal_id_ok(&meta["proposalId"]) || !proposal_id_ok(&meta["scheduleId"]) {
+                if !proposal_id_ok(meta.get("proposalId").unwrap_or(&serde_json::Value::Null))
+                    || !proposal_id_ok(meta.get("scheduleId").unwrap_or(&serde_json::Value::Null))
+                {
                     return Err(proposal_error("proposal_unavailable"));
                 }
-                if let Some(outcome) = meta["outcome"].as_str() {
+                if let Some(outcome) = meta.get("outcome").and_then(serde_json::Value::as_str) {
                     confirm_existing_notice_if_pending(runtime, &ws, &storage).await?;
                     let mut result = json!({ "outcome": outcome });
                     if outcome == "applied" {
-                        result["scheduleId"] = meta["scheduleId"].clone();
+                        crate::util::json_set(
+                            &mut result,
+                            "scheduleId",
+                            meta.get("scheduleId")
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Null),
+                        )?;
                     }
                     return Ok(result);
                 }
@@ -2528,7 +2749,13 @@ pub(super) async fn handle_decide_proposal(
                 .await?;
                 let mut result = json!({ "outcome": outcome });
                 if accept {
-                    result["scheduleId"] = meta["scheduleId"].clone();
+                    crate::util::json_set(
+                        &mut result,
+                        "scheduleId",
+                        meta.get("scheduleId")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null),
+                    )?;
                 }
                 Ok(result)
             }

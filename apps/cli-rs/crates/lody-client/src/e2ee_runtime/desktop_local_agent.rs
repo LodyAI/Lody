@@ -57,16 +57,7 @@ pub(super) struct PersistedLocalPairingEntry {
 }
 
 fn validate_uuid(raw: &str) -> PortResult<()> {
-    let bytes = raw.as_bytes();
-    let ok = bytes.len() == 36
-        && bytes[8] == b'-'
-        && bytes[13] == b'-'
-        && bytes[18] == b'-'
-        && bytes[23] == b'-'
-        && bytes
-            .iter()
-            .enumerate()
-            .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit());
+    let ok = id_bytes_is_uuid(raw.as_bytes());
     if !ok {
         return Err(PortError::new(
             PortErrorKind::InvalidInput,
@@ -74,6 +65,45 @@ fn validate_uuid(raw: &str) -> PortResult<()> {
         ));
     }
     Ok(())
+}
+
+fn id_bytes_is_uuid(bytes: &[u8]) -> bool {
+    let Ok(arr): Result<[u8; 36], _> = bytes.try_into() else {
+        return false;
+    };
+    matches!(
+        arr,
+        [
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            _,
+            b'-',
+            _,
+            _,
+            _,
+            _,
+            b'-',
+            _,
+            _,
+            _,
+            _,
+            b'-',
+            _,
+            _,
+            _,
+            _,
+            b'-',
+            ..
+        ]
+    ) && arr
+        .iter()
+        .enumerate()
+        .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
 }
 
 fn validate_pairing_session_hex(raw: &str) -> PortResult<[u8; 16]> {

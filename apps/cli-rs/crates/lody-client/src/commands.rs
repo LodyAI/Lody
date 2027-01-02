@@ -945,7 +945,7 @@ async fn execute_session(
             if let Some(uid) =
                 optional_str(&payload, "userId").or_else(|| optional_str(&payload, "authorUserId"))
             {
-                user_row["userId"] = json!(uid);
+                crate::util::json_set(&mut user_row, "userId", json!(uid))?;
             }
             let doc = session_doc(&ns, &sid);
             let doc_tx_id = append_steer_history_row_cas(&doc, &steer_turn_id, user_row).await?;
@@ -1223,16 +1223,19 @@ async fn execute_session(
                     selectors,
                 )
                 .await?;
-                let exists = crate::rpc::session_delete::live_slot_json(&results[0])
-                    .and_then(|v| v.as_bool())
-                    == Some(true);
+                let slot_json = |idx: usize| {
+                    results
+                        .get(idx)
+                        .and_then(|rows| crate::rpc::session_delete::live_slot_json(rows))
+                };
+                let exists = slot_json(0).and_then(|v| v.as_bool()) == Some(true);
                 if !exists {
                     return Err(PortError::new(
                         PortErrorKind::NotFound,
                         format!("session_not_found: {}", sid.0),
                     ));
                 }
-                let actual_parent = crate::rpc::session_delete::live_slot_json(&results[2])
+                let actual_parent = slot_json(2)
                     .and_then(|v| v.as_str().map(str::trim).map(ToOwned::to_owned))
                     .filter(|s| !s.is_empty());
                 if actual_parent != parent_id {
@@ -1240,22 +1243,20 @@ async fn execute_session(
                 }
                 let record = crate::rpc::session_delete::session_record_from_slots(
                     sid.0.clone(),
-                    crate::rpc::session_delete::live_slot_json(&results[1]),
-                    crate::rpc::session_delete::live_slot_json(&results[2]),
-                    crate::rpc::session_delete::live_slot_json(&results[3]),
-                    crate::rpc::session_delete::live_slot_json(&results[4]),
+                    slot_json(1),
+                    slot_json(2),
+                    slot_json(3),
+                    slot_json(4),
                 );
                 let mut parents_by_id = std::collections::HashMap::new();
                 if let Some(ref pid) = parent_id
-                    && crate::rpc::session_delete::live_slot_json(&results[5])
-                        .and_then(|v| v.as_bool())
-                        == Some(true)
+                    && slot_json(5).and_then(|v| v.as_bool()) == Some(true)
                 {
                     parents_by_id.insert(
                         pid.clone(),
                         crate::rpc::session_delete::session_record_from_slots(
                             pid.clone(),
-                            crate::rpc::session_delete::live_slot_json(&results[6]),
+                            slot_json(6),
                             None,
                             None,
                             None,

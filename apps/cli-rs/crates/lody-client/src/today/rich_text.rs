@@ -66,7 +66,7 @@ pub fn utf16_slice(s: &str, start_utf16: usize, end_utf16: Option<usize>) -> Str
     if start_byte >= end_byte {
         return String::new();
     }
-    s[start_byte..end_byte].to_string()
+    s.get(start_byte..end_byte).unwrap_or("").to_string()
 }
 
 /// Configures the `mention` mark style with `expand: none` so adjacent typing never inherits it.
@@ -301,13 +301,20 @@ pub fn diff_minimal_rich_text(
     let min_len = old_len.min(new_len);
 
     let mut prefix = 0usize;
-    while prefix < min_len && old_units[prefix] == new_units[prefix] {
+    while prefix < min_len
+        && old_units.get(prefix) == new_units.get(prefix)
+        && old_units.get(prefix).is_some()
+    {
         prefix = prefix.saturating_add(1);
     }
 
     let mut suffix = 0usize;
     while suffix < min_len.saturating_sub(prefix)
-        && old_units[old_len - 1 - suffix] == new_units[new_len - 1 - suffix]
+        && let (Some(oi), Some(ni)) = (
+            old_len.checked_sub(1).and_then(|v| v.checked_sub(suffix)),
+            new_len.checked_sub(1).and_then(|v| v.checked_sub(suffix)),
+        )
+        && old_units.get(oi) == new_units.get(ni)
     {
         suffix = suffix.saturating_add(1);
     }
@@ -359,7 +366,7 @@ fn strip_bullet(trimmed: &str) -> Option<&str> {
     if ws_len == 0 {
         return None;
     }
-    Some(&rest[ws_len..])
+    rest.get(ws_len..)
 }
 
 fn strip_task(unbulleted: &str) -> Option<(TodayTodoState, &str)> {
@@ -383,7 +390,7 @@ fn strip_task(unbulleted: &str) -> Option<(TodayTodoState, &str)> {
     if ws_len == 0 {
         return None;
     }
-    Some((state, &after_marker[ws_len..]))
+    after_marker.get(ws_len..).map(|tail| (state, tail))
 }
 
 /// Splits pasted text into outline fragments matching `parseTodayPasteText` in `today-outline.ts`.
@@ -416,8 +423,7 @@ pub fn parse_today_paste_text(input: &str) -> Vec<TodayFragment> {
         };
 
     let mut index = 0usize;
-    while index < lines.len() {
-        let line = lines[index];
+    while let Some(&line) = lines.get(index) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             index = index.saturating_add(1);
@@ -435,15 +441,16 @@ pub fn parse_today_paste_text(input: &str) -> Vec<TodayFragment> {
         if let Some(fence_token) = fence {
             let mut block = vec![trimmed.to_string()];
             let mut end = index.saturating_add(1);
-            while end < lines.len() && !lines[end].trim().starts_with(fence_token) {
-                let end_line = lines[end];
+            while let Some(&end_line) = lines.get(end)
+                && !end_line.trim().starts_with(fence_token)
+            {
                 let skip = indent.min(indent_width(end_line));
                 let body_line: String = end_line.chars().skip(skip).collect();
                 block.push(body_line);
                 end = end.saturating_add(1);
             }
-            if end < lines.len() {
-                block.push(lines[end].trim().to_string());
+            if let Some(&closing) = lines.get(end) {
+                block.push(closing.trim().to_string());
             }
             flush_to_indent(&mut stack, &mut roots, indent);
             stack.push(StackItem {
@@ -522,7 +529,7 @@ fn take_while_bytes(s: &str, pred: fn(u8) -> bool) -> (&str, &str) {
             break;
         }
     }
-    (&s[..end], &s[end..])
+    (s.get(..end).unwrap_or(""), s.get(end..).unwrap_or(""))
 }
 
 /// Hydrates `lody://session/...` links (bare or `[label](...)`) matching `workspace_id`
@@ -534,25 +541,40 @@ pub fn parse_session_links_in_rich_text(text: &str, workspace_id: &str) -> Today
     let mut last_index = 0usize;
     let mut search_from = 0usize;
 
-    while search_from < text.len() {
-        let Some(rel_scheme) = text[search_from..].to_ascii_lowercase().find("lody://") else {
+    while let Some(haystack) = text.get(search_from..)
+        && !haystack.is_empty()
+    {
+        let Some(rel_scheme) = haystack.to_ascii_lowercase().find("lody://") else {
             break;
         };
         let scheme_start = search_from.saturating_add(rel_scheme);
-        let after_scheme = &text[scheme_start + "lody://".len()..];
+        let after_scheme_pos = scheme_start.saturating_add("lody://".len());
+        let Some(after_scheme) = text.get(after_scheme_pos..) else {
+            break;
+        };
 
         let parsed = if eq_ascii_ignore_case_prefix(after_scheme, "session/") {
-            let after_kind = &after_scheme["session/".len()..];
+            let Some(after_kind) = after_scheme.get("session/".len()..) else {
+                break;
+            };
             let (session_id, after_sid) = take_while_bytes(after_kind, is_session_id_byte);
-            if !session_id.is_empty() && eq_ascii_ignore_case_prefix(after_sid, "?workspace=") {
-                let after_q = &after_sid["?workspace=".len()..];
+            if !session_id.is_empty()
+                && eq_ascii_ignore_case_prefix(after_sid, "?workspace=")
+                && let Some(after_q) = after_sid.get("?workspace=".len()..)
+            {
                 let (raw_ws, rest) = take_while_bytes(after_q, is_workspace_enc_byte);
                 if !raw_ws.is_empty() {
-                    let consumed = "lody://session/".len()
-                        + session_id.len()
-                        + "?workspace=".len()
-                        + raw_ws.len();
-                    Some((session_id, raw_ws, scheme_start + consumed, rest))
+                    let consumed = "lody://session/"
+                        .len()
+                        .saturating_add(session_id.len())
+                        .saturating_add("?workspace=".len())
+                        .saturating_add(raw_ws.len());
+                    Some((
+                        session_id,
+                        raw_ws,
+                        scheme_start.saturating_add(consumed),
+                        rest,
+                    ))
                 } else {
                     None
                 }
@@ -561,13 +583,23 @@ pub fn parse_session_links_in_rich_text(text: &str, workspace_id: &str) -> Today
             }
         } else {
             let (raw_ws, after_ws) = take_while_bytes(after_scheme, is_workspace_enc_byte);
-            if !raw_ws.is_empty() && eq_ascii_ignore_case_prefix(after_ws, "/sessions/") {
-                let after_seg = &after_ws["/sessions/".len()..];
+            if !raw_ws.is_empty()
+                && eq_ascii_ignore_case_prefix(after_ws, "/sessions/")
+                && let Some(after_seg) = after_ws.get("/sessions/".len()..)
+            {
                 let (session_id, rest) = take_while_bytes(after_seg, is_session_id_byte);
                 if !session_id.is_empty() {
-                    let consumed =
-                        "lody://".len() + raw_ws.len() + "/sessions/".len() + session_id.len();
-                    Some((session_id, raw_ws, scheme_start + consumed, rest))
+                    let consumed = "lody://"
+                        .len()
+                        .saturating_add(raw_ws.len())
+                        .saturating_add("/sessions/".len())
+                        .saturating_add(session_id.len());
+                    Some((
+                        session_id,
+                        raw_ws,
+                        scheme_start.saturating_add(consumed),
+                        rest,
+                    ))
                 } else {
                     None
                 }
@@ -577,26 +609,29 @@ pub fn parse_session_links_in_rich_text(text: &str, workspace_id: &str) -> Today
         };
 
         let Some((session_id, raw_ws, url_end, rest)) = parsed else {
-            search_from = scheme_start + "lody://".len();
+            search_from = after_scheme_pos;
             continue;
         };
 
         let (match_end, has_close_paren) = if rest.starts_with(')') {
-            (url_end + 1, true)
+            (url_end.saturating_add(1), true)
         } else {
             (url_end, false)
         };
 
         let mut match_start = scheme_start;
         let mut has_open_markdown = false;
-        if let Some(before) = text[last_index..scheme_start].strip_suffix("](")
+        if let Some(before) = text
+            .get(last_index..scheme_start)
+            .and_then(|s| s.strip_suffix("]("))
             && let Some(open_bracket_rel) = before.find('[')
+            && before
+                .get(open_bracket_rel.saturating_add(1)..)
+                .is_some_and(|s| !s.contains(']'))
         {
             // Regex `\[[^\]]*\]\(` matches when there is no `]` between `[` and `](`.
-            if !before[open_bracket_rel + 1..].contains(']') {
-                match_start = last_index + open_bracket_rel;
-                has_open_markdown = true;
-            }
+            match_start = last_index.saturating_add(open_bracket_rel);
+            has_open_markdown = true;
         }
 
         if has_open_markdown && !has_close_paren {
@@ -613,7 +648,7 @@ pub fn parse_session_links_in_rich_text(text: &str, workspace_id: &str) -> Today
             continue;
         }
 
-        let prefix_slice = &text[last_index..match_start];
+        let prefix_slice = text.get(last_index..match_start).unwrap_or("");
         out.push_str(prefix_slice);
         out_utf16 = out_utf16.saturating_add(utf16_len(prefix_slice));
         mentions.push(TodayMention {
@@ -627,7 +662,9 @@ pub fn parse_session_links_in_rich_text(text: &str, workspace_id: &str) -> Today
         search_from = match_end;
     }
 
-    out.push_str(&text[last_index..]);
+    if let Some(tail) = text.get(last_index..) {
+        out.push_str(tail);
+    }
     TodayRichText {
         text: out,
         mentions,

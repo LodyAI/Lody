@@ -377,7 +377,7 @@ pub(super) fn select_turn_output(entries: &[Value], user_turn_id: &str) -> Vec<V
     }) else {
         return Vec::new();
     };
-    let Some(mut user_scalars) = pick_directory_scalars(&entries[user_idx]) else {
+    let Some(mut user_scalars) = entries.get(user_idx).and_then(pick_directory_scalars) else {
         return Vec::new();
     };
     let user_failed = user_scalars.get("status").and_then(Value::as_str) == Some("failed");
@@ -387,7 +387,7 @@ pub(super) fn select_turn_output(entries: &[Value], user_turn_id: &str) -> Vec<V
 
     let mut selected = vec![Value::Object(user_scalars)];
     let mut assistant_found = false;
-    for entry in &entries[user_idx + 1..] {
+    for entry in entries.get(user_idx.saturating_add(1)..).unwrap_or(&[]) {
         let role = entry.get("role").and_then(Value::as_str);
         let is_assistant = !assistant_found
             && role == Some("assistant")

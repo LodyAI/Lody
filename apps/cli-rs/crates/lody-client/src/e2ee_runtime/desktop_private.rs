@@ -309,7 +309,7 @@ impl<'a> Host<'a> {
     async fn put(&self, to: &[u8; 32], version: &str, frame: String, init: bool) -> Result<()> {
         let mut args = json!({"recipient":hex::encode(to),"version":version,"frameHex":frame});
         if init {
-            args["expectedVersion"] = Value::Null;
+            crate::util::json_set(&mut args, "expectedVersion", Value::Null)?;
         }
         let receipt = self
             .call(Endpoint::PrivatePut {
@@ -318,8 +318,11 @@ impl<'a> Host<'a> {
                 args,
             })
             .await?;
-        if receipt["current"] != version
-            || !matches!(receipt["status"].as_str(), Some("stored" | "replayed"))
+        if receipt.get("current").unwrap_or(&serde_json::Value::Null) != version
+            || !matches!(
+                receipt.get("status").and_then(serde_json::Value::as_str),
+                Some("stored" | "replayed")
+            )
         {
             return Err(pending());
         }
@@ -362,7 +365,7 @@ impl<'a> Host<'a> {
             key
         } else {
             scope.version = decode_id(field(&head, "version")?).map_err(bad)?;
-            let d = &head["delivery"];
+            let d = head.get("delivery").unwrap_or(&serde_json::Value::Null);
             self.me
                 .receive_user(
                     scope,
@@ -497,20 +500,25 @@ impl Host<'_> {
                     args: json!({"after":after}),
                 })
                 .await?;
-            for h in page["heads"].as_array().ok_or_else(pending)? {
+            for h in page
+                .get("heads")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(pending)?
+            {
                 let id = field(h, "session")?;
                 if let Ok(scope) = self.scope(id) {
                     ids.push(id.to_owned());
                     if let Ok(prev) = self.pinned(id)
                         && (scope.member == self.custody.member_id || prev.is_some())
-                        && prev.as_ref().map(|s| s.policy.request.as_str()) != h["request"].as_str()
+                        && prev.as_ref().map(|s| s.policy.request.as_str())
+                            != h.get("request").and_then(serde_json::Value::as_str)
                         && self.fetch(id).await.is_err()
                     {
                         lody_telemetry::tracing::debug!("private refresh pending");
                     }
                 }
             }
-            let Some(next) = page["next"].as_str() else {
+            let Some(next) = page.get("next").and_then(serde_json::Value::as_str) else {
                 break;
             };
             if next <= after.as_str() {
@@ -535,7 +543,7 @@ impl Host<'_> {
         let request = old.map_or_else(|| hex::encode([0; 16]), |p| p.request.clone());
         let view = self.me.view;
         let ledger = view.inspect_state();
-        if input["op"] == "sharing" {
+        if input.get("op").unwrap_or(&serde_json::Value::Null) == "sharing" {
             let members: Vec<_> = ledger
                 .members
                 .iter()
@@ -554,8 +562,13 @@ impl Host<'_> {
         if field(input, "expected")? != request || !view.content_permissions(self.me.device).0 {
             return Err(pending());
         }
-        let mut audience: Vec<String> =
-            serde_json::from_value(input["audience"].clone()).map_err(bad)?;
+        let mut audience: Vec<String> = serde_json::from_value(
+            input
+                .get("audience")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+        )
+        .map_err(bad)?;
         audience.sort();
         // Reject stale selections before committing, including a same-list retry.
         for member in &audience {

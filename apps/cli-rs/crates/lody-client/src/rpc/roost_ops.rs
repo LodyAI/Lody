@@ -189,7 +189,10 @@ pub(crate) fn deterministic_notice_state_suffix(
         "patches": patches,
     });
     let digest = Sha256::digest(payload.to_string().as_bytes());
-    format!("notice-{}", hex::encode(&digest[..8]))
+    format!(
+        "notice-{}",
+        hex::encode(digest.get(..8).unwrap_or(digest.as_slice()))
+    )
 }
 
 /// Builds a canonical `lodyHistory` v1 `lody-message-state` `state:` patch envelope updating
@@ -1305,7 +1308,7 @@ pub(crate) async fn respond_roost_permission(
             .await?;
         let intent = trimmed_str(reply.get("e2eeIntent"))
             .ok_or_else(|| PortError::new(PortErrorKind::Forbidden, "e2ee_workspace_locked"))?;
-        signed_outcome["e2eeIntent"] = json!(intent);
+        crate::util::json_set(&mut signed_outcome, "e2eeIntent", json!(intent))?;
     }
 
     let segment_id = format!("response:{owner_hex}");
@@ -1409,7 +1412,7 @@ fn find_roost_notice_in_turns(
         let i = entry_index_offset.saturating_add(local_i);
         let entry = &projected.entry;
         if !trimmed_eid.is_empty()
-            && entry["id"] != trimmed_eid
+            && entry.get("id").unwrap_or(&serde_json::Value::Null) != trimmed_eid
             && format!("idx:{i}") != trimmed_eid
         {
             continue;
@@ -1422,8 +1425,8 @@ fn find_roost_notice_in_turns(
             .and_then(Value::as_str)
             .unwrap_or(trimmed_eid);
         if let Some((j, item)) = items.iter().enumerate().find(|(j, item)| {
-            let matches = item["itemId"] == item_id
-                || item["id"] == item_id
+            let matches = item.get("itemId").unwrap_or(&serde_json::Value::Null) == item_id
+                || item.get("id").unwrap_or(&serde_json::Value::Null) == item_id
                 || [
                     format!("idx:{actual_entry_id}:{j}"),
                     format!("idx:{trimmed_eid}:{j}"),
@@ -1679,11 +1682,24 @@ pub(crate) async fn write_roost_notice_meta(
     } else {
         Value::Object(Map::new())
     };
-    for (k, v) in patch.as_object().into_iter().flatten() {
-        next_meta[k] = v.clone();
+    if let Some(obj) = next_meta.as_object_mut() {
+        for (k, v) in patch.as_object().into_iter().flatten() {
+            obj.insert(k.clone(), v.clone());
+        }
     }
     let mut next_entry = notice.entry.clone();
-    next_entry["items"][notice.item_index]["meta"] = next_meta;
+    let Some(item_obj) = next_entry
+        .get_mut("items")
+        .and_then(Value::as_array_mut)
+        .and_then(|items| items.get_mut(notice.item_index))
+        .and_then(Value::as_object_mut)
+    else {
+        return Err(PortError::new(
+            PortErrorKind::NotFound,
+            "proposal_unavailable",
+        ));
+    };
+    item_obj.insert("meta".to_owned(), next_meta);
 
     if encrypted && !is_valid_encrypted_proposal_outcome_update(&notice.primary_entry, &next_entry)
     {
@@ -1718,10 +1734,13 @@ pub(crate) async fn write_roost_notice_meta(
         if head.owner_hex.eq_ignore_ascii_case(&owner_hex)
             && head.content.get("content") == envelope.get("content")
         {
-            segment_id =
-                trimmed_str(head.content["lodyHistory"].get("segmentId")).ok_or_else(|| {
-                    PortError::new(PortErrorKind::Unavailable, "proposal_write_unknown")
-                })?;
+            segment_id = trimmed_str(
+                head.content
+                    .get("lodyHistory")
+                    .unwrap_or(&serde_json::Value::Null)
+                    .get("segmentId"),
+            )
+            .ok_or_else(|| PortError::new(PortErrorKind::Unavailable, "proposal_write_unknown"))?;
             envelope = head.content.clone();
         } else if notice.raw_used_segments.contains(&segment_id) {
             // Each changed decision needs a fresh CreateOnce key, even A → B → A.
@@ -1735,7 +1754,16 @@ pub(crate) async fn write_roost_notice_meta(
                 .checked_add(1)
                 .ok_or_else(|| PortError::new(PortErrorKind::Conflict, "proposal_write_unknown"))?;
             segment_id = format!("{prefix}{next}");
-            envelope["lodyHistory"]["segmentId"] = json!(segment_id);
+            let Some(history) = envelope
+                .get_mut("lodyHistory")
+                .and_then(Value::as_object_mut)
+            else {
+                return Err(PortError::new(
+                    PortErrorKind::Internal,
+                    "roost envelope missing lodyHistory object",
+                ));
+            };
+            history.insert("segmentId".to_owned(), json!(segment_id));
         }
     }
     let key_b64 = roost_binding_key_b64("message", &notice.business_id, &segment_id);

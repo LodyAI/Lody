@@ -310,3 +310,84 @@ async fn queue_enqueue_waits_for_slow_grant_and_ensure_then_times_out_reply_at_3
     assert_eq!(err.message, "rpc_pre_send_timeout");
     assert_eq!(http.appended_frames.lock().expect("lock").len(), 0);
 }
+
+#[test]
+fn malformed_response_frames_never_panic_on_overflow_truncation_or_zero_page_size() {
+    use loro_e2ee_core::content::{self, ContentPurpose};
+    use zeroize::Zeroizing;
+
+    let (signer, pk) = content::parse_p384_signing_key(&[9; 48]).expect("signer");
+    let seal = |kind: u8, payload: &[u8]| {
+        let mut body = vec![0u8];
+        body.extend([5u8; 16]);
+        body.extend([7u8; 32]);
+        body.push(kind);
+        body.extend(0u32.to_be_bytes());
+        body.extend((payload.len() as u32).to_be_bytes());
+        body.extend(payload);
+        content::seal_content_v1_with_nonce(
+            &[4; 32],
+            &[1; 32],
+            3,
+            "rpc:bQ",
+            ContentPurpose::RpcResponse,
+            None,
+            &[3; 32],
+            &signer,
+            &[],
+            &body,
+            &[2; content::CONTENT_NONCE_BYTES],
+        )
+        .expect("seal")
+    };
+    let open = |frame: &[u8], direct: bool, page_size: Option<usize>| {
+        super::e2ee_wire::open_and_verify_response_frame(
+            frame,
+            &[1; 32],
+            "rpc:bQ",
+            3,
+            &[3; 32],
+            &pk,
+            &Zeroizing::new([4; 32]),
+            &[5; 16],
+            &[7; 32],
+            direct,
+            None,
+            false,
+            page_size,
+        )
+    };
+
+    // Overflowing msg_len in kind=2 falls back safely to `code` without panic.
+    let mut overflow_payload = Vec::new();
+    overflow_payload.extend((11u16).to_be_bytes());
+    overflow_payload.extend(b"peer_denied");
+    overflow_payload.extend(u32::MAX.to_be_bytes());
+    assert!(matches!(
+        open(&seal(2, &overflow_payload), true, None),
+        Ok(super::e2ee_wire::OpenedResponseFrame::AuthenticatedError { code, message })
+            if code == "peer_denied" && message == "peer_denied"
+    ));
+
+    // Truncated kind=2 payload (code_len > available bytes) is rejected cleanly.
+    assert!(matches!(
+        open(&seal(2, &[0u8, 20u8, b'a']), true, None),
+        Err(super::e2ee_wire::ResponseOpenFailure::FrameFormat)
+    ));
+
+    // Truncated feature page header (< 8 bytes) is rejected cleanly.
+    assert!(matches!(
+        open(&seal(1, &[1u8, 2u8, 3u8]), false, None),
+        Err(super::e2ee_wire::ResponseOpenFailure::FrameFormat)
+    ));
+
+    // Zero expected_page_size returns FrameFormat instead of panicking on div_ceil(0).
+    let mut page_payload = Vec::new();
+    page_payload.extend(1u32.to_be_bytes());
+    page_payload.extend(1u32.to_be_bytes());
+    page_payload.push(b'x');
+    assert!(matches!(
+        open(&seal(1, &page_payload), false, Some(0)),
+        Err(super::e2ee_wire::ResponseOpenFailure::FrameFormat)
+    ));
+}

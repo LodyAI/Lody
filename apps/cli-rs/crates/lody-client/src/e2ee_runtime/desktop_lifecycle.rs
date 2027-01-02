@@ -138,8 +138,14 @@ fn validate_slug(raw: &str) -> PortResult<()> {
             "e2ee_invalid-input",
         ));
     }
+    let (Some(&first_byte), Some(&last_byte)) = (bytes.first(), bytes.last()) else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "e2ee_invalid-input",
+        ));
+    };
     let valid_edge = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
-    if !valid_edge(bytes[0]) || !valid_edge(bytes[bytes.len() - 1]) {
+    if !valid_edge(first_byte) || !valid_edge(last_byte) {
         return Err(PortError::new(
             PortErrorKind::InvalidInput,
             "e2ee_invalid-input",
@@ -684,13 +690,13 @@ impl LoroE2eeRuntimeEngine {
             "continuityPending": false,
         });
         if let Some(spk) = signing_public_key {
-            obj["signingPublicKey"] = json!(spk);
+            crate::util::json_set(&mut obj, "signingPublicKey", json!(spk))?;
         }
         if let Some(owner) = reader_owner {
-            obj["readerOwner"] = json!(owner);
+            crate::util::json_set(&mut obj, "readerOwner", json!(owner))?;
         }
         if let Some(pos) = upgrade_required_at {
-            obj["upgradeRequiredAt"] = json!(pos);
+            crate::util::json_set(&mut obj, "upgradeRequiredAt", json!(pos))?;
         }
         Ok(obj)
     }
@@ -2024,7 +2030,9 @@ impl LoroE2eeRuntimeEngine {
         let status = self
             .build_desktop_runtime_status(workspace_id, None, None, None)
             .await?;
-        let genesis_hash = status["genesisHash"]
+        let genesis_hash = status
+            .get("genesisHash")
+            .unwrap_or(&serde_json::Value::Null)
             .as_str()
             .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "e2ee_missing-binding"))?;
         let gid = decode_hex_32(genesis_hash, "genesisHash")?;
