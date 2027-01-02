@@ -46,6 +46,7 @@ const getACPDiagnosticText = (error: unknown, parsedError?: ParsedACPError | nul
 
 const AUTHENTICATION_REQUIRED_PATTERNS = [
   /\bnot logged in\b/i,
+  /\bno configured acp provider\b/i,
   /\bauthentication required\b/i,
   /\bplease run\s+\/login\b/i,
   /\bplease\s+(?:sign|log)\s+in\b/i,
