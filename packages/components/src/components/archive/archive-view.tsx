@@ -48,10 +48,12 @@ import {
 import {
   useNavigationView,
   type ArchiveSort,
-  type NavSessionRow,
   type NavigationList,
 } from '@/hooks/use-navigation-view';
-import { getCanonicalWorkspaceTransportProvider } from '../../providers/canonical-app-server-registry';
+import {
+  getCanonicalWorkspaceTransportProvider,
+  isCanonicalUnsupportedError,
+} from '../../providers/canonical-app-server-registry';
 import { useWorkspaceSecurityContext } from '@/hooks/use-machine-access';
 import { getAgentMetaByIdAtomFamily } from '@/atoms/agents';
 import { archiveScopeAtom } from '@/atoms/sidebar-state';
@@ -95,6 +97,7 @@ import { buildArchivedSessionTree } from '@/lib/archived-session-tree';
 import { formatCompactRelativeTime } from '@/lib/format-relative-time';
 import {
   flattenVisibleArchiveRows,
+  projectCanonicalArchiveGroups,
   type ArchiveVirtualRow,
 } from '@/lib/archive-list-virtualization';
 import { ArchiveListWindow } from './archive-list-window';
@@ -1766,47 +1769,6 @@ export function ArchiveSessionList({
   );
 }
 
-function navArchiveRowToSessionMeta(row: NavSessionRow): SessionMeta {
-  const project =
-    row.kind === 'local' && row.localProjectId
-      ? { kind: 'local' as const, localProjectId: row.localProjectId as never }
-      : row.repoFullName
-        ? {
-            kind: (row.repoProvider ?? 'github') as 'github' | 'gitlab',
-            repoFullName: row.repoFullName,
-          }
-        : undefined;
-  const pullRequests = row.pr?.url
-    ? [
-        {
-          url: row.pr.url,
-          number: row.pr.number ?? undefined,
-          status: row.pr.status ?? undefined,
-          ciState: row.pr.ciState ?? undefined,
-          readiness: row.pr.readiness ?? undefined,
-        },
-      ]
-    : undefined;
-  return {
-    id: row.id as SessionId,
-    title: row.title,
-    createdAt: row.latestMessageAt,
-    lastMessageAt: row.latestMessageAt,
-    archived: true,
-    isArchived: true,
-    userId: row.owner?.id ?? '',
-    machineId: (row.machineId ?? '') as MachineId,
-    cliType: '',
-    agentType: '',
-    ...(row.historyBackend ? { historyBackend: row.historyBackend } : {}),
-    ...(row.repoFullName ? { repoFullName: row.repoFullName } : {}),
-    ...(row.branchName ? { branchName: row.branchName } : {}),
-    ...(row.openedBySessionId ? { openedBySessionId: row.openedBySessionId as SessionId } : {}),
-    ...(pullRequests ? { pullRequests } : {}),
-    ...(project ? { project } : {}),
-  } as unknown as SessionMeta;
-}
-
 export function ArchiveView() {
   const railHeader = useRailPageHeader();
   const { t } = useTranslation();
@@ -1846,7 +1808,8 @@ export function ArchiveView() {
     visibleMachineIds,
     openLocalProjectMachineIds,
     visibleLocalProjectKeys,
-  } = useVisibleArchivedSessionMetas({ workspaceId, enabled: !navTransport });
+    isLoading: archivedVisibilityLoading,
+  } = useVisibleArchivedSessionMetas({ workspaceId });
   const rejectHistoryWrite = useCallback(
     (ids: string[]) => {
       if (!ids.some((id) => historyOnlySessionIds.has(id))) return false;
@@ -1889,38 +1852,50 @@ export function ArchiveView() {
   });
   // Track collapsed state for each group
   const [collapsedState, setCollapsedState] = useState<Record<string, boolean>>({});
-  const canonicalArchiveProjection = useMemo(() => {
-    if (!navTransport) return null;
-    const activeLayout = archiveNavigationView.layoutRevision;
-    const groups: ArchivedSessionGroup[] = [];
-    const sessions: SessionMeta[] = [];
-    const hasMoreGroupKeys: string[] = [];
-    for (const group of archiveNavigationView.groups?.items ?? []) {
-      const rootsSlice = archiveNavigationView.rootsByGroup[group.key];
-      const validSlice =
-        rootsSlice && (activeLayout === null || rootsSlice.layoutRevision === activeLayout)
-          ? rootsSlice
-          : null;
-      const groupSessions = (validSlice?.items ?? [])
-        .filter((row) => row.placeholderForId == null)
-        .map(navArchiveRowToSessionMeta);
-      for (const s of groupSessions) sessions.push(s);
-      if (validSlice?.hasAfter) hasMoreGroupKeys.push(group.key);
-      groups.push({
-        key: group.key,
-        kind: group.kind === 'localProject' ? 'local' : group.kind === 'chats' ? 'chat' : 'repo',
-        label: group.label,
-        sessions: groupSessions,
-        collapsed: collapsedState[group.key] ?? false,
-      });
+  const archivedMetaById = useMemo(() => {
+    const map = new Map<string, SessionMeta>();
+    for (const session of archivedSessions) {
+      map.set(session.id, session);
     }
-    return { groups, sessions, hasMoreGroupKeys };
+    return map;
+  }, [archivedSessions]);
+  const visibleArchivedIds = useMemo(
+    () =>
+      archivedVisibilityLoading
+        ? null
+        : new Set<string>(archivedSessions.map((session) => session.id)),
+    [archivedSessions, archivedVisibilityLoading]
+  );
+  const canonicalArchiveProjection = useMemo(() => {
+    if (
+      !navTransport ||
+      (archiveNavigationView.error && isCanonicalUnsupportedError(archiveNavigationView.error))
+    ) {
+      return null;
+    }
+    return projectCanonicalArchiveGroups({
+      groups: archiveNavigationView.groups?.items ?? [],
+      rootsByGroup: archiveNavigationView.rootsByGroup,
+      layoutRevision: archiveNavigationView.layoutRevision,
+      collapsedState,
+      groupMode,
+      sortMode,
+      flatLabel: t('archive.allSessions', 'All sessions'),
+      cachedMetaById: archivedMetaById,
+      visibleSessionIds: visibleArchivedIds,
+    });
   }, [
     navTransport,
+    archiveNavigationView.error,
     archiveNavigationView.groups,
     archiveNavigationView.rootsByGroup,
     archiveNavigationView.layoutRevision,
     collapsedState,
+    groupMode,
+    sortMode,
+    t,
+    archivedMetaById,
+    visibleArchivedIds,
   ]);
   const { activeOrganization } = useOrganization();
   const { members: directoryMembers } = useWorkspaceMembers();
