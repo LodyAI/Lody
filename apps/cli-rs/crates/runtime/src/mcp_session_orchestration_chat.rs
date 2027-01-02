@@ -363,6 +363,20 @@ impl DaemonRuntime {
             }
         };
         let local_machine_id = self.deps.machine_id.0.clone();
+        let target_roles: Vec<String> = target_meta
+            .agent_role_id
+            .as_ref()
+            .map(|r| vec![r.clone()])
+            .unwrap_or_default();
+        if let Err(err) = self.assert_bot_trigger_delegation_allowed(
+            &req.workspace_id,
+            &req.invoking_session_id,
+            trusted_source_turn_id.as_deref(),
+            1,
+            &target_roles,
+        ) {
+            return Ok(err_resp("FORBIDDEN", err.message(), false));
+        }
 
         let (quote_blocks, quote_refs) = match resolve_chat_quotes(
             self,

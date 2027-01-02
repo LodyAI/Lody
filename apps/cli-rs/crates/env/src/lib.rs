@@ -1110,6 +1110,7 @@ impl AppServerEnv {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuntimeTestEnv {
     pub permission_timeout_ms: Option<u64>,
+    pub e2e_enabled: bool,
 }
 
 impl RuntimeTestEnv {
@@ -1124,8 +1125,10 @@ impl RuntimeTestEnv {
         let permission_timeout_ms = lookup(keys::LODY_TEST_PERMISSION_TIMEOUT_MS)
             .and_then(|raw| raw.trim().parse::<u64>().ok())
             .filter(|ms| *ms > 0);
+        let e2e_enabled = lookup(keys::LODY_E2E).as_deref().map(str::trim) == Some("1");
         Self {
             permission_timeout_ms,
+            e2e_enabled,
         }
     }
 }

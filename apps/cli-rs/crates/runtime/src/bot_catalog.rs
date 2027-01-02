@@ -27,6 +27,7 @@ pub(crate) fn workspace_flock_room(workspace_id: &WorkspaceId) -> DataPlaneRoom 
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum StrictVerifiedBotRead {
     Ok(WorkspaceBot),
     NotFound,
@@ -34,6 +35,7 @@ pub(crate) enum StrictVerifiedBotRead {
     ReadError,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum StrictSessionBotRead {
     Ok(Option<WorkspaceBot>),
     MissingExplicit,
@@ -205,7 +207,7 @@ pub(crate) fn write_verified_workspace_bot(
 }
 
 pub(crate) fn allow_e2e_scripted_bot_agents() -> bool {
-    std::env::var("LODY_E2E").ok().as_deref() == Some("1")
+    lody_env::RuntimeTestEnv::from_process().e2e_enabled
 }
 
 pub(crate) fn is_bot_runtime_agent_allowed(

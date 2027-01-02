@@ -26,6 +26,8 @@ mod automation_pr_events_tests;
 pub mod automation_runner;
 pub(crate) mod bot_catalog;
 pub(crate) mod bot_system_prompt;
+pub(crate) mod bot_trigger_github;
+pub(crate) mod bot_triggers;
 mod cloud_provider;
 mod code_collab_rpc;
 mod codex_image_gen;
@@ -348,6 +350,8 @@ pub struct DaemonRuntime {
     code_collab_v3_files: Arc<code_collab_rpc::FilesV3Registry>,
     pub(crate) mcp_auth: Arc<mcp_auth::McpAuthService>,
     pub(crate) diff_stats: Arc<turn_diff_stats::DiffStatsCoordinator>,
+    pub(crate) bot_trigger_store: Arc<dyn lody_ports::BotTriggerStorePort>,
+    pub(crate) bot_trigger_github_fetcher: Arc<dyn bot_trigger_github::BotTriggerGithubFetcher>,
     memory_providers: Arc<std::sync::OnceLock<Arc<memory_providers::MemoryProviderRegistry>>>,
     provider_setup_checker: Arc<RwLock<Option<ProviderSetupChecker>>>,
     default_builtin_cli_types: Arc<RwLock<Option<Vec<String>>>>,
@@ -509,6 +513,10 @@ impl DaemonRuntime {
             code_collab_v3_files: Arc::new(code_collab_rpc::FilesV3Registry::default()),
             mcp_auth,
             diff_stats,
+            bot_trigger_store: Arc::new(lody_ports::NoopBotTriggerStore),
+            bot_trigger_github_fetcher: Arc::new(
+                bot_trigger_github::ReqwestBotTriggerGithubFetcher::default(),
+            ),
             memory_providers: Arc::new(std::sync::OnceLock::new()),
             provider_setup_checker: Arc::new(RwLock::new(None)),
             default_builtin_cli_types: Arc::new(RwLock::new(None)),
@@ -2235,6 +2243,9 @@ impl DaemonRuntime {
                     now_ms.unwrap_or_else(|| self.deps.clock.now_epoch_ms().as_i64());
                 let sched_next =
                     tick_workspace_schedules(self, &workspace_id, effective_now).await?;
+                let bot_trig_next =
+                    bot_triggers::tick_workspace_bot_triggers(self, &workspace_id, effective_now)
+                        .await?;
                 let auto_resources = match self.managed_runs_for_workspace(&workspace_id) {
                     Some(res) => Some(res),
                     None if !self.workspaces.read().is_detaching(&workspace_id) => {
@@ -2271,12 +2282,10 @@ impl DaemonRuntime {
                 } else {
                     None
                 };
-                let next_wake_ms = match (sched_next, auto_next) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (Some(a), None) => Some(a),
-                    (None, Some(b)) => Some(b),
-                    (None, None) => None,
-                };
+                let next_wake_ms = [sched_next, bot_trig_next, auto_next]
+                    .into_iter()
+                    .flatten()
+                    .min();
                 Ok(AppResponse::SchedulersTicked { next_wake_ms })
             }
             AppCommand::TerminalOpen {

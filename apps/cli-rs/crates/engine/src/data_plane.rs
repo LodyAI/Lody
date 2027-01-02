@@ -364,6 +364,7 @@ fn encrypted_machine_protocol_capabilities() -> Value {
         map.remove("sessionQueueOperations");
         map.remove("sessionInputOwnership");
         map.remove("botSessions");
+        map.remove("botTriggersControl");
     }
     caps["e2eeSessionEditAndResend"] = json!(1);
     caps["e2eeRoostStreams"] = json!(1);
@@ -460,6 +461,7 @@ fn default_machine_protocol_capabilities() -> Value {
     caps["androidEmulatorQuality"] = json!(1);
     caps["androidEmulatorShutdown"] = json!(1);
     caps["botSessions"] = json!(1);
+    caps["botTriggersControl"] = json!(1);
     caps["localProjectHistoryProvider"] = json!(1);
     caps["multiRepoProject"] = json!(1);
     caps["providerSetup"] = json!(1);
@@ -2476,8 +2478,13 @@ mod tests {
         assert_eq!(caps["localProjectHistoryProvider"], 1);
         assert_eq!(caps["multiRepoProject"], 1);
         assert_eq!(caps["botSessions"], 1);
+        assert_eq!(caps["botTriggersControl"], 1);
         assert_eq!(
             encrypted_machine_protocol_capabilities().get("botSessions"),
+            None
+        );
+        assert_eq!(
+            encrypted_machine_protocol_capabilities().get("botTriggersControl"),
             None
         );
 

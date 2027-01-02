@@ -83,7 +83,7 @@ impl CreateRunConfig {
 
 /// What the request asks for, before anything is looked up on the target machine.
 pub(super) struct CreateSelection {
-    role: Option<ResolvedMcpRole>,
+    pub(super) role: Option<ResolvedMcpRole>,
     pub(super) machine_id: String,
     pub(super) is_remote: bool,
     pub(super) standalone: bool,

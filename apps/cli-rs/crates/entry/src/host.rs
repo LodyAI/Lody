@@ -360,6 +360,9 @@ macro_rules! open_standard_daemon_host {
             let automation_store =
                 ::std::sync::Arc::new(lody_sqlite::SqliteAutomationStore::new(layout.clone()))
                     as ::std::sync::Arc<dyn lody_ports::AutomationStorePort>;
+            let bot_trigger_store =
+                ::std::sync::Arc::new(lody_sqlite::SqliteBotTriggerStore::new(layout.clone()))
+                    as ::std::sync::Arc<dyn lody_ports::BotTriggerStorePort>;
             let automation_sandbox = ::std::sync::Arc::new(
                 lody_sandbox::QuickJsAutomationSandbox::default()
                     .with_clock(::std::sync::Arc::clone(&ctx.clock)),
@@ -487,6 +490,7 @@ macro_rules! open_standard_daemon_host {
             })
             .with_data_dir(ctx.effective_data_dir)
             .with_sorbet_data_dir(ctx.host_env.sorbet_data_dir())
+            .with_bot_trigger_store(bot_trigger_store)
             .with_data_plane(::std::sync::Arc::clone(&engine_hub)
                 as ::std::sync::Arc<dyn lody_ports::DataPlaneSyncPort>)
             .with_local_workspaces(::std::sync::Arc::clone(&engine_hub)

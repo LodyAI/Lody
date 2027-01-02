@@ -1363,6 +1363,23 @@ impl ApplicationService for DaemonRuntime {
             .await
         })
     }
+
+    fn control_machine_bot_triggers(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        params: Value,
+    ) -> PortResult<Value> {
+        let caller = caller.clone();
+        let workspace_id = workspace_id.clone();
+        self.block_on_sync(
+            "tokio runtime unavailable for machine/bot-triggers",
+            async move {
+                self.handle_bot_triggers_control_async(&caller, &workspace_id, params)
+                    .await
+            },
+        )
+    }
 }
 
 pub(crate) fn git_host_service_for_dir(

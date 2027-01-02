@@ -522,6 +522,7 @@ fn resolve_bot_agent_config_on_machine(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_bot_session_meta_fields(
     session_id: &str,
     machine_id: &str,

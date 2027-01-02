@@ -40,11 +40,11 @@ use mcp_operation_reconcile::find_assistant_preview_in_entries;
 pub(crate) use mcp_operation_reconcile::parse_canonical_command_object;
 pub(crate) use mcp_session_create::LocalProjectRequest;
 use mcp_session_create::{CreateInput, NewSession, ResolveCreateError};
-pub(crate) use mcp_session_orchestration_media::{
-    notify_wait_operation, validate_and_resolve_attachments,
-};
 use mcp_session_orchestration_media::{
     build_user_turn_items_with_attachments, parse_wait_timeout_ms, unpack_defaults_and_meta,
+};
+pub(crate) use mcp_session_orchestration_media::{
+    notify_wait_operation, validate_and_resolve_attachments,
 };
 pub(crate) use mcp_session_role::{check_remote_gitlab_capability, resolve_gitlab_project};
 use serde_json::{Value, json};
@@ -1137,6 +1137,22 @@ impl DaemonRuntime {
         };
         let is_remote = selection.is_remote;
         let standalone = selection.standalone;
+        if prechecked_retry.is_none() {
+            let requested_roles: Vec<String> = selection
+                .role
+                .as_ref()
+                .map(|r| vec![r.role_id.clone()])
+                .unwrap_or_default();
+            if let Err(err) = self.assert_bot_trigger_delegation_allowed(
+                &req.workspace_id,
+                &req.invoking_session_id,
+                trusted_source_turn_id.as_deref(),
+                1,
+                &requested_roles,
+            ) {
+                return Ok(err_resp("FORBIDDEN", err.message(), false));
+            }
+        }
         let mut deferred_retry_mismatch = false;
         if let Some((existing_op, stored_cmd)) = prechecked_retry {
             let candidate_cmd = selection.unresolved_command(&input);

@@ -561,6 +561,20 @@ pub(crate) fn spawn_workspace_supervisor(
                 if cancel.is_cancelled() {
                     break;
                 }
+                let bot_trig_next = match crate::bot_triggers::tick_workspace_bot_triggers(
+                    &rt_clone, &ws_clone, now_ms,
+                )
+                .await
+                {
+                    Ok(next) => next,
+                    Err(err) => {
+                        Err::<(), _>(err).log_warn_if_err("workspace.tick_bot_triggers");
+                        None
+                    }
+                };
+                if cancel.is_cancelled() {
+                    break;
+                }
                 let auto_next = match tick_workspace_automations(
                     &rt_clone,
                     &ws_clone,
@@ -602,10 +616,17 @@ pub(crate) fn spawn_workspace_supervisor(
                 if cancel.is_cancelled() {
                     break;
                 }
-                let combined = [inbox_next, sched_next, auto_next, pr_next, delivery_next]
-                    .into_iter()
-                    .flatten()
-                    .min();
+                let combined = [
+                    inbox_next,
+                    sched_next,
+                    bot_trig_next,
+                    auto_next,
+                    pr_next,
+                    delivery_next,
+                ]
+                .into_iter()
+                .flatten()
+                .min();
                 let after_ms = rt_clone.deps.clock.now_epoch_ms().as_i64();
                 let deadline_ms = next_supervisor_wake_deadline_ms(after_ms, combined);
                 let sleep_dur = Duration::from_millis((deadline_ms - after_ms).max(10) as u64);

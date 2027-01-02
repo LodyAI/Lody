@@ -910,6 +910,8 @@ pub(crate) fn is_plaintext_streams_machine_rpc(method: &str) -> bool {
                 | "machine/memory"
                 | "machine/provider-rate-limits-refresh"
                 | "machine/git-host-control"
+                | "machine/bot-triggers"
+                | "session/bot-triggers"
                 | "file/list-dir"
                 | "file/preview"
                 | "file/download-chunk"
@@ -1090,6 +1092,12 @@ pub(crate) fn dispatch_plaintext_streams_rpc(
             rpc_host
                 .service
                 .control_machine_git_host(&caller, ws, params.clone())
+        }
+        "machine/bot-triggers" | "session/bot-triggers" => {
+            verify_optional_requested_by_user_id(params, &rpc_host.local_user_id)?;
+            rpc_host
+                .service
+                .control_machine_bot_triggers(&caller, ws, params.clone())
         }
         "file/list-dir"
         | "file/preview"

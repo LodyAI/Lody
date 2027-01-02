@@ -139,13 +139,12 @@ fn apply_bot_output_to_json_entry(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            {
-                if let Some(next_roots) = append_thread_root(
+                && let Some(next_roots) = append_thread_root(
                     entry.get("threadRoots").and_then(Value::as_str),
                     thread_root_id,
-                ) {
-                    entry.insert("threadRoots".to_string(), Value::String(next_roots));
-                }
+                )
+            {
+                entry.insert("threadRoots".to_string(), Value::String(next_roots));
             }
         }
         Some("reaction") => {

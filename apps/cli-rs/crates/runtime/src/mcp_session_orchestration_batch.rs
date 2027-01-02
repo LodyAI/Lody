@@ -538,6 +538,21 @@ impl DaemonRuntime {
                 false,
             ));
         }
+        let batch_create_roles: Vec<String> = merged_items
+            .iter()
+            .filter_map(|item| {
+                non_empty_trimmed_owned(item.get("agentRoleId").and_then(Value::as_str))
+            })
+            .collect();
+        if let Err(err) = self.assert_bot_trigger_delegation_allowed(
+            &req.workspace_id,
+            &req.invoking_session_id,
+            trusted_source_turn_id.as_deref(),
+            merged_items.len(),
+            &batch_create_roles,
+        ) {
+            return Ok(err_resp("FORBIDDEN", err.message(), false));
+        }
 
         let local_machine_id = self.deps.machine_id.0.clone();
         let invoking_meta = metas.get(&req.invoking_session_id.0);
@@ -1059,6 +1074,22 @@ impl DaemonRuntime {
                 format!("Maximum delegation chain depth ({CHAIN_DEPTH_MAX}) exceeded"),
                 false,
             ));
+        }
+        let batch_chat_roles: Vec<String> = merged_items
+            .iter()
+            .filter_map(|item| {
+                let sel = item.get("sessionId").and_then(Value::as_str)?.trim();
+                metas.get(sel)?.agent_role_id.clone()
+            })
+            .collect();
+        if let Err(err) = self.assert_bot_trigger_delegation_allowed(
+            &req.workspace_id,
+            &req.invoking_session_id,
+            trusted_source_turn_id.as_deref(),
+            merged_items.len(),
+            &batch_chat_roles,
+        ) {
+            return Ok(err_resp("FORBIDDEN", err.message(), false));
         }
 
         let local_machine_id = self.deps.machine_id.0.clone();

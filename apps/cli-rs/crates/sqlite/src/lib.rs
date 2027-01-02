@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod automation;
+pub mod bot_triggers;
 pub mod e2ee_derivation_quota;
 pub mod e2ee_realtime_journal;
 pub mod e2ee_wipe_fence;
@@ -14,6 +15,7 @@ pub use automation::{
     AUTOMATION_SCHEMA_VERSION, SqliteAutomationStore, automation_identity_json,
     automation_workspace_storage_key,
 };
+pub use bot_triggers::{BOT_CONNECTOR_SCHEMA_VERSION, SqliteBotTriggerStore};
 pub use e2ee_derivation_quota::{
     DEFAULT_MEMBER_DERIVATION_CAP, MemberDerivationQuotaReservation, MemberDerivationScope,
     SqliteMemberDerivationQuotaStore,
@@ -91,6 +93,14 @@ impl SqliteDataLayout {
     pub fn automation_db_for_workspace(&self, machine_id: &str, workspace_id: &str) -> PathBuf {
         let key = automation_workspace_storage_key(machine_id, workspace_id);
         self.automation_workspace_db(&key)
+    }
+
+    pub fn bot_triggers_db_for_workspace(&self, machine_id: &str, workspace_id: &str) -> PathBuf {
+        let key = automation_workspace_storage_key(machine_id, workspace_id);
+        let prefix = &key[..24.min(key.len())];
+        self.data_dir
+            .join("automations")
+            .join(format!("bot-triggers-{prefix}.sqlite"))
     }
 
     pub fn automation_run_logs_dir(&self, machine_id: &str, workspace_id: &str) -> PathBuf {

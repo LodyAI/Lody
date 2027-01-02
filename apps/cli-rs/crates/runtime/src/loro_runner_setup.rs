@@ -248,6 +248,9 @@ impl DaemonRuntime {
         let plugin_enc_roots_for_settlement = Arc::clone(&self.encrypted_plugin_root_resolver);
         let plugin_machine_id_for_settlement = self.deps.machine_id.0.clone();
         let plugin_deps = Arc::clone(&self.deps);
+        let bot_trigger_store_for_settlement = Arc::clone(&self.bot_trigger_store);
+        let roost_for_bot_settlement = Arc::downgrade(&self.roost_history);
+        let push_sink_for_bot_settlement = Arc::clone(&self.push_sink_slot);
         runner.set_turn_settlement_hook(Arc::new(move |settlement| {
             if let Some(worker) = plugin_worker_weak.upgrade()
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
@@ -283,6 +286,15 @@ impl DaemonRuntime {
                     );
                 }));
             }
+            crate::bot_triggers::on_bot_trigger_turn_settled(
+                &plugin_deps,
+                &bot_trigger_store_for_settlement,
+                &dp_for_plugin,
+                &roost_for_bot_settlement,
+                &push_sink_for_bot_settlement,
+                wake_for_settlement.as_ref(),
+                &settlement,
+            );
             crate::automation_compact::on_turn_settled(
                 &plugin_deps,
                 wake_for_settlement.as_ref(),

@@ -30,7 +30,6 @@ use lody_ports::{
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
 
 pub(crate) const MAX_BOT_MESSAGE_CHARS: usize = 64 * 1024;
 pub(crate) const MAX_BOT_STATUS_CHARS: usize = 240;
@@ -754,15 +753,10 @@ pub(crate) fn validate_connector_trigger_config(val: &Value) -> PortResult<Value
             };
             let poll_interval_sec = match obj.get("pollIntervalSec") {
                 None => 60u64,
-                Some(v) => {
-                    let n = v
-                        .as_u64()
-                        .filter(|n| (30..=3600).contains(n))
-                        .ok_or_else(|| {
-                            invalid_input("pollIntervalSec must be integer 30..=3600")
-                        })?;
-                    n
-                }
+                Some(v) => v
+                    .as_u64()
+                    .filter(|n| (30..=3600).contains(n))
+                    .ok_or_else(|| invalid_input("pollIntervalSec must be integer 30..=3600"))?,
             };
             let mut out = Map::new();
             out.insert("pluginId".to_string(), json!("github"));
@@ -954,7 +948,6 @@ pub(crate) struct ResolvedBotToolContext {
     pub session_id: SessionId,
     pub meta_fields: Map<String, Value>,
     pub requester_user_id: String,
-    #[allow(dead_code)]
     pub caller_bot: Option<WorkspaceBot>,
     pub is_roost: bool,
 }
@@ -979,11 +972,10 @@ fn parse_bot_anchor_id(raw: &str) -> Option<(&'static str, String, Option<String
 }
 
 fn build_bot_reply_preview(raw: &str) -> String {
-    let cleaned = collapse_bounded_text(
+    collapse_bounded_text(
         &raw.replace(['`', '*', '_', '~', '>', '#'], " "),
         BOT_REPLY_PREVIEW_MAX_CHARS,
-    );
-    cleaned
+    )
 }
 
 fn resolve_bot_outbound_reply_ref(
@@ -1516,6 +1508,7 @@ impl DaemonRuntime {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_mcp_bot_tool_async(
         &self,
         caller: &VerifiedPrincipal,
@@ -1539,7 +1532,10 @@ impl DaemonRuntime {
                 self.handle_bot_manage(caller, workspace_id, session_id, &args)
                     .await
             }
-            BOT_TRIGGER_TOOL_NAME => Err(PortError::capability_unavailable(BOT_TRIGGER_TOOL_NAME)),
+            BOT_TRIGGER_TOOL_NAME => {
+                self.handle_bot_trigger_tool(caller, workspace_id, session_id, &args)
+                    .await
+            }
             other => Err(PortError::new(
                 PortErrorKind::InvalidInput,
                 format!("Unsupported Bot MCP tool: {other}"),
@@ -1914,6 +1910,7 @@ impl DaemonRuntime {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn validate_bot_tool_input_by_name(tool_name: &str, args: &Value) -> PortResult<()> {
     match tool_name {
         BOT_SEND_MESSAGE_TOOL_NAME => validate_bot_send_message_input(args).map(|_| ()),
@@ -1936,6 +1933,7 @@ mod tests {
         derive_primary_bot_id,
     };
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     struct BotTestHarness {
         hub: Arc<LoroEngineHub>,

@@ -754,6 +754,31 @@ async fn dispatch_local_machine_rpc_payload(
                 Err(err) => rpc_port_err(&PortError::new(PortErrorKind::Internal, err.to_string())),
             }
         }
+        "machine/bot-triggers" | "session/bot-triggers" => {
+            if let Some(owner_sid) = owner_session_id.as_deref()
+                && params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    != Some(owner_sid)
+            {
+                return rpc_port_err(&PortError::new(
+                    PortErrorKind::Forbidden,
+                    "ownerSessionId mismatch",
+                ));
+            }
+            let service = Arc::clone(&st.service);
+            let params_owned = params.clone();
+            match tokio::task::spawn_blocking(move || {
+                service.control_machine_bot_triggers(&caller, &workspace_id, params_owned)
+            })
+            .await
+            {
+                Ok(Ok(val)) => rpc_ok(val),
+                Ok(Err(err)) => rpc_port_err(&err),
+                Err(err) => rpc_port_err(&PortError::new(PortErrorKind::Internal, err.to_string())),
+            }
+        }
         "file/preview"
         | "file/resolve-local"
         | "file/list-dir"
