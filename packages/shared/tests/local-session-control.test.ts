@@ -508,6 +508,56 @@ it('validates coordinator triggers requests and responses across both IPC guards
   ).toBe(false);
 });
 
+it('validates bot inbox IPC messages across both guards', () => {
+  const scope = { machineId: 'machine-1', workspaceId: 'workspace-1', sessionId: 'bot-1' };
+  for (const validate of [
+    isLocalSessionControlRequest,
+    isLocalSessionControlRequestCjs,
+    (value: unknown) => LocalSessionControlRequestSchema.safeParse(value).success,
+  ]) {
+    expect(
+      validate({
+        ...scope,
+        type: 'session/bot-inbox',
+        action: { kind: 'resolve', cardId: 'card_1', optionId: 'yes' },
+      })
+    ).toBe(true);
+    expect(
+      validate({
+        ...scope,
+        type: 'session/bot-inbox',
+        action: { kind: 'snooze', cardId: 'card_1', until: 123456 },
+      })
+    ).toBe(true);
+    expect(
+      validate({
+        ...scope,
+        type: 'session/bot-inbox',
+        action: {},
+      })
+    ).toBe(false);
+  }
+  for (const validate of [
+    isLocalSessionControlResponse,
+    isLocalSessionControlResponseCjs,
+    (value: unknown) => LocalSessionControlResponseSchema.safeParse(value).success,
+  ]) {
+    expect(
+      validate({
+        type: 'session/bot-inbox_response',
+        sessionId: 'bot-1',
+        ok: true,
+        cardId: 'card_1',
+      })
+    ).toBe(true);
+    expect(
+      validate({
+        type: 'session/bot-inbox_response',
+        sessionId: 'bot-1',
+      })
+    ).toBe(false);
+  }
+});
 it('validates bot diagnostics requests and responses across both IPC guards', () => {
   const request = {
     type: 'session/bot-diagnostics',

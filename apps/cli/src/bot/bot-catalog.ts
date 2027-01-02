@@ -1,12 +1,15 @@
 import {
   BOT_COLLAB_REQUEST_RETENTION_LIMIT,
   BOT_GENERAL_WORK_ITEMS_RETENTION_LIMIT,
+  BOT_INBOX_RETENTION_LIMIT,
   BOT_TRIGGER_WORK_ITEMS_RETENTION_LIMIT,
   canAccessBotSessionForUser,
   canManageWorkspaceBot,
+  deleteBotInboxCardFromFlock,
   deleteBotRequestFromFlock,
   deleteBotWorkItemFromBotFlock,
   findWorkspaceBotBySessionId,
+  getBotInboxFlockDocId,
   getBotRequestsFlockDocId,
   getBotStateFlockDocId,
   getSessionRoomId,
@@ -15,9 +18,11 @@ import {
   isLodyMemoryBinding,
   isSupportedBotAgentConfig,
   isVerifiedSpecialistBot,
+  normalizeBotInboxCardDoc,
   normalizeBotWorkItemsMap,
   readAllBotRequestsFromFlock,
   readBotCollabHistoryFromBotFlock,
+  readBotInboxCardsFromFlock,
   readBotRequestFromFlock,
   readBotRequestsForBotFromFlock,
   readBotWorkItemsFromBotFlock,
@@ -29,12 +34,14 @@ import {
   resolveBotChildSessionScope,
   resolveBotWorkItemsFlockBotId,
   saveBotCollabHistoryToBotFlock,
+  selectPrunableBotInboxCardIds,
   selectPrunableCollabRequestIds,
   selectPrunableGeneralWorkItemIds,
   selectPrunableTriggerWorkItemIds,
   serializeWorkspaceBotRow,
   toBotProfile,
   verifyWorkspaceBot,
+  writeBotInboxCardToFlock,
   writeBotRequestToFlock,
   writeBotWorkItemToBotFlock,
   writeWorkspaceBotToFlock,
@@ -43,6 +50,8 @@ import {
   type BotFlockReadable,
   type BotFlockWritable,
   type BotId,
+  type BotInboxCardDoc,
+  type BotInboxCardKey,
   type BotProfile,
   type BotRequestsFlockKey,
   type BotStateCollabKey,
@@ -90,7 +99,8 @@ type WorkspaceFlockRepoLike = {
 
 type BotWritableFlockDoc = BotFlockWritable<BotStateWorkItemKey> &
   BotFlockWritable<BotStateCollabKey> &
-  BotFlockWritable<BotRequestsFlockKey>;
+  BotFlockWritable<BotRequestsFlockKey> &
+  BotFlockWritable<BotInboxCardKey>;
 
 type WorkspaceFlockWritableRepoLike = {
   openFlockDoc?: (docId: string) => Promise<FlockDocHandleLike<BotWritableFlockDoc>>;
@@ -906,6 +916,65 @@ export async function upsertBotWorkItemInRepo(
     }
     return next;
   });
+}
+
+export async function readBotInboxCardsFromRepo(
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId | null | undefined,
+  userId: string | null | undefined
+): Promise<Record<string, BotInboxCardDoc>> {
+  if (!workspaceId || !userId?.trim()) return {};
+  return await withFlockDocRead(
+    repo,
+    getBotInboxFlockDocId(workspaceId, userId),
+    readBotInboxCardsFromFlock,
+    {}
+  );
+}
+
+/**
+ * Atomically upserts one per-user Bot Inbox card in `{workspaceId}:bi:{userKey}`
+ * and prunes settled cards beyond the retention limit.
+ */
+export async function upsertBotInboxCardInRepo(
+  repo: WorkspaceFlockWritableRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  userId: string,
+  cardId: string,
+  updater: (existing: BotInboxCardDoc | undefined) => BotInboxCardDoc
+): Promise<BotInboxCardDoc> {
+  return await withFlockDocWrite(repo, getBotInboxFlockDocId(workspaceId, userId), (flock) => {
+    const current = readBotInboxCardsFromFlock(flock);
+    const next = updater(current[cardId]);
+    const normalized = normalizeBotInboxCardDoc(next, cardId);
+    if (!normalized || normalized.id !== cardId || normalized.forUserId !== userId) {
+      throw new Error('Invalid Bot Inbox card or identity mismatch');
+    }
+    writeBotInboxCardToFlock(flock, normalized);
+    const prunable = selectPrunableBotInboxCardIds(
+      { ...current, [normalized.id]: normalized },
+      BOT_INBOX_RETENTION_LIMIT
+    );
+    for (const staleId of prunable) {
+      if (staleId !== normalized.id) deleteBotInboxCardFromFlock(flock, staleId);
+    }
+    return normalized;
+  });
+}
+
+/** Deletes one card from the per-user Bot Inbox document. */
+export async function deleteBotInboxCardInRepo(
+  repo: WorkspaceFlockWritableRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  userId: string,
+  cardId: string
+): Promise<boolean> {
+  return await withFlockDocWrite(
+    repo,
+    getBotInboxFlockDocId(workspaceId, userId),
+    (flock) => deleteBotInboxCardFromFlock(flock, cardId),
+    { fallback: false, catchErrors: true }
+  );
 }
 
 /**

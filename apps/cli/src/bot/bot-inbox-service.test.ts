@@ -1,0 +1,305 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { LoroRepo } from 'loro-repo';
+import {
+  WORKSPACE_BOT_VERSION,
+  getBotInboxFlockDocId,
+  getSessionRoomId,
+  getWorkspaceFlockDocId,
+  writeBotInboxCardToFlock,
+  writeWorkspaceBotToFlock,
+  normalizeBotInboxCardDoc,
+  type MachineId,
+  type SessionId,
+  type SessionMeta,
+  type WorkspaceBot,
+  type WorkspaceId,
+} from '@lody/shared';
+import { SessionDocument, type LoroDocumentManager } from '@/lib/loro/doc';
+import type { Logger } from '@/utils/logger';
+import { composeTestSessionDoc } from '../../tests/session-doc-fixture';
+import { BotInboxService } from './bot-inbox-service';
+import { isToolAllowedForBotExposure } from './bot-tools-policy';
+
+const noop = () => {};
+const silentLogger: Logger = {
+  debug: noop,
+  trace: noop,
+  info: noop,
+  warn: noop,
+  error: noop,
+  success: noop,
+  setLevel: noop,
+  setDebug: noop,
+  child: () => silentLogger,
+  close: async () => {},
+};
+
+const workspaceId = 'ws-inbox-1' as WorkspaceId;
+const machineId = 'machine-alice' as MachineId;
+const sessionId = 'sess-alice-bot' as SessionId;
+const botId = 'bot:primary:ws-inbox-1:alice' as const;
+
+const activeCleanups: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  while (activeCleanups.length > 0) await activeCleanups.pop()!();
+});
+
+async function createHarness(now: { value: number }) {
+  const repo = await LoroRepo.create({});
+  const { flock: workspaceFlock } = await repo.openFlockDoc(
+    getBotInboxFlockDocId(workspaceId, 'alice')
+  );
+  const docs = new Map<SessionId, SessionDocument>();
+  const manager = {
+    repo,
+    isEncryptedWorkspace: () => false,
+    getOrCreateSessionDoc: async (id: SessionId) => {
+      let doc = docs.get(id);
+      if (!doc) {
+        doc = new SessionDocument(repo, id, async () => {}, silentLogger);
+        composeTestSessionDoc(doc);
+        docs.set(id, doc);
+      }
+      return doc;
+    },
+  } as unknown as LoroDocumentManager;
+  activeCleanups.push(async () => {
+    for (const doc of docs.values()) await doc.destroy();
+    docs.clear();
+    await repo.destroy();
+  });
+  const meta: SessionMeta = {
+    id: sessionId,
+    machineId,
+    userId: 'alice',
+    createdAt: '2026-12-20T00:00:00.000Z',
+    cliType: 'builtin',
+    agentType: 'sorbet',
+    bot: { version: 1, botId },
+  };
+  await repo.upsertDocMeta(getSessionRoomId(sessionId), meta as never);
+  // Seed a primary Bot row so enqueueBotSessionTurn can resolve its defaults.
+  const bot: WorkspaceBot = {
+    v: WORKSPACE_BOT_VERSION,
+    id: botId,
+    kind: 'primary',
+    ownerUserId: 'alice',
+    name: 'Alice Assistant',
+    visibility: 'private',
+    machineId,
+    activeSessionId: sessionId,
+    createdAt: 100,
+    updatedAt: 100,
+    revision: 1,
+  };
+  const { flock: workspaceBotFlock } = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+  writeWorkspaceBotToFlock(workspaceBotFlock, bot);
+  const service = new BotInboxService({
+    workspaceId,
+    machineId,
+    userId: 'alice',
+    manager,
+    logger: silentLogger,
+    now: () => now.value,
+  });
+  const readQueue = async (id: SessionId = sessionId) =>
+    (await (await manager.getOrCreateSessionDoc(id)).getDocState())?.mq ?? [];
+  return { repo, manager, service, meta, readQueue, flock: workspaceFlock, bot };
+}
+
+const decisionOptions = [
+  { id: 'main', label: 'main', recommended: true },
+  { id: 'develop', label: 'develop' },
+];
+
+describe('BotInboxService', () => {
+  it('manages card lifecycle without moving agent engagement', async () => {
+    const now = { value: 1000 };
+    const h = await createHarness(now);
+    const created = await h.service.manage(
+      {
+        action: 'create',
+        kind: 'decision',
+        title: 'Choose base branch',
+        summary: 'Which branch should the change target?',
+        options: decisionOptions,
+        priority: 10,
+      },
+      { sessionId, meta: h.meta, bot: null }
+    );
+    expect(created.item?.id).toMatch(/^[A-Za-z0-9_.:-]+$/);
+    expect(created.item).toMatchObject({
+      kind: 'decision',
+      status: 'active',
+      priority: 10,
+      engagementSource: 'auto',
+      engagedAt: 1000,
+    });
+    const itemId = created.item!.id;
+
+    const listed = await h.service.manage(
+      { action: 'list' },
+      { sessionId, meta: h.meta, bot: null }
+    );
+    expect(listed.items?.map((c) => c.id)).toEqual([itemId]);
+
+    now.value = 2000;
+    const updated = await h.service.manage(
+      { action: 'update', itemId, title: 'Pick base branch', summary: 'Updated summary' },
+      { sessionId, meta: h.meta, bot: null }
+    );
+    expect(updated.item?.title).toBe('Pick base branch');
+    expect(updated.item?.engagementSource).toBe('auto');
+    expect(updated.item?.engagedAt).toBe(1000);
+
+    now.value = 2500;
+    const adjusted = await h.service.manage(
+      { action: 'adjust', itemId, delta: -15 },
+      { sessionId, meta: h.meta, bot: null }
+    );
+    expect(adjusted.item?.priority).toBe(-5);
+    expect(adjusted.item?.priorityChangedAt).toBe(2500);
+
+    now.value = 3000;
+    const snoozed = await h.service.manage(
+      { action: 'snooze', itemId, until: 5000 },
+      { sessionId, meta: h.meta, bot: null }
+    );
+    expect(snoozed.item?.status).toBe('snoozed');
+    expect(snoozed.item?.snoozeUntil).toBe(5000);
+    expect(snoozed.item?.engagementSource).toBe('auto');
+
+    const closed = await h.service.manage(
+      { action: 'close', itemId, reason: 'superseded' },
+      { sessionId, meta: h.meta, bot: null }
+    );
+    expect(closed.item?.status).toBe('closed');
+    expect(closed.item?.resolution).toMatchObject({ settledBy: 'agent', note: 'superseded' });
+  });
+
+  it('persists human resolution then wakes the root with a deterministic operation', async () => {
+    const now = { value: 1000 };
+    const h = await createHarness(now);
+    const created = await h.service.manage(
+      {
+        action: 'create',
+        kind: 'decision',
+        title: 'Choose base branch',
+        options: decisionOptions,
+      },
+      { sessionId, meta: h.meta, bot: null }
+    );
+    const cardId = created.item!.id;
+    now.value = 2000;
+    const resolved = await h.service.handleAction(sessionId, {
+      kind: 'resolve',
+      cardId,
+      optionId: 'main',
+      note: 'use main',
+    });
+    expect(resolved.ok).toBe(true);
+    expect(resolved.card).toMatchObject({
+      status: 'resolved',
+      engagementSource: 'human',
+      engagedAt: 2000,
+      resolution: { optionId: 'main', note: 'use main', settledBy: 'human', resolvedAt: 2000 },
+    });
+
+    const queued = await h.readQueue();
+    expect(queued).toHaveLength(1);
+    expect(queued[0]).toMatchObject({ operationId: `botInboxResolve:${cardId}` });
+    expect(queued[0]?.task).toContain('[Inbox card answered: Choose base branch');
+    expect(queued[0]?.task).toContain('selected option: main — main');
+    expect(queued[0]?.task).toContain('note: use main');
+
+    const retried = await h.service.handleAction(sessionId, {
+      kind: 'resolve',
+      cardId,
+      optionId: 'main',
+      note: 'use main',
+    });
+    expect(retried.ok).toBe(true);
+    expect(await h.readQueue()).toHaveLength(1);
+
+    const conflict = await h.service.handleAction(sessionId, {
+      kind: 'resolve',
+      cardId,
+      optionId: 'develop',
+    });
+    expect(conflict.ok).toBe(false);
+    expect(conflict.error).toMatch(/already settled/);
+  });
+
+  it('dismiss/snooze/unsnooze do not wake; domain cards reject generic resolve', async () => {
+    const now = { value: 1000 };
+    const h = await createHarness(now);
+    const created = await h.service.manage(
+      { action: 'create', kind: 'fyi', title: 'FYI', summary: 'Done' },
+      { sessionId, meta: h.meta, bot: null }
+    );
+    const cardId = created.item!.id;
+    now.value = 2000;
+    const snoozed = await h.service.handleAction(sessionId, {
+      kind: 'snooze',
+      cardId,
+      until: 5000,
+    });
+    expect(snoozed.ok).toBe(true);
+    expect(snoozed.card?.status).toBe('snoozed');
+    expect(await h.readQueue()).toHaveLength(0);
+    const unsnoozed = await h.service.handleAction(sessionId, { kind: 'unsnooze', cardId });
+    expect(unsnoozed.ok).toBe(true);
+    expect(unsnoozed.card?.status).toBe('active');
+    expect(await h.readQueue()).toHaveLength(0);
+
+    const permission = normalizeBotInboxCardDoc({
+      ...created.item,
+      id: 'permission_1',
+      kind: 'permission',
+      status: 'active',
+      options: [
+        { id: 'allow', label: 'Allow', recommended: true },
+        { id: 'deny', label: 'Deny' },
+      ],
+    })!;
+    const { flock } = await h.repo.openFlockDoc(getBotInboxFlockDocId(workspaceId, 'alice'));
+    writeBotInboxCardToFlock(flock as never, permission);
+    const rejected = await h.service.handleAction(sessionId, {
+      kind: 'resolve',
+      cardId: permission.id,
+      optionId: 'allow',
+    });
+    expect(rejected.ok).toBe(false);
+    expect(rejected.error).toMatch(/domain inbox cards/);
+  });
+
+  it('rejects foreign owners and exposes the tool only to owner/background contexts', async () => {
+    const now = { value: 1000 };
+    const h = await createHarness(now);
+    const created = await h.service.manage(
+      { action: 'create', kind: 'fyi', title: 'FYI' },
+      { sessionId, meta: h.meta, bot: null }
+    );
+    const cardId = created.item!.id;
+    const bobSession = 'sess-bob' as SessionId;
+    await h.repo.upsertDocMeta(getSessionRoomId(bobSession), {
+      id: bobSession,
+      machineId,
+      userId: 'bob',
+      createdAt: '2026-12-20T00:00:00.000Z',
+      cliType: 'builtin',
+      agentType: 'sorbet',
+      bot: { version: 1, botId },
+    } as never);
+    const denied = await h.service.handleAction(bobSession, { kind: 'dismiss', cardId });
+    expect(denied.ok).toBe(false);
+    expect(denied.error).toMatch(/access denied/);
+    expect(isToolAllowedForBotExposure('owner_primary', 'lody_bot_inbox')).toBe(true);
+    expect(isToolAllowedForBotExposure('owner_specialist', 'lody_bot_inbox')).toBe(true);
+    expect(isToolAllowedForBotExposure('trigger', 'lody_bot_inbox')).toBe(true);
+    expect(isToolAllowedForBotExposure('channel', 'lody_bot_inbox')).toBe(true);
+    expect(isToolAllowedForBotExposure('member', 'lody_bot_inbox')).toBe(false);
+    expect(isToolAllowedForBotExposure('collab_request', 'lody_bot_inbox')).toBe(false);
+    expect(isToolAllowedForBotExposure('none', 'lody_bot_inbox')).toBe(false);
+  });
+});

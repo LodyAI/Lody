@@ -1,0 +1,472 @@
+import { randomUUID } from 'node:crypto';
+import {
+  BOT_INBOX_PRIORITY_MAX,
+  BOT_INBOX_PRIORITY_MIN,
+  applyAgentInboxMutation,
+  applyHumanInboxAction,
+  createAgentInboxCardDoc,
+  getServerNow,
+  getSessionRoomId,
+  isBotSession,
+  readSessionBotContextKind,
+  readSessionBotId,
+  sortBotInboxCards,
+  type BotInboxAttachment,
+  type BotInboxCardDoc,
+  type BotInboxCardKind,
+  type BotInboxEffort,
+  type BotInboxHumanAction,
+  type BotInboxHumanActionRequest,
+  type BotInboxOption,
+  type BotInboxSubject,
+  type BotInboxUrgency,
+  type MachineId,
+  type SessionBotInboxResponse,
+  type SessionId,
+  type SessionMeta,
+  type VerifiedWorkspaceBot,
+  type WorkspaceId,
+} from '@lody/shared';
+import type { LoroDocumentManager } from '@/lib/loro/doc';
+import { getAliveDocMeta } from '@/lib/loro/repo-existence';
+import { formatErrorMessage } from '@/utils/format-error';
+import type { Logger } from '@/utils/logger';
+import { readBotInboxCardsFromRepo, upsertBotInboxCardInRepo } from './bot-catalog';
+import { enqueueBotSessionTurn } from './bot-turn-enqueue';
+
+const MAX_LIST_ITEMS = 100;
+const MAX_SNOOZE_MS = 365 * 24 * 60 * 60 * 1000;
+
+export interface BotInboxManageRequest {
+  readonly action: 'list' | 'create' | 'update' | 'adjust' | 'snooze' | 'close';
+  readonly state?: 'open' | 'on_hold' | 'handled' | 'all';
+  readonly itemId?: string;
+  readonly kind?: BotInboxCardKind;
+  readonly status?: 'active' | 'snoozed';
+  readonly title?: string;
+  readonly summary?: string;
+  readonly details?: string;
+  readonly urgency?: BotInboxUrgency;
+  readonly isBlocking?: boolean;
+  readonly effort?: BotInboxEffort;
+  readonly priority?: number;
+  readonly delta?: number;
+  readonly options?: readonly BotInboxOption[];
+  readonly subject?: BotInboxSubject;
+  readonly attachments?: readonly BotInboxAttachment[];
+  readonly tickets?: readonly string[];
+  readonly connections?: readonly string[];
+  readonly until?: number;
+  readonly reason?: string;
+}
+
+export interface BotInboxManageResult {
+  readonly item?: BotInboxCardDoc;
+  readonly items?: readonly BotInboxCardDoc[];
+  readonly warnings?: readonly string[];
+}
+
+export interface BotInboxServiceDeps {
+  readonly workspaceId: WorkspaceId;
+  readonly machineId: MachineId;
+  readonly userId: string;
+  readonly manager: LoroDocumentManager;
+  readonly logger: Logger;
+  readonly now?: () => number;
+  readonly enqueueSessionCheck?: (sessionId: SessionId) => void;
+}
+
+export interface BotInboxManageContext {
+  readonly sessionId: SessionId;
+  readonly meta: SessionMeta;
+  readonly bot: VerifiedWorkspaceBot | null;
+  readonly turnId?: string;
+}
+
+const response = (
+  sessionId: SessionId,
+  payload: Omit<SessionBotInboxResponse, 'type' | 'sessionId'>
+): SessionBotInboxResponse => ({
+  type: 'session/bot-inbox_response',
+  sessionId,
+  ...payload,
+});
+
+const toHumanAction = (action: BotInboxHumanActionRequest): BotInboxHumanAction => {
+  switch (action.kind) {
+    case 'resolve':
+      return {
+        kind: 'resolve',
+        ...(action.optionId ? { optionId: action.optionId } : {}),
+        ...(action.note ? { note: action.note } : {}),
+        ...(action.outcome ? { outcome: action.outcome } : {}),
+      };
+    case 'dismiss':
+      return { kind: 'dismiss', ...(action.reason ? { reason: action.reason } : {}) };
+    case 'snooze':
+      return { kind: 'snooze', until: action.until };
+    case 'unsnooze':
+      return { kind: 'unsnooze' };
+  }
+};
+
+const normalizeNote = (value: string | undefined): string | undefined => value?.trim() || undefined;
+
+export class BotInboxService {
+  private readonly deps: BotInboxServiceDeps;
+  private readonly now: () => number;
+
+  constructor(deps: BotInboxServiceDeps) {
+    this.deps = deps;
+    this.now = deps.now ?? getServerNow;
+  }
+
+  async readCards(): Promise<BotInboxCardDoc[]> {
+    const cards = await readBotInboxCardsFromRepo(
+      this.deps.manager.repo,
+      this.deps.workspaceId,
+      this.deps.userId
+    );
+    return sortBotInboxCards(Object.values(cards));
+  }
+
+  private async readCard(cardId: string): Promise<BotInboxCardDoc | undefined> {
+    const cards = await readBotInboxCardsFromRepo(
+      this.deps.manager.repo,
+      this.deps.workspaceId,
+      this.deps.userId
+    );
+    return cards[cardId];
+  }
+
+  private resolveContext(context: BotInboxManageContext): {
+    sourceSessionId: SessionId;
+    sourceTurnId?: string;
+    botId: string;
+  } {
+    const metaOwner = context.meta.userId?.trim();
+    if (metaOwner && metaOwner !== this.deps.userId) {
+      throw new Error('lody_bot_inbox is only available on the Bot owner daemon');
+    }
+    const botId = context.bot?.id ?? readSessionBotId(context.meta);
+    if (!botId) throw new Error('lody_bot_inbox requires a Bot session');
+    const contextKind = readSessionBotContextKind(context.meta);
+    const activeSessionId = context.bot?.activeSessionId;
+    const sourceSessionId =
+      contextKind === 'chat' ? context.sessionId : (activeSessionId ?? context.sessionId);
+    const sourceTurnId = sourceSessionId === context.sessionId ? context.turnId : undefined;
+    return { sourceSessionId, sourceTurnId, botId };
+  }
+
+  async manage(
+    input: BotInboxManageRequest,
+    context: BotInboxManageContext
+  ): Promise<BotInboxManageResult> {
+    const now = this.now();
+    switch (input.action) {
+      case 'list': {
+        const state = input.state ?? 'open';
+        const all = await this.readCards();
+        const filtered = all.filter((card) => {
+          if (state === 'all') return true;
+          if (state === 'open') return card.status === 'active';
+          if (state === 'on_hold') return card.status === 'snoozed';
+          return card.status === 'resolved' || card.status === 'closed';
+        });
+        return {
+          items: filtered.slice(0, MAX_LIST_ITEMS),
+          ...(filtered.length > MAX_LIST_ITEMS
+            ? { warnings: [`Showing ${MAX_LIST_ITEMS} of ${filtered.length} cards`] }
+            : {}),
+        };
+      }
+      case 'create': {
+        if (!input.kind) throw new Error('kind is required for create');
+        if (!input.title?.trim()) throw new Error('title is required for create');
+        const { sourceSessionId, sourceTurnId, botId } = this.resolveContext(context);
+        const cardId = randomUUID();
+        const card = createAgentInboxCardDoc({
+          id: cardId,
+          forUserId: this.deps.userId,
+          botId,
+          sourceSessionId,
+          ...(sourceTurnId ? { sourceTurnId } : {}),
+          kind: input.kind,
+          title: input.title,
+          ...(input.summary !== undefined ? { summary: input.summary } : {}),
+          ...(input.details !== undefined ? { details: input.details } : {}),
+          ...(input.status !== undefined ? { status: input.status } : {}),
+          ...(input.priority !== undefined ? { priority: input.priority } : {}),
+          ...(input.isBlocking !== undefined ? { isBlocking: input.isBlocking } : {}),
+          ...(input.urgency !== undefined ? { urgency: input.urgency } : {}),
+          ...(input.effort !== undefined ? { effort: input.effort } : {}),
+          ...(input.options !== undefined ? { options: input.options } : {}),
+          ...(input.subject !== undefined ? { subject: input.subject } : {}),
+          ...(input.attachments !== undefined ? { attachments: input.attachments } : {}),
+          ...(input.tickets !== undefined ? { tickets: input.tickets } : {}),
+          ...(input.connections !== undefined ? { connections: input.connections } : {}),
+          ...(input.until !== undefined ? { snoozeUntil: input.until } : {}),
+          createdAt: now,
+        });
+        const saved = await upsertBotInboxCardInRepo(
+          this.deps.manager.repo,
+          this.deps.workspaceId,
+          this.deps.userId,
+          card.id,
+          () => card
+        );
+        return { item: saved };
+      }
+      case 'update': {
+        const itemId = input.itemId?.trim();
+        if (!itemId) throw new Error('itemId is required for update');
+        const existing = await this.readCard(itemId);
+        if (!existing) throw new Error('Inbox card not found');
+        const next = applyAgentInboxMutation(
+          existing,
+          {
+            ...(input.title !== undefined ? { title: input.title } : {}),
+            ...(input.summary !== undefined ? { summary: input.summary } : {}),
+            ...(input.details !== undefined ? { details: input.details } : {}),
+            ...(input.options !== undefined ? { options: input.options } : {}),
+            ...(input.subject !== undefined ? { subject: input.subject } : {}),
+            ...(input.attachments !== undefined ? { attachments: input.attachments } : {}),
+            ...(input.tickets !== undefined ? { tickets: input.tickets } : {}),
+            ...(input.connections !== undefined ? { connections: input.connections } : {}),
+            ...(input.priority !== undefined ? { priority: input.priority } : {}),
+            ...(input.isBlocking !== undefined ? { isBlocking: input.isBlocking } : {}),
+            ...(input.urgency !== undefined ? { urgency: input.urgency } : {}),
+            ...(input.effort !== undefined ? { effort: input.effort } : {}),
+          },
+          now
+        );
+        const saved = await upsertBotInboxCardInRepo(
+          this.deps.manager.repo,
+          this.deps.workspaceId,
+          this.deps.userId,
+          itemId,
+          () => next
+        );
+        return { item: saved };
+      }
+      case 'adjust': {
+        const itemId = input.itemId?.trim();
+        if (!itemId) throw new Error('itemId is required for adjust');
+        if (input.priority === undefined && input.delta === undefined) {
+          throw new Error('priority or delta is required for adjust');
+        }
+        const existing = await this.readCard(itemId);
+        if (!existing) throw new Error('Inbox card not found');
+        const rawPriority =
+          input.priority !== undefined ? input.priority : existing.priority + (input.delta ?? 0);
+        const priority = Math.min(
+          BOT_INBOX_PRIORITY_MAX,
+          Math.max(BOT_INBOX_PRIORITY_MIN, rawPriority)
+        );
+        const next = applyAgentInboxMutation(existing, { priority }, now);
+        const saved = await upsertBotInboxCardInRepo(
+          this.deps.manager.repo,
+          this.deps.workspaceId,
+          this.deps.userId,
+          itemId,
+          () => next
+        );
+        return { item: saved };
+      }
+      case 'snooze': {
+        const itemId = input.itemId?.trim();
+        if (!itemId) throw new Error('itemId is required for snooze');
+        const until = input.until;
+        if (
+          until === undefined ||
+          !Number.isFinite(until) ||
+          until <= now ||
+          until > now + MAX_SNOOZE_MS
+        ) {
+          throw new Error('until must be a future timestamp within one year');
+        }
+        const existing = await this.readCard(itemId);
+        if (!existing) throw new Error('Inbox card not found');
+        const next = applyAgentInboxMutation(
+          existing,
+          { status: 'snoozed', snoozeUntil: until },
+          now
+        );
+        const saved = await upsertBotInboxCardInRepo(
+          this.deps.manager.repo,
+          this.deps.workspaceId,
+          this.deps.userId,
+          itemId,
+          () => next
+        );
+        return { item: saved };
+      }
+      case 'close': {
+        const itemId = input.itemId?.trim();
+        if (!itemId) throw new Error('itemId is required for close');
+        const reason = input.reason?.trim();
+        if (!reason) throw new Error('reason is required for close');
+        const existing = await this.readCard(itemId);
+        if (!existing) throw new Error('Inbox card not found');
+        const next = applyAgentInboxMutation(existing, { close: { reason } }, now);
+        const saved = await upsertBotInboxCardInRepo(
+          this.deps.manager.repo,
+          this.deps.workspaceId,
+          this.deps.userId,
+          itemId,
+          () => next
+        );
+        return { item: saved };
+      }
+    }
+  }
+
+  private async readSessionMeta(sessionId: SessionId): Promise<SessionMeta | undefined> {
+    return await getAliveDocMeta<SessionMeta>(this.deps.manager, getSessionRoomId(sessionId)).catch(
+      () => undefined
+    );
+  }
+
+  private async maybeWakeForResolution(card: BotInboxCardDoc): Promise<void> {
+    if (
+      card.kind === 'fyi' ||
+      card.kind === 'permission' ||
+      card.kind === 'secret' ||
+      card.kind === 'pr_gate' ||
+      card.kind === 'question'
+    ) {
+      return;
+    }
+    const targetSessionId = card.sourceSessionId as SessionId;
+    const targetMeta = await this.readSessionMeta(targetSessionId);
+    if (!targetMeta) throw new Error('Inbox source session is unavailable');
+    if (!isBotSession(targetMeta)) throw new Error('Inbox source session is not a Bot session');
+    const owner = targetMeta.userId?.trim();
+    if (owner && owner !== this.deps.userId) {
+      throw new Error('Inbox source session belongs to another user');
+    }
+    const optionId = card.resolution?.optionId;
+    const option = optionId
+      ? card.options?.find((candidate) => candidate.id === optionId)
+      : undefined;
+    const lines = [`[Inbox card answered: ${card.title} (id: ${card.id})]`];
+    if (optionId) {
+      lines.push(`selected option: ${optionId}${option ? ` — ${option.label}` : ''}`);
+    }
+    const note = normalizeNote(card.resolution?.note);
+    if (note) lines.push(`note: ${note}`);
+    await enqueueBotSessionTurn({
+      manager: this.deps.manager,
+      workspaceId: this.deps.workspaceId,
+      sessionId: targetSessionId,
+      machineId: this.deps.machineId,
+      meta: targetMeta,
+      userId: this.deps.userId,
+      prompt: lines.join('\n'),
+      operationId: `botInboxResolve:${card.id}`,
+      enqueueSessionCheck: this.deps.enqueueSessionCheck,
+    });
+  }
+
+  async handleAction(
+    sessionId: SessionId,
+    action: BotInboxHumanActionRequest
+  ): Promise<SessionBotInboxResponse> {
+    const meta = await this.readSessionMeta(sessionId);
+    if (!meta || !isBotSession(meta)) {
+      return response(sessionId, { ok: false, error: 'Bot inbox access denied' });
+    }
+    const owner = meta.userId?.trim();
+    if (!owner || owner !== this.deps.userId) {
+      return response(sessionId, { ok: false, error: 'Bot inbox access denied' });
+    }
+    const sessionBotId = readSessionBotId(meta);
+    const existing = await this.readCard(action.cardId);
+    if (!existing) {
+      return response(sessionId, { ok: false, error: 'Inbox card not found' });
+    }
+    if (existing.forUserId !== this.deps.userId) {
+      return response(sessionId, { ok: false, error: 'Inbox card access denied' });
+    }
+    if (sessionBotId && existing.botId !== sessionBotId) {
+      return response(sessionId, { ok: false, error: 'Inbox card belongs to another Bot' });
+    }
+
+    if (existing.status === 'resolved' || existing.status === 'closed') {
+      if (existing.status === 'resolved' && action.kind === 'resolve') {
+        const sameOption =
+          (existing.resolution?.optionId ?? undefined) === (action.optionId ?? undefined);
+        const sameNote = normalizeNote(existing.resolution?.note) === normalizeNote(action.note);
+        if (!sameOption || !sameNote) {
+          return response(sessionId, { ok: false, error: 'Inbox card is already settled' });
+        }
+        try {
+          await this.maybeWakeForResolution(existing);
+        } catch (error) {
+          this.deps.logger.debug(`[bot-inbox] wake retry failed: ${formatErrorMessage(error)}`);
+          return response(sessionId, {
+            ok: false,
+            error: formatErrorMessage(error),
+            cardId: existing.id,
+            card: existing,
+          });
+        }
+        return response(sessionId, { ok: true, cardId: existing.id, card: existing });
+      }
+      if (existing.status === 'closed' && action.kind === 'dismiss') {
+        return response(sessionId, { ok: true, cardId: existing.id, card: existing });
+      }
+      return response(sessionId, { ok: false, error: 'Inbox card is already settled' });
+    }
+    if (
+      action.kind === 'snooze' &&
+      existing.status === 'snoozed' &&
+      existing.snoozeUntil === action.until
+    ) {
+      return response(sessionId, { ok: true, cardId: existing.id, card: existing });
+    }
+
+    const now = this.now();
+    let next: BotInboxCardDoc;
+    try {
+      next = applyHumanInboxAction(existing, toHumanAction(action), now);
+    } catch (error) {
+      return response(sessionId, { ok: false, error: formatErrorMessage(error) });
+    }
+    let saved: BotInboxCardDoc;
+    try {
+      saved = await upsertBotInboxCardInRepo(
+        this.deps.manager.repo,
+        this.deps.workspaceId,
+        this.deps.userId,
+        action.cardId,
+        () => next
+      );
+    } catch (error) {
+      this.deps.logger.debug(`[bot-inbox] persist failed: ${formatErrorMessage(error)}`);
+      return response(sessionId, { ok: false, error: formatErrorMessage(error) });
+    }
+    if (
+      saved.kind === 'permission' ||
+      saved.kind === 'secret' ||
+      saved.kind === 'pr_gate' ||
+      saved.kind === 'question'
+    ) {
+      return response(sessionId, { ok: true, cardId: saved.id, card: saved });
+    }
+    if (action.kind === 'resolve') {
+      try {
+        await this.maybeWakeForResolution(saved);
+      } catch (error) {
+        this.deps.logger.debug(`[bot-inbox] wake failed: ${formatErrorMessage(error)}`);
+        return response(sessionId, {
+          ok: false,
+          error: formatErrorMessage(error),
+          cardId: saved.id,
+          card: saved,
+        });
+      }
+    }
+    return response(sessionId, { ok: true, cardId: saved.id, card: saved });
+  }
+}
