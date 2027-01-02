@@ -234,14 +234,16 @@ pub(super) fn apply_allowlisted_run_config_override(
         .map(|v| validate_run_config_str(v, "modelId", MAX_RUN_CONFIG_ID_BYTES))
         .transpose()?
         .map(ToOwned::to_owned);
-    let agent_role_id = obj
-        .get("agentRoleId")
-        .map(|v| validate_run_config_str(v, "agentRoleId", MAX_RUN_CONFIG_ID_BYTES))
-        .transpose()?
-        .map(ToOwned::to_owned);
+    let agent_role_id: Option<Option<String>> = match obj.get("agentRoleId") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(v) => Some(Some(
+            validate_run_config_str(v, "agentRoleId", MAX_RUN_CONFIG_ID_BYTES)?.to_owned(),
+        )),
+    };
     let agent_role_revision = match obj.get("agentRoleRevision") {
         Some(raw) => {
-            if agent_role_id.is_none() {
+            if !matches!(&agent_role_id, Some(Some(_))) {
                 return Err(PortError::new(
                     PortErrorKind::InvalidInput,
                     "agentRoleRevision requires agentRoleId",
@@ -435,24 +437,36 @@ pub(super) fn apply_allowlisted_run_config_override(
     if let Some(mcp_ids) = mcp_server_ids {
         base_obj.insert("mcpServerIds".to_owned(), mcp_ids);
     }
+    let has_explicit_memory = memory.is_some();
     if let Some(mem) = memory {
         base_obj.insert("memory".to_owned(), mem);
     }
-    if let Some(role_id) = agent_role_id {
-        let same_role =
-            base_obj.get("agentRoleId").and_then(Value::as_str) == Some(role_id.as_str());
-        let same_rev =
-            base_obj.get("agentRoleRevision").and_then(Value::as_u64) == agent_role_revision;
-        base_obj.insert("agentRoleId".to_owned(), Value::String(role_id));
-        if let Some(rev) = agent_role_revision {
-            base_obj.insert("agentRoleRevision".to_owned(), json!(rev));
-            if !same_role || !same_rev {
+    match agent_role_id {
+        Some(Some(role_id)) => {
+            let same_role =
+                base_obj.get("agentRoleId").and_then(Value::as_str) == Some(role_id.as_str());
+            let same_rev =
+                base_obj.get("agentRoleRevision").and_then(Value::as_u64) == agent_role_revision;
+            base_obj.insert("agentRoleId".to_owned(), Value::String(role_id));
+            if let Some(rev) = agent_role_revision {
+                base_obj.insert("agentRoleRevision".to_owned(), json!(rev));
+                if !same_role || !same_rev {
+                    base_obj.remove("agentRoleSnapshot");
+                }
+            } else if !same_role {
+                base_obj.remove("agentRoleRevision");
                 base_obj.remove("agentRoleSnapshot");
             }
-        } else if !same_role {
+        }
+        Some(None) => {
+            base_obj.insert("agentRoleId".to_owned(), Value::Null);
             base_obj.remove("agentRoleRevision");
             base_obj.remove("agentRoleSnapshot");
+            if !has_explicit_memory {
+                base_obj.remove("memory");
+            }
         }
+        None => {}
     }
     Ok(())
 }
@@ -2506,6 +2520,51 @@ mod tests {
         assert_eq!(role_only["agentRoleId"], json!("role-solo"));
         assert!(role_only.get("agentRoleRevision").is_none());
         assert!(role_only.get("agentRoleSnapshot").is_none());
+
+        // Absent agentRoleId inherits the existing role.
+        let inherited = bind_with_override(
+            base.clone(),
+            Some(base.clone()),
+            Some(&json!({ "modelId": "model-next" })),
+            "hello",
+            Vec::new(),
+            None,
+        )
+        .expect("absent agentRoleId inherits");
+        assert_eq!(inherited["agentRoleId"], json!("role-old"));
+        assert_eq!(inherited["agentRoleRevision"], json!(1));
+        assert_eq!(
+            inherited["agentRoleSnapshot"],
+            json!({ "name": "Old Role" })
+        );
+
+        // Explicit agentRoleId: null clears the role, revision, snapshot, and inherited memory.
+        let mut base_with_mem = base.clone();
+        base_with_mem["memory"] = json!({ "providerId": "nowledge-mem", "memoryId": "mem-old" });
+        let cleared = bind_with_override(
+            base_with_mem.clone(),
+            Some(base_with_mem.clone()),
+            Some(&json!({ "agentRoleId": null })),
+            "hello",
+            Vec::new(),
+            None,
+        )
+        .expect("null agentRoleId clears role");
+        assert_eq!(cleared["agentRoleId"], Value::Null);
+        assert!(cleared.get("agentRoleRevision").is_none());
+        assert!(cleared.get("agentRoleSnapshot").is_none());
+        assert!(cleared.get("memory").is_none());
+
+        // Explicit agentRoleId: null with agentRoleRevision must fail closed.
+        let mut bad_clear = base.clone();
+        let clear_rev_err = apply_allowlisted_run_config_override(
+            &mut bad_clear,
+            &json!({ "agentRoleId": null, "agentRoleRevision": 1 }),
+            None,
+        )
+        .expect_err("null agentRoleId with revision must be rejected");
+        assert_eq!(clear_rev_err.kind, PortErrorKind::InvalidInput);
+        assert_eq!(bad_clear, base);
 
         // Same agentConfigId requires no lookup context.
         let same_cfg = bind_with_override(

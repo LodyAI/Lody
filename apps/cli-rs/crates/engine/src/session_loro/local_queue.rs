@@ -537,7 +537,11 @@ fn updated_config_for_save(existing: &Value, content: &LocalDraftSaveContent) ->
             if !ALLOWED_RUN_CONFIG_KEYS.contains(&key.as_str()) {
                 return Err(invalid());
             }
-            if value.is_null() {
+            if key == "agentRoleId" && value.is_null() {
+                cfg.insert(key.clone(), Value::Null);
+                cfg.remove("agentRoleRevision");
+                cfg.remove("agentRoleSnapshot");
+            } else if value.is_null() {
                 cfg.remove(key);
             } else {
                 cfg.insert(key.clone(), value.clone());

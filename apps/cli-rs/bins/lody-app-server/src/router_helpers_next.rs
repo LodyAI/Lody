@@ -981,7 +981,7 @@ pub(crate) fn validate_submit_extensions(input: &Submit, is_cloud: bool) -> Resu
     if let Some(cfg) = &input.run_config {
         cfg.validate()?;
         if cfg.agent_role_revision.is_some()
-            && (cfg.agent_role_id.is_none() || cfg.agent_role_revision == Some(0))
+            && (!matches!(&cfg.agent_role_id, Some(Some(_))) || cfg.agent_role_revision == Some(0))
         {
             return Err(Error::InvalidRequest);
         }

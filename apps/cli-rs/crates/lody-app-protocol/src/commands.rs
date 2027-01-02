@@ -84,6 +84,13 @@ pub struct MemoryBinding {
     pub memory_id: String,
 }
 
+fn deserialize_nullable_string<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?))
+}
+
 /// Strictly allowlisted per-turn execution configuration (`specs/rust-app-server-protocol.md` §8.2).
 ///
 /// Clients may never supply `agentRoleSnapshot`, raw executable paths, commands,
@@ -93,8 +100,13 @@ pub struct MemoryBinding {
 pub struct TurnRunConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_config_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_role_id: Option<String>,
+    /// Absent (`None`) inherits the session Role; explicit `null` (`Some(None)`) clears it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_nullable_string"
+    )]
+    pub agent_role_id: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_role_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -485,7 +497,7 @@ impl TurnRunConfig {
     pub fn validate(&self) -> Result<(), Error> {
         for opt in [
             self.agent_config_id.as_deref(),
-            self.agent_role_id.as_deref(),
+            self.agent_role_id.as_ref().and_then(Option::as_deref),
             self.mode_id.as_deref(),
             self.model_id.as_deref(),
         ]
@@ -799,7 +811,7 @@ mod tests {
     fn turn_run_config_allowlist_rejects_role_snapshot_and_exec_paths() {
         let valid = TurnRunConfig {
             agent_config_id: Some("cfg-1".into()),
-            agent_role_id: Some("role-1".into()),
+            agent_role_id: Some(Some("role-1".into())),
             agent_role_revision: Some(4),
             mode_id: Some("plan".into()),
             model_id: Some("m-fast".into()),
@@ -832,6 +844,31 @@ mod tests {
         let mut dup_mcp = valid;
         dup_mcp.mcp_server_ids = Some(alloc::vec!["mcp-a".into(), "mcp-a".into()]);
         assert_eq!(dup_mcp.validate(), Err(Error::InvalidRequest));
+
+        // Tri-state agentRoleId: absent inherits (None), null clears (Some(None)), string sets (Some(Some)).
+        let inherited: TurnRunConfig = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(inherited.agent_role_id, None);
+        assert!(
+            serde_json::to_value(&inherited)
+                .unwrap()
+                .get("agentRoleId")
+                .is_none()
+        );
+        let cleared: TurnRunConfig =
+            serde_json::from_value(json!({ "agentRoleId": null })).unwrap();
+        assert_eq!(cleared.agent_role_id, Some(None));
+        assert_eq!(cleared.validate(), Ok(()));
+        assert_eq!(
+            serde_json::to_value(&cleared).unwrap().get("agentRoleId"),
+            Some(&Value::Null)
+        );
+        let selected: TurnRunConfig =
+            serde_json::from_value(json!({ "agentRoleId": "role-2" })).unwrap();
+        assert_eq!(selected.agent_role_id, Some(Some("role-2".into())));
+        assert_eq!(
+            serde_json::to_value(&selected).unwrap()["agentRoleId"],
+            json!("role-2")
+        );
     }
 
     #[test]
