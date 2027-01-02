@@ -194,6 +194,7 @@ export class BotQuestionService {
       userId: this.deps.userId,
       prompt: lines.join('\n'),
       operationId: `botQuestionAnswer:${question.id}`,
+      author: { v: 1, kind: 'system' },
       enqueueSessionCheck: this.deps.enqueueSessionCheck,
     });
   }

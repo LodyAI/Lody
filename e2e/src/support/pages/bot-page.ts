@@ -45,6 +45,48 @@ export function botNavigationRow(page: Page, botId: string): Locator {
   return page.locator(`[data-bot-navigation-open="${botId}"]`);
 }
 
+/** Desktop Bot header identity row (replaces mobile-only BotSessionTopBar). */
+export function botHeaderIdentity(page: Page): Locator {
+  return page.locator('[data-bot-header-identity]');
+}
+
+/** Collapsed Bot identity & Needs You pill inside the desktop header. */
+export function botNeedsYouPill(page: Page): Locator {
+  return page.locator('[data-bot-needs-you-pill]');
+}
+
+/** Expanded standalone BotNeedsYouDeck container. */
+export function botNeedsYouDeck(page: Page): Locator {
+  return page.locator('[data-bot-needs-you-deck]');
+}
+
+/** Desktop header New chat button mounted in BotNeedsYouDeck headerRightSlot. */
+export function botHeaderNewChatButton(page: Page): Locator {
+  return page.locator('[data-bot-topbar-new-chat]');
+}
+
+/** Tucked composer eyebrow hosting an open inline bot_question. */
+export function botQuestionEyebrow(page: Page): Locator {
+  return page.locator('[data-bot-question-eyebrow]');
+}
+
+/** Tucked composer eyebrow hosting an attached Bot Inbox reply target. */
+export function botInboxReplyTarget(page: Page): Locator {
+  return page.locator('[data-bot-inbox-reply-target]');
+}
+
+/** Dual-view BotChatsHost sidebar wrapper (`bubbles` or `rows`). */
+export function botChatsHost(page: Page): Locator {
+  return page.locator('[data-bot-chats-host]');
+}
+
+/** Bot Kanban board container inside the Tasks side panel. */
+export function botKanbanBoard(page: Page, boardId?: string): Locator {
+  return boardId
+    ? page.locator(`[data-bot-kanban-board="${boardId}"]`)
+    : page.locator('[data-bot-kanban-board]').first();
+}
+
 export async function openBotRoute(desktop: DesktopApp, botId: string): Promise<void> {
   await desktop.navigate('/$workspaceName/bots/$botId', {
     workspaceName: 'local',
@@ -53,35 +95,43 @@ export async function openBotRoute(desktop: DesktopApp, botId: string): Promise<
   await expect(desktop.page).toHaveURL(botUrlPattern(botId), { timeout: 15_000 });
 }
 
+export async function expectBotHeaderName(page: Page, botName: string): Promise<void> {
+  await expect(botHeaderIdentity(page)).toContainText(botName, { timeout: 15_000 });
+}
+
+/** Opens BotNeedsYouDeck from its collapsed pill if not already expanded. */
+export async function openNeedsYouDeck(page: Page): Promise<Locator> {
+  const deck = botNeedsYouDeck(page);
+  if (!(await deck.isVisible().catch(() => false))) {
+    const pill = botNeedsYouPill(page);
+    await expect(pill).toBeVisible({ timeout: 20_000 });
+    await pill.click();
+  }
+  await expect(deck).toBeVisible({ timeout: 15_000 });
+  return deck;
+}
+
 export function globalInboxAlertTrigger(page: Page): Locator {
   return page.locator('[data-global-inbox-peek-open], [data-global-inbox-capsule="alert"]').first();
 }
 
-export async function openGlobalInboxDecisionDetail(
-  page: Page,
-  expectedText: string
-): Promise<Locator> {
-  const detail = page.locator('[data-global-inbox-panel="detail"]');
-  const list = page.locator('[data-global-inbox-panel="list"]');
-  const trigger = globalInboxAlertTrigger(page);
-  await expect(detail.or(list).or(trigger).first()).toBeVisible({ timeout: 20_000 });
-  if (
-    !(await detail.isVisible().catch(() => false)) &&
-    !(await list.isVisible().catch(() => false))
-  ) {
-    await trigger.click();
-    await expect(detail.or(list).first()).toBeVisible({ timeout: 10_000 });
+/** Expands the Bot's right-side panel (Tasks / Connectors / Memory) when collapsed. */
+export async function openBotSidePanel(page: Page): Promise<void> {
+  const tasksTab = page.getByRole('tab', { name: 'Tasks', exact: true });
+  if (!(await tasksTab.isVisible().catch(() => false))) {
+    const showBtn = page.getByRole('button', { name: 'Show sidebar', exact: true });
+    await expect(showBtn).toBeVisible({ timeout: 15_000 });
+    await showBtn.click();
   }
+  await expect(tasksTab).toBeVisible({ timeout: 15_000 });
+}
 
-  if (await list.isVisible().catch(() => false)) {
-    const row = list
-      .locator('[data-inbox-category="bot"]')
-      .filter({ hasText: expectedText })
-      .first();
-    await expect(row).toBeVisible({ timeout: 10_000 });
-    await row.locator('[data-inbox-item-open]').click();
+/** Expands the collapsed Done bucket on the Bot task board when present. */
+export async function expandBotTaskBoardDone(page: Page): Promise<void> {
+  const toggle = page.locator('[data-bot-task-board-bucket-toggle="accepted"]');
+  if (await toggle.isVisible().catch(() => false)) {
+    if ((await toggle.getAttribute('aria-expanded')) !== 'true') {
+      await toggle.click();
+    }
   }
-
-  await expect(detail).toBeVisible({ timeout: 10_000 });
-  return detail;
 }

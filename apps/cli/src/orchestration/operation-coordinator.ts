@@ -33,7 +33,6 @@ import type { Logger } from '@/utils/logger';
 import { TURN_BUDGETS } from '@/session/turn-budgets';
 
 import {
-  type BotCursorStorePort,
   getLodyOperationStorePath,
   LodyOperationStore,
   LodyOperationStoreError,
@@ -513,10 +512,6 @@ export class LodyOperationCoordinator {
       })
       .catch(() => undefined);
     return recovery;
-  }
-
-  getBotCursorStore(): BotCursorStorePort | undefined {
-    return this.started && this.store ? this.store : undefined;
   }
 
   readBotStoreDiagnostics(coordinatorSessionId: SessionId) {

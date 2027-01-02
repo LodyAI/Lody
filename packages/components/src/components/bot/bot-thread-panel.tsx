@@ -46,7 +46,6 @@ import type { SessionNavigationTarget } from '@/lib/session-navigation';
 import { useResolvedTheme } from '@/theme-provider';
 import type { ComposerInputElement } from '@/ui/mention/composer-input';
 import { BotConversationPreviewProvider, type BotConversationValue } from './bot-conversation';
-import { useBotReadBubbles } from './bot-read-bubbles';
 import { BotComposerReplyBanner } from './bot-reply-ui';
 import {
   collectThreadLinkedSessionIds,
@@ -71,8 +70,8 @@ import {
 const STATE_LABELS: Record<BotTaskBoardBucket, [key: string, fallback: string]> = {
   needsYou: ['bot.board.needsYou', 'Needs you'],
   working: ['bot.board.working', 'In progress'],
-  review: ['bot.board.review', 'To review'],
-  accepted: ['bot.board.accepted', 'Accepted'],
+  review: ['bot.board.done', 'Done'],
+  accepted: ['bot.board.done', 'Done'],
 };
 
 const styles = stylex.create({
@@ -406,7 +405,7 @@ export function BotThreadPanel({
       seen.add(id);
       list.push(id);
     };
-    if (rootAnchor) {
+    if (rootAnchor && rootAnchor.kind !== 'inbox_card') {
       if (rootAnchor.kind === 'bot_bubble') {
         const causalId =
           scannedRootCausalId ?? resolveAssistantCausalTurnId(rootAnchor.turnId, undefined);
@@ -495,7 +494,7 @@ export function BotThreadPanel({
   );
 
   const defaultRootReplyRef = useMemo<BotReplyRef | null>(() => {
-    if (!rootAnchor) return null;
+    if (!rootAnchor || rootAnchor.kind === 'inbox_card') return null;
     const rootMsg = threadMessages.find((msg) => msg.id === rootAnchor.turnId);
     let previewSource = previewHint ?? '';
     if (rootMsg) {
@@ -703,7 +702,6 @@ export function BotThreadPanel({
   const botProfile = useBotProfileForSession(coordinatorMeta, coordinatorSessionId);
   const botName = botProfile?.name ?? DEFAULT_BOT_NAME;
   const botAvatarUrl = botProfile?.avatarUrl ?? null;
-  const { readBubbleKeys, toggleBubbleRead } = useBotReadBubbles(coordinatorSessionId);
 
   const nestedConversationValue = useMemo<BotConversationValue>(
     () => ({
@@ -718,8 +716,6 @@ export function BotThreadPanel({
       supportedActionCommands,
       onExecuteBubbleAction,
       onDismissBubbleCard,
-      readBubbleKeys,
-      onToggleBubbleRead: toggleBubbleRead,
     }),
     [
       botAvatarUrl,
@@ -732,10 +728,8 @@ export function BotThreadPanel({
       onOpenTask,
       onSendReply,
       preferredMergeMethod,
-      readBubbleKeys,
       supportedActionCommands,
       tasks,
-      toggleBubbleRead,
     ]
   );
 

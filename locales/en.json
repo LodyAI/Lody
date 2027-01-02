@@ -11266,5 +11266,10 @@
   "bot.triggers.preflight.cwd": "Working directory",
   "bot.triggers.preflight.invalid": "Fix the preflight check before saving.",
   "bot.triggers.schedule.sweepPresetTitle": "Sweep / Heartbeat",
-  "bot.triggers.schedule.sweepPresetChip": "Sweep / Heartbeat (4h)"
+  "bot.triggers.schedule.sweepPresetChip": "Sweep / Heartbeat (4h)",
+  "inbox.bot.openExternal": "Open link",
+  "inbox.bot.webPreview": "Web Preview",
+  "inbox.bot.iosSimulator": "iOS Simulator",
+  "inbox.bot.openPreview": "Open Preview",
+  "inbox.bot.openSimulator": "Open Simulator"
 }

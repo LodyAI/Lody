@@ -28,8 +28,9 @@ export const MCP_HTTP_MEMORY_HEADER = 'x-lody-mcp-memory';
  * - `'owner_primary'`: interactive owner Primary Bot chat (all `lody_bot_*` tools, including `lody_bot_manage` and `lody_bot_request`)
  * - `'owner_specialist'`: interactive owner Specialist Bot chat (all `lody_bot_*` tools except `lody_bot_request`)
  * - `'member'`: teammate turn inside a shared Team Bot conversation (omits owner-only `lody_bot_trigger`, `lody_bot_connector`, `lody_bot_manage`, and `lody_bot_request`)
- * - `'trigger'`: lean headless trigger context (`lody_bot_send_message` + `lody_bot_work_item` only)
- * - `'channel'`: persistent external IM channel context (`lody_bot_send_message` + `lody_bot_work_item` + standard delegation/session tools)
+ * - `'trigger'`: lean headless trigger context (`lody_bot_send_message`, `lody_bot_stop`, `lody_bot_inbox`, `lody_bot_promise`)
+ * - `'channel'`: persistent external IM channel context (`lody_bot_send_message`, `lody_bot_stop`, `lody_bot_inbox`, `lody_bot_promise` + standard delegation/session tools)
+ * - `'bot_child'`: execution child session started by or handed over to a Bot (`lody_bot_inbox` only; writes act on the owning Bot's Inbox and echo to the parent Bot)
  * - `'collab_request'`: isolated read-only context for an owner-approved cross-member request (read-only lookup tools only; zero delegation/mutation tools)
  */
 export type BotToolsExposure =
@@ -39,6 +40,7 @@ export type BotToolsExposure =
   | 'member'
   | 'trigger'
   | 'channel'
+  | 'bot_child'
   | 'collab_request';
 
 export function encodeBotToolsHeaderValue(botTools?: BotToolsExposure): string | undefined {
@@ -53,6 +55,7 @@ export function decodeBotToolsHeaderValue(raw: string | null | undefined): BotTo
     case 'member':
     case 'trigger':
     case 'channel':
+    case 'bot_child':
     case 'collab_request':
       return raw;
     default:

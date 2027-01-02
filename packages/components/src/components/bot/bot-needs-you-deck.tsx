@@ -3,6 +3,8 @@ import {
   DEFAULT_BOT_NAME,
   isGenericInboxSettleAllowed,
   parsePermissionSubjectRef,
+  parseSecretSubjectRef,
+  resolveBotBoardFolderProjection,
   sortBotInboxCards,
   type BotId,
   type BotInboxAttachment,
@@ -17,7 +19,7 @@ import { Dialog } from '@lody/ui/dialog';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { AnimatePresence, motion, type Transition } from 'framer-motion';
-import { useAtomValue } from 'jotai';
+import { atom, useAtom, useAtomValue } from 'jotai';
 import {
   AlertCircle,
   CheckCircle2,
@@ -27,12 +29,15 @@ import {
   Clock,
   ExternalLink,
   FileText,
+  Folder,
   GitPullRequest,
   Info,
   KeyRound,
   MessageSquare,
+  Monitor,
   MoreHorizontal,
   RotateCcw,
+  Smartphone,
   Star,
   X,
 } from 'lucide-react';
@@ -44,6 +49,7 @@ import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { parseGitHubReferenceUrl } from '@/components/ai-gui/github-reference-link';
 import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
 import { useBotInboxCards } from '@/hooks/use-bot-inbox-cards';
+import { useWorkspaceBotBoards, useWorkspaceBotTickets } from '@/hooks/use-workspace-bots-catalog';
 import { useGitHubPrDetails } from '@/hooks/use-github-pr-details';
 import { sendBotInboxAction } from '@/lib/bot-inbox-client';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
@@ -335,6 +341,36 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
     fontVariantNumeric: 'tabular-nums',
   },
+  folderFilterBtn: {
+    appearance: 'none',
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 5,
+    marginLeft: 4,
+    paddingBlock: 3,
+    paddingInline: 8,
+    borderWidth: 0,
+    borderRadius: radius.small,
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': colors.hoverFill,
+    },
+    color: {
+      default: colors.secondaryLabel,
+      ':hover': colors.label,
+    },
+    fontFamily: 'inherit',
+    fontSize: 13,
+    lineHeight: '18px',
+    cursor: 'pointer',
+    maxWidth: 160,
+  },
+  folderFilterLabel: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
   headerRight: {
     display: 'inline-flex',
     alignItems: 'center',
@@ -542,28 +578,6 @@ const styles = stylex.create({
     fontWeight: 500,
     cursor: 'pointer',
   },
-  dl: {
-    margin: 0,
-    display: 'grid',
-    gridTemplateColumns: '84px minmax(0, 1fr)',
-    rowGap: 6,
-    columnGap: 12,
-    alignItems: 'center',
-    fontSize: text.captionSize,
-    lineHeight: text.captionLeading,
-  },
-  dlRow: {
-    display: 'contents',
-  },
-  dt: {
-    color: colors.secondaryLabel,
-  },
-  dd: {
-    margin: 0,
-    minWidth: 0,
-    color: colors.label,
-    overflowWrap: 'anywhere',
-  },
   subjectCard: {
     display: 'flex',
     flexDirection: 'column',
@@ -763,6 +777,39 @@ const styles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     gap: 8,
+  },
+  secretFieldWrap: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+    paddingBlock: 10,
+    paddingInline: 12,
+    borderRadius: 12,
+    backgroundColor: colors.wellBackground,
+  },
+  secretHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    fontSize: text.captionSize,
+    fontWeight: 600,
+    fontFamily: MONO_FONT,
+    color: colors.label,
+  },
+  secretInput: {
+    width: '100%',
+    boxSizing: 'border-box',
+    paddingBlock: 8,
+    paddingInline: 10,
+    borderRadius: radius.medium,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    backgroundColor: colors.background,
+    color: colors.label,
+    fontFamily: MONO_FONT,
+    fontSize: text.footnoteSize,
+    outline: 'none',
   },
   secretBox: {
     display: 'flex',
@@ -1018,6 +1065,7 @@ function DeckPrSubjectCard({
   machineId,
   onOpenPr,
   onFixConflicts,
+  onLivePrStatusChange,
 }: {
   item: BotInboxCardDoc;
   prUrl: string;
@@ -1028,6 +1076,7 @@ function DeckPrSubjectCard({
     pr: Pick<SessionPullRequestView, 'repoFullName' | 'number' | 'url'>
   ) => boolean | void;
   onFixConflicts?: (prUrl: string, title?: string) => void;
+  onLivePrStatusChange?: (cardId: string, state: 'open' | 'merged' | 'closed' | 'draft') => void;
 }) {
   const { t } = useTranslation();
   const prMeta = useMemo(() => parsePrRepoAndNumber(prUrl), [prUrl]);
@@ -1048,7 +1097,23 @@ function DeckPrSubjectCard({
 
   const livePr = details.data?.pullRequest ?? null;
   const checkRuns = details.data?.checkRuns;
-  const hasConflict = livePr?.mergeable === false || livePr?.mergeableState === 'dirty';
+  const livePrLifecycle: 'open' | 'merged' | 'closed' | 'draft' | null = livePr
+    ? livePr.merged
+      ? 'merged'
+      : livePr.state === 'closed'
+        ? 'closed'
+        : livePr.draft
+          ? 'draft'
+          : 'open'
+    : null;
+  useEffect(() => {
+    if (livePrLifecycle) {
+      onLivePrStatusChange?.(item.id, livePrLifecycle);
+    }
+  }, [item.id, livePrLifecycle, onLivePrStatusChange]);
+  const hasConflict =
+    livePrLifecycle === 'open' &&
+    (livePr?.mergeable === false || livePr?.mergeableState === 'dirty');
   const passedChecks = checkRuns
     ? checkRuns.runs.filter(
         (r) =>
@@ -1098,13 +1163,15 @@ function DeckPrSubjectCard({
           {livePr?.baseRef || item.subject?.base ? (
             <span>{`→ ${livePr?.baseRef || item.subject!.base}`}</span>
           ) : null}
-          {!hasConflict && item.subject?.actions?.includes('approve_pr') ? (
-            <span {...stylex.props(styles.effortBadge)}>
-              {t('inbox.bot.approvePr', 'Approve PR')}
+          {livePrLifecycle === 'merged' ? (
+            <span {...stylex.props(styles.ciOk)}>
+              <CheckCircle2 size={12} aria-hidden="true" />
+              <span>{t('inbox.bot.prMerged', 'Merged')}</span>
             </span>
-          ) : null}
-          {!hasConflict && item.subject?.actions?.includes('merge') ? (
-            <span {...stylex.props(styles.effortBadge)}>{t('inbox.bot.mergePr', 'Merge PR')}</span>
+          ) : livePrLifecycle === 'closed' ? (
+            <span {...stylex.props(styles.effortBadge)}>{t('inbox.bot.prClosed', 'Closed')}</span>
+          ) : livePrLifecycle === 'draft' ? (
+            <span {...stylex.props(styles.effortBadge)}>{t('inbox.bot.prDraft', 'Draft')}</span>
           ) : null}
           {!livePr && item.subject?.lineCount !== undefined ? (
             <span>
@@ -1178,6 +1245,32 @@ function DeckPrSubjectCard({
   );
 }
 
+export type BotNeedsYouDeckBucket = DeckBucket;
+
+export function resolveBotInboxCardBucket(
+  card: Pick<BotInboxCardDoc, 'status' | 'automaticallyHeld'>
+): BotNeedsYouDeckBucket {
+  if (card.status === 'active') return 'active';
+  if (card.status === 'snoozed') return card.automaticallyHeld ? 'held' : 'snoozed';
+  return 'resolved';
+}
+
+export type BotNeedsYouDeckSelection = {
+  readonly botId: BotId;
+  readonly bucket: DeckBucket;
+  readonly cardId: string;
+};
+
+/** Shared deck selection so sidebar Needs-you rows can focus any card in the floating deck. */
+export const botNeedsYouDeckSelectionAtom = atom<BotNeedsYouDeckSelection | null>(null);
+
+export interface BotDeckPreviewTarget {
+  readonly sessionId: SessionId;
+  readonly previewKind: 'web' | 'ios_simulator';
+  readonly url?: string;
+  readonly label?: string;
+}
+
 /**
  * DevinBot `BotTopHeaderAndInbox` + morphing single-card `NeedsYouDeck`:
  * - Top-center 52px live Bot avatar (`data-bot-header-identity="true"`)
@@ -1206,10 +1299,12 @@ export function BotNeedsYouDeck({
   onScrimWheel,
   onFixConflicts,
   onOpenPr,
+  onOpenPreview,
   onOpenSession,
   onReplyInChat,
   onOpenAttachment,
   resolvableAttachmentRefs,
+  resolvedAttachmentUrls,
 }: {
   botId: BotId;
   botSessionId?: SessionId;
@@ -1232,10 +1327,12 @@ export function BotNeedsYouDeck({
     ownerSessionId: SessionId | null,
     pr: Pick<SessionPullRequestView, 'repoFullName' | 'number' | 'url'>
   ) => boolean | void;
+  onOpenPreview?: (target: BotDeckPreviewTarget) => boolean | void;
   onOpenSession?: (sessionId: SessionId) => void;
   onReplyInChat: (card: BotInboxCardDoc) => void;
   onOpenAttachment?: (attachment: BotInboxAttachment) => boolean;
   resolvableAttachmentRefs?: ReadonlySet<string>;
+  resolvedAttachmentUrls?: ReadonlyMap<string, string>;
 }) {
   const { t } = useTranslation();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
@@ -1243,14 +1340,37 @@ export function BotNeedsYouDeck({
   const { cards } = useBotInboxCards({ enabled: true });
   const sendBotCollabAction = useSendBotCollabAction();
 
-  const [selection, setSelection] = useState<{ bucket: DeckBucket; cardId: string } | null>(null);
+  const [globalSelection, setGlobalSelection] = useAtom(botNeedsYouDeckSelectionAtom);
+  const selection =
+    globalSelection && globalSelection.botId === botId
+      ? { bucket: globalSelection.bucket, cardId: globalSelection.cardId }
+      : null;
+  const setSelection = useCallback(
+    (next: { bucket: DeckBucket; cardId: string } | null) => {
+      setGlobalSelection(next ? { botId, bucket: next.bucket, cardId: next.cardId } : null);
+    },
+    [botId, setGlobalSelection]
+  );
   const [holdPeeking, setHoldPeeking] = useState(false);
   const [decisionSelection, setDecisionSelection] = useState<Record<string, string>>({});
   const [mergeMethodByCard, setMergeMethodByCard] = useState<Record<string, GitHubMergeMethod>>({});
+  const [livePrStateByCard, setLivePrStateByCard] = useState<
+    Record<string, 'open' | 'merged' | 'closed' | 'draft'>
+  >({});
+  const handleLivePrStatusChange = useCallback(
+    (cardId: string, state: 'open' | 'merged' | 'closed' | 'draft') => {
+      setLivePrStateByCard((prev) =>
+        prev[cardId] === state ? prev : { ...prev, [cardId]: state }
+      );
+    },
+    []
+  );
+  const [secretInputByCard, setSecretInputByCard] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [retryFn, setRetryFn] = useState<(() => void) | null>(null);
   const [docPreviewOpen, setDocPreviewOpen] = useState(false);
+  const [selectedFolderKey, setSelectedFolderKey] = useState<string | null>(null);
   const primaryRef = useRef<HTMLButtonElement | null>(null);
 
   const buckets = useMemo(() => {
@@ -1273,11 +1393,72 @@ export function BotNeedsYouDeck({
   }, [botId, cards]);
 
   const activeBucket: DeckBucket = selection?.bucket ?? 'active';
-  const bucketItems = buckets[activeBucket];
+  const rawBucketItems = buckets[activeBucket];
+  const isSelectionOpen = Boolean(
+    selection && rawBucketItems.some((c) => c.id === selection.cardId)
+  );
+  const boards = useWorkspaceBotBoards(isSelectionOpen ? botId : null);
+  const tickets = useWorkspaceBotTickets(isSelectionOpen ? botId : null);
+  const boardProjection = useMemo(
+    () => resolveBotBoardFolderProjection(boards, tickets),
+    [boards, tickets]
+  );
+  const folderOptions = useMemo(() => {
+    if (boardProjection.folders.length === 0) return [];
+    const NO_FOLDER_KEY = '__no_folder__';
+    const byKey = new Map<string, BotInboxCardDoc[]>();
+    let hasMatchedFolder = false;
+    for (const card of rawBucketItems) {
+      const folderId =
+        (card.sourceSessionId
+          ? boardProjection.folderIdBySessionId.get(card.sourceSessionId)
+          : undefined) ?? NO_FOLDER_KEY;
+      if (folderId !== NO_FOLDER_KEY) hasMatchedFolder = true;
+      const list = byKey.get(folderId);
+      if (list) list.push(card);
+      else byKey.set(folderId, [card]);
+    }
+    if (!hasMatchedFolder) return [];
+    const opts: Array<{
+      readonly key: string;
+      readonly label: string;
+      readonly icon?: string;
+      readonly items: BotInboxCardDoc[];
+    }> = [];
+    for (const folder of boardProjection.folders) {
+      const items = byKey.get(folder.id);
+      if (!items?.length) continue;
+      opts.push({
+        key: folder.id,
+        label: folder.label,
+        ...(folder.icon ? { icon: folder.icon } : {}),
+        items,
+      });
+    }
+    const unfiled = byKey.get(NO_FOLDER_KEY);
+    if (unfiled?.length) {
+      opts.push({
+        key: NO_FOLDER_KEY,
+        label: t('bot.sidebar.noFolder', 'No folder'),
+        items: unfiled,
+      });
+    }
+    return opts;
+  }, [boardProjection, rawBucketItems, t]);
+  const activeFolderOption = selectedFolderKey
+    ? (folderOptions.find((f) => f.key === selectedFolderKey) ?? null)
+    : null;
+  const bucketItems = activeFolderOption ? activeFolderOption.items : rawBucketItems;
   const currentIndex = selection ? bucketItems.findIndex((c) => c.id === selection.cardId) : -1;
   const item = currentIndex >= 0 ? bucketItems[currentIndex] : undefined;
   const isExpanded = Boolean(item);
   const deferredCount = buckets.held.length + buckets.snoozed.length;
+
+  useEffect(() => {
+    if (selectedFolderKey && !activeFolderOption) {
+      setSelectedFolderKey(null);
+    }
+  }, [activeFolderOption, selectedFolderKey]);
 
   useEffect(() => {
     onExpandedChange?.(isExpanded, holdPeeking);
@@ -1289,7 +1470,7 @@ export function BotNeedsYouDeck({
     setError(null);
     setRetryFn(null);
     setDocPreviewOpen(false);
-  }, []);
+  }, [setSelection]);
 
   useEffect(() => {
     if (!selection || currentIndex >= 0) return;
@@ -1300,7 +1481,7 @@ export function BotNeedsYouDeck({
       setSelection(null);
       setHoldPeeking(false);
     }
-  }, [buckets, currentIndex, selection]);
+  }, [buckets, currentIndex, selection, setSelection]);
 
   useEffect(() => {
     if (!isExpanded) return;
@@ -1376,7 +1557,9 @@ export function BotNeedsYouDeck({
     if (!result.ok) {
       setError(result.error || t('inbox.bot.actionFailed', 'Could not update this card'));
       setRetryFn(() => () => void runAction(card, action));
+      return false;
     }
+    return true;
   };
 
   const runCollab = async (card: BotInboxCardDoc, optionId: string) => {
@@ -1435,7 +1618,9 @@ export function BotNeedsYouDeck({
         }>;
       };
       const pending = listed.pending?.find(
-        (entry) => entry.interactionId === permissionRef.interactionId
+        (entry) =>
+          entry.interactionId === permissionRef.interactionId ||
+          entry.toolCall?.permissionRequest?.requestId === permissionRef.interactionId
       );
       const request = pending?.toolCall?.permissionRequest;
       if (!pending?.interactionId || !pending.turnId || !request?.requestId) {
@@ -1488,8 +1673,11 @@ export function BotNeedsYouDeck({
   const isDeferred = activeBucket === 'held' || activeBucket === 'snoozed';
   const isResolvedBucket = activeBucket === 'resolved';
   const genericSettleAllowed = item ? isGenericInboxSettleAllowed(item) : false;
-  const isPrGate = item?.kind === 'pr_gate';
-  const canDeferOrDismiss = genericSettleAllowed || isPrGate;
+  const isPrCard = Boolean(
+    item && (item.kind === 'pr_gate' || (item.subject?.kind === 'pr' && item.subject.url))
+  );
+  const livePrLifecycle = item ? livePrStateByCard[item.id] : undefined;
+  const canDeferOrDismiss = genericSettleAllowed || isPrCard;
   const activeMergeMethod: GitHubMergeMethod = item
     ? (mergeMethodByCard[item.id] ?? item.subject?.mergeMethod ?? 'squash')
     : 'squash';
@@ -1500,6 +1688,8 @@ export function BotNeedsYouDeck({
         ? t('inbox.bot.mergeRebase', 'Rebase and merge')
         : t('inbox.bot.mergeSquash', 'Squash and merge');
   const permissionRef = item ? parsePermissionSubjectRef(item.subjectRef) : null;
+  const secretRef = item ? parseSecretSubjectRef(item.subjectRef) : null;
+  const secretInputValue = item ? (secretInputByCard[item.id] ?? '') : '';
   const collabRequestId = item?.subjectRef?.startsWith('collab_request:')
     ? item.subjectRef.slice('collab_request:'.length)
     : null;
@@ -1691,6 +1881,58 @@ export function BotNeedsYouDeck({
                   <span {...stylex.props(styles.bucketCount)}>
                     {`${currentIndex + 1}/${bucketItems.length}`}
                   </span>
+                  {folderOptions.length > 0 ? (
+                    <Menu.Root>
+                      <Menu.Trigger
+                        render={
+                          <button
+                            type="button"
+                            data-bot-deck-folder-filter=""
+                            {...stylex.props(styles.folderFilterBtn)}
+                          />
+                        }
+                      >
+                        {activeFolderOption?.icon &&
+                        /[^\x20-\x7E]/.test(activeFolderOption.icon) ? (
+                          <span aria-hidden="true">{activeFolderOption.icon}</span>
+                        ) : (
+                          <Folder size={13} aria-hidden="true" />
+                        )}
+                        <span {...stylex.props(styles.folderFilterLabel)}>
+                          {activeFolderOption
+                            ? activeFolderOption.label
+                            : t('inbox.bot.allFolders', 'All folders')}
+                        </span>
+                        <ChevronDown size={12} aria-hidden="true" />
+                      </Menu.Trigger>
+                      <Menu.Content align="start">
+                        <Menu.Item
+                          onClick={() => {
+                            setSelectedFolderKey(null);
+                            if (rawBucketItems[0]) {
+                              setSelection({ bucket: activeBucket, cardId: rawBucketItems[0].id });
+                            }
+                          }}
+                        >
+                          {`${t('inbox.bot.allFolders', 'All folders')} (${rawBucketItems.length})`}
+                        </Menu.Item>
+                        <Menu.Separator />
+                        {folderOptions.map((opt) => (
+                          <Menu.Item
+                            key={opt.key}
+                            onClick={() => {
+                              setSelectedFolderKey(opt.key);
+                              if (opt.items[0]) {
+                                setSelection({ bucket: activeBucket, cardId: opt.items[0].id });
+                              }
+                            }}
+                          >
+                            {`${opt.icon && /[^\x20-\x7E]/.test(opt.icon) ? `${opt.icon} ` : ''}${opt.label} (${opt.items.length})`}
+                          </Menu.Item>
+                        ))}
+                      </Menu.Content>
+                    </Menu.Root>
+                  ) : null}
                 </div>
 
                 <div {...stylex.props(styles.headerRight)}>
@@ -1883,6 +2125,13 @@ export function BotNeedsYouDeck({
                     </h2>
                     <div {...stylex.props(styles.metaLine)}>
                       <KindMeta kind={item.kind} />
+                      {item.tickets?.length
+                        ? item.tickets.map((ticket) => (
+                            <span key={ticket} {...stylex.props(styles.effortBadge)}>
+                              {ticket}
+                            </span>
+                          ))
+                        : null}
                       <span>
                         {formatRelative(
                           item.engagedAt || item.updatedAt || item.createdAt,
@@ -1910,38 +2159,15 @@ export function BotNeedsYouDeck({
                     </div>
                   ) : null}
 
-                  {item.tickets?.length || item.connections?.length || item.attachments?.length ? (
-                    <dl {...stylex.props(styles.dl)}>
-                      {item.tickets?.length ? (
-                        <div {...stylex.props(styles.dlRow)}>
-                          <dt {...stylex.props(styles.dt)}>{t('inbox.bot.tickets', 'Tickets')}</dt>
-                          <dd {...stylex.props(styles.dd)}>{item.tickets.join(', ')}</dd>
-                        </div>
-                      ) : null}
-                      {item.attachments?.length ? (
-                        <div {...stylex.props(styles.dlRow)}>
-                          <dt {...stylex.props(styles.dt)}>
-                            {t('inbox.bot.attachments', 'Attachments')}
-                          </dt>
-                          <dd {...stylex.props(styles.dd)}>
-                            <BotAttachmentList
-                              attachments={item.attachments}
-                              sessionId={item.sourceSessionId as SessionId}
-                              onOpenAttachment={onOpenAttachment}
-                              resolvableRefs={resolvableAttachmentRefs}
-                            />
-                          </dd>
-                        </div>
-                      ) : null}
-                      {item.connections?.length ? (
-                        <div {...stylex.props(styles.dlRow)}>
-                          <dt {...stylex.props(styles.dt)}>
-                            {t('inbox.bot.connections', 'Connections')}
-                          </dt>
-                          <dd {...stylex.props(styles.dd)}>{item.connections.join(', ')}</dd>
-                        </div>
-                      ) : null}
-                    </dl>
+                  {item.attachments?.length ? (
+                    <BotAttachmentList
+                      attachments={item.attachments}
+                      sessionId={item.sourceSessionId as SessionId}
+                      showPreviews
+                      resolvedMediaUrls={resolvedAttachmentUrls}
+                      onOpenAttachment={onOpenAttachment}
+                      resolvableRefs={resolvableAttachmentRefs}
+                    />
                   ) : null}
 
                   {prUrl ? (
@@ -1950,6 +2176,7 @@ export function BotNeedsYouDeck({
                       prUrl={prUrl}
                       workspaceId={workspaceId}
                       machineId={machineId}
+                      onLivePrStatusChange={handleLivePrStatusChange}
                       onOpenPr={
                         onOpenPr
                           ? (ownerId, pr) => {
@@ -1969,6 +2196,63 @@ export function BotNeedsYouDeck({
                       }
                     />
                   ) : null}
+
+                  {(() => {
+                    if (!onOpenPreview) return null;
+                    const targetSessionId =
+                      item.subject?.kind === 'preview'
+                        ? item.subject.targetSessionId
+                        : prUrl
+                          ? item.subject?.previewSessionId
+                          : undefined;
+                    if (!targetSessionId) return null;
+                    const previewKind = item.subject?.previewKind ?? 'web';
+                    const previewUrl =
+                      item.subject?.kind === 'preview' ? item.subject.url : undefined;
+                    const isSim = previewKind === 'ios_simulator';
+                    return (
+                      <button
+                        type="button"
+                        data-bot-deck-preview-card=""
+                        onClick={() => {
+                          const opened = onOpenPreview({
+                            sessionId: targetSessionId as SessionId,
+                            previewKind,
+                            ...(previewUrl ? { url: previewUrl } : {}),
+                            ...(item.subject?.deviceLabel
+                              ? { label: item.subject.deviceLabel }
+                              : {}),
+                          });
+                          if (opened !== false) closeDeck();
+                        }}
+                        {...stylex.props(styles.subjectCard)}
+                      >
+                        <span {...stylex.props(styles.docOpenRow)}>
+                          <span {...stylex.props(styles.subjectCardTitle)}>
+                            {isSim ? (
+                              <Smartphone size={13} aria-hidden="true" />
+                            ) : (
+                              <Monitor size={13} aria-hidden="true" />
+                            )}{' '}
+                            {item.subject?.deviceLabel ||
+                              (isSim
+                                ? t('inbox.bot.iosSimulator', 'iOS Simulator')
+                                : t('inbox.bot.webPreview', 'Web Preview'))}
+                          </span>
+                          <span {...stylex.props(styles.docOpenBadge)}>
+                            {isSim
+                              ? t('inbox.bot.openSimulator', 'Open Simulator')
+                              : t('inbox.bot.openPreview', 'Open Preview')}
+                          </span>
+                        </span>
+                        {previewUrl ? (
+                          <span {...stylex.props(styles.subjectCardMeta)}>
+                            <span {...stylex.props(styles.monoText)}>{previewUrl}</span>
+                          </span>
+                        ) : null}
+                      </button>
+                    );
+                  })()}
 
                   {docSubject ? (
                     <button
@@ -2023,15 +2307,41 @@ export function BotNeedsYouDeck({
                   ) : null}
 
                   {item.kind === 'secret' ? (
-                    <div {...stylex.props(styles.secretBox)}>
-                      <KeyRound size={15} aria-hidden="true" />
-                      <span>
-                        {t(
-                          'inbox.bot.secretDomain',
-                          'Credentials are managed in the native connector dialog.'
-                        )}
-                      </span>
-                    </div>
+                    secretRef && activeBucket === 'active' ? (
+                      <div {...stylex.props(styles.secretFieldWrap)} data-bot-secret-form="">
+                        <div {...stylex.props(styles.secretHeader)}>
+                          <KeyRound size={14} aria-hidden="true" />
+                          <span>{secretRef.variable}</span>
+                        </div>
+                        <input
+                          type="password"
+                          autoComplete="off"
+                          spellCheck={false}
+                          disabled={busy}
+                          value={secretInputValue}
+                          onChange={(event) => {
+                            const val = event.target.value;
+                            setSecretInputByCard((prev) => ({ ...prev, [item.id]: val }));
+                          }}
+                          placeholder={t('inbox.bot.secretPlaceholder', 'Paste value…')}
+                          aria-label={secretRef.variable}
+                          data-bot-secret-input=""
+                          {...stylex.props(styles.secretInput)}
+                        />
+                      </div>
+                    ) : (
+                      <div {...stylex.props(styles.secretBox)}>
+                        <KeyRound size={15} aria-hidden="true" />
+                        <span>
+                          {secretRef
+                            ? `${secretRef.variable} · ${t('inbox.bot.secretStoredHint', 'Stored locally on the host machine.')}`
+                            : t(
+                                'inbox.bot.secretDomain',
+                                'Credentials are managed in the native connector dialog.'
+                              )}
+                        </span>
+                      </div>
+                    )
                   ) : null}
 
                   {item.kind === 'decision' && activeBucket === 'active' ? (
@@ -2212,6 +2522,53 @@ export function BotNeedsYouDeck({
                   </div>
                 ) : null}
 
+                {activeBucket === 'active' && item.kind === 'secret' && secretRef ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setSecretInputByCard((prev) => {
+                          const next = { ...prev };
+                          delete next[item.id];
+                          return next;
+                        });
+                        void runAction(item, {
+                          kind: 'decline_secret',
+                          cardId: item.id,
+                        });
+                      }}
+                      {...stylex.props(styles.secondaryPill)}
+                    >
+                      {t('inbox.bot.decline', 'Decline')}
+                    </button>
+                    <button
+                      ref={primaryRef}
+                      type="button"
+                      disabled={busy || !secretInputValue}
+                      onClick={() => {
+                        const valueToSubmit = secretInputValue;
+                        void runAction(item, {
+                          kind: 'submit_secret',
+                          cardId: item.id,
+                          secretValue: valueToSubmit,
+                        }).then((ok) => {
+                          if (ok) {
+                            setSecretInputByCard((prev) => {
+                              const next = { ...prev };
+                              delete next[item.id];
+                              return next;
+                            });
+                          }
+                        });
+                      }}
+                      {...stylex.props(styles.primaryPill)}
+                    >
+                      {t('inbox.bot.saveSecret', 'Save secret')}
+                    </button>
+                  </>
+                ) : null}
+
                 {activeBucket === 'active' && permissionRef ? (
                   <>
                     <button
@@ -2249,36 +2606,63 @@ export function BotNeedsYouDeck({
                 ) : null}
 
                 {activeBucket === 'active' && item.kind === 'approval' && !permissionRef ? (
-                  <button
-                    ref={primaryRef}
-                    type="button"
-                    disabled={busy}
-                    onClick={() => {
-                      const opt = item.options?.[0];
-                      if (collabRequestId) {
-                        void runCollab(item, opt?.id ?? 'approve');
-                        return;
-                      }
-                      const label =
-                        item.subject?.approvalLabel ||
-                        opt?.label ||
-                        t('inbox.bot.approve', 'Approve');
-                      void runAction(item, {
-                        kind: 'resolve',
-                        cardId: item.id,
-                        ...(opt?.id ? { optionId: opt.id } : {}),
-                        note: label,
-                      });
-                    }}
-                    {...stylex.props(styles.primaryPill)}
-                  >
-                    {item.subject?.approvalLabel ||
-                      item.options?.[0]?.label ||
-                      t('inbox.bot.approve', 'Approve')}
-                  </button>
+                  collabRequestId && item.options && item.options.length > 1 ? (
+                    <>
+                      {[...item.options]
+                        .sort(
+                          (a, b) => Number(Boolean(a.recommended)) - Number(Boolean(b.recommended))
+                        )
+                        .map((opt, idx, arr) => {
+                          const isPrimary = Boolean(opt.recommended) || idx === arr.length - 1;
+                          return (
+                            <button
+                              key={opt.id}
+                              ref={isPrimary ? primaryRef : undefined}
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void runCollab(item, opt.id)}
+                              {...stylex.props(
+                                isPrimary ? styles.primaryPill : styles.secondaryPill
+                              )}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                    </>
+                  ) : (
+                    <button
+                      ref={primaryRef}
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        const opt = item.options?.[0];
+                        if (collabRequestId) {
+                          void runCollab(item, opt?.id ?? 'approve');
+                          return;
+                        }
+                        const label =
+                          item.subject?.approvalLabel ||
+                          opt?.label ||
+                          t('inbox.bot.approve', 'Approve');
+                        void runAction(item, {
+                          kind: 'resolve',
+                          cardId: item.id,
+                          ...(opt?.id ? { optionId: opt.id } : {}),
+                          note: label,
+                        });
+                      }}
+                      {...stylex.props(styles.primaryPill)}
+                    >
+                      {item.subject?.approvalLabel ||
+                        item.options?.[0]?.label ||
+                        t('inbox.bot.approve', 'Approve')}
+                    </button>
+                  )
                 ) : null}
 
                 {activeBucket === 'active' &&
+                !isPrCard &&
                 (item.kind === 'freeform' ||
                   item.kind === 'review_ready' ||
                   item.kind === 'handoff' ||
@@ -2325,20 +2709,28 @@ export function BotNeedsYouDeck({
                   )
                 ) : null}
 
-                {activeBucket === 'active' && item.kind === 'fyi' && genericSettleAllowed ? (
+                {activeBucket === 'active' &&
+                item.kind === 'fyi' &&
+                (genericSettleAllowed || Boolean(collabRequestId)) ? (
                   <button
                     ref={primaryRef}
                     type="button"
                     disabled={busy}
-                    onClick={() => void runAction(item, { kind: 'dismiss', cardId: item.id })}
+                    onClick={() => {
+                      if (collabRequestId) {
+                        void runCollab(item, item.options?.[0]?.id ?? 'acknowledge');
+                        return;
+                      }
+                      void runAction(item, { kind: 'dismiss', cardId: item.id });
+                    }}
                     {...stylex.props(styles.primaryPill)}
                   >
-                    {t('inbox.bot.gotIt', 'Got it')}
+                    {item.options?.[0]?.label || t('inbox.bot.gotIt', 'Got it')}
                   </button>
                 ) : null}
 
-                {activeBucket === 'active' && isPrGate && prUrl ? (
-                  <div {...stylex.props(styles.primarySplitPill)}>
+                {activeBucket === 'active' && isPrCard && prUrl ? (
+                  livePrLifecycle === 'merged' ? (
                     <button
                       ref={primaryRef}
                       type="button"
@@ -2350,39 +2742,73 @@ export function BotNeedsYouDeck({
                           mergeMethod: activeMergeMethod,
                         })
                       }
-                      {...stylex.props(styles.primarySplitMain)}
+                      {...stylex.props(styles.primaryPill)}
                     >
-                      {busy
-                        ? t('inbox.bot.mergingPr', 'Merging…')
-                        : mergeMethodLabel(activeMergeMethod)}
+                      {t('inbox.bot.markMergedDone', 'Mark resolved (merged)')}
                     </button>
-                    <Menu.Root>
-                      <Menu.Trigger
-                        render={
-                          <button
-                            type="button"
-                            disabled={busy}
-                            aria-label={t('inbox.bot.chooseMergeMethod', 'Choose merge method')}
-                            {...stylex.props(styles.primarySplitCaret)}
-                          />
+                  ) : livePrLifecycle === 'closed' ? (
+                    <button
+                      ref={primaryRef}
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        void runAction(item, {
+                          kind: 'dismiss',
+                          cardId: item.id,
+                          reason: 'Pull request is closed on GitHub.',
+                        })
+                      }
+                      {...stylex.props(styles.primaryPill)}
+                    >
+                      {t('inbox.bot.dismiss', 'Dismiss')}
+                    </button>
+                  ) : (
+                    <div {...stylex.props(styles.primarySplitPill)}>
+                      <button
+                        ref={primaryRef}
+                        type="button"
+                        disabled={busy || livePrLifecycle === 'draft'}
+                        onClick={() =>
+                          void runAction(item, {
+                            kind: 'approve_merge',
+                            cardId: item.id,
+                            mergeMethod: activeMergeMethod,
+                          })
                         }
+                        {...stylex.props(styles.primarySplitMain)}
                       >
-                        <ChevronDown size={13} aria-hidden="true" />
-                      </Menu.Trigger>
-                      <Menu.Content align="end">
-                        {(['squash', 'merge', 'rebase'] as const).map((method) => (
-                          <Menu.Item
-                            key={method}
-                            onClick={() =>
-                              setMergeMethodByCard((prev) => ({ ...prev, [item.id]: method }))
-                            }
-                          >
-                            {mergeMethodLabel(method)}
-                          </Menu.Item>
-                        ))}
-                      </Menu.Content>
-                    </Menu.Root>
-                  </div>
+                        {busy
+                          ? t('inbox.bot.mergingPr', 'Merging…')
+                          : mergeMethodLabel(activeMergeMethod)}
+                      </button>
+                      <Menu.Root>
+                        <Menu.Trigger
+                          render={
+                            <button
+                              type="button"
+                              disabled={busy || livePrLifecycle === 'draft'}
+                              aria-label={t('inbox.bot.chooseMergeMethod', 'Choose merge method')}
+                              {...stylex.props(styles.primarySplitCaret)}
+                            />
+                          }
+                        >
+                          <ChevronDown size={13} aria-hidden="true" />
+                        </Menu.Trigger>
+                        <Menu.Content align="end">
+                          {(['squash', 'merge', 'rebase'] as const).map((method) => (
+                            <Menu.Item
+                              key={method}
+                              onClick={() =>
+                                setMergeMethodByCard((prev) => ({ ...prev, [item.id]: method }))
+                              }
+                            >
+                              {mergeMethodLabel(method)}
+                            </Menu.Item>
+                          ))}
+                        </Menu.Content>
+                      </Menu.Root>
+                    </div>
+                  )
                 ) : null}
 
                 {(isDeferred || isResolvedBucket) && prUrl ? (

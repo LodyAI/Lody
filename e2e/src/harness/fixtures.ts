@@ -5,6 +5,7 @@ import { ElectronHarness, type ElectronLaunchOptions } from '../support/electron
 import type { ScenarioArtifacts } from '../support/world-utils.js';
 import { DesktopApp } from './desktop-app.js';
 import { resolvePlaywrightDesktopTarget, type DesktopTargetCleanup } from './desktop-target.js';
+import { InteractionPerfRecorder } from './interaction-perf.js';
 import { ScriptedAcpServer, type ScriptedAcpServerOptions } from './scripted-acp-server.js';
 
 const STABLE_ID_TAG = /^@LODY-[A-Z0-9-]+-\d{3}$/u;
@@ -51,6 +52,7 @@ type E2eFixtures = {
   desktop: DesktopApp;
   harness: ElectronHarness;
   artifacts: ScenarioArtifacts;
+  perf: InteractionPerfRecorder;
   startAcp: (options?: ScriptedAcpServerOptions) => Promise<ScriptedAcpServer>;
 };
 
@@ -292,6 +294,12 @@ export const test = base.extend<E2eFixtures, E2eWorkerFixtures>({
     const desktop =
       warmPool.harness === harness && warmPool.desktop ? warmPool.desktop : new DesktopApp(harness);
     await use(desktop);
+  },
+
+  perf: async ({ artifacts, desktop }, use) => {
+    const recorder = new InteractionPerfRecorder(artifacts.stableId, () => desktop.page);
+    await use(recorder);
+    recorder.writeReport(artifacts.scenarioDir);
   },
 });
 

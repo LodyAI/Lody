@@ -673,7 +673,7 @@ export class BotCollabRequestService {
       return this.refuse(
         request,
         primaryMeta && cliType && agentType
-          ? '[BOT_AGENT_UNSUPPORTED] Bots only run on Lody Agent. Start a new chat or update this Bot to Lody Agent.'
+          ? '[BOT_AGENT_UNSUPPORTED] This agent cannot run Bot conversations. Choose an ACP agent.'
           : 'Bot runtime configuration unavailable on this machine',
         'runtime_unavailable'
       );
@@ -1451,6 +1451,7 @@ export class BotCollabRequestService {
         ...(req.status === 'completed' && req.replyFile ? { attachments: [req.replyFile] } : {}),
         operationId,
         userTurnId: wakeUserTurnId,
+        author: { v: 1, kind: 'system' },
         now: this.now(),
         isAborted: () => this.disposed,
         onEnqueued: () => this.rememberWokenResult(req.id),

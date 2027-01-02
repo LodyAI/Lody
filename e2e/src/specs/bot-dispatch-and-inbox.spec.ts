@@ -1,170 +1,217 @@
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { expect, test } from '../harness/fixtures.js';
-import type { AcpPromptAction } from '../harness/scripted-acp-server.js';
+import { BotLlmSimulator } from '../harness/bot-llm-simulator.js';
 import {
+  botInboxReplyTarget,
   botNavigationRow,
+  botNeedsYouDeck,
+  botNeedsYouPill,
+  botQuestionEyebrow,
   enableBotMode,
-  globalInboxAlertTrigger,
+  expectBotHeaderName,
   openBotRoute,
-  openGlobalInboxDecisionDetail,
+  openNeedsYouDeck,
 } from '../support/pages/bot-page.js';
 
 const THOUGHT_SECRET = 'INTERNAL_THOUGHT_SECRET_002';
-const FIRST_BUBBLE_TEXT = 'Release checklist is ready for your call.';
+const PROGRESS_BUBBLE_TEXT = 'Inspecting release checklist...';
+const FINAL_BUBBLE_TEXT = 'Release checklist is ready for your call.';
 const FIRST_CARD_TITLE = 'Approve canary rollout?';
-const SECOND_BUBBLE_TEXT = 'Canary rollout confirmed.';
 const SECOND_CARD_TITLE = 'Draft release notes now?';
-const THREAD_REPLY_TEXT = 'Thread reply acknowledged.';
-const CHILD_TASK_TITLE = 'Child audit task';
-const WORK_ITEM_ID = 'wi-bot-002';
-const WORK_ITEM_TITLE = 'Release verification';
+const SNOOZE_GUARD_REPLY_PREFIX = 'Respected human snooze guard:';
+const QUESTION_ANSWER_ACK = 'Recorded rollout preferences.';
 
 test(
-  'dispatch Bot reply bubbles, decision cards, child sessions, and resolve or dismiss items in the Global Inbox Island',
+  'orchestrate Bot Inbox cards in BotNeedsYouDeck, message replaces and turnState, tucked inline questions, file refs, snooze guard enforcement, and reload persistence',
   {
     tag: ['@lody', '@essence', '@P1', '@runtime-simulator', '@isolated', '@LODY-BOT-002'],
   },
-  async ({ desktop, startAcp }) => {
-    let agentRef: { id: string; machineId: string } | null = null;
-    let handledDispatch = false;
-    let handledDecision = false;
-    let handledThreadReply = false;
-    let childSessionId: string | null = null;
+  async ({ desktop, harness, perf, startAcp }) => {
+    const attachmentFile = join(harness.getIsolatedRoot(), 'canary-plan.md');
+    writeFileSync(attachmentFile, '# Canary Rollout\n\nTarget: 5% traffic.\n', 'utf8');
 
-    const acp = await startAcp({
-      capabilities: { systemPrompt: true, httpMcp: true, connectMcp: true },
-      onPrompt: (ctx): AcpPromptAction => {
-        if (ctx.currentRequest.includes('[BOT-CHILD-1]')) {
-          return { type: 'reply', text: 'Synthetic child audit finished.' };
-        }
-        if (ctx.currentRequest.includes('[BOT-DISPATCH-1]') && !handledDispatch) {
-          handledDispatch = true;
-          if (!agentRef) throw new Error('Seeded agent reference not initialized');
-          return {
-            type: 'call-mcp',
-            thought: THOUGHT_SECRET,
-            emitToolCall: true,
-            calls: [
-              {
-                name: 'lody_bot_set_status',
-                arguments: { status: 'Checking release plan' },
-              },
-              {
-                name: 'lody_session_create',
-                arguments: {
-                  operationId: 'op-bot-002-child-1',
-                  title: CHILD_TASK_TITLE,
-                  prompt: '[BOT-CHILD-1] Run synthetic audit.',
-                  machineId: agentRef.machineId,
-                  agentConfigId: agentRef.id,
-                  workContext: { kind: 'chat' },
-                  mcpServerIds: [],
-                },
-              },
-              {
-                name: 'lody_bot_work_item',
-                arguments: {
-                  workItemId: WORK_ITEM_ID,
-                  title: WORK_ITEM_TITLE,
-                  stage: 'review',
-                  summary: 'Ready for review.',
-                },
-              },
-              {
-                name: 'lody_bot_send_message',
-                arguments: {
-                  markdown: FIRST_BUBBLE_TEXT,
-                  card: {
-                    kind: 'decision',
-                    title: FIRST_CARD_TITLE,
-                    summary: 'Two rollout options available.',
-                    actions: [
-                      {
-                        id: 'opt-canary',
-                        label: 'Start canary',
-                        description: 'Roll out to 5% first.',
-                        tone: 'primary',
-                        intent: {
-                          kind: 'bot_prompt',
-                          prompt: '[BOT-DECISION-CHOSEN] Proceed with canary.',
-                          mode: 'send',
-                        },
-                      },
-                      {
-                        id: 'opt-hold',
-                        label: 'Hold release',
-                        description: 'Wait for manual sign-off.',
-                        tone: 'default',
-                        intent: {
-                          kind: 'bot_prompt',
-                          prompt: '[BOT-DECISION-HOLD] Hold release.',
-                          mode: 'send',
-                        },
-                      },
-                    ],
+    let firstCardId: string | null = null;
+    let snoozeMutationObservedError = false;
+    let handledInitial = false;
+    let handledSnoozeProbe = false;
+    let handledQuestionAnswer = false;
+
+    const simulator = new BotLlmSimulator({
+      handlers: [
+        // Turn 1: Realistic multi-step ReAct flow with real ID chaining across 6 MCP steps.
+        (ctx) => {
+          if (!ctx.currentRequest.includes('[BOT-INBOX-1]') || handledInitial) return null;
+          if (ctx.stepIndex === 0) {
+            return { op: 'thought', text: THOUGHT_SECRET };
+          }
+          if (ctx.stepIndex === 1) {
+            return {
+              op: 'tool_call',
+              name: 'lody_bot_set_status',
+              arguments: { status: 'Checking release plan' },
+            };
+          }
+          if (ctx.stepIndex === 2) {
+            return {
+              op: 'tool_call',
+              name: 'lody_bot_send_message',
+              arguments: { markdown: PROGRESS_BUBBLE_TEXT },
+            };
+          }
+          if (ctx.stepIndex === 3) {
+            return {
+              op: 'tool_call',
+              name: 'lody_bot_inbox',
+              arguments: {
+                action: 'create',
+                kind: 'decision',
+                title: FIRST_CARD_TITLE,
+                summary: 'Two rollout options available.',
+                priority: 15,
+                isBlocking: true,
+                attachments: [
+                  {
+                    kind: 'link',
+                    label: 'Rollout runbook',
+                    ref: 'https://example.com/runbook/canary',
                   },
-                },
-              },
-            ],
-          };
-        }
-        if (ctx.currentRequest.includes('[BOT-DECISION-CHOSEN]') && !handledDecision) {
-          handledDecision = true;
-          return {
-            type: 'call-mcp',
-            emitToolCall: true,
-            calls: [
-              {
-                name: 'lody_bot_send_message',
-                arguments: {
-                  markdown: SECOND_BUBBLE_TEXT,
-                  card: {
-                    kind: 'decision',
-                    title: SECOND_CARD_TITLE,
-                    summary: 'Optional follow-up after canary approval.',
-                    actions: [
-                      {
-                        id: 'opt-notes',
-                        label: 'Draft notes',
-                        description: 'Summarize merged commits.',
-                        tone: 'primary',
-                        intent: {
-                          kind: 'bot_prompt',
-                          prompt: '[BOT-NOTES] Draft release notes.',
-                          mode: 'send',
-                        },
-                      },
-                    ],
+                ],
+                options: [
+                  {
+                    id: 'opt-canary',
+                    label: 'Start canary',
+                    description: 'Roll out to 5% first.',
+                    recommended: true,
                   },
-                },
+                  {
+                    id: 'opt-hold',
+                    label: 'Hold release',
+                    description: 'Wait for manual sign-off.',
+                  },
+                ],
               },
-            ],
-          };
-        }
-        if (ctx.currentRequest.includes('[BOT-THREAD-REPLY-1]') && !handledThreadReply) {
-          handledThreadReply = true;
-          return {
-            type: 'call-mcp',
-            emitToolCall: true,
-            calls: [
-              {
-                name: 'lody_bot_send_message',
-                arguments: {
-                  markdown: `${THREAD_REPLY_TEXT} [${CHILD_TASK_TITLE}](lody://session/${childSessionId})`,
-                },
+            };
+          }
+          if (ctx.stepIndex === 4) {
+            firstCardId = ctx.session.knownIds.lastCardId ?? null;
+            return {
+              op: 'tool_call',
+              name: 'lody_bot_question',
+              arguments: {
+                action: 'ask',
+                body: 'Confirm target parameters before staging.',
+                questions: [
+                  {
+                    id: 'region',
+                    header: 'Region',
+                    question: 'Which region goes first?',
+                    options: ['US-West', 'EU-Central'],
+                  },
+                  {
+                    id: 'channels',
+                    header: 'Notify',
+                    question: 'Optional notification channels?',
+                    allowMultiple: true,
+                    optional: true,
+                    options: ['Release channel', 'Oncall pager'],
+                  },
+                ],
               },
-            ],
-          };
-        }
-        return { type: 'reply', text: 'Ack.' };
-      },
+            };
+          }
+          if (ctx.stepIndex === 5) {
+            const progressMsgId = ctx.session.knownIds.lastMessageId;
+            return {
+              op: 'tool_call',
+              name: 'lody_bot_send_message',
+              arguments: {
+                markdown: `${FINAL_BUBBLE_TEXT}\n\nSee <ref_file path="canary-plan.md" lines="1-3" label="canary-plan.md" />.`,
+                ...(progressMsgId ? { replaces: [progressMsgId] } : {}),
+                ...(firstCardId ? { inboxItems: [firstCardId] } : {}),
+                blockOnUser: true,
+                userActionRequired: 'Approve canary rollout',
+              },
+            };
+          }
+          handledInitial = true;
+          return { op: 'finish', stopReason: 'end_turn' };
+        },
+
+        // Turn 2: Non-ideal guard test — attempt to close a human-snoozed card, observe REAL MCP isError
+        // ('agent cannot close a human-snoozed inbox card'), adapt rationally, and create a second card.
+        (ctx) => {
+          if (!ctx.currentRequest.includes('[BOT-SNOOZE-GUARD]') || handledSnoozeProbe) return null;
+          if (ctx.stepIndex === 0 && firstCardId) {
+            return {
+              op: 'tool_call',
+              name: 'lody_bot_inbox',
+              arguments: {
+                action: 'close',
+                itemId: firstCardId,
+                reason: 'Unauthorized close of human-snoozed card',
+              },
+            };
+          }
+          if (ctx.stepIndex === 1) {
+            const updateCall = ctx.toolResults[0];
+            const parsed = updateCall?.parsedJson as { ok?: unknown } | null | undefined;
+            snoozeMutationObservedError = Boolean(updateCall?.isError || parsed?.ok === false);
+            return {
+              op: 'tool_call',
+              name: 'lody_bot_inbox',
+              arguments: {
+                action: 'create',
+                kind: 'decision',
+                title: SECOND_CARD_TITLE,
+                summary: 'Reply in chat to customize release notes.',
+                options: [
+                  { id: 'opt-notes', label: 'Draft notes', recommended: true },
+                  { id: 'opt-skip', label: 'Skip notes' },
+                ],
+              },
+            };
+          }
+          if (ctx.stepIndex === 2) {
+            const errMsg = ctx.toolResults[0]?.text ?? 'no-error';
+            return {
+              op: 'tool_call',
+              name: 'lody_bot_send_message',
+              arguments: {
+                markdown: `${SNOOZE_GUARD_REPLY_PREFIX} ${errMsg}`,
+              },
+            };
+          }
+          handledSnoozeProbe = true;
+          return { op: 'finish', stopReason: 'end_turn' };
+        },
+
+        // Turn 3: Wake after user answers the inline bot_question.
+        (ctx) => {
+          if (!ctx.promptText.includes('US-West') && !ctx.promptText.includes('bot_question')) {
+            return null;
+          }
+          if (handledQuestionAnswer) return null;
+          if (ctx.stepIndex === 0) {
+            return {
+              op: 'tool_call',
+              name: 'lody_bot_send_message',
+              arguments: { markdown: QUESTION_ANSWER_ACK },
+            };
+          }
+          handledQuestionAnswer = true;
+          return { op: 'finish', stopReason: 'end_turn' };
+        },
+      ],
     });
 
+    const acp = await startAcp(simulator.toServerOptions());
+
     const seededAgent = await desktop.seedAgent({
-      name: 'Bot MCP Scripted Agent',
+      name: 'Bot Inbox Simulator Agent',
       server: acp,
       select: false,
     });
-    agentRef = { id: seededAgent.id, machineId: seededAgent.machineId };
     await desktop.waitForAgentConfig(seededAgent.id);
     await enableBotMode(desktop);
 
@@ -174,33 +221,26 @@ test(
       agentConfigId: seededAgent.id,
     });
     await openBotRoute(desktop, bot.id);
-    await expect(desktop.page.getByTestId('bot-session-top-bar')).toContainText('Atlas Bot', {
-      timeout: 15_000,
-    });
+    await expectBotHeaderName(desktop.page, 'Atlas Bot');
 
     const sidebarRow = botNavigationRow(desktop.page, bot.id);
     const preview = sidebarRow.locator('[data-bot-message-preview]');
     await expect(preview).toHaveText('No messages yet');
-    await expect(sidebarRow.locator('time')).toHaveCount(0);
 
-    await desktop.sendPrompt('[BOT-DISPATCH-1] Prepare the canary release checklist.');
+    await desktop.sendPrompt('[BOT-INBOX-1] Prepare the canary release checklist.');
 
     const dispatchStart = await acp.waitForEvent(
       (event) =>
         event.event === 'prompt-start' &&
         event.purpose === 'turn' &&
-        Boolean(event.currentRequest?.includes('[BOT-DISPATCH-1]')),
+        Boolean(event.currentRequest?.includes('[BOT-INBOX-1]')),
       30_000,
-      'Bot dispatch prompt-start'
+      'Bot inbox multi-step prompt-start'
     );
     const botAcpSessionId = dispatchStart.sessionId;
     expect(botAcpSessionId).toBeTruthy();
 
-    const sessionNew = acp.events.find(
-      (event) => event.event === 'session-new' && event.sessionId === botAcpSessionId
-    );
-    expect(sessionNew?.systemPrompt).toBeDefined();
-
+    // Verify new post-rewrite MCP tool catalog (and that deleted lody_bot_work_item is gone).
     const mcpConnected = acp.events.find(
       (event) => event.event === 'mcp-connected' && event.sessionId === botAcpSessionId
     );
@@ -209,180 +249,180 @@ test(
       expect.arrayContaining([
         'lody_bot_send_message',
         'lody_bot_set_status',
-        'lody_bot_work_item',
-        'lody_bot_request',
+        'lody_bot_inbox',
+        'lody_bot_question',
+        'lody_bot_board',
+        'lody_bot_ticket',
         'lody_session_create',
       ])
     );
+    expect(lodyTools).not.toContain('lody_bot_work_item');
 
-    for (const toolName of [
-      'lody_bot_set_status',
-      'lody_session_create',
-      'lody_bot_work_item',
-      'lody_bot_send_message',
-    ]) {
-      const callEvent = await acp.waitForEvent(
-        (event) =>
-          event.event === 'mcp-call' &&
-          event.sessionId === botAcpSessionId &&
-          event.name === toolName,
-        30_000,
-        `MCP call ${toolName}`
-      );
-      expect((callEvent.result as { isError?: boolean } | undefined)?.isError).not.toBe(true);
-    }
-
-    const firstBubble = desktop.page
+    // Verify `replaces` superseded the progress bubble and internal thoughts/tool names never leak.
+    const finalBubble = desktop.page
       .locator('[data-coordinator-reply-bubble]')
-      .filter({ hasText: FIRST_BUBBLE_TEXT })
+      .filter({ hasText: FINAL_BUBBLE_TEXT })
       .first();
-    await expect(firstBubble).toBeVisible({ timeout: 20_000 });
-    await expect(preview).toHaveText(FIRST_BUBBLE_TEXT);
-    await expect(sidebarRow.locator('time')).toBeVisible();
-    const firstCard = desktop.page
-      .locator('[data-coordinator-proactive-card]')
-      .filter({ hasText: 'Start canary' })
-      .first();
-    await expect(firstCard).toBeVisible({ timeout: 15_000 });
-    const holdButton = firstCard.getByRole('button', { name: 'Hold release', exact: true });
-    await expect(holdButton).toBeVisible();
-    await expect(firstCard).toContainText('Roll out to 5% first.');
-    const cardBoxBeforeHover = await firstCard.boundingBox();
-    expect(cardBoxBeforeHover).not.toBeNull();
-    await holdButton.hover();
-    await expect(desktop.page.getByText('Wait for manual sign-off.', { exact: true })).toBeVisible({
-      timeout: 5_000,
-    });
-    await expect(firstCard).toContainText('Roll out to 5% first.');
-    const cardBoxOnHover = await firstCard.boundingBox();
-    expect(cardBoxOnHover?.height).toBe(cardBoxBeforeHover?.height);
-    expect(cardBoxOnHover?.y).toBe(cardBoxBeforeHover?.y);
+    await expect(finalBubble).toBeVisible({ timeout: 25_000 });
+    await expect(desktop.page.getByText(PROGRESS_BUBBLE_TEXT)).toHaveCount(0);
     await expect(desktop.page.getByText(THOUGHT_SECRET)).toHaveCount(0);
-    await expect(desktop.page.getByText('lody_bot_send_message')).toHaveCount(0);
-    await expect(
-      desktop.page.getByRole('button', { name: 'Scroll to latest message', exact: true })
-    ).toHaveCount(0);
+    await expect(desktop.page.getByText('lody_bot_inbox')).toHaveCount(0);
 
-    const firstDetail = await openGlobalInboxDecisionDetail(desktop.page, FIRST_BUBBLE_TEXT);
-    await firstDetail.locator('[data-coordinator-action-id="opt-canary"]').click();
-    await acp.waitForEvent(
-      (event) =>
-        event.event === 'prompt-start' &&
-        event.purpose === 'turn' &&
-        Boolean(event.currentRequest?.includes('[BOT-DECISION-CHOSEN]')),
-      30_000,
-      'resolved decision prompt-start'
+    // Inline proactive card must NOT duplicate a first-class inbox card in the stream.
+    await expect(desktop.page.locator('[data-coordinator-proactive-card]')).toHaveCount(0);
+
+    // Verify blocked turnState reflected in sidebar 10-dot orbit ring and file-ref chip rendered.
+    await expect(sidebarRow.locator('[data-bot-orbit-state="blocked"]')).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(finalBubble.locator('[data-bot-ref-file]')).toBeVisible({ timeout: 10_000 });
+
+    // Verify tucked inline bot_question eyebrow mounted and can be minimized/expanded.
+    const qEyebrow = botQuestionEyebrow(desktop.page);
+    await expect(qEyebrow).toBeVisible({ timeout: 15_000 });
+    await expect(qEyebrow).toContainText('Which region goes first?');
+    await qEyebrow.getByRole('button', { name: 'Minimize question', exact: true }).click();
+    const minimizedQ = desktop.page.locator('[data-bot-question-minimized]');
+    await expect(minimizedQ).toBeVisible({ timeout: 10_000 });
+
+    // Open BotNeedsYouDeck from pill and verify attachment link + decision options.
+    await expect(botNeedsYouPill(desktop.page)).toContainText('1 needs you', { timeout: 15_000 });
+    const deck = await perf.measure(
+      {
+        id: 'bot.deck.open-from-pill',
+        namespace: 'bot-inbox-deck',
+        action: 'Click BotNeedsYouDeck identity/needs-you pill',
+        observableResponse: 'Expanded deck dialog mounts with active card and attachments',
+      },
+      async ({ markImmediate }) => {
+        const opened = await openNeedsYouDeck(desktop.page);
+        markImmediate();
+        await expect(opened).toContainText(FIRST_CARD_TITLE, { timeout: 10_000 });
+        await expect(opened.locator('[data-bot-attachment-list]')).toContainText('Rollout runbook');
+        return opened;
+      }
+    );
+
+    // Snooze the card for 1 hour via Card options menu.
+    await perf.measure(
+      {
+        id: 'bot.deck.snooze-card',
+        namespace: 'bot-inbox-deck',
+        action: 'Select Snooze for 1 hour in BotNeedsYouDeck options',
+        observableResponse: 'Card moves to snoozed bucket and pill updates to 1 snoozed',
+      },
+      async () => {
+        await deck.getByRole('button', { name: 'Card options', exact: true }).click();
+        await desktop.page.getByRole('menuitem', { name: /^(?:1h|Snooze for 1 hour)$/u }).click();
+        await expect(botNeedsYouDeck(desktop.page)).toBeHidden({ timeout: 15_000 });
+        await expect(botNeedsYouPill(desktop.page)).toContainText('1 snoozed', { timeout: 15_000 });
+      }
+    );
+
+    // Reload persistence: navigate away and reload to verify open bot_question and snoozed :bi card survive.
+    await desktop.navigate('/$workspaceName/chat', { workspaceName: 'local' });
+    await openBotRoute(desktop, bot.id);
+    await expectBotHeaderName(desktop.page, 'Atlas Bot');
+    await expect(botNeedsYouPill(desktop.page)).toContainText('1 snoozed', { timeout: 15_000 });
+    await expect(botQuestionEyebrow(desktop.page)).toBeVisible({ timeout: 15_000 });
+
+    // Non-ideal guard check: prompt Bot to attempt mutating the human-snoozed card.
+    await desktop.sendPrompt(
+      '[BOT-SNOOZE-GUARD] Try updating the snoozed card and propose release notes.'
     );
     await expect(
       desktop.page
         .locator('[data-coordinator-reply-bubble]')
-        .filter({ hasText: SECOND_BUBBLE_TEXT })
+        .filter({ hasText: SNOOZE_GUARD_REPLY_PREFIX })
         .first()
-    ).toBeVisible({ timeout: 20_000 });
-    await expect(
-      desktop.page.getByRole('button', { name: 'Scroll to latest message', exact: true })
-    ).toHaveCount(0);
+    ).toBeVisible({ timeout: 25_000 });
+    expect(snoozeMutationObservedError).toBe(true);
+    expect(simulator.observedErrors.some((e) => e.toolName === 'lody_bot_inbox')).toBe(true);
 
-    await expect(preview).toHaveText(SECOND_BUBBLE_TEXT);
-    const secondDetail = await openGlobalInboxDecisionDetail(desktop.page, SECOND_BUBBLE_TEXT);
-    await secondDetail.locator('[data-coordinator-card-dismiss]').click();
-    await expect(desktop.page.locator('[data-global-inbox-panel="detail"]')).toBeHidden({
-      timeout: 10_000,
-    });
-    await expect(globalInboxAlertTrigger(desktop.page)).toHaveCount(0, { timeout: 10_000 });
-    const inboxList = desktop.page.locator('[data-global-inbox-panel="list"]');
-    if (await inboxList.isVisible().catch(() => false)) {
-      await expect(inboxList.locator('[data-inbox-empty]')).toBeVisible({ timeout: 5_000 });
-      await inboxList.getByRole('button', { name: 'Close', exact: true }).click();
-      await expect(inboxList).toBeHidden({ timeout: 10_000 });
-    }
+    // Answer the 2-step inline bot_question in the tucked composer eyebrow.
+    await perf.measure(
+      {
+        id: 'bot.question.submit-eyebrow',
+        namespace: 'bot-inline-question',
+        action: 'Answer multi-step inline bot_question in tucked composer eyebrow',
+        observableResponse:
+          'Eyebrow dismisses immediately and coordinator acknowledges answered preferences',
+        acp,
+      },
+      async ({ markImmediate }) => {
+        const eyebrow = botQuestionEyebrow(desktop.page);
+        await expect(eyebrow).toBeVisible({ timeout: 10_000 });
+        await eyebrow.getByRole('button', { name: /US-West/u }).click();
+        await expect(eyebrow).toContainText('Optional notification channels?', { timeout: 10_000 });
+        await eyebrow.getByRole('button', { name: 'Submit', exact: true }).click();
+        await expect(eyebrow).toBeHidden({ timeout: 10_000 });
+        markImmediate();
 
-    const conversation = desktop.page.locator('[data-conversation-scroll-engine]').first();
-    await conversation.hover();
-    await desktop.page.mouse.wheel(0, -1000);
-    const firstBubbleText = firstBubble.getByText(FIRST_BUBBLE_TEXT);
-    await expect(firstBubbleText).toBeInViewport({ ratio: 1, timeout: 10_000 });
-    const userMessage = conversation
-      .locator('[data-bot-user-message]')
-      .filter({ hasText: 'Prepare the canary release checklist.' });
-    const userCopy = userMessage.getByRole('button', { name: 'Copy message', exact: true });
-    await userMessage.locator('[data-user-message-bubble]').hover();
-    await expect(userCopy).toHaveCSS('opacity', '1');
-    await userCopy.hover();
-    await expect(userCopy).toHaveCSS('opacity', '1');
-    await firstBubbleText.hover();
-    await expect(userCopy).toHaveCSS('opacity', '0');
-    const firstReplyButton = firstBubble.locator('[data-coordinator-bubble-reply]');
-    await expect(firstReplyButton).toBeInViewport({ ratio: 1, timeout: 5_000 });
-    await firstReplyButton.click();
-    const replyBanner = desktop.page.locator('[data-coordinator-reply-banner]');
-    await expect(replyBanner).toBeVisible({ timeout: 10_000 });
-    await replyBanner.locator('button').first().click();
-
-    childSessionId = await desktop.page
-      .locator('[data-bot-task-board-session-id]')
-      .filter({ hasText: CHILD_TASK_TITLE })
-      .first()
-      .getAttribute('data-bot-task-board-session-id');
-    expect(childSessionId).toBeTruthy();
-
-    const threadComposer = desktop.page.locator('[data-coordinator-thread-composer]');
-    await expect(threadComposer).toBeVisible({ timeout: 10_000 });
-    await threadComposer
-      .getByTestId('composer-input')
-      .fill('[BOT-THREAD-REPLY-1] Please double-check the rollback script.');
-    const threadSend = threadComposer.getByRole('button', { name: 'Send', exact: true });
-    await expect(threadSend).toBeEnabled({ timeout: 10_000 });
-    await threadSend.click();
-    await acp.waitForEvent(
-      (event) =>
-        event.event === 'prompt-start' &&
-        event.purpose === 'turn' &&
-        Boolean(event.currentRequest?.includes('[BOT-THREAD-REPLY-1]')),
-      30_000,
-      'thread reply prompt-start'
+        await expect(
+          desktop.page
+            .locator('[data-coordinator-reply-bubble]')
+            .filter({ hasText: QUESTION_ANSWER_ACK })
+            .first()
+        ).toBeVisible({ timeout: 25_000 });
+      }
     );
-    await expect(desktop.page.getByText(THREAD_REPLY_TEXT).first()).toBeVisible({
-      timeout: 20_000,
-    });
 
-    // A conversation linked from the thread opens beside the Bot.
-    const childTab = desktop.page.getByRole('tab', { name: CHILD_TASK_TITLE, exact: true });
-    await desktop.page
-      .locator('[data-conversation-scroll-engine]')
-      .last()
-      .locator(`[data-session-link="${childSessionId}"]`)
-      .click();
-    await expect(childTab).toHaveAttribute('aria-selected', 'true', { timeout: 10_000 });
+    // Reply in chat from BotNeedsYouDeck for the second decision card -> resolves automatically on send.
+    await expect(botNeedsYouPill(desktop.page)).toContainText('1 needs you', { timeout: 15_000 });
+    const secondDeck = await openNeedsYouDeck(desktop.page);
+    await expect(secondDeck).toContainText(SECOND_CARD_TITLE, { timeout: 10_000 });
 
-    await desktop.page.getByRole('tab', { name: 'Tasks', exact: true }).click();
-    const reviewBucket = desktop.page.locator('[data-bot-task-board-bucket="review"]');
-    const workItemCard = reviewBucket.locator(`[data-project-task-card="${WORK_ITEM_ID}"]`);
-    await expect(workItemCard).toBeVisible({ timeout: 15_000 });
-    await expect(workItemCard).toContainText(WORK_ITEM_TITLE);
-    await workItemCard.getByRole('button', { name: 'Done', exact: true }).click();
-    await expect(workItemCard).toHaveCount(0, { timeout: 10_000 });
+    await perf.measure(
+      {
+        id: 'bot.deck.reply-in-chat-settle',
+        namespace: 'bot-inbox-deck',
+        action: 'Select Other (reply in chat below) and submit composer reply',
+        observableResponse:
+          'Deck closes immediately, inbox reply eyebrow mounts, message sends and card resolves',
+        acp,
+      },
+      async ({ markImmediate }) => {
+        await secondDeck
+          .getByRole('button', { name: 'Other (reply in chat below)', exact: true })
+          .click();
+        const replyTarget = botInboxReplyTarget(desktop.page);
+        await expect(replyTarget).toContainText(SECOND_CARD_TITLE, { timeout: 5_000 });
+        markImmediate();
+        await expect(botNeedsYouDeck(desktop.page)).toBeHidden({ timeout: 5_000 });
 
-    const childCard = reviewBucket
-      .locator('[data-project-task-card]')
-      .filter({ hasText: CHILD_TASK_TITLE })
-      .first();
-    await expect(childCard).toBeVisible({ timeout: 30_000 });
+        await desktop.sendPrompt('Include only breaking changes in the release notes.');
+        await expect(replyTarget).toBeHidden({ timeout: 10_000 });
+        await expect(botNeedsYouPill(desktop.page)).toContainText('1 snoozed', { timeout: 15_000 });
+      }
+    );
 
-    // The child opens beside the Bot and is still there after visiting another page.
-    await childCard.getByText(CHILD_TASK_TITLE).first().click();
-    await expect(childTab).toHaveAttribute('aria-selected', 'true', { timeout: 10_000 });
-    await desktop.navigate('/$workspaceName/chat', { workspaceName: 'local' });
-    await expect(childTab).toHaveCount(0);
-    await openBotRoute(desktop, bot.id);
-    await expect(childTab).toHaveAttribute('aria-selected', 'true', { timeout: 10_000 });
-    await desktop.page.getByRole('tab', { name: 'Tasks', exact: true }).click();
-    await childCard.getByText(CHILD_TASK_TITLE).first().click();
-    await expect(childTab).toHaveCount(1);
-    await expect(childTab).toHaveAttribute('aria-selected', 'true');
-    await desktop.page.getByRole('tab', { name: 'Tasks', exact: true }).click();
-    await childCard.getByRole('button', { name: 'Accept', exact: true }).click();
-    await expect(childCard).toHaveCount(0, { timeout: 15_000 });
+    // Bring back the snoozed card (unsnooze empties the Snoozed bucket -> deck closes and active pill shows "1 needs you"),
+    // then open the active deck and settle it via Confirm choice.
+    const snoozedDeck = await openNeedsYouDeck(desktop.page);
+    await expect(snoozedDeck).toContainText(FIRST_CARD_TITLE, { timeout: 10_000 });
+    await snoozedDeck.getByRole('button', { name: 'Return to queue', exact: true }).click();
+    await expect(botNeedsYouDeck(desktop.page)).toBeHidden({ timeout: 15_000 });
+    await expect(botNeedsYouPill(desktop.page)).toContainText('1 needs you', { timeout: 15_000 });
+    const restoredDeck = await openNeedsYouDeck(desktop.page);
+    await expect(
+      restoredDeck.getByRole('button', { name: 'Confirm choice', exact: true })
+    ).toBeVisible({ timeout: 15_000 });
+    await perf.measure(
+      {
+        id: 'bot.deck.settle-card',
+        namespace: 'bot-inbox-deck',
+        action: 'Confirm choice on active decision card in BotNeedsYouDeck',
+        observableResponse: 'Card settles in :bi Flock and deck collapses with zero active items',
+        acp,
+      },
+      async () => {
+        await restoredDeck.getByRole('button', { name: 'Confirm choice', exact: true }).click();
+        await expect(botNeedsYouDeck(desktop.page)).toBeHidden({ timeout: 15_000 });
+        await expect(botNeedsYouPill(desktop.page)).not.toContainText('need you', {
+          timeout: 15_000,
+        });
+      }
+    );
 
     await desktop.deleteAgentConfig(seededAgent.id);
   }

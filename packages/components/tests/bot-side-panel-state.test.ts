@@ -37,6 +37,17 @@ function createPanels() {
 }
 
 describe('Bot side panel', () => {
+  it('starts collapsed by default and opens on demand when a session or thread is opened', () => {
+    const { read, update } = createPanels();
+    expect(read('fresh')).toMatchObject({ open: false, sessionIds: [], threads: [] });
+    update('fresh', (state) => openBotPanelSession(state, id('one')));
+    expect(read('fresh')).toMatchObject({
+      open: true,
+      sessionIds: ['one'],
+      activeTabId: getPanelSessionTabId(id('one')),
+    });
+  });
+
   it('focuses the tab a conversation already has instead of opening a second one', () => {
     const { read, update } = createPanels();
     update('a', (state) => openBotPanelSession(state, id('one')));

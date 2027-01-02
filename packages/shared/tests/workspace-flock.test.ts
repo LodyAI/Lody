@@ -220,9 +220,9 @@ it('keeps manual secrets outside shared writes and strips old credentials on rea
   ).toThrow('URLs must not contain credentials');
 });
 
-class FakeGenericFlock<TKey extends readonly string[] = readonly string[]>
-  implements BotFlockWritable<TKey>
-{
+class FakeGenericFlock<
+  TKey extends readonly string[] = readonly string[],
+> implements BotFlockWritable<TKey> {
   readonly rows = new Map<string, { key: TKey; value: unknown }>();
   readonly scanOptions: Array<{ prefix?: readonly unknown[] } | undefined> = [];
   commits = 0;
@@ -561,7 +561,9 @@ describe('WorkspaceBot first-class catalog rows', () => {
     const storedRelease = listed.find((b) => b.id === releaseId)!;
     expect(storedRelease.description?.length).toBe(BOT_DESCRIPTION_MAX_CHARS);
     expect(storedRelease.avatarRev?.length).toBe(BOT_AVATAR_REV_MAX_CHARS);
-    expect(normalizeWorkspaceBot({ ...storedRelease, isArchived: true })?.avatarRev).toBeUndefined();
+    expect(
+      normalizeWorkspaceBot({ ...storedRelease, isArchived: true })?.avatarRev
+    ).toBeUndefined();
     expect(toBotProfile(primaryBot, 'data:image/jpeg;base64,abc').avatarUrl).toBe(
       'data:image/jpeg;base64,abc'
     );
@@ -1178,7 +1180,7 @@ describe('WorkspaceBot first-class catalog rows', () => {
     expect(readMemoryReposFromFlock(flock)).toEqual([repoB]);
   });
 
-  it('fails closed in findManagedActiveWorkspaceBot and drops retired agents in selectBotAgentConfig', () => {
+  it('fails closed in findManagedActiveWorkspaceBot and selects ACP agents in selectBotAgentConfig', () => {
     const wsId = 'ws-verify-1' as WorkspaceId;
     const ownedSpecId = createSpecialistBotId('user-1', 'discord');
     const archivedSpecId = createSpecialistBotId('user-1', 'old');
@@ -1205,13 +1207,40 @@ describe('WorkspaceBot first-class catalog rows', () => {
       agentType: 'sorbet',
       env: {},
     };
-    const retiredPi: AgentConfigMeta = {
-      id: 'cfg-pi' as AgentConfigId,
+    const claude: AgentConfigMeta = {
+      id: 'cfg-claude' as AgentConfigId,
       machineId: m1,
-      name: 'Pi',
+      name: 'Claude Code',
       description: '',
       cliType: 'builtin',
-      agentType: 'pi',
+      agentType: 'claude',
+      env: {},
+    };
+    const customAcp: AgentConfigMeta = {
+      id: 'cfg-custom' as AgentConfigId,
+      machineId: m1,
+      name: 'Custom ACP',
+      description: '',
+      cliType: 'custom',
+      agentType: 'my-acp-agent',
+      env: {},
+    };
+    const unsupportedBuiltin: AgentConfigMeta = {
+      id: 'cfg-bub' as AgentConfigId,
+      machineId: m1,
+      name: 'Bub',
+      description: '',
+      cliType: 'builtin',
+      agentType: 'bub',
+      env: {},
+    };
+    const registryAcp: AgentConfigMeta = {
+      id: 'cfg-registry' as AgentConfigId,
+      machineId: m1,
+      name: 'Registry ACP',
+      description: '',
+      cliType: 'registry',
+      agentType: 'amp',
       env: {},
     };
     const e2eAgent: AgentConfigMeta = {
@@ -1224,21 +1253,57 @@ describe('WorkspaceBot first-class catalog rows', () => {
       env: {},
     };
 
-    expect(selectBotAgentConfig([retiredPi, sorbet], { machineId: m1, agentConfigId: retiredPi.id })).toEqual({
+    // Every ACP cliType (builtin, registry, custom) is selectable directly.
+    expect(
+      selectBotAgentConfig([claude, sorbet], { machineId: m1, agentConfigId: claude.id })
+    ).toEqual({
+      agentConfig: claude,
+      fallbackAgentConfigId: claude.id,
+    });
+    expect(
+      selectBotAgentConfig([customAcp], { machineId: m1, agentConfigId: customAcp.id })
+    ).toEqual({
+      agentConfig: customAcp,
+      fallbackAgentConfigId: customAcp.id,
+    });
+    expect(
+      selectBotAgentConfig([registryAcp], { machineId: m1, agentConfigId: registryAcp.id })
+    ).toEqual({
+      agentConfig: registryAcp,
+      fallbackAgentConfigId: registryAcp.id,
+    });
+    // Fallback without a matching bound config prefers Lody Agent first, then any ACP agent.
+    expect(selectBotAgentConfig([claude, sorbet], { machineId: m1 })).toEqual({
       agentConfig: sorbet,
       fallbackAgentConfigId: sorbet.id,
     });
-    // When only a retired config is present, its ID is explicitly dropped instead of carried forward.
-    expect(selectBotAgentConfig([retiredPi], { machineId: m1, agentConfigId: retiredPi.id })).toEqual({
-      agentConfig: undefined,
-      fallbackAgentConfigId: undefined,
+    expect(selectBotAgentConfig([claude], { machineId: m1 })).toEqual({
+      agentConfig: claude,
+      fallbackAgentConfigId: claude.id,
     });
-    expect(selectBotAgentConfig([e2eAgent], { machineId: m1, agentConfigId: e2eAgent.id })).toEqual({
-      agentConfig: undefined,
-      fallbackAgentConfigId: undefined,
-    });
+    // Builtins outside the old hardcoded list are allowed without a capability probe.
     expect(
-      selectBotAgentConfig([e2eAgent], { machineId: m1, agentConfigId: e2eAgent.id }, { allowE2eScripted: true })
+      selectBotAgentConfig([unsupportedBuiltin], {
+        machineId: m1,
+        agentConfigId: unsupportedBuiltin.id,
+      })
+    ).toEqual({
+      agentConfig: unsupportedBuiltin,
+      fallbackAgentConfigId: unsupportedBuiltin.id,
+    });
+    // Scripted E2E agents remain gated behind allowE2eScripted.
+    expect(selectBotAgentConfig([e2eAgent], { machineId: m1, agentConfigId: e2eAgent.id })).toEqual(
+      {
+        agentConfig: undefined,
+        fallbackAgentConfigId: undefined,
+      }
+    );
+    expect(
+      selectBotAgentConfig(
+        [e2eAgent],
+        { machineId: m1, agentConfigId: e2eAgent.id },
+        { allowE2eScripted: true }
+      )
     ).toEqual({
       agentConfig: e2eAgent,
       fallbackAgentConfigId: e2eAgent.id,

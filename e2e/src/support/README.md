@@ -8,7 +8,9 @@
 | `../harness/fixtures.ts`                             | Playwright Test worker/test fixtures, warm worker pool, and artifact retention      |
 | `../harness/desktop-app.ts`                          | Bridge-backed agent/project seeding and shared desktop interactions                 |
 | `../harness/desktop-target.ts`                       | Desktop targets: per-composition workspace entry, `oss-local` by default            |
-| `../harness/scripted-acp-server.ts`                  | In-process HTTP controller for `fixtures/unified-acp.mjs`                           |
+| `../harness/scripted-acp-server.ts`                  | In-process HTTP controller for `fixtures/unified-acp.mjs` (one-shot and interactive multi-step ReAct turns + ACP permission modes) |
+| `../harness/bot-llm-simulator.ts`                    | Stateful, non-idealized, non-destructive Bot Coordinator / Child Worker / Trigger ACP+MCP simulator                                 |
+| `../harness/interaction-perf.ts`                     | Authored user action -> observable response latency attribution, long-task deltas, and baseline regression evaluator                |
 | `../harness/failure-index-reporter.ts`               | Playwright reporter writing `failure-index.json` for video rendering                |
 | `../harness/git-fixture.ts`                          | Fast synthetic Git repository builder                                               |
 | `fixtures/synthetic-review-repository.ts`            | Deterministic large Git diff fixture                                                |
@@ -20,7 +22,7 @@
 | `pages/work-session-page.ts`                         | Worktree Session, terminal, deletion, and cleanup contract                          |
 | `pages/agent-role-page.ts`                           | Agent Role settings, accepted invocation evidence, and cleanup                      |
 | `pages/agent-provider-lifecycle-page.ts`             | Invalid draft, rollback, two-Provider dispatch, revisit, and deletion               |
-| `pages/bot-page.ts`                                  | Bot beta-flag activation, route navigation, and Global Inbox decision helpers       |
+| `pages/bot-page.ts`                                  | Bot beta-flag activation, desktop `BotNeedsYouDeck`, inline question, Kanban, and `BotChatsHost` helpers |
 | `pages/context-copy-page.ts`                         | Visible copy anchors, Markdown prefixes, streaming, and isolation                   |
 | `pages/mcp-catalog-editing-page.ts`                  | MCP catalog editing, state toggles, reopen checks, and deletion                     |
 | `pages/mcp-catalog-page.ts`                          | MCP settings, Turn selection, ACP startup, and cleanup                              |

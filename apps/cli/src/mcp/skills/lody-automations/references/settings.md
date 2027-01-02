@@ -1,6 +1,8 @@
 # Built-in Session settings
 
-All features default off. Call `lody_automation` with:
+All features default off, except `compactWhenIdle`, which defaults on for active Bot
+sessions (`chat`, `channel`, and `trigger`, excluding archived, settled, and one-shot
+`collab_request` sessions) until explicitly turned off. Call `lody_automation` with:
 
 ```json
 {

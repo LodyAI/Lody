@@ -1,6 +1,5 @@
 import {
   buildBotSessionAgentFields,
-  buildHumanMessageAuthor,
   DEFAULT_MEMORY_INDEX_CONTENT,
   LODY_MEMORY_PROVIDER_ID,
   MEMORY_INDEX_FILE,
@@ -555,7 +554,7 @@ export function useHandSessionToBot() {
             status: 'pending',
             read: false,
             userId,
-            author: buildHumanMessageAuthor(userId),
+            author: { v: 1, kind: 'system' },
             items: [{ type: 'text', text: prompt }],
             inputConfig,
             fileDiff: [],

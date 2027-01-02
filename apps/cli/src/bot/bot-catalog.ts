@@ -1,4 +1,5 @@
 import {
+  BOT_BLOCKER_RETENTION_LIMIT,
   BOT_CHILD_WATCH_RETENTION_LIMIT,
   BOT_COLLAB_REQUEST_RETENTION_LIMIT,
   BOT_GENERAL_WORK_ITEMS_RETENTION_LIMIT,
@@ -8,10 +9,13 @@ import {
   canAccessBotChat,
   canAccessBotSessionForUser,
   canManageWorkspaceBot,
+  deleteBotAutoMergeFenceFromBotFlock,
+  deleteBotBlockerFromBotFlock,
   deleteBotBoardFromBotFlock,
   deleteBotChatFromFlock,
   deleteBotChildWatchFromBotFlock,
   deleteBotInboxCardFromFlock,
+  deleteBotMetricFromBotFlock,
   deleteBotPromiseFromBotFlock,
   deleteBotRequestFromFlock,
   deleteBotTicketFromBotFlock,
@@ -31,11 +35,15 @@ import {
   normalizeBotInboxCardDoc,
   normalizeBotWorkItemsMap,
   readAllBotRequestsFromFlock,
+  readBotAutoMergeFencesFromBotFlock,
+  readBotBlockersFromBotFlock,
   readBotBoardsFromBotFlock,
+  readBotBudgetsFromBotFlock,
   readBotChatsFromFlock,
   readBotChildWatchesFromBotFlock,
   readBotCollabHistoryFromBotFlock,
   readBotInboxCardsFromFlock,
+  readBotMetricsFromBotFlock,
   readBotPromisesFromBotFlock,
   readBotRequestFromFlock,
   readBotRequestsForBotFromFlock,
@@ -56,6 +64,7 @@ import {
   resolveBotChildSessionScope,
   resolveBotWorkItemsFlockBotId,
   saveBotCollabHistoryToBotFlock,
+  selectPrunableBotBlockerIds,
   selectPrunableBotChildWatchIds,
   selectPrunableBotInboxCardIds,
   selectPrunableBotPromiseIds,
@@ -65,16 +74,23 @@ import {
   serializeWorkspaceBotRow,
   toBotProfile,
   verifyWorkspaceBot,
+  writeBotAutoMergeFenceToBotFlock,
+  writeBotBlockerToBotFlock,
   writeBotBoardToBotFlock,
+  writeBotBudgetToBotFlock,
   writeBotChildWatchToBotFlock,
   writeBotInboxCardToFlock,
+  writeBotMetricToBotFlock,
   writeBotPromiseToBotFlock,
   writeBotRequestToFlock,
   writeBotTicketToBotFlock,
   writeBotWatchedPrToBotFlock,
   writeBotWorkItemToBotFlock,
   writeWorkspaceBotToFlock,
+  type BotAutoMergeFenceDoc,
+  type BotBlockerDoc,
   type BotBoardDoc,
+  type BotBudgetDoc,
   type BotChildSessionScope,
   type BotChildWatchDoc,
   type BotCollabRequestDoc,
@@ -83,12 +99,17 @@ import {
   type BotId,
   type BotInboxCardDoc,
   type BotInboxCardKey,
+  type BotMetricDoc,
   type BotProfile,
   type BotPromiseDoc,
   type BotRequestsFlockKey,
+  type BotStateAutoMergeFenceKey,
+  type BotStateBlockerKey,
   type BotStateBoardKey,
+  type BotStateBudgetKey,
   type BotStateChildWatchKey,
   type BotStateCollabKey,
+  type BotStateMetricKey,
   type BotStatePromiseKey,
   type BotStateTicketKey,
   type BotStateWatchedPrKey,
@@ -120,7 +141,11 @@ import { commitWorkspaceFlockChange, type McpCatalogWriteResult } from '@/lib/wo
 import type { BotToolsExposure } from '@/mcp/lody-mcp-http-protocol';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
-import { resolveBotSystemPrompt, type MemoryPromptBootstrap } from './bot-system-prompt';
+import {
+  resolveBotChildSystemPrompt,
+  resolveBotSystemPrompt,
+  type MemoryPromptBootstrap,
+} from './bot-system-prompt';
 import { resolveBotToolsExposureForSession } from './bot-tools-policy';
 
 type ReadableFlockDoc = WorkspaceFlockReadableFlock & BotFlockReadable;
@@ -143,6 +168,10 @@ type BotWritableFlockDoc = BotFlockWritable<BotStateWorkItemKey> &
   BotFlockWritable<BotStateBoardKey> &
   BotFlockWritable<BotStateTicketKey> &
   BotFlockWritable<BotStateWatchedPrKey> &
+  BotFlockWritable<BotStateAutoMergeFenceKey> &
+  BotFlockWritable<BotStateMetricKey> &
+  BotFlockWritable<BotStateBudgetKey> &
+  BotFlockWritable<BotStateBlockerKey> &
   BotFlockWritable<import('@lody/shared').BotStateTurnDigestKey> &
   BotFlockWritable<import('@lody/shared').BotChatsFlockKey> &
   BotFlockWritable<BotRequestsFlockKey> &
@@ -427,6 +456,34 @@ export async function readVerifiedWorkspaceBotForSessionStrict(
   const verified = verifyWorkspaceBot(rawBot, workspaceId);
   if (!verified) return { status: 'unverified' };
   return { status: 'ok', bot: verified };
+}
+
+/**
+ * Resolves and verifies the `WorkspaceBot` backing either a Bot session or a
+ * child execution session carrying `openedByBotId`.
+ */
+export async function readVerifiedWorkspaceBotForSessionOrChildStrict(
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId | null | undefined,
+  meta: Pick<SessionMeta, 'id' | 'bot' | 'openedByBotId'> | null | undefined
+): Promise<StrictSessionBotReadResult> {
+  if (!meta) return { status: 'ok', bot: null };
+  if (readSessionBotKind(meta) === 'v1') {
+    return await readVerifiedWorkspaceBotForSessionStrict(repo, workspaceId, meta);
+  }
+  const openedByBotId = meta.openedByBotId?.trim() as BotId | undefined;
+  if (!openedByBotId) return { status: 'ok', bot: null };
+  const read = await readVerifiedWorkspaceBotByIdStrict(repo, workspaceId, openedByBotId);
+  switch (read.status) {
+    case 'ok':
+      return { status: 'ok', bot: read.bot };
+    case 'not_found':
+      return { status: 'missing_explicit' };
+    case 'unverified':
+      return { status: 'unverified' };
+    case 'read_error':
+      return { status: 'read_error', error: read.error };
+  }
 }
 
 /** Reads an ownership-verified Bot owned by `requesterUserId`, failing closed on every check. */
@@ -817,11 +874,10 @@ export interface BotCoordinatorWorkContext {
 }
 
 /**
- * Single-pass coordinator work context reader for Watchdog, `<project_facts_delta>`,
- * and `bot.workItems` watches: resolves the verified `WorkspaceBot` once, derives
- * its authoritative `BotChildSessionScope` (failing closed to `owner_only` when
- * the Bot row is missing, unverified, or unreadable), and reads the matching
- * WorkItems store.
+ * Single-pass coordinator work context reader for Watchdog and `bot.workItems`
+ * watches: resolves the verified `WorkspaceBot` once, derives its authoritative
+ * `BotChildSessionScope` (failing closed to `owner_only` when the Bot row is
+ * missing, unverified, or unreadable), and reads the matching WorkItems store.
  */
 export async function readBotCoordinatorWorkContext(
   manager: Pick<LoroDocumentManager, 'repo' | 'getOrCreateSessionDoc'>,
@@ -867,13 +923,17 @@ export async function readBotWorkItemsForSession(
 /**
  * Checks whether a Bot session's runtime agent is permitted to execute.
  *
- * Production Bots run strictly on Lody Agent (`builtin:sorbet`). Unpackaged
- * desktop E2E runs (`LODY_E2E=1`) additionally allow deterministic local
- * `custom-e2e-*` agents seeded through `window.__LODY_E2E_BRIDGE__.seedBot`.
+ * Any ACP agent is permitted; `AgentClient` uses ACP `systemPrompt` when
+ * advertised and otherwise delivers the Bot prompt inline. Unpackaged desktop
+ * E2E runs (`LODY_E2E=1`) additionally allow deterministic local
+ * `custom-e2e-*` agents.
  */
 export const isBotRuntimeAgentAllowed = (
   agent: Partial<Pick<SessionMeta, 'cliType' | 'agentType'>> | null | undefined
-): boolean => isSupportedBotAgentConfig(agent, { allowE2eScripted: process.env.LODY_E2E === '1' });
+): boolean =>
+  isSupportedBotAgentConfig(agent, {
+    allowE2eScripted: process.env.LODY_E2E === '1',
+  });
 
 /**
  * Authoritative CLI-side Bot execution gate evaluated on every Bot turn
@@ -883,8 +943,7 @@ export const isBotRuntimeAgentAllowed = (
  * 1. Visibility, archive, and ownership verification (`[BOT_ACCESS_REVOKED]`)
  *    before inspecting runtime details so unauthorized callers cannot probe
  *    Bot runtime metadata.
- * 2. Lody Agent runtime restriction (`[BOT_AGENT_UNSUPPORTED]`, `builtin:sorbet`
- *    only in production) against `agent ?? meta`.
+ * 2. ACP agent eligibility (`[BOT_AGENT_UNSUPPORTED]`) against `agent ?? meta`.
  *
  * Returns the verified `WorkspaceBot` row (`null` for ordinary or legacy
  * `botId`-less Bot sessions).
@@ -926,7 +985,7 @@ export async function assertBotSessionExecutionAccess(
       if (groupChat && canAccessBotChat(groupChat, verifiedBot, requesterUserId)) {
         if (!isBotRuntimeAgentAllowed(agent ?? meta)) {
           throw new Error(
-            '[BOT_AGENT_UNSUPPORTED] Bots only run on Lody Agent. Start a new chat or update this Bot to Lody Agent.'
+            '[BOT_AGENT_UNSUPPORTED] This agent cannot run Bot conversations. Choose an ACP agent.'
           );
         }
         return verifiedBot;
@@ -947,7 +1006,7 @@ export async function assertBotSessionExecutionAccess(
   }
   if (!isBotRuntimeAgentAllowed(agent ?? meta)) {
     throw new Error(
-      '[BOT_AGENT_UNSUPPORTED] Bots only run on Lody Agent. Start a new chat or update this Bot to Lody Agent.'
+      '[BOT_AGENT_UNSUPPORTED] This agent cannot run Bot conversations. Choose an ACP agent.'
     );
   }
   return verifiedBot;
@@ -1310,6 +1369,130 @@ export const deleteBotWatchedPrInRepo = (
     { fallback: false, catchErrors: true }
   );
 
+export const readBotAutoMergeFencesFromRepo = (
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  botId: BotId
+): Promise<Record<string, BotAutoMergeFenceDoc>> =>
+  withFlockDocRead(
+    repo,
+    getBotStateFlockDocId(workspaceId, botId),
+    readBotAutoMergeFencesFromBotFlock,
+    {}
+  );
+
+export const upsertBotAutoMergeFenceInRepo = <T extends BotAutoMergeFenceDoc | null>(
+  repo: WorkspaceFlockWritableRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  botId: BotId,
+  fenceId: string,
+  updater: (existing: BotAutoMergeFenceDoc | undefined) => T
+): Promise<T> =>
+  withFlockDocWrite(repo, getBotStateFlockDocId(workspaceId, botId), (flock) => {
+    const next = updater(readBotAutoMergeFencesFromBotFlock(flock)[fenceId]);
+    if (!next) return null as T;
+    writeBotAutoMergeFenceToBotFlock(flock, next);
+    return next;
+  });
+
+export const deleteBotAutoMergeFenceInRepo = (
+  repo: WorkspaceFlockWritableRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  botId: BotId,
+  fenceId: string
+): Promise<boolean> =>
+  withFlockDocWrite(
+    repo,
+    getBotStateFlockDocId(workspaceId, botId),
+    (flock) => deleteBotAutoMergeFenceFromBotFlock(flock, fenceId),
+    { fallback: false, catchErrors: true }
+  );
+
+export const readBotMetricsFromRepo = (
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  botId: BotId
+): Promise<Record<string, BotMetricDoc>> =>
+  withFlockDocRead(repo, getBotStateFlockDocId(workspaceId, botId), readBotMetricsFromBotFlock, {});
+
+export const upsertBotMetricInRepo = <T extends BotMetricDoc | null>(
+  repo: WorkspaceFlockWritableRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  botId: BotId,
+  metricId: string,
+  updater: (existing: BotMetricDoc | undefined) => T
+): Promise<T> =>
+  withFlockDocWrite(repo, getBotStateFlockDocId(workspaceId, botId), (flock) => {
+    const next = updater(readBotMetricsFromBotFlock(flock)[metricId]);
+    if (!next) return null as T;
+    writeBotMetricToBotFlock(flock, next);
+    return next;
+  });
+
+export const deleteBotMetricInRepo = (
+  repo: WorkspaceFlockWritableRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  botId: BotId,
+  metricId: string
+): Promise<boolean> =>
+  withFlockDocWrite(
+    repo,
+    getBotStateFlockDocId(workspaceId, botId),
+    (flock) => deleteBotMetricFromBotFlock(flock, metricId),
+    { fallback: false, catchErrors: true }
+  );
+
+export const readBotBudgetsFromRepo = (
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  botId: BotId
+): Promise<Record<string, BotBudgetDoc>> =>
+  withFlockDocRead(repo, getBotStateFlockDocId(workspaceId, botId), readBotBudgetsFromBotFlock, {});
+
+export const mutateBotBudgetsInRepo = <T>(
+  repo: WorkspaceFlockWritableRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  botId: BotId,
+  mutator: (
+    existing: Readonly<Record<string, BotBudgetDoc>>,
+    write: (doc: BotBudgetDoc) => void
+  ) => T
+): Promise<T> =>
+  withFlockDocWrite(repo, getBotStateFlockDocId(workspaceId, botId), (flock) => {
+    const existing = readBotBudgetsFromBotFlock(flock);
+    return mutator(existing, (doc) => {
+      writeBotBudgetToBotFlock(flock, doc);
+    });
+  });
+
+export const readBotBlockersFromRepo = (
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  botId: BotId
+): Promise<Record<string, BotBlockerDoc>> =>
+  withFlockDocRead(
+    repo,
+    getBotStateFlockDocId(workspaceId, botId),
+    readBotBlockersFromBotFlock,
+    {}
+  );
+
+export const appendBotBlockerInRepo = (
+  repo: WorkspaceFlockWritableRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  botId: BotId,
+  blocker: BotBlockerDoc
+): Promise<BotBlockerDoc> =>
+  withFlockDocWrite(repo, getBotStateFlockDocId(workspaceId, botId), (flock) => {
+    writeBotBlockerToBotFlock(flock, blocker);
+    const all = readBotBlockersFromBotFlock(flock);
+    const prunable = selectPrunableBotBlockerIds(all, BOT_BLOCKER_RETENTION_LIMIT);
+    for (const id of prunable) {
+      deleteBotBlockerFromBotFlock(flock, id);
+    }
+    return blocker;
+  });
+
 export async function readBotInboxCardsFromRepo(
   repo: WorkspaceFlockRepoLike | null | undefined,
   workspaceId: WorkspaceId | null | undefined,
@@ -1527,7 +1710,7 @@ export function resolveEffectiveTurnMemoryBinding(options: {
 export async function resolveBotSessionBootstrap(
   repo: WorkspaceFlockRepoLike | null | undefined,
   workspaceId: WorkspaceId | null | undefined,
-  meta: Pick<SessionMeta, 'id' | 'userId' | 'bot'> | null | undefined,
+  meta: Pick<SessionMeta, 'id' | 'userId' | 'bot' | 'openedByBotId'> | null | undefined,
   options?: {
     readonly readMemoryBootstrap?: MemoryBootstrapReader;
     readonly listConnectedChannels?: BotConnectedChannelsReader;
@@ -1537,6 +1720,26 @@ export async function resolveBotSessionBootstrap(
 ): Promise<BotSessionBootstrap> {
   const botKind = readSessionBotKind(meta);
   if (botKind === 'none') {
+    if (meta?.openedByBotId?.trim()) {
+      const childBotRead = await readVerifiedWorkspaceBotForSessionOrChildStrict(
+        repo,
+        workspaceId,
+        meta
+      );
+      const owningBot = childBotRead.status === 'ok' ? childBotRead.bot : null;
+      const exposeBotTools = resolveBotToolsExposureForSession(
+        meta,
+        owningBot,
+        options?.requesterUserId
+      );
+      if (exposeBotTools !== 'none') {
+        return {
+          ...ORDINARY_SESSION_BOOTSTRAP,
+          systemPrompt: resolveBotChildSystemPrompt(owningBot ? toBotProfile(owningBot) : null),
+          exposeBotTools,
+        };
+      }
+    }
     return ORDINARY_SESSION_BOOTSTRAP;
   }
   if (botKind === 'unsupported') {

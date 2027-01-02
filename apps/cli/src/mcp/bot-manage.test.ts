@@ -166,15 +166,6 @@ describe('Specialist Bot lifecycle', () => {
     agentType: 'sorbet',
     env: {},
   };
-  const retiredClaudeConfig: AgentConfigMeta = {
-    id: 'agent-claude' as AgentConfigId,
-    machineId,
-    name: 'Claude Code',
-    description: '',
-    cliType: 'builtin',
-    agentType: 'claude',
-    env: {},
-  };
 
   let tempDir: string;
   let originalEnv: NodeJS.ProcessEnv;
@@ -205,7 +196,6 @@ describe('Specialist Bot lifecycle', () => {
       getMachineFlockDocId(workspaceId, machineId)
     );
     writeAgentConfigToFlock(machineFlock.flock, sorbetConfig);
-    writeAgentConfigToFlock(machineFlock.flock, retiredClaudeConfig);
 
     const workspaceFlock = await manager.repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
     writeWorkspaceBotToFlock(workspaceFlock.flock, {
@@ -369,7 +359,7 @@ describe('Specialist Bot lifecycle', () => {
     });
   });
 
-  it('rotates sessions cleanly on reset (dropping retired non-Sorbet agentConfigId) and enforces archive/security boundaries', async () => {
+  it('rotates sessions cleanly on reset (dropping a missing agentConfigId) and enforces archive/security boundaries', async () => {
     await withLocalEnv(async () => {
       const { bot: created } = await createSpecialistBot({
         daemon,
@@ -381,11 +371,11 @@ describe('Specialist Bot lifecycle', () => {
         agentConfig: sorbetConfig,
       });
 
-      // Simulate a legacy row carrying a retired non-Sorbet agentConfigId: reset must re-resolve to Sorbet.
+      // A row whose bound agentConfigId is unavailable on this machine resolves to the fallback ACP agent.
       const workspaceFlock = await manager.repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
       writeWorkspaceBotToFlock(workspaceFlock.flock, {
         ...created,
-        agentConfigId: retiredClaudeConfig.id,
+        agentConfigId: 'agent-missing' as AgentConfigId,
         revision: created.revision + 1,
       });
 

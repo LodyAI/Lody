@@ -25,6 +25,10 @@ export type BotNavigationConversation = {
   readonly id: string;
   readonly title: string;
   readonly bucket: BotTaskBoardBucket;
+  readonly latestMessageAt?: number;
+  readonly groupKey?: string;
+  readonly groupLabel?: string;
+  readonly groupKind?: 'local' | 'github' | 'machine';
 };
 
 export type BotNavigationItem = {
@@ -48,6 +52,8 @@ type BotRowActions = {
   readonly selectedBotId: string | null;
   /** Beside Today each Bot lists its conversations, so they can be dragged into the notes. */
   readonly showConversations: boolean;
+  /** Suppresses inline conversations under the selected Bot when the sidebar Sessions section already lists them. */
+  readonly excludeSelectedBotConversations?: boolean;
   readonly onSelectBot: (botId: string) => void;
   readonly onEditBot: (botId: string) => void;
   readonly onOpenConversation: (botId: string, sessionId: string) => void;
@@ -256,6 +262,7 @@ function BotRow({
   item,
   selectedBotId,
   showConversations,
+  excludeSelectedBotConversations,
   onSelectBot,
   onEditBot,
   onOpenConversation,
@@ -265,13 +272,8 @@ function BotRow({
   const needsYou = item.conversations.filter((row) => row.bucket === 'needsYou').length;
   const working = item.conversations.filter((row) => row.bucket === 'working').length;
   const orbitState =
-    needsYou > 0 || item.turnState === 'blocked'
-      ? 'blocked'
-      : (item.turnState ?? (working > 0 ? 'working' : 'sleeping'));
-  const blockedHint =
-    item.turnState === 'blocked' && item.userActionRequired?.trim()
-      ? item.userActionRequired.trim()
-      : null;
+    needsYou > 0 ? 'blocked' : item.turnState === 'working' || working > 0 ? 'working' : 'sleeping';
+  const blockedHint = null;
 
   return (
     <div data-bot-navigation-row={item.id}>
@@ -345,7 +347,9 @@ function BotRow({
           </button>
         ) : null}
       </div>
-      {showConversations && item.conversations.length > 0 ? (
+      {showConversations &&
+      !(excludeSelectedBotConversations && active) &&
+      item.conversations.length > 0 ? (
         <ul
           aria-label={t('bot.navigation.conversations', 'Conversations of {{name}}', {
             name: item.name,

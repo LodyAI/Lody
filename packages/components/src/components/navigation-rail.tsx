@@ -1,7 +1,7 @@
 import * as stylex from '@stylexjs/stylex';
 import { Kbd } from '@lody/ui/kbd';
 import { Tooltip } from '@lody/ui/tooltip';
-import { control, corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { control, corner, radius, space } from '@lody/ui/tokens/scales.stylex';
 import { CalendarDays, GitPullRequest, ListTodo, MessagesSquare, Search } from 'lucide-react';
 import { LodyBotIcon, LodyBotOutlineIcon } from './bot/bot-icon-svg';
 import type { ReactNode } from 'react';
@@ -177,9 +177,11 @@ export function NavigationRailButton({ item }: { item: NavigationRailItem }) {
           >
             <RailIcon id={item.id} filled={item.state === 'current'} />
             {badge ? (
-              <span data-nav-unread-badge="" {...stylex.props(styles.badge)}>
-                {badge > 99 ? '99+' : badge}
-              </span>
+              <span
+                data-nav-unread-badge=""
+                aria-hidden="true"
+                {...stylex.props(styles.badgeDot)}
+              />
             ) : null}
           </button>
         }
@@ -270,22 +272,14 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: space[1.5],
   },
-  badge: {
+  badgeDot: {
     position: 'absolute',
-    top: -2,
-    right: -2,
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    minWidth: 15,
-    height: 15,
-    paddingInline: 4,
+    top: 4,
+    right: 4,
+    width: 8,
+    height: 8,
     borderRadius: radius.full,
     backgroundColor: themeColors.primary,
-    color: themeColors.primaryForeground,
-    fontSize: text.captionSize,
-    fontWeight: 600,
-    lineHeight: 1,
-    fontVariantNumeric: 'tabular-nums',
+    pointerEvents: 'none',
   },
 });

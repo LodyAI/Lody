@@ -244,6 +244,7 @@ export class BotInboxSweep {
               userId: this.deps.userId,
               prompt: `[Inbox card due: ${live.title} (id: ${live.id})]`,
               operationId: `botInboxSnooze:${live.id}:${snoozeAt}`,
+              author: { v: 1, kind: 'system' },
               enqueueSessionCheck: this.deps.enqueueSessionCheck,
             });
             await patchSessionBotMarkerFresh(this.deps.manager, targetSessionId, (current) =>
@@ -374,6 +375,7 @@ export class BotInboxSweep {
               overdueDays: action.overdueDays,
             }),
             operationId: `botPromise:${action.promise.id}:c${snapshot.createdAt}:r${snapshot.rescheduleCount}:${action.bucket}`,
+            author: { v: 1, kind: 'system' },
             enqueueSessionCheck: this.deps.enqueueSessionCheck,
           });
           await patchSessionBotMarkerFresh(
@@ -444,27 +446,48 @@ export class BotInboxSweep {
           ).catch(() => undefined);
           if (!parentMeta || !isBotSession(parentMeta)) continue;
 
-          const opSuffix = reason === 'blocked' ? 'blocked' : 'settled';
-          await enqueueBotSessionTurn({
-            manager: this.deps.manager,
-            workspaceId: this.deps.workspaceId,
-            machineId: this.deps.machineId,
-            sessionId: watch.parentSessionId,
-            meta: parentMeta,
-            userId: this.deps.userId,
-            prompt: formatBotChildWatchWakePrompt({
-              childSessionId: watch.childSessionId,
-              childTitle: childMeta.title,
-              reason,
-              note: watch.note,
-              summary: childMeta.status?.type ? `status: ${childMeta.status.type}` : undefined,
-            }),
-            operationId: `botChildWatch:${watch.childSessionId}:${watch.watchId ?? watch.armedAt}:${opSuffix}`,
-            enqueueSessionCheck: this.deps.enqueueSessionCheck,
-          });
-          await patchSessionBotMarkerFresh(this.deps.manager, watch.parentSessionId, (current) =>
-            current.turnState === 'sleeping' ? { turnState: 'working' } : null
-          );
+          // If this is a direct delegated child whose parent already ran a turn
+          // after the child's latest activity (for example via the native
+          // delegated completion receipt), mark the watch notified without
+          // enqueuing a redundant second wake.
+          const isDirectDelegatedChild =
+            childMeta.openedBySessionId === watch.parentSessionId ||
+            childMeta.parentSessionId === watch.parentSessionId;
+          const parentLastMsgAt =
+            typeof parentMeta.lastMessageAt === 'number' ? parentMeta.lastMessageAt : 0;
+          const childLastMsgAt =
+            typeof childMeta.lastMessageAt === 'number' ? childMeta.lastMessageAt : 0;
+          const parentAlreadyHandledDelegatedSettle =
+            reason !== 'blocked' &&
+            isDirectDelegatedChild &&
+            childLastMsgAt > 0 &&
+            parentLastMsgAt >= childLastMsgAt &&
+            parentLastMsgAt >= watch.armedAt;
+
+          if (!parentAlreadyHandledDelegatedSettle) {
+            const opSuffix = reason === 'blocked' ? 'blocked' : 'settled';
+            await enqueueBotSessionTurn({
+              manager: this.deps.manager,
+              workspaceId: this.deps.workspaceId,
+              machineId: this.deps.machineId,
+              sessionId: watch.parentSessionId,
+              meta: parentMeta,
+              userId: this.deps.userId,
+              prompt: formatBotChildWatchWakePrompt({
+                childSessionId: watch.childSessionId,
+                childTitle: childMeta.title,
+                reason,
+                note: watch.note,
+                summary: childMeta.status?.type ? `status: ${childMeta.status.type}` : undefined,
+              }),
+              operationId: `botChildWatch:${watch.childSessionId}:${watch.watchId ?? watch.armedAt}:${opSuffix}`,
+              author: { v: 1, kind: 'system' },
+              enqueueSessionCheck: this.deps.enqueueSessionCheck,
+            });
+            await patchSessionBotMarkerFresh(this.deps.manager, watch.parentSessionId, (current) =>
+              current.turnState === 'sleeping' ? { turnState: 'working' } : null
+            );
+          }
           const persisted = await upsertBotChildWatchInRepo(
             this.deps.manager.repo,
             this.deps.workspaceId,
@@ -498,7 +521,7 @@ export class BotInboxSweep {
               };
             }
           );
-          if (persisted) childWatchesWoken += 1;
+          if (persisted && !parentAlreadyHandledDelegatedSettle) childWatchesWoken += 1;
         } catch (error) {
           this.deps.logger.debug(
             `[bot-inbox-sweep] child watch ${watch.childSessionId} failed for ${botId}: ${formatErrorMessage(error)}`

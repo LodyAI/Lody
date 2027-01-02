@@ -1,5 +1,6 @@
 import {
   hasBotBubbleBody,
+  isHiddenBotSyntheticWakePrompt,
   isHumanOrLegacyMessageAuthor,
   parseBotCollabResultWakePrompt,
   parseBotTriggerWakePrompt,
@@ -11,10 +12,6 @@ import {
   type SessionId,
 } from '@lody/shared';
 import type { ReactNode } from 'react';
-import type {
-  OperationProgressGroup,
-  OperationProgressGroupKind,
-} from '@/components/ai-gui/created-session-list';
 import { parseHistoryItemsForRender } from '@/components/ai-gui/build-chat-stream-items';
 import { formatBotTaskPreviewText } from './bot-task-board-model';
 import { shouldRenderSystemRowItem } from '@/components/ai-gui/message-content-guards';
@@ -25,9 +22,6 @@ import type {
   PlaceholderSessionItem,
   SessionMessageItem,
 } from '@/components/ai-gui/view';
-import { getBotMessageSearchBlockId } from '@/lib/session-chat-search';
-import { formatBotBubbleKey } from './bot-action-engine';
-import { isBotReadGroupExpanded } from './bot-read-bubbles';
 import { resolveAssistantCausalTurnId } from './bot-thread-model';
 
 export const getTextContentFromMessageItems = (items: readonly MessageContent[]): string =>
@@ -37,7 +31,9 @@ export const getTextContentFromMessageItems = (items: readonly MessageContent[])
     .join('\n');
 
 export const isHiddenBotWakePrompt = (text: string): boolean =>
-  Boolean(parseBotWatchdogWakePrompt(text)) || Boolean(parseBotCollabResultWakePrompt(text));
+  Boolean(parseBotWatchdogWakePrompt(text)) ||
+  Boolean(parseBotCollabResultWakePrompt(text)) ||
+  isHiddenBotSyntheticWakePrompt(text);
 
 /**
  * True when a `role: 'user'` turn in a Bot conversation was NOT written by a
@@ -90,31 +86,17 @@ export function latestBotMessagePreview(
   return null;
 }
 
-/** Pure `operation_progress` rows for Bot conversations (excludes completion receipts). */
-export function getBotOperationProgressGroup(
-  message: SessionHistoryParsed
-): OperationProgressGroup | null {
-  if (message.role !== 'system') return null;
-  let groupKind: OperationProgressGroupKind | null = null;
-  const cards: OperationProgressGroup['cards'] = [];
-  for (const item of message.items) {
-    if (item.type !== 'operation_progress') return null;
-    const nextKind: OperationProgressGroupKind =
-      item.operationKind === 'session_chat' || item.operationKind === 'session_chat_many'
-        ? 'chat'
-        : 'create';
-    if (groupKind && groupKind !== nextKind) return null;
-    groupKind = nextKind;
-    cards.push(
-      ...item.items.map((entry) => ({
-        sessionId: entry.target.sessionId,
-        fallbackTitle: entry.label,
-        status: entry.status,
-      }))
-    );
-  }
-  return groupKind && cards.length ? { kind: groupKind, cards } : null;
-}
+/**
+ * System-turn items that belong to background orchestration rather than a
+ * DevinBot-style human conversation stream: completion receipts, inline
+ * dispatched-session pills (`operation_progress`), and settled-session lists.
+ * Delegated child sessions live in the sidebar `Sessions` list instead.
+ */
+export const isHiddenBotSystemItem = (entry: MessageContent): boolean =>
+  entry.type === 'operation_completion' ||
+  entry.type === 'operation_completion_batch' ||
+  entry.type === 'operation_progress' ||
+  (entry.type === 'system_notice' && entry.name === 'session_settled');
 
 export type BotUserReaction = {
   readonly emoji: string;
@@ -186,7 +168,7 @@ export function buildBotUserReactionsByTurnId(
 const isHiddenCoordinatorSystemMessage = (message: SessionHistoryParsed): boolean => {
   let sawHiddenOperationItem = false;
   for (const entry of message.items) {
-    if (entry.type === 'operation_completion' || entry.type === 'operation_completion_batch') {
+    if (isHiddenBotSystemItem(entry)) {
       sawHiddenOperationItem = true;
       continue;
     }
@@ -203,14 +185,6 @@ export type BotAssistantRowContent =
       entry: Extract<MessageContent, { type: 'bot_message' }>;
       itemIndex: number;
       isRunStart: boolean;
-      isRead?: boolean;
-    }
-  | {
-      kind: 'bot_read_group_header';
-      groupKey: string;
-      bubbleKeys: readonly string[];
-      count: number;
-      expanded: boolean;
     }
   | {
       kind: 'bot_card';
@@ -261,162 +235,19 @@ export type BotVirtualRow =
     }
   | BotAssistantVirtualRow;
 
-function getReadCoordinatorBubbleKeyForRow(
-  row: BotVirtualRow | undefined,
-  readKeys: ReadonlySet<string>
-): string | null {
-  if (!row || row.type !== 'assistant') return null;
-  if (row.content.kind !== 'bot_bubble' && row.content.kind !== 'bot_card') {
-    return null;
-  }
-  const key = formatBotBubbleKey(row.item.message.id, row.content.entry.id);
-  return readKeys.has(key) ? key : null;
-}
-
-function resolveCoordinatorBubbleRunStart(
-  row: BotVirtualRow,
-  prevEmittedRow: BotVirtualRow | undefined,
-  readKeys: ReadonlySet<string>
-): BotVirtualRow {
-  if (row.type !== 'assistant' || row.content.kind !== 'bot_bubble') {
-    return row;
-  }
-  const isRead = row.content.isRead === true;
-  let prevMatchesRun = false;
-  if (
-    prevEmittedRow?.type === 'assistant' &&
-    prevEmittedRow.item.message.id === row.item.message.id
-  ) {
-    if (prevEmittedRow.content.kind === 'bot_bubble') {
-      prevMatchesRun = (prevEmittedRow.content.isRead === true) === isRead;
-    } else if (prevEmittedRow.content.kind === 'bot_card') {
-      prevMatchesRun =
-        readKeys.has(
-          formatBotBubbleKey(prevEmittedRow.item.message.id, prevEmittedRow.content.entry.id)
-        ) === isRead;
-    }
-  }
-  const nextIsRunStart = !prevMatchesRun;
-  if (row.content.isRunStart === nextIsRunStart) {
-    return row;
-  }
-  return {
-    ...row,
-    content: {
-      ...row.content,
-      isRunStart: nextIsRunStart,
-    },
-  };
-}
-
-export function foldReadCoordinatorRows(
-  rows: readonly BotVirtualRow[],
-  readKeys: ReadonlySet<string>,
-  expandedKeys: ReadonlySet<string> | undefined,
-  activeSearchBlockId: string | null | undefined
-): BotVirtualRow[] {
-  const out: BotVirtualRow[] = [];
-  let index = 0;
-
-  while (index < rows.length) {
-    const row = rows[index]!;
-    if (!getReadCoordinatorBubbleKeyForRow(row, readKeys)) {
-      out.push(resolveCoordinatorBubbleRunStart(row, out[out.length - 1], readKeys));
-      index += 1;
-      continue;
-    }
-
-    const runRows: BotAssistantVirtualRow[] = [];
-    const bubbleKeys: string[] = [];
-    const seenBubbleKeys = new Set<string>();
-    while (index < rows.length) {
-      const candidate = rows[index]!;
-      const bubbleKey = getReadCoordinatorBubbleKeyForRow(candidate, readKeys);
-      if (!bubbleKey || candidate.type !== 'assistant') break;
-      runRows.push(candidate);
-      if (candidate.content.kind === 'bot_bubble' && !seenBubbleKeys.has(bubbleKey)) {
-        seenBubbleKeys.add(bubbleKey);
-        bubbleKeys.push(bubbleKey);
-      }
-      index += 1;
-    }
-
-    if (bubbleKeys.length === 0) {
-      for (const runRow of runRows) {
-        out.push(runRow);
-      }
-      continue;
-    }
-
-    const firstRow = runRows[0]!;
-    const lastRow = runRows[runRows.length - 1]!;
-    const groupKey = bubbleKeys[0]!;
-    const matchesActiveSearch = Boolean(
-      activeSearchBlockId &&
-      runRows.some(
-        (runRow) =>
-          runRow.content.kind === 'bot_bubble' &&
-          getBotMessageSearchBlockId(runRow.item.message.id, runRow.content.itemIndex) ===
-            activeSearchBlockId
-      )
-    );
-    const expanded = matchesActiveSearch || isBotReadGroupExpanded(bubbleKeys, expandedKeys);
-
-    out.push({
-      type: 'assistant',
-      key: `coordinator-read-group:${groupKey}`,
-      messageIndex: firstRow.messageIndex,
-      item: firstRow.item,
-      content: {
-        kind: 'bot_read_group_header',
-        groupKey,
-        bubbleKeys,
-        count: bubbleKeys.length,
-        expanded,
-      },
-      isFirstRowForMessage: firstRow.isFirstRowForMessage,
-      isLastRowForMessage: !expanded && lastRow.isLastRowForMessage,
-      endsRound: !expanded && lastRow.endsRound,
-    });
-
-    if (expanded) {
-      for (const runRow of runRows) {
-        if (runRow.content.kind === 'bot_bubble') {
-          const readRow: BotAssistantVirtualRow = {
-            ...runRow,
-            content: {
-              ...runRow.content,
-              isRead: true,
-            },
-          };
-          out.push(resolveCoordinatorBubbleRunStart(readRow, out[out.length - 1], readKeys));
-        } else {
-          out.push(runRow);
-        }
-      }
-    }
-  }
-
-  return out;
-}
-
 /**
  * Pure virtual row builder exclusively for Bot conversations.
  * Plain assistant text, thoughts, tool calls, plans, diffs, watchdog wakes,
- * and hidden operation completion receipts are omitted; only user messages,
- * trigger banners, dispatched task lists, explicit `bot_message`
- * bubbles/cards, and `system_notice` rows are emitted.
+ * inline dispatched-session pills (`operation_progress`), settled-session
+ * notices (`session_settled`), and operation completion receipts are omitted;
+ * only user messages, trigger banners, explicit `bot_message` bubbles/cards,
+ * and visible `system_notice` rows are emitted.
  */
 export function buildBotVirtualRows({
   items,
-  activeSearchBlockId,
-  readCoordinatorBubbleKeys,
-  expandedReadCoordinatorBubbleKeys,
 }: {
   items: readonly ChatStreamItem[];
   activeSearchBlockId?: string | null;
-  readCoordinatorBubbleKeys?: ReadonlySet<string>;
-  expandedReadCoordinatorBubbleKeys?: ReadonlySet<string>;
 }): BotVirtualRow[] {
   const replacedMessageIds = new Set<string>();
   for (const item of items) {
@@ -464,44 +295,11 @@ export function buildBotVirtualRows({
       if (isHiddenCoordinatorSystemMessage(msg)) {
         continue;
       }
-      const progressGroup = getBotOperationProgressGroup(msg);
-      if (progressGroup) {
-        const groupedItems = [item];
-        while (position + 1 < items.length) {
-          const next = items[position + 1];
-          if (
-            next?.type !== 'message' ||
-            next.sessionId !== item.sessionId ||
-            getBotOperationProgressGroup(next.message)?.kind !== progressGroup.kind
-          ) {
-            break;
-          }
-          groupedItems.push(next);
-          position += 1;
-        }
-        rows.push({
-          type: 'message',
-          key: msg.id,
-          messageIndex,
-          item:
-            groupedItems.length === 1
-              ? item
-              : {
-                  ...item,
-                  message: {
-                    ...msg,
-                    items: groupedItems.flatMap((entry) => entry.message.items),
-                  },
-                },
-        });
-        continue;
-      }
       const hasOtherVisible = msg.items.some(
         (entry) =>
+          !isHiddenBotSystemItem(entry) &&
           shouldRenderSystemRowItem(entry) &&
-          hasVisibleOperationContent(entry) &&
-          entry.type !== 'operation_completion' &&
-          entry.type !== 'operation_completion_batch'
+          hasVisibleOperationContent(entry)
       );
       if (!hasOtherVisible) continue;
       rows.push({
@@ -551,7 +349,7 @@ export function buildBotVirtualRows({
               },
             });
           }
-        } else if (entry.type === 'system_notice') {
+        } else if (entry.type === 'system_notice' && entry.name !== 'session_settled') {
           coordinatorEntries.push({
             key: `${msg.id}:coord-notice:${entry.name}:${itemIndex}`,
             content: {
@@ -594,14 +392,6 @@ export function buildBotVirtualRows({
     }
   }
 
-  if (readCoordinatorBubbleKeys && readCoordinatorBubbleKeys.size > 0) {
-    return foldReadCoordinatorRows(
-      rows,
-      readCoordinatorBubbleKeys,
-      expandedReadCoordinatorBubbleKeys,
-      activeSearchBlockId
-    );
-  }
   return rows;
 }
 
@@ -657,15 +447,16 @@ export function resolveActiveBotStatus({
   agentActivityLabel,
   agentActivityTone = 'primary',
   defaultWorkingLabel,
-  botTurnState,
-  defaultBlockedLabel,
-  sleepingLabel,
+  activeChildCount = 0,
+  backgroundWorkingLabel,
 }: {
   items: readonly ChatStreamItem[];
   localUserMessagesCount?: number;
   agentActivityLabel?: string | null;
   agentActivityTone?: AgentActivityTone;
   defaultWorkingLabel: string;
+  activeChildCount?: number;
+  backgroundWorkingLabel?: string;
   botTurnState?: {
     readonly turnState?: 'working' | 'blocked' | 'sleeping';
     readonly userActionRequired?: string;
@@ -673,23 +464,19 @@ export function resolveActiveBotStatus({
   defaultBlockedLabel?: string;
   sleepingLabel?: string;
 }): ActiveBotStatus | null {
+  const backgroundFallback: ActiveBotStatus | null =
+    activeChildCount > 0
+      ? {
+          label: backgroundWorkingLabel || 'Working in the background',
+          tone: 'primary',
+        }
+      : null;
+
   if (agentActivityTone === 'warning' && agentActivityLabel) {
     return { label: agentActivityLabel, tone: 'warning' };
   }
   if (!agentActivityLabel) {
-    if (botTurnState?.turnState === 'blocked') {
-      return {
-        label: botTurnState.userActionRequired || defaultBlockedLabel || 'Waiting for response',
-        tone: 'warning',
-      };
-    }
-    if (botTurnState?.turnState === 'sleeping') {
-      return {
-        label: sleepingLabel || 'Sleeping',
-        tone: 'primary',
-      };
-    }
-    return null;
+    return backgroundFallback;
   }
   if (localUserMessagesCount > 0) {
     return { label: defaultWorkingLabel, tone: agentActivityTone };
@@ -726,7 +513,7 @@ export function resolveActiveBotStatus({
 
   if (!unfinishedAssistant) {
     if (sawFinishedAssistant && !sawWakeAfterFinishedAssistant) {
-      return null;
+      return backgroundFallback;
     }
     return { label: defaultWorkingLabel, tone: agentActivityTone };
   }
@@ -756,5 +543,5 @@ export function resolveActiveBotStatus({
   if (!hasVisibleCoordinatorMessage) {
     return { label: defaultWorkingLabel, tone: agentActivityTone };
   }
-  return null;
+  return backgroundFallback;
 }

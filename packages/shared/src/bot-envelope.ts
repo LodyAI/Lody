@@ -114,6 +114,29 @@ export function formatBotHandoverWakePrompt(payload: BotHandoverWakePayload): st
   return lines.join('\n');
 }
 
+const HIDDEN_BOT_SYNTHETIC_WAKE_PATTERNS: readonly RegExp[] = [
+  /^\[Watched child (?:completed|failed|blocked): /i,
+  /^\[Promise (?:due now|overdue by \d+d): /i,
+  /^<bot_handover>\r?\n/i,
+  /^\[Inline question (?:answered|skipped): /i,
+  /^\[Inbox card (?:answered|due): /i,
+  /^\[Inbox child update: /i,
+  /^\[Child message: /i,
+  /^\[Secret (?:granted|denied): /i,
+  /^\[Auto-merge fence (?:approved|declined): /i,
+];
+
+/**
+ * Matches synthetic daemon/UI wake prompts that may have been persisted without
+ * `author: { v: 1, kind: 'system' }` on older runs, so Bot UI streams and search
+ * hide them rather than displaying them as human chat bubbles.
+ */
+export function isHiddenBotSyntheticWakePrompt(text: string): boolean {
+  const trimmed = text.trimStart();
+  if (!trimmed) return false;
+  return HIDDEN_BOT_SYNTHETIC_WAKE_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
 export function formatBotActiveThreadWorkHint(args: {
   readonly childSessionId: string;
   readonly title?: string;

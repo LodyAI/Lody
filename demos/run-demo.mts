@@ -47,6 +47,7 @@ type PresetMeta = {
   workspaceId: string;
   workspaceSlug: string;
   machineId: string;
+  primaryBotId?: string;
   sessionsByKey: Record<string, string>;
   botsByKey?: Record<string, string>;
   reposById: Record<string, { name: string; rootPath: string; localProjectId?: string }>;
@@ -508,9 +509,14 @@ async function loadFlockClass(): Promise<{
   return mod.Flock;
 }
 
+type LoroMapLike = {
+  set(key: string, value: unknown): void;
+};
+
 type LoroDocLike = {
   commit(): void;
   export(options: { mode: 'update' }): Uint8Array;
+  getMap(name: string): LoroMapLike;
 };
 
 async function loadLoroDocClass(): Promise<new () => LoroDocLike> {
@@ -675,6 +681,41 @@ class LocalMetaDataPlaneWriter {
     await sleep(150);
   }
 
+  async publishFlockDoc(
+    docId: string,
+    entries: Array<{ key: unknown[]; value: unknown }>
+  ): Promise<void> {
+    if (entries.length === 0) return;
+    await this.sendAndWait(
+      {
+        type: 'join',
+        protocolVersion: 7,
+        requestId: randomUUID(),
+        workspaceId: this.workspaceId,
+        peerId: this.peerId,
+        room: { scope: 'flock-doc', flockDocId: docId },
+      },
+      (msg) => msg.type === 'joined'
+    );
+    const Flock = await loadFlockClass();
+    const flock = new Flock();
+    for (const entry of entries) {
+      flock.set(entry.key, entry.value);
+    }
+    const bundle = flock.exportJson();
+    this.socket.write(
+      `${JSON.stringify({
+        type: 'update',
+        protocolVersion: 7,
+        workspaceId: this.workspaceId,
+        peerId: this.peerId,
+        room: { scope: 'flock-doc', flockDocId: docId },
+        payload: { kind: 'flock-json', bundle },
+      })}\n`
+    );
+    await sleep(150);
+  }
+
   async publishDocUpdate(docId: string, updateBytes: Uint8Array): Promise<void> {
     await this.sendAndWait(
       {
@@ -701,41 +742,6 @@ class LocalMetaDataPlaneWriter {
       })}\n`
     );
     await sleep(60);
-  }
-
-  async publishFlockDoc(
-    flockDocId: string,
-    rows: Array<{ key: unknown[]; value: unknown }>
-  ): Promise<void> {
-    if (rows.length === 0) return;
-    await this.sendAndWait(
-      {
-        type: 'join',
-        protocolVersion: 7,
-        requestId: randomUUID(),
-        workspaceId: this.workspaceId,
-        peerId: this.peerId,
-        room: { scope: 'flock-doc', flockDocId },
-      },
-      (msg) => msg.type === 'joined'
-    );
-    const Flock = await loadFlockClass();
-    const flock = new Flock();
-    for (const row of rows) {
-      flock.set(row.key, row.value);
-    }
-    const bundle = flock.exportJson();
-    this.socket.write(
-      `${JSON.stringify({
-        type: 'update',
-        protocolVersion: 7,
-        workspaceId: this.workspaceId,
-        peerId: this.peerId,
-        room: { scope: 'flock-doc', flockDocId },
-        payload: { kind: 'flock-json', bundle },
-      })}\n`
-    );
-    await sleep(150);
   }
 
   close(): void {
@@ -918,6 +924,7 @@ async function seedPresetIntoCache(
     const metaWriter = await LocalMetaDataPlaneWriter.connect(dataPlaneSocket, token, workspaceId);
     const sessionsByKey: Record<string, string> = {};
     const botsByKey: Record<string, string> = {};
+    let primaryBotId: string | undefined;
 
     const waitForTurnHandled = async (
       sessionId: string,
@@ -1211,6 +1218,400 @@ async function seedPresetIntoCache(
         };
         await Promise.all(Array.from({ length: concurrency }, () => worker()));
         console.log(`[demo:seed] Seeded ${fastSessions.length} historical sessions into Roost`);
+      }
+
+      // 3e. Seed Bot Inbox demo data (primary Bot, unread channel, replaced bubble, inline question, Inbox cards)
+      if (scenario.seedBotInbox) {
+        const botInboxFlockMod = await import(
+          pathToFileURL(join(REPO_ROOT, 'packages/shared/src/bot-inbox-flock.ts')).href
+        );
+        const workspaceFlockMod = await import(
+          pathToFileURL(join(REPO_ROOT, 'packages/shared/src/workspace-flock.ts')).href
+        );
+        const now = Date.now();
+        primaryBotId = `bot:primary:${workspaceId}:${localUserId}`;
+        const botSessionId = randomUUID();
+        const channelSessionId = randomUUID();
+        const childSessionId = randomUUID();
+        const primaryRepo = scenario.repos[0] ? reposById[scenario.repos[0].id] : undefined;
+        const primaryAgentId = scenario.agents[0]?.id ?? 'e2e-bot';
+
+        sessionsByKey['bot-main'] = botSessionId;
+        sessionsByKey['bot-channel'] = channelSessionId;
+        sessionsByKey['bot-child'] = childSessionId;
+
+        await metaWriter.publishFlockDoc(workspaceFlockMod.getWorkspaceFlockDocId(workspaceId), [
+          {
+            key: ['bot', primaryBotId],
+            value: {
+              v: 1,
+              id: primaryBotId,
+              kind: 'primary',
+              ownerUserId: localUserId,
+              visibility: 'private',
+              name: 'Lody',
+              description: 'Release coordinator for checkout-service',
+              activeSessionId: botSessionId,
+              machineId,
+              agentConfigId: primaryAgentId,
+              createdAt: now - 7 * 86_400_000,
+              updatedAt: now - 60_000,
+              revision: 1,
+            },
+          },
+        ]);
+
+        await metaWriter.publishMetaBatch([
+          {
+            docId: `session-${botSessionId}`,
+            meta: {
+              id: botSessionId,
+              machineId,
+              userId: localUserId,
+              createdAt: new Date(now - 2 * 3_600_000).toISOString(),
+              lastMessageAt: now - 60_000,
+              lastReadAt: now - 60_000,
+              title: 'Lody',
+              titleSource: 'user',
+              cliType: 'custom',
+              agentType: `custom-${primaryAgentId}`,
+              agentConfigId: primaryAgentId,
+              historyBackend: 'roost',
+              bot: {
+                version: 1,
+                botId: primaryBotId,
+                turnState: 'blocked',
+                userActionRequired: 'Pick rollout target',
+              },
+            },
+          },
+          {
+            docId: `session-${channelSessionId}`,
+            meta: {
+              id: channelSessionId,
+              machineId,
+              userId: localUserId,
+              createdAt: new Date(now - 4 * 3_600_000).toISOString(),
+              lastMessageAt: now - 3 * 60_000,
+              lastReadAt: now - 45 * 60_000,
+              title: 'Feishu · #payments-release',
+              titleSource: 'user',
+              cliType: 'custom',
+              agentType: `custom-${primaryAgentId}`,
+              agentConfigId: primaryAgentId,
+              historyBackend: 'roost',
+              bot: {
+                version: 1,
+                botId: primaryBotId,
+                contextKind: 'channel',
+                contextKey: 'feishu:payments',
+              },
+            },
+          },
+          {
+            docId: `session-${childSessionId}`,
+            meta: {
+              id: childSessionId,
+              machineId,
+              userId: localUserId,
+              parentSessionId: botSessionId,
+              openedByBotId: primaryBotId,
+              createdAt: new Date(now - 45 * 60_000).toISOString(),
+              lastMessageAt: now - 12 * 60_000,
+              lastReadAt: now - 12 * 60_000,
+              title: 'Canary rollout guardrails',
+              titleSource: 'user',
+              cliType: 'custom',
+              agentType: `custom-${primaryAgentId}`,
+              agentConfigId: primaryAgentId,
+              historyBackend: 'roost',
+              ...(primaryRepo?.localProjectId
+                ? {
+                    project: {
+                      kind: 'local',
+                      localProjectId: primaryRepo.localProjectId,
+                      useWorktree: true,
+                    },
+                  }
+                : {}),
+            },
+          },
+        ]);
+
+        const botUserTurnId = randomUUID();
+        const botAssistantTurnId = randomUUID();
+        const demoQuestionId = 'q-demo-1';
+        const demoQuestionBody = 'Two quick defaults before I schedule the deploy:';
+        const demoQuestionItems = [
+          {
+            id: 'rollback-mode',
+            header: 'Rollback',
+            question: 'If error rate exceeds 0.5%, should I auto-rollback immediately?',
+            multiSelect: false,
+            options: [
+              { label: 'Auto-rollback', description: 'Revert traffic within 60s and page on-call' },
+              { label: 'Pause and ping', description: 'Freeze ramp at 10% and wait for you' },
+            ],
+          },
+          {
+            id: 'notify-channels',
+            header: 'Notify',
+            question: 'Where should I post the rollout summary?',
+            multiSelect: true,
+            optional: true,
+            options: [
+              { label: '#payments-release', description: 'Feishu release channel' },
+              { label: 'PR #482 comment', description: 'Attach p99 delta snapshot' },
+            ],
+          },
+        ];
+        const demoQuestionAttachments = [
+          {
+            label: 'Staging metrics',
+            ref: 'https://github.com/acme/checkout-service/pull/482',
+            kind: 'link',
+          },
+          { label: 'latency-p99.png', ref: 'image:latency-p99.png', kind: 'image' },
+        ];
+        const appendHistory = async (sessionId: string, entry: Record<string, unknown>) => {
+          const res = await udsJsonRequest(controlSocket, token, 'POST', '/session-control', {
+            type: 'session/history-write',
+            machineId,
+            workspaceId,
+            sessionId,
+            operation: 'append',
+            payload: { entry },
+          });
+          assertSessionHistoryWriteOk(res, `Failed to append bot demo entry in ${sessionId}`);
+        };
+
+        await appendHistory(botSessionId, {
+          id: botUserTurnId,
+          role: 'user',
+          timestamp: new Date(now - 10 * 60_000).toISOString(),
+          status: 'handled',
+          items: [
+            {
+              type: 'text',
+              text: 'Ship the checkout retry guardrails to production once the smoke suite is green.',
+            },
+          ],
+          userId: localUserId,
+          author: { v: 1, kind: 'human', userId: localUserId, name: 'Hannah Cho' },
+          inputOrigin: 'human',
+          inputConfig: {
+            agentConfigId: primaryAgentId,
+            cliType: 'custom',
+            agentType: `custom-${primaryAgentId}`,
+          },
+        });
+
+        await appendHistory(botSessionId, {
+          id: botAssistantTurnId,
+          role: 'assistant',
+          userTurnId: botUserTurnId,
+          timestamp: new Date(now - 9 * 60_000).toISOString(),
+          startedAt: now - 9 * 60_000 - 2_000,
+          endedAt: now - 9 * 60_000,
+          status: 'handled',
+          items: [
+            {
+              type: 'bot_message',
+              id: 'msg-progress-old',
+              body: 'Running smoke tests on staging… (1/3 passed) — THIS SHOULD BE HIDDEN BY REPLACES.',
+              createdAt: now - 9 * 60_000 - 1_500,
+            },
+            {
+              type: 'bot_message',
+              id: 'msg-progress-new',
+              body: 'Smoke suite is green (24/24 passed). Before I touch production, I need your call on the rollout strategy.',
+              replaces: ['msg-progress-old'],
+              inboxCardId: 'card-decision-rollout',
+              createdAt: now - 9 * 60_000,
+            },
+            {
+              type: 'bot_question',
+              id: demoQuestionId,
+              body: demoQuestionBody,
+              questions: demoQuestionItems,
+              attachments: demoQuestionAttachments,
+              createdAt: now - 8 * 60_000,
+            },
+          ],
+        });
+
+        const LoroDoc = await loadLoroDocClass();
+        const questionDoc = new LoroDoc();
+        const questionMap = questionDoc.getMap('botQuestion');
+        for (const [key, value] of Object.entries({
+          v: 1,
+          id: demoQuestionId,
+          sessionId: botSessionId,
+          status: 'open',
+          questions: demoQuestionItems,
+          attachments: demoQuestionAttachments,
+          createdAt: now - 8 * 60_000,
+          updatedAt: now - 8 * 60_000,
+        })) {
+          questionMap.set(key, value);
+        }
+        questionDoc.commit();
+        await metaWriter.publishDocUpdate(
+          `session-${botSessionId}`,
+          questionDoc.export({ mode: 'update' })
+        );
+
+        await appendHistory(channelSessionId, {
+          id: randomUUID(),
+          role: 'assistant',
+          timestamp: new Date(now - 3 * 60_000).toISOString(),
+          status: 'handled',
+          items: [
+            {
+              type: 'bot_message',
+              id: 'msg-channel-1',
+              body: 'Release freeze lifts at 14:00 UTC. PR #482 is queued once you approve.',
+              createdAt: now - 3 * 60_000,
+            },
+          ],
+        });
+
+        const inboxDocId = botInboxFlockMod.getBotInboxFlockDocId(workspaceId, localUserId);
+        const makeCard = (card: Record<string, unknown>) => ({
+          key: ['card', String(card.id)],
+          value: {
+            v: 1,
+            forUserId: localUserId,
+            botId: primaryBotId,
+            sourceSessionId: botSessionId,
+            engagementSource: 'auto',
+            engagedAt: now - 5 * 60_000,
+            createdAt: now - 8 * 60_000,
+            updatedAt: now - 2 * 60_000,
+            ...card,
+          },
+        });
+
+        await metaWriter.publishFlockDoc(inboxDocId, [
+          makeCard({
+            id: 'card-decision-rollout',
+            kind: 'decision',
+            status: 'active',
+            priority: 30,
+            isBlocking: true,
+            urgency: 'blocking',
+            effort: 'short',
+            title: 'Rollout target for checkout retries',
+            summary: 'Smoke suite passed (24/24). Pick canary percentage before promoting to prod.',
+            details:
+              'Staging held steady at 0.02% error rate across 30 minutes of replay traffic. PR #482 caps exponential backoff at 8s.',
+            options: [
+              {
+                id: 'canary-10',
+                label: 'Canary 10%',
+                description: 'Monitor p99 latency for 15 minutes before ramping.',
+                recommended: true,
+              },
+              {
+                id: 'full-rollout',
+                label: 'Roll out 100%',
+                description: 'Promote everywhere immediately.',
+              },
+              {
+                id: 'hold',
+                label: 'Hold for tomorrow',
+                description: 'Wait until morning standup.',
+              },
+            ],
+            subject: {
+              kind: 'pr',
+              url: 'https://github.com/acme/checkout-service/pull/482',
+              approvalLabel: 'PR #482 · Retry backoff',
+              headSha: 'a1b2c3d4e5f6',
+              base: 'main',
+            },
+            tickets: ['PAY-412'],
+            connections: ['GitHub', 'Feishu'],
+            attachments: [
+              {
+                label: 'PR #482 diff',
+                ref: 'https://github.com/acme/checkout-service/pull/482',
+                kind: 'link',
+              },
+              { label: 'staging-p99.png', ref: 'image:staging-p99.png', kind: 'image' },
+            ],
+          }),
+          makeCard({
+            id: 'card-permission',
+            kind: 'permission',
+            status: 'active',
+            priority: 40,
+            isBlocking: true,
+            urgency: 'blocking',
+            sourceSessionId: childSessionId,
+            subjectRef: `interaction:${childSessionId}:perm-1`,
+            title: 'Approve command: pnpm test:smoke',
+            summary: 'Canary rollout guardrails wants to run staging smoke checks.',
+          }),
+          makeCard({
+            id: 'card-pr-gate',
+            kind: 'pr_gate',
+            status: 'active',
+            priority: 20,
+            isBlocking: false,
+            urgency: 'important',
+            effort: 'deep',
+            sourceSessionId: childSessionId,
+            subjectRef: `pr:${childSessionId}:https://github.com/acme/checkout-service/pull/482`,
+            title: 'Review & approve PR #482',
+            summary: 'CI green on head a1b2c3d4. Waiting on reviewer sign-off.',
+            details:
+              'Folded follow-up: default rollout plan is **Canary 10%** for 15 minutes before ramping to 100%.',
+            subject: {
+              kind: 'pr',
+              url: 'https://github.com/acme/checkout-service/pull/482',
+              approvalLabel: 'Approve PR #482',
+              headSha: 'a1b2c3d4e5f6',
+              base: 'main',
+              actions: ['approve_pr', 'merge'],
+              lineCount: 412,
+            },
+          }),
+          makeCard({
+            id: 'card-secret',
+            kind: 'secret',
+            status: 'active',
+            priority: 15,
+            isBlocking: false,
+            urgency: 'important',
+            subjectRef: 'secret:github-token',
+            title: 'Reconnect GitHub token',
+            summary: 'Required for posting canary latency snapshots back to PR #482.',
+          }),
+          makeCard({
+            id: 'card-snoozed-docs',
+            kind: 'fyi',
+            status: 'snoozed',
+            priority: 5,
+            isBlocking: false,
+            urgency: 'important',
+            snoozeUntil: now + 3 * 3_600_000,
+            title: 'Update retry runbook after deploy',
+            summary: 'Snoozed until post-rollout metrics settle.',
+          }),
+          makeCard({
+            id: 'card-on-hold',
+            kind: 'fyi',
+            status: 'snoozed',
+            priority: 0,
+            isBlocking: false,
+            urgency: 'low',
+            automaticallyHeld: true,
+            title: 'Weekly error-budget digest',
+            summary: 'Automatically held while rollout decision is active.',
+          }),
+        ]);
+        console.log(`[demo:seed] Seeded Bot Inbox scenario (botId=${primaryBotId})`);
       }
 
       // 3d. Seed Today daily notes (last 7 days) via LoroDoc + Data Plane
@@ -1559,6 +1960,7 @@ async function seedPresetIntoCache(
       workspaceId,
       workspaceSlug,
       machineId,
+      ...(primaryBotId ? { primaryBotId } : {}),
       sessionsByKey,
       ...(Object.keys(botsByKey).length > 0 ? { botsByKey } : {}),
       reposById,
@@ -1593,7 +1995,7 @@ function resolveTargetRoute(
   const raw = requestedRoute ?? scenario.initialPath ?? '/';
   if (raw.startsWith('bot:')) {
     const key = raw.slice('bot:'.length);
-    const botId = meta.botsByKey?.[key];
+    const botId = meta.botsByKey?.[key] ?? (key === 'primary' ? meta.primaryBotId : undefined);
     if (botId) {
       return `/${meta.workspaceSlug}/bots/${encodeURIComponent(botId)}`;
     }

@@ -160,6 +160,7 @@ const LOCAL_STORAGE_CACHE_KEYS = [
   // `@session:` slug → sessionId map (`mention-session-source.ts`); rebuilt from
   // the live session list as soon as a composer mounts.
   'lody:session-mention-slugs',
+  'lody:botSidebarSessionsGrouping:v1',
   WORKSPACE_MEMBERS_DIRECTORY_CACHE_KEY,
   WORKSPACE_SENDER_PROFILES_CACHE_KEY,
   AVATAR_CACHE_INDEX_KEY,

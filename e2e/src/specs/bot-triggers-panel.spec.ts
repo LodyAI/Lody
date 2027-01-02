@@ -1,6 +1,13 @@
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { expect, test } from '../harness/fixtures.js';
-import type { AcpPromptAction } from '../harness/scripted-acp-server.js';
-import { enableBotMode, openBotRoute } from '../support/pages/bot-page.js';
+import { BotLlmSimulator } from '../harness/bot-llm-simulator.js';
+import {
+  enableBotMode,
+  expectBotHeaderName,
+  openBotRoute,
+  openBotSidePanel,
+} from '../support/pages/bot-page.js';
 
 const TRIGGER_NAME = 'Daily Check';
 const TRIGGER_MARKER = '[BOT-TRIGGER-003]';
@@ -9,39 +16,36 @@ const ROUTINE_MARKDOWN = `${ROUTINE_SUMMARY}\n\nNo open blockers detected in syn
 const DECISION_MARKDOWN = 'Error rate spiked to 12%.';
 const DECISION_CARD_TITLE = 'Rollback deployment?';
 const DECISION_ACTION_LABEL = 'Rollback now';
+const PREFLIGHT_TRIGGER_NAME = 'Preflight Sweep';
 
 test(
-  'create a Notify-Only Schedule trigger in the Connectors panel, run manually, and inspect routine vs needs_decision receipts',
+  'create Schedule triggers with Sweep preset and zero-token local Preflight script, inspect routine vs needs_decision receipts, and verify deduplication and error containment',
   {
     tag: ['@lody', '@essence', '@P1', '@runtime-simulator', '@isolated', '@LODY-BOT-003'],
   },
-  async ({ desktop, startAcp }) => {
+  async ({ desktop, harness, perf, startAcp }) => {
     const handledTriggerSessions = new Set<string>();
-    let triggerRunCount = 0;
+    let dailyRunCount = 0;
 
-    const acp = await startAcp({
-      capabilities: { systemPrompt: true, httpMcp: true, connectMcp: true },
-      onPrompt: (ctx): AcpPromptAction => {
-        if (ctx.promptText.includes(TRIGGER_MARKER) && !handledTriggerSessions.has(ctx.sessionId)) {
-          handledTriggerSessions.add(ctx.sessionId);
-          triggerRunCount += 1;
-          if (triggerRunCount === 1) {
-            return {
-              type: 'call-mcp',
-              emitToolCall: true,
-              calls: [
-                {
+    const simulator = new BotLlmSimulator({
+      handlers: [
+        (ctx) => {
+          if (ctx.role !== 'trigger') return null;
+          if (
+            ctx.promptText.includes(TRIGGER_MARKER) &&
+            !handledTriggerSessions.has(ctx.sessionId)
+          ) {
+            if (ctx.stepIndex === 0) {
+              dailyRunCount += 1;
+              if (dailyRunCount === 1) {
+                return {
+                  op: 'tool_call',
                   name: 'lody_bot_send_message',
                   arguments: { markdown: ROUTINE_MARKDOWN },
-                },
-              ],
-            };
-          }
-          return {
-            type: 'call-mcp',
-            emitToolCall: true,
-            calls: [
-              {
+                };
+              }
+              return {
+                op: 'tool_call',
                 name: 'lody_bot_send_message',
                 arguments: {
                   markdown: DECISION_MARKDOWN,
@@ -60,19 +64,33 @@ test(
                           mode: 'send',
                         },
                       },
+                      {
+                        id: 'monitor',
+                        label: 'Keep monitoring',
+                        tone: 'default',
+                        intent: {
+                          kind: 'bot_prompt',
+                          prompt: '[BOT-TRIGGER-MONITOR] Continue monitoring error rate.',
+                          mode: 'send',
+                        },
+                      },
                     ],
                   },
                 },
-              },
-            ],
-          };
-        }
-        return { type: 'reply', text: 'Ack.' };
-      },
+              };
+            }
+            handledTriggerSessions.add(ctx.sessionId);
+            return { op: 'finish', stopReason: 'end_turn' };
+          }
+          return null;
+        },
+      ],
     });
 
+    const acp = await startAcp(simulator.toServerOptions());
+
     const seededAgent = await desktop.seedAgent({
-      name: 'Bot Trigger Scripted Agent',
+      name: 'Bot Trigger Simulator Agent',
       server: acp,
       select: false,
     });
@@ -85,10 +103,9 @@ test(
       agentConfigId: seededAgent.id,
     });
     await openBotRoute(desktop, bot.id);
-    await expect(desktop.page.getByTestId('bot-session-top-bar')).toContainText('Atlas Bot', {
-      timeout: 15_000,
-    });
+    await expectBotHeaderName(desktop.page, 'Atlas Bot');
 
+    await openBotSidePanel(desktop.page);
     await desktop.page.getByRole('tab', { name: 'Connectors', exact: true }).click();
     const panel = desktop.page.getByTestId('coordinator-connectors-panel');
     await expect(panel).toBeVisible({ timeout: 10_000 });
@@ -138,8 +155,9 @@ test(
     );
     const triggerTools = triggerMcpConnected?.mcpTools?.lody ?? [];
     expect(triggerTools).toEqual(
-      expect.arrayContaining(['lody_bot_send_message', 'lody_bot_work_item'])
+      expect.arrayContaining(['lody_bot_send_message', 'lody_bot_inbox', 'lody_bot_promise'])
     );
+    expect(triggerTools).not.toContain('lody_bot_work_item');
     expect(triggerTools).not.toContain('lody_bot_request');
 
     await expect(runNowButton).toBeEnabled({ timeout: 15_000 });
@@ -167,6 +185,108 @@ test(
       'false'
     );
 
+    // Part 2: Sweep/Heartbeat preset + Zero-token local Preflight script
+    // Uses a deterministic local control file in the isolated E2E root to drive:
+    //   mode=skip  -> { run: false } (0 ACP turns)
+    //   mode=novel -> { items: [{ id: 'inc-1', version: 'v1', summary: 'CPU high' }] } (1 ACP turn)
+    //   mode=novel (again, same id+version) -> deduplicated by SQLite preflight state (0 ACP turns)
+    const controlFile = join(harness.getIsolatedRoot(), 'preflight-mode.txt');
+    writeFileSync(controlFile, 'skip', 'utf8');
+    const preflightScript = [
+      "import fs from 'node:fs';",
+      `const mode = fs.readFileSync(${JSON.stringify(controlFile)}, 'utf8').trim();`,
+      'const outFile = process.env.LODY_OUTPUT_FILE;',
+      "if (mode === 'skip') {",
+      '  fs.writeFileSync(outFile, JSON.stringify({ run: false }));',
+      "} else if (mode === 'novel') {",
+      "  fs.writeFileSync(outFile, JSON.stringify({ items: [{ id: 'inc-1', version: 'v1', title: 'CPU high', body: 'API latency spiked' }] }));",
+      '} else {',
+      "  process.stderr.write('synthetic preflight failure');",
+      '  process.exit(2);',
+      '}',
+    ].join('\n');
+
+    await addHeader.click();
+    await expect(pluginGrid).toBeVisible({ timeout: 10_000 });
+    await pluginGrid.locator('[data-connector-card="schedule"]').click();
+
+    await panel.locator('[data-schedule-sweep-preset]').click();
+    await panel.getByPlaceholder('Scheduled Check-in').fill(PREFLIGHT_TRIGGER_NAME);
+    await panel.locator('[data-trigger-preflight-add]').click();
+    const preflightCard = panel.locator('[data-trigger-preflight-card]');
+    await expect(preflightCard).toBeVisible({ timeout: 10_000 });
+    await preflightCard.getByRole('radio', { name: 'Node', exact: true }).click();
+    await preflightCard.locator('[data-trigger-preflight-script]').fill(preflightScript);
+    await panel.getByRole('button', { name: 'Save & Enable', exact: true }).click();
+
+    const preflightMounted = panel
+      .locator('[data-testid^="mounted-connector-"]')
+      .filter({ hasText: PREFLIGHT_TRIGGER_NAME })
+      .first();
+    await expect(preflightMounted).toBeVisible({ timeout: 15_000 });
+    const preflightRunBtn = preflightMounted.locator('button[title="Run now"]');
+
+    // 1) Zero-token skip: { run: false } must invoke 0 new ACP turns.
+    const promptsBeforeSkip = acp.turnEvents().filter((e) => e.event === 'prompt-start').length;
+    await perf.measure(
+      {
+        id: 'bot.trigger.preflight-zero-token',
+        namespace: 'bot-preflight-and-resilience',
+        action: 'Run Schedule trigger with local preflight script returning run:false',
+        observableResponse:
+          'Preflight executes locally and completes cleanly with 0 ACP prompt turns',
+        acp,
+      },
+      async () => {
+        await preflightRunBtn.click();
+        await expect(preflightRunBtn).toBeEnabled({ timeout: 15_000 });
+      }
+    );
+    expect(acp.turnEvents().filter((e) => e.event === 'prompt-start').length).toBe(
+      promptsBeforeSkip
+    );
+
+    // 2) Novel preflight item -> dispatches 1 ACP trigger turn and renders completed receipt.
+    writeFileSync(controlFile, 'novel', 'utf8');
+    await preflightRunBtn.click();
+    await acp.waitForEvent(
+      (event) =>
+        event.event === 'prompt-start' &&
+        event.purpose === 'turn' &&
+        Boolean(event.promptText?.includes('CPU high')),
+      30_000,
+      'novel preflight item ACP turn'
+    );
+    await expect(
+      desktop.page
+        .locator('[data-bot-trigger-receipt-outcome="completed"]')
+        .filter({ hasText: 'CPU high' })
+        .first()
+    ).toBeVisible({ timeout: 30_000 });
+    const promptsAfterNovel = acp.turnEvents().filter((e) => e.event === 'prompt-start').length;
+    expect(promptsAfterNovel).toBe(promptsBeforeSkip + 1);
+
+    // 3) Re-running with the exact same (id, version) deduplicates in SQLite -> 0 new ACP turns!
+    await expect(preflightRunBtn).toBeEnabled({ timeout: 15_000 });
+    await preflightRunBtn.click();
+    await expect(preflightRunBtn).toBeEnabled({ timeout: 15_000 });
+    expect(acp.turnEvents().filter((e) => e.event === 'prompt-start').length).toBe(
+      promptsAfterNovel
+    );
+
+    // 4) Non-destructive error containment: failing preflight script surfaces error without spawning ACP turn.
+    writeFileSync(controlFile, 'error', 'utf8');
+    await preflightRunBtn.click();
+    await expect(preflightMounted).toContainText('synthetic preflight failure', {
+      timeout: 15_000,
+    });
+    expect(acp.turnEvents().filter((e) => e.event === 'prompt-start').length).toBe(
+      promptsAfterNovel
+    );
+
+    // Clean up both triggers.
+    await preflightMounted.locator('button[title="Delete"]').click();
+    await expect(preflightMounted).toHaveCount(0, { timeout: 15_000 });
     await mountedCard.locator('button[title="Delete"]').click();
     await expect(mountedCard).toHaveCount(0, { timeout: 15_000 });
 

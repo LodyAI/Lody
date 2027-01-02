@@ -937,6 +937,14 @@ export type SessionExecutionServiceDeps = {
   recordNativeWorkInterrupted?: (sessionId: SessionId, turnId: string) => Promise<void>;
   /** Persists the notice that the agent ended this Turn as cancelled without a user Stop. */
   recordTurnCancelledByAgent?: (sessionId: SessionId, turnId: string) => Promise<void>;
+  /** Harness-agnostic Bot turn-control gate and anti-silence yield guard. */
+  botTurnController?: import('@/bot/bot-turn-controller').BotTurnController;
+  /** Persists a visible warning when a Bot turn exhausts silence nudges without replying or stopping. */
+  recordBotSilentTurnWarning?: (
+    sessionId: SessionId,
+    turnId: string,
+    continuations: number
+  ) => Promise<void>;
   maybeGenerateAndStoreSessionTitle: (
     sessionId: SessionId,
     cliType: AgentConfigCliType,
@@ -2821,6 +2829,7 @@ export class SessionExecutionService {
           // A steered input carries no verified principal of its own here.
           runtime.encryptedPrincipal = undefined;
           runtime.encryptedOrigin = undefined;
+          this.deps.botTurnController?.onFreshInputAccepted(options.sessionId, runtime.turnId);
           runtime.invocation = {
             sourceTurnId: options.userTurnId,
             requesterUserId: options.userId,
@@ -2883,6 +2892,11 @@ export class SessionExecutionService {
           dispatchSource: 'rpc',
           sessionDoc,
         });
+        if (currentExposeBotTools !== 'none' && currentExposeBotTools !== 'collab_request') {
+          this.deps.botTurnController?.beginTurn(options.sessionId, nextTurnId, {
+            coordinator: true,
+          });
+        }
         // Advance the live handle synchronously with beginConversationTurn so a Stop
         // arriving during createAssistantEntryForTurn matches this exact handle.
         Effect.runSync(runtime.handle.advanceTurn(nextTurnId));
@@ -6709,6 +6723,17 @@ export class SessionExecutionService {
               runtime.inboxOwner?.register(sessionExecutionResource(activeSession));
               runtime.terminateSessionOnCancel = false;
               self.deps.activateConversationTurnForACPUpdates(sessionId, runtime.turnId);
+              const botExposure = activeSession.getExposeBotTools?.() ?? 'none';
+              const guardBotTurn = Boolean(
+                self.deps.botTurnController &&
+                botExposure !== 'none' &&
+                botExposure !== 'collab_request'
+              );
+              if (guardBotTurn) {
+                self.deps.botTurnController!.beginTurn(sessionId, runtime.turnId, {
+                  coordinator: true,
+                });
+              }
 
               yield* Effect.acquireUseRelease(
                 runtime.handle.setPhase('prompting').pipe(Effect.as(activeSession)),
@@ -6837,6 +6862,83 @@ export class SessionExecutionService {
                             }
                           }
                           await self.awaitPromptHandoffTail(runtime, initialRun);
+                          while (
+                            guardBotTurn &&
+                            !runtime.cancelRequested &&
+                            !runtime.promptFailed &&
+                            runtime.pluginStopReason === 'end_turn'
+                          ) {
+                            const activeTurnIdForGuard = runtime.turnId;
+                            const decision = self.deps.botTurnController!.evaluateYield(
+                              sessionId,
+                              activeTurnIdForGuard
+                            );
+                            if (decision.action === 'end') {
+                              break;
+                            }
+                            if (decision.action === 'exhausted') {
+                              self.deps.logger.warn(
+                                `[${sessionId}] Bot turn ${activeTurnIdForGuard} ended without lody_bot_send_message or lody_bot_stop after ${decision.continuations} nudge(s) (pendingDispatches=${decision.pendingDispatchCount})`
+                              );
+                              await self.deps
+                                .recordBotSilentTurnWarning?.(
+                                  sessionId,
+                                  activeTurnIdForGuard,
+                                  decision.continuations
+                                )
+                                .catch((error) => {
+                                  self.deps.logger.debug(
+                                    `[${sessionId}] Failed to record Bot silent-turn warning: ${formatErrorMessage(error)}`
+                                  );
+                                });
+                              break;
+                            }
+                            if (
+                              runtime.cancelRequested ||
+                              activeSession.agentClient !== agentClient ||
+                              activeSession.acpSessionId !== acpSessionId
+                            ) {
+                              break;
+                            }
+                            self.deps.logger.debug(
+                              `[${sessionId}] Bot turn guard nudging ${activeTurnIdForGuard} (${decision.continuation}, reason=${decision.reason})`
+                            );
+                            // Re-enter 'prompting' before submitting the nudge so
+                            // `awaitPromptHandoffTail` sees `promptInFlight === true`
+                            // and a fresh user steer arriving during the nudge is accepted.
+                            if (!Effect.runSync(runtime.handle.setPhase('prompting'))) {
+                              break;
+                            }
+                            if (!runtime.cancelRequested) {
+                              runtime.steerWaitController = new AbortController();
+                            }
+                            runtime.pluginStopReason = undefined;
+                            const nudgeRaw = agentClient.prompt(
+                              acpSessionId,
+                              [{ type: 'text', text: decision.message }],
+                              { signal }
+                            );
+                            runtime.rawPromptCompletion = nudgeRaw.then(
+                              () => undefined,
+                              (cause) => {
+                                const classified = classifyTurnSubmissionFailure(
+                                  cause,
+                                  runtime.submissionOutcome
+                                );
+                                if (classified.outcome && !runtime.submissionOutcome) {
+                                  runtime.submissionOutcome = classified.outcome;
+                                }
+                                runtime.disconnectedTransport = classified.disconnectedTransport;
+                              }
+                            );
+                            void self.clientLossRawWork.track(runtime.rawPromptCompletion);
+                            runtime.inboxOwner?.track(runtime.rawPromptCompletion);
+                            const nudgeRun = self.createPromptHandoffRun({
+                              turnId: activeTurnIdForGuard,
+                              promptPromise: nudgeRaw,
+                            });
+                            await self.awaitPromptHandoffTail(runtime, nudgeRun);
+                          }
                         }
                       )
                     )
@@ -6849,6 +6951,7 @@ export class SessionExecutionService {
                     ),
                 () =>
                   Effect.gen(function* () {
+                    self.deps.botTurnController?.clearTurn(sessionId, runtime.turnId);
                     if (runtime.handle.phase === 'prompting') {
                       yield* runtime.handle.setPhase('preparing');
                     }

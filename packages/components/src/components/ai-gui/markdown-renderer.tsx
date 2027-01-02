@@ -55,6 +55,7 @@ import {
   ExternalLink,
   GitPullRequestArrow,
   Globe,
+  Inbox,
   MessagesSquare,
   NotebookPen,
   SlidersHorizontal,
@@ -94,8 +95,10 @@ import {
 import { usePrLinkInterceptor, usePrLinkPanelOpener } from './pr-link-context';
 import {
   parseAppActionLinkHref,
+  parseBotInboxLinkHref,
   parseSessionLinkHref,
   useAppActionLinkNavigator,
+  useBotInboxLinkBridge,
   useExternalLinkHandler,
   useSessionLinkNavigator,
   useTodayLinkNavigator,
@@ -936,6 +939,51 @@ function MarkdownResourceChip({
   );
 }
 
+const inboxLinkStyles = stylex.create({
+  handled: {
+    color: colors.secondaryLabel,
+    textDecoration: 'line-through',
+  },
+});
+
+function MarkdownInboxLink({
+  cardId,
+  children,
+  inert,
+  xstyle,
+}: {
+  cardId: string;
+  xstyle?: stylex.StyleXStyles;
+  children: ReactNode;
+  inert: boolean;
+}) {
+  const bridge = useBotInboxLinkBridge();
+  const externalHandler = useExternalLinkHandler();
+  const title = markdownLinkText(children).trim() || cardId;
+  const handled = bridge?.isHandled?.(cardId) === true;
+  const onClick = inert
+    ? null
+    : bridge
+      ? () => bridge.openInboxCard(cardId)
+      : externalHandler
+        ? () => {
+            externalHandler(`inbox:${cardId}`, title);
+          }
+        : null;
+  return (
+    <MarkdownResourceChip
+      icon={Inbox}
+      title={title}
+      dataAttr={{
+        'data-inbox-link': cardId,
+        'data-inbox-handled': handled ? 'true' : 'false',
+      }}
+      xstyle={handled ? [xstyle, inboxLinkStyles.handled] : xstyle}
+      onClick={onClick}
+    />
+  );
+}
+
 function MarkdownSessionLink({
   target,
   children,
@@ -1602,6 +1650,7 @@ const MERMAID_FENCE_PATTERN = /^[ \t]{0,3}(?:`{3,}|~{3,})[ \t]*mermaid\b/mu;
 
 const markdownUrlTransform: UrlTransform = (value) =>
   isMarkdownAgentFileHref(value) ||
+  parseBotInboxLinkHref(value) !== null ||
   parseSessionLinkHref(value) ||
   parseTodayLink(value) !== null ||
   parseAppActionLinkHref(value) !== null
@@ -2087,6 +2136,18 @@ const createMarkdownComponents = ({
         <a {...rest} href={href}>
           <MarkdownInsideLinkContext.Provider value>{children}</MarkdownInsideLinkContext.Provider>
         </a>
+      );
+    }
+    const linkedInboxCardId = parseBotInboxLinkHref(href);
+    if (linkedInboxCardId) {
+      return (
+        <MarkdownInboxLink
+          cardId={linkedInboxCardId}
+          inert={readonly}
+          xstyle={partStyles?.referenceChip}
+        >
+          <MarkdownInsideLinkContext.Provider value>{children}</MarkdownInsideLinkContext.Provider>
+        </MarkdownInboxLink>
       );
     }
     const linkedSession = parseSessionLink(href);

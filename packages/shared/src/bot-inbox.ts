@@ -134,13 +134,20 @@ export type BotInboxOption = z.infer<typeof BotInboxOptionSchema>;
 
 export const BotInboxSubjectSchema = z
   .object({
-    kind: z.enum(['pr', 'doc', 'change']),
-    url: httpUrlSchema.optional(),
+    kind: z
+      .enum(['pr', 'doc', 'change', 'preview'])
+      .describe(
+        '"pr" for a pull request (one card per PR; for a stacked PR series, file a single card on the lowest open PR), "doc" for a document the user explicitly asked for (keep background links in details), "change" for a permission/config change request, or "preview" for a live Web Preview or iOS Simulator in a child session.'
+      ),
+    url: httpUrlSchema
+      .optional()
+      .describe('PR URL, document URL, or live preview URL (http/https without credentials).'),
     actions: z
       .array(z.enum(['approve_pr', 'merge']))
       .max(8)
-      .optional(),
-    filename: z.string().trim().min(1).max(240).optional(),
+      .optional()
+      .describe('Requested PR actions shown as badges on the PR card.'),
+    filename: z.string().trim().min(1).max(240).optional().describe('Document filename.'),
     lineCount: z.number().int().nonnegative().optional(),
     pageCount: z.number().int().nonnegative().optional(),
     changeKind: z.string().trim().min(1).max(80).optional(),
@@ -150,20 +157,90 @@ export const BotInboxSubjectSchema = z
     base: z.string().trim().min(1).max(128).optional(),
     mergeMethod: z.enum(['squash', 'merge', 'rebase']).optional(),
     conflictWithheldMerge: z.boolean().optional(),
+    previewKind: z
+      .enum(['web', 'ios_simulator'])
+      .optional()
+      .describe(
+        'For kind "preview" (or PR cards with a live preview): "web" for a live Web Preview or "ios_simulator" for an iOS Simulator.'
+      ),
+    targetSessionId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(200)
+      .optional()
+      .describe('Child session ID owning the live Web Preview or iOS Simulator.'),
+    deviceLabel: z
+      .string()
+      .trim()
+      .min(1)
+      .max(120)
+      .optional()
+      .describe(
+        'Short device or server label on a preview card (e.g. "iPhone 16 Pro", "localhost:3000").'
+      ),
+    previewSessionId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(200)
+      .optional()
+      .describe(
+        'Optional child session ID whose live Web Preview or iOS Simulator can be opened from a PR card.'
+      ),
   })
   .strict();
 
 export type BotInboxSubject = z.infer<typeof BotInboxSubjectSchema>;
 
+export const BOT_INBOX_ATTACHMENT_KINDS = ['image', 'recording', 'file', 'link'] as const;
+export type BotInboxAttachmentKind = (typeof BOT_INBOX_ATTACHMENT_KINDS)[number];
+
 export const BotInboxAttachmentSchema = z
   .object({
-    label: z.string().trim().min(1).max(120),
-    ref: inboxAttachmentRefSchema,
-    kind: z.enum(['image', 'file', 'link']).optional(),
+    label: z
+      .string()
+      .trim()
+      .min(1)
+      .max(120)
+      .describe(
+        'Short label, 3 words or fewer (e.g. "Test recording", "Screenshot", "Updated header").'
+      ),
+    ref: inboxAttachmentRefSchema.describe(
+      'Persisted session attachment ref ("image:<id>" or "file:<id>") or safe http(s) URL.'
+    ),
+    kind: z
+      .enum(BOT_INBOX_ATTACHMENT_KINDS)
+      .optional()
+      .describe(
+        '"image" for screenshots, "recording" for screen/browser video recordings (.mp4/.webm/.mov), "file" for downloads, or "link" for web URLs.'
+      ),
   })
   .strict();
 
 export type BotInboxAttachment = z.infer<typeof BotInboxAttachmentSchema>;
+
+/**
+ * MCP input schema for inbox attachments: accepts persisted refs (`image:<id>`,
+ * `file:<id>`), safe http(s) URLs, OR local workspace file paths which the
+ * daemon uploads and normalizes into `image:<id>` / `file:<id>` before saving.
+ */
+export const BotInboxAttachmentInputSchema = z
+  .object({
+    label: BotInboxAttachmentSchema.shape.label,
+    ref: z
+      .string()
+      .trim()
+      .min(1)
+      .max(2048)
+      .describe(
+        'Session attachment ref ("image:<id>" or "file:<id>"), workspace file path (auto-uploaded into an image:/file: ref), or safe http(s) URL.'
+      ),
+    kind: BotInboxAttachmentSchema.shape.kind,
+  })
+  .strict();
+
+export type BotInboxAttachmentInput = z.infer<typeof BotInboxAttachmentInputSchema>;
 
 export const BotInboxResolutionSchema = z
   .object({
@@ -286,7 +363,9 @@ export type BotInboxHumanAction =
   | { readonly kind: 'dismiss'; readonly reason?: string; readonly notifyAgent?: boolean }
   | { readonly kind: 'snooze'; readonly until: number }
   | { readonly kind: 'unsnooze' }
-  | { readonly kind: 'approve_merge'; readonly mergeMethod?: 'merge' | 'squash' | 'rebase' };
+  | { readonly kind: 'approve_merge'; readonly mergeMethod?: 'merge' | 'squash' | 'rebase' }
+  | { readonly kind: 'submit_secret'; readonly secretValue: string }
+  | { readonly kind: 'decline_secret'; readonly reason?: string };
 
 export const BotInboxHumanActionSchema = z.discriminatedUnion('kind', [
   z
@@ -325,6 +404,20 @@ export const BotInboxHumanActionSchema = z.discriminatedUnion('kind', [
       kind: z.literal('approve_merge'),
       cardId: z.string().trim().min(1).max(128),
       mergeMethod: z.enum(['merge', 'squash', 'rebase']).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('submit_secret'),
+      cardId: z.string().trim().min(1).max(128),
+      secretValue: z.string().min(1).max(8192),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('decline_secret'),
+      cardId: z.string().trim().min(1).max(128),
+      reason: z.string().trim().max(500).optional(),
     })
     .strict(),
 ]);
@@ -958,11 +1051,18 @@ export function applyHumanInboxAction(
     action.kind !== 'approve_merge',
     'approve_merge requires GitHub execution via BotInboxService'
   );
+  assertValid(
+    action.kind !== 'submit_secret' && action.kind !== 'decline_secret',
+    'secret actions require BotInboxService'
+  );
   const prGateAllowed =
-    existing.kind === 'pr_gate' &&
+    (existing.kind === 'pr_gate' || existing.subject?.kind === 'pr') &&
+    (action.kind === 'dismiss' || action.kind === 'snooze' || action.kind === 'unsnooze');
+  const secretAllowed =
+    existing.kind === 'secret' &&
     (action.kind === 'dismiss' || action.kind === 'snooze' || action.kind === 'unsnooze');
   assertValid(
-    isGenericInboxSettleAllowed(existing) || prGateAllowed,
+    isGenericInboxSettleAllowed(existing) || prGateAllowed || secretAllowed,
     'domain inbox cards require their own settlement path'
   );
   const next: BotInboxCardDoc = { ...existing };

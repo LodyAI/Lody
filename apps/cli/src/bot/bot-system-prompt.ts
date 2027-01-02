@@ -10,12 +10,16 @@ import {
   type SessionBotKind,
 } from '@lody/shared';
 import botSystemPrompt from './bot-system-prompt.md?raw';
+import botChildSystemPrompt from './bot-child-system-prompt.md?raw';
 import botTriggerSystemPrompt from './bot-trigger-system-prompt.md?raw';
 import botCollabRequestSystemPrompt from './bot-collab-request-system-prompt.md?raw';
 import botChannelSystemPrompt from './bot-channel-system-prompt.md?raw';
 
 /** Internal operational protocol for a Bot conversation (`SessionMeta.bot` v1). */
 export const BOT_SYSTEM_PROMPT = botSystemPrompt.trimEnd();
+
+/** Worker discipline protocol for a Bot-started child session (`bot_child`). */
+export const BOT_CHILD_SYSTEM_PROMPT = botChildSystemPrompt.trimEnd();
 
 /** Lean headless protocol for background trigger contexts (`contextKind: 'trigger'`). */
 const BOT_TRIGGER_SYSTEM_PROMPT = botTriggerSystemPrompt.trimEnd();
@@ -58,6 +62,18 @@ const formatMountedMemorySection = (options: {
   }
   return parts.length > 0 ? `Mounted Memory\n\n${parts.join('\n\n')}` : undefined;
 };
+
+/**
+ * Builds the ACP client system prompt for a Bot-started child worker session
+ * (`bot_child` exposure). Keeps the child's execution contract, UI recording
+ * workflow, parent-Bot messaging, and 3-state verification honesty explicit
+ * without leaking the parent Bot's orchestrator-only rules.
+ */
+export function resolveBotChildSystemPrompt(owningBot?: BotProfile | null): string {
+  const botName = owningBot?.name?.trim();
+  if (!botName) return BOT_CHILD_SYSTEM_PROMPT;
+  return `Owning Bot: "${botName}".\n\n${BOT_CHILD_SYSTEM_PROMPT}`;
+}
 
 /**
  * Builds the ACP client system prompt for a Bot conversation, or returns

@@ -10,11 +10,19 @@ import {
   type SessionId,
   type WorkspaceBot,
 } from '@lody/shared';
-import { useAtomValue } from 'jotai';
+import { atom, useAtom, useAtomValue } from 'jotai';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { acquireBotChatsRoom, peekBotChatsRoom } from '@/lib/bot-flock-rooms';
 import { deleteWorkspaceBotChat, writeWorkspaceBotChat } from '@/lib/workspace-catalog-write';
+
+export interface BotChatThreadSummary {
+  readonly id: string;
+  readonly label: string;
+  readonly lastActivityTs?: number;
+}
+
+export type BotChannelSurfaceTab = 'chat' | 'tasks';
 
 const readPref = <T>(key: string, fallback: T): T => {
   try {
@@ -34,8 +42,46 @@ const writePref = (key: string, value: unknown): void => {
 };
 
 /**
+ * Shared reactive atoms so the Bot sidebar (`BotChatsHost`) and main Bot view
+ * (`BotDetail` / `BotChatSurface`) stay in lockstep when toggling Channel view,
+ * Compact view, Pins, read receipts, live channel threads, or channel tabs.
+ */
+const botChatsLayoutByKeyAtom = atom<Readonly<Record<string, BotChatLayout>>>({});
+const botChatsCompactByKeyAtom = atom<Readonly<Record<string, boolean>>>({});
+const botChatsIntroSeenByKeyAtom = atom<Readonly<Record<string, boolean>>>({});
+const botChatsPinsByKeyAtom = atom<Readonly<Record<string, readonly string[]>>>({});
+const botChatsReadAtByKeyAtom = atom<Readonly<Record<string, Readonly<Record<string, number>>>>>(
+  {}
+);
+
+export const botChatThreadsByChatIdAtom = atom<
+  ReadonlyMap<string, readonly BotChatThreadSummary[]>
+>(new Map());
+
+export const botActiveThreadAtom = atom<{
+  readonly chatId: string;
+  readonly threadRootId: string;
+} | null>(null);
+
+export const botOpenThreadRequestAtom = atom<{
+  readonly chatId: string;
+  readonly threadRootId: string;
+  readonly label?: string;
+  readonly nonce: number;
+} | null>(null);
+
+export const botChannelTabByChatIdAtom = atom<Readonly<Record<string, BotChannelSurfaceTab>>>({});
+
+export const botChatSettingsRequestAtom = atom<{
+  readonly chatId: string;
+  readonly rename?: boolean;
+  readonly nonce: number;
+} | null>(null);
+
+/**
  * Live subscription and mutations for the workspace Bot group-chats Flock (`{workspaceId}:bc`).
- * All reads fail closed through `canAccessBotChat`; user preferences stay local per account.
+ * All reads fail closed through `canAccessBotChat`; user preferences stay local per account
+ * and synchronize immediately across sidebar and main chat surfaces via Jotai atoms.
  */
 export function useBotChats(input: {
   readonly currentUserId: string | null | undefined;
@@ -48,19 +94,32 @@ export function useBotChats(input: {
   const userKey = currentUserId?.trim() || 'anon';
 
   const layoutKey = `lody:bot-chats:layout:${userKey}:${workspaceKey}`;
+  const compactKey = `lody:bot-chats:compact:${userKey}:${workspaceKey}`;
   const introKey = `lody:bot-chats:channel-intro-seen:${userKey}`;
   const pinsKey = `lody:bot-chats:pins:${userKey}:${workspaceKey}`;
+  const readAtKey = `lody:bot-chats:read-at:${userKey}:${workspaceKey}`;
 
   const [chatsMap, setChatsMap] = useState<Readonly<Record<string, BotChatDoc>>>(() =>
     enabled ? (peekBotChatsRoom(runtime) ?? {}) : {}
   );
-  const [layout, setLayoutState] = useState<BotChatLayout>(() =>
-    readPref<BotChatLayout>(layoutKey, 'bubbles')
+  const [layoutByKey, setLayoutByKey] = useAtom(botChatsLayoutByKeyAtom);
+  const [compactByKey, setCompactByKey] = useAtom(botChatsCompactByKeyAtom);
+  const [introByKey, setIntroByKey] = useAtom(botChatsIntroSeenByKeyAtom);
+  const [pinsByKey, setPinsByKey] = useAtom(botChatsPinsByKeyAtom);
+  const [readAtByKey, setReadAtByKey] = useAtom(botChatsReadAtByKeyAtom);
+
+  const layout: BotChatLayout =
+    layoutByKey[layoutKey] ?? readPref<BotChatLayout>(layoutKey, 'bubbles');
+  const compactView: boolean = compactByKey[compactKey] ?? readPref<boolean>(compactKey, false);
+  const channelIntroSeen: boolean = introByKey[introKey] ?? readPref<boolean>(introKey, false);
+  const pinnedIds: readonly string[] = useMemo(
+    () => pinsByKey[pinsKey] ?? readPref<string[]>(pinsKey, []),
+    [pinsByKey, pinsKey]
   );
-  const [channelIntroSeen, setChannelIntroSeenState] = useState<boolean>(() =>
-    readPref<boolean>(introKey, false)
+  const readAtByChatId: Readonly<Record<string, number>> = useMemo(
+    () => readAtByKey[readAtKey] ?? readPref<Record<string, number>>(readAtKey, {}),
+    [readAtByKey, readAtKey]
   );
-  const [pinnedIds, setPinnedIdsState] = useState<string[]>(() => readPref<string[]>(pinsKey, []));
 
   useEffect(() => {
     if (!enabled || !runtime) {
@@ -86,30 +145,53 @@ export function useBotChats(input: {
 
   const setLayout = useCallback(
     (next: BotChatLayout) => {
-      setLayoutState(next);
       writePref(layoutKey, next);
+      setLayoutByKey((prev) => ({ ...prev, [layoutKey]: next }));
     },
-    [layoutKey]
+    [layoutKey, setLayoutByKey]
+  );
+
+  const setCompactView = useCallback(
+    (next: boolean) => {
+      writePref(compactKey, next);
+      setCompactByKey((prev) => ({ ...prev, [compactKey]: next }));
+    },
+    [compactKey, setCompactByKey]
   );
 
   const markChannelIntroSeen = useCallback(() => {
-    setChannelIntroSeenState(true);
     writePref(introKey, true);
-  }, [introKey]);
+    setIntroByKey((prev) => ({ ...prev, [introKey]: true }));
+  }, [introKey, setIntroByKey]);
 
   const togglePin = useCallback(
     (chatId: string, pinned: boolean) => {
-      setPinnedIdsState((prev) => {
+      setPinsByKey((prev) => {
+        const current = prev[pinsKey] ?? readPref<string[]>(pinsKey, []);
         const next = pinned
-          ? prev.includes(chatId)
-            ? prev
-            : [chatId, ...prev]
-          : prev.filter((id) => id !== chatId);
+          ? current.includes(chatId)
+            ? current
+            : [chatId, ...current]
+          : current.filter((id) => id !== chatId);
         writePref(pinsKey, next);
-        return next;
+        return { ...prev, [pinsKey]: next };
       });
     },
-    [pinsKey]
+    [pinsKey, setPinsByKey]
+  );
+
+  const markChatRead = useCallback(
+    (chatId: string, atTimestamp?: number) => {
+      const ts = Math.max(getServerNow(), atTimestamp ?? 0);
+      setReadAtByKey((prev) => {
+        const current = prev[readAtKey] ?? readPref<Record<string, number>>(readAtKey, {});
+        if ((current[chatId] ?? 0) >= ts) return prev;
+        const next = { ...current, [chatId]: ts };
+        writePref(readAtKey, next);
+        return { ...prev, [readAtKey]: next };
+      });
+    },
+    [readAtKey, setReadAtByKey]
   );
 
   const createChat = useCallback(
@@ -136,9 +218,10 @@ export function useBotChats(input: {
         { repo: runtime.repo, workspaceId: runtime.workspaceId, writer: runtime.writer },
         doc
       );
+      markChatRead(doc.chatId, doc.updatedAt);
       return doc;
     },
-    [currentUserId, runtime]
+    [currentUserId, markChatRead, runtime]
   );
 
   const renameChat = useCallback(
@@ -221,7 +304,7 @@ export function useBotChats(input: {
               actorUserId: currentUserId,
               ...(memberName ? { actorName: memberName } : {}),
               memberUserId: currentUserId,
-              ...(memberName ? { memberName } : {}),
+              ...(memberName ? { memberName: memberName } : {}),
             },
           });
           await runtime.writer.appendSessionHistory(chat.sessionId, entry).catch(() => {});
@@ -236,10 +319,14 @@ export function useBotChats(input: {
     chats: accessibleChats,
     layout,
     setLayout,
+    compactView,
+    setCompactView,
     channelIntroSeen,
     markChannelIntroSeen,
     pinnedChatIds,
     togglePin,
+    readAtByChatId,
+    markChatRead,
     createChat,
     renameChat,
     addMember,

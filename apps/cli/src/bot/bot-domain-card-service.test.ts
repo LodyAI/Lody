@@ -192,11 +192,13 @@ describe('BotDomainCardService', () => {
     expect(resynced?.title).toBe('Merge PR #42');
   });
 
-  it('reconciles open PR cards from live poller observations without creating unsolicited cards', async () => {
+  it('auto-creates Needs You review cards for new open PRs, skips draft/closed, and settles on merge without resurrecting', async () => {
     const now = { value: 1_000 };
-    const { domain } = await createHarness(now);
+    const { domain, inbox } = await createHarness(now);
     const trackedUrl = 'https://github.com/LodyAI/Lody/pull/77';
-    const untrackedUrl = 'https://github.com/LodyAI/Lody/pull/99';
+    const childPrUrl = 'https://github.com/LodyAI/Lody/pull/99';
+    const draftPrUrl = 'https://github.com/LodyAI/Lody/pull/100';
+    const alreadyMergedUrl = 'https://github.com/LodyAI/Lody/pull/101';
     const childSessionId = 'sess-child-worker' as SessionId;
 
     await domain.syncPrCard({
@@ -210,18 +212,60 @@ describe('BotDomainCardService', () => {
       actions: ['approve_pr', 'merge'],
     });
 
-    // Dirty conflict observation on a head-pinned pr_gate withdraws the merge gate (settled: 1)
-    // so a conflicted branch can never be merged.
+    // Dirty conflict observation on a head-pinned pr_gate withdraws the merge gate (settled: 1),
+    // while a brand-new open child PR auto-creates a live PR review card (created: 1).
+    // Draft and already-merged PRs do NOT auto-create cards.
     now.value = 2_000;
     const conflictRes = await domain.syncPrObservations({
       sessionId: childSessionId,
       botId,
+      sessionTitle: 'Fix Windows EBUSY in e2e',
       observations: [
         { url: trackedUrl, status: 'open', headSha: 'sha11111', mergeState: 'd' },
-        { url: untrackedUrl, status: 'open', headSha: 'sha99999', mergeState: 'c' },
+        { url: childPrUrl, status: 'open', headSha: 'sha99999', mergeState: 'c' },
+        { url: draftPrUrl, status: 'draft', headSha: 'shadraft', mergeState: 'c' },
+        { url: alreadyMergedUrl, status: 'merged', headSha: 'shamerged', mergeState: 'c' },
       ],
     });
-    expect(conflictRes).toEqual({ updated: 0, settled: 1 });
+    expect(conflictRes).toEqual({ created: 1, updated: 0, settled: 1 });
+
+    const autoCard = (await inbox.readCards()).find((c) => c.subject?.url === childPrUrl);
+    expect(autoCard).toMatchObject({
+      kind: 'freeform',
+      status: 'active',
+      botId,
+      sourceSessionId: childSessionId,
+      title: 'Fix Windows EBUSY in e2e',
+      subject: {
+        kind: 'pr',
+        url: childPrUrl,
+        headSha: 'sha99999',
+        actions: ['approve_pr', 'merge'],
+      },
+    });
+    expect((await inbox.readCards()).some((c) => c.subject?.url === draftPrUrl)).toBe(false);
+    expect((await inbox.readCards()).some((c) => c.subject?.url === alreadyMergedUrl)).toBe(false);
+
+    // Merged observation settles the auto-created child PR card automatically,
+    // and repeated observations never resurrect it.
+    now.value = 2_500;
+    const childMergedRes = await domain.syncPrObservations({
+      sessionId: childSessionId,
+      botId,
+      observations: [{ url: childPrUrl, status: 'merged', headSha: 'sha99999', mergeState: 'c' }],
+    });
+    expect(childMergedRes).toEqual({ created: 0, updated: 0, settled: 1 });
+    const settledAuto = (await inbox.readCards()).find((c) => c.id === autoCard!.id);
+    expect(settledAuto?.status).toBe('resolved');
+    expect(settledAuto?.resolution?.settledBy).toBe('github');
+
+    now.value = 2_600;
+    const repeatOpenRes = await domain.syncPrObservations({
+      sessionId: childSessionId,
+      botId,
+      observations: [{ url: childPrUrl, status: 'open', headSha: 'sha99999', mergeState: 'c' }],
+    });
+    expect(repeatOpenRes).toEqual({ created: 0, updated: 0, settled: 0 });
 
     // Proposing a fresh merge card after fixing conflicts creates a new active pr_gate
     // that withdraws if headSha drifts and settles to resolved when merged on GitHub.
@@ -245,7 +289,7 @@ describe('BotDomainCardService', () => {
       botId,
       observations: [{ url: trackedUrl, status: 'merged', headSha: 'sha22222', mergeState: 'c' }],
     });
-    expect(mergedRes).toEqual({ updated: 0, settled: 1 });
+    expect(mergedRes).toEqual({ created: 0, updated: 0, settled: 1 });
 
     // Repeated observation is a no-op once settled.
     now.value = 5_000;
@@ -254,7 +298,7 @@ describe('BotDomainCardService', () => {
       botId,
       observations: [{ url: trackedUrl, status: 'merged', headSha: 'sha22222', mergeState: 'c' }],
     });
-    expect(noopRes).toEqual({ updated: 0, settled: 0 });
+    expect(noopRes).toEqual({ created: 0, updated: 0, settled: 0 });
   });
 
   it('proposePrMergeCard supersedes open PR review card and syncPrObservations settles non-pr_gate PR cards', async () => {
@@ -306,7 +350,7 @@ describe('BotDomainCardService', () => {
       botId,
       observations: [{ url: prUrl, status: 'open', headSha: 'new8888', mergeState: 'c' }],
     });
-    expect(driftRes).toEqual({ updated: 0, settled: 1 });
+    expect(driftRes).toEqual({ created: 0, updated: 0, settled: 1 });
     const afterDrift = (await inbox.readCards()).find((c) => c.id === mergeGate.id);
     expect(afterDrift?.status).toBe('closed');
     expect(afterDrift?.resolution?.status).toBe('stale_head');
@@ -328,7 +372,7 @@ describe('BotDomainCardService', () => {
       botId,
       observations: [{ url: reviewUrl2, status: 'merged', headSha: 'fin1234', mergeState: 'c' }],
     });
-    expect(mergedReview).toEqual({ updated: 0, settled: 1 });
+    expect(mergedReview).toEqual({ created: 0, updated: 0, settled: 1 });
     const settledReview2 = (await inbox.readCards()).find((c) => c.id === review2.item!.id);
     expect(settledReview2?.status).toBe('resolved');
     expect(settledReview2?.resolution?.settledBy).toBe('github');
@@ -354,7 +398,7 @@ describe('BotDomainCardService', () => {
         { url: mergeAfterPushUrl, status: 'merged', headSha: 'bbb99999', mergeState: 'c' },
       ],
     });
-    expect(settledRes).toEqual({ updated: 0, settled: 1 });
+    expect(settledRes).toEqual({ created: 0, updated: 0, settled: 1 });
     const cards = await inbox.readCards();
     const mergedCard = cards.find((c) => c.subject?.url === mergeAfterPushUrl)!;
     expect(mergedCard.status).toBe('resolved');

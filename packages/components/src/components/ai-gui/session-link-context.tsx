@@ -28,6 +28,48 @@ export function parseAppActionLinkHref(href: string): AppActionLink | null {
   return parseAppActionLink(href);
 }
 
+const BOT_INBOX_LINK_ID_RE = /^[A-Za-z0-9_.:-]{2,128}$/;
+
+/**
+ * Recognizes Bot Inbox card links (`inbox:<cardId>` or `?inbox=<cardId>`).
+ */
+export function parseBotInboxLinkHref(href: string): string | null {
+  const trimmed = href.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('inbox:')) {
+    const id = trimmed.slice('inbox:'.length).trim();
+    return BOT_INBOX_LINK_ID_RE.test(id) ? id : null;
+  }
+  const queryMatch = trimmed.match(/(?:\?|&)inbox=([A-Za-z0-9_.:-]{2,128})(?:&|#|$)/);
+  if (queryMatch?.[1] && BOT_INBOX_LINK_ID_RE.test(queryMatch[1])) {
+    return queryMatch[1];
+  }
+  return null;
+}
+
+export interface BotInboxLinkBridge {
+  readonly openInboxCard: (cardId: string) => void;
+  readonly isHandled?: (cardId: string) => boolean;
+}
+
+const BotInboxLinkContext = createContext<BotInboxLinkBridge | null>(null);
+
+export function BotInboxLinkProvider({
+  bridge,
+  children,
+}: {
+  bridge?: BotInboxLinkBridge | null;
+  children: ReactNode;
+}) {
+  return (
+    <BotInboxLinkContext.Provider value={bridge ?? null}>{children}</BotInboxLinkContext.Provider>
+  );
+}
+
+export function useBotInboxLinkBridge(): BotInboxLinkBridge | null {
+  return useContext(BotInboxLinkContext);
+}
+
 /**
  * Enables live in-workspace resource navigation (sessions, app actions, Today).
  * False outside a live workspace (share pages, settings), where chips render inert.

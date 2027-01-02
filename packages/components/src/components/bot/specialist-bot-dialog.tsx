@@ -966,7 +966,7 @@ export function SpecialistBotDialog({
       throw new Error(
         t(
           'bot.specialist.noLodyAgent',
-          'No machine with Lody Agent available. Configure Lody Agent in Settings first.'
+          'No machine with a Bot-compatible agent available. Configure an agent in Settings first.'
         )
       );
     }
@@ -1121,7 +1121,7 @@ export function SpecialistBotDialog({
       toast.error(
         t(
           'bot.specialist.noLodyAgent',
-          'No machine with Lody Agent available. Configure Lody Agent in Settings first.'
+          'No machine with a Bot-compatible agent available. Configure an agent in Settings first.'
         )
       );
       return;
@@ -1603,144 +1603,211 @@ export function SpecialistBotDialog({
   return (
     <>
       <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog.Content
-        width="min(620px, 94vw)"
-        padding="none"
-        gap="none"
-        data-testid="specialist-bot-dialog"
-      >
-        <div {...stylex.props(styles.shell)}>
-          <div {...stylex.props(styles.topBar)}>
-            {mode === 'create' ? (
-              <>
-                <BotWizardProgress
-                  currentStep={createStep}
-                  totalSteps={3}
-                  counterDataAttr="data-specialist-step-counter"
-                />
-
-                <div {...stylex.props(styles.titleStack)}>
-                  <Dialog.Title xstyle={styles.titleMain}>
-                    {t('bot.specialist.createTitle', 'New Specialist Bot')}
-                  </Dialog.Title>
-                  <Dialog.Description xstyle={styles.titleSub}>{wizardSubtitle}</Dialog.Description>
-                </div>
-
-                <div {...stylex.props(styles.stepNavRow)} role="tablist">
-                  {wizardStepsMeta.map(({ step, label }) => {
-                    const active = createStep === step;
-                    const disabled = step > 1 && !canProceedFromStep1;
-                    return (
-                      <button
-                        key={step}
-                        type="button"
-                        role="tab"
-                        aria-selected={active}
-                        disabled={disabled}
-                        data-specialist-wizard-step={step}
-                        onClick={() => goToCreateStep(step)}
-                        {...stylex.props(
-                          styles.stepNavBtn,
-                          active && styles.stepNavBtnActive,
-                          disabled && styles.stepNavBtnDisabled
-                        )}
-                      >
-                        <span
-                          {...stylex.props(
-                            styles.stepNumCircle,
-                            active && styles.stepNumCircleActive
-                          )}
-                        >
-                          {createStep > step ? <Check size={9} /> : step}
-                        </span>
-                        {label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </>
-            ) : (
-              <>
-                <div {...stylex.props(styles.titleStack)}>
-                  <Dialog.Title xstyle={styles.titleMain}>
-                    {t('bot.specialist.editTitle', 'Specialist Bot Settings')}
-                  </Dialog.Title>
-                  <Dialog.Description xstyle={styles.titleSub}>
-                    {t(
-                      'settings.bot.description',
-                      'Customize your Bot’s avatar, name, tone, and working instructions.'
-                    )}
-                  </Dialog.Description>
-                </div>
-
-                <div {...stylex.props(styles.tabStrip)} role="tablist">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={activeTab === 'general'}
-                    data-specialist-tab="general"
-                    onClick={() => setActiveTab('general')}
-                    {...stylex.props(styles.tabBtn, activeTab === 'general' && styles.tabBtnActive)}
-                  >
-                    <Sparkles size={13} />
-                    {t('bot.specialist.tabs.general', 'General')}
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={activeTab === 'tools'}
-                    data-specialist-tab="tools"
-                    onClick={() => setActiveTab('tools')}
-                    {...stylex.props(styles.tabBtn, activeTab === 'tools' && styles.tabBtnActive)}
-                  >
-                    <Wrench size={13} />
-                    {t('bot.specialist.tabs.tools', 'MCP & Skills')}
-                    {toolsCount > 0 ? (
-                      <span {...stylex.props(styles.tabBadge)}>{toolsCount}</span>
-                    ) : null}
-                  </button>
-                </div>
-              </>
-            )}
-          </div>
-
-          <div {...stylex.props(styles.bodyScroll)}>
-            {mode === 'create' ? (
-              createStep === 1 ? (
+        <Dialog.Content
+          width="min(620px, 94vw)"
+          padding="none"
+          gap="none"
+          data-testid="specialist-bot-dialog"
+        >
+          <div {...stylex.props(styles.shell)}>
+            <div {...stylex.props(styles.topBar)}>
+              {mode === 'create' ? (
                 <>
-                  <div {...stylex.props(styles.presetBar)}>
-                    <span {...stylex.props(styles.presetLabel)}>
-                      {t('bot.specialist.wizard.presetsLabel', 'Quick-start templates (optional)')}
-                    </span>
-                    <div {...stylex.props(styles.presetChipRow)}>
-                      {SPECIALIST_PRESETS.map((preset) => (
-                        <button
-                          key={preset.id}
-                          type="button"
-                          data-specialist-preset={preset.id}
-                          onClick={() => applyPreset(preset)}
-                          {...stylex.props(
-                            styles.presetChip,
-                            selectedPresetId === preset.id && styles.presetChipActive
-                          )}
-                        >
-                          <Sparkles size={11} aria-hidden="true" />
-                          {t(preset.labelKey, preset.defaultLabel)}
-                        </button>
-                      ))}
-                    </div>
+                  <BotWizardProgress
+                    currentStep={createStep}
+                    totalSteps={3}
+                    counterDataAttr="data-specialist-step-counter"
+                  />
+
+                  <div {...stylex.props(styles.titleStack)}>
+                    <Dialog.Title xstyle={styles.titleMain}>
+                      {t('bot.specialist.createTitle', 'New Specialist Bot')}
+                    </Dialog.Title>
+                    <Dialog.Description xstyle={styles.titleSub}>
+                      {wizardSubtitle}
+                    </Dialog.Description>
                   </div>
-                  {renderIdentityCard()}
-                  <div {...stylex.props(styles.sectionCard)}>{renderVisibilitySelector()}</div>
-                </>
-              ) : createStep === 2 ? (
-                <>
-                  {renderPreviewBanner()}
-                  {renderBehaviorFields()}
+
+                  <div {...stylex.props(styles.stepNavRow)} role="tablist">
+                    {wizardStepsMeta.map(({ step, label }) => {
+                      const active = createStep === step;
+                      const disabled = step > 1 && !canProceedFromStep1;
+                      return (
+                        <button
+                          key={step}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          disabled={disabled}
+                          data-specialist-wizard-step={step}
+                          onClick={() => goToCreateStep(step)}
+                          {...stylex.props(
+                            styles.stepNavBtn,
+                            active && styles.stepNavBtnActive,
+                            disabled && styles.stepNavBtnDisabled
+                          )}
+                        >
+                          <span
+                            {...stylex.props(
+                              styles.stepNumCircle,
+                              active && styles.stepNumCircleActive
+                            )}
+                          >
+                            {createStep > step ? <Check size={9} /> : step}
+                          </span>
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </>
               ) : (
                 <>
-                  {renderPreviewBanner()}
+                  <div {...stylex.props(styles.titleStack)}>
+                    <Dialog.Title xstyle={styles.titleMain}>
+                      {t('bot.specialist.editTitle', 'Specialist Bot Settings')}
+                    </Dialog.Title>
+                    <Dialog.Description xstyle={styles.titleSub}>
+                      {t(
+                        'settings.bot.description',
+                        'Customize your Bot’s avatar, name, tone, and working instructions.'
+                      )}
+                    </Dialog.Description>
+                  </div>
+
+                  <div {...stylex.props(styles.tabStrip)} role="tablist">
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === 'general'}
+                      data-specialist-tab="general"
+                      onClick={() => setActiveTab('general')}
+                      {...stylex.props(
+                        styles.tabBtn,
+                        activeTab === 'general' && styles.tabBtnActive
+                      )}
+                    >
+                      <Sparkles size={13} />
+                      {t('bot.specialist.tabs.general', 'General')}
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === 'tools'}
+                      data-specialist-tab="tools"
+                      onClick={() => setActiveTab('tools')}
+                      {...stylex.props(styles.tabBtn, activeTab === 'tools' && styles.tabBtnActive)}
+                    >
+                      <Wrench size={13} />
+                      {t('bot.specialist.tabs.tools', 'MCP & Skills')}
+                      {toolsCount > 0 ? (
+                        <span {...stylex.props(styles.tabBadge)}>{toolsCount}</span>
+                      ) : null}
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+
+            <div {...stylex.props(styles.bodyScroll)}>
+              {mode === 'create' ? (
+                createStep === 1 ? (
+                  <>
+                    <div {...stylex.props(styles.presetBar)}>
+                      <span {...stylex.props(styles.presetLabel)}>
+                        {t(
+                          'bot.specialist.wizard.presetsLabel',
+                          'Quick-start templates (optional)'
+                        )}
+                      </span>
+                      <div {...stylex.props(styles.presetChipRow)}>
+                        {SPECIALIST_PRESETS.map((preset) => (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            data-specialist-preset={preset.id}
+                            onClick={() => applyPreset(preset)}
+                            {...stylex.props(
+                              styles.presetChip,
+                              selectedPresetId === preset.id && styles.presetChipActive
+                            )}
+                          >
+                            <Sparkles size={11} aria-hidden="true" />
+                            {t(preset.labelKey, preset.defaultLabel)}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    {renderIdentityCard()}
+                    <div {...stylex.props(styles.sectionCard)}>{renderVisibilitySelector()}</div>
+                  </>
+                ) : createStep === 2 ? (
+                  <>
+                    {renderPreviewBanner()}
+                    {renderBehaviorFields()}
+                  </>
+                ) : (
+                  <>
+                    {renderPreviewBanner()}
+                    <div {...stylex.props(styles.sectionCard)}>
+                      <div {...stylex.props(styles.sectionHeader)}>
+                        <span {...stylex.props(styles.sectionTitle)}>
+                          {t('bot.specialist.runtimeTitle', 'Execution Machine & Agent')}
+                        </span>
+                        <span {...stylex.props(styles.sectionHint)}>
+                          {t(
+                            'bot.specialist.runtimeHint',
+                            'Specialist Bots run on any ACP agent and inherit isolated Connectors in their right panel.'
+                          )}
+                        </span>
+                      </div>
+
+                      <BotMachineAgentPicker
+                        machines={machineCandidates}
+                        agentsByMachine={agentsByMachine}
+                        selectedMachineId={selectedMachineId}
+                        onSelectMachine={setSelectedMachineId}
+                        selectedMachineAgents={selectedMachineAgents}
+                        selectedAgentId={selectedAgentId}
+                        onSelectAgent={setSelectedAgentId}
+                        density="compact"
+                        hideEmptyAgents
+                        dataAttrs={SPECIALIST_PICKER_DATA_ATTRS}
+                        emptyMachinesContent={
+                          <span {...stylex.props(styles.emptyHint)}>
+                            {t(
+                              'bot.specialist.noLodyAgent',
+                              'No machine with a Bot-compatible agent available. Configure an agent in Settings first.'
+                            )}
+                          </span>
+                        }
+                      />
+                    </div>
+
+                    <button
+                      type="button"
+                      data-specialist-toggle-tools=""
+                      onClick={() => setShowCreateTools((prev) => !prev)}
+                      {...stylex.props(styles.collapsibleToggle)}
+                    >
+                      <span {...stylex.props(styles.collapsibleLeft)}>
+                        <Wrench size={14} aria-hidden="true" />
+                        {t('bot.specialist.wizard.optionalToolsLabel', 'MCP & Skills (Optional)')}
+                        {toolsCount > 0 ? (
+                          <span {...stylex.props(styles.tabBadge)}>{toolsCount}</span>
+                        ) : null}
+                      </span>
+                      {showCreateTools ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                    </button>
+
+                    {showCreateTools ? renderToolsSections() : null}
+                  </>
+                )
+              ) : activeTab === 'general' ? (
+                <>
+                  {renderIdentityCard()}
+                  {renderBehaviorFields()}
+                  <div {...stylex.props(styles.sectionCard)}>{renderVisibilitySelector()}</div>
                   <div {...stylex.props(styles.sectionCard)}>
                     <div {...stylex.props(styles.sectionHeader)}>
                       <span {...stylex.props(styles.sectionTitle)}>
@@ -1749,149 +1816,90 @@ export function SpecialistBotDialog({
                       <span {...stylex.props(styles.sectionHint)}>
                         {t(
                           'bot.specialist.runtimeHint',
-                          'Specialist Bots run on Lody Agent and inherit isolated Connectors in their right panel.'
+                          'Specialist Bots run on any ACP agent and inherit isolated Connectors in their right panel.'
                         )}
                       </span>
                     </div>
-
-                    <BotMachineAgentPicker
-                      machines={machineCandidates}
-                      agentsByMachine={agentsByMachine}
-                      selectedMachineId={selectedMachineId}
-                      onSelectMachine={setSelectedMachineId}
-                      selectedMachineAgents={selectedMachineAgents}
-                      selectedAgentId={selectedAgentId}
-                      onSelectAgent={setSelectedAgentId}
-                      density="compact"
-                      hideEmptyAgents
-                      dataAttrs={SPECIALIST_PICKER_DATA_ATTRS}
-                      emptyMachinesContent={
-                        <span {...stylex.props(styles.emptyHint)}>
-                          {t(
-                            'bot.specialist.noLodyAgent',
-                            'No machine with Lody Agent available. Configure Lody Agent in Settings first.'
-                          )}
-                        </span>
-                      }
-                    />
-                  </div>
-
-                  <button
-                    type="button"
-                    data-specialist-toggle-tools=""
-                    onClick={() => setShowCreateTools((prev) => !prev)}
-                    {...stylex.props(styles.collapsibleToggle)}
-                  >
-                    <span {...stylex.props(styles.collapsibleLeft)}>
-                      <Wrench size={14} aria-hidden="true" />
-                      {t('bot.specialist.wizard.optionalToolsLabel', 'MCP & Skills (Optional)')}
-                      {toolsCount > 0 ? (
-                        <span {...stylex.props(styles.tabBadge)}>{toolsCount}</span>
+                    <div {...stylex.props(styles.machineReadonlyRow)}>
+                      <span {...stylex.props(styles.machineReadonly)}>
+                        <Laptop size={14} />
+                        {editMachineName ?? t('common.unknown', 'Unknown')}
+                        {editAgentLabel ? ` · ${editAgentLabel}` : ''}
+                        {editModelSummary ? ` · ${editModelSummary}` : ''}
+                      </span>
+                      {editBot ? (
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="small"
+                          data-specialist-switch-machine-btn=""
+                          onClick={() => setSwitchMachineOpen(true)}
+                        >
+                          {t('bot.switchMachine.action', 'Change machine')}
+                        </Button>
                       ) : null}
-                    </span>
-                    {showCreateTools ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                  </button>
-
-                  {showCreateTools ? renderToolsSections() : null}
+                    </div>
+                  </div>
                 </>
-              )
-            ) : activeTab === 'general' ? (
-              <>
-                {renderIdentityCard()}
-                {renderBehaviorFields()}
-                <div {...stylex.props(styles.sectionCard)}>{renderVisibilitySelector()}</div>
-                <div {...stylex.props(styles.sectionCard)}>
-                  <div {...stylex.props(styles.sectionHeader)}>
-                    <span {...stylex.props(styles.sectionTitle)}>
-                      {t('bot.specialist.runtimeTitle', 'Execution Machine & Agent')}
-                    </span>
-                    <span {...stylex.props(styles.sectionHint)}>
-                      {t(
-                        'bot.specialist.runtimeHint',
-                        'Specialist Bots run on Lody Agent and inherit isolated Connectors in their right panel.'
-                      )}
-                    </span>
-                  </div>
-                  <div {...stylex.props(styles.machineReadonlyRow)}>
-                    <span {...stylex.props(styles.machineReadonly)}>
-                      <Laptop size={14} />
-                      {editMachineName ?? t('common.unknown', 'Unknown')}
-                      {editAgentLabel ? ` · ${editAgentLabel}` : ''}
-                      {editModelSummary ? ` · ${editModelSummary}` : ''}
-                    </span>
-                    {editBot ? (
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="small"
-                        data-specialist-switch-machine-btn=""
-                        onClick={() => setSwitchMachineOpen(true)}
-                      >
-                        {t('bot.switchMachine.action', 'Change machine')}
-                      </Button>
-                    ) : null}
-                  </div>
-                </div>
-              </>
-            ) : (
-              renderToolsSections()
-            )}
-          </div>
-
-          <div {...stylex.props(styles.footerBar)}>
-            {mode === 'edit' && editBot ? (
-              <button
-                type="button"
-                onClick={handleArchive}
-                data-specialist-archive-btn=""
-                {...stylex.props(styles.archiveBtn)}
-              >
-                <Archive size={13} />
-                {t('bot.specialist.archiveBtn', 'Archive Bot')}
-              </button>
-            ) : mode === 'create' && createStep > 1 ? (
-              <Button
-                variant="ghost"
-                data-specialist-wizard-back=""
-                onClick={() => setCreateStep((prev) => (prev === 3 ? 2 : 1))}
-              >
-                <ArrowLeft size={14} aria-hidden="true" />
-                {t('bot.onboarding.back', 'Back')}
-              </Button>
-            ) : null}
-
-            <div {...stylex.props(styles.footerRight)}>
-              <Button variant="ghost" onClick={() => onOpenChange(false)}>
-                {t('common.cancel', 'Cancel')}
-              </Button>
-
-              {mode === 'create' && createStep < 3 ? (
-                <Button
-                  variant="primary"
-                  disabled={createStep === 1 && !canProceedFromStep1}
-                  data-specialist-wizard-next=""
-                  onClick={() => goToCreateStep(createStep === 1 ? 2 : 3)}
-                >
-                  {t('bot.onboarding.next', 'Next')}
-                  <ArrowRight size={14} aria-hidden="true" />
-                </Button>
               ) : (
-                <Button
-                  variant="primary"
-                  disabled={mode === 'create' && machineCandidates.length === 0}
-                  onClick={handleSubmit}
-                  data-specialist-submit-btn=""
-                >
-                  {mode === 'create' ? <Sparkles size={14} aria-hidden="true" /> : null}
-                  {mode === 'edit'
-                    ? t('common.save', 'Save')
-                    : t('bot.specialist.createBtn', 'Create Bot')}
-                </Button>
+                renderToolsSections()
               )}
             </div>
+
+            <div {...stylex.props(styles.footerBar)}>
+              {mode === 'edit' && editBot ? (
+                <button
+                  type="button"
+                  onClick={handleArchive}
+                  data-specialist-archive-btn=""
+                  {...stylex.props(styles.archiveBtn)}
+                >
+                  <Archive size={13} />
+                  {t('bot.specialist.archiveBtn', 'Archive Bot')}
+                </button>
+              ) : mode === 'create' && createStep > 1 ? (
+                <Button
+                  variant="ghost"
+                  data-specialist-wizard-back=""
+                  onClick={() => setCreateStep((prev) => (prev === 3 ? 2 : 1))}
+                >
+                  <ArrowLeft size={14} aria-hidden="true" />
+                  {t('bot.onboarding.back', 'Back')}
+                </Button>
+              ) : null}
+
+              <div {...stylex.props(styles.footerRight)}>
+                <Button variant="ghost" onClick={() => onOpenChange(false)}>
+                  {t('common.cancel', 'Cancel')}
+                </Button>
+
+                {mode === 'create' && createStep < 3 ? (
+                  <Button
+                    variant="primary"
+                    disabled={createStep === 1 && !canProceedFromStep1}
+                    data-specialist-wizard-next=""
+                    onClick={() => goToCreateStep(createStep === 1 ? 2 : 3)}
+                  >
+                    {t('bot.onboarding.next', 'Next')}
+                    <ArrowRight size={14} aria-hidden="true" />
+                  </Button>
+                ) : (
+                  <Button
+                    variant="primary"
+                    disabled={mode === 'create' && machineCandidates.length === 0}
+                    onClick={handleSubmit}
+                    data-specialist-submit-btn=""
+                  >
+                    {mode === 'create' ? <Sparkles size={14} aria-hidden="true" /> : null}
+                    {mode === 'edit'
+                      ? t('common.save', 'Save')
+                      : t('bot.specialist.createBtn', 'Create Bot')}
+                  </Button>
+                )}
+              </div>
+            </div>
           </div>
-        </div>
-      </Dialog.Content>
+        </Dialog.Content>
       </Dialog.Root>
       {mode === 'edit' && editBot ? (
         <SwitchBotMachineDialog

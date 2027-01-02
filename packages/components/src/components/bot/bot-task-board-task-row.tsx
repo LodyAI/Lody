@@ -6,7 +6,6 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import type { SessionPullRequestView } from '@lody/shared';
 import {
-  Check,
   ChevronRight,
   Ellipsis,
   ExternalLink,
@@ -389,33 +388,6 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
         {t('bot.board.confirmStart', 'Confirm & start')}
       </Button>
     );
-  } else if (row.bucket === 'review') {
-    if (row.members.length > 0 && onAcceptTasks) {
-      actions = (
-        <Button
-          size="mini"
-          variant="secondary"
-          title={t('bot.board.acceptAndArchive', 'Accept & archive chats')}
-          data-bot-task-board-accept={row.workItemId}
-          onClick={() => onAcceptTasks(row.members.map((member) => member.session.id))}
-        >
-          <Check size={12} aria-hidden="true" />
-          {t('bot.board.accept', 'Accept')}
-        </Button>
-      );
-    } else if (row.isStandalone && onCompleteStandalone) {
-      actions = (
-        <Button
-          size="mini"
-          variant="secondary"
-          data-bot-task-board-accept={row.workItemId}
-          onClick={() => onCompleteStandalone(row.workItemId)}
-        >
-          <Check size={12} aria-hidden="true" />
-          {t('bot.board.markDone', 'Done')}
-        </Button>
-      );
-    }
   }
 
   const notes = [

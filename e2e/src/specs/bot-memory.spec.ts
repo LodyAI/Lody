@@ -3,7 +3,12 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test } from '../harness/fixtures.js';
 import type { AcpPromptAction } from '../harness/scripted-acp-server.js';
-import { enableBotMode, openBotRoute } from '../support/pages/bot-page.js';
+import {
+  enableBotMode,
+  expectBotHeaderName,
+  openBotRoute,
+  openBotSidePanel,
+} from '../support/pages/bot-page.js';
 
 const PRIMARY_BOT_NAME = 'Atlas Bot';
 const SPECIALIST_BOT_NAME = 'Release Bot';
@@ -129,10 +134,9 @@ test(
     const releaseNoteFile = join(repoDir, 'notes', 'release.md');
 
     await openBotRoute(desktop, primaryBot.id);
-    await expect(desktop.page.getByTestId('bot-session-top-bar')).toContainText(PRIMARY_BOT_NAME, {
-      timeout: 15_000,
-    });
+    await expectBotHeaderName(desktop.page, PRIMARY_BOT_NAME);
 
+    await openBotSidePanel(desktop.page);
     await desktop.page.getByRole('tab', { name: 'Memory', exact: true }).click();
     const memoryPanel = desktop.page.getByTestId('bot-memory-panel');
     await expect(memoryPanel.locator('[data-memory-browser]')).toBeVisible({ timeout: 15_000 });
@@ -247,10 +251,7 @@ test(
       memory: { providerId: 'lody-memory', memoryId },
     });
     await openBotRoute(desktop, specialistBot.id);
-    await expect(desktop.page.getByTestId('bot-session-top-bar')).toContainText(
-      SPECIALIST_BOT_NAME,
-      { timeout: 15_000 }
-    );
+    await expectBotHeaderName(desktop.page, SPECIALIST_BOT_NAME);
 
     await desktop.sendPrompt(SHARE_PROMPT);
 

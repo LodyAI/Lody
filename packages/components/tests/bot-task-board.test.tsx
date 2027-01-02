@@ -164,10 +164,19 @@ describe('BotTaskBoardView', () => {
       );
     });
 
+    // Finished tasks live directly in Done (collapsed by default); expanding Done shows them.
+    const doneToggle = container!.querySelector<HTMLButtonElement>(
+      '[data-bot-task-board-bucket-toggle="accepted"]'
+    )!;
+    await act(async () => {
+      doneToggle.click();
+    });
+
     const multiCard = container!.querySelector('[data-project-task-card="wi-36"]')!;
     expect(multiCard).not.toBeNull();
     expect(multiCard.textContent).toContain('老用户邀请码结算展示与后端核查');
     expect(multiCard.textContent).toContain('前后端改造已完成，等待最终验收。');
+    expect(multiCard.querySelector('[data-bot-task-board-accept]')).toBeNull();
     // Linked conversations stay folded until asked for.
     expect(multiCard.querySelector('[data-bot-task-board-linked-conversations]')).toBeNull();
     const multiDetails = await openDetails(multiCard);
@@ -227,13 +236,7 @@ describe('BotTaskBoardView', () => {
     });
     expect(openedSessions).toEqual(['sess-checkout', 'sess-solo', 'sess-trigger-ctx']);
 
-    // Expanding Accepted still provides direct access back to the archived linked conversation.
-    const acceptedToggle = container!.querySelector<HTMLButtonElement>(
-      '[data-bot-task-board-bucket-toggle="accepted"]'
-    )!;
-    await act(async () => {
-      acceptedToggle.click();
-    });
+    // Archived tasks also stay directly accessible inside Done.
     const acceptedCard = container!.querySelector('[data-project-task-card="sess-accepted"]')!;
     expect(acceptedCard.querySelector('[data-bot-task-board-accept]')).toBeNull();
     await act(async () => titleOf(acceptedCard, '修复深色模式灵动岛颜色').click());
@@ -244,13 +247,6 @@ describe('BotTaskBoardView', () => {
       'sess-accepted',
     ]);
     expect(archived).toEqual([]);
-    // Accepting is one click on the row and opens nothing.
-    const opened = openedSessions.length;
-    await act(async () =>
-      multiCard.querySelector<HTMLButtonElement>('[data-bot-task-board-accept]')!.click()
-    );
-    expect(archived.sort()).toEqual(['sess-backend', 'sess-checkout']);
-    expect(openedSessions).toHaveLength(opened);
   });
 
   it('keeps running tasks quiet in their section and offers every proposed-task action', async () => {
@@ -327,7 +323,7 @@ describe('BotTaskBoardView', () => {
     ]);
   });
 
-  it('folds a Worker over its sub-tasks, rolls their status up, and accepts only the row asked for', async () => {
+  it('folds a Worker over its sub-tasks, rolls their status up, and omits To review / Accept controls', async () => {
     const childId = 'tree-child' as SessionId;
     const openedByWorker = { openedBySessionId: 'tree-worker' as SessionId };
     const sessions = [
@@ -354,11 +350,14 @@ describe('BotTaskBoardView', () => {
       coordinatorSessionId: coordinatorId,
       hostedSessionIds: new Set(sessions.map((item) => item.id)),
       sessionScope: { kind: 'owner_only', ownerUserId: 'user-1' },
-      liveSessionStatuses: new Map([['tree-grandchild', { type: 'running' } as SessionStatus]]),
+      liveSessionStatuses: new Map([
+        ['tree-worker', { type: 'running' } as SessionStatus],
+        ['tree-child', { type: 'running' } as SessionStatus],
+        ['tree-grandchild', { type: 'running' } as SessionStatus],
+      ]),
       sendStates: {},
     });
     const onOpenSession = vi.fn();
-    const onAcceptTasks = vi.fn();
     await act(async () => {
       root!.render(
         withTestI18n(
@@ -367,7 +366,6 @@ describe('BotTaskBoardView', () => {
               board={board}
               getSessionHref={(id) => `/ws/sessions/${id}`}
               onOpenSession={onOpenSession}
-              onAcceptTasks={onAcceptTasks}
             />
           </Provider>,
           createTestI18n()
@@ -380,7 +378,6 @@ describe('BotTaskBoardView', () => {
       container!.querySelector<HTMLElement>(`[data-project-task-card="${id}"]`);
     const buttonNamed = (scope: HTMLElement, name: string) =>
       [...scope.querySelectorAll('button')].find((item) => item.textContent?.trim() === name)!;
-    const mark = (id: string) => card(id)!.querySelector('[data-session-row-indicator]');
     const shape = (bucket: string) =>
       [...section(bucket).querySelectorAll('[data-project-task-card]')].map((item) => [
         item.getAttribute('data-project-task-card'),
@@ -392,20 +389,25 @@ describe('BotTaskBoardView', () => {
       ['tree-child', '1'],
       ['tree-grandchild', '2'],
     ]);
-    expect(shape('review')).toEqual([
+    expect(section('review')).toBeNull();
+
+    // Finished trees live under Done (collapsed by default) without Accept / Accept all buttons.
+    await act(async () => {
+      container!
+        .querySelector<HTMLButtonElement>('[data-bot-task-board-bucket-toggle="accepted"]')!
+        .click();
+    });
+    expect(shape('accepted')).toEqual([
       ['calm-worker', '0'],
       ['calm-child', '1'],
     ]);
     const heading = (bucket: string) => section(bucket).querySelector('h3')!.textContent;
-    expect(heading('working')).toBe('In progress1');
-    expect(heading('review')).toBe('To review2');
+    expect(heading('working')).toBe('In progress3');
     const panel = section('working').querySelector('[data-bot-task-subtasks]')!;
     expect(panel.contains(card('tree-worker'))).toBe(false);
     expect(panel.contains(card('tree-child')) && panel.contains(card('tree-grandchild'))).toBe(
       true
     );
-    expect(mark('tree-worker')).toBeNull();
-    expect(mark('tree-grandchild')).not.toBeNull();
 
     await act(async () => buttonNamed(card('tree-child')!, 'Child').click());
     expect(onOpenSession).toHaveBeenLastCalledWith('tree-child');
@@ -415,32 +417,12 @@ describe('BotTaskBoardView', () => {
     )!;
     await act(async () => toggle.click());
     expect(shape('working')).toEqual([['tree-worker', '0']]);
-    expect(mark('tree-worker')).not.toBeNull();
 
-    // The Worker is finished while its sub-task runs: accepting it takes nothing else along.
-    const acceptFrom = (id: string) =>
-      act(async () =>
-        card(id)!.querySelector<HTMLButtonElement>('[data-bot-task-board-accept]')!.click()
-      );
-    await acceptFrom('tree-worker');
-    expect(onAcceptTasks).toHaveBeenLastCalledWith(['tree-worker']);
-    await acceptFrom('calm-worker');
-    expect(onAcceptTasks).toHaveBeenLastCalledWith(['calm-worker']);
-
-    // Accept all covers the tasks To review counts, folded ones too, and no other section's.
-    await act(async () =>
-      card('calm-worker')!.querySelector<HTMLButtonElement>('[data-bot-task-tree-toggle]')!.click()
-    );
-    expect(section('working').querySelector('[data-bot-task-board-accept-all]')).toBeNull();
-    await act(async () =>
-      section('review')
-        .querySelector<HTMLButtonElement>('[data-bot-task-board-accept-all]')!
-        .click()
-    );
-    expect(onAcceptTasks).toHaveBeenLastCalledWith(['calm-worker', 'calm-child']);
+    expect(container!.querySelector('[data-bot-task-board-accept]')).toBeNull();
+    expect(container!.querySelector('[data-bot-task-board-accept-all]')).toBeNull();
   });
 
-  it('accepts conversations and standalone tasks together with Accept all', async () => {
+  it('places finished conversations and standalone review tasks straight into Done', async () => {
     const sessions = [
       makeSession(coordinatorId, { openedBySessionId: undefined, bot: { version: 1 } }),
       makeSession('sess-done', { title: 'Done', lastMessageAt: 10, lastReadAt: 10 }),
@@ -462,7 +444,6 @@ describe('BotTaskBoardView', () => {
         },
       },
     });
-    const accepted: string[] = [];
     await act(async () => {
       root!.render(
         withTestI18n(
@@ -470,16 +451,20 @@ describe('BotTaskBoardView', () => {
             board={board}
             getSessionHref={(id) => `/ws/sessions/${id}`}
             onOpenSession={vi.fn()}
-            onAcceptTasks={(ids) => accepted.push(...ids)}
-            onCompleteStandalone={(id) => accepted.push(id)}
           />,
           createTestI18n()
         )
       );
     });
-    await act(async () =>
-      container!.querySelector<HTMLButtonElement>('[data-bot-task-board-accept-all]')!.click()
-    );
-    expect(accepted.sort()).toEqual(['sess-done', 'wi-alone']);
+    expect(container!.querySelector('[data-bot-task-board-bucket="review"]')).toBeNull();
+    await act(async () => {
+      container!
+        .querySelector<HTMLButtonElement>('[data-bot-task-board-bucket-toggle="accepted"]')!
+        .click();
+    });
+    const doneSection = container!.querySelector('[data-bot-task-board-bucket="accepted"]')!;
+    expect(doneSection.querySelector('[data-project-task-card="sess-done"]')).not.toBeNull();
+    expect(doneSection.querySelector('[data-project-task-card="wi-alone"]')).not.toBeNull();
+    expect(doneSection.querySelector('[data-bot-task-board-accept-all]')).toBeNull();
   });
 });

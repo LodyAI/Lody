@@ -1,0 +1,99 @@
+{
+  "schemaVersion": 1,
+  "baselines": [
+    {
+      "id": "bot.deck.open-from-pill",
+      "namespace": "bot-inbox-deck",
+      "action": "Click BotNeedsYouDeck identity/needs-you pill",
+      "observableResponse": "Expanded deck dialog mounts with active card and media/file attachments",
+      "immediateFeedbackBudgetMs": 400,
+      "appSyncBudgetMs": 1200,
+      "totalBudgetMs": 1500
+    },
+    {
+      "id": "bot.deck.snooze-card",
+      "namespace": "bot-inbox-deck",
+      "action": "Select Snooze for 1 hour in BotNeedsYouDeck options",
+      "observableResponse": "Card transitions to snoozed in :bi Flock and leaves active bucket",
+      "appSyncBudgetMs": 3000,
+      "totalBudgetMs": 4000
+    },
+    {
+      "id": "bot.deck.settle-card",
+      "namespace": "bot-inbox-deck",
+      "action": "Confirm or dismiss card in BotNeedsYouDeck",
+      "observableResponse": "Card transitions to resolved/closed in :bi Flock and deck updates",
+      "appSyncBudgetMs": 3500,
+      "totalBudgetMs": 5000
+    },
+    {
+      "id": "bot.deck.reply-in-chat-settle",
+      "namespace": "bot-inbox-deck",
+      "action": "Select Other (reply in chat below) and submit composer reply",
+      "observableResponse": "Deck closes immediately, inbox reply eyebrow attaches, message sends and card resolves",
+      "immediateFeedbackBudgetMs": 500,
+      "appSyncBudgetMs": 4000,
+      "totalBudgetMs": 8000
+    },
+    {
+      "id": "bot.question.submit-eyebrow",
+      "namespace": "bot-inline-question",
+      "action": "Answer multi-step inline bot_question in tucked composer eyebrow",
+      "observableResponse": "Eyebrow dismisses after session/bot-question RPC, receipt renders, coordinator wakes",
+      "immediateFeedbackBudgetMs": 1200,
+      "appSyncBudgetMs": 4000,
+      "totalBudgetMs": 10000
+    },
+    {
+      "id": "bot.kanban.move-and-unblock",
+      "namespace": "bot-kanban-workflow",
+      "action": "Move prerequisite ticket to Done in BotKanbanSection",
+      "observableResponse": "Ticket writes to :bot Flock, moves column, and clears Blocked badge on dependent ticket",
+      "appSyncBudgetMs": 2500,
+      "totalBudgetMs": 3500
+    },
+    {
+      "id": "bot.kanban.dispatch-and-permission-gate",
+      "namespace": "bot-domain-gates-and-media",
+      "action": "Dispatch ticket in Ask mode and approve child permission card in BotNeedsYouDeck",
+      "observableResponse": "Domain permission card settles ACP requestPermission and child completes workspace write",
+      "appSyncBudgetMs": 6000,
+      "totalBudgetMs": 18000
+    },
+    {
+      "id": "bot.group-chat.create-and-route",
+      "namespace": "bot-group-chats",
+      "action": "Create channel in BotChatCreateDialog",
+      "observableResponse": "Dialog closes, :bc Flock persists chat, and router navigates to ?chatId=<id>",
+      "immediateFeedbackBudgetMs": 1500,
+      "appSyncBudgetMs": 4000,
+      "totalBudgetMs": 6000
+    },
+    {
+      "id": "bot.group-chat.delete",
+      "namespace": "bot-group-chats",
+      "action": "Confirm delete of Bot group chat",
+      "observableResponse": "Dialog closes immediately, chat disappears from sidebar/:bc, route returns to main Bot",
+      "immediateFeedbackBudgetMs": 500,
+      "appSyncBudgetMs": 3000,
+      "totalBudgetMs": 4500
+    },
+    {
+      "id": "bot.handover.hand-to-bot",
+      "namespace": "bot-handover-and-placement",
+      "action": "Click Hand to Bot in session row context menu",
+      "observableResponse": "Menu closes immediately, toast confirms, WorkItem appears on Tasks tab, coordinator receives <bot_handover>",
+      "immediateFeedbackBudgetMs": 400,
+      "appSyncBudgetMs": 5000,
+      "totalBudgetMs": 12000
+    },
+    {
+      "id": "bot.trigger.preflight-zero-token",
+      "namespace": "bot-preflight-and-resilience",
+      "action": "Run Schedule trigger with local preflight script returning run:false",
+      "observableResponse": "Preflight executes locally, updates SQLite state, and finishes with 0 ACP prompt turns",
+      "appSyncBudgetMs": 4000,
+      "totalBudgetMs": 6000
+    }
+  ]
+}

@@ -187,6 +187,8 @@ export type DemoScenario = {
   skipOnboarding?: boolean;
   /** Default streaming delay (ms per chunk) in live recording mode. */
   defaultStreamDelayMs?: number;
+  /** Seed a primary Bot, unread channel session, replaced bubble, inline question, and Bot Inbox cards. */
+  seedBotInbox?: boolean;
   repos: DemoRepoSpec[];
   agents: DemoAgentSpec[];
   sessions: DemoSessionSpec[];

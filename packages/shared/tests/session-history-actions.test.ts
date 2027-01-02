@@ -1136,6 +1136,17 @@ it('syncs bot bubble replies, originThreadId progress, threadRoots, and action r
     turnId: 'assistant:goal:resume:synthetic',
     bubbleId: 'b-2',
   });
+  expect(
+    parseBotAnchorId(
+      formatBotAnchorId({
+        kind: 'inbox_card',
+        cardId: 'card-pr-42',
+      })
+    )
+  ).toEqual({
+    kind: 'inbox_card',
+    cardId: 'card-pr-42',
+  });
 
   const doc = new LoroDoc();
   const data = openSessionData(doc);

@@ -328,6 +328,7 @@ const agent = acp
         sessionCapabilities: {
           fork: {},
           close: {},
+          systemPrompt: {},
           ...(options?.supportsOptions && { options: {} }),
         },
         ...(options?.usage?.weekly !== undefined && {

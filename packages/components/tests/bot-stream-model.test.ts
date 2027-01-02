@@ -18,7 +18,6 @@ import {
   buildRefDisplayLabels,
   parseBotMessageRefSegments,
 } from '../src/components/bot/bot-message-refs';
-import { toggleBotReadGroupExpanded } from '../src/components/bot/bot-read-bubbles';
 import {
   buildBotUserReactionsByTurnId,
   buildBotVirtualRows,
@@ -119,13 +118,10 @@ const makeCompletion = (
 const summarizeRows = (rows: readonly BotVirtualRow[], includeStart = true) =>
   rows.map((row) => {
     if (row.type !== 'assistant') return row.type;
-    if (row.content.kind === 'bot_read_group_header') {
-      return `group:${row.content.count}:${row.content.expanded ? 'open' : 'closed'}`;
-    }
     if (row.content.kind === 'bot_bubble') {
       return includeStart
-        ? `bubble:${row.content.entry.id}:start=${row.content.isRunStart}:read=${Boolean(row.content.isRead)}`
-        : `bubble:${row.content.entry.id}:read=${Boolean(row.content.isRead)}`;
+        ? `bubble:${row.content.entry.id}:start=${row.content.isRunStart}`
+        : `bubble:${row.content.entry.id}`;
     }
     return row.content.kind;
   });
@@ -230,7 +226,7 @@ describe('bot-stream-model', () => {
     ]);
   });
 
-  it('keeps operation_progress and system_notice rows while hiding completion receipts and watchdog wakes', () => {
+  it('hides operation_progress, session_settled, completion receipts, and watchdog wakes while keeping visible system_notice rows', () => {
     const completionBatch = wrap(
       makeMessage('sys-batch-1', 'system', [
         {
@@ -247,6 +243,15 @@ describe('bot-stream-model', () => {
         makeCompletion('d-create-1', 'op-create-1', 'child-1', {
           operationKind: 'session_create',
         }) as unknown as MessageContent,
+      ])
+    );
+    const settledNotice = wrap(
+      makeMessage('sys-settled-1', 'system', [
+        {
+          type: 'system_notice',
+          name: 'session_settled',
+          meta: { targets: [{ sessionId: 'child-1' as SessionId, title: 'Fix test' }] },
+        } as unknown as MessageContent,
       ])
     );
     const scheduleNotice = wrap(
@@ -272,6 +277,7 @@ describe('bot-stream-model', () => {
     const rows = buildBotVirtualRows({
       items: [
         makeProgress('sys-progress', 'op-prog-1', 'child-1'),
+        settledNotice,
         completionBatch,
         createdCompletion,
         scheduleNotice,
@@ -280,7 +286,6 @@ describe('bot-stream-model', () => {
       ],
     });
     expect(rows.map((row) => row.key)).toEqual([
-      'sys-progress',
       'sys-schedule',
       'assistant:coord-turn-clean:bubble:b-clean',
     ]);
@@ -386,14 +391,30 @@ describe('bot-stream-model', () => {
         agentActivityLabel: null,
         botTurnState: { turnState: 'blocked', userActionRequired: 'Review PR' },
       })
-    ).toEqual({ label: 'Review PR', tone: 'warning' });
+    ).toBeNull();
     expect(
       resolve([userTurn, directReplyTurn], {
         agentActivityLabel: null,
         botTurnState: { turnState: 'sleeping' },
         sleepingLabel: 'Sleeping',
       })
-    ).toEqual({ label: 'Sleeping', tone: 'primary' });
+    ).toBeNull();
+    // DevinBot `isSidekickWorking`: when the Bot finishes its turn but live child
+    // sessions are still running, show primary (blue) working dots — never warning/orange.
+    expect(
+      resolve([userTurn, finishedTurn], {
+        agentActivityLabel: null,
+        activeChildCount: 2,
+        backgroundWorkingLabel: 'Working in the background',
+      })
+    ).toEqual({ label: 'Working in the background', tone: 'primary' });
+    expect(
+      resolve([userTurn, finishedTurn], {
+        agentActivityLabel: defaultWorkingLabel,
+        activeChildCount: 1,
+        backgroundWorkingLabel: 'Working in the background',
+      })
+    ).toEqual({ label: 'Working in the background', tone: 'primary' });
   });
 
   it('hides bot_message bubbles and cards superseded by replaces', () => {
@@ -414,96 +435,9 @@ describe('bot-stream-model', () => {
     ];
 
     expect(summarizeRows(buildBotVirtualRows({ items }))).toEqual([
-      'bubble:msg-2:start=true:read=false',
-      'bubble:msg-3:start=true:read=false',
+      'bubble:msg-2:start=true',
+      'bubble:msg-3:start=true',
     ]);
-  });
-
-  it('folds consecutive read bubbles across turns, splits on user/unread boundaries, and expands on toggle or active search', () => {
-    const items = [
-      wrap(
-        makeMessage('bot-turn-1', 'assistant', [
-          makeBubble('b1', 'First synced update', {
-            card: { kind: 'decision', title: 'Old card', summary: 'Folds with b1' },
-          }),
-          makeBubble('b2', 'Second synced update'),
-        ])
-      ),
-      wrap(
-        makeMessage('bot-turn-2', 'assistant', [
-          makeBubble('b3', 'Third read update'),
-          makeBubble('b4', 'Still unread update'),
-        ])
-      ),
-      wrap(makeMessage('user-turn-3', 'user', [text('Ack')])),
-      wrap(makeMessage('bot-turn-4', 'assistant', [makeBubble('b5', 'Read after reply')])),
-    ];
-    const [k1, k2, k3, k5] = [
-      formatBotBubbleKey('bot-turn-1', 'b1'),
-      formatBotBubbleKey('bot-turn-1', 'b2'),
-      formatBotBubbleKey('bot-turn-2', 'b3'),
-      formatBotBubbleKey('bot-turn-4', 'b5'),
-    ] as const;
-    const readKeys = new Set([k1, k2, k3, k5]);
-
-    expect(
-      summarizeRows(buildBotVirtualRows({ items, readCoordinatorBubbleKeys: readKeys }))
-    ).toEqual(['group:3:closed', 'bubble:b4:start=true:read=false', 'message', 'group:1:closed']);
-
-    expect(
-      summarizeRows(
-        buildBotVirtualRows({
-          items,
-          readCoordinatorBubbleKeys: readKeys,
-          expandedReadCoordinatorBubbleKeys: toggleBotReadGroupExpanded(
-            new Set(),
-            [k1, k2, k3],
-            true
-          ),
-        })
-      )
-    ).toEqual([
-      'group:3:open',
-      'bubble:b1:start=true:read=true',
-      'bot_card',
-      'bubble:b2:start=false:read=true',
-      'bubble:b3:start=true:read=true',
-      'bubble:b4:start=true:read=false',
-      'message',
-      'group:1:closed',
-    ]);
-
-    expect(
-      summarizeRows(
-        buildBotVirtualRows({
-          items,
-          readCoordinatorBubbleKeys: new Set([k1, k3, k5]),
-          expandedReadCoordinatorBubbleKeys: new Set([k1, k3]),
-        }),
-        false
-      )
-    ).toEqual([
-      'group:1:open',
-      'bubble:b1:read=true',
-      'bot_card',
-      'bubble:b2:read=false',
-      'group:1:open',
-      'bubble:b3:read=true',
-      'bubble:b4:read=false',
-      'message',
-      'group:1:closed',
-    ]);
-
-    const openedBySearch = buildBotVirtualRows({
-      items,
-      readCoordinatorBubbleKeys: readKeys,
-      activeSearchBlockId: getBotMessageSearchBlockId('bot-turn-1', 1),
-    });
-    expect(
-      openedBySearch[0]?.type === 'assistant' &&
-        openedBySearch[0].content.kind === 'bot_read_group_header' &&
-        openedBySearch[0].content.expanded
-    ).toBe(true);
   });
 
   it('indexes thread reply counts, slices colon-prefixed roots and mixed completion batches, and collects linked sessions', () => {
@@ -754,7 +688,6 @@ describe('bot-stream-model', () => {
       'u-human-1',
       'assistant:a-card-1:bubble:card-1',
       'assistant:a-card-1:card:card-1',
-      'sys-prog-agent',
       'assistant:a-summary-1:bubble:summary-1',
     ]);
 
@@ -869,5 +802,84 @@ describe('bot-stream-model', () => {
     expect(labels.get('src/b/index.ts')).toBe('b/index.ts');
     expect(labels.has('ignored.ts')).toBe(false);
     expect(labels.has('fenced.ts')).toBe(false);
+  });
+
+  it('hides system-authored turns and legacy synthetic Bot wake prompts from stream, search, and card supersession', () => {
+    const humanMsg = makeMessage('u-human', 'user', [text('Ship it')], true, {
+      author: buildHumanMessageAuthor('alice', 'Alice'),
+    });
+    const systemWake = makeMessage('u-system', 'user', [text('Any internal wake prompt')], true, {
+      author: { v: 1, kind: 'system' },
+    });
+    const legacyChildWatch = makeMessage('u-legacy-watch', 'user', [
+      text(
+        '[Watched child completed: Fix Windows EBUSY (session: b17ea29e-6fed-496f-9a32-224a22d79b5b)]\nLatest update: status: idle'
+      ),
+    ]);
+    const legacyPromise = makeMessage('u-legacy-promise', 'user', [
+      text('[Promise due now: Share staging metrics]\nPromise ID: p-1'),
+    ]);
+    const legacyHandover = makeMessage('u-legacy-handover', 'user', [
+      text('<bot_handover>\nsession_id: s-1\n</bot_handover>'),
+    ]);
+    const legacyQuestion = makeMessage('u-legacy-question', 'user', [
+      text('[Inline question answered: q-1]'),
+    ]);
+    const legacyInbox = makeMessage('u-legacy-inbox', 'user', [
+      text('[Inbox card due: Merge PR #5705]'),
+    ]);
+    const cardTurn = makeMessage('a-card', 'assistant', [
+      makeBubble('b-card', 'Ready to deploy?', {
+        card: {
+          kind: 'decision',
+          title: 'Deploy now?',
+          actions: [{ id: 'go', label: 'Go', kind: 'prompt', prompt: 'Deploy' }],
+        },
+      }),
+    ]);
+
+    const items = [
+      wrap(cardTurn),
+      wrap(systemWake),
+      wrap(legacyChildWatch),
+      wrap(legacyPromise),
+      wrap(legacyHandover),
+      wrap(legacyQuestion),
+      wrap(legacyInbox),
+      wrap(humanMsg),
+    ];
+    const rows = buildBotVirtualRows({ items });
+    expect(rows.map((row) => row.key)).toEqual([
+      'assistant:a-card:bubble:b-card',
+      'assistant:a-card:card:b-card',
+      'u-human',
+    ]);
+
+    const supersededByWakesOnly = buildSupersededBotCardKeys({
+      items: [
+        wrap(cardTurn),
+        wrap(systemWake),
+        wrap(legacyChildWatch),
+        wrap(legacyPromise),
+        wrap(legacyHandover),
+        wrap(legacyQuestion),
+        wrap(legacyInbox),
+      ],
+    });
+    expect(supersededByWakesOnly.has(formatBotBubbleKey('a-card', 'b-card'))).toBe(false);
+
+    const searchBlocks = extractSessionSearchBlocks(
+      [
+        systemWake,
+        legacyChildWatch,
+        legacyPromise,
+        legacyHandover,
+        legacyQuestion,
+        legacyInbox,
+        humanMsg,
+      ] as unknown as SessionHistory[],
+      { bot: true }
+    );
+    expect(searchBlocks.map((block) => block.messageId)).toEqual(['u-human']);
   });
 });

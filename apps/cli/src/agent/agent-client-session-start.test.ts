@@ -30,6 +30,7 @@ const connectionMocks = vi.hoisted(() => ({
   newSession: vi.fn(),
   loadSession: vi.fn(),
   resumeSession: vi.fn(),
+  prompt: vi.fn(),
   setSessionMode: vi.fn(),
   setSessionConfigOption: vi.fn(),
   forkSession: vi.fn(),
@@ -51,6 +52,7 @@ vi.mock('./drivers/v1/v1-driver', async (importOriginal) => ({
     newSession: (params: unknown) => connectionMocks.newSession(params),
     loadSession: (params: unknown) => connectionMocks.loadSession(params),
     resumeSession: (params: unknown) => connectionMocks.resumeSession(params),
+    prompt: (params: unknown) => connectionMocks.prompt(params),
     setSessionMode: (params: unknown) => connectionMocks.setSessionMode(params),
     setSessionConfigOption: (params: unknown) => connectionMocks.setSessionConfigOption(params),
     forkSession: (params: unknown) => connectionMocks.forkSession(params),
@@ -111,6 +113,7 @@ describe('AgentClient session startup', () => {
     vi.clearAllMocks();
     connectionMocks.initialize.mockResolvedValue({ agentCapabilities: {} });
     connectionMocks.newSession.mockResolvedValue({ sessionId: 'acp-session-1' });
+    connectionMocks.prompt.mockResolvedValue({ stopReason: 'end_turn' });
   });
 
   it.each([true, false])(
@@ -1311,24 +1314,52 @@ describe('AgentClient session startup', () => {
     );
   });
 
-  it('refuses a coordinator on an agent without system prompt support', async () => {
+  it('delivers the system prompt inline when an agent lacks ACP systemPrompt support', async () => {
     connectionMocks.initialize.mockResolvedValue({
-      agentCapabilities: { sessionCapabilities: { systemPrompt: null } },
+      agentCapabilities: { sessionCapabilities: { systemPrompt: null, resume: {}, fork: {} } },
     });
-    const client = new AgentClient({
-      logger: createLogger(),
-      sessionId: 'session-coordinator-unsupported' as SessionId,
-      terminalManager: {} as never,
-      systemPrompt: BOT_SYSTEM_PROMPT,
-      onUpdateMessage: vi.fn(),
-      onRequestPermission: vi.fn(),
-    });
+    connectionMocks.resumeSession.mockResolvedValue({});
+    const systemPrompt = 'Bot system instructions';
+    const createClient = () =>
+      new AgentClient({
+        logger: createLogger(),
+        sessionId: 'session-inline-prompt' as SessionId,
+        terminalManager: {} as never,
+        systemPrompt,
+        onUpdateMessage: vi.fn(),
+        onRequestPermission: vi.fn(),
+      });
 
-    await expect(client.startSession({} as never, '/workdir')).rejects.toThrow(
-      '[ACP_SYSTEM_PROMPT_UNSUPPORTED]'
-    );
-    expect(connectionMocks.newSession).not.toHaveBeenCalled();
+    const client = createClient();
+    await client.startSession({} as never, '/workdir');
     expect(client.supportsSystemPrompt()).toBe(false);
+    expect(connectionMocks.newSession.mock.calls.at(-1)?.[0]).not.toHaveProperty('systemPrompt');
+
+    await client.prompt('acp-session-1' as never, [{ type: 'text', text: 'First request' }]);
+    const firstPrompt = connectionMocks.prompt.mock.calls.at(-1)?.[0];
+    expect(firstPrompt.prompt).toHaveLength(2);
+    expect(firstPrompt.prompt[0]).toMatchObject({ type: 'text' });
+    expect(firstPrompt.prompt[0].text).toContain('<lody_system_prompt>');
+    expect(firstPrompt.prompt[0].text).toContain(systemPrompt);
+    expect(firstPrompt.prompt[1]).toEqual({ type: 'text', text: 'First request' });
+
+    await client.prompt('acp-session-1' as never, [{ type: 'text', text: 'Second request' }]);
+    expect(connectionMocks.prompt.mock.calls.at(-1)?.[0].prompt).toEqual([
+      { type: 'text', text: 'Second request' },
+    ]);
+
+    connectionMocks.newSession.mockResolvedValueOnce({ sessionId: 'acp-session-replacement' });
+    client.adoptPreparedSession(await client.prepareReplacementSession());
+    await client.prompt('acp-session-replacement' as never, [
+      { type: 'text', text: 'Edited request' },
+    ]);
+    expect(connectionMocks.prompt.mock.calls.at(-1)?.[0].prompt[0].text).toContain(systemPrompt);
+
+    const resumed = createClient();
+    await resumed.startSession({} as never, '/workdir', 'acp-session-1' as never);
+    await resumed.prompt('acp-session-1' as never, [{ type: 'text', text: 'Resumed request' }]);
+    expect(connectionMocks.prompt.mock.calls.at(-1)?.[0].prompt[0].text).toContain(systemPrompt);
+
     expect(() => resolveBotSystemPrompt('unsupported')).toThrow('[BOT_SESSION_UNSUPPORTED]');
     expect(resolveBotSystemPrompt('none')).toBeUndefined();
   });

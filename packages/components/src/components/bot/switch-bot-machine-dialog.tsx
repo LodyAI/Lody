@@ -200,7 +200,12 @@ export function SwitchBotMachineDialog({
   const memoryOptions = useMemo<MemoryOption[]>(() => {
     if (!needsLocalDecision || !localSourceRepo) return [];
     const options: MemoryOption[] = [];
-    if (sourceOnline && currentUserId && localSourceRepo.ownerUserId === currentUserId && cloudAvailable) {
+    if (
+      sourceOnline &&
+      currentUserId &&
+      localSourceRepo.ownerUserId === currentUserId &&
+      cloudAvailable
+    ) {
       options.push({ kind: 'upgrade_to_cloud', sourceRepo: localSourceRepo });
     }
     if (sourceOnline) {
@@ -247,7 +252,10 @@ export function SwitchBotMachineDialog({
       return {
         icon: <HardDrive size={15} aria-hidden="true" />,
         title: t('bot.switchMachine.moveLocalTitle', 'Copy local memory to new machine'),
-        meta: t('bot.switchMachine.moveLocalMeta', 'Copy all Markdown files directly to the new machine'),
+        meta: t(
+          'bot.switchMachine.moveLocalMeta',
+          'Copy all Markdown files directly to the new machine'
+        ),
       };
     }
     return {
@@ -320,7 +328,7 @@ export function SwitchBotMachineDialog({
                   <p {...stylex.props(botFormStyles.emptyText)}>
                     {t(
                       'bot.switchMachine.noTargets',
-                      'No other online machine with Lody Agent and Memory support is available.'
+                      'No other online machine with a Bot-compatible agent and Memory support is available.'
                     )}
                   </p>
                 </div>

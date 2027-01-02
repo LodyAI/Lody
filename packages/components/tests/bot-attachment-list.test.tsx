@@ -93,4 +93,49 @@ describe('BotAttachmentList', () => {
     });
     expect(container!.querySelector('[data-bot-attachment-list]')).toBeNull();
   });
+
+  it('renders horizontal 4:3 media strip for resolved images/recordings and 2-col file cards with Lightbox modal', async () => {
+    const attachments: BotInboxAttachment[] = [
+      { label: 'After screenshot', ref: 'image:img-1', kind: 'image' },
+      { label: 'Test recording', ref: 'file:rec-1', kind: 'recording' },
+      { label: 'Design doc', ref: 'https://example.com/spec', kind: 'link' },
+    ];
+    const resolvedMediaUrls = new Map<string, string>([
+      ['image:img-1', 'blob:https://lody.local/img-1'],
+      ['file:rec-1', 'blob:https://lody.local/rec-1'],
+    ]);
+
+    await act(async () => {
+      root!.render(
+        <BotAttachmentList
+          attachments={attachments}
+          sessionId={sessionId}
+          showPreviews
+          resolvedMediaUrls={resolvedMediaUrls}
+        />
+      );
+    });
+
+    expect(container!.querySelector('[data-bot-attachment-media-strip]')).not.toBeNull();
+    const imgTile = container!.querySelector(
+      '[data-bot-attachment-media="image"]'
+    ) as HTMLButtonElement | null;
+    const videoTile = container!.querySelector(
+      '[data-bot-attachment-media="recording"]'
+    ) as HTMLButtonElement | null;
+    expect(imgTile?.querySelector('img')?.getAttribute('src')).toBe(
+      'blob:https://lody.local/img-1'
+    );
+    expect(videoTile?.querySelector('video')?.getAttribute('src')).toBe(
+      'blob:https://lody.local/rec-1'
+    );
+
+    // Clicking the recording card opens the built-in video Lightbox modal.
+    await act(async () => {
+      videoTile!.click();
+    });
+    const videoModal = document.body.querySelector('[data-bot-attachment-lightbox="recording"]');
+    expect(videoModal).not.toBeNull();
+    expect(videoModal?.querySelector('video')?.hasAttribute('controls')).toBe(true);
+  });
 });

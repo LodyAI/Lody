@@ -10,9 +10,12 @@ import {
   aggregateBotChatDotState,
   buildBotChatAvatarMaskStyle,
   buildBotChatSharePath,
+  computeAttentionBotChatIds,
   computeBotChatMenuItems,
+  computeUnreadBotChatIds,
   findExistingBotChatForCreate,
   groupChannelViewChatsByBot,
+  groupChannelViewRepresentativeChats,
   groupNormalViewBotChats,
   pickRepresentativeBotChat,
   resolveBotChatLeaveCopy,
@@ -202,5 +205,77 @@ describe('bot-chats-model', () => {
         layout: 'rows',
       })
     ).toBeUndefined();
+  });
+
+  it('groups channel-view representative bots and computes live unread and attention chat sets', () => {
+    const aliceMain = createBotChatDoc({
+      chatId: 'main:alice',
+      botId: aliceBotId,
+      sessionId: 's-alice-main' as SessionId,
+      mainChatOf: aliceBotId,
+      memberUserIds: [],
+      createdBy: 'alice',
+      now: 100,
+    });
+    const aliceChannel = {
+      ...createBotChatDoc({
+        chatId: 'ch-release',
+        botId: aliceBotId,
+        sessionId: 's-ch-release' as SessionId,
+        title: 'release',
+        memberUserIds: ['bob'],
+        createdBy: 'alice',
+        now: 100,
+      }),
+      latestMessagePreview: 'Ready to tag v2',
+      updatedAt: 500,
+    };
+    const bobMain = createBotChatDoc({
+      chatId: 'main:bob',
+      botId: bobBotId,
+      sessionId: 's-bob-main' as SessionId,
+      mainChatOf: bobBotId,
+      memberUserIds: ['alice'],
+      createdBy: 'bob',
+      now: 150,
+    });
+
+    const byBot = groupChannelViewChatsByBot([aliceMain, aliceChannel, bobMain]);
+    const grouped = groupChannelViewRepresentativeChats(
+      byBot,
+      botsById,
+      new Set(['ch-release']),
+      'alice'
+    );
+    expect(grouped.pinned.map((c) => c.botId)).toEqual([aliceBotId]);
+    expect(grouped.team.map((c) => c.botId)).toEqual([bobBotId]);
+
+    expect([...computeUnreadBotChatIds([aliceMain, aliceChannel], { 'ch-release': 400 })]).toEqual([
+      'ch-release',
+    ]);
+    expect([...computeUnreadBotChatIds([aliceMain, aliceChannel], { 'ch-release': 500 })]).toEqual(
+      []
+    );
+    expect([
+      ...computeAttentionBotChatIds([aliceMain, aliceChannel], {
+        c1: {
+          v: 1,
+          id: 'c1',
+          forUserId: 'alice',
+          botId: aliceBotId,
+          sourceSessionId: 's-ch-release',
+          kind: 'decision',
+          status: 'active',
+          priority: 0,
+          isBlocking: true,
+          urgency: 'important',
+          engagementSource: 'auto',
+          engagedAt: 100,
+          title: 'Pick target',
+          createdAt: 100,
+          updatedAt: 100,
+        },
+      }),
+    ]).toEqual(['main:alice', 'ch-release']);
   });
 });

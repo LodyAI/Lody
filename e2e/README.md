@@ -132,12 +132,14 @@ suite, so a missed name is caught at release, later and at higher cost.
 | --------------------------- | ----------------------------------------------------------------- |
 | `agent-provider-lifecycle`  | Agent Provider configuration add, edit, disable, delete           |
 | `agent-role`                | Agent Role execution target freezing                              |
-| `bot-collaboration-ui`      | Team Bots isolation and collaboration request approval/decline    |
-| `bot-dispatch-and-inbox`    | Bot MCP bubbles, decision cards, Global Inbox, threads, and tasks |
-| `bot-lifecycle`             | Bot beta flags, filter, settings, switching, and reset            |
-| `bot-memory`                | Bot Lody Memory SOUL.md edits, MCP write/search, and sharing      |
-| `bot-session-placement`     | Bot conversations across lists, links, full page, and Today       |
-| `bot-triggers-panel`        | Bot Schedule connector triggers and routine vs decision receipts  |
+| `bot-collaboration-ui`      | Team Bots isolation and collaboration settlement in `BotNeedsYouDeck` |
+| `bot-dispatch-and-inbox`    | Bot Inbox `BotNeedsYouDeck`, `replaces`, inline questions, and guards |
+| `bot-group-chats`           | Bot group chats (`:bc`), dual-view `BotChatsHost`, context, and delete |
+| `bot-kanban-and-child-gates`| Kanban dependency DAG, Bypass vs Ask permission gate, and release     |
+| `bot-lifecycle`             | Bot beta flags, filter, settings, switching, and reset                |
+| `bot-memory`                | Bot Lody Memory SOUL.md edits, MCP write/search, and sharing          |
+| `bot-session-placement`     | Bot child placement, Today drag, and `Hand to Bot` handover           |
+| `bot-triggers-panel`        | Bot Schedule triggers, Sweep preset, zero-token preflight, receipts   |
 | `conversation-context-copy` | Copying a Session's context as Markdown                           |
 | `desktop-windows` (P0)      | Multiple workspace windows                                        |
 | `lifecycle` (P0)            | Desktop resource lifecycle, large diffs and the side-panel Review |

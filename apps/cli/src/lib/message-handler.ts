@@ -72,6 +72,7 @@ import {
   type SorbetPluginScanResult,
   type SorbetPluginsConfig,
 } from '@lody/shared/local-machine-rpc';
+import { recordBotBudgetUsageInRepo } from '@/bot/bot-budget-guard';
 import { AndroidEmulatorService } from '@/android-emulator/service';
 import {
   readLatestUserId,
@@ -82,6 +83,7 @@ import {
 import {
   readEncryptedAttachment,
   encryptedAttachmentPath,
+  type BotId,
   type EncryptedAttachment,
 } from '@lody/shared';
 import type { EncryptedAgentExecution } from './e2ee/agent-execution';
@@ -505,6 +507,7 @@ import {
   type BotCollabAttachmentPort,
 } from '@/bot/bot-collab-attachments';
 import { BotRuntimeService } from '@/bot/bot-runtime-service';
+import { BotTurnController } from '@/bot/bot-turn-controller';
 import { patchSessionBotMarkerFresh } from '@/bot/bot-catalog';
 import { BotDomainCardService } from '@/bot/bot-domain-card-service';
 import { MemoryRepoService } from '@/memory';
@@ -1384,6 +1387,7 @@ export class MessageHandler {
   private sessionEditAndResendService: SessionEditAndResendService;
   private operationCoordinator: LodyOperationCoordinator;
   private botRuntime: BotRuntimeService;
+  private readonly botTurnController = new BotTurnController();
   private botDomainCards: BotDomainCardService;
   private memoryRepos: MemoryRepoService;
   private turnPostProcessingService: TurnPostProcessingService;
@@ -1824,6 +1828,33 @@ export class MessageHandler {
         cliType,
         update,
       });
+
+      const budgetBotId = (readSessionBotId(meta) ?? meta.openedByBotId?.trim()) as
+        | BotId
+        | undefined;
+      if (budgetBotId) {
+        const deltaUsage = turnTokenUsageFromUpdate(update);
+        if (deltaUsage) {
+          const totalTokens =
+            deltaUsage.inputTokens +
+            deltaUsage.outputTokens +
+            deltaUsage.cacheReadInputTokens +
+            deltaUsage.cacheCreationInputTokens +
+            deltaUsage.reasoningOutputTokens;
+          const deltaUsd = deltaUsage.costUSD ?? 0;
+          void recordBotBudgetUsageInRepo({
+            manager: this.workspaceDocument,
+            workspaceId: this.workspaceId,
+            botId: budgetBotId,
+            deltaUsd,
+            deltaTokens: totalTokens,
+          }).catch((error) => {
+            this.logger.debug(
+              `[${sessionId}] Failed to record Bot budget usage: ${formatErrorMessage(error)}`
+            );
+          });
+        }
+      }
     } catch (error) {
       this.logger.debug(
         `[${sessionId}] Failed to resolve usage update context: ${formatErrorMessage(error)}`
@@ -2383,11 +2414,7 @@ export class MessageHandler {
     let resolved = config;
     try {
       const sessionMeta = await sessionDoc.getMetaState();
-      if (
-        config.cliType === 'builtin' &&
-        config.agentType === 'sorbet' &&
-        isBotSession(sessionMeta)
-      ) {
+      if (isBotSession(sessionMeta)) {
         const bot = await readWorkspaceBotForSession(
           this.workspaceDocument.repo,
           this.workspaceId,
@@ -3385,6 +3412,7 @@ export class MessageHandler {
       await this.botDomainCards.syncPrObservations({
         sessionId: candidate.id,
         botId,
+        sessionTitle: candidate.title,
         observations,
       });
     }
@@ -3612,16 +3640,17 @@ export class MessageHandler {
     ]);
     const {
       replyContextHeader,
-      projectFactsDeltaHeader,
       botMentionsHeader,
       groupChatContextHeader,
+      openInboxCardsHeader,
+      turnGuidanceHeader,
     } = botPromptHeaders;
     const prefixParts = [
       ...(senderHeader ? [senderHeader] : []),
       ...(groupChatContextHeader ? [groupChatContextHeader] : []),
-      ...(projectFactsDeltaHeader ? [projectFactsDeltaHeader] : []),
       ...(replyContextHeader ? [replyContextHeader] : []),
       ...(botMentionsHeader ? [botMentionsHeader] : []),
+      ...(openInboxCardsHeader ? [openInboxCardsHeader] : []),
       ...commentRefTexts,
       ...visualAnnotationRefTexts,
     ];
@@ -3730,6 +3759,9 @@ export class MessageHandler {
           if (tailSlice.trim().length > 0) {
             promptBlocks.push({ type: 'text', text: tailSlice });
           }
+          if (turnGuidanceHeader) {
+            promptBlocks.push({ type: 'text', text: turnGuidanceHeader });
+          }
           if (promptBlocks.length === 0) {
             throw new Error('Prompt content is empty');
           }
@@ -3755,6 +3787,13 @@ export class MessageHandler {
       promptBlocks.push({
         type: 'text',
         text: textPrompt,
+      });
+    }
+
+    if (turnGuidanceHeader) {
+      promptBlocks.push({
+        type: 'text',
+        text: turnGuidanceHeader,
       });
     }
 
@@ -4827,6 +4866,22 @@ export class MessageHandler {
           { noticeId: `turn-cancelled-by-agent:${turnId}` }
         );
       },
+      botTurnController: this.botTurnController,
+      recordBotSilentTurnWarning: async (sessionId, turnId, continuations) => {
+        if (
+          this.deletedSessionIds.has(sessionId) ||
+          this.sessionManager.isArchiveInFlight(sessionId)
+        )
+          return;
+        await this.recordAgentWarning(
+          sessionId,
+          {
+            message: `Bot ended the turn without sending a visible reply or calling lody_bot_stop after ${continuations} reminder(s).`,
+            source: 'botSilentTurn',
+          },
+          { noticeId: `bot-silent-turn:${turnId}` }
+        );
+      },
       maybeGenerateAndStoreSessionTitle: async (
         sessionId,
         cliType,
@@ -5743,6 +5798,7 @@ export class MessageHandler {
       userId: this.userId,
       workspaceDocument: this.workspaceDocument,
       operationCoordinator: this.operationCoordinator,
+      turnController: this.botTurnController,
       logger: this.logger,
       hasLocalActiveTurn: (sessionId) =>
         this.executionService.getExecutionSnapshot(sessionId).hasActiveTurn,
@@ -9534,6 +9590,8 @@ export class MessageHandler {
           readActiveAssistantTurnId: (sessionId) => this.store.getTurnId(sessionId),
           resolveUserDisplayName: (userId) => this.sessionUserResolver.resolveDisplayName(userId),
           ...(this.botRuntime.getTriggers() ? { botTriggers: this.botRuntime.getTriggers() } : {}),
+          botTurnControl: this.botTurnController,
+          enqueueSessionCheck: (sessionId) => this.enqueueSessionCheck(sessionId),
           memoryRepos: this.memoryRepos,
           readSessionMemoryBinding: (sessionId) =>
             this.sessionManager.getSession(sessionId)?.getMemoryBinding?.(),
@@ -9564,6 +9622,8 @@ export class MessageHandler {
           readActiveAssistantTurnId: (sessionId) => this.store.getTurnId(sessionId),
           resolveUserDisplayName: (userId) => this.sessionUserResolver.resolveDisplayName(userId),
           ...(this.botRuntime.getTriggers() ? { botTriggers: this.botRuntime.getTriggers() } : {}),
+          botTurnControl: this.botTurnController,
+          enqueueSessionCheck: (sessionId) => this.enqueueSessionCheck(sessionId),
           memoryRepos: this.memoryRepos,
           readSessionMemoryBinding: (sessionId) =>
             this.sessionManager.getSession(sessionId)?.getMemoryBinding?.(),

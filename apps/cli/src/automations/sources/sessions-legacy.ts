@@ -5,6 +5,7 @@ import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { openSessionReadPort } from '@/session/session-backend';
 import { AutomationLedger, automationIdentity } from '../storage/ledger';
 import { makeCompactIdleBoundary } from '../compact-idle-boundary';
+import { ensureBotCompactWhenIdleDefault } from '../policies/session';
 import { observeCapacity } from './capacity';
 
 /** Only completed tool receipts establish a boundary for automatic native continuation. */
@@ -159,6 +160,10 @@ export async function observeSessionTurnLegacy(
         },
       });
   }
+  ensureBotCompactWhenIdleDefault(ledger, meta, fact.observedAt, {
+    ...(fact.context ? { context: fact.context } : {}),
+    ...(fact.promptCache ? { promptCache: fact.promptCache } : {}),
+  });
   ledger.publish(event);
 }
 

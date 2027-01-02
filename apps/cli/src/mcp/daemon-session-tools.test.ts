@@ -54,6 +54,7 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import { bindTestPresenceApplication } from '../../tests/presence-application-fixture';
+import { BotTurnController } from '@/bot/bot-turn-controller';
 import { resolveWorkspaceOrThrow, withWorkspaceManager } from '@/lib/command-runtime';
 import * as workspaceApi from '@/lib/workspace';
 import * as commandRuntime from '@/lib/command-runtime';
@@ -3368,11 +3369,13 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
           include: [],
           exclude: [
             'lody_bot_send_message',
+            'lody_bot_stop',
             'lody_bot_set_status',
             'lody_bot_react',
             'lody_bot_inbox',
             'lody_bot_question',
             'lody_bot_work_item',
+            'lody_bot_watch_child',
             'lody_bot_trigger',
             'lody_bot_connector',
             'lody_bot_manage',
@@ -3383,44 +3386,60 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
           exposure: 'owner_primary',
           include: [
             'lody_bot_send_message',
+            'lody_bot_stop',
             'lody_bot_set_status',
             'lody_bot_react',
             'lody_bot_inbox',
             'lody_bot_question',
-            'lody_bot_work_item',
+            'lody_bot_promise',
+            'lody_bot_board',
+            'lody_bot_ticket',
+            'lody_bot_pr',
             'lody_bot_trigger',
             'lody_bot_connector',
             'lody_bot_manage',
             'lody_bot_request',
+            'lody_bot_forward_messages',
+            'lody_bot_request_secret',
+            'lody_bot_recording',
           ],
-          exclude: [],
+          exclude: ['lody_bot_work_item', 'lody_bot_watch_child'],
         },
         {
           exposure: 'owner_specialist',
           include: [
             'lody_bot_send_message',
+            'lody_bot_stop',
             'lody_bot_set_status',
             'lody_bot_react',
             'lody_bot_inbox',
             'lody_bot_question',
-            'lody_bot_work_item',
+            'lody_bot_promise',
+            'lody_bot_board',
+            'lody_bot_ticket',
+            'lody_bot_pr',
             'lody_bot_trigger',
             'lody_bot_connector',
             'lody_bot_manage',
+            'lody_bot_forward_messages',
+            'lody_bot_request_secret',
+            'lody_bot_recording',
           ],
-          exclude: ['lody_bot_request'],
+          exclude: ['lody_bot_request', 'lody_bot_work_item', 'lody_bot_watch_child'],
         },
         {
           exposure: 'member',
           include: [
             'lody_bot_send_message',
+            'lody_bot_stop',
             'lody_bot_set_status',
             'lody_bot_react',
-            'lody_bot_work_item',
           ],
           exclude: [
             'lody_bot_inbox',
             'lody_bot_question',
+            'lody_bot_work_item',
+            'lody_bot_watch_child',
             'lody_bot_trigger',
             'lody_bot_connector',
             'lody_bot_manage',
@@ -3429,10 +3448,12 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         },
         {
           exposure: 'trigger',
-          include: ['lody_bot_send_message', 'lody_bot_inbox', 'lody_bot_work_item'],
+          include: ['lody_bot_send_message', 'lody_bot_stop', 'lody_bot_inbox', 'lody_bot_promise'],
           exclude: [
             'lody_bot_set_status',
             'lody_bot_react',
+            'lody_bot_work_item',
+            'lody_bot_watch_child',
             'lody_bot_trigger',
             'lody_bot_connector',
             'lody_bot_manage',
@@ -3443,13 +3464,16 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
           exposure: 'channel',
           include: [
             'lody_bot_send_message',
+            'lody_bot_stop',
             'lody_bot_inbox',
-            'lody_bot_work_item',
+            'lody_bot_promise',
             'lody_session_create',
           ],
           exclude: [
             'lody_bot_set_status',
             'lody_bot_react',
+            'lody_bot_work_item',
+            'lody_bot_watch_child',
             'lody_bot_trigger',
             'lody_bot_connector',
             'lody_bot_manage',
@@ -3550,6 +3574,77 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         emoji: '🫡',
         createdAt: expect.any(Number),
       });
+    });
+
+    it('enforces turn-end gate across daemon MCP calls for blockOnUser, lody_bot_stop, and steer reopen', async () => {
+      const { backend, withTurn } = await enableCoordinator();
+      await backend.openAssistantTurn({
+        turnId: 'coord-turn-gate',
+        userTurnId: 'user-gate-turn',
+        timestamp: new Date(1_700_000_000_000).toISOString(),
+      });
+      const turnController = new BotTurnController();
+      turnController.beginTurn(sessionId, 'coord-turn-gate', { coordinator: true });
+      const gatedDaemon: DaemonWorkspace = {
+        ...withTurn('coord-turn-gate'),
+        botTurnControl: turnController,
+      };
+
+      // Non-blocking progress message succeeds with botTurnProgress and leaves tools unlocked.
+      const progressRes = await call(
+        'lody_bot_send_message',
+        { markdown: 'On it, dispatching now.', blockOnUser: false },
+        gatedDaemon
+      );
+      expect(progressRes.isError).not.toBe(true);
+      expect(JSON.parse((progressRes.content[0] as { text: string }).text)).toMatchObject({
+        ok: true,
+        botTurnProgress: true,
+      });
+      expect(
+        (await call('lody_bot_set_status', { status: 'Dispatching…' }, gatedDaemon)).isError
+      ).not.toBe(true);
+
+      // Blocking message succeeds with botTurnEnd='blocking_message' and locks ALL further tools.
+      const blockingRes = await call(
+        'lody_bot_send_message',
+        { markdown: 'Ready for your review.', blockOnUser: true, userActionRequired: 'Review fix' },
+        gatedDaemon
+      );
+      expect(blockingRes.isError).not.toBe(true);
+      expect(JSON.parse((blockingRes.content[0] as { text: string }).text)).toMatchObject({
+        ok: true,
+        botTurnEnd: 'blocking_message',
+      });
+
+      const duplicateSend = await call(
+        'lody_bot_send_message',
+        { markdown: 'Duplicate bubble', blockOnUser: true },
+        gatedDaemon
+      );
+      expect(duplicateSend.isError).toBe(true);
+      expect((duplicateSend.content[0] as { text: string }).text).toContain('turn already ended');
+
+      const blockedStop = await call('lody_bot_stop', {}, gatedDaemon);
+      expect(blockedStop.isError).toBe(true);
+      expect((blockedStop.content[0] as { text: string }).text).toContain('turn already ended');
+
+      // Fresh steer input reopens the gate; lody_bot_stop then ends the turn cleanly and relocks.
+      turnController.onFreshInputAccepted(sessionId, 'coord-turn-gate');
+      const stopRes = await call('lody_bot_stop', { reason: 'done' }, gatedDaemon);
+      expect(stopRes.isError).not.toBe(true);
+      expect(JSON.parse((stopRes.content[0] as { text: string }).text)).toEqual({
+        ok: true,
+        botTurnEnd: 'stop',
+      });
+
+      const postStopStatus = await call(
+        'lody_bot_set_status',
+        { status: 'Still going' },
+        gatedDaemon
+      );
+      expect(postStopStatus.isError).toBe(true);
+      expect((postStopStatus.content[0] as { text: string }).text).toContain('turn already ended');
     });
 
     it('resolves reply headers, inherits or switches thread roots, and normalizes action cards', async () => {
@@ -3857,74 +3952,11 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         });
       }
 
-      const rejectedForeign = await call('lody_bot_work_item', {
-        workItemId: implSessionId,
-        members: [{ sessionId: foreignSessionId, role: 'review' }],
-      });
-      expect(rejectedForeign.isError).toBe(true);
-      expect(JSON.stringify(rejectedForeign.content)).toContain(
-        'Cannot group a conversation owned by another user: child-foreign-group'
-      );
-
-      const groupResult = await call('lody_bot_work_item', {
-        workItemId: `lody://session/${implSessionId}?workspace=${workspaceId}`,
-        title: 'ACP submodule token refresh',
-        mode: 'direct',
-        members: [
-          {
-            sessionId: `lody://session/${implSessionId}?workspace=${workspaceId}`,
-            role: 'implement',
-          },
-          { sessionId: reviewSessionId, role: 'review' },
-        ],
-        externalRefs: [
-          { kind: 'linear_issue', label: 'ENG-204', uri: 'https://linear.app/lody/issue/ENG-204' },
-        ],
-      });
-      expect(groupResult.isError, JSON.stringify(groupResult.content)).not.toBe(true);
-      expect((await sessionDoc.getDocState())?.workItems?.[implSessionId]).toMatchObject({
-        id: implSessionId,
-        title: 'ACP submodule token refresh',
-        mode: 'direct',
-        externalRefs: [
-          { kind: 'linear_issue', label: 'ENG-204', uri: 'https://linear.app/lody/issue/ENG-204' },
-        ],
-      });
-
-      const proposedRes = await call('lody_bot_work_item', {
-        workItemId: 'wi-proposed-card',
-        title: 'Confirm cache migration plan',
-        stage: 'proposed',
-        summary: 'Migrate local cache index before enabling multi-window sync.',
-        pendingAction: 'Confirm whether to run automatic migration on startup.',
-      });
-      expect(proposedRes.isError, JSON.stringify(proposedRes.content)).not.toBe(true);
-      expect((await sessionDoc.getDocState())?.workItems?.['wi-proposed-card']).toMatchObject({
-        id: 'wi-proposed-card',
-        stage: 'proposed',
-        pendingAction: 'Confirm whether to run automatic migration on startup.',
-      });
-
-      const startedRes = await call('lody_bot_work_item', {
-        workItemId: 'wi-proposed-card',
-        stage: 'working',
-        progressNote: 'Dispatched implementation worker for cache index migration.',
-      });
-      expect(startedRes.isError, JSON.stringify(startedRes.content)).not.toBe(true);
-      const startedItem = (await sessionDoc.getDocState())?.workItems?.['wi-proposed-card'];
-      expect(startedItem).toMatchObject({
-        id: 'wi-proposed-card',
-        stage: 'working',
-        progressNote: 'Dispatched implementation worker for cache index migration.',
-      });
-      expect(startedItem?.pendingAction).toBeUndefined();
-      expect((await manager.repo.getDocMeta(getSessionRoomId(implSessionId)))?.meta).toMatchObject({
-        workItemId: implSessionId,
-        workItemRole: 'implement',
-      });
-      expect(
-        (await manager.repo.getDocMeta(getSessionRoomId(reviewSessionId)))?.meta
-      ).toMatchObject({ workItemId: implSessionId, workItemRole: 'review' });
+      for (const sid of [implSessionId, reviewSessionId]) {
+        await manager.repo.upsertDocMeta(getSessionRoomId(sid), {
+          workItemId: implSessionId,
+        });
+      }
 
       await backend.openAssistantTurn({
         turnId: 'assistant:user-grouped-turn',
@@ -4380,38 +4412,6 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
           status: { type: 'idle' },
           isArchived: false,
           createdAt: '2026-12-06T00:02:00.000Z',
-        });
-        const teammateWorkItemRes = await call(
-          'lody_bot_work_item',
-          {
-            workItemId: 'wi-shared-team',
-            title: 'Shared release follow-up',
-            stage: 'working',
-            members: [{ sessionId: teammateChildId, role: 'verify' }],
-          },
-          nonOwnerDaemon,
-          sharedThreadId
-        );
-        expect(teammateWorkItemRes.isError, JSON.stringify(teammateWorkItemRes.content)).not.toBe(
-          true
-        );
-        const rejectedForeignOnShared = await call(
-          'lody_bot_work_item',
-          {
-            workItemId: 'wi-shared-team',
-            members: [{ sessionId: unrelatedForeignId, role: 'hijack' }],
-          },
-          nonOwnerDaemon,
-          sharedThreadId
-        );
-        expect(rejectedForeignOnShared.isError).toBe(true);
-        const botStateFlock = await manager.repo.openFlockDoc(
-          getBotStateFlockDocId(workspaceId, specialistBotId)
-        );
-        expect(readBotWorkItemsFromBotFlock(botStateFlock.flock)['wi-shared-team']).toMatchObject({
-          id: 'wi-shared-team',
-          title: 'Shared release follow-up',
-          stage: 'working',
         });
       } finally {
         await triggerService.dispose();

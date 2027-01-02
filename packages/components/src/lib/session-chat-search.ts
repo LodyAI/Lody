@@ -1,4 +1,5 @@
 import {
+  isHiddenBotSyntheticWakePrompt,
   isHumanOrLegacyMessageAuthor,
   parseBotCollabResultWakePrompt,
   parseBotWatchdogWakePrompt,
@@ -155,7 +156,9 @@ export function isHiddenBotSearchTurn(message: SessionHistory): boolean {
     )
     .join('\n');
   return Boolean(
-    parseBotWatchdogWakePrompt(rawUserText) || parseBotCollabResultWakePrompt(rawUserText)
+    parseBotWatchdogWakePrompt(rawUserText) ||
+    parseBotCollabResultWakePrompt(rawUserText) ||
+    isHiddenBotSyntheticWakePrompt(rawUserText)
   );
 }
 

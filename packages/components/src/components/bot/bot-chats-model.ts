@@ -6,6 +6,7 @@ import {
   type BotChatDoc,
   type BotChatLayout,
   type BotId,
+  type BotInboxCardDoc,
   type WorkspaceBot,
 } from '@lody/shared';
 
@@ -97,12 +98,7 @@ export function findExistingBotChatForCreate(input: {
   readonly layout: BotChatLayout;
 }): BotChatDoc | undefined {
   if (input.layout !== 'bubbles') return undefined;
-  return findMatchingBotChat(
-    input.chats,
-    input.botId,
-    input.currentUserId,
-    input.memberUserIds
-  );
+  return findMatchingBotChat(input.chats, input.botId, input.currentUserId, input.memberUserIds);
 }
 
 /** Devin `bubbles` grouping: `Pinned` -> `Your Bots` -> `Team's Bots`. */
@@ -166,6 +162,82 @@ export function pickRepresentativeBotChat(
     botChats.find((c) => pinnedChatIds.has(c.chatId)) ??
     botChats[0]
   );
+}
+
+/**
+ * Devin `Zs` + `$s` grouping for Channel view's top Bot list:
+ * splits representative Bot chats into `pinned` tiles, `personal` ("Your Bots"),
+ * and `team` ("Team's Bots") while preserving Bot recency ordering.
+ */
+export function groupChannelViewRepresentativeChats(
+  chatsByBot: ReadonlyMap<BotId, readonly BotChatDoc[]>,
+  botsById: ReadonlyMap<BotId, WorkspaceBot>,
+  pinnedChatIds: ReadonlySet<string>,
+  currentUserId: string
+): {
+  readonly pinned: BotChatDoc[];
+  readonly personal: BotChatDoc[];
+  readonly team: BotChatDoc[];
+} {
+  const pinned: BotChatDoc[] = [];
+  const personal: BotChatDoc[] = [];
+  const team: BotChatDoc[] = [];
+  for (const [botId, botChats] of chatsByBot.entries()) {
+    const rep = pickRepresentativeBotChat(botChats, pinnedChatIds);
+    if (!rep) continue;
+    const isPinned =
+      pinnedChatIds.has(rep.chatId) || botChats.some((c) => pinnedChatIds.has(c.chatId));
+    if (isPinned) {
+      pinned.push(rep);
+      continue;
+    }
+    const bot = botsById.get(botId);
+    if (!bot || bot.ownerUserId === currentUserId) {
+      personal.push(rep);
+    } else {
+      team.push(rep);
+    }
+  }
+  return { pinned, personal, team };
+}
+
+/** Computes unread chat IDs from per-chat `lastReadAt` timestamps. */
+export function computeUnreadBotChatIds(
+  chats: readonly BotChatDoc[],
+  readAtByChatId: Readonly<Record<string, number>>
+): Set<string> {
+  const unread = new Set<string>();
+  for (const chat of chats) {
+    if (!chat.latestMessagePreview && chat.updatedAt <= chat.createdAt) continue;
+    const readAt = readAtByChatId[chat.chatId] ?? 0;
+    if (chat.updatedAt > readAt) {
+      unread.add(chat.chatId);
+    }
+  }
+  return unread;
+}
+
+/** Maps active Needs-You inbox cards to the Bot chat IDs that should show an attention dot. */
+export function computeAttentionBotChatIds(
+  chats: readonly BotChatDoc[],
+  inboxCards: Readonly<Record<string, BotInboxCardDoc>>
+): Set<string> {
+  const activeSessionIds = new Set<string>();
+  const activeBotIds = new Set<string>();
+  for (const card of Object.values(inboxCards)) {
+    if (card.status !== 'active') continue;
+    activeSessionIds.add(card.sourceSessionId);
+    activeBotIds.add(card.botId);
+  }
+  const attention = new Set<string>();
+  for (const chat of chats) {
+    if (activeSessionIds.has(chat.sessionId)) {
+      attention.add(chat.chatId);
+    } else if (chat.mainChatOf && activeBotIds.has(chat.botId)) {
+      attention.add(chat.chatId);
+    }
+  }
+  return attention;
 }
 
 export type BotChatContextMenuActionId =

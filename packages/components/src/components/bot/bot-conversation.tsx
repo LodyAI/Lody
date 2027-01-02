@@ -1,16 +1,24 @@
 import {
   DEFAULT_BOT_NAME,
   getSessionRoomId,
+  readSessionBotId,
+  type BotId,
   type BotReplyRef,
   type GitHubMergeMethod,
   type SessionId,
   type SessionPullRequestView,
 } from '@lody/shared';
-import { useBotProfileForSession } from '@/hooks/use-workspace-bots-catalog';
-import { useAtomValue } from 'jotai';
-import { createContext, useContext, useMemo, type ReactNode } from 'react';
+import { useBotProfileForSession, useWorkspaceBotById } from '@/hooks/use-workspace-bots-catalog';
+import { useBotInboxCards } from '@/hooks/use-bot-inbox-cards';
+import { useAtomValue, useSetAtom } from 'jotai';
+import { createContext, useCallback, useContext, useMemo, type ReactNode } from 'react';
 import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
-import { ExternalLinkHandlerProvider } from '@/components/ai-gui/session-link-context';
+import {
+  BotInboxLinkProvider,
+  ExternalLinkHandlerProvider,
+  type BotInboxLinkBridge,
+} from '@/components/ai-gui/session-link-context';
+import { botNeedsYouDeckSelectionAtom, resolveBotInboxCardBucket } from './bot-needs-you-deck';
 import { useAcceptBotTasks, useBotTasksData } from './bot-task-board';
 import type { BotTaskBoardRow } from './bot-task-board-model';
 import {
@@ -20,7 +28,6 @@ import {
   type BotCardFeedbackRequest,
 } from './use-bot-action-executor';
 import type { BotPreviewChildAttentionItem } from './bot-child-attention-cards';
-import { useBotReadBubbles } from './bot-read-bubbles';
 
 /**
  * Project mode: the coordinator's conversation shows people what changed, not
@@ -33,10 +40,12 @@ import { useBotReadBubbles } from './bot-read-bubbles';
  */
 type BotConversationValue = {
   tasks: ReadonlyMap<string, BotTaskBoardRow>;
+  botId?: BotId | null;
   botName?: string;
   botAvatarUrl?: string | null;
   openTask: (sessionId: string) => void;
   openPr?: (sessionId: string, pr: SessionPullRequestView) => void;
+  openInboxCard?: (cardId: string) => void;
   acceptTasks?: (sessionIds: readonly string[]) => void;
   openExternalLink?: (href: string, label?: string) => boolean;
   replyCountByRootId?: ReadonlyMap<string, number>;
@@ -48,8 +57,6 @@ type BotConversationValue = {
   onExecuteBubbleAction?: (req: BotBubbleActionExecutionRequest) => Promise<void> | void;
   onSubmitCardFeedback?: (req: BotCardFeedbackRequest) => Promise<boolean> | boolean;
   onDismissBubbleCard?: (req: BotCardDismissRequest) => Promise<void> | void;
-  readBubbleKeys?: ReadonlySet<string>;
-  onToggleBubbleRead?: (bubbleKey: string) => void;
   previewChildAttention?: readonly BotPreviewChildAttentionItem[];
 };
 
@@ -97,11 +104,33 @@ export function BotConversationProvider({
     sessionMetaAtomFamily(getSessionRoomId(coordinatorSessionId as SessionId))
   );
   const botProfile = useBotProfileForSession(sessionMeta, coordinatorSessionId);
+  const workspaceBot = useWorkspaceBotById(readSessionBotId(sessionMeta) ?? coordinatorSessionId);
+  const resolvedBotId = (workspaceBot?.id ?? readSessionBotId(sessionMeta) ?? null) as BotId | null;
   const botName = botProfile?.name ?? DEFAULT_BOT_NAME;
   const botAvatarUrl = botProfile?.avatarUrl ?? null;
   const tasks = useBotTasksData(coordinatorSessionId);
+  const { cards: inboxCards } = useBotInboxCards({ enabled: true });
+  const setDeckSelection = useSetAtom(botNeedsYouDeckSelectionAtom);
+  const openInboxCard = useCallback(
+    (cardId: string) => {
+      const card = inboxCards[cardId];
+      if (!card) return;
+      setDeckSelection({
+        botId: card.botId as BotId,
+        bucket: resolveBotInboxCardBucket(card),
+        cardId: card.id,
+      });
+    },
+    [inboxCards, setDeckSelection]
+  );
   const acceptTasks = useAcceptBotTasks();
-  const { readBubbleKeys, toggleBubbleRead } = useBotReadBubbles(coordinatorSessionId);
+  const inboxLinkBridge = useMemo<BotInboxLinkBridge>(
+    () => ({
+      openInboxCard,
+      isHandled: (cardId) => Boolean(inboxCards[cardId] && inboxCards[cardId]!.status !== 'active'),
+    }),
+    [inboxCards, openInboxCard]
+  );
   const {
     executeBubbleAction,
     submitCardFeedback,
@@ -121,10 +150,12 @@ export function BotConversationProvider({
   const value = useMemo<BotConversationValue>(
     () => ({
       tasks,
+      botId: resolvedBotId,
       botName,
       botAvatarUrl,
       openTask: onOpenTask,
       openPr: onOpenPr,
+      openInboxCard,
       acceptTasks,
       openExternalLink: onOpenExternalLink,
       replyCountByRootId,
@@ -136,35 +167,35 @@ export function BotConversationProvider({
       onExecuteBubbleAction: executeBubbleAction,
       onSubmitCardFeedback: submitCardFeedback,
       onDismissBubbleCard: dismissCard,
-      readBubbleKeys,
-      onToggleBubbleRead: toggleBubbleRead,
     }),
     [
       acceptTasks,
       activeThreadRootId,
       botAvatarUrl,
+      resolvedBotId,
       botName,
       dismissCard,
       executeBubbleAction,
       onOpenExternalLink,
+      openInboxCard,
       onOpenPr,
       onOpenTask,
       onOpenThread,
       onReplyToBubble,
       preferredMergeMethod,
-      readBubbleKeys,
       replyCountByRootId,
       submitCardFeedback,
       supportedCommands,
       tasks,
-      toggleBubbleRead,
     ]
   );
   return (
     <CoordinatorConversationContext.Provider value={value}>
-      <ExternalLinkHandlerProvider handler={onOpenExternalLink}>
-        {children}
-      </ExternalLinkHandlerProvider>
+      <BotInboxLinkProvider bridge={inboxLinkBridge}>
+        <ExternalLinkHandlerProvider handler={onOpenExternalLink}>
+          {children}
+        </ExternalLinkHandlerProvider>
+      </BotInboxLinkProvider>
     </CoordinatorConversationContext.Provider>
   );
 }

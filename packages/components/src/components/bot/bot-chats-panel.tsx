@@ -16,15 +16,17 @@ import {
 import {
   Check,
   CheckCheck,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Hash,
   LogOut,
-  MessageSquare,
   MoreHorizontal,
   Pencil,
   Pin,
   PinOff,
   Plus,
+  Rows3,
   Search,
   Settings,
   Settings2,
@@ -40,25 +42,22 @@ import {
   buildBotChatAvatarMaskStyle,
   computeBotChatMenuItems,
   groupChannelViewChatsByBot,
+  groupChannelViewRepresentativeChats,
   groupNormalViewBotChats,
-  pickRepresentativeBotChat,
   resolveBotChatDotState,
   resolveBotChatLeaveCopy,
   type BotChatContextMenuActionId,
   type BotChatDotState,
 } from './bot-chats-model';
 import { BotSidebarAvatar } from './lody-bot-icon';
+import type { BotChatThreadSummary } from './use-bot-chats';
+
+export type { BotChatThreadSummary };
 
 export interface BotChatMemberInfo {
   readonly userId: string;
   readonly name: string;
   readonly avatarUrl?: string | null;
-}
-
-export interface BotChatThreadSummary {
-  readonly id: string;
-  readonly label: string;
-  readonly lastActivityTs?: number;
 }
 
 const styles = stylex.create({
@@ -118,8 +117,27 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingInline: space[2],
-    paddingTop: space[1.5],
+    paddingTop: space[1],
     paddingBottom: 2,
+    minHeight: 26,
+  },
+  groupToggle: {
+    appearance: 'none',
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+    padding: 0,
+    cursor: 'pointer',
+    fontFamily: 'inherit',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontWeight: 600,
+    color: colors.tertiaryLabel,
+    ':hover': {
+      color: colors.secondaryLabel,
+    },
   },
   groupLabel: {
     margin: 0,
@@ -134,7 +152,73 @@ const styles = stylex.create({
     padding: 0,
     display: 'flex',
     flexDirection: 'column',
-    gap: 1,
+    gap: 2,
+  },
+  pinnedGrid: {
+    listStyle: 'none',
+    margin: 0,
+    padding: 0,
+    display: 'grid',
+    gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+    gap: 4,
+  },
+  pinnedTileWrap: {
+    position: 'relative',
+    minWidth: 0,
+  },
+  pinnedTile: {
+    appearance: 'none',
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    width: '100%',
+    minWidth: 0,
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    paddingBlock: 6,
+    paddingInline: 6,
+    borderRadius: 10,
+    cursor: 'pointer',
+    fontFamily: 'inherit',
+    color: colors.secondaryLabel,
+    ':hover': {
+      backgroundColor: colors.secondaryBackground,
+      color: colors.label,
+    },
+  },
+  pinnedTileCompact: {
+    borderRadius: 8,
+    paddingInline: 4,
+  },
+  pinnedTileSelected: {
+    backgroundColor: colors.secondaryBackground,
+    color: colors.label,
+  },
+  pinnedAvatarWrap: {
+    position: 'relative',
+    display: 'inline-flex',
+  },
+  pinnedDot: {
+    position: 'absolute',
+    right: -1,
+    top: -1,
+    width: 9,
+    height: 9,
+    borderRadius: radius.full,
+    borderWidth: 1.5,
+    borderStyle: 'solid',
+    borderColor: colors.background,
+    pointerEvents: 'none',
+  },
+  pinnedLabel: {
+    maxWidth: '100%',
+    fontSize: 11,
+    lineHeight: '14px',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
   },
   rowWrap: {
     position: 'relative',
@@ -149,22 +233,47 @@ const styles = stylex.create({
     gap: space[2],
     paddingBlock: 6,
     paddingInline: space[2],
-    paddingInlineEnd: 32,
-    borderRadius: radius.medium,
+    paddingInlineEnd: 30,
+    borderRadius: 6,
     cursor: 'pointer',
     textAlign: 'start',
     color: colors.secondaryLabel,
     fontFamily: 'inherit',
-    fontSize: text.subheadlineSize,
-    lineHeight: text.subheadlineLeading,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    minHeight: 32,
     ':hover': {
       backgroundColor: colors.secondaryBackground,
       color: colors.label,
     },
   },
+  rowDetailed: {
+    minHeight: 50,
+    gap: 10,
+    paddingBlock: 7,
+    paddingInline: 10,
+    paddingInlineEnd: 30,
+  },
+  rowChannel: {
+    minHeight: 32,
+    gap: 6,
+    paddingBlock: 4,
+    paddingInline: 6,
+    paddingInlineEnd: 30,
+  },
   rowSelected: {
     backgroundColor: colors.secondaryBackground,
     color: colors.label,
+  },
+  rowSelectedSoft: {
+    backgroundColor: `color-mix(in oklab, transparent, ${colors.label} 5%)`,
+    color: colors.label,
+  },
+  rowBody: {
+    display: 'flex',
+    flexDirection: 'column',
+    flex: 1,
+    minWidth: 0,
   },
   rowLabel: {
     flex: 1,
@@ -172,14 +281,27 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
+    color: colors.label,
+  },
+  rowLabelDetailed: {
+    fontWeight: 500,
   },
   rowLabelUnread: {
     fontWeight: 600,
     color: colors.label,
   },
+  rowPreview: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.tertiaryLabel,
+  },
   rowLeadIcon: {
-    width: 18,
-    height: 18,
+    width: 22,
+    height: 22,
     flexShrink: 0,
     display: 'inline-flex',
     alignItems: 'center',
@@ -188,7 +310,7 @@ const styles = stylex.create({
   },
   dot: {
     position: 'absolute',
-    right: 6,
+    right: 8,
     top: '50%',
     transform: 'translateY(-50%)',
     width: 8,
@@ -228,16 +350,17 @@ const styles = stylex.create({
   },
   threadList: {
     listStyle: 'none',
-    margin: 0,
+    margin: '2px 0 0',
     padding: 0,
     display: 'flex',
     flexDirection: 'column',
+    gap: 2,
   },
   threadRowWrap: {
     position: 'relative',
-    paddingInlineStart: 28,
+    paddingInlineStart: 24,
   },
-  threadLine: {
+  threadTrunk: {
     position: 'absolute',
     left: 15.5,
     top: -2,
@@ -247,17 +370,19 @@ const styles = stylex.create({
     borderInlineStartColor: colors.separator,
     pointerEvents: 'none',
   },
-  threadLineLast: {
-    bottom: '50%',
-  },
-  threadBranch: {
+  threadCurve: {
     position: 'absolute',
     left: 15.5,
-    top: '50%',
-    width: 10,
-    borderTopWidth: 1,
-    borderTopStyle: 'solid',
-    borderTopColor: colors.separator,
+    top: -2,
+    height: 18,
+    width: 8,
+    borderBottomLeftRadius: 6,
+    borderBottomWidth: 1,
+    borderBottomStyle: 'solid',
+    borderBottomColor: colors.separator,
+    borderLeftWidth: 1,
+    borderLeftStyle: 'solid',
+    borderLeftColor: colors.separator,
     pointerEvents: 'none',
   },
   threadBtn: {
@@ -265,12 +390,13 @@ const styles = stylex.create({
     borderWidth: 0,
     backgroundColor: 'transparent',
     width: '100%',
+    minHeight: 30,
     display: 'flex',
     alignItems: 'center',
     gap: space[1.5],
     paddingBlock: 4,
-    paddingInline: space[2],
-    borderRadius: radius.small,
+    paddingInline: 8,
+    borderRadius: 6,
     cursor: 'pointer',
     textAlign: 'start',
     fontFamily: 'inherit',
@@ -291,15 +417,18 @@ const styles = stylex.create({
     appearance: 'none',
     borderWidth: 0,
     backgroundColor: 'transparent',
+    width: '100%',
+    minHeight: 28,
     paddingBlock: 4,
-    paddingInline: space[2],
-    marginInlineStart: 28,
+    paddingInline: 8,
+    borderRadius: 6,
     cursor: 'pointer',
     fontFamily: 'inherit',
     fontSize: text.captionSize,
     color: colors.tertiaryLabel,
     textAlign: 'start',
     ':hover': {
+      backgroundColor: colors.secondaryBackground,
       color: colors.label,
     },
   },
@@ -307,8 +436,8 @@ const styles = stylex.create({
     position: 'absolute',
     top: '100%',
     right: 0,
-    zIndex: 50,
-    minWidth: 196,
+    zIndex: 60,
+    minWidth: 204,
     marginTop: 4,
     padding: 4,
     borderRadius: radius.medium,
@@ -348,6 +477,33 @@ const styles = stylex.create({
     height: 1,
     marginBlock: 3,
     backgroundColor: colors.separator,
+  },
+  switchTrack: {
+    width: 28,
+    height: 16,
+    borderRadius: radius.full,
+    backgroundColor: colors.separator,
+    position: 'relative',
+    flexShrink: 0,
+    transitionProperty: 'background-color',
+    transitionDuration: '140ms',
+  },
+  switchTrackOn: {
+    backgroundColor: colors.accent,
+  },
+  switchThumb: {
+    position: 'absolute',
+    top: 2,
+    left: 2,
+    width: 12,
+    height: 12,
+    borderRadius: radius.full,
+    backgroundColor: colors.background,
+    transitionProperty: 'transform',
+    transitionDuration: '140ms',
+  },
+  switchThumbOn: {
+    transform: 'translateX(12px)',
   },
   avatarStack: {
     position: 'relative',
@@ -473,11 +629,50 @@ const styles = stylex.create({
     padding: 0,
     display: 'flex',
     flexDirection: 'column',
-    gap: space[3],
+    gap: space[4],
+  },
+  introItem: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[4],
+  },
+  introThumb: {
+    width: 112,
+    height: 72,
+    flexShrink: 0,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    backgroundColor: colors.secondaryBackground,
+    padding: 8,
+    boxSizing: 'border-box',
+    display: 'flex',
+    overflow: 'hidden',
+  },
+  introBar: {
+    height: 6,
+    borderRadius: radius.full,
+    backgroundColor: `color-mix(in oklab, transparent, ${colors.label} 16%)`,
+    display: 'block',
+  },
+  introBarAccent: {
+    backgroundColor: colors.accent,
+  },
+  introDot: {
+    width: 10,
+    height: 10,
+    borderRadius: radius.full,
+    backgroundColor: `color-mix(in oklab, transparent, ${colors.label} 16%)`,
+    flexShrink: 0,
+    display: 'block',
+  },
+  introDotAccent: {
+    backgroundColor: colors.accent,
   },
   introItemTitle: {
     margin: 0,
-    fontSize: text.subheadlineSize,
+    fontSize: text.footnoteSize,
     fontWeight: 600,
     color: colors.label,
   },
@@ -485,6 +680,11 @@ const styles = stylex.create({
     margin: '2px 0 0',
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
+    color: colors.secondaryLabel,
+  },
+  introSwitchHint: {
+    margin: '12px 0 0',
+    fontSize: text.footnoteSize,
     color: colors.secondaryLabel,
   },
   addPopover: {
@@ -530,44 +730,108 @@ const styles = stylex.create({
   emptyChannel: {
     display: 'flex',
     flexDirection: 'column',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: space[3],
-    padding: space[8],
-    textAlign: 'center',
+    alignItems: 'flex-start',
+    justifyContent: 'flex-end',
+    width: '100%',
+    maxWidth: 740,
+    marginInline: 'auto',
+    marginTop: 'auto',
+    paddingTop: 48,
+    paddingBottom: space[6],
+    paddingInline: space[4],
+    textAlign: 'start',
   },
   emptyChannelTitle: {
-    margin: 0,
+    margin: '12px 0 0',
     display: 'inline-flex',
     alignItems: 'center',
-    gap: space[1.5],
-    fontSize: text.headlineSize,
-    fontWeight: 600,
+    gap: 4,
+    fontSize: 20,
+    lineHeight: '26px',
+    fontWeight: 500,
     color: colors.label,
   },
   emptyChannelBody: {
-    margin: 0,
+    margin: '4px 0 0',
     fontSize: text.subheadlineSize,
     color: colors.secondaryLabel,
-    maxWidth: 360,
+    maxWidth: 460,
   },
   emptyChannelActions: {
-    display: 'inline-flex',
+    marginTop: space[4],
+    display: 'flex',
+    flexWrap: 'wrap',
     alignItems: 'center',
     gap: space[2],
   },
-  renameRow: {
+  settingsHero: {
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    gap: space[3],
+    paddingBlock: space[2],
+  },
+  settingsTitleRow: {
     display: 'flex',
     alignItems: 'center',
-    gap: space[2],
+    justifyContent: 'center',
+    gap: 4,
+    width: '100%',
+    minHeight: 32,
+  },
+  settingsTitleText: {
+    fontSize: 18,
+    lineHeight: '24px',
+    fontWeight: 600,
+    color: colors.label,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  settingsTitleInput: {
+    fontFamily: 'inherit',
+    fontSize: 18,
+    lineHeight: '24px',
+    fontWeight: 600,
+    color: colors.label,
+    backgroundColor: colors.secondaryBackground,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    borderRadius: radius.medium,
+    paddingBlock: 2,
+    paddingInline: 10,
+    textAlign: 'center',
+    maxWidth: 300,
   },
   memberRow: {
     display: 'flex',
     alignItems: 'center',
+    justifyContent: 'space-between',
     gap: space[2],
-    paddingBlock: 5,
+    paddingBlock: 6,
     fontSize: text.subheadlineSize,
     color: colors.label,
+  },
+  memberRowLeft: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    minWidth: 0,
+  },
+  memberAvatar: {
+    width: 28,
+    height: 28,
+    borderRadius: radius.full,
+    overflow: 'hidden',
+    flexShrink: 0,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.secondaryBackground,
+    color: colors.label,
+    fontSize: 11,
+    fontWeight: 600,
   },
   settingsMemberHeader: {
     display: 'flex',
@@ -576,6 +840,14 @@ const styles = stylex.create({
     position: 'relative',
   },
 });
+
+export function MenuSwitch({ checked }: { readonly checked: boolean }) {
+  return (
+    <span aria-hidden="true" {...stylex.props(styles.switchTrack, checked && styles.switchTrackOn)}>
+      <span {...stylex.props(styles.switchThumb, checked && styles.switchThumbOn)} />
+    </span>
+  );
+}
 
 /**
  * Exact Devin `ChatsPage` overlapping masked circular avatar stack (`Wo`/`Uo`/`Bo`).
@@ -596,10 +868,28 @@ export function BotChatAvatarStack({
   const participants = botOnly ? [] : otherMembers.slice(0, 2);
   const totalSlots = 1 + participants.length;
   const scale = size / 36;
-  const avatarSize = size <= 18 ? 16 : 28;
+  const avatarSize = size <= 18 ? 16 : size <= 30 ? 28 : size <= 38 ? 36 : 48;
 
   if (totalSlots < 2) {
-    return <BotSidebarAvatar avatarUrl={botAvatarUrl} active={active} size={avatarSize} />;
+    return (
+      <span
+        aria-hidden="true"
+        style={{
+          width: size,
+          height: size,
+          display: 'inline-flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          flexShrink: 0,
+        }}
+      >
+        <BotSidebarAvatar
+          avatarUrl={botAvatarUrl}
+          active={active}
+          size={avatarSize === 36 || avatarSize === 48 ? 28 : avatarSize}
+        />
+      </span>
+    );
   }
 
   const layout = (BOT_CHAT_AVATAR_MASKS[totalSlots - 2] ?? BOT_CHAT_AVATAR_MASKS[0]!).map(
@@ -646,7 +936,7 @@ export function BotChatAvatarStack({
   );
 }
 
-/** First-time opt-in modal copied verbatim in structure from Devin `Eo`. */
+/** First-time opt-in modal matching Devin `Eo` with 3 miniature wireframe illustrations. */
 export function BotChatChannelIntroDialog({
   open,
   onClose,
@@ -662,7 +952,7 @@ export function BotChatChannelIntroDialog({
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Dialog.Title>{t('chats.channelIntro.title', 'Welcome to Channel view')}</Dialog.Title>
             <span {...stylex.props(styles.badge)}>
-              {t('chats.channelIntro.internalOnly', 'Internal only')}
+              {t('chats.channelIntro.internalOnly', 'Preview')}
             </span>
           </div>
           <Dialog.Description>
@@ -674,40 +964,139 @@ export function BotChatChannelIntroDialog({
         </Dialog.Header>
         <div {...stylex.props(styles.modalBody)}>
           <ul {...stylex.props(styles.introList)}>
-            <li>
-              <p {...stylex.props(styles.introItemTitle)}>
-                {t('chats.channelIntro.familiarTitle', 'It works like Slack or Discord')}
-              </p>
-              <p {...stylex.props(styles.introItemBody)}>
-                {t(
-                  'chats.channelIntro.familiarBody',
-                  'Each Bot has channels on the left, and you can switch back anytime.'
-                )}
-              </p>
+            <li {...stylex.props(styles.introItem)}>
+              <div aria-hidden="true" {...stylex.props(styles.introThumb)}>
+                <div style={{ display: 'flex', width: '100%', gap: 6 }}>
+                  <div
+                    style={{
+                      width: 34,
+                      borderRight: `1px solid ${colors.separator}`,
+                      paddingRight: 6,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 6,
+                    }}
+                  >
+                    <span
+                      {...stylex.props(styles.introBar, styles.introBarAccent)}
+                      style={{ width: '100%' }}
+                    />
+                    <span {...stylex.props(styles.introBar)} style={{ width: 20 }} />
+                    <span {...stylex.props(styles.introBar)} style={{ width: 24 }} />
+                  </div>
+                  <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {[40, 32].map((w) => (
+                      <div key={w} style={{ display: 'flex', alignItems: 'flex-start', gap: 4 }}>
+                        <span {...stylex.props(styles.introDot)} />
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                          <span {...stylex.props(styles.introBar)} style={{ width: 20 }} />
+                          <span {...stylex.props(styles.introBar)} style={{ width: w }} />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+              <div>
+                <p {...stylex.props(styles.introItemTitle)}>
+                  {t('chats.channelIntro.familiarTitle', 'It works like Slack or Discord')}
+                </p>
+                <p {...stylex.props(styles.introItemBody)}>
+                  {t(
+                    'chats.channelIntro.familiarBody',
+                    'Each Bot has channels on the left, and messages read top to bottom.'
+                  )}
+                </p>
+              </div>
             </li>
-            <li>
-              <p {...stylex.props(styles.introItemTitle)}>
-                {t('chats.channelIntro.channelsTitle', 'Channels organize your work')}
-              </p>
-              <p {...stylex.props(styles.introItemBody)}>
-                {t(
-                  'chats.channelIntro.channelsBody',
-                  'Create a channel for a topic or release and bring teammates in.'
-                )}
-              </p>
+
+            <li {...stylex.props(styles.introItem)}>
+              <div aria-hidden="true" {...stylex.props(styles.introThumb)}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8, width: '100%' }}>
+                  {[48, 36, 56].map((w, idx) => (
+                    <div key={w} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <span style={{ fontSize: 10, color: colors.tertiaryLabel, lineHeight: 1 }}>
+                        #
+                      </span>
+                      <span {...stylex.props(styles.introBar)} style={{ width: w }} />
+                      {idx === 0 ? (
+                        <span style={{ marginLeft: 'auto', display: 'flex' }}>
+                          <span {...stylex.props(styles.introDot, styles.introDotAccent)} />
+                          <span {...stylex.props(styles.introDot)} style={{ marginLeft: -4 }} />
+                        </span>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <p {...stylex.props(styles.introItemTitle)}>
+                  {t('chats.channelIntro.channelsTitle', 'Channels organize your work')}
+                </p>
+                <p {...stylex.props(styles.introItemBody)}>
+                  {t(
+                    'chats.channelIntro.channelsBody',
+                    'Make a channel for each project or topic, and add teammates to share it with them.'
+                  )}
+                </p>
+              </div>
             </li>
-            <li>
-              <p {...stylex.props(styles.introItemTitle)}>
-                {t('chats.channelIntro.threadsTitle', 'Threads keep sessions apart')}
-              </p>
-              <p {...stylex.props(styles.introItemBody)}>
-                {t(
-                  'chats.channelIntro.threadsBody',
-                  'Reply in a thread, and many sessions can run at once without mixing in the channel.'
-                )}
-              </p>
+
+            <li {...stylex.props(styles.introItem)}>
+              <div aria-hidden="true" {...stylex.props(styles.introThumb)}>
+                <div style={{ display: 'flex', width: '100%', gap: 6 }}>
+                  <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                      <span {...stylex.props(styles.introDot)} />
+                      <span {...stylex.props(styles.introBar)} style={{ width: 32 }} />
+                    </div>
+                    <span
+                      {...stylex.props(styles.introBar, styles.introBarAccent)}
+                      style={{ marginLeft: 14, width: 24 }}
+                    />
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                      <span {...stylex.props(styles.introDot)} />
+                      <span {...stylex.props(styles.introBar)} style={{ width: 24 }} />
+                    </div>
+                  </div>
+                  <div
+                    style={{
+                      width: 38,
+                      borderLeft: `1px solid ${colors.separator}`,
+                      paddingLeft: 6,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 6,
+                    }}
+                  >
+                    <span
+                      {...stylex.props(styles.introBar, styles.introBarAccent)}
+                      style={{ width: 22 }}
+                    />
+                    <span {...stylex.props(styles.introBar)} style={{ width: 28 }} />
+                    <span {...stylex.props(styles.introBar)} style={{ width: 18 }} />
+                  </div>
+                </div>
+              </div>
+              <div>
+                <p {...stylex.props(styles.introItemTitle)}>
+                  {t('chats.channelIntro.threadsTitle', 'Threads keep sessions apart')}
+                </p>
+                <p {...stylex.props(styles.introItemBody)}>
+                  {t(
+                    'chats.channelIntro.threadsBody',
+                    'Reply in a thread, and many sessions can run at once without mixing in the channel.'
+                  )}
+                </p>
+              </div>
             </li>
           </ul>
+          <p {...stylex.props(styles.introSwitchHint)}>
+            {t(
+              'chats.channelIntro.switchBack',
+              'You can switch back to the classic view anytime from the sidebar menu.'
+            )}
+          </p>
         </div>
         <div {...stylex.props(styles.modalFooter)}>
           <Button variant="primary" size="small" onClick={onClose}>
@@ -781,7 +1170,12 @@ export function BotChatCreateDialog({
             {isChannelView ? t('chats.newChannel', 'New channel') : t('chats.newChat', 'New chat')}
           </Dialog.Title>
           <Dialog.Description>
-            {t('chats.newDescription', 'A chat is with one Bot and teammates you add.')}
+            {isChannelView
+              ? t(
+                  'chats.newDescription_channels',
+                  'Create a channel for a topic or release and bring teammates in.'
+                )
+              : t('chats.newDescription', 'A chat is with one Bot and teammates you add.')}
           </Dialog.Description>
         </Dialog.Header>
         <form
@@ -814,6 +1208,7 @@ export function BotChatCreateDialog({
             <label {...stylex.props(styles.field)}>
               <span {...stylex.props(styles.fieldLabel)}>{t('chats.nameLabel', 'Name')}</span>
               <input
+                autoFocus
                 type="text"
                 maxLength={BOT_CHAT_TITLE_MAX_CHARS}
                 value={title}
@@ -826,7 +1221,7 @@ export function BotChatCreateDialog({
                 }}
                 placeholder={
                   isChannelView
-                    ? t('chats.channelNamePlaceholder', 'e.g. release-v2')
+                    ? t('chats.channelNamePlaceholder', 'e.g. release-planning')
                     : t('chats.namePlaceholder', 'Optional chat name')
                 }
                 {...stylex.props(styles.input)}
@@ -874,12 +1269,13 @@ export function BotChatCreateDialog({
   );
 }
 
-/** Chat / Channel settings modal with inline rename, 256px Add person dropdown, and leave/delete confirm. */
+/** Chat / Channel settings modal matching Devin `Jo`: hero avatar stack, centered inline rename, Bot + human members, Add person dropdown, leave/delete confirm. */
 export function BotChatSettingsDialog({
   open,
   onOpenChange,
   chat,
   bot,
+  botAvatarUrl,
   currentUserId,
   members,
   addableMembers,
@@ -888,12 +1284,14 @@ export function BotChatSettingsDialog({
   initiallyEditingName = false,
   onRename,
   onAddPerson,
+  onOpenBotSettings,
   onLeaveOrDelete,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   chat: BotChatDoc;
   bot: WorkspaceBot | null | undefined;
+  botAvatarUrl?: string | null;
   currentUserId: string;
   members: readonly BotChatMemberInfo[];
   addableMembers: readonly BotChatMemberInfo[];
@@ -902,6 +1300,7 @@ export function BotChatSettingsDialog({
   initiallyEditingName?: boolean;
   onRename: (nextTitle: string | undefined) => Promise<void> | void;
   onAddPerson: (userId: string) => Promise<void> | void;
+  onOpenBotSettings?: (botId: BotId) => void;
   onLeaveOrDelete: (deleteChat: boolean) => Promise<void> | void;
 }) {
   const { t } = useTranslation();
@@ -931,6 +1330,12 @@ export function BotChatSettingsDialog({
     return q ? addableMembers.filter((m) => m.name.toLowerCase().includes(q)) : addableMembers;
   }, [addableMembers, query]);
 
+  const sortedMembers = useMemo(
+    () =>
+      [...members].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })),
+    [members]
+  );
+
   const leaveCopy = resolveBotChatLeaveCopy(chat, currentUserId, displayName, isChannelView);
 
   const commitRename = async () => {
@@ -940,6 +1345,8 @@ export function BotChatSettingsDialog({
     }
     setEditing(false);
   };
+
+  const totalMembersCount = (bot ? 1 : 0) + sortedMembers.length;
 
   return (
     <>
@@ -953,58 +1360,84 @@ export function BotChatSettingsDialog({
             </Dialog.Title>
           </Dialog.Header>
           <div {...stylex.props(styles.modalBody)}>
-            <div {...stylex.props(styles.field)}>
-              <span {...stylex.props(styles.fieldLabel)}>
-                {isChannelView
-                  ? t('chats.name_channels', 'Channel name')
-                  : t('chats.name', 'Chat name')}
-              </span>
-              {editing && editable ? (
-                <div {...stylex.props(styles.renameRow)}>
-                  <input
-                    ref={inputRef}
-                    type="text"
-                    maxLength={BOT_CHAT_TITLE_MAX_CHARS}
-                    value={draftName}
-                    placeholder={displayName}
-                    onChange={(e) => setDraftName(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.nativeEvent.isComposing) return;
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        void commitRename();
-                      } else if (e.key === 'Escape') {
-                        setDraftName(chat.title ?? '');
-                        setEditing(false);
-                      }
+            <div {...stylex.props(styles.settingsHero)}>
+              <BotChatAvatarStack
+                botAvatarUrl={botAvatarUrl}
+                otherMembers={sortedMembers.filter((m) => m.userId !== currentUserId)}
+                size={48}
+                active
+              />
+              <div {...stylex.props(styles.settingsTitleRow)}>
+                {editing && editable ? (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void commitRename();
                     }}
-                    {...stylex.props(styles.input)}
-                  />
-                  <Button size="small" variant="primary" onClick={() => void commitRename()}>
-                    <Check size={14} aria-hidden="true" />
-                  </Button>
-                </div>
-              ) : (
-                <div {...stylex.props(styles.renameRow)}>
-                  <span style={{ flex: 1, fontWeight: 600 }}>{displayName}</span>
-                  {editable ? (
-                    <Button size="small" variant="ghost" onClick={() => setEditing(true)}>
-                      <Pencil size={13} aria-hidden="true" />
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                  >
+                    <input
+                      ref={inputRef}
+                      type="text"
+                      maxLength={BOT_CHAT_TITLE_MAX_CHARS}
+                      value={draftName}
+                      placeholder={displayName}
+                      aria-label={
+                        isChannelView
+                          ? t('chats.name_channels', 'Channel name')
+                          : t('chats.name', 'Chat name')
+                      }
+                      onChange={(e) => setDraftName(e.target.value)}
+                      onBlur={() => void commitRename()}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing) return;
+                        if (e.key === 'Escape') {
+                          e.stopPropagation();
+                          setDraftName(chat.title ?? '');
+                          setEditing(false);
+                        }
+                      }}
+                      {...stylex.props(styles.settingsTitleInput)}
+                    />
+                    <Button
+                      size="small"
+                      variant="ghost"
+                      type="submit"
+                      onPointerDown={(e) => e.preventDefault()}
+                      aria-label={t('settings.save', 'Save')}
+                    >
+                      <Check size={14} aria-hidden="true" />
                     </Button>
-                  ) : null}
-                </div>
-              )}
+                  </form>
+                ) : (
+                  <>
+                    <span {...stylex.props(styles.settingsTitleText)}>{displayName}</span>
+                    {editable ? (
+                      <Button
+                        size="small"
+                        variant="ghost"
+                        onClick={() => setEditing(true)}
+                        aria-label={t('chats.rename', 'Rename')}
+                      >
+                        <Pencil size={13} aria-hidden="true" />
+                      </Button>
+                    ) : null}
+                  </>
+                )}
+              </div>
             </div>
 
             <div {...stylex.props(styles.field)}>
               <div {...stylex.props(styles.settingsMemberHeader)}>
                 <span {...stylex.props(styles.fieldLabel)}>
-                  {t('chats.members', 'Members')} ({members.length})
+                  {t('chats.members', 'Members')} ({totalMembersCount})
                 </span>
-                <Button size="small" variant="secondary" onClick={() => setAddOpen((v) => !v)}>
-                  <UserPlus size={13} aria-hidden="true" />
-                  {t('chats.addPerson', 'Add person')}
-                </Button>
+                {!chat.mainChatOf ? (
+                  <Button size="small" variant="secondary" onClick={() => setAddOpen((v) => !v)}>
+                    <UserPlus size={13} aria-hidden="true" />
+                    {t('chats.addPerson', 'Add person')}
+                  </Button>
+                ) : null}
                 {addOpen ? (
                   <div {...stylex.props(styles.addPopover)}>
                     <div {...stylex.props(styles.addSearchRow)}>
@@ -1052,12 +1485,50 @@ export function BotChatSettingsDialog({
                 ) : null}
               </div>
               <div>
-                {members.map((m) => (
+                {bot ? (
+                  <div {...stylex.props(styles.memberRow)}>
+                    <div {...stylex.props(styles.memberRowLeft)}>
+                      <BotSidebarAvatar avatarUrl={botAvatarUrl} active size={28} />
+                      <span>{bot.name}</span>
+                    </div>
+                    {onOpenBotSettings ? (
+                      <Button
+                        size="small"
+                        variant="ghost"
+                        aria-label={t('chats.botSettings', '{{botName}} settings', {
+                          botName: bot.name,
+                        })}
+                        onClick={() => {
+                          onOpenChange(false);
+                          onOpenBotSettings(bot.id);
+                        }}
+                      >
+                        <Settings2 size={14} aria-hidden="true" />
+                      </Button>
+                    ) : null}
+                  </div>
+                ) : null}
+                {sortedMembers.map((m) => (
                   <div key={m.userId} {...stylex.props(styles.memberRow)}>
-                    <span>
-                      {m.name}
-                      {m.userId === currentUserId ? ` ${t('chats.you', '(you)')}` : ''}
-                    </span>
+                    <div {...stylex.props(styles.memberRowLeft)}>
+                      <span {...stylex.props(styles.memberAvatar)}>
+                        {m.avatarUrl ? (
+                          <img
+                            src={m.avatarUrl}
+                            alt=""
+                            width={28}
+                            height={28}
+                            style={{ objectFit: 'cover' }}
+                          />
+                        ) : (
+                          m.name.slice(0, 1).toUpperCase()
+                        )}
+                      </span>
+                      <span>
+                        {m.name}
+                        {m.userId === currentUserId ? ` ${t('chats.you', '(you)')}` : ''}
+                      </span>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -1111,7 +1582,7 @@ export function BotChatSettingsDialog({
   );
 }
 
-/** Exact Devin `XT` empty channel state. */
+/** Exact Devin `XT` empty channel state anchored above the composer. */
 export function BotChatEmptyChannelView({
   botName,
   botAvatarUrl,
@@ -1135,10 +1606,14 @@ export function BotChatEmptyChannelView({
       <BotChatAvatarStack
         botAvatarUrl={botAvatarUrl}
         otherMembers={otherMembers.slice(0, 4)}
-        size={48}
+        size={40}
       />
       <h2 {...stylex.props(styles.emptyChannelTitle)}>
-        <Hash size={18} aria-hidden="true" />
+        <Hash
+          size={19}
+          aria-hidden="true"
+          style={{ color: colors.secondaryLabel, flexShrink: 0 }}
+        />
         <span>{channelName}</span>
       </h2>
       <p {...stylex.props(styles.emptyChannelBody)}>
@@ -1151,10 +1626,12 @@ export function BotChatEmptyChannelView({
       <div {...stylex.props(styles.emptyChannelActions)}>
         {canRename ? (
           <Button variant="secondary" size="small" onClick={onRename}>
+            <Pencil size={13} aria-hidden="true" />
             {t('chats.rename', 'Rename')}
           </Button>
         ) : null}
         <Button variant="secondary" size="small" onClick={onOpenSettings}>
+          <Settings size={13} aria-hidden="true" />
           {t('chats.settings_channels', 'Channel settings')}
         </Button>
       </div>
@@ -1173,13 +1650,25 @@ function ChatDot({ state }: { state: BotChatDotState }) {
   );
 }
 
+function ThreadConnector({ last }: { readonly last: boolean }) {
+  return (
+    <>
+      {!last ? <span aria-hidden="true" {...stylex.props(styles.threadTrunk)} /> : null}
+      <span aria-hidden="true" {...stylex.props(styles.threadCurve)} />
+    </>
+  );
+}
+
 /**
- * Dual-view Bot Chats sidebar copying Devin `ChatsPage-e1UYR6wb.js`:
- * - `bubbles` (Normal view): `Pinned` -> `Your Bots` -> `Team's Bots`
- * - `rows` (Channel view): per-Bot list + `Main chat` + `Channels` + folded thread tree
+ * Dual-view Bot Chats sidebar aligned with Devin `ChatsPage-e1UYR6wb.js`:
+ * - `bubbles` (Normal view): Pinned tile grid -> collapsible `Your Bots` -> collapsible `Team's Bots`
+ * - `rows` (Channel view): Pinned tile grid + per-Bot list (`Your Bots` / `Team's Bots`)
+ *   + divider + selected Bot's `# Main chat` + `Channels` (+ inline `+`) + curved folded thread tree
  */
 export function BotChatsSidebar({
   layout,
+  compact = false,
+  hideHeader = false,
   chats,
   botsById,
   botAvatarsById,
@@ -1192,8 +1681,10 @@ export function BotChatsSidebar({
   threadsByChatId,
   resolveMember,
   onToggleLayout,
+  onToggleCompact,
   onSelectChat,
   onSelectThread,
+  onCopyThreadLink,
   onTogglePin,
   onMarkRead,
   onCopyLink,
@@ -1203,6 +1694,8 @@ export function BotChatsSidebar({
   onRequestLeaveOrDelete,
 }: {
   layout: BotChatLayout;
+  compact?: boolean;
+  hideHeader?: boolean;
   chats: readonly BotChatDoc[];
   botsById: ReadonlyMap<BotId, WorkspaceBot>;
   botAvatarsById: ReadonlyMap<string, string>;
@@ -1215,8 +1708,10 @@ export function BotChatsSidebar({
   threadsByChatId?: ReadonlyMap<string, readonly BotChatThreadSummary[]>;
   resolveMember: (userId: string) => BotChatMemberInfo;
   onToggleLayout: (next: BotChatLayout) => void;
+  onToggleCompact?: (next: boolean) => void;
   onSelectChat: (chatId: string) => void;
-  onSelectThread?: (chatId: string, threadId: string) => void;
+  onSelectThread?: (chatId: string, threadId: string, label?: string) => void;
+  onCopyThreadLink?: (chatId: string, threadId: string) => void;
   onTogglePin: (chatId: string, pinned: boolean) => void;
   onMarkRead: (chatId: string) => void;
   onCopyLink: (chatId: string) => void;
@@ -1228,11 +1723,14 @@ export function BotChatsSidebar({
   const { t } = useTranslation();
   const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
   const [openRowMenuId, setOpenRowMenuId] = useState<string | null>(null);
+  const [openThreadMenuKey, setOpenThreadMenuKey] = useState<string | null>(null);
   const [hoveredRowId, setHoveredRowId] = useState<string | null>(null);
   const [expandedThreads, setExpandedThreads] = useState<ReadonlySet<string>>(new Set());
+  const [personalCollapsed, setPersonalCollapsed] = useState(false);
+  const [teamCollapsed, setTeamCollapsed] = useState(false);
 
   useEffect(() => {
-    if (!headerMenuOpen && !openRowMenuId) return;
+    if (!headerMenuOpen && !openRowMenuId && !openThreadMenuKey) return;
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target;
       const element = target instanceof Element ? target : null;
@@ -1242,11 +1740,15 @@ export function BotChatsSidebar({
       if (openRowMenuId && !element?.closest('[data-bot-chats-row-menu]')) {
         setOpenRowMenuId(null);
       }
+      if (openThreadMenuKey && !element?.closest('[data-bot-chats-thread-menu]')) {
+        setOpenThreadMenuKey(null);
+      }
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
       if (headerMenuOpen) setHeaderMenuOpen(false);
       if (openRowMenuId) setOpenRowMenuId(null);
+      if (openThreadMenuKey) setOpenThreadMenuKey(null);
     };
     document.addEventListener('pointerdown', onPointerDown, true);
     document.addEventListener('keydown', onKeyDown, true);
@@ -1254,7 +1756,7 @@ export function BotChatsSidebar({
       document.removeEventListener('pointerdown', onPointerDown, true);
       document.removeEventListener('keydown', onKeyDown, true);
     };
-  }, [headerMenuOpen, openRowMenuId]);
+  }, [headerMenuOpen, openRowMenuId, openThreadMenuKey]);
 
   const isChannelView = layout === 'rows';
   const normalGroups = useMemo(
@@ -1262,6 +1764,10 @@ export function BotChatsSidebar({
     [botsById, chats, currentUserId, pinnedChatIds]
   );
   const channelByBot = useMemo(() => groupChannelViewChatsByBot(chats), [chats]);
+  const channelBotGroups = useMemo(
+    () => groupChannelViewRepresentativeChats(channelByBot, botsById, pinnedChatIds, currentUserId),
+    [botsById, channelByBot, currentUserId, pinnedChatIds]
+  );
 
   const activeChat = chats.find((c) => c.chatId === selectedChatId) ?? null;
   const activeBotId = activeChat?.botId ?? channelByBot.keys().next().value ?? null;
@@ -1372,13 +1878,12 @@ export function BotChatsSidebar({
     );
   };
 
-  const renderChatRow = (
+  const renderPinnedTile = (
     chat: BotChatDoc,
     opts: {
-      canPin: boolean;
       allowLeave: boolean;
-      hash?: boolean;
       botOnly?: boolean;
+      selected?: boolean;
       labelOverride?: string;
       dotOverride?: BotChatDotState;
     }
@@ -1395,7 +1900,89 @@ export function BotChatsSidebar({
         resolveMemberName: (id) => resolveMember(id).name,
         mode: layout,
       });
-    const selected = chat.chatId === selectedChatId;
+    const selected = opts.selected ?? chat.chatId === selectedChatId;
+    const dot =
+      opts.dotOverride ??
+      resolveBotChatDotState(
+        attentionChatIds.has(chat.chatId),
+        unreadChatIds.has(chat.chatId) && !selected
+      );
+    const menuOpen = openRowMenuId === `pin:${chat.chatId}`;
+
+    return (
+      <li
+        key={chat.chatId}
+        {...stylex.props(styles.pinnedTileWrap)}
+        data-bot-pinned-tile={chat.chatId}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setOpenRowMenuId(`pin:${chat.chatId}`);
+        }}
+      >
+        <button
+          type="button"
+          onClick={() => onSelectChat(chat.chatId)}
+          aria-current={selected ? 'page' : undefined}
+          {...stylex.props(
+            styles.pinnedTile,
+            compact && styles.pinnedTileCompact,
+            selected && styles.pinnedTileSelected
+          )}
+        >
+          <span {...stylex.props(styles.pinnedAvatarWrap)}>
+            <BotChatAvatarStack
+              botAvatarUrl={botAvatarsById.get(chat.botId)}
+              otherMembers={others}
+              size={compact ? 30 : 40}
+              active={selected}
+              botOnly={opts.botOnly}
+            />
+            {dot ? (
+              <span
+                role="status"
+                aria-label={dot === 'attention' ? 'Needs you' : 'Unread'}
+                {...stylex.props(
+                  styles.pinnedDot,
+                  dot === 'attention' ? styles.dotAttention : styles.dotUnread
+                )}
+              />
+            ) : null}
+          </span>
+          <span {...stylex.props(styles.pinnedLabel)} title={label}>
+            {label}
+          </span>
+        </button>
+        {menuOpen ? renderMenu(chat, true, opts.allowLeave, label) : null}
+      </li>
+    );
+  };
+
+  const renderChatRow = (
+    chat: BotChatDoc,
+    opts: {
+      canPin: boolean;
+      allowLeave: boolean;
+      hash?: boolean;
+      botOnly?: boolean;
+      selected?: boolean;
+      softSelected?: boolean;
+      labelOverride?: string;
+      dotOverride?: BotChatDotState;
+    }
+  ) => {
+    const bot = botsById.get(chat.botId);
+    const botName = bot?.name ?? 'Bot';
+    const others = chat.memberUserIds.filter((id) => id !== currentUserId).map(resolveMember);
+    const label =
+      opts.labelOverride ??
+      formatBotChatDisplayTitle({
+        chat,
+        botName,
+        currentUserId,
+        resolveMemberName: (id) => resolveMember(id).name,
+        mode: layout,
+      });
+    const selected = opts.selected ?? chat.chatId === selectedChatId;
     const dot =
       opts.dotOverride ??
       resolveBotChatDotState(
@@ -1404,11 +1991,13 @@ export function BotChatsSidebar({
       );
     const menuOpen = openRowMenuId === chat.chatId;
     const hovered = hoveredRowId === chat.chatId;
+    const isDetailed = !opts.hash && !compact;
 
     return (
       <li
         key={chat.chatId}
         {...stylex.props(styles.rowWrap)}
+        data-bot-chat-row={chat.chatId}
         onMouseEnter={() => setHoveredRowId(chat.chatId)}
         onMouseLeave={() => setHoveredRowId((cur) => (cur === chat.chatId ? null : cur))}
         onContextMenu={(e) => {
@@ -1419,8 +2008,13 @@ export function BotChatsSidebar({
         <button
           type="button"
           onClick={() => onSelectChat(chat.chatId)}
-          aria-current={selected ? 'page' : undefined}
-          {...stylex.props(styles.row, selected && styles.rowSelected)}
+          aria-current={selected && !opts.softSelected ? 'page' : undefined}
+          {...stylex.props(
+            styles.row,
+            opts.hash && styles.rowChannel,
+            isDetailed && styles.rowDetailed,
+            selected && (opts.softSelected ? styles.rowSelectedSoft : styles.rowSelected)
+          )}
         >
           {opts.hash ? (
             <span {...stylex.props(styles.rowLeadIcon)}>
@@ -1430,12 +2024,29 @@ export function BotChatsSidebar({
             <BotChatAvatarStack
               botAvatarUrl={botAvatarsById.get(chat.botId)}
               otherMembers={others}
-              size={22}
+              size={compact ? 18 : 32}
               active={selected}
               botOnly={opts.botOnly}
             />
           )}
-          <span {...stylex.props(styles.rowLabel, dot && styles.rowLabelUnread)}>{label}</span>
+          {isDetailed ? (
+            <span {...stylex.props(styles.rowBody)}>
+              <span
+                {...stylex.props(
+                  styles.rowLabel,
+                  styles.rowLabelDetailed,
+                  dot && styles.rowLabelUnread
+                )}
+              >
+                {label}
+              </span>
+              <span {...stylex.props(styles.rowPreview)}>
+                {chat.latestMessagePreview?.trim() || '\u00A0'}
+              </span>
+            </span>
+          ) : (
+            <span {...stylex.props(styles.rowLabel, dot && styles.rowLabelUnread)}>{label}</span>
+          )}
         </button>
         {dot && !hovered && !menuOpen ? <ChatDot state={dot} /> : null}
         <button
@@ -1454,105 +2065,200 @@ export function BotChatsSidebar({
 
   const renderChannelWithThreads = (chat: BotChatDoc) => {
     const rawThreads = threadsByChatId?.get(chat.chatId) ?? [];
+    const activeThreadInThisChat =
+      chat.chatId === selectedChatId &&
+      openThreadId &&
+      rawThreads.some((th) => th.id === openThreadId)
+        ? openThreadId
+        : null;
     const { visible, hiddenCount } = foldChannelThreads(
       rawThreads,
-      openThreadId,
+      activeThreadInThisChat,
       expandedThreads.has(chat.chatId)
     );
     return (
-      <div key={chat.chatId}>
-        {renderChatRow(chat, { canPin: false, allowLeave: true, hash: true })}
+      <div key={chat.chatId} data-bot-channel-entry={chat.chatId}>
+        {renderChatRow(chat, {
+          canPin: false,
+          allowLeave: true,
+          hash: true,
+          softSelected: Boolean(activeThreadInThisChat),
+        })}
         {visible.length > 0 ? (
-          <ul {...stylex.props(styles.threadList)}>
+          <ul
+            aria-label={t('chats.threadsIn', 'Threads in {{name}}', {
+              name: chat.title || t('chats.mainChat', 'Main chat'),
+            })}
+            {...stylex.props(styles.threadList)}
+          >
             {visible.map((thread, index) => {
               const last = index === visible.length - 1 && hiddenCount === 0;
+              const menuKey = `${chat.chatId}:${thread.id}`;
+              const isThreadOpen = activeThreadInThisChat === thread.id;
               return (
-                <li key={thread.id} {...stylex.props(styles.threadRowWrap)}>
-                  <span {...stylex.props(styles.threadLine, last && styles.threadLineLast)} />
-                  <span {...stylex.props(styles.threadBranch)} />
+                <li
+                  key={thread.id}
+                  {...stylex.props(styles.threadRowWrap)}
+                  data-bot-channel-thread={thread.id}
+                  onContextMenu={(e) => {
+                    if (!onCopyThreadLink) return;
+                    e.preventDefault();
+                    setOpenThreadMenuKey(menuKey);
+                  }}
+                >
+                  <ThreadConnector last={last} />
                   <button
                     type="button"
-                    onClick={() => onSelectThread?.(chat.chatId, thread.id)}
-                    {...stylex.props(
-                      styles.threadBtn,
-                      openThreadId === thread.id && styles.threadBtnSelected
-                    )}
+                    aria-current={isThreadOpen ? 'page' : undefined}
+                    onClick={() => onSelectThread?.(chat.chatId, thread.id, thread.label)}
+                    {...stylex.props(styles.threadBtn, isThreadOpen && styles.threadBtnSelected)}
                   >
-                    <MessageSquare size={12} aria-hidden="true" />
-                    <span {...stylex.props(styles.rowLabel)}>{thread.label}</span>
+                    <span {...stylex.props(styles.rowLabel)}>
+                      {thread.label || t('chats.thread', 'Thread')}
+                    </span>
                   </button>
+                  {openThreadMenuKey === menuKey && onCopyThreadLink ? (
+                    <div
+                      role="menu"
+                      data-bot-chats-thread-menu=""
+                      {...stylex.props(styles.menuPopover)}
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setOpenThreadMenuKey(null);
+                          onCopyThreadLink(chat.chatId, thread.id);
+                        }}
+                        {...stylex.props(styles.menuItem)}
+                      >
+                        <Copy size={13} aria-hidden="true" />
+                        <span>{t('common.copyLink', 'Copy link')}</span>
+                      </button>
+                    </div>
+                  ) : null}
                 </li>
               );
             })}
+            {hiddenCount > 0 ? (
+              <li {...stylex.props(styles.threadRowWrap)}>
+                <ThreadConnector last />
+                <button
+                  type="button"
+                  onClick={() =>
+                    setExpandedThreads((prev) => {
+                      const next = new Set(prev);
+                      next.add(chat.chatId);
+                      return next;
+                    })
+                  }
+                  {...stylex.props(styles.showMoreBtn)}
+                >
+                  {t('chats.showMoreThreads', 'Show {{count}} more', { count: hiddenCount })}
+                </button>
+              </li>
+            ) : null}
           </ul>
-        ) : null}
-        {hiddenCount > 0 ? (
-          <button
-            type="button"
-            onClick={() =>
-              setExpandedThreads((prev) => {
-                const next = new Set(prev);
-                next.add(chat.chatId);
-                return next;
-              })
-            }
-            {...stylex.props(styles.showMoreBtn)}
-          >
-            {t('chats.showMoreThreads', 'Show {{count}} more', { count: hiddenCount })}
-          </button>
         ) : null}
       </div>
     );
   };
 
+  const renderChannelBotRep = (rep: BotChatDoc, asTile: boolean) => {
+    const bot = botsById.get(rep.botId);
+    const botChats = channelByBot.get(rep.botId) ?? [rep];
+    const isBotSelected = rep.botId === activeBotId;
+    const aggDot = isBotSelected
+      ? undefined
+      : aggregateBotChatDotState(botChats, unreadChatIds, attentionChatIds);
+    const label = bot?.name ?? 'Bot';
+    if (asTile) {
+      return renderPinnedTile(rep, {
+        allowLeave: Boolean(rep.mainChatOf),
+        botOnly: true,
+        selected: isBotSelected,
+        labelOverride: label,
+        dotOverride: aggDot,
+      });
+    }
+    return renderChatRow(rep, {
+      canPin: true,
+      allowLeave: Boolean(rep.mainChatOf),
+      botOnly: true,
+      selected: isBotSelected,
+      labelOverride: label,
+      dotOverride: aggDot,
+    });
+  };
+
   return (
     <div {...stylex.props(styles.root)} data-bot-chats-sidebar={layout}>
-      <div {...stylex.props(styles.headerRow)}>
-        <h3 {...stylex.props(styles.headerTitle)}>{t('chats.title', 'Chats')}</h3>
-        <div {...stylex.props(styles.headerActions)}>
-          {!isChannelView || chats.length === 0 ? (
-            <button
-              type="button"
-              title={
-                isChannelView
-                  ? t('chats.newChannel', 'New channel')
-                  : t('chats.newChat', 'New chat')
-              }
-              onClick={() => onOpenCreate(undefined, false)}
-              {...stylex.props(styles.iconBtn)}
-            >
-              <Plus size={14} aria-hidden="true" />
-            </button>
-          ) : null}
-          <button
-            type="button"
-            aria-label={t('chats.more', 'More options')}
-            data-bot-chats-header-menu=""
-            onClick={() => setHeaderMenuOpen((v) => !v)}
-            {...stylex.props(styles.iconBtn)}
-          >
-            <MoreHorizontal size={14} aria-hidden="true" />
-          </button>
-          {headerMenuOpen ? (
-            <div {...stylex.props(styles.menuPopover)} role="menu" data-bot-chats-header-menu="">
+      {!hideHeader ? (
+        <div {...stylex.props(styles.headerRow)}>
+          <h3 {...stylex.props(styles.headerTitle)}>
+            {isChannelView ? t('chats.title_channels', 'Channels') : t('chats.title', 'Chats')}
+          </h3>
+          <div {...stylex.props(styles.headerActions)}>
+            {!isChannelView || chats.length === 0 ? (
               <button
                 type="button"
-                role="menuitemcheckbox"
-                aria-checked={isChannelView}
-                onClick={() => {
-                  setHeaderMenuOpen(false);
-                  onToggleLayout(isChannelView ? 'bubbles' : 'rows');
-                }}
-                {...stylex.props(styles.menuItem)}
+                title={
+                  isChannelView
+                    ? t('chats.newChannel', 'New channel')
+                    : t('chats.newChat', 'New chat')
+                }
+                onClick={() => onOpenCreate(undefined, false)}
+                {...stylex.props(styles.iconBtn)}
               >
-                <Hash size={13} aria-hidden="true" />
-                <span style={{ flex: 1 }}>{t('sidebar.channelView', 'Channel view')}</span>
-                {isChannelView ? <Check size={13} aria-hidden="true" /> : null}
+                <Plus size={14} aria-hidden="true" />
               </button>
-            </div>
-          ) : null}
+            ) : null}
+            <button
+              type="button"
+              aria-label={t('chats.more', 'More options')}
+              data-bot-chats-header-menu=""
+              onClick={() => setHeaderMenuOpen((v) => !v)}
+              {...stylex.props(styles.iconBtn)}
+            >
+              <MoreHorizontal size={14} aria-hidden="true" />
+            </button>
+            {headerMenuOpen ? (
+              <div {...stylex.props(styles.menuPopover)} role="menu" data-bot-chats-header-menu="">
+                <button
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked={isChannelView}
+                  onClick={() => {
+                    setHeaderMenuOpen(false);
+                    onToggleLayout(isChannelView ? 'bubbles' : 'rows');
+                  }}
+                  {...stylex.props(styles.menuItem)}
+                >
+                  <Hash size={13} aria-hidden="true" />
+                  <span style={{ flex: 1 }}>{t('sidebar.channelView', 'Channel view')}</span>
+                  <MenuSwitch checked={isChannelView} />
+                </button>
+                {onToggleCompact ? (
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={compact}
+                    onClick={() => {
+                      setHeaderMenuOpen(false);
+                      onToggleCompact(!compact);
+                    }}
+                    {...stylex.props(styles.menuItem)}
+                  >
+                    <Rows3 size={13} aria-hidden="true" />
+                    <span style={{ flex: 1 }}>{t('sidebar.compactView', 'Compact view')}</span>
+                    <MenuSwitch checked={compact} />
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
         </div>
-      </div>
+      ) : null}
 
       {chats.length === 0 ? (
         <div {...stylex.props(styles.emptySidebar)}>
@@ -1563,68 +2269,134 @@ export function BotChatsSidebar({
       ) : !isChannelView ? (
         <>
           {normalGroups.pinned.length > 0 ? (
-            <section {...stylex.props(styles.group)}>
-              <div {...stylex.props(styles.groupHeader)}>
-                <h4 {...stylex.props(styles.groupLabel)}>{t('chats.pinned', 'Pinned')}</h4>
-              </div>
-              <ul {...stylex.props(styles.list)}>
-                {normalGroups.pinned.map((chat) =>
-                  renderChatRow(chat, { canPin: true, allowLeave: true })
-                )}
-              </ul>
-            </section>
+            <ul aria-label={t('chats.pinned', 'Pinned')} {...stylex.props(styles.pinnedGrid)}>
+              {normalGroups.pinned.map((chat) => renderPinnedTile(chat, { allowLeave: true }))}
+            </ul>
           ) : null}
           {normalGroups.personal.length > 0 ? (
             <section {...stylex.props(styles.group)}>
               <div {...stylex.props(styles.groupHeader)}>
-                <h4 {...stylex.props(styles.groupLabel)}>
-                  {t('chats.personalSection', 'Your Bots')}
-                </h4>
+                <button
+                  type="button"
+                  aria-expanded={!personalCollapsed}
+                  onClick={() => setPersonalCollapsed((v) => !v)}
+                  {...stylex.props(styles.groupToggle)}
+                >
+                  {personalCollapsed ? (
+                    <ChevronRight size={12} aria-hidden="true" />
+                  ) : (
+                    <ChevronDown size={12} aria-hidden="true" />
+                  )}
+                  <span>{t('chats.personalSection', 'Your Bots')}</span>
+                </button>
               </div>
-              <ul {...stylex.props(styles.list)}>
-                {normalGroups.personal.map((chat) =>
-                  renderChatRow(chat, { canPin: true, allowLeave: true })
-                )}
-              </ul>
+              {!personalCollapsed ? (
+                <ul {...stylex.props(styles.list)}>
+                  {normalGroups.personal.map((chat) =>
+                    renderChatRow(chat, { canPin: true, allowLeave: true })
+                  )}
+                </ul>
+              ) : null}
             </section>
           ) : null}
           {normalGroups.team.length > 0 ? (
             <section {...stylex.props(styles.group)}>
               <div {...stylex.props(styles.groupHeader)}>
-                <h4 {...stylex.props(styles.groupLabel)}>
-                  {t('chats.teamSection', "Team's Bots")}
-                </h4>
+                <button
+                  type="button"
+                  aria-expanded={!teamCollapsed}
+                  onClick={() => setTeamCollapsed((v) => !v)}
+                  {...stylex.props(styles.groupToggle)}
+                >
+                  {teamCollapsed ? (
+                    <ChevronRight size={12} aria-hidden="true" />
+                  ) : (
+                    <ChevronDown size={12} aria-hidden="true" />
+                  )}
+                  <span>{t('chats.teamSection', "Team's Bots")}</span>
+                </button>
               </div>
-              <ul {...stylex.props(styles.list)}>
-                {normalGroups.team.map((chat) =>
-                  renderChatRow(chat, { canPin: true, allowLeave: true })
-                )}
-              </ul>
+              {!teamCollapsed ? (
+                <ul {...stylex.props(styles.list)}>
+                  {normalGroups.team.map((chat) =>
+                    renderChatRow(chat, { canPin: true, allowLeave: true })
+                  )}
+                </ul>
+              ) : null}
             </section>
           ) : null}
         </>
       ) : (
         <>
-          <ul {...stylex.props(styles.list)}>
-            {Array.from(channelByBot.entries()).map(([botId, botChats]) => {
-              const rep = pickRepresentativeBotChat(botChats, pinnedChatIds);
-              if (!rep) return null;
-              const bot = botsById.get(botId);
-              const aggDot =
-                botId === activeBotId
-                  ? undefined
-                  : aggregateBotChatDotState(botChats, unreadChatIds, attentionChatIds);
-              return renderChatRow(rep, {
-                canPin: true,
-                allowLeave: Boolean(rep.mainChatOf),
-                botOnly: true,
-                labelOverride: bot?.name ?? 'Bot',
-                dotOverride: aggDot,
-              });
-            })}
-          </ul>
-          {activeBotId ? (
+          {channelBotGroups.pinned.length > 0 ? (
+            <ul aria-label={t('chats.pinned', 'Pinned')} {...stylex.props(styles.pinnedGrid)}>
+              {channelBotGroups.pinned.map((rep) => renderChannelBotRep(rep, true))}
+            </ul>
+          ) : null}
+
+          {channelBotGroups.team.length > 0 ? (
             <>
+              {channelBotGroups.personal.length > 0 ? (
+                <section {...stylex.props(styles.group)}>
+                  <div {...stylex.props(styles.groupHeader)}>
+                    <button
+                      type="button"
+                      aria-expanded={!personalCollapsed}
+                      onClick={() => setPersonalCollapsed((v) => !v)}
+                      {...stylex.props(styles.groupToggle)}
+                    >
+                      {personalCollapsed ? (
+                        <ChevronRight size={12} aria-hidden="true" />
+                      ) : (
+                        <ChevronDown size={12} aria-hidden="true" />
+                      )}
+                      <span>{t('chats.personalSection', 'Your Bots')}</span>
+                    </button>
+                  </div>
+                  {!personalCollapsed ? (
+                    <ul {...stylex.props(styles.list)}>
+                      {channelBotGroups.personal.map((rep) => renderChannelBotRep(rep, false))}
+                    </ul>
+                  ) : null}
+                </section>
+              ) : null}
+              <section {...stylex.props(styles.group)}>
+                <div {...stylex.props(styles.groupHeader)}>
+                  <button
+                    type="button"
+                    aria-expanded={!teamCollapsed}
+                    onClick={() => setTeamCollapsed((v) => !v)}
+                    {...stylex.props(styles.groupToggle)}
+                  >
+                    {teamCollapsed ? (
+                      <ChevronRight size={12} aria-hidden="true" />
+                    ) : (
+                      <ChevronDown size={12} aria-hidden="true" />
+                    )}
+                    <span>{t('chats.teamSection', "Team's Bots")}</span>
+                  </button>
+                </div>
+                {!teamCollapsed ? (
+                  <ul {...stylex.props(styles.list)}>
+                    {channelBotGroups.team.map((rep) => renderChannelBotRep(rep, false))}
+                  </ul>
+                ) : null}
+              </section>
+            </>
+          ) : channelBotGroups.personal.length > 0 ? (
+            <ul {...stylex.props(styles.list)}>
+              {channelBotGroups.personal.map((rep) => renderChannelBotRep(rep, false))}
+            </ul>
+          ) : null}
+
+          {activeBotId ? (
+            <div
+              role="group"
+              aria-label={t('chats.chatsWith', 'Channels for {{name}}', {
+                name: botsById.get(activeBotId)?.name ?? 'Bot',
+              })}
+              data-bot-channel-tree={activeBotId}
+            >
               <div {...stylex.props(styles.divider)} />
               {mainChat ? (
                 <ul {...stylex.props(styles.list)}>{renderChannelWithThreads(mainChat)}</ul>
@@ -1637,6 +2409,7 @@ export function BotChatsSidebar({
                   <button
                     type="button"
                     aria-label={t('chats.newChannel', 'New channel')}
+                    title={t('chats.newChannel', 'New channel')}
                     onClick={() => onOpenCreate(activeBotId, true)}
                     {...stylex.props(styles.iconBtn)}
                   >
@@ -1647,7 +2420,7 @@ export function BotChatsSidebar({
                   {customChannels.map((ch) => renderChannelWithThreads(ch))}
                 </ul>
               </section>
-            </>
+            </div>
           ) : null}
         </>
       )}

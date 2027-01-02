@@ -40,6 +40,14 @@ export type BotViewerTab =
       endLine?: number;
       sessionId: SessionId;
       label: string;
+    }
+  | {
+      id: string;
+      type: 'preview';
+      previewKind: 'web' | 'ios_simulator';
+      sessionId: SessionId;
+      url?: string;
+      label: string;
     };
 
 export type BotThreadTab = { readonly threadRootId: string; readonly previewHint?: string };
@@ -56,7 +64,7 @@ export type BotSidePanelState = {
 
 const createBotSidePanelState = (conversationId: string): BotSidePanelState => ({
   conversationId,
-  open: true,
+  open: false,
   activeTabId: BOT_TASK_BOARD_PANEL_TAB_ID,
   threads: [],
   sessionIds: [],
