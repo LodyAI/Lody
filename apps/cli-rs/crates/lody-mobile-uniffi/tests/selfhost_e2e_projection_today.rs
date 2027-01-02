@@ -770,7 +770,55 @@ fn selfhost_projection_today_journey() {
     });
 
     let client_relay = rt.block_on(TcpRelay::start(&ready.worker_url));
+    let relay_url = client_relay.https_url();
+    let set_gateway_override = |url: Option<&str>, once: bool| {
+        rt.block_on(async {
+            let endpoint = format!(
+                "{}/__streams-gateway-override",
+                ready.convex_url.trim_end_matches('/')
+            );
+            let resp = ca_http
+                .post(endpoint)
+                .json(&json!({ "url": url, "once": once }))
+                .send()
+                .await
+                .expect("set streams gateway override");
+            assert!(
+                resp.status().is_success(),
+                "streams gateway override failed: {}",
+                resp.status()
+            );
+        });
+    };
+    let wait_gateway_override_consumed = || {
+        let endpoint = format!(
+            "{}/__streams-gateway-override",
+            ready.convex_url.trim_end_matches('/')
+        );
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            let body: Value = rt.block_on(async {
+                ca_http
+                    .get(&endpoint)
+                    .send()
+                    .await
+                    .expect("get streams gateway override")
+                    .json()
+                    .await
+                    .expect("parse streams gateway override")
+            });
+            if body["gatewayBaseUrl"].is_null() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("client_a did not consume one-shot streams gateway override");
+    };
 
+    // `runtime.rs` prefers token-minted `gatewayBaseUrl` over `streams_sync_url`,
+    // so steer client_a's minted grant through client_relay with a one-shot
+    // override and wait until client_a consumes it before starting client_b.
+    set_gateway_override(Some(&relay_url), true);
     let client_a_events = EventCollector::new();
     let client_a_dir = temp.path().join("client-a");
     let client_a = start_prod_client(
@@ -778,10 +826,17 @@ fn selfhost_projection_today_journey() {
         &ready,
         &ca_path,
         &auth_token,
-        Some(&client_relay.https_url()),
+        Some(&relay_url),
         &ready.workspace_id,
         &client_a_events,
     );
+    drop(rpc(
+        &client_a,
+        "requestCatalog",
+        json!({ "workspaceId": ready.workspace_id }),
+    ));
+    wait_gateway_override_consumed();
+    set_gateway_override(None, false);
 
     let client_b_events = EventCollector::new();
     let client_b_dir = temp.path().join("client-b");

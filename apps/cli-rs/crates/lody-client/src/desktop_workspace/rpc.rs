@@ -755,7 +755,8 @@ impl EncryptedRpcChannel {
             impl Drop for ReaderExitGuard {
                 fn drop(&mut self) {
                     if !self.0.cancel.is_cancelled() {
-                        self.0.kill("e2ee_rpc_closed");
+                        self.0
+                            .kill(lody_ports::ErrorCode::E2eeRpcClosed, "e2ee_rpc_closed");
                     }
                 }
             }

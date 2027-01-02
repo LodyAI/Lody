@@ -280,6 +280,28 @@ async fn setup_client_and_real_daemon(
     WorkspaceId,
     MachineId,
 ) {
+    setup_client_and_real_daemon_with_acp_and_artifacts(
+        label,
+        Arc::new(NoopAcp),
+        Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+    )
+    .await
+}
+
+async fn setup_client_and_real_daemon_with_acp_and_artifacts(
+    label: &str,
+    acp: Arc<dyn lody_ports::AcpLauncherPort>,
+    artifacts: Arc<dyn lody_ports::ArtifactRegistryPort>,
+) -> (
+    TempDir,
+    Arc<LoroEngineHub>,
+    DaemonRuntime,
+    Arc<LodyClientRuntime>,
+    Arc<RealDaemonRpcBridge>,
+    Namespace,
+    WorkspaceId,
+    MachineId,
+) {
     let tmp = TempDir::new().expect(label);
     let machine_id = MachineId("m-real-daemon".to_string());
     let ws = WorkspaceId(format!("ws-daemon-{label}"));
@@ -307,8 +329,8 @@ async fn setup_client_and_real_daemon(
         pr_poller_store: Arc::new(UnavailablePrPollerStore),
         github_poller: Arc::new(UnavailableGithubPollerClient),
         diff_store: Arc::new(NoopDiffs),
-        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-        acp: Arc::new(NoopAcp),
+        artifacts,
+        acp,
         pty: Arc::new(UnavailablePtyPort),
         worktree: Arc::new(NoopWorktree),
         backend: None,
@@ -1368,26 +1390,203 @@ async fn owner_receipt_survives_loss_of_the_mobile_rpc_reply() {
     rt.stop().await.unwrap();
 }
 
+struct HoldingGate {
+    state: Mutex<(u64, usize, bool)>,
+    cvar: std::sync::Condvar,
+}
+
+impl HoldingGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new((0, 0, false)),
+            cvar: std::sync::Condvar::new(),
+        }
+    }
+    fn reset(&self) {
+        let mut guard = self.state.lock().expect("holding gate");
+        guard.0 += 1;
+        guard.1 = 0;
+        guard.2 = false;
+        self.cvar.notify_all();
+    }
+    fn enter_and_wait(&self) {
+        let mut guard = self.state.lock().expect("holding gate");
+        let my_gen = guard.0;
+        guard.1 += 1;
+        self.cvar.notify_all();
+        while guard.0 == my_gen && !guard.2 {
+            guard = self.cvar.wait(guard).expect("holding gate");
+        }
+    }
+    fn wait_entered(&self, timeout: std::time::Duration) {
+        let mut guard = self.state.lock().expect("holding gate");
+        let deadline = std::time::Instant::now() + timeout;
+        while guard.1 == 0 {
+            let now = std::time::Instant::now();
+            assert!(
+                now < deadline,
+                "timed out waiting for HoldingSession::send_prompt to enter"
+            );
+            let (next, _) = self
+                .cvar
+                .wait_timeout(guard, deadline - now)
+                .expect("holding gate");
+            guard = next;
+        }
+    }
+    fn release(&self) {
+        let mut guard = self.state.lock().expect("holding gate");
+        guard.2 = true;
+        self.cvar.notify_all();
+    }
+}
+
+struct HoldingArtifacts(ManagedArtifactSource);
+
+impl lody_ports::ArtifactRegistryPort for HoldingArtifacts {
+    fn source(&self) -> &ManagedArtifactSource {
+        &self.0
+    }
+    fn resolve_acp_launch_spec(
+        &self,
+        cfg: &lody_ports::AgentConfigRecord,
+        cwd: &std::path::Path,
+        mcp_mounts: Vec<lody_ports::McpServerMount>,
+    ) -> PortResult<lody_ports::AcpSpawnSpec> {
+        Ok(lody_ports::AcpSpawnSpec {
+            adapter_id: cfg.agent_type.clone(),
+            command: PathBuf::from("/bin/true"),
+            args: Vec::new(),
+            cwd: cwd.to_path_buf(),
+            env: BTreeMap::new(),
+            mcp_mounts,
+            resume_session_id: None,
+            session_config: None,
+        })
+    }
+    fn ensure_installed(&self, _: &str, _: &str) -> PortResult<lody_ports::InstalledArtifact> {
+        Err(PortError::new(PortErrorKind::Unavailable, "noop"))
+    }
+}
+
+struct HoldingAcp(Arc<HoldingGate>);
+
+impl lody_ports::AcpLauncherPort for HoldingAcp {
+    fn max_concurrent_starts(&self) -> usize {
+        4
+    }
+    fn launch_session(
+        &self,
+        _: &lody_ports::AcpSpawnSpec,
+        sink: Arc<dyn lody_ports::AcpEventSink>,
+    ) -> PortResult<Box<dyn lody_ports::AcpSessionPort>> {
+        Ok(Box::new(HoldingSession {
+            gate: Arc::clone(&self.0),
+            _sink: sink,
+        }))
+    }
+}
+
+struct HoldingSession {
+    gate: Arc<HoldingGate>,
+    _sink: Arc<dyn lody_ports::AcpEventSink>,
+}
+
+impl lody_ports::AcpSessionPort for HoldingSession {
+    fn acp_session_id(&self) -> &str {
+        "acp-sim-holding"
+    }
+    fn send_prompt(&self, _: &str) -> PortResult<()> {
+        self.gate.enter_and_wait();
+        Ok(())
+    }
+    fn steer(&self, _: &str) -> PortResult<lody_ports::SteerVerdict> {
+        Ok(lody_ports::SteerVerdict::Applied)
+    }
+    fn reply_permission(&self, _: &lody_ports::PermissionDecision) -> PortResult<()> {
+        Ok(())
+    }
+    fn cancel_turn(&self) -> PortResult<()> {
+        self.gate.release();
+        Ok(())
+    }
+    fn terminate(&self) -> PortResult<()> {
+        self.gate.release();
+        Ok(())
+    }
+}
+
+impl Drop for HoldingSession {
+    fn drop(&mut self) {
+        self.gate.release();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owner_edit_preserves_the_new_revision_across_a_stale_mobile_tap() {
-    let (_tmp, hub, _daemon, rt, _bridge, ns, ws, mid) =
-        setup_client_and_real_daemon("owned-queue").await;
+    let gate = Arc::new(HoldingGate::new());
+    let (_tmp, _hub, _daemon, rt, _bridge, ns, ws, mid) =
+        setup_client_and_real_daemon_with_acp_and_artifacts(
+            "owned-queue",
+            Arc::new(HoldingAcp(Arc::clone(&gate))),
+            Arc::new(HoldingArtifacts(ManagedArtifactSource::Disabled)),
+        )
+        .await;
+    // Use a custom agent config like `loro_runner_tests.rs` so the runner invokes
+    // `HoldingAcp::launch_session` without needing a managed builtin artifact.
+    ns.flock(format!("{}:mf:{}", ws.0, mid.0))
+        .batch(
+            vec![FlockOp::Put {
+                key: flock_key(&["agentConfig", "cfg-1"]),
+                value: wire_val(&json!({
+                    "id": "cfg-1",
+                    "name": "Holding",
+                    "enabled": true,
+                    "machineId": mid.0,
+                    "cliType": "custom",
+                    "agentType": "ok",
+                })),
+            }],
+            None,
+        )
+        .await
+        .expect("seed custom agentConfig");
     advertise_queue_owner(&ns, &mid).await;
     for (backend, suffix) in [("loro", 1), ("roost", 2)] {
+        gate.reset();
         let sid = format!("55555555-5555-4555-8555-55555555558{suffix}");
         let created=rt.runtime_call(Some(&ws),"createSession",json!({
             "sessionId":sid,"machineId":mid.0,"agentConfigId":"cfg-1","preferRoost":backend=="roost"
         })).await.unwrap();
         assert_eq!(created["state"], "created", "{created}");
-        hub.update_loro_session_meta_fields(
-            &ws,
-            &sid,
-            &BTreeMap::from([("queuePaused".into(), json!(true))]),
-        )
-        .unwrap();
         rt.runtime_call(Some(&ws), "openSession", json!({"sessionId":sid}))
             .await
             .unwrap();
+        // Hold the session busy with a real controlled running task instead of
+        // `queuePaused: true` (which b5d7d933ae intentionally clears on new Enqueue).
+        let mut active_args = json!({"sessionId":sid,"machineId":mid.0,"userId":"user-1",
+            "id":"active","text":"hold session busy"});
+        let active_prepared = rt
+            .runtime_call(Some(&ws), "sendTurn", active_args.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            active_prepared["state"], "prepared",
+            "{backend}: {active_prepared}"
+        );
+        active_args["ownedRequest"] = active_prepared["ownedRequest"].clone();
+        active_args["ownedRevision"] = active_prepared["ownedRevision"].clone();
+        let active_ack = rt
+            .runtime_call(Some(&ws), "sendTurn", active_args)
+            .await
+            .unwrap();
+        assert_eq!(active_ack["state"], "accepted", "{backend}: {active_ack}");
+        let gate_wait = Arc::clone(&gate);
+        tokio::task::spawn_blocking(move || {
+            gate_wait.wait_entered(std::time::Duration::from_secs(10))
+        })
+        .await
+        .unwrap();
         let mut args = json!({"sessionId":sid,"machineId":mid.0,"userId":"user-1",
             "id":"queued","text":"before","queue":true});
         let prepared = rt
@@ -1474,6 +1673,7 @@ async fn owner_edit_preserves_the_new_revision_across_a_stale_mobile_tap() {
         );
         assert!(rows[0].get("claim").is_none());
         assert!(doc["inputQueueClaims"].get(id).is_none());
+        gate.release();
     }
     rt.stop().await.unwrap();
 }

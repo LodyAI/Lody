@@ -656,10 +656,8 @@ wait
             std::thread::yield_now();
         }
         if alive {
-            drop(rustix::process::kill_process(
-                pid,
-                rustix::process::Signal::KILL,
-            ));
+            rustix::process::kill_process(pid, rustix::process::Signal::KILL)
+                .expect("stop leaked background process");
         }
         assert!(
             !alive,
@@ -701,13 +699,11 @@ exit 0
             .expect("numeric pid");
         let pid = rustix::process::Pid::from_raw(pid_raw).expect("positive pid");
         let alive = rustix::process::test_kill_process(pid).is_ok();
-        drop(rustix::process::kill_process(
-            pid,
-            rustix::process::Signal::KILL,
-        ));
+        let stopped = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
         assert!(
             alive,
             "background process {pid_raw} started by rc file was killed after successful probe"
         );
+        stopped.expect("stop background process");
     }
 }

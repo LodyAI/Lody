@@ -1542,6 +1542,165 @@ async fn flock_room_non_empty_skips_leading_tombstones() {
 }
 
 #[tokio::test]
+async fn flock_room_non_empty_retries_on_mid_scan_precondition_failed() {
+    use crate::rooms::wire_value_from_json;
+    use loro_repo_client::loro_repo_types::RepoError;
+    use serde_json::json;
+
+    let cursor_1 = FlockPageCursor {
+        after_b64: "YQ==".into(),
+        room_tx_id: TxId(1),
+    };
+    let cursor_srv = cursor_1.clone();
+    let (client_io, mut server_io) = duplex(64 * 1024);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = Arc::clone(&calls);
+    let srv_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = match server_io.read(&mut tmp).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            buf.extend_from_slice(&tmp[..n]);
+            while buf.len() >= 4 {
+                let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                if buf.len() < 4 + len {
+                    break;
+                }
+                let frame = buf.drain(..4 + len).collect::<Vec<_>>();
+                let env: ClientEnvelope = decode_json_body(&frame[4..]).expect("decode env");
+                let msg = match env.request {
+                    ClientRequest::FlockScanPage { query, cursor, .. } => {
+                        let step = calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        match step {
+                            // First attempt: page 1 returns a tombstone, page 2 hits PreconditionFailed.
+                            1 => {
+                                assert_eq!(query.limit, Some(1));
+                                assert!(cursor.is_none());
+                                ServerMessage::Ok {
+                                    req_id: env.req_id,
+                                    data: RpcResult::FlockPage {
+                                        tx_id: TxId(1),
+                                        room_tx_id: TxId(1),
+                                        page: FlockReadPage {
+                                            examined_rows: 1,
+                                            examined_bytes: 0,
+                                            entries: vec![FlockStateEntry {
+                                                key: crate::rooms::flock_key(&[
+                                                    "e",
+                                                    "machine-deleted",
+                                                ]),
+                                                value: wire_value_from_json(&json!(null)).unwrap(),
+                                                deleted: true,
+                                            }],
+                                            cursor: Some(cursor_srv.clone()),
+                                            eof: false,
+                                        },
+                                    },
+                                }
+                            }
+                            2 => {
+                                assert_eq!(cursor, Some(cursor_srv.clone()));
+                                ServerMessage::Err {
+                                    req_id: env.req_id,
+                                    error: RepoError::PreconditionFailed {
+                                        expected: TxId(1),
+                                        actual: TxId(2),
+                                    },
+                                }
+                            }
+                            // Retry restarts from cursor=None, limit=1, then finds live row on page 2.
+                            3 => {
+                                assert_eq!(query.limit, Some(1));
+                                assert!(cursor.is_none());
+                                ServerMessage::Ok {
+                                    req_id: env.req_id,
+                                    data: RpcResult::FlockPage {
+                                        tx_id: TxId(2),
+                                        room_tx_id: TxId(2),
+                                        page: FlockReadPage {
+                                            examined_rows: 1,
+                                            examined_bytes: 0,
+                                            entries: vec![FlockStateEntry {
+                                                key: crate::rooms::flock_key(&[
+                                                    "e",
+                                                    "machine-deleted",
+                                                ]),
+                                                value: wire_value_from_json(&json!(null)).unwrap(),
+                                                deleted: true,
+                                            }],
+                                            cursor: Some(FlockPageCursor {
+                                                after_b64: "YQ==".into(),
+                                                room_tx_id: TxId(2),
+                                            }),
+                                            eof: false,
+                                        },
+                                    },
+                                }
+                            }
+                            4 => ServerMessage::Ok {
+                                req_id: env.req_id,
+                                data: RpcResult::FlockPage {
+                                    tx_id: TxId(2),
+                                    room_tx_id: TxId(2),
+                                    page: FlockReadPage {
+                                        examined_rows: 1,
+                                        examined_bytes: 0,
+                                        entries: vec![FlockStateEntry {
+                                            key: crate::rooms::flock_key(&["e", "session-live"]),
+                                            value: wire_value_from_json(&json!(true)).unwrap(),
+                                            deleted: false,
+                                        }],
+                                        cursor: None,
+                                        eof: true,
+                                    },
+                                },
+                            },
+                            // Second call: persistently returns PreconditionFailed until exhausted.
+                            _ => ServerMessage::Err {
+                                req_id: env.req_id,
+                                error: RepoError::PreconditionFailed {
+                                    expected: TxId(2),
+                                    actual: TxId(3),
+                                },
+                            },
+                        }
+                    }
+                    _ => unreachable!("unexpected request"),
+                };
+                let encoded = encode_length_prefixed(&msg).expect("encode");
+                server_io.write_all(&encoded).await.expect("write");
+            }
+        }
+    });
+
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let ws = WorkspaceId("ws-tombstone-cas".into());
+    assert!(
+        flock_room_non_empty(&repo_client, &ws, RoomKey::meta())
+            .await
+            .expect("restarts after mid-scan PreconditionFailed")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+    let err = flock_room_non_empty(&repo_client, &ws, RoomKey::meta())
+        .await
+        .expect_err("bounded retry exhaustion returns error");
+    assert!(
+        err.disposition.is_retryable(),
+        "exhausted retry must be retryable, got {err:?}"
+    );
+    assert_ne!(err.kind, PortErrorKind::Forbidden);
+    assert_eq!(calls.load(Ordering::SeqCst), 4 + MAX_FLOCK_SCAN_RETRIES);
+    srv_task.abort();
+}
+
+#[tokio::test]
 async fn flush_session_after_mutation_never_clobbers_newer_delta_and_guards_intermediate_delta() {
     use crate::rooms::{flock_key, wire_value_from_json};
     use lody_mobile_projection::doc_fields_from_meta;

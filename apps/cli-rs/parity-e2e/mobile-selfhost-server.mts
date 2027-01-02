@@ -1440,6 +1440,8 @@ export async function startMobileSelfhostServer(
       role: string;
     }> = [];
 
+    let overrideGatewayBaseUrl: string | null = null;
+    let overrideGatewayOnce = false;
     fakeE2eeCloud = await startFakeE2eeCloud({
       directory: sandbox.root,
       workspaceId: e2eeWorkspaceId,
@@ -1448,7 +1450,17 @@ export async function startMobileSelfhostServer(
       durableStreamsUpstreamUrl: riverrun.baseUrl,
       enableStreamsWebSocket: true,
       proxyPresenceToRiverrun: true,
-      resolveGatewayBaseUrl: (req) => resolvePublicOriginForReq(req),
+      resolveGatewayBaseUrl: (req) => {
+        if (overrideGatewayBaseUrl !== null) {
+          const url = overrideGatewayBaseUrl;
+          if (overrideGatewayOnce) {
+            overrideGatewayBaseUrl = null;
+            overrideGatewayOnce = false;
+          }
+          return url;
+        }
+        return resolvePublicOriginForReq(req);
+      },
       verifyConvexToken: (token) => verifyJwt(token) !== null,
       isAuthorizedAccount: (accountId) => authUsers.has(accountId),
       isValidCliToken: (tok) => cliTokens.get(tok) ?? null,
@@ -3494,6 +3506,41 @@ export async function startMobileSelfhostServer(
 
         if (pathname === '/__state' && method === 'GET') {
           sendJson(res, 200, await getDiagnosticState());
+          return;
+        }
+
+        if (pathname === '/__streams-gateway-override' && method === 'GET') {
+          sendJson(res, 200, { ok: true, gatewayBaseUrl: overrideGatewayBaseUrl });
+          return;
+        }
+
+        if (pathname === '/__streams-gateway-override' && method === 'POST') {
+          const raw = await readRequestBody(req);
+          let nextUrl: string | null = null;
+          let once = false;
+          if (raw.length > 0) {
+            try {
+              const parsed = JSON.parse(raw.toString('utf8')) as {
+                url?: unknown;
+                once?: unknown;
+              };
+              if (parsed.url === null || parsed.url === undefined) {
+                nextUrl = null;
+              } else if (typeof parsed.url === 'string' && parsed.url.trim().length > 0) {
+                nextUrl = parsed.url.trim();
+              } else {
+                sendJson(res, 400, { error: 'invalid_url' });
+                return;
+              }
+              once = Boolean(parsed.once);
+            } catch {
+              sendJson(res, 400, { error: 'invalid_json' });
+              return;
+            }
+          }
+          overrideGatewayBaseUrl = nextUrl;
+          overrideGatewayOnce = nextUrl !== null && once;
+          sendJson(res, 200, { ok: true, gatewayBaseUrl: overrideGatewayBaseUrl });
           return;
         }
 

@@ -536,11 +536,277 @@ async fn loop_3_member_invite_admit_and_bidirectional_sync() {
     assert!(rendered.contains("CAROL_BIDIRECTIONAL_REPLY"));
 }
 
+struct EnvelopeGateBackend {
+    inner: Arc<SimControlCloud>,
+    block_envelopes: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl E2eeBackend for EnvelopeGateBackend {
+    async fn fetch_ledger_events(
+        &self,
+        group: &loro_e2ee_core::GroupId,
+        after_seq: u64,
+        limit: u32,
+    ) -> Result<loro_e2ee::LedgerPage, loro_e2ee::BackendError> {
+        self.inner
+            .fetch_ledger_events(group, after_seq, limit)
+            .await
+    }
+    async fn append_ledger_event(
+        &self,
+        group: &loro_e2ee_core::GroupId,
+        expected_head_seq: u64,
+        signed_event_cbor: Vec<u8>,
+    ) -> Result<loro_e2ee::AppendLedgerReceipt, loro_e2ee::BackendError> {
+        self.inner
+            .append_ledger_event(group, expected_head_seq, signed_event_cbor)
+            .await
+    }
+    async fn fetch_latest_snapshot(
+        &self,
+        group: &loro_e2ee_core::GroupId,
+    ) -> Result<Option<loro_e2ee::SignedSnapshotRecord>, loro_e2ee::BackendError> {
+        self.inner.fetch_latest_snapshot(group).await
+    }
+    async fn publish_snapshot(
+        &self,
+        group: &loro_e2ee_core::GroupId,
+        snapshot: loro_e2ee::SignedSnapshotRecord,
+    ) -> Result<(), loro_e2ee::BackendError> {
+        self.inner.publish_snapshot(group, snapshot).await
+    }
+    async fn fetch_envelopes(
+        &self,
+        group: &loro_e2ee_core::GroupId,
+        recipient: &loro_e2ee_core::DeviceId,
+        cursor: Option<&str>,
+    ) -> Result<loro_e2ee::EnvelopePage, loro_e2ee::BackendError> {
+        if self
+            .block_envelopes
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(loro_e2ee::EnvelopePage {
+                envelopes: Vec::new(),
+                next_cursor: None,
+            });
+        }
+        self.inner.fetch_envelopes(group, recipient, cursor).await
+    }
+    async fn ack_envelopes(
+        &self,
+        group: &loro_e2ee_core::GroupId,
+        recipient: &loro_e2ee_core::DeviceId,
+        ids: &[String],
+    ) -> Result<(), loro_e2ee::BackendError> {
+        self.inner.ack_envelopes(group, recipient, ids).await
+    }
+    async fn stage_epoch(
+        &self,
+        group: &loro_e2ee_core::GroupId,
+        staged: loro_e2ee::StagedEpochBundle,
+    ) -> Result<loro_e2ee::StageToken, loro_e2ee::BackendError> {
+        self.inner.stage_epoch(group, staged).await
+    }
+    async fn stage_epoch_group(
+        &self,
+        group: &loro_e2ee_core::GroupId,
+        staged: loro_e2ee::EpochStagedGroupDto,
+    ) -> Result<loro_e2ee::StageToken, loro_e2ee::BackendError> {
+        self.inner.stage_epoch_group(group, staged).await
+    }
+    async fn commit_staged_epoch(
+        &self,
+        group: &loro_e2ee_core::GroupId,
+        stage_token: &loro_e2ee::StageToken,
+        signed_commit_event_cbor: Vec<u8>,
+    ) -> Result<loro_e2ee::AppendLedgerReceipt, loro_e2ee::BackendError> {
+        self.inner
+            .commit_staged_epoch(group, stage_token, signed_commit_event_cbor)
+            .await
+    }
+    async fn abort_staged_epoch(
+        &self,
+        group: &loro_e2ee_core::GroupId,
+        stage_token: &loro_e2ee::StageToken,
+    ) -> Result<(), loro_e2ee::BackendError> {
+        self.inner.abort_staged_epoch(group, stage_token).await
+    }
+    async fn pairing_post(
+        &self,
+        channel_id: &str,
+        msg_cbor: Vec<u8>,
+    ) -> Result<(), loro_e2ee::BackendError> {
+        self.inner.pairing_post(channel_id, msg_cbor).await
+    }
+    async fn pairing_poll(
+        &self,
+        channel_id: &str,
+        after_seq: u64,
+    ) -> Result<Vec<loro_e2ee::PairingWireMsg>, loro_e2ee::BackendError> {
+        self.inner.pairing_poll(channel_id, after_seq).await
+    }
+    async fn pairing_submit(
+        &self,
+        req: loro_e2ee::AccountPairingSubmitRequest,
+    ) -> Result<loro_e2ee::AccountPairingSummary, loro_e2ee::BackendError> {
+        self.inner.pairing_submit(req).await
+    }
+    async fn pairing_list_pending(
+        &self,
+    ) -> Result<Vec<loro_e2ee::AccountPairingSummary>, loro_e2ee::BackendError> {
+        self.inner.pairing_list_pending().await
+    }
+    async fn pairing_read(
+        &self,
+        lookup_id: &str,
+    ) -> Result<Option<loro_e2ee::AccountPairingRequestRecord>, loro_e2ee::BackendError> {
+        self.inner.pairing_read(lookup_id).await
+    }
+    async fn pairing_withdraw(
+        &self,
+        lookup_id: &str,
+    ) -> Result<loro_e2ee::AccountPairingWithdrawReply, loro_e2ee::BackendError> {
+        self.inner.pairing_withdraw(lookup_id).await
+    }
+    async fn pairing_decline(
+        &self,
+        request_id: &str,
+    ) -> Result<loro_e2ee::AccountPairingDeclineReply, loro_e2ee::BackendError> {
+        self.inner.pairing_decline(request_id).await
+    }
+    async fn append_ledger_event_with_metadata(
+        &self,
+        group: &loro_e2ee_core::GroupId,
+        expected_head_seq: u64,
+        signed_event_cbor: Vec<u8>,
+        metadata: loro_e2ee::AppendLedgerEventMetadata,
+    ) -> Result<loro_e2ee::AppendLedgerReceipt, loro_e2ee::BackendError> {
+        self.inner
+            .append_ledger_event_with_metadata(
+                group,
+                expected_head_seq,
+                signed_event_cbor,
+                metadata,
+            )
+            .await
+    }
+    async fn deliver_envelope(
+        &self,
+        group: &loro_e2ee_core::GroupId,
+        recipient: &loro_e2ee_core::DeviceId,
+        epoch: u32,
+        envelope_cbor: Vec<u8>,
+    ) -> Result<(), loro_e2ee::BackendError> {
+        self.inner
+            .deliver_envelope(group, recipient, epoch, envelope_cbor)
+            .await
+    }
+    async fn fetch_recovery_envelopes(
+        &self,
+        group: &loro_e2ee_core::GroupId,
+        recovery_device_id: &loro_e2ee_core::DeviceId,
+        access_credential: &[u8; 32],
+        cursor: Option<&str>,
+    ) -> Result<loro_e2ee::EnvelopePage, loro_e2ee::BackendError> {
+        if self
+            .block_envelopes
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(loro_e2ee::EnvelopePage {
+                envelopes: Vec::new(),
+                next_cursor: None,
+            });
+        }
+        self.inner
+            .fetch_recovery_envelopes(group, recovery_device_id, access_credential, cursor)
+            .await
+    }
+    async fn pairing_publish(
+        &self,
+        req: loro_e2ee::AccountPairingPublishRequest,
+    ) -> Result<loro_e2ee::AccountPairingPublishReply, loro_e2ee::BackendError> {
+        self.inner.pairing_publish(req).await
+    }
+    async fn pairing_claim(
+        &self,
+        lookup_id: &str,
+    ) -> Result<Option<loro_e2ee::AccountPairingClaimReply>, loro_e2ee::BackendError> {
+        self.inner.pairing_claim(lookup_id).await
+    }
+    async fn vault_put_entry(
+        &self,
+        vault_id: &str,
+        entry: loro_e2ee::RecoveryVaultCiphertextDto,
+    ) -> Result<(), loro_e2ee::BackendError> {
+        self.inner.vault_put_entry(vault_id, entry).await
+    }
+    async fn vault_read_entry(
+        &self,
+        vault_id: &str,
+        entry_id: &str,
+    ) -> Result<Option<loro_e2ee::RecoveryVaultCiphertextDto>, loro_e2ee::BackendError> {
+        self.inner.vault_read_entry(vault_id, entry_id).await
+    }
+    async fn vault_read_index(
+        &self,
+        vault_id: &str,
+    ) -> Result<Option<loro_e2ee::RecoveryVaultCiphertextDto>, loro_e2ee::BackendError> {
+        self.inner.vault_read_index(vault_id).await
+    }
+    async fn vault_cas_index(
+        &self,
+        vault_id: &str,
+        expected: Option<loro_e2ee::RecoveryVaultIndexVersionDto>,
+        next: loro_e2ee::RecoveryVaultCiphertextDto,
+        referenced_entry_ids: Vec<String>,
+    ) -> Result<loro_e2ee::RecoveryVaultCasOutcome, loro_e2ee::BackendError> {
+        self.inner
+            .vault_cas_index(vault_id, expected, next, referenced_entry_ids)
+            .await
+    }
+    async fn vault_delete_entry(
+        &self,
+        vault_id: &str,
+        entry_id: &str,
+        expected_index: loro_e2ee::RecoveryVaultIndexVersionDto,
+    ) -> Result<(), loro_e2ee::BackendError> {
+        self.inner
+            .vault_delete_entry(vault_id, entry_id, expected_index)
+            .await
+    }
+    async fn vault_replace_entry(
+        &self,
+        vault_id: &str,
+        old_entry_id: Option<&str>,
+        new_entry: loro_e2ee::RecoveryVaultCiphertextDto,
+        expected: Option<loro_e2ee::RecoveryVaultIndexVersionDto>,
+        next_index: loro_e2ee::RecoveryVaultCiphertextDto,
+        referenced_entry_ids: Vec<String>,
+    ) -> Result<loro_e2ee::RecoveryVaultCasOutcome, loro_e2ee::BackendError> {
+        self.inner
+            .vault_replace_entry(
+                vault_id,
+                old_entry_id,
+                new_entry,
+                expected,
+                next_index,
+                referenced_entry_ids,
+            )
+            .await
+    }
+}
+
 #[tokio::test]
 async fn loop_4_epoch_rotation_crash_recovery_write_grace_and_clock_rollback() {
     tokio::time::pause();
     let tmp = TempDir::new().expect("tempdir");
     let cloud = Arc::new(SimControlCloud::default());
+    let b_block_envelopes = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let b_backend: Arc<dyn E2eeBackend> = Arc::new(EnvelopeGateBackend {
+        inner: Arc::clone(&cloud),
+        block_envelopes: Arc::clone(&b_block_envelopes),
+    });
     let streams = SimStreamsCloud::new();
     let clock = Arc::new(SimClock::default());
     let ws = WorkspaceId("ws-sim-loop4".to_string());
@@ -559,7 +825,7 @@ async fn loop_4_epoch_rotation_crash_recovery_write_grace_and_clock_rollback() {
         "device_b",
         tmp.path(),
         "alice@lody",
-        cloud.clone(),
+        b_backend,
         &streams,
         Arc::clone(&clock),
         false,
@@ -672,7 +938,9 @@ async fn loop_4_epoch_rotation_crash_recovery_write_grace_and_clock_rollback() {
     assert_eq!(resumed["completedEpochs"], json!([1]));
     assert_eq!(resumed["state"]["epoch"], 1);
 
-    // 2. Device B syncs ledger ONLY (missing epoch 1 envelope -> enters 15m write grace).
+    // 2. Block B's key envelopes so `sync_ledger` observes epoch 1 without the key
+    // and genuinely enters the 15m write grace window (c6bf9cb04d fetches missing keys eagerly).
+    b_block_envelopes.store(true, std::sync::atomic::Ordering::SeqCst);
     let b_sync = peer_b
         .exec_e2ee(&ws, "sync_ledger", json!({}))
         .await
@@ -761,7 +1029,8 @@ async fn loop_4_epoch_rotation_crash_recovery_write_grace_and_clock_rollback() {
         .expect("sync while sealing is held");
     assert_eq!(stored_doc_epochs(&streams, grace_doc_id).await, [0]);
 
-    // 6. Sync envelopes -> installs Epoch 1, clears grace, unlocks sealing!
+    // 6. Unblock envelopes + sync_envelopes -> installs Epoch 1, clears grace, unlocks sealing!
+    b_block_envelopes.store(false, std::sync::atomic::Ordering::SeqCst);
     let env_res = peer_b
         .exec_e2ee(&ws, "sync_envelopes", json!({}))
         .await
@@ -771,6 +1040,99 @@ async fn loop_4_epoch_rotation_crash_recovery_write_grace_and_clock_rollback() {
     assert!(env_res["state"]["writeGraceDeadlineMs"].is_null());
     peer_b.push_doc(&ws, grace_doc_id, refused_update).await;
     assert_eq!(stored_doc_epochs(&streams, grace_doc_id).await, [0, 1]);
+}
+
+#[tokio::test]
+async fn sync_ledger_without_envelope_block_installs_rotated_epoch_immediately() {
+    tokio::time::pause();
+    let tmp = TempDir::new().expect("tempdir");
+    let cloud = Arc::new(SimControlCloud::default());
+    let streams = SimStreamsCloud::new();
+    let clock = Arc::new(SimClock::default());
+    let ws = WorkspaceId("ws-sim-sync-ledger-eager".to_string());
+
+    let admin = SimClientNode::create(
+        "admin",
+        tmp.path(),
+        "alice@lody",
+        cloud.clone(),
+        &streams,
+        Arc::clone(&clock),
+        true,
+    )
+    .await;
+    let peer_b = SimClientNode::create(
+        "device_b",
+        tmp.path(),
+        "alice@lody",
+        cloud.clone(),
+        &streams,
+        Arc::clone(&clock),
+        false,
+    )
+    .await;
+
+    let member_id_hex = "11".repeat(16);
+    let genesis_res = admin
+        .exec_e2ee(
+            &ws,
+            "create_group",
+            json!({ "userId": "alice@lody", "membershipId": member_id_hex }),
+        )
+        .await
+        .expect("create_group");
+    let genesis_hash = genesis_res["genesisHash"]
+        .as_str()
+        .expect("genesisHash")
+        .to_string();
+
+    let pair_init = peer_b
+        .exec_e2ee(
+            &ws,
+            "pair_initiate",
+            json!({
+                "genesisHash": genesis_hash,
+                "account": "alice@lody",
+                "deviceName": "iPad-B",
+                "memberId": member_id_hex,
+            }),
+        )
+        .await
+        .expect("pair_initiate");
+    admin
+        .exec_e2ee(
+            &ws,
+            "pair_approve",
+            json!({ "pairingCode": pair_init["pairingCode"] }),
+        )
+        .await
+        .expect("pair_approve");
+    peer_b
+        .exec_e2ee(
+            &ws,
+            "pair_complete",
+            json!({ "userId": "alice@lody", "memberId": member_id_hex }),
+        )
+        .await
+        .expect("pair_complete");
+    admin
+        .exec_e2ee(&ws, "rotate_epoch", json!({ "kind": "publish_epoch" }))
+        .await
+        .expect("admin rotate_epoch");
+
+    let b_sync = peer_b
+        .exec_e2ee(&ws, "sync_ledger", json!({}))
+        .await
+        .expect("B sync_ledger");
+    assert_eq!(b_sync["epoch"], 1);
+    assert_eq!(b_sync["state"]["awaitingKeys"], false);
+    assert_eq!(b_sync["state"]["inWriteGrace"], false);
+    assert!(
+        b_sync["state"]["installedEpochs"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|e| e == 1)),
+        "expected epoch 1 installed immediately on unblocked sync_ledger: {b_sync}"
+    );
 }
 
 #[tokio::test]

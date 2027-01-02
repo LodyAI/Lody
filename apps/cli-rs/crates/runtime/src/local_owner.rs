@@ -282,14 +282,10 @@ fn validate_local_workspace_catalog(
     {
         return false;
     }
-    if row
-        .get("memberAccessSnapshots")
+    // Member snapshots mean the workspace is shared.
+    row.get("memberAccessSnapshots")
         .and_then(Value::as_array)
-        .is_some_and(|arr| !arr.is_empty())
-    {
-        return false;
-    }
-    true
+        .is_none_or(Vec::is_empty)
 }
 
 #[cfg(test)]
