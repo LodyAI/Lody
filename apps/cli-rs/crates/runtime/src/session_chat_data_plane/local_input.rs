@@ -2703,4 +2703,109 @@ mod tests {
             assert_eq!(candidate, base);
         }
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_roost_stop_steer_and_interrupt_accept_colon_assistant_target() -> PortResult<()>
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let Setup {
+            runtime,
+            ws,
+            machine,
+            sid,
+            caller,
+            mut events,
+            ..
+        } = setup(&dir)?;
+        let offer = || runtime.local_roost_submission(&ws, &sid);
+
+        // 1. Start turn-one -> steer and stop using `assistant:<id>` (colon format used by UI).
+        let first = TurnId("turn-one".into());
+        let first_colon = TurnId("assistant:turn-one".into());
+        offer()
+            .await
+            .send(&caller, &machine, &first, "start")
+            .await?;
+        assert!(
+            matches!(next(&mut events).await, Event::Prompt(text, _) if text.contains("start"))
+        );
+
+        assert!(
+            offer()
+                .await
+                .steer(
+                    &caller,
+                    &machine,
+                    TurnId("guide-colon".into()),
+                    "continue".into(),
+                    first_colon.clone(),
+                )
+                .await?,
+            "local steer must accept assistant:<user_turn_id>"
+        );
+        assert!(matches!(next(&mut events).await, Event::Steer(text) if text == "continue"));
+
+        // Even after an applied steer replaces active invocation, `assistant:<original_turn_id>`
+        // still denotes the active run and must stop it.
+        assert!(
+            runtime
+                .stop_local_roost(&caller, &machine, &ws, &sid, &first_colon)
+                .await?,
+            "local stop must accept assistant:<user_turn_id>"
+        );
+        assert!(matches!(next(&mut events).await, Event::Cancel));
+        runtime
+            .loro_runner
+            .as_ref()
+            .unwrap()
+            .unpause_session_inbox(&ws, &sid.0);
+
+        // 2. Start turn-two -> stale `assistant:turn-one` must be rejected; interrupt with
+        // `assistant:turn-two` must cancel turn-two and launch turn-three; stop with
+        // `assistant:turn-three` must cancel turn-three.
+        let second = TurnId("turn-two".into());
+        let second_colon = TurnId("assistant:turn-two".into());
+        let third = TurnId("turn-three".into());
+        let third_colon = TurnId("assistant:turn-three".into());
+        offer()
+            .await
+            .send(&caller, &machine, &second, "second prompt")
+            .await?;
+        assert!(
+            matches!(next(&mut events).await, Event::Prompt(text, _) if text.contains("second prompt"))
+        );
+        assert!(
+            !runtime
+                .stop_local_roost(&caller, &machine, &ws, &sid, &first_colon)
+                .await?,
+            "stale assistant:<old_turn_id> must not stop a newer turn"
+        );
+        assert!(
+            offer()
+                .await
+                .enqueue(
+                    &caller,
+                    &machine,
+                    third.clone(),
+                    "third replacement".into(),
+                    Some(second_colon),
+                )
+                .await?,
+            "local interrupt must accept assistant:<user_turn_id>"
+        );
+        assert!(matches!(next(&mut events).await, Event::Cancel));
+        assert!(
+            matches!(next(&mut events).await, Event::Prompt(text, _) if text.contains("third replacement"))
+        );
+        assert!(
+            runtime
+                .stop_local_roost(&caller, &machine, &ws, &sid, &third_colon)
+                .await?,
+            "local stop must cancel turn-three via assistant:<user_turn_id>"
+        );
+        assert!(matches!(next(&mut events).await, Event::Cancel));
+
+        runtime.shutdown().await;
+        Ok(())
+    }
 }
