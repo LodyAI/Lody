@@ -33,6 +33,9 @@ type BackendSearchResponse = {
   status?: 'ready' | 'indexing' | 'stale' | 'disabled' | 'unsupported';
   matches?: Array<{ messageId?: string; timeMs?: number }>;
   truncated?: boolean;
+  indexedCursor?: number | null;
+  supplementalCursor?: number | null;
+  targetCursor?: number | null;
 };
 
 export interface RoostInSessionSearchResult {
@@ -172,6 +175,9 @@ export function useRoostInSessionSearch(args: {
     let readAttempt = 0;
     let queryInFlight = false;
     let recheckQueued = false;
+    let lastIndexedCursor: number | null = null;
+    let lastSupplementalCursor: number | null = null;
+    let initialTargetCursor: number | null = null;
 
     const latestFetched = new Map<string, SessionHistory>();
     let latestCandidateTime = new Map<string, number>();
@@ -217,6 +223,7 @@ export function useRoostInSessionSearch(args: {
         }
         indexAttempt = 0;
         readAttempt = 0;
+        initialTargetCursor = null;
         void run();
       }, LIVE_RECHECK_DEBOUNCE_MS);
     };
@@ -236,6 +243,13 @@ export function useRoostInSessionSearch(args: {
       }
 
       const hydrated = collectHydratedTurns(view);
+      // Evict cached turns that are no longer in the latest candidate set so
+      // recalled or edited-out unhydrated messages vanish on recheck.
+      for (const id of latestFetched.keys()) {
+        if (!candidateOrder.has(id)) {
+          latestFetched.delete(id);
+        }
+      }
       const missingIds = candidateIds.filter((id) => !hydrated.has(id) && !latestFetched.has(id));
       for (let start = 0; start < missingIds.length; start += READ_TURNS_CHUNK) {
         if (cancelled || fallenBack) return false;
@@ -301,19 +315,64 @@ export function useRoostInSessionSearch(args: {
           return;
         }
         if (res?.status === 'indexing' || res?.status === 'stale') {
-          if (res.status === 'stale' && res.matches && res.matches.length > 0) {
+          const nextIndexed =
+            typeof res.indexedCursor === 'number' && Number.isFinite(res.indexedCursor)
+              ? res.indexedCursor
+              : null;
+          const nextSupp =
+            typeof res.supplementalCursor === 'number' && Number.isFinite(res.supplementalCursor)
+              ? res.supplementalCursor
+              : null;
+          const nextTarget =
+            typeof res.targetCursor === 'number' && Number.isFinite(res.targetCursor)
+              ? res.targetCursor
+              : null;
+          if (initialTargetCursor === null && nextTarget !== null) {
+            initialTargetCursor = nextTarget;
+          }
+          const madeProgress =
+            (nextIndexed !== null &&
+              (lastIndexedCursor === null || nextIndexed > lastIndexedCursor)) ||
+            (nextSupp !== null &&
+              (lastSupplementalCursor === null || nextSupp > lastSupplementalCursor));
+          if (nextIndexed !== null) lastIndexedCursor = nextIndexed;
+          if (nextSupp !== null) lastSupplementalCursor = nextSupp;
+          if (madeProgress) {
+            indexAttempt = 0;
+          }
+
+          if (res.status === 'stale' && Array.isArray(res.matches)) {
             await loadMissingCandidates(res.matches);
           } else {
             refreshTailOnly();
           }
           if (cancelled || fallenBack) return;
+
+          const caughtUpToInitial =
+            res.status === 'stale' &&
+            initialTargetCursor !== null &&
+            nextIndexed !== null &&
+            nextIndexed >= initialTargetCursor &&
+            nextSupp !== null &&
+            nextSupp >= initialTargetCursor;
+          if (caughtUpToInitial) {
+            // Live streaming tail is advancing past the initial search target;
+            // old content is completely indexed and hydrated tail updates live
+            // via subscribeOnFrame, so clear the spinner while keeping quiet sync.
+            setSettledQuery(normalizedQuery);
+            setIsSearching(false);
+            scheduleRetry(INDEX_RETRY_DELAYS_MS, indexAttempt);
+            if (!madeProgress) indexAttempt += 1;
+            return;
+          }
+
           if (indexAttempt >= MAX_INDEX_RETRY_ATTEMPTS) {
             failToFullScan();
             return;
           }
           setIsSearching(true);
           scheduleRetry(INDEX_RETRY_DELAYS_MS, indexAttempt);
-          indexAttempt += 1;
+          if (!madeProgress) indexAttempt += 1;
           return;
         }
 
@@ -321,6 +380,19 @@ export function useRoostInSessionSearch(args: {
         if (!loaded || cancelled || fallenBack) return;
         indexAttempt = 0;
         readAttempt = 0;
+        if (typeof res?.indexedCursor === 'number' && Number.isFinite(res.indexedCursor)) {
+          lastIndexedCursor = res.indexedCursor;
+        }
+        if (
+          typeof res?.supplementalCursor === 'number' &&
+          Number.isFinite(res.supplementalCursor)
+        ) {
+          lastSupplementalCursor = res.supplementalCursor;
+        }
+        initialTargetCursor =
+          typeof res?.targetCursor === 'number' && Number.isFinite(res.targetCursor)
+            ? res.targetCursor
+            : null;
         setSettledQuery(normalizedQuery);
         setIsSearching(false);
       } finally {

@@ -766,9 +766,26 @@ async fn search_session_messages(
     }
     // Query the room's current cursor cheaply (no workspace meta scan) so stale
     // indexes are detected instead of silently returning incomplete "ready" results.
-    let current_cursor =
-        roost_search_index::read_session_event_cursor(window.runtime().repo_client(), &ws, &sid.0)
-            .await;
+    // Distinguish `RoomNotFound` (`Ok(None)`) from real read failures (`Err`).
+    let current_cursor = match roost_search_index::read_session_event_cursor(
+        window.runtime().repo_client(),
+        &ws,
+        &sid.0,
+    )
+    .await
+    {
+        Ok(cursor) => cursor,
+        Err(err) => {
+            let mapped = map_client_err(err);
+            if matches!(mapped.kind, PortErrorKind::Forbidden) {
+                return Err(mapped);
+            }
+            return Err(PortError::retryable(
+                format!("roost session cursor unavailable: {mapped}"),
+                None,
+            ));
+        }
+    };
     let result = roost_search_index::query_roost_session_messages(
         &data_dir,
         &ws.0,
@@ -839,6 +856,9 @@ async fn search_session_messages(
         "status": status,
         "matches": matches,
         "truncated": result.truncated,
+        "indexedCursor": result.indexed_cursor,
+        "supplementalCursor": result.supplemental_cursor,
+        "targetCursor": current_cursor,
     }))
 }
 

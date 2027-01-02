@@ -1251,6 +1251,230 @@ describe('useRoostInSessionSearch', () => {
       setElectronIpcBridgeOverride(prev);
     }
   });
+
+  it('keeps using the index and clears Searching during a 60s streaming reply while cursors advance', async () => {
+    vi.useFakeTimers();
+    const prev = getElectronIpcBridgeOverride();
+    let calls = 0;
+    let indexed = 10_000;
+    let target = 10_001;
+    setElectronIpcBridgeOverride({
+      nativeWorkspaceMeta: true,
+      invoke: async () => {
+        calls += 1;
+        const res = {
+          status: 'stale' as const,
+          matches: [{ messageId: 'm-old', timeMs: 1_000 }],
+          truncated: false,
+          indexedCursor: indexed,
+          supplementalCursor: indexed,
+          targetCursor: target,
+        };
+        // Simulate index continuously advancing while a long streaming reply pushes target ahead.
+        indexed += 1;
+        target += 1;
+        return res;
+      },
+    });
+    const readTurnsById = vi.fn(
+      async () =>
+        new Map<string, SessionHistory>([
+          [
+            'm-old',
+            {
+              id: 'm-old',
+              role: 'user',
+              timestamp: '',
+              items: [{ type: 'text', text: 'old needle' }],
+            },
+          ],
+        ])
+    );
+    const mockView: ConversationView = {
+      sessionId: 's-roost' as never,
+      turnCount: 0,
+      version: 1,
+      structureVersion: 1,
+      lastUpdateAt: null,
+      ready: Promise.resolve(),
+      index: () => undefined,
+      indexOf: () => -1,
+      readAll: async () => [],
+      readMetadata: async () => [],
+      turn: () => undefined,
+      isHydrated: () => false,
+      readTurnsById,
+      acquireRange: () => ({ ready: Promise.resolve(), release: () => undefined }),
+      subscribe: () => () => undefined,
+      dispose: () => undefined,
+    };
+    let latest: ReturnType<typeof useRoostInSessionSearch> | undefined;
+    function Harness() {
+      latest = useRoostInSessionSearch({
+        enabled: true,
+        isSearchOpen: true,
+        workspaceId: 'ws-1',
+        sessionId: 's-roost',
+        view: mockView,
+        normalizedQuery: 'needle',
+      });
+      return null;
+    }
+    try {
+      await act(async () => root.render(<Harness />));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(latest?.blocks.map((b) => b.messageId)).toEqual(['m-old']);
+      expect(latest?.isSearching).toBe(true);
+      expect(latest?.fallbackToFullScan).toBe(false);
+
+      // Poll 30+ times (well past MAX_INDEX_RETRY_ATTEMPTS = 12): index advances each time.
+      for (let step = 0; step < 30; step += 1) {
+        await act(async () => {
+          vi.advanceTimersByTime(300);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+      }
+      expect(calls).toBeGreaterThan(25);
+      expect(latest?.fallbackToFullScan).toBe(false);
+      expect(latest?.isSearching).toBe(false);
+      expect(latest?.blocks.map((b) => b.messageId)).toEqual(['m-old']);
+      // Old cached message is fetched only once across all streaming polls.
+      expect(readTurnsById).toHaveBeenCalledTimes(1);
+    } finally {
+      setElectronIpcBridgeOverride(prev);
+    }
+  });
+
+  it('evicts cached unhydrated ids removed or edited out after recheck', async () => {
+    vi.useFakeTimers();
+    const prev = getElectronIpcBridgeOverride();
+    let call = 0;
+    setElectronIpcBridgeOverride({
+      nativeWorkspaceMeta: true,
+      invoke: async () => {
+        call += 1;
+        if (call === 1) {
+          return {
+            status: 'ready',
+            matches: [
+              { messageId: 'm-1', timeMs: 1_000 },
+              { messageId: 'm-2', timeMs: 2_000 },
+            ],
+            truncated: false,
+            indexedCursor: 10,
+            supplementalCursor: 10,
+            targetCursor: 10,
+          };
+        }
+        if (call === 2) {
+          // m-1 was recalled/edited so it is no longer returned by backend.
+          return {
+            status: 'ready',
+            matches: [{ messageId: 'm-2', timeMs: 2_000 }],
+            truncated: false,
+            indexedCursor: 11,
+            supplementalCursor: 11,
+            targetCursor: 11,
+          };
+        }
+        // Even a stale response with empty matches must clear previously cached ids.
+        return {
+          status: 'stale',
+          matches: [],
+          truncated: false,
+          indexedCursor: 12,
+          supplementalCursor: 12,
+          targetCursor: 13,
+        };
+      },
+    });
+    const listeners = new Set<Parameters<ConversationView['subscribe']>[0]>();
+    const turns = new Map<string, SessionHistory>([
+      [
+        'm-1',
+        { id: 'm-1', role: 'user', timestamp: '', items: [{ type: 'text', text: 'first needle' }] },
+      ],
+      [
+        'm-2',
+        {
+          id: 'm-2',
+          role: 'user',
+          timestamp: '',
+          items: [{ type: 'text', text: 'second needle' }],
+        },
+      ],
+    ]);
+    const mockView: ConversationView = {
+      sessionId: 's-roost' as never,
+      turnCount: 0,
+      version: 1,
+      structureVersion: 1,
+      lastUpdateAt: null,
+      ready: Promise.resolve(),
+      index: () => undefined,
+      indexOf: () => -1,
+      readAll: async () => [],
+      readMetadata: async () => [],
+      turn: () => undefined,
+      isHydrated: () => false,
+      readTurnsById: async (ids) => {
+        const out = new Map<string, SessionHistory>();
+        for (const id of ids) {
+          const hit = turns.get(id);
+          if (hit) out.set(id, hit);
+        }
+        return out;
+      },
+      acquireRange: () => ({ ready: Promise.resolve(), release: () => undefined }),
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      dispose: () => undefined,
+    };
+    let latest: ReturnType<typeof useRoostInSessionSearch> | undefined;
+    function Harness() {
+      latest = useRoostInSessionSearch({
+        enabled: true,
+        isSearchOpen: true,
+        workspaceId: 'ws-1',
+        sessionId: 's-roost',
+        view: mockView,
+        normalizedQuery: 'needle',
+      });
+      return null;
+    }
+    try {
+      await act(async () => root.render(<Harness />));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(latest?.blocks.map((b) => b.messageId)).toEqual(['m-1', 'm-2']);
+
+      await act(async () => {
+        for (const l of listeners) l({ kind: 'structure', from: 0, to: 1 });
+        vi.advanceTimersByTime(300);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(latest?.blocks.map((b) => b.messageId)).toEqual(['m-2']);
+
+      await act(async () => {
+        for (const l of listeners) l({ kind: 'structure', from: 0, to: 1 });
+        vi.advanceTimersByTime(300);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(latest?.blocks.map((b) => b.messageId)).toEqual([]);
+    } finally {
+      setElectronIpcBridgeOverride(prev);
+    }
+  });
 });
 
 vi.mock('../src/hooks/use-workspace-catalog', () => {
