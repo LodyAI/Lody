@@ -90,7 +90,13 @@ import {
 import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
 import { readBotReplyDraft, writeBotReplyDraft } from './bot-composer-draft';
 import { BotConversationProvider } from './bot-conversation';
-import { formatExternalUrlTabLabel, OwnedUrlViewer, usePanelSessionMetas } from './bot-side-panel';
+import {
+  formatExternalUrlTabLabel,
+  OwnedUrlViewer,
+  usePanelSessionMetas,
+  usePanelSessionRealMetaIds,
+} from './bot-side-panel';
+import { useBotPanelSessionActions } from './bot-panel-session-actions';
 import {
   BOT_CONNECTORS_PANEL_TAB_ID,
   BOT_MEMORY_PANEL_TAB_ID,
@@ -232,6 +238,11 @@ const styles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
   },
+  panelSessionActions: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[1],
+  },
 });
 
 function BotAccessGate({
@@ -350,6 +361,9 @@ export function BotDetail({ botId }: BotDetailProps) {
   const pendingChildPrefillRef = useRef<Map<string, string>>(new Map());
 
   const [toolbarContainer, setToolbarContainer] = useState<HTMLElement | null>(null);
+  const [panelSessionMenuContainer, setPanelSessionMenuContainer] = useState<HTMLElement | null>(
+    null
+  );
   const [specialistSettingsOpen, setSpecialistSettingsOpen] = useState(false);
 
   // Right side panel: each Bot keeps its own tabs. A narrow surface starts on chat.
@@ -438,12 +452,18 @@ export function BotDetail({ botId }: BotDetailProps) {
   }, [botSessionId]);
 
   const panelSessions = usePanelSessionMetas(panelSessionIds);
+  const realPanelSessionIds = usePanelSessionRealMetaIds(panelSessionIds);
   const activePanelSessionId = parsePanelSessionTabId(activePanelTabId);
   const activePanelSession: SessionMeta | null = activePanelSessionId
     ? (panelSessions.find((s) => s.id === activePanelSessionId) ?? null)
     : null;
   const activeThreadRootId = parseBotThreadPanelTabId(activePanelTabId);
   const activeViewerTab = viewerTabs.find((tab) => tab.id === activePanelTabId) ?? null;
+
+  const getChildChatRef = useCallback(
+    (childSessionId: string) => childChatRefsMap.current.get(childSessionId) ?? null,
+    []
+  );
 
   const setChildChatRef = useCallback(
     (childSessionId: string, handle: SessionChatInterfaceHandle | null) => {
@@ -759,6 +779,20 @@ export function BotDetail({ botId }: BotDetailProps) {
     (tabId: string) => updatePanel((state) => closeBotPanelTab(state, tabId)),
     [updatePanel]
   );
+
+  const handleClosePanelSessionTab = useCallback(
+    (targetSessionId: SessionId) =>
+      handleCloseSidePanelTab(getPanelSessionTabId(targetSessionId)),
+    [handleCloseSidePanelTab]
+  );
+
+  const panelSessionActions = useBotPanelSessionActions({
+    activePanelSession: isMobile ? null : activePanelSession,
+    realPanelSessionIds,
+    getChatRef: getChildChatRef,
+    onOpenPanelSession: handleOpenPanelSession,
+    onClosePanelSessionTab: handleClosePanelSessionTab,
+  });
 
   const handleTogglePanel = useCallback(() => {
     if (overlayPanel) setOverlayOpen((open) => !open);
@@ -1117,6 +1151,10 @@ export function BotDetail({ botId }: BotDetailProps) {
         panelSessions.map((panelSession) => {
           if (!shownPanel.tabIds.has(getPanelSessionTabId(panelSession.id))) return null;
           const isChildActive = activePanelSessionId === panelSession.id;
+          const panelActionProps = panelSessionActions.getSessionProps(panelSession, {
+            isActive: isChildActive,
+            menuContainer: panelSessionMenuContainer,
+          });
           return (
             <div
               key={panelSession.id}
@@ -1132,11 +1170,23 @@ export function BotDetail({ botId }: BotDetailProps) {
                 session={panelSession}
                 workspaceSession={panelSession}
                 hideHeader
-                syncEnabled={isChildActive && visible}
+                syncEnabled={
+                  (isChildActive && visible) || panelSessionActions.isOptimisticFork(panelSession.id)
+                }
                 isVisible={isChildActive && visible}
                 isChildTab
+                onOpenPrTab={(target) => {
+                  if (target.provider === 'github') {
+                    handleOpenOwnedPrTab(panelSession.id, {
+                      repoFullName: target.repoFullName,
+                      number: target.prNumber,
+                      url: `https://github.com/${target.repoFullName}/pull/${target.prNumber}`,
+                    });
+                  }
+                }}
                 onNavigateSession={handleNavigatePanelSession}
                 className={stylex.props(styles.rootFill).className}
+                {...panelActionProps}
               />
             </div>
           );
@@ -1193,16 +1243,26 @@ export function BotDetail({ botId }: BotDetailProps) {
         }
         moreSlot={
           activePanelSession ? (
-            <Button
-              icon
-              size="small"
-              variant="ghost"
-              title={t('bot.panelSession.openFull', 'Open as a full conversation')}
-              aria-label={t('bot.panelSession.openFull', 'Open as a full conversation')}
-              onClick={() => handleNavigateFullSession({ sessionId: activePanelSession.id })}
+            <div
+              data-bot-panel-session-actions=""
+              {...stylex.props(styles.panelSessionActions)}
             >
-              <SquareArrowOutUpRight size={14} aria-hidden="true" />
-            </Button>
+              <div
+                ref={setPanelSessionMenuContainer}
+                data-bot-panel-session-menu-host=""
+                {...stylex.props(styles.panelToolbarHost)}
+              />
+              <Button
+                icon
+                size="small"
+                variant="ghost"
+                title={t('bot.panelSession.openFull', 'Open as a full conversation')}
+                aria-label={t('bot.panelSession.openFull', 'Open as a full conversation')}
+                onClick={() => handleNavigateFullSession({ sessionId: activePanelSession.id })}
+              >
+                <SquareArrowOutUpRight size={14} aria-hidden="true" />
+              </Button>
+            </div>
           ) : undefined
         }
         endSlot={narrowCard ? null : panelToggleButton}
@@ -1321,6 +1381,7 @@ export function BotDetail({ botId }: BotDetailProps) {
             </div>
           )}
 
+          {panelSessionActions.dialogs}
           {isOwner && bot?.kind === 'specialist' ? (
             <SpecialistBotDialog
               open={specialistSettingsOpen}

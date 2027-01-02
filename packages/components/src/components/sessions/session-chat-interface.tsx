@@ -2000,6 +2000,7 @@ export function SessionHeaderMenu({
               ]
                 .filter(Boolean)
                 .join(' ')}
+              title={t('sessions.moreActions', 'More actions')}
               aria-label={t('sessions.moreActions', 'More actions')}
             >
               <Ellipsis {...stylex.props(styles.historyTriggerIcon)} />
@@ -2013,6 +2014,7 @@ export function SessionHeaderMenu({
             width="calc(var(--spacing) * 7)"
             className={WINDOW_DRAG_EXEMPT_CLASS}
             xstyle={[styles.shrink, styles.muted]}
+            title={t('sessions.moreActions', 'More actions')}
             aria-label={t('sessions.moreActions', 'More actions')}
           >
             <Ellipsis {...stylex.props(styles.historyTriggerIcon)} />
@@ -2735,6 +2737,8 @@ export interface SessionChatInterfaceProps {
   hideHeader?: boolean;
   /** Renders the root conversation's existing header controller in the desktop tab row. */
   toolbar?: SessionChatToolbar;
+  /** Portals only the conversation's `SessionHeaderMenu` into an external host header slot. */
+  headerMenuContainer?: HTMLElement | null;
   onFileDiffClick?: (turnId: string, filePath: string) => void;
   onFilePathClick?: (filePath: string) => void;
   /** Opens an agent-uploaded HTML source path directly in rendered file preview. */
@@ -2955,6 +2959,7 @@ export const SessionChatInterface = memo(
       className,
       hideHeader = false,
       toolbar,
+      headerMenuContainer,
       onFileDiffClick,
       onFilePathClick,
       onOpenHtmlFile,
@@ -8598,6 +8603,7 @@ export const SessionChatInterface = memo(
     );
     const toolbarActions = toolbar?.actions;
     const headerSharing = toolbarActions ? toolbarActions.sharing : sharing;
+    const isReadOnlyHeaderSession = headerSharing?.access === 'read';
     const headerShareWithTeam = toolbarActions ? toolbarActions.onShareWithTeam : onShareWithTeam;
     const headerShareAsImage = toolbarActions ? toolbarActions.onShareAsImage : onShareAsImage;
     const headerCopyConversation = toolbarActions
@@ -8613,18 +8619,19 @@ export const SessionChatInterface = memo(
         : hideMessageArea
           ? onForkAsTextExternal
           : handleForkAsText;
-    const headerRenameAction = privateChat
-      ? undefined
-      : toolbarActions
-        ? toolbarActions.onRequestRename
-        : headerVariant === 'toolbar'
-          ? onRequestRename
-          : () => {
-              setRenameDialogTarget({
-                sessionId: session.id,
-                initialTitle: session.title ?? '',
-              });
-            };
+    const headerRenameAction =
+      privateChat || isReadOnlyHeaderSession
+        ? undefined
+        : toolbarActions
+          ? toolbarActions.onRequestRename
+          : headerVariant === 'toolbar'
+            ? onRequestRename
+            : () => {
+                setRenameDialogTarget({
+                  sessionId: session.id,
+                  initialTitle: session.title ?? '',
+                });
+              };
     const headerArchiveAction = toolbarActions ? toolbarActions.onArchiveSession : onArchiveSession;
     const headerRestoreAction = toolbarActions ? toolbarActions.onRestoreSession : onRestoreSession;
     const headerDeleteAction = toolbarActions ? toolbarActions.onDeleteSession : onDeleteSession;
@@ -9130,8 +9137,9 @@ export const SessionChatInterface = memo(
           publicShareWorkspaceId ? () => setPublicShareSessionId(session.id) : undefined
         }
         session={session}
+        readOnly={isReadOnlyHeaderSession}
         continuationTweaks={
-          continuation.value ? (
+          !isReadOnlyHeaderSession && continuation.value ? (
             <SessionContinuationTweaks
               provider={gitHostProvider}
               value={continuation.value}
@@ -9350,6 +9358,9 @@ export const SessionChatInterface = memo(
               </SessionConversationPage>,
               toolbar.container
             )}
+          {!toolbar?.container && headerMenuContainer
+            ? createPortal(headerMenuNode, headerMenuContainer)
+            : null}
           {isVisible &&
             !preparingWindow &&
             onOpenBrowser &&
