@@ -603,14 +603,14 @@ impl StreamsRemoteMachineRpc {
                         }
                         (hex::encode(c.peer), result)
                     } else {
-                        if reply.get("id").unwrap_or(&serde_json::Value::Null) != &call.id {
+                        if reply.get("id").unwrap_or(&serde_json::Value::Null) != call.id {
                             continue;
                         }
                         if reply.get("machineId").unwrap_or(&serde_json::Value::Null) != &call.mid.0
                             || reply.get("rpcVersion").unwrap_or(&serde_json::Value::Null) != "1"
                             || reply.get("jsonrpc").unwrap_or(&serde_json::Value::Null) != "2.0"
                             || reply.get("method").unwrap_or(&serde_json::Value::Null)
-                                != &call.method
+                                != call.method
                             || reply.get("error").is_some() == reply.get("result").is_some()
                         {
                             return Err(invalid());
@@ -751,10 +751,10 @@ impl RemoteMachineRpcPort for StreamsRemoteMachineRpc {
         // the assistant turn targetTurnId. Normalize only these known fields.
         if method == "session/cancel" {
             let cancel = params.as_object_mut().and_then(|p| p.remove("requestId"));
-            if let Some(id) = cancel.filter(|v| v.is_string()) {
-                if let Some(obj) = params.as_object_mut() {
-                    obj.insert("cancelId".to_owned(), id);
-                }
+            if let Some(id) = cancel.filter(|v| v.is_string())
+                && let Some(obj) = params.as_object_mut()
+            {
+                obj.insert("cancelId".to_owned(), id);
             }
         }
         if method == "session/steer" && params.get("expectedTurnId").is_none() {
@@ -923,7 +923,7 @@ impl<'a> OwnerCipher<'a> {
             || v.get("algorithm").unwrap_or(&serde_json::Value::Null) != "AES-256-GCM"
             || v.get("keyVersion").unwrap_or(&serde_json::Value::Null) != 1
             || v.get("keyId").unwrap_or(&serde_json::Value::Null) != &self.key_id
-            || v.get("ownerSessionId").unwrap_or(&serde_json::Value::Null) != &self.owner
+            || v.get("ownerSessionId").unwrap_or(&serde_json::Value::Null) != self.owner
         {
             return Err(rejected());
         }

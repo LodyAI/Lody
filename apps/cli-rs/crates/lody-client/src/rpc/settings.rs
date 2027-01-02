@@ -467,10 +467,9 @@ fn encode_worktree_config(config: &Value) -> Value {
         .get("timeoutMs")
         .and_then(serde_json::Value::as_f64)
         .filter(|ms| *ms > 0.0)
+        && let Some(obj) = payload.as_object_mut()
     {
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert("timeoutMs".to_owned(), json!(ms.trunc() as i64));
-        }
+        obj.insert("timeoutMs".to_owned(), json!(ms.trunc() as i64));
     }
     payload
 }
@@ -1352,10 +1351,10 @@ fn build_history_provider_state(
         "cliType": cli_type,
         "agentType": agent_type,
     });
-    if let Some(cfg_id) = agent_config_id {
-        if let Some(obj) = provider_ref.as_object_mut() {
-            obj.insert("agentConfigId".to_owned(), json!(cfg_id));
-        }
+    if let Some(cfg_id) = agent_config_id
+        && let Some(obj) = provider_ref.as_object_mut()
+    {
+        obj.insert("agentConfigId".to_owned(), json!(cfg_id));
     }
 
     let provider_key = raw_catalog
@@ -1830,7 +1829,7 @@ pub(super) async fn save_schedule(
         && let Some(prior) = previous
             .timeline
             .iter()
-            .find(|e| e.get("id").unwrap_or(&serde_json::Value::Null) == &args.activity_id)
+            .find(|e| e.get("id").unwrap_or(&serde_json::Value::Null) == args.activity_id)
     {
         let d = &previous.definition;
         let stored = json!({ "title": d.get("title").unwrap_or(&serde_json::Value::Null), "machineId": d.get("machineId").unwrap_or(&serde_json::Value::Null),
@@ -1838,7 +1837,7 @@ pub(super) async fn save_schedule(
             "destination": d.get("destination").unwrap_or(&serde_json::Value::Null), "prompt": previous.prompt });
         let mut asked = incoming.clone();
         crate::util::json_set(&mut asked, "prompt", json!(prompt))?;
-        if prior.get("actorId").unwrap_or(&serde_json::Value::Null) != &args.actor
+        if prior.get("actorId").unwrap_or(&serde_json::Value::Null) != args.actor
             || d.get("ownerId").unwrap_or(&serde_json::Value::Null) != args.actor
             || prior.get("kind").unwrap_or(&serde_json::Value::Null)
                 != if args.create { "created" } else { "edited" }

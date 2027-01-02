@@ -1851,32 +1851,31 @@ fn provider_review(view: &Value) -> Value {
                 .unwrap_or(&Value::Null),
         )
         .is_empty()
+        && let Some(obj) = review.as_object_mut()
     {
-        if let Some(obj) = review.as_object_mut() {
-            obj.insert(
-                "endpoint".to_owned(),
-                view.get("codexAuth")
-                    .and_then(|v| v.get("baseUrl"))
-                    .cloned()
-                    .unwrap_or(Value::Null),
-            );
-        }
+        obj.insert(
+            "endpoint".to_owned(),
+            view.get("codexAuth")
+                .and_then(|v| v.get("baseUrl"))
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
     }
-    if !text_of(json_get(view, "magpieGatewayUrl")).is_empty() {
-        if let Some(obj) = review.as_object_mut() {
-            obj.insert(
-                "gateway".to_owned(),
-                view.get("magpieGatewayUrl").cloned().unwrap_or(Value::Null),
-            );
-        }
+    if !text_of(json_get(view, "magpieGatewayUrl")).is_empty()
+        && let Some(obj) = review.as_object_mut()
+    {
+        obj.insert(
+            "gateway".to_owned(),
+            view.get("magpieGatewayUrl").cloned().unwrap_or(Value::Null),
+        );
     }
-    if !text_of(json_get(view, "prompt")).is_empty() {
-        if let Some(obj) = review.as_object_mut() {
-            obj.insert(
-                "prompt".to_owned(),
-                view.get("prompt").cloned().unwrap_or(Value::Null),
-            );
-        }
+    if !text_of(json_get(view, "prompt")).is_empty()
+        && let Some(obj) = review.as_object_mut()
+    {
+        obj.insert(
+            "prompt".to_owned(),
+            view.get("prompt").cloned().unwrap_or(Value::Null),
+        );
     }
     review
 }
@@ -2524,14 +2523,13 @@ fn provider_capabilities(raw: &Value, config: &Value) -> Value {
                     }
                 }).collect::<Vec<_>>(),
             });
-            if o.get("currentValue").is_some_and(Value::is_string) || o.get("currentValue").is_some_and(Value::is_boolean) {
-                if let Some(obj) = option.as_object_mut() {
+            if (o.get("currentValue").is_some_and(Value::is_string) || o.get("currentValue").is_some_and(Value::is_boolean))
+                && let Some(obj) = option.as_object_mut() {
         obj.insert(
             "value".to_owned(),
             o.get("currentValue").cloned().unwrap_or(Value::Null),
         );
     }
-            }
             option
         })
         .collect();

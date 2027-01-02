@@ -57,10 +57,10 @@ fn delivery_view(delivery: &PersistedKeyDelivery) -> Value {
             (false, None) => "pending",
         },
     });
-    if let Some(code) = &delivery.code {
-        if let Some(obj) = view.as_object_mut() {
-            obj.insert("code".to_owned(), json!(code));
-        }
+    if let Some(code) = &delivery.code
+        && let Some(obj) = view.as_object_mut()
+    {
+        obj.insert("code".to_owned(), json!(code));
     }
     view
 }

@@ -68,15 +68,15 @@ pub(super) fn build_steer_user_row(input: SteerUserRowInput<'_>) -> Value {
         "fileDiff": [],
         "finished": true,
     });
-    if let Some(intent) = input.e2ee_intent.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(obj) = row.as_object_mut() {
-            obj.insert("e2eeIntent".to_owned(), json!(intent));
-        }
+    if let Some(intent) = input.e2ee_intent.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(obj) = row.as_object_mut()
+    {
+        obj.insert("e2eeIntent".to_owned(), json!(intent));
     }
-    if let Some(derived) = input.derived_from.filter(|v| v.is_object()) {
-        if let Some(obj) = row.as_object_mut() {
-            obj.insert("derivedFrom".to_owned(), derived.clone());
-        }
+    if let Some(derived) = input.derived_from.filter(|v| v.is_object())
+        && let Some(obj) = row.as_object_mut()
+    {
+        obj.insert("derivedFrom".to_owned(), derived.clone());
     }
     row
 }

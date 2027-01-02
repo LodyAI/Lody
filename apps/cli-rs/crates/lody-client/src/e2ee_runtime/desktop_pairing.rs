@@ -1648,10 +1648,10 @@ impl LoroE2eeRuntimeEngine {
             .map(|id| {
                 let outcome = outcomes.get(id).copied().unwrap_or("not-admitted");
                 let mut row = json!({ "workspaceId": id, "outcome": outcome });
-                if let Some(code) = error_codes.get(id).copied() {
-                    if let Some(obj) = row.as_object_mut() {
-                        obj.insert("errorCode".to_owned(), json!(code));
-                    }
+                if let Some(code) = error_codes.get(id).copied()
+                    && let Some(obj) = row.as_object_mut()
+                {
+                    obj.insert("errorCode".to_owned(), json!(code));
                 }
                 row
             })

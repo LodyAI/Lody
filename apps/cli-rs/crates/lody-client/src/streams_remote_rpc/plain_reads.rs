@@ -565,9 +565,7 @@ impl ReadTarget {
                 .get("hostInstance")
                 .unwrap_or(&serde_json::Value::Null)
                 != &self.snapshot.host_instance
-            || params
-                .get("capabilityGeneration")
-                .unwrap_or(&Value::Null)
+            || params.get("capabilityGeneration").unwrap_or(&Value::Null)
                 != self.snapshot.capability_generation
         {
             return Err(rejected());

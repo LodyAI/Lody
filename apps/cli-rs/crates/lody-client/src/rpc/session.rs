@@ -306,7 +306,13 @@ pub(super) async fn handle_fork_session(
         )
         .await
     {
-        worktree_status = if probe.get("success").unwrap_or(&serde_json::Value::Null) == true && probe.get("state").and_then(|v| v.get("git")).unwrap_or(&serde_json::Value::Null) == true && probe.get("localProjectId").unwrap_or(&serde_json::Value::Null) == &pid && probe.get("machineId").unwrap_or(&serde_json::Value::Null) == &mid && probe.get("workspaceId").unwrap_or(&serde_json::Value::Null) == &ws.0 {
+        let field = |name| probe.get(name).unwrap_or(&serde_json::Value::Null);
+        worktree_status = if field("success") == true
+            && field("state").get("git").is_some_and(|git| git == true)
+            && field("localProjectId") == pid
+            && field("machineId") == mid
+            && field("workspaceId") == &ws.0
+        {
             ForkWorktreeStatus::Available
         } else {
             ForkWorktreeStatus::Unavailable

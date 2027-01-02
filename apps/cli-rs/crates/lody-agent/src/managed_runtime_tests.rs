@@ -507,9 +507,7 @@ fn managed_runtime_update_tracks_available_in_flight_failed_and_preserves_instal
         }),
         Condvar::new(),
     ));
-    reg.entries
-        .lock()
-        .insert(key.clone(), slot);
+    reg.entries.lock().insert(key.clone(), slot);
     let in_flight = query_acp_binary_status_with_host(&reg, &install_root, "claude", host);
     assert_eq!(in_flight.status, "installed");
     assert_eq!(in_flight.version.as_deref(), Some(old_version));

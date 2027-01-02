@@ -1008,10 +1008,8 @@ async fn scan_all_meta_sessions_and_machines(
             Some(true) => true,
             None => has_m,
         };
-        if present {
-            if let Some(machine_id) = doc_id.strip_prefix(MACHINE_DOC_PREFIX) {
-                machines_in_meta.insert(machine_id.to_owned());
-            }
+        if present && let Some(machine_id) = doc_id.strip_prefix(MACHINE_DOC_PREFIX) {
+            machines_in_meta.insert(machine_id.to_owned());
         }
     }
 

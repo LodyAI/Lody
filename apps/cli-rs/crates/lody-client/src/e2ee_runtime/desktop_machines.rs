@@ -131,10 +131,10 @@ impl SharedMachine {
             "needsResign": self.opened.as_ref().is_some_and(|opened| opened.signer_revoked),
             "removed": self.removed,
         });
-        if !(self.owned || shared_with_team && self.can_use_shared) {
-            if let Some(obj) = view.as_object_mut() {
-                obj.insert("deniedReason".to_owned(), json!("e2ee_machine_not_shared"));
-            }
+        if !(self.owned || shared_with_team && self.can_use_shared)
+            && let Some(obj) = view.as_object_mut()
+        {
+            obj.insert("deniedReason".to_owned(), json!("e2ee_machine_not_shared"));
         }
         view
     }

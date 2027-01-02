@@ -2832,39 +2832,6 @@ fn load_verified_handle_range(
     offset: u64,
     length: usize,
 ) -> PortResult<HandleLoadOutcome> {
-    if let DiffHandleSource::Disk {
-        rel_path,
-        disk_version,
-    } = &handle.source
-    {
-        // True bounded disk range read with before/after stat-signature verification.
-        return match ctx.files.read_v3_disk_range_verified(
-            &ctx.resolved.root,
-            rel_path,
-            disk_version,
-            offset,
-            length,
-        ) {
-            Ok(CodeCollabV3VerifiedFileRead::Bytes { bytes, .. }) if bytes.len() == length => {
-                Ok(HandleLoadOutcome::Ok(bytes))
-            }
-            Ok(
-                CodeCollabV3VerifiedFileRead::Bytes { .. }
-                | CodeCollabV3VerifiedFileRead::Stale
-                | CodeCollabV3VerifiedFileRead::Missing
-                | CodeCollabV3VerifiedFileRead::Unsupported
-                | CodeCollabV3VerifiedFileRead::TooLarge,
-            ) => Ok(HandleLoadOutcome::ItemError(
-                CodeCollabV3ErrorCode::Stale,
-                false,
-            )),
-            Err(_) => Ok(HandleLoadOutcome::ItemError(
-                CodeCollabV3ErrorCode::Unavailable,
-                true,
-            )),
-        };
-    }
-
     let key = ReconstructKey {
         principal_key: ctx.resolved.principal_key.clone(),
         workspace_id: ctx.resolved.workspace_id.0.clone(),
@@ -2878,9 +2845,36 @@ fn load_verified_handle_range(
     };
 
     let bytes = match &handle.source {
-        DiffHandleSource::Disk { .. } => {
-            lody_telemetry::tracing::error!("disk diff handle reached blob reconstruction path");
-            return Ok(HandleLoadOutcome::ItemError(CodeCollabV3ErrorCode::Unavailable, false));
+        DiffHandleSource::Disk {
+            rel_path,
+            disk_version,
+        } => {
+            // True bounded disk range read with before/after stat-signature verification.
+            return match ctx.files.read_v3_disk_range_verified(
+                &ctx.resolved.root,
+                rel_path,
+                disk_version,
+                offset,
+                length,
+            ) {
+                Ok(CodeCollabV3VerifiedFileRead::Bytes { bytes, .. }) if bytes.len() == length => {
+                    Ok(HandleLoadOutcome::Ok(bytes))
+                }
+                Ok(
+                    CodeCollabV3VerifiedFileRead::Bytes { .. }
+                    | CodeCollabV3VerifiedFileRead::Stale
+                    | CodeCollabV3VerifiedFileRead::Missing
+                    | CodeCollabV3VerifiedFileRead::Unsupported
+                    | CodeCollabV3VerifiedFileRead::TooLarge,
+                ) => Ok(HandleLoadOutcome::ItemError(
+                    CodeCollabV3ErrorCode::Stale,
+                    false,
+                )),
+                Err(_) => Ok(HandleLoadOutcome::ItemError(
+                    CodeCollabV3ErrorCode::Unavailable,
+                    true,
+                )),
+            };
         }
         DiffHandleSource::PatchBytes(arc) => Arc::clone(arc),
         DiffHandleSource::GitBlob { oid } => {

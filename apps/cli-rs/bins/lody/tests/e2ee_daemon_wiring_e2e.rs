@@ -1,5 +1,8 @@
-#![expect(clippy::disallowed_methods, reason = "test helper task")]
 #![cfg(all(feature = "connected", feature = "dev-custody"))]
+#![cfg_attr(
+    all(feature = "connected", feature = "dev-custody"),
+    expect(clippy::disallowed_methods, reason = "test helper task")
+)]
 #![forbid(unsafe_code)]
 
 use axum::body::Bytes;

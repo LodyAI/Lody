@@ -233,11 +233,9 @@ struct ProjectedSnapshot {
 pub(super) fn format_safety_number_from_bytes(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut parts = Vec::with_capacity(6);
-    for pair in digest.chunks_exact(2).take(6) {
-        if let [hi, lo] = *pair {
-            let val = ((u32::from(hi) << 8) | u32::from(lo)) % 100_000;
-            parts.push(format!("{val:05}"));
-        }
+    for pair in digest.as_chunks::<2>().0.iter().take(6) {
+        let val = u16::from_be_bytes(*pair);
+        parts.push(format!("{val:05}"));
     }
     parts.join(" ")
 }

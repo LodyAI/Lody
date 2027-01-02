@@ -87,10 +87,7 @@ pub(super) fn encode_account_id_bytes(
         return None;
     }
     let mut output = [0u8; 32];
-    let Some(len_slot) = output.first_mut() else {
-        return None;
-    };
-    *len_slot = u8::try_from(raw.len()).ok()?;
+    *output.first_mut()? = u8::try_from(raw.len()).ok()?;
     for (index, character) in raw.iter().enumerate() {
         let digit = ACCOUNT_ID_ALPHABET
             .iter()

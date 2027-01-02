@@ -1,5 +1,8 @@
-#![expect(clippy::disallowed_methods, reason = "test helper task")]
 #![cfg(feature = "connected")]
+#![cfg_attr(
+    feature = "connected",
+    expect(clippy::disallowed_methods, reason = "test helper task")
+)]
 
 use axum::extract::{Path as AxumPath, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
