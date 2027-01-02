@@ -596,18 +596,16 @@ async fn registration_server_error_prevents_online_keeps_sibling_healthy_and_rec
     );
 
     // Spawn bootstrap for both workspaces concurrently via the real coordinator path.
-    assert!(coord.reserve_workspace_bootstrap("ws_healthy"));
+    let g_healthy = coord
+        .reserve_workspace_bootstrap("ws_healthy")
+        .expect("reserve ws_healthy");
     let c1 = Arc::clone(&coord);
-    tokio::spawn(async move {
-        c1.bootstrap_workspace_reserved("ws_healthy".to_string())
-            .await
-    });
-    assert!(coord.reserve_workspace_bootstrap("ws_failing"));
+    tokio::spawn(async move { c1.bootstrap_workspace_reserved(g_healthy).await });
+    let g_failing = coord
+        .reserve_workspace_bootstrap("ws_failing")
+        .expect("reserve ws_failing");
     let c2 = Arc::clone(&coord);
-    tokio::spawn(async move {
-        c2.bootstrap_workspace_reserved("ws_failing".to_string())
-            .await
-    });
+    tokio::spawn(async move { c2.bootstrap_workspace_reserved(g_failing).await });
 
     // Wait for ws_healthy to come online AND ws_failing to record at least 1 NotRegistered attempt.
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -2574,4 +2572,42 @@ async fn queue_probe_backoff_leaves_capacity_for_other_sessions() {
     assert_eq!(link.queue_pulls.available_permits(), 4);
     link.shutdown();
     link.wait_closed().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn item54_bootstrap_inflight_reservation_releases_on_abort_or_drop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (coord, _handle) = make_coordinator(
+        "https://127.0.0.1:1",
+        tmp.path(),
+        "synthetic",
+        &["ws_abort"],
+        Arc::default(),
+    );
+
+    let guard = coord
+        .reserve_workspace_bootstrap("ws_abort")
+        .expect("initial reservation must succeed");
+    assert!(
+        coord.reserve_workspace_bootstrap("ws_abort").is_none(),
+        "duplicate reservation while in flight must be rejected"
+    );
+
+    let c = Arc::clone(&coord);
+    let task = tokio::spawn(async move {
+        c.bootstrap_workspace_reserved(guard).await;
+    });
+    tokio::task::yield_now().await;
+    task.abort();
+    drop(task.await);
+
+    let guard2 = coord
+        .reserve_workspace_bootstrap("ws_abort")
+        .expect("aborting bootstrap_workspace_reserved must release bootstrap_inflight on Drop");
+    drop(guard2);
+    assert!(
+        coord.reserve_workspace_bootstrap("ws_abort").is_some(),
+        "dropping guard directly must release bootstrap_inflight"
+    );
+    coord.root_cancel.cancel();
 }

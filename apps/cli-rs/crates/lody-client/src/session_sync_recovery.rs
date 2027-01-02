@@ -18,10 +18,10 @@ use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
 use loro_repo_client::loro_repo_types::{
     RemoteHealthState, RemoteStatus, RepoError, RoomKey, RoomKind, RoostQuery, WritePrecondition,
 };
-use loro_repo_client::{ClientError, Namespace, ReadMode};
+use loro_repo_client::{ClientError, ConnectionState, Namespace, Observation, ReadMode};
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::catalog_sync::WorkspaceCatalogCoordinator;
@@ -73,7 +73,6 @@ pub(crate) struct EmissionEdgeSignature {
 }
 
 const REMOTE_STATUS_RESUBSCRIBE_BASE_MS: u64 = 250;
-const REMOTE_STATUS_RESUBSCRIBE_MAX_MS: u64 = 4_000;
 const SESSION_RECOVERY_BACKOFF_BASE_MS: u64 = 250;
 const SESSION_RECOVERY_BACKOFF_MAX_MS: u64 = 4_000;
 const SUPP_DRAIN_PUSH_TIMEOUT_MS: u64 = 2_500;
@@ -1099,10 +1098,106 @@ pub(crate) fn session_recovery_backoff(step: u32) -> Duration {
     Duration::from_millis(ms)
 }
 
+pub(crate) const OBS_RETRY_BASE_MS: u64 = 100;
+pub(crate) const OBS_RETRY_MAX_MS: u64 = 5_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ObsReadyOutcome {
+    Ready,
+    Retry,
+    Stop,
+}
+
+pub(crate) fn is_conn_closed(conn_rx: Option<&watch::Receiver<ConnectionState>>) -> bool {
+    conn_rx.is_some_and(|rx| *rx.borrow() == ConnectionState::Closed)
+}
+
+/// Waits for an [`Observation`] to settle its initial readiness, stopping immediately on
+/// cancellation or `ConnectionState::Closed` / `ClientError::Closed` and requesting retry on
+/// recoverable storage/protocol/engine errors.
+pub(crate) async fn wait_obs_ready<T>(
+    obs: &Observation<T>,
+    cancel: &CancellationToken,
+    mut conn_rx: Option<&mut watch::Receiver<ConnectionState>>,
+) -> ObsReadyOutcome {
+    if cancel.is_cancelled() || is_conn_closed(conn_rx.as_deref()) {
+        return ObsReadyOutcome::Stop;
+    }
+    let ready_res = match conn_rx.as_mut() {
+        Some(rx) => {
+            let mut rx_ref = rx.clone();
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return ObsReadyOutcome::Stop,
+                res = rx_ref.wait_for(|state| *state == ConnectionState::Closed) => {
+                    drop(res);
+                    return ObsReadyOutcome::Stop;
+                }
+                res = obs.ready() => res,
+            }
+        }
+        None => {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return ObsReadyOutcome::Stop,
+                res = obs.ready() => res,
+            }
+        }
+    };
+    match ready_res {
+        Ok(()) => ObsReadyOutcome::Ready,
+        Err(ClientError::Closed) => ObsReadyOutcome::Stop,
+        Err(err) => {
+            lody_telemetry::tracing::debug!(
+                error = %err,
+                "observation failed to establish; scheduling capped backoff retry"
+            );
+            ObsReadyOutcome::Retry
+        }
+    }
+}
+
+/// Sleeps for capped exponential backoff before resubscribing an [`Observation`].
+/// Returns `false` if cancelled or if the underlying [`loro_repo_client::RepoClient`] closed.
+pub(crate) async fn wait_obs_retry_backoff(
+    cancel: &CancellationToken,
+    mut conn_rx: Option<&mut watch::Receiver<ConnectionState>>,
+    backoff_ms: &mut u64,
+) -> bool {
+    if cancel.is_cancelled() || is_conn_closed(conn_rx.as_deref()) {
+        return false;
+    }
+    let delay = Duration::from_millis(*backoff_ms);
+    *backoff_ms = backoff_ms.saturating_mul(2).min(OBS_RETRY_MAX_MS);
+    match conn_rx.as_mut() {
+        Some(rx) => {
+            let mut rx_ref = rx.clone();
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => false,
+                res = rx_ref.wait_for(|state| *state == ConnectionState::Closed) => {
+                    drop(res);
+                    false
+                }
+                () = tokio::time::sleep(delay) => {
+                    !cancel.is_cancelled() && !is_conn_closed(Some(*rx))
+                }
+            }
+        }
+        None => {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => false,
+                () = tokio::time::sleep(delay) => !cancel.is_cancelled(),
+            }
+        }
+    }
+}
+
 /// Race-free, spin-free remote-status observer loop (`REQ-SYNC-02`).
 ///
 /// - Resubscribes with bounded exponential backoff on stream error or termination, exiting
-///   immediately when `cancel` is triggered.
+///   immediately when `cancel` is triggered or the client closes.
 /// - Resets `workspace_armed = false` on ANY `!ws_degraded` transition (including sibling
 ///   `ProtectionBlocked` with non-empty `blocked_rooms`), eliminating busy-loop recovery storms.
 /// - Increments `remote_recovery_epoch` on workspace `Degraded -> Healthy` transitions so
@@ -1117,12 +1212,14 @@ pub(crate) async fn run_remote_status_observer(
     let mut resubscribe_backoff_ms = REMOTE_STATUS_RESUBSCRIBE_BASE_MS;
     let mut workspace_armed = false;
     let mut armed_sessions: HashSet<SessionId> = HashSet::new();
+    let mut conn_rx = coord.subscribe_connection_state();
 
     loop {
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() || is_conn_closed(conn_rx.as_ref()) {
             return;
         }
         let obs_res = tokio::select! {
+            biased;
             () = cancel.cancelled() => return,
             res = ns.subscribe_remote_status(None) => res,
         };
@@ -1131,20 +1228,20 @@ pub(crate) async fn run_remote_status_observer(
                 resubscribe_backoff_ms = REMOTE_STATUS_RESUBSCRIBE_BASE_MS;
                 obs
             }
+            Err(ClientError::Closed) => return,
             Err(_) => {
-                tokio::select! {
-                    () = cancel.cancelled() => return,
-                    () = tokio::time::sleep(Duration::from_millis(resubscribe_backoff_ms)) => {}
+                if !wait_obs_retry_backoff(&cancel, conn_rx.as_mut(), &mut resubscribe_backoff_ms)
+                    .await
+                {
+                    return;
                 }
-                resubscribe_backoff_ms = resubscribe_backoff_ms
-                    .saturating_mul(2)
-                    .min(REMOTE_STATUS_RESUBSCRIBE_MAX_MS);
                 continue;
             }
         };
 
         loop {
             let next_statuses = tokio::select! {
+                biased;
                 () = cancel.cancelled() => return,
                 item = obs.next() => item,
             };
@@ -1177,13 +1274,9 @@ pub(crate) async fn run_remote_status_observer(
         }
 
         // Stream ended cleanly or unexpectedly: wait with bounded backoff before resubscribing.
-        tokio::select! {
-            () = cancel.cancelled() => return,
-            () = tokio::time::sleep(Duration::from_millis(resubscribe_backoff_ms)) => {}
+        if !wait_obs_retry_backoff(&cancel, conn_rx.as_mut(), &mut resubscribe_backoff_ms).await {
+            return;
         }
-        resubscribe_backoff_ms = resubscribe_backoff_ms
-            .saturating_mul(2)
-            .min(REMOTE_STATUS_RESUBSCRIBE_MAX_MS);
     }
 }
 
@@ -1595,6 +1688,7 @@ pub(crate) struct SessionSyncHub {
     role_policies: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceRolePolicy>>>,
     default_role_policy: Arc<RwLock<WorkspaceRolePolicy>>,
     runtime_gen: Arc<Mutex<u64>>,
+    conn_state: Option<watch::Receiver<ConnectionState>>,
     workspaces: Mutex<BTreeMap<WorkspaceId, Arc<WorkspaceSessionCoordinator>>>,
 }
 
@@ -1613,8 +1707,17 @@ impl SessionSyncHub {
             role_policies,
             default_role_policy,
             runtime_gen: Arc::new(Mutex::new(1)),
+            conn_state: None,
             workspaces: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    pub(crate) fn with_connection_state(
+        mut self,
+        conn_state: watch::Receiver<ConnectionState>,
+    ) -> Self {
+        self.conn_state = Some(conn_state);
+        self
     }
 
     pub(crate) fn set_generation(&self, generation: u64) {
@@ -1650,6 +1753,9 @@ impl SessionSyncHub {
             catalog_coord,
             remote_configured,
         );
+        if let Some(ref conn_state) = self.conn_state {
+            coord.set_connection_state(conn_state.clone());
+        }
         if let Some(cat) = cat_for_bind {
             cat.set_session_coordinator(Arc::downgrade(&coord));
         }

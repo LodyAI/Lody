@@ -311,13 +311,16 @@ impl LodyClientRuntime {
             Arc::clone(&clock),
             Arc::clone(&event_bus),
         ));
-        let session_sync = Arc::new(SessionSyncHub::new(
-            Arc::clone(&clock),
-            Arc::clone(&event_bus),
-            Arc::clone(&e2ee_engine),
-            Arc::clone(&role_policies),
-            Arc::clone(&default_role_policy),
-        ));
+        let session_sync = Arc::new(
+            SessionSyncHub::new(
+                Arc::clone(&clock),
+                Arc::clone(&event_bus),
+                Arc::clone(&e2ee_engine),
+                Arc::clone(&role_policies),
+                Arc::clone(&default_role_policy),
+            )
+            .with_connection_state(repo_client.connection_state()),
+        );
         let plain_reads = Arc::new(Mutex::new(None));
         let plaintext_rpc_tokens = Arc::new(Mutex::new(BTreeMap::new()));
         let plaintext_rpc_token_gen = Arc::new(AtomicU64::new(0));

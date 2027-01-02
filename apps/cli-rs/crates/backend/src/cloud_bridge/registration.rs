@@ -891,12 +891,12 @@ impl CloudCoordinator {
                 self.spawn_machine_registration_retry(&workspace_id, link, true);
                 continue;
             }
-            if self.reserve_workspace_bootstrap(&workspace_id) {
+            if let Some(guard) = self.reserve_workspace_bootstrap(&workspace_id) {
                 let coord = std::sync::Arc::clone(self);
                 lody_task_scope::spawn_named(
                     "backend.bootstrap_workspace.registration",
                     async move {
-                        coord.bootstrap_workspace_reserved(workspace_id).await;
+                        coord.bootstrap_workspace_reserved(guard).await;
                     },
                 );
             }

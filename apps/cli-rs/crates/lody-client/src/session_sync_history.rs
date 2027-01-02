@@ -7,7 +7,7 @@ use lody_mobile_projection::session::{
     HISTORY_PAGE_TURNS, build_item_detail_from_row, detail_entry_index, page_start,
     resolve_loro_window_start,
 };
-use loro_repo_client::{DocHandle, DocPathDelta, Observation};
+use loro_repo_client::DocHandle;
 use serde_json::json;
 use std::collections::BTreeSet;
 
@@ -663,193 +663,233 @@ impl WorkspaceSessionCoordinator {
     pub(super) async fn observe_display(
         self: Arc<Self>,
         sid: SessionId,
-        handle: DocHandle,
-        mut events: Observation<Observed<TxId, DocPathDelta>>,
         cancel: CancellationToken,
     ) {
+        let mut backoff_ms = OBS_RETRY_BASE_MS;
+        let mut conn_rx = self.subscribe_connection_state();
         let mut last_tx = TxId::ZERO;
         let mut pending = Batch::default();
         let mut guard = None;
         let timer = |ms| Box::pin(tokio::time::sleep(Duration::from_millis(ms)));
         let mut deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
         let mut retry_baseline = false;
-        loop {
-            let event = tokio::select! {
-                biased;
-                () = cancel.cancelled() => break,
-                () = async { if let Some(delay) = &mut deadline { delay.await; } }, if deadline.is_some() => None,
-                next = events.next() => match next { Some(ev) => Some(ev), None => break },
-            };
-            let captured = {
-                let store = self.store.lock();
-                let Some(st) = store.sessions.get(&sid) else {
-                    break;
-                };
-                if store.workspace_e2ee_halt.is_some() || st.e2ee_halted || cancel.is_cancelled() {
-                    break;
-                }
-                let now = self.display_guard(st);
-                if pending.room.is_some() && guard.is_some_and(|saved| saved != now) {
-                    // A concurrent refresh, paging operation or local write won.
-                    if pending.room.is_some_and(|r| st.display.room >= Some(r)) {
-                        pending = Batch::default();
-                        deadline = None;
-                    } else {
-                        pending.rebuild = true;
-                    }
-                }
-                if pending.room.is_none() {
-                    pending.history_len = st.doc_value.as_ref().map_or(0, |d| rows(d).len());
-                }
-                guard = Some(now);
-                match event {
-                    Some(Observed::Snapshot(tx)) => {
-                        if tx <= last_tx && !retry_baseline {
-                            continue;
-                        }
-                        last_tx = tx;
-                        pending.rebuild = true;
-                    }
-                    Some(Observed::Invalidated) => {
-                        // The following subscription snapshot closes the gap.
-                        pending.rebuild = true;
-                        last_tx = TxId::ZERO;
-                    }
-                    Some(Observed::Delta(delta)) => {
-                        if delta.tx_id <= last_tx {
-                            continue;
-                        }
-                        last_tx = delta.tx_id;
-                        if st.display.room >= Some(delta.room_tx_id) {
-                            continue;
-                        }
-                        if retry_baseline && !pending.rebuild {
-                            // The read raced a later transaction. Retry the accumulated
-                            // targets against that delta, without a root read.
-                            deadline = None;
-                            retry_baseline = false;
-                        }
-                        pending.room = Some(delta.room_tx_id);
-                        if !pending.rebuild {
-                            pending.rebuild = match (
-                                st.display.room,
-                                st.doc_value.as_ref(),
-                                json_from_wire_value(WireValue(delta.changes)),
-                            ) {
-                                (Some(_), Some(doc), Ok(changes)) => pending
-                                    .record(&changes, doc, st.display.first_loaded)
-                                    .is_none(),
-                                // An undecodable notification has no safe incremental interpretation.
-                                _ => true,
-                            };
-                        }
-                        if !pending.rebuild && !pending.urgent {
-                            let ms = if store.current.as_ref() == Some(&sid) {
-                                STREAM_COALESCE_MS
-                            } else {
-                                BACKGROUND_COALESCE_MS
-                            };
-                            deadline.get_or_insert_with(|| timer(ms));
-                            continue;
-                        }
-                    }
-                    None => {
-                        if pending.room.is_none() && !pending.rebuild {
-                            continue;
-                        }
-                        pending.rebuild |= retry_baseline;
-                    }
-                }
-                now
-            };
-            deadline = None;
-            let read = tokio::select! {
-                () = cancel.cancelled() => break,
-                result = read_batch(&handle, &pending) => result,
-            };
-            enum ReadyRead {
-                Baseline(TxId, Value),
-                Patch(TxId, BTreeMap<Target, Value>),
+
+        'resubscribe: loop {
+            if cancel.is_cancelled()
+                || is_conn_closed(conn_rx.as_ref())
+                || !self.session_observer_active(&sid)
+            {
+                return;
             }
-            let result = match read {
-                Ok(ReadResult::Ahead) => {
-                    // Let queued notifications catch up. Never publish future list
-                    // indexes or spin on the same room version.
-                    deadline = Some(timer(BACKGROUND_COALESCE_MS));
-                    retry_baseline = true;
-                    continue;
-                }
-                Err(RoostReadError::ReceiveHalted) => {
-                    drop(self.handle_receive_halted(&sid, true).await);
-                    break;
-                }
-                Err(RoostReadError::Port(_)) | Ok(ReadResult::Missing) => {
+            let ns = self.namespace();
+            let handle = session_doc(&ns, &sid);
+            let mut events = handle.observe_paths();
+            match wait_obs_ready(&events, &cancel, conn_rx.as_mut()).await {
+                ObsReadyOutcome::Ready => {}
+                ObsReadyOutcome::Stop => return,
+                ObsReadyOutcome::Retry => {
                     pending.rebuild = true;
-                    if !retry_baseline {
+                    last_tx = TxId::ZERO;
+                    if !wait_obs_retry_backoff(&cancel, conn_rx.as_mut(), &mut backoff_ms).await {
+                        return;
+                    }
+                    continue 'resubscribe;
+                }
+            }
+            loop {
+                let event = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return,
+                    () = async { if let Some(delay) = &mut deadline { delay.await; } }, if deadline.is_some() => None,
+                    next = events.next() => match next {
+                        Some(ev) => {
+                            backoff_ms = OBS_RETRY_BASE_MS;
+                            Some(ev)
+                        }
+                        None => break,
+                    },
+                };
+                let captured = {
+                    let store = self.store.lock();
+                    let Some(st) = store.sessions.get(&sid) else {
+                        return;
+                    };
+                    if store.workspace_e2ee_halt.is_some()
+                        || st.e2ee_halted
+                        || cancel.is_cancelled()
+                    {
+                        return;
+                    }
+                    let now = self.display_guard(st);
+                    if pending.room.is_some() && guard.is_some_and(|saved| saved != now) {
+                        // A concurrent refresh, paging operation or local write won.
+                        if pending.room.is_some_and(|r| st.display.room >= Some(r)) {
+                            pending = Batch::default();
+                            deadline = None;
+                        } else {
+                            pending.rebuild = true;
+                        }
+                    }
+                    if pending.room.is_none() {
+                        pending.history_len = st.doc_value.as_ref().map_or(0, |d| rows(d).len());
+                    }
+                    guard = Some(now);
+                    match event {
+                        Some(Observed::Snapshot(tx)) => {
+                            if tx <= last_tx && !retry_baseline {
+                                continue;
+                            }
+                            last_tx = tx;
+                            pending.rebuild = true;
+                        }
+                        Some(Observed::Invalidated) => {
+                            // The following subscription snapshot closes the gap.
+                            pending.rebuild = true;
+                            last_tx = TxId::ZERO;
+                        }
+                        Some(Observed::Delta(delta)) => {
+                            if delta.tx_id <= last_tx {
+                                continue;
+                            }
+                            last_tx = delta.tx_id;
+                            if st.display.room >= Some(delta.room_tx_id) {
+                                continue;
+                            }
+                            if retry_baseline && !pending.rebuild {
+                                // The read raced a later transaction. Retry the accumulated
+                                // targets against that delta, without a root read.
+                                deadline = None;
+                                retry_baseline = false;
+                            }
+                            pending.room = Some(delta.room_tx_id);
+                            if !pending.rebuild {
+                                pending.rebuild = match (
+                                    st.display.room,
+                                    st.doc_value.as_ref(),
+                                    json_from_wire_value(WireValue(delta.changes)),
+                                ) {
+                                    (Some(_), Some(doc), Ok(changes)) => pending
+                                        .record(&changes, doc, st.display.first_loaded)
+                                        .is_none(),
+                                    // An undecodable notification has no safe incremental interpretation.
+                                    _ => true,
+                                };
+                            }
+                            if !pending.rebuild && !pending.urgent {
+                                let ms = if store.current.as_ref() == Some(&sid) {
+                                    STREAM_COALESCE_MS
+                                } else {
+                                    BACKGROUND_COALESCE_MS
+                                };
+                                deadline.get_or_insert_with(|| timer(ms));
+                                continue;
+                            }
+                        }
+                        None => {
+                            if pending.room.is_none() && !pending.rebuild {
+                                continue;
+                            }
+                            pending.rebuild |= retry_baseline;
+                        }
+                    }
+                    now
+                };
+                deadline = None;
+                let read = tokio::select! {
+                    () = cancel.cancelled() => return,
+                    result = read_batch(&handle, &pending) => result,
+                };
+                enum ReadyRead {
+                    Baseline(TxId, Value),
+                    Patch(TxId, BTreeMap<Target, Value>),
+                }
+                let result = match read {
+                    Ok(ReadResult::Ahead) => {
+                        // Let queued notifications catch up. Never publish future list
+                        // indexes or spin on the same room version.
                         deadline = Some(timer(BACKGROUND_COALESCE_MS));
+                        retry_baseline = true;
+                        continue;
                     }
-                    retry_baseline = true;
-                    continue;
-                }
-                Ok(ReadResult::Baseline(tx, doc)) => ReadyRead::Baseline(tx, doc),
-                Ok(ReadResult::Patch(tx, patch)) => ReadyRead::Patch(tx, patch),
-            };
-            let immediate = !pending.urgent && !pending.rebuild;
-            let silent = matches!(&result, ReadyRead::Patch(_, patch) if patch.is_empty());
-            let edge = {
-                let mut store = self.store.lock();
-                if store.workspace_e2ee_halt.is_some() || cancel.is_cancelled() {
-                    break;
-                }
-                let Some(st) = store.sessions.get_mut(&sid) else {
-                    break;
-                };
-                let current = self.display_guard(st);
-                if st.e2ee_halted
-                    || current.workspace != captured.workspace
-                    || current.halt != captured.halt
-                {
-                    break;
-                }
-                let room = match &result {
-                    ReadyRead::Baseline(tx, _) | ReadyRead::Patch(tx, _) => *tx,
-                };
-                if current != captured && st.display.room < Some(room) {
-                    pending.rebuild = true;
-                    deadline = Some(timer(0));
-                    continue;
-                }
-                guard = None;
-                pending = Batch::default();
-                retry_baseline = false;
-                if st.display.room >= Some(room) {
-                    continue;
-                }
-                match result {
-                    ReadyRead::Baseline(_, doc) => st.install_display(doc, Some(room)),
-                    ReadyRead::Patch(_, patch) => {
-                        let Some(doc) = st.doc_value.as_mut() else {
-                            continue;
-                        };
-                        apply_patch(
-                            doc,
-                            st.display.first_loaded,
-                            patch,
-                            st.display.indexed.then_some(&mut st.tracker),
-                        );
-                        st.display.room = Some(room);
-                        st.display.generation = st.display.generation.wrapping_add(1);
+                    Err(RoostReadError::ReceiveHalted) => {
+                        drop(self.handle_receive_halted(&sid, true).await);
+                        return;
                     }
+                    Err(RoostReadError::Port(_)) | Ok(ReadResult::Missing) => {
+                        pending.rebuild = true;
+                        if !retry_baseline {
+                            deadline = Some(timer(BACKGROUND_COALESCE_MS));
+                        }
+                        retry_baseline = true;
+                        continue;
+                    }
+                    Ok(ReadResult::Baseline(tx, doc)) => ReadyRead::Baseline(tx, doc),
+                    Ok(ReadResult::Patch(tx, patch)) => ReadyRead::Patch(tx, patch),
+                };
+                let immediate = !pending.urgent && !pending.rebuild;
+                let silent = matches!(&result, ReadyRead::Patch(_, patch) if patch.is_empty());
+                let edge = {
+                    let mut store = self.store.lock();
+                    if store.workspace_e2ee_halt.is_some() || cancel.is_cancelled() {
+                        return;
+                    }
+                    let Some(st) = store.sessions.get_mut(&sid) else {
+                        return;
+                    };
+                    let current = self.display_guard(st);
+                    if st.e2ee_halted
+                        || current.workspace != captured.workspace
+                        || current.halt != captured.halt
+                    {
+                        return;
+                    }
+                    let room = match &result {
+                        ReadyRead::Baseline(tx, _) | ReadyRead::Patch(tx, _) => *tx,
+                    };
+                    if current != captured && st.display.room < Some(room) {
+                        pending.rebuild = true;
+                        deadline = Some(timer(0));
+                        continue;
+                    }
+                    guard = None;
+                    pending = Batch::default();
+                    retry_baseline = false;
+                    if st.display.room >= Some(room) {
+                        continue;
+                    }
+                    match result {
+                        ReadyRead::Baseline(_, doc) => st.install_display(doc, Some(room)),
+                        ReadyRead::Patch(_, patch) => {
+                            let Some(doc) = st.doc_value.as_mut() else {
+                                continue;
+                            };
+                            apply_patch(
+                                doc,
+                                st.display.first_loaded,
+                                patch,
+                                st.display.indexed.then_some(&mut st.tracker),
+                            );
+                            st.display.room = Some(room);
+                            st.display.generation = st.display.generation.wrapping_add(1);
+                        }
+                    }
+                    st.is_working
+                        && !doc_or_roost_is_working_quick(
+                            st.doc_value.as_ref(),
+                            &st.roost_turns,
+                            &self.roost_projection_options_for_state(st),
+                        )
+                };
+                if !silent {
+                    self.schedule_session_emit(&sid, immediate || edge);
                 }
-                st.is_working
-                    && !doc_or_roost_is_working_quick(
-                        st.doc_value.as_ref(),
-                        &st.roost_turns,
-                        &self.roost_projection_options_for_state(st),
-                    )
-            };
-            if !silent {
-                self.schedule_session_emit(&sid, immediate || edge);
+            }
+            pending.rebuild = true;
+            last_tx = TxId::ZERO;
+            if !self.session_observer_active(&sid)
+                || !wait_obs_retry_backoff(&cancel, conn_rx.as_mut(), &mut backoff_ms).await
+            {
+                return;
             }
         }
     }

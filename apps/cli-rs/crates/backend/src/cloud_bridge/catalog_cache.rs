@@ -240,11 +240,11 @@ impl super::CloudCoordinator {
                 self.remove_workspace(&workspace_id);
             }
             if self.workspace_link_for(&workspace_id).is_none()
-                && self.reserve_workspace_bootstrap(&workspace_id)
+                && let Some(guard) = self.reserve_workspace_bootstrap(&workspace_id)
             {
                 let coord = Arc::clone(self);
                 lody_task_scope::spawn_named("backend.bootstrap_workspace.catalog", async move {
-                    coord.bootstrap_workspace_reserved(workspace_id).await;
+                    coord.bootstrap_workspace_reserved(guard).await;
                 });
             }
         }

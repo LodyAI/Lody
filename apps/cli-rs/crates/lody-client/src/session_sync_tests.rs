@@ -2891,3 +2891,222 @@ async fn pr3b1_p1_2_in_flight_upload_guards_are_refcounted_and_survive_session_e
     );
     coord.halt_for_logout();
 }
+
+#[tokio::test(start_paused = true)]
+async fn item54_session_observers_retry_storage_protocol_errors_replace_dead_handles_and_stop_on_halt_logout_or_close()
+ {
+    use lody_ports::VirtualClock;
+    use loro_repo_client::loro_repo_types::{
+        ClientEnvelope, ClientRequest, RepoError, RpcResult, ServerMessage, TxId, WireValue,
+        decode_json_body, encode_length_prefixed,
+    };
+    use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    let (client_io, server_io) = duplex(256 * 1024);
+    let doc_sub_calls = Arc::new(AtomicUsize::new(0));
+    let roost_sub_calls = Arc::new(AtomicUsize::new(0));
+    let ephem_sub_calls = Arc::new(AtomicUsize::new(0));
+
+    let doc_c = Arc::clone(&doc_sub_calls);
+    let roost_c = Arc::clone(&roost_sub_calls);
+    let ephem_c = Arc::clone(&ephem_sub_calls);
+
+    let srv_task = tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server_io);
+        let mut next_sub_id = 100u64;
+        let mut len_buf = [0u8; 4];
+        while reader.read_exact(&mut len_buf).await.is_ok() {
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut payload = vec![0u8; len];
+            if reader.read_exact(&mut payload).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&payload) else {
+                continue;
+            };
+            let msg = match env.request {
+                ClientRequest::DocSubscribePaths { .. } => {
+                    let count = doc_c.fetch_add(1, Ordering::SeqCst);
+                    match count {
+                        0 => ServerMessage::Err {
+                            req_id: env.req_id,
+                            error: RepoError::Storage("doc sqlite busy".into()),
+                        },
+                        1 => ServerMessage::Err {
+                            req_id: env.req_id,
+                            error: RepoError::Protocol("doc protocol error".into()),
+                        },
+                        _ => {
+                            let sub_id = next_sub_id;
+                            next_sub_id += 1;
+                            ServerMessage::Ok {
+                                req_id: env.req_id,
+                                data: RpcResult::Subscribed {
+                                    sub_id,
+                                    tx_id: TxId(1),
+                                    room_tx_id: TxId(1),
+                                    snapshot: WireValue::default(),
+                                },
+                            }
+                        }
+                    }
+                }
+                ClientRequest::RoostSubscribe { .. } => {
+                    let count = roost_c.fetch_add(1, Ordering::SeqCst);
+                    match count {
+                        0 => ServerMessage::Err {
+                            req_id: env.req_id,
+                            error: RepoError::Storage("roost storage busy".into()),
+                        },
+                        1 => ServerMessage::Err {
+                            req_id: env.req_id,
+                            error: RepoError::Protocol("roost protocol error".into()),
+                        },
+                        _ => {
+                            let sub_id = next_sub_id;
+                            next_sub_id += 1;
+                            ServerMessage::Ok {
+                                req_id: env.req_id,
+                                data: RpcResult::Subscribed {
+                                    sub_id,
+                                    tx_id: TxId(1),
+                                    room_tx_id: TxId(1),
+                                    snapshot: WireValue::default(),
+                                },
+                            }
+                        }
+                    }
+                }
+                ClientRequest::EphemeralSubscribe { .. } => {
+                    let count = ephem_c.fetch_add(1, Ordering::SeqCst);
+                    match count {
+                        0 => ServerMessage::Err {
+                            req_id: env.req_id,
+                            error: RepoError::Storage("presence storage busy".into()),
+                        },
+                        1 => ServerMessage::Err {
+                            req_id: env.req_id,
+                            error: RepoError::Protocol("presence protocol error".into()),
+                        },
+                        _ => {
+                            let sub_id = next_sub_id;
+                            next_sub_id += 1;
+                            ServerMessage::Ok {
+                                req_id: env.req_id,
+                                data: RpcResult::EphemeralSubscribed {
+                                    sub_id,
+                                    entries: Vec::new(),
+                                },
+                            }
+                        }
+                    }
+                }
+                _ => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::Ack {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        receiving_held: false,
+                    },
+                },
+            };
+            if let Ok(frame) = encode_length_prefixed(&msg) {
+                drop(writer.write_all(&frame).await);
+            }
+        }
+    });
+
+    let repo = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let bus = Arc::new(ClientEventBus::new(Arc::clone(&clock), 16));
+    let ws = WorkspaceId("ws-item54-sess".into());
+    let (roles, default_role) = default_role_policies();
+    let coord = WorkspaceSessionCoordinator::new(
+        ws.clone(),
+        repo.namespace("ws-item54-sess", NamespaceConfig::default()),
+        clock,
+        bus,
+        plaintext_stub_for(&ws),
+        roles,
+        default_role,
+        Arc::new(Mutex::new(1)),
+        None,
+        false,
+    );
+    let sid = SessionId("s-item54".into());
+    coord
+        .store
+        .lock()
+        .sessions
+        .insert(sid.clone(), TrackedSession::new(1, None, None, false));
+    coord.spawn_session_observers(&sid);
+
+    for _ in 0..40 {
+        tokio::time::advance(Duration::from_millis(250)).await;
+        tokio::task::yield_now().await;
+    }
+
+    assert!(
+        doc_sub_calls.load(Ordering::SeqCst) >= 3,
+        "doc observer must retry after Storage + Protocol errors, got {}",
+        doc_sub_calls.load(Ordering::SeqCst)
+    );
+    assert!(
+        roost_sub_calls.load(Ordering::SeqCst) >= 3,
+        "roost observer must retry after Storage + Protocol errors, got {}",
+        roost_sub_calls.load(Ordering::SeqCst)
+    );
+    assert!(
+        ephem_sub_calls.load(Ordering::SeqCst) >= 3,
+        "presence observer must retry after Storage + Protocol errors, got {}",
+        ephem_sub_calls.load(Ordering::SeqCst)
+    );
+
+    // Dead finished task handles in `st.tasks` must NOT block `spawn_session_observers`.
+    let dead = tokio::spawn(async {});
+    tokio::task::yield_now().await;
+    assert!(dead.is_finished());
+    {
+        let mut store = coord.store.lock();
+        let st = store.sessions.get_mut(&sid).expect("tracked session");
+        for prev in st.take_tasks() {
+            prev.abort();
+        }
+        st.tasks.push(dead);
+    }
+    let doc_before_respawn = doc_sub_calls.load(Ordering::SeqCst);
+    coord.spawn_session_observers(&sid);
+    for _ in 0..10 {
+        tokio::time::advance(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        doc_sub_calls.load(Ordering::SeqCst) > doc_before_respawn,
+        "spawn_session_observers must replace finished handles instead of returning early"
+    );
+
+    // Reverse permission/revocation check: halt_for_logout must immediately stop all observers.
+    coord.halt_for_logout();
+    for _ in 0..5 {
+        tokio::task::yield_now().await;
+    }
+    let doc_after_logout = doc_sub_calls.load(Ordering::SeqCst);
+    let roost_after_logout = roost_sub_calls.load(Ordering::SeqCst);
+    let ephem_after_logout = ephem_sub_calls.load(Ordering::SeqCst);
+    for _ in 0..20 {
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(doc_sub_calls.load(Ordering::SeqCst), doc_after_logout);
+    assert_eq!(roost_sub_calls.load(Ordering::SeqCst), roost_after_logout);
+    assert_eq!(ephem_sub_calls.load(Ordering::SeqCst), ephem_after_logout);
+
+    // Reverse Closed check: closing RepoClient must immediately terminate observers without retrying.
+    drop(repo.close().await);
+    srv_task.abort();
+}

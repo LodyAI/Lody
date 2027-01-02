@@ -248,10 +248,12 @@ impl CloudCoordinator {
                 workspace_id = %ws,
                 "resuming encrypted remote bridge after background ledger confirmation"
             );
-            if self.workspace_link_for(&ws).is_none() && self.reserve_workspace_bootstrap(&ws) {
+            if self.workspace_link_for(&ws).is_none()
+                && let Some(guard) = self.reserve_workspace_bootstrap(&ws)
+            {
                 let coord = Arc::clone(self);
                 lody_task_scope::spawn_named("backend.bootstrap_workspace.recovery", async move {
-                    coord.bootstrap_workspace_reserved(ws).await;
+                    coord.bootstrap_workspace_reserved(guard).await;
                 });
             }
         }

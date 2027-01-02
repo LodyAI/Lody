@@ -123,6 +123,17 @@ impl Drop for RoomSyncGenerationGuard {
     }
 }
 
+pub(super) struct BootstrapInflightGuard {
+    inflight: Arc<Mutex<BTreeSet<String>>>,
+    workspace_id: String,
+}
+
+impl Drop for BootstrapInflightGuard {
+    fn drop(&mut self) {
+        self.inflight.lock().remove(&self.workspace_id);
+    }
+}
+
 struct CloudCoordinator {
     ctx: RemoteSyncContext,
     session: CloudSessionRuntime,
@@ -142,7 +153,7 @@ struct CloudCoordinator {
     synced_remote_flocks: Mutex<BTreeSet<(String, String)>>,
     session_watchers: Mutex<BTreeMap<(String, String), Arc<SessionWatcherState>>>,
     retained_observers: Mutex<BTreeMap<String, BTreeSet<DataPlaneRoom>>>,
-    bootstrap_inflight: Mutex<BTreeSet<String>>,
+    bootstrap_inflight: Arc<Mutex<BTreeSet<String>>>,
     known_cloud_workspaces: Mutex<BTreeMap<String, String>>,
     e2ee_workspace_roles: Arc<RwLock<BTreeMap<String, String>>>,
     active_session_presence: Mutex<BTreeMap<(String, String), Value>>,
@@ -213,7 +224,7 @@ impl CloudCoordinator {
             synced_remote_flocks: Mutex::default(),
             session_watchers: Mutex::default(),
             retained_observers: Mutex::default(),
-            bootstrap_inflight: Mutex::default(),
+            bootstrap_inflight: Arc::default(),
             known_cloud_workspaces: Mutex::new(known_cloud_workspaces),
             e2ee_workspace_roles: Arc::default(),
             active_session_presence: Mutex::default(),
@@ -374,15 +385,31 @@ impl CloudCoordinator {
             )
     }
 
-    fn reserve_workspace_bootstrap(&self, workspace_id: &str) -> bool {
-        self.bootstrap_inflight
+    pub(super) fn reserve_workspace_bootstrap(
+        &self,
+        workspace_id: &str,
+    ) -> Option<BootstrapInflightGuard> {
+        if self
+            .bootstrap_inflight
             .lock()
             .insert(workspace_id.to_string())
+        {
+            Some(BootstrapInflightGuard {
+                inflight: Arc::clone(&self.bootstrap_inflight),
+                workspace_id: workspace_id.to_string(),
+            })
+        } else {
+            None
+        }
     }
 
-    async fn bootstrap_workspace_reserved(self: Arc<Self>, workspace_id: String) {
+    pub(super) async fn bootstrap_workspace_reserved(
+        self: Arc<Self>,
+        guard: BootstrapInflightGuard,
+    ) {
+        let workspace_id = guard.workspace_id.clone();
         self.bootstrap_workspace(&workspace_id).await;
-        self.bootstrap_inflight.lock().remove(&workspace_id);
+        drop(guard);
     }
 
     fn session_needs_owner_sync(
@@ -1482,12 +1509,12 @@ impl CloudCoordinator {
         let workspace_count = workspace_ids.len();
         let mut join_set = tokio::task::JoinSet::new();
         for ws_id in workspace_ids {
-            if !self.reserve_workspace_bootstrap(&ws_id) {
+            let Some(guard) = self.reserve_workspace_bootstrap(&ws_id) else {
                 continue;
-            }
+            };
             let coord = Arc::clone(self);
             join_set.spawn(async move {
-                coord.bootstrap_workspace_reserved(ws_id).await;
+                coord.bootstrap_workspace_reserved(guard).await;
             });
         }
         while let Some(res) = join_set.join_next().await {

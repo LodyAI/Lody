@@ -657,13 +657,13 @@ impl CloudCoordinator {
                         self.remove_workspace(&ws_id);
                     }
                     if self.workspace_link_for(&ws_id).is_none()
-                        && self.reserve_workspace_bootstrap(&ws_id)
+                        && let Some(guard) = self.reserve_workspace_bootstrap(&ws_id)
                     {
                         let coord = Arc::clone(&self);
                         lody_task_scope::spawn_named(
                             "backend.bootstrap_workspace.sync_bridge",
                             async move {
-                                coord.bootstrap_workspace_reserved(ws_id).await;
+                                coord.bootstrap_workspace_reserved(guard).await;
                             },
                         );
                     }

@@ -11,6 +11,9 @@ use crate::rooms::{
     workspace_flock_id,
 };
 use crate::session_sync::WorkspaceSessionCoordinator;
+use crate::session_sync_recovery::{
+    OBS_RETRY_BASE_MS, ObsReadyOutcome, is_conn_closed, wait_obs_ready, wait_obs_retry_backoff,
+};
 use lody_mobile_projection::catalog::{
     StatusViewContext, merge_workspace_catalog_with_status_view,
 };
@@ -27,7 +30,7 @@ use loro_repo_client::loro_repo_types::{
     ClientRequest, FlockKey, FlockOp, FlockPageCursor, FlockReadBudget, FlockScanQuery,
     RemoteHealthState, RemoteStatus, RoomKey, RpcResult, TxId, WireValue, WritePrecondition,
 };
-use loro_repo_client::{FlockStateDelta, Namespace, Observed, ReadMode, RepoClient};
+use loro_repo_client::{ClientError, FlockStateDelta, Namespace, Observed, ReadMode, RepoClient};
 use parking_lot::{Mutex, RwLock};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,6 +39,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, watch};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 const FLOCK_SCAN_MAX_ROWS: usize = 1024;
 const FLOCK_SCAN_MAX_BYTES: usize = 262_144;
@@ -749,7 +753,9 @@ pub(crate) struct WorkspaceCatalogCoordinator {
     meta_notify_tx: broadcast::Sender<WorkspaceId>,
     deleted_purger: Arc<DeletedSessionPurger>,
     session_coord: RwLock<Option<Weak<WorkspaceSessionCoordinator>>>,
+    cancel: Mutex<CancellationToken>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    init_task: Mutex<Option<JoinHandle<()>>>,
     machine_tasks: Mutex<BTreeMap<String, JoinHandle<()>>>,
 }
 
@@ -781,9 +787,23 @@ impl WorkspaceCatalogCoordinator {
             meta_notify_tx,
             deleted_purger: DeletedSessionPurger::new(),
             session_coord: RwLock::new(None),
+            cancel: Mutex::new(CancellationToken::new()),
             tasks: Mutex::new(Vec::new()),
+            init_task: Mutex::new(None),
             machine_tasks: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    fn current_cancel(&self) -> CancellationToken {
+        self.cancel.lock().clone()
+    }
+
+    fn rotate_cancel(&self) -> CancellationToken {
+        let mut guard = self.cancel.lock();
+        guard.cancel();
+        let next = CancellationToken::new();
+        *guard = next.clone();
+        next
     }
 
     pub(crate) fn set_session_coordinator(&self, coord: Weak<WorkspaceSessionCoordinator>) {
@@ -1518,7 +1538,8 @@ impl WorkspaceCatalogCoordinator {
     }
 
     fn has_active_observers(&self) -> bool {
-        !self.tasks.lock().is_empty()
+        let tasks = self.tasks.lock();
+        !tasks.is_empty() && tasks.iter().any(|task| !task.is_finished())
     }
 
     async fn flush_session_after_mutation_inner(
@@ -1667,26 +1688,44 @@ impl WorkspaceCatalogCoordinator {
     pub(crate) fn start(self: &Arc<Self>, remote_configured: bool) {
         self.remote_configured
             .store(remote_configured, Ordering::Release);
-        if !self.tasks.lock().is_empty() {
+        let mut tasks_guard = self.tasks.lock();
+        if !tasks_guard.is_empty() && tasks_guard.iter().all(|task| !task.is_finished()) {
             return;
         }
+        for stale in tasks_guard.drain(..) {
+            stale.abort();
+        }
+        if let Some(prev_init) = self.init_task.lock().take() {
+            prev_init.abort();
+        }
+        let cancel = self.rotate_cancel();
         let mut spawned = Vec::new();
 
         // 1. Coalescing publisher loop
         let pub_coord = Arc::clone(self);
+        let pub_cancel = cancel.clone();
         spawned.push(lody_task_scope::spawn_tracked_named(
             "catalog_sync.loop_1",
             async move {
                 loop {
-                    pub_coord.dirty_notify.notified().await;
+                    tokio::select! {
+                        biased;
+                        () = pub_cancel.cancelled() => return,
+                        () = pub_coord.dirty_notify.notified() => {}
+                    }
                     while let Some(wait_ms) = pub_coord.compute_debounce_delay_ms() {
                         if wait_ms > 0 {
                             tokio::select! {
+                                biased;
+                                () = pub_cancel.cancelled() => return,
                                 () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
                                 () = pub_coord.dirty_notify.notified() => continue,
                             }
                         }
                         let _gate = pub_coord.publish_gate.lock().await;
+                        if pub_cancel.is_cancelled() {
+                            return;
+                        }
                         if pub_coord.data.lock().dirty {
                             drop(pub_coord.publish_now(false, false));
                         }
@@ -1696,44 +1735,144 @@ impl WorkspaceCatalogCoordinator {
             },
         ));
 
-        let ns = self.namespace();
-
         // 2. Meta Flock observer (`RoomKey::meta()`)
         let meta_coord = Arc::clone(self);
-        let mut meta_obs = ns.meta().observe();
-        spawned.push(lody_task_scope::spawn_tracked_named("catalog_sync.recovery", async move {
-            let mut recovery_deadline_ms: Option<u64> = None;
-            let mut recovery_backoff_ms = META_RECOVERY_INITIAL_BACKOFF_MS;
-            let arm_recovery = |clock: &dyn ClockPort, deadline_ms: &mut Option<u64>, backoff_ms: &mut u64| {
-                if deadline_ms.is_none() {
+        let meta_cancel = cancel.clone();
+        spawned.push(lody_task_scope::spawn_tracked_named(
+            "catalog_sync.recovery",
+            async move {
+                let mut recovery_deadline_ms: Option<u64> = None;
+                let mut recovery_backoff_ms = META_RECOVERY_INITIAL_BACKOFF_MS;
+                let mut obs_backoff_ms = OBS_RETRY_BASE_MS;
+                let mut conn_rx = meta_coord.repo_client.connection_state();
+                let arm_recovery =
+                    |clock: &dyn ClockPort, deadline_ms: &mut Option<u64>, backoff_ms: &mut u64| {
+                        if deadline_ms.is_none() {
+                            *backoff_ms = META_RECOVERY_INITIAL_BACKOFF_MS;
+                            *deadline_ms = Some(
+                                clock.now_monotonic_ms().as_u64().saturating_add(*backoff_ms),
+                            );
+                        }
+                    };
+                let bump_recovery =
+                    |clock: &dyn ClockPort, deadline_ms: &mut Option<u64>, backoff_ms: &mut u64| {
+                        *backoff_ms = backoff_ms
+                            .saturating_mul(2)
+                            .min(META_RECOVERY_MAX_BACKOFF_MS);
+                        *deadline_ms =
+                            Some(clock.now_monotonic_ms().as_u64().saturating_add(*backoff_ms));
+                    };
+                let clear_recovery = |deadline_ms: &mut Option<u64>, backoff_ms: &mut u64| {
+                    *deadline_ms = None;
                     *backoff_ms = META_RECOVERY_INITIAL_BACKOFF_MS;
-                    *deadline_ms = Some(clock.now_monotonic_ms().as_u64().saturating_add(*backoff_ms));
-                }
-            };
-            let bump_recovery =
-                |clock: &dyn ClockPort, deadline_ms: &mut Option<u64>, backoff_ms: &mut u64| {
-                    *backoff_ms = backoff_ms
-                        .saturating_mul(2)
-                        .min(META_RECOVERY_MAX_BACKOFF_MS);
-                    *deadline_ms =
-                        Some(clock.now_monotonic_ms().as_u64().saturating_add(*backoff_ms));
                 };
-            let clear_recovery = |deadline_ms: &mut Option<u64>, backoff_ms: &mut u64| {
-                *deadline_ms = None;
-                *backoff_ms = META_RECOVERY_INITIAL_BACKOFF_MS;
-            };
 
-            loop {
-                tokio::select! {
-                    maybe_ev = meta_obs.next() => {
-                        let Some(ev) = maybe_ev else {
-                            break;
-                        };
-                        match ev {
-                            Observed::Snapshot(_) => {
-                                // A resubscribe/gap snapshot supersedes any previous ready baseline until
-                                // the full room rescan installs a complete view of `RoomKey::meta()`.
-                                meta_coord.data.lock().meta.reset_baseline();
+                loop {
+                    if meta_cancel.is_cancelled() || is_conn_closed(Some(&conn_rx)) {
+                        return;
+                    }
+                    let ns = meta_coord.namespace();
+                    let mut meta_obs = ns.meta().observe();
+                    match wait_obs_ready(&meta_obs, &meta_cancel, Some(&mut conn_rx)).await {
+                        ObsReadyOutcome::Ready => {}
+                        ObsReadyOutcome::Stop => return,
+                        ObsReadyOutcome::Retry => {
+                            meta_coord.data.lock().meta.reset_baseline();
+                            arm_recovery(
+                                meta_coord.clock.as_ref(),
+                                &mut recovery_deadline_ms,
+                                &mut recovery_backoff_ms,
+                            );
+                            if !wait_obs_retry_backoff(
+                                &meta_cancel,
+                                Some(&mut conn_rx),
+                                &mut obs_backoff_ms,
+                            )
+                            .await
+                            {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+
+                    loop {
+                        tokio::select! {
+                            biased;
+                            () = meta_cancel.cancelled() => return,
+                            maybe_ev = meta_obs.next() => {
+                                let Some(ev) = maybe_ev else {
+                                    break;
+                                };
+                                obs_backoff_ms = OBS_RETRY_BASE_MS;
+                                match ev {
+                                    Observed::Snapshot(_) => {
+                                        // A resubscribe/gap snapshot supersedes any previous ready baseline until
+                                        // the full room rescan installs a complete view of `RoomKey::meta()`.
+                                        meta_coord.data.lock().meta.reset_baseline();
+                                        match scan_flock_room_all(
+                                            &meta_coord.repo_client,
+                                            &meta_coord.workspace_id,
+                                            RoomKey::meta(),
+                                        )
+                                        .await
+                                        {
+                                            Ok(scan) => {
+                                                meta_coord.install_meta_baseline_scan(scan);
+                                                if meta_coord.data.lock().meta.is_ready() {
+                                                    clear_recovery(&mut recovery_deadline_ms, &mut recovery_backoff_ms);
+                                                } else {
+                                                    arm_recovery(meta_coord.clock.as_ref(), &mut recovery_deadline_ms, &mut recovery_backoff_ms);
+                                                }
+                                            }
+                                            Err(_) => {
+                                                meta_coord.data.lock().meta.reset_baseline();
+                                                meta_coord.emit_sync_error(SyncErrorReason::NetworkOrAuth, "meta");
+                                                arm_recovery(meta_coord.clock.as_ref(), &mut recovery_deadline_ms, &mut recovery_backoff_ms);
+                                            }
+                                        }
+                                    }
+                                    Observed::Delta(delta) => match meta_coord.apply_meta_delta(delta) {
+                                        Ok(true) => {
+                                            meta_coord.reconcile_machine_observers();
+                                            meta_coord.notify_meta_observers();
+                                            meta_coord.mark_dirty();
+                                            if meta_coord.data.lock().meta.is_ready() {
+                                                clear_recovery(&mut recovery_deadline_ms, &mut recovery_backoff_ms);
+                                            }
+                                        }
+                                        Ok(false) => {}
+                                        Err(_) => {
+                                            meta_coord.data.lock().meta.reset_baseline();
+                                            meta_coord.emit_sync_error(SyncErrorReason::NetworkOrAuth, "meta");
+                                            arm_recovery(meta_coord.clock.as_ref(), &mut recovery_deadline_ms, &mut recovery_backoff_ms);
+                                        }
+                                    },
+                                    Observed::Invalidated => {
+                                        meta_coord.data.lock().meta.reset_baseline();
+                                        meta_coord.mark_dirty();
+                                        arm_recovery(meta_coord.clock.as_ref(), &mut recovery_deadline_ms, &mut recovery_backoff_ms);
+                                    }
+                                }
+                            }
+                            () = async {
+                                match recovery_deadline_ms {
+                                    Some(deadline_ms) => {
+                                        let wait_ms = deadline_ms.saturating_sub(
+                                            meta_coord.clock.now_monotonic_ms().as_u64(),
+                                        );
+                                        tokio::select! {
+                                            () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+                                            () = meta_coord.recovery_wake.notified() => {}
+                                        }
+                                    }
+                                    None => std::future::pending::<()>().await,
+                                }
+                            } => {
+                                if meta_coord.data.lock().meta.is_ready() {
+                                    clear_recovery(&mut recovery_deadline_ms, &mut recovery_backoff_ms);
+                                    continue;
+                                }
                                 match scan_flock_room_all(
                                     &meta_coord.repo_client,
                                     &meta_coord.workspace_id,
@@ -1746,129 +1885,122 @@ impl WorkspaceCatalogCoordinator {
                                         if meta_coord.data.lock().meta.is_ready() {
                                             clear_recovery(&mut recovery_deadline_ms, &mut recovery_backoff_ms);
                                         } else {
-                                            arm_recovery(meta_coord.clock.as_ref(), &mut recovery_deadline_ms, &mut recovery_backoff_ms);
+                                            bump_recovery(meta_coord.clock.as_ref(), &mut recovery_deadline_ms, &mut recovery_backoff_ms);
                                         }
                                     }
                                     Err(_) => {
-                                        meta_coord.data.lock().meta.reset_baseline();
                                         meta_coord.emit_sync_error(SyncErrorReason::NetworkOrAuth, "meta");
-                                        arm_recovery(meta_coord.clock.as_ref(), &mut recovery_deadline_ms, &mut recovery_backoff_ms);
+                                        bump_recovery(meta_coord.clock.as_ref(), &mut recovery_deadline_ms, &mut recovery_backoff_ms);
                                     }
                                 }
-                            }
-                            Observed::Delta(delta) => match meta_coord.apply_meta_delta(delta) {
-                                Ok(true) => {
-                                    meta_coord.reconcile_machine_observers();
-                                    meta_coord.notify_meta_observers();
-                                    meta_coord.mark_dirty();
-                                    if meta_coord.data.lock().meta.is_ready() {
-                                        clear_recovery(&mut recovery_deadline_ms, &mut recovery_backoff_ms);
-                                    }
-                                }
-                                Ok(false) => {}
-                                Err(_) => {
-                                    meta_coord.data.lock().meta.reset_baseline();
-                                    meta_coord.emit_sync_error(SyncErrorReason::NetworkOrAuth, "meta");
-                                    arm_recovery(meta_coord.clock.as_ref(), &mut recovery_deadline_ms, &mut recovery_backoff_ms);
-                                }
-                            },
-                            Observed::Invalidated => {
-                                meta_coord.data.lock().meta.reset_baseline();
-                                meta_coord.mark_dirty();
-                                arm_recovery(meta_coord.clock.as_ref(), &mut recovery_deadline_ms, &mut recovery_backoff_ms);
                             }
                         }
                     }
-                    () = async {
-                        match recovery_deadline_ms {
-                            Some(deadline_ms) => {
-                                let wait_ms = deadline_ms.saturating_sub(
-                                    meta_coord.clock.now_monotonic_ms().as_u64(),
-                                );
-                                tokio::select! {
-                                    () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
-                                    () = meta_coord.recovery_wake.notified() => {}
-                                }
-                            }
-                            None => std::future::pending::<()>().await,
-                        }
-                    } => {
-                        if meta_coord.data.lock().meta.is_ready() {
-                            clear_recovery(&mut recovery_deadline_ms, &mut recovery_backoff_ms);
-                            continue;
-                        }
-                        match scan_flock_room_all(
-                            &meta_coord.repo_client,
-                            &meta_coord.workspace_id,
-                            RoomKey::meta(),
-                        )
+
+                    meta_coord.data.lock().meta.reset_baseline();
+                    arm_recovery(
+                        meta_coord.clock.as_ref(),
+                        &mut recovery_deadline_ms,
+                        &mut recovery_backoff_ms,
+                    );
+                    if !wait_obs_retry_backoff(&meta_cancel, Some(&mut conn_rx), &mut obs_backoff_ms)
                         .await
-                        {
-                            Ok(scan) => {
-                                meta_coord.install_meta_baseline_scan(scan);
-                                if meta_coord.data.lock().meta.is_ready() {
-                                    clear_recovery(&mut recovery_deadline_ms, &mut recovery_backoff_ms);
-                                } else {
-                                    bump_recovery(meta_coord.clock.as_ref(), &mut recovery_deadline_ms, &mut recovery_backoff_ms);
-                                }
-                            }
-                            Err(_) => {
-                                meta_coord.emit_sync_error(SyncErrorReason::NetworkOrAuth, "meta");
-                                bump_recovery(meta_coord.clock.as_ref(), &mut recovery_deadline_ms, &mut recovery_backoff_ms);
-                            }
-                        }
+                    {
+                        return;
                     }
                 }
-            }
-        }));
+            },
+        ));
 
         // 3. Workspace Flock observer (`{ws}:wf:workspace`)
         let ws_coord = Arc::clone(self);
-        let mut ws_obs = ns
-            .flock(workspace_flock_id(&self.workspace_id))
-            .observe_state(vec![]);
+        let ws_cancel = cancel.clone();
         spawned.push(lody_task_scope::spawn_tracked_named(
             "catalog_sync.ws_obs",
             async move {
-                while let Some(ev) = ws_obs.next().await {
-                    match ev {
-                        Observed::Snapshot(snap) => {
-                            let mut rows = BTreeMap::new();
-                            if snap
-                                .entries
-                                .iter()
-                                .try_for_each(|e| apply_wire_row(&mut rows, &e.key, Some(&e.value)))
-                                .is_ok()
+                let mut backoff_ms = OBS_RETRY_BASE_MS;
+                let mut conn_rx = ws_coord.repo_client.connection_state();
+                loop {
+                    if ws_cancel.is_cancelled() || is_conn_closed(Some(&conn_rx)) {
+                        return;
+                    }
+                    let ns = ws_coord.namespace();
+                    let mut ws_obs = ns
+                        .flock(workspace_flock_id(&ws_coord.workspace_id))
+                        .observe_state(vec![]);
+                    match wait_obs_ready(&ws_obs, &ws_cancel, Some(&mut conn_rx)).await {
+                        ObsReadyOutcome::Ready => {}
+                        ObsReadyOutcome::Stop => return,
+                        ObsReadyOutcome::Retry => {
+                            if !wait_obs_retry_backoff(
+                                &ws_cancel,
+                                Some(&mut conn_rx),
+                                &mut backoff_ms,
+                            )
+                            .await
                             {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                    loop {
+                        let next_ev = tokio::select! {
+                            biased;
+                            () = ws_cancel.cancelled() => return,
+                            ev = ws_obs.next() => ev,
+                        };
+                        let Some(ev) = next_ev else {
+                            break;
+                        };
+                        backoff_ms = OBS_RETRY_BASE_MS;
+                        match ev {
+                            Observed::Snapshot(snap) => {
+                                let mut rows = BTreeMap::new();
+                                if snap
+                                    .entries
+                                    .iter()
+                                    .try_for_each(|e| {
+                                        apply_wire_row(&mut rows, &e.key, Some(&e.value))
+                                    })
+                                    .is_ok()
+                                {
+                                    let mut data = ws_coord.data.lock();
+                                    data.workspace_rows = rows;
+                                    data.workspace_synced = true;
+                                    drop(data);
+                                    ws_coord.mark_dirty();
+                                }
+                            }
+                            Observed::Delta(delta) => {
                                 let mut data = ws_coord.data.lock();
-                                data.workspace_rows = rows;
-                                data.workspace_synced = true;
-                                drop(data);
+                                if delta
+                                    .entries
+                                    .iter()
+                                    .try_for_each(|e| {
+                                        apply_wire_row(
+                                            &mut data.workspace_rows,
+                                            &e.key,
+                                            (!e.deleted).then_some(&e.value),
+                                        )
+                                    })
+                                    .is_ok()
+                                {
+                                    data.workspace_synced = true;
+                                    drop(data);
+                                    ws_coord.mark_dirty();
+                                }
+                            }
+                            Observed::Invalidated => {
                                 ws_coord.mark_dirty();
                             }
                         }
-                        Observed::Delta(delta) => {
-                            let mut data = ws_coord.data.lock();
-                            if delta
-                                .entries
-                                .iter()
-                                .try_for_each(|e| {
-                                    apply_wire_row(
-                                        &mut data.workspace_rows,
-                                        &e.key,
-                                        (!e.deleted).then_some(&e.value),
-                                    )
-                                })
-                                .is_ok()
-                            {
-                                data.workspace_synced = true;
-                                drop(data);
-                                ws_coord.mark_dirty();
-                            }
-                        }
-                        Observed::Invalidated => {
-                            ws_coord.mark_dirty();
-                        }
+                    }
+                    ws_coord.mark_dirty();
+                    if !wait_obs_retry_backoff(&ws_cancel, Some(&mut conn_rx), &mut backoff_ms)
+                        .await
+                    {
+                        return;
                     }
                 }
             },
@@ -1876,41 +2008,90 @@ impl WorkspaceCatalogCoordinator {
 
         // 4. Ephemeral machine presence observer (`RoomKey::meta()` / `"presence"`)
         let pres_coord = Arc::clone(self);
-        let mut pres_obs = ns.ephemeral(RoomKey::meta(), "presence").observe();
+        let pres_cancel = cancel.clone();
         spawned.push(lody_task_scope::spawn_tracked_named(
             "catalog_sync.presence",
             async move {
-                let mut presence = crate::rooms::PresenceRows::default();
-                while let Some(ev) = pres_obs.next().await {
-                    if matches!(ev, Observed::Invalidated) {
+                let mut backoff_ms = OBS_RETRY_BASE_MS;
+                let mut conn_rx = pres_coord.repo_client.connection_state();
+                loop {
+                    if pres_cancel.is_cancelled() || is_conn_closed(Some(&conn_rx)) {
+                        return;
+                    }
+                    let ns = pres_coord.namespace();
+                    let mut pres_obs = ns.ephemeral(RoomKey::meta(), "presence").observe();
+                    match wait_obs_ready(&pres_obs, &pres_cancel, Some(&mut conn_rx)).await {
+                        ObsReadyOutcome::Ready => {}
+                        ObsReadyOutcome::Stop => return,
+                        ObsReadyOutcome::Retry => {
+                            if !wait_obs_retry_backoff(
+                                &pres_cancel,
+                                Some(&mut conn_rx),
+                                &mut backoff_ms,
+                            )
+                            .await
+                            {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                    let mut presence = crate::rooms::PresenceRows::default();
+                    loop {
+                        let next_ev = tokio::select! {
+                            biased;
+                            () = pres_cancel.cancelled() => return,
+                            ev = pres_obs.next() => ev,
+                        };
+                        let Some(ev) = next_ev else {
+                            break;
+                        };
+                        backoff_ms = OBS_RETRY_BASE_MS;
+                        if matches!(ev, Observed::Invalidated) {
+                            let now_ms = pres_coord.clock.now_epoch_ms().as_u64();
+                            let changed = {
+                                let mut data = pres_coord.data.lock();
+                                data.presence_live = false;
+                                data.recompute_presence(now_ms)
+                            };
+                            if let Some(p) = changed {
+                                pres_coord.emit_presence_if_changed(Some(p), false);
+                                pres_coord.mark_dirty();
+                            }
+                            continue;
+                        }
+                        let Some(entries) = presence.apply(ev) else {
+                            continue;
+                        };
                         let now_ms = pres_coord.clock.now_epoch_ms().as_u64();
                         let changed = {
                             let mut data = pres_coord.data.lock();
-                            data.presence_live = false;
+                            data.presence_entries = entries;
+                            data.presence_live = true;
+                            data.last_presence_activity_ms = Some(now_ms);
                             data.recompute_presence(now_ms)
                         };
                         if let Some(p) = changed {
                             pres_coord.emit_presence_if_changed(Some(p), false);
                             pres_coord.mark_dirty();
+                        } else {
+                            pres_coord.notify_session_observers();
                         }
-                        continue;
                     }
-                    let Some(entries) = presence.apply(ev) else {
-                        continue;
-                    };
                     let now_ms = pres_coord.clock.now_epoch_ms().as_u64();
                     let changed = {
                         let mut data = pres_coord.data.lock();
-                        data.presence_entries = entries;
-                        data.presence_live = true;
-                        data.last_presence_activity_ms = Some(now_ms);
+                        data.presence_live = false;
                         data.recompute_presence(now_ms)
                     };
                     if let Some(p) = changed {
                         pres_coord.emit_presence_if_changed(Some(p), false);
                         pres_coord.mark_dirty();
-                    } else {
-                        pres_coord.notify_session_observers();
+                    }
+                    if !wait_obs_retry_backoff(&pres_cancel, Some(&mut conn_rx), &mut backoff_ms)
+                        .await
+                    {
+                        return;
                     }
                 }
             },
@@ -1918,20 +2099,59 @@ impl WorkspaceCatalogCoordinator {
 
         // 4c. Prompt suggestions the machines publish (`RoomKey::meta()` / `"prompt-suggestions"`)
         let sug_coord = Arc::clone(self);
-        let mut sug_obs = ns
-            .ephemeral(RoomKey::meta(), PROMPT_SUGGESTION_CHANNEL)
-            .observe();
+        let sug_cancel = cancel.clone();
         spawned.push(lody_task_scope::spawn_tracked_named(
             "catalog_sync.presence_rows",
             async move {
-                let mut rows = crate::rooms::PresenceRows::default();
+                let mut backoff_ms = OBS_RETRY_BASE_MS;
+                let mut conn_rx = sug_coord.repo_client.connection_state();
                 let mut last = prompt_suggestions_payload(&[]);
-                while let Some(ev) = sug_obs.next().await {
-                    let entries = rows.apply(ev).unwrap_or_default();
-                    let next = prompt_suggestions_payload(&entries);
-                    if next != last {
-                        sug_coord.emit_workspace_event("promptSuggestions", next.clone());
-                        last = next;
+                loop {
+                    if sug_cancel.is_cancelled() || is_conn_closed(Some(&conn_rx)) {
+                        return;
+                    }
+                    let ns = sug_coord.namespace();
+                    let mut sug_obs = ns
+                        .ephemeral(RoomKey::meta(), PROMPT_SUGGESTION_CHANNEL)
+                        .observe();
+                    match wait_obs_ready(&sug_obs, &sug_cancel, Some(&mut conn_rx)).await {
+                        ObsReadyOutcome::Ready => {}
+                        ObsReadyOutcome::Stop => return,
+                        ObsReadyOutcome::Retry => {
+                            if !wait_obs_retry_backoff(
+                                &sug_cancel,
+                                Some(&mut conn_rx),
+                                &mut backoff_ms,
+                            )
+                            .await
+                            {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                    let mut rows = crate::rooms::PresenceRows::default();
+                    loop {
+                        let next_ev = tokio::select! {
+                            biased;
+                            () = sug_cancel.cancelled() => return,
+                            ev = sug_obs.next() => ev,
+                        };
+                        let Some(ev) = next_ev else {
+                            break;
+                        };
+                        backoff_ms = OBS_RETRY_BASE_MS;
+                        let entries = rows.apply(ev).unwrap_or_default();
+                        let next = prompt_suggestions_payload(&entries);
+                        if next != last {
+                            sug_coord.emit_workspace_event("promptSuggestions", next.clone());
+                            last = next;
+                        }
+                    }
+                    if !wait_obs_retry_backoff(&sug_cancel, Some(&mut conn_rx), &mut backoff_ms)
+                        .await
+                    {
+                        return;
                     }
                 }
             },
@@ -1939,15 +2159,24 @@ impl WorkspaceCatalogCoordinator {
 
         // 4b. Periodic presence TTL expiry, remote connectivity probe, + StatusView sweep
         let sweep_coord = Arc::clone(self);
+        let sweep_cancel = cancel.clone();
         spawned.push(lody_task_scope::spawn_tracked_named(
             "catalog_sync.ticker",
             async move {
                 let mut ticker =
                     tokio::time::interval(Duration::from_secs(PRESENCE_TTL_SWEEP_INTERVAL_SECS));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                ticker.tick().await;
+                tokio::select! {
+                    biased;
+                    () = sweep_cancel.cancelled() => return,
+                    _ = ticker.tick() => {}
+                }
                 loop {
-                    ticker.tick().await;
+                    tokio::select! {
+                        biased;
+                        () = sweep_cancel.cancelled() => return,
+                        _ = ticker.tick() => {}
+                    }
                     let now_check_ms = sweep_coord.clock.now_epoch_ms().as_u64();
                     let probe_due = sweep_coord.remote_configured.load(Ordering::Acquire) && {
                         let data = sweep_coord.data.lock();
@@ -2026,30 +2255,84 @@ impl WorkspaceCatalogCoordinator {
             },
         ));
 
-        // 5. Remote status observer (only when remote transport is configured)
+        // 5. Remote status observer (only when remote transport is configured): loops with capped
+        // backoff on error or stream end, exiting only on cancel or `ClientError::Closed`.
         if remote_configured {
             let status_coord = Arc::clone(self);
+            let status_cancel = cancel.clone();
             spawned.push(lody_task_scope::spawn_tracked_named(
                 "catalog_sync.status",
                 async move {
-                    let ns = status_coord.namespace();
-                    let Ok(mut obs) = ns.subscribe_remote_status(None).await else {
-                        return;
-                    };
-                    while let Some(statuses) = obs.next().await {
-                        status_coord.handle_remote_statuses(&statuses);
+                    let mut backoff_ms = OBS_RETRY_BASE_MS;
+                    let mut conn_rx = status_coord.repo_client.connection_state();
+                    loop {
+                        if status_cancel.is_cancelled() || is_conn_closed(Some(&conn_rx)) {
+                            return;
+                        }
+                        let ns = status_coord.namespace();
+                        let sub_res = tokio::select! {
+                            biased;
+                            () = status_cancel.cancelled() => return,
+                            res = ns.subscribe_remote_status(None) => res,
+                        };
+                        let mut obs = match sub_res {
+                            Ok(obs) => {
+                                backoff_ms = OBS_RETRY_BASE_MS;
+                                obs
+                            }
+                            Err(ClientError::Closed) => return,
+                            Err(_) => {
+                                if !wait_obs_retry_backoff(
+                                    &status_cancel,
+                                    Some(&mut conn_rx),
+                                    &mut backoff_ms,
+                                )
+                                .await
+                                {
+                                    return;
+                                }
+                                continue;
+                            }
+                        };
+                        loop {
+                            let next = tokio::select! {
+                                biased;
+                                () = status_cancel.cancelled() => return,
+                                item = obs.next() => item,
+                            };
+                            let Some(statuses) = next else {
+                                break;
+                            };
+                            backoff_ms = OBS_RETRY_BASE_MS;
+                            status_coord.handle_remote_statuses(&statuses);
+                        }
+                        if !wait_obs_retry_backoff(
+                            &status_cancel,
+                            Some(&mut conn_rx),
+                            &mut backoff_ms,
+                        )
+                        .await
+                        {
+                            return;
+                        }
                     }
                 },
             ));
         }
 
-        // 6. Initial background bootstrap scan when attached so catalog observers emit first baseline quickly.
+        // 6. Initial background bootstrap scan when attached so catalog observers emit first
+        // baseline quickly. Stored separately from long-lived observers so its completion never
+        // marks the observer set finished.
         let init_coord = Arc::clone(self);
-        spawned.push(lody_task_scope::spawn_tracked_named(
+        let init_cancel = cancel.clone();
+        *self.init_task.lock() = Some(lody_task_scope::spawn_tracked_named(
             "catalog_sync.init_publish",
             async move {
+                if init_cancel.is_cancelled() {
+                    return;
+                }
                 let _gate = init_coord.publish_gate.lock().await;
-                if init_coord.data.lock().has_published {
+                if init_cancel.is_cancelled() || init_coord.data.lock().has_published {
                     return;
                 }
                 if init_coord
@@ -2069,11 +2352,14 @@ impl WorkspaceCatalogCoordinator {
         let purger = Arc::clone(&self.deleted_purger);
         let purge_ws = self.workspace_id.clone();
         let purge_repo = Arc::clone(&self.repo_client);
+        let purge_cancel = cancel;
         spawned.push(lody_task_scope::spawn_tracked_named(
             "catalog_sync.purger",
             async move {
-                purger
-                    .run_worker(
+                tokio::select! {
+                    biased;
+                    () = purge_cancel.cancelled() => {}
+                    () = purger.run_worker(
                         purge_ws,
                         purge_repo,
                         move || purge_ns_coord.namespace(),
@@ -2084,12 +2370,12 @@ impl WorkspaceCatalogCoordinator {
                                 .as_ref()
                                 .and_then(Weak::upgrade)
                         },
-                    )
-                    .await;
+                    ) => {}
+                }
             },
         ));
 
-        *self.tasks.lock() = spawned;
+        *tasks_guard = spawned;
     }
 
     fn handle_remote_statuses(&self, statuses: &[RemoteStatus]) {
@@ -2209,70 +2495,109 @@ impl WorkspaceCatalogCoordinator {
         }
 
         for mid in tracked {
-            if handles.contains_key(&mid) {
+            if handles.get(&mid).is_some_and(|task| !task.is_finished()) {
                 continue;
             }
             let coord = Arc::clone(self);
             let machine_id = mid.clone();
-            let ns = self.namespace();
-            let mut obs = ns
-                .flock(machine_flock_id(
-                    &self.workspace_id,
-                    &MachineId(mid.clone()),
-                ))
-                .observe_state(vec![]);
+            let cancel = self.current_cancel();
             let task = lody_task_scope::spawn_tracked_named("catalog_sync.providers", async move {
                 let mut providers: Option<String> = None;
-                while let Some(ev) = obs.next().await {
-                    let applied = match ev {
-                        Observed::Snapshot(snap) => {
-                            let mut rows = BTreeMap::new();
-                            let ok = snap
-                                .entries
-                                .iter()
-                                .try_for_each(|e| apply_wire_row(&mut rows, &e.key, Some(&e.value)))
-                                .is_ok();
-                            if ok {
-                                let mut data = coord.data.lock();
-                                data.machine_rows.insert(machine_id.clone(), rows);
-                                data.machine_synced.insert(machine_id.clone());
-                            }
-                            ok
-                        }
-                        Observed::Delta(delta) => {
-                            let mut data = coord.data.lock();
-                            let entry = data.machine_rows.entry(machine_id.clone()).or_default();
-                            let ok = delta
-                                .entries
-                                .iter()
-                                .try_for_each(|e| {
-                                    apply_wire_row(entry, &e.key, (!e.deleted).then_some(&e.value))
-                                })
-                                .is_ok();
-                            if ok {
-                                data.machine_synced.insert(machine_id.clone());
-                            }
-                            ok
-                        }
-                        Observed::Invalidated => false,
-                    };
-                    if applied {
-                        let signature = coord
-                            .data
-                            .lock()
-                            .machine_rows
-                            .get(&machine_id)
-                            .map(provider_rows_signature)
-                            .unwrap_or_default();
-                        if providers.as_ref().is_some_and(|prev| *prev != signature) {
-                            coord.emit_workspace_event(
-                                "agentProvidersChanged",
-                                serde_json::json!({ "machineId": machine_id }),
-                            );
-                        }
-                        providers = Some(signature);
+                let mut backoff_ms = OBS_RETRY_BASE_MS;
+                let mut conn_rx = coord.repo_client.connection_state();
+                loop {
+                    if cancel.is_cancelled() || is_conn_closed(Some(&conn_rx)) {
+                        return;
                     }
-                    coord.mark_dirty();
+                    let ns = coord.namespace();
+                    let mut obs = ns
+                        .flock(machine_flock_id(
+                            &coord.workspace_id,
+                            &MachineId(machine_id.clone()),
+                        ))
+                        .observe_state(vec![]);
+                    match wait_obs_ready(&obs, &cancel, Some(&mut conn_rx)).await {
+                        ObsReadyOutcome::Ready => {}
+                        ObsReadyOutcome::Stop => return,
+                        ObsReadyOutcome::Retry => {
+                            if !wait_obs_retry_backoff(&cancel, Some(&mut conn_rx), &mut backoff_ms)
+                                .await
+                            {
+                                return;
+                            }
+                            continue;
+                        }
+                    }
+                    loop {
+                        let next_ev = tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => return,
+                            ev = obs.next() => ev,
+                        };
+                        let Some(ev) = next_ev else {
+                            break;
+                        };
+                        backoff_ms = OBS_RETRY_BASE_MS;
+                        let applied = match ev {
+                            Observed::Snapshot(snap) => {
+                                let mut rows = BTreeMap::new();
+                                let ok = snap
+                                    .entries
+                                    .iter()
+                                    .try_for_each(|e| {
+                                        apply_wire_row(&mut rows, &e.key, Some(&e.value))
+                                    })
+                                    .is_ok();
+                                if ok {
+                                    let mut data = coord.data.lock();
+                                    data.machine_rows.insert(machine_id.clone(), rows);
+                                    data.machine_synced.insert(machine_id.clone());
+                                }
+                                ok
+                            }
+                            Observed::Delta(delta) => {
+                                let mut data = coord.data.lock();
+                                let entry =
+                                    data.machine_rows.entry(machine_id.clone()).or_default();
+                                let ok = delta
+                                    .entries
+                                    .iter()
+                                    .try_for_each(|e| {
+                                        apply_wire_row(
+                                            entry,
+                                            &e.key,
+                                            (!e.deleted).then_some(&e.value),
+                                        )
+                                    })
+                                    .is_ok();
+                                if ok {
+                                    data.machine_synced.insert(machine_id.clone());
+                                }
+                                ok
+                            }
+                            Observed::Invalidated => false,
+                        };
+                        if applied {
+                            let signature = coord
+                                .data
+                                .lock()
+                                .machine_rows
+                                .get(&machine_id)
+                                .map(provider_rows_signature)
+                                .unwrap_or_default();
+                            if providers.as_ref().is_some_and(|prev| *prev != signature) {
+                                coord.emit_workspace_event(
+                                    "agentProvidersChanged",
+                                    serde_json::json!({ "machineId": machine_id }),
+                                );
+                            }
+                            providers = Some(signature);
+                        }
+                        coord.mark_dirty();
+                    }
+                    if !wait_obs_retry_backoff(&cancel, Some(&mut conn_rx), &mut backoff_ms).await {
+                        return;
+                    }
                 }
             });
             handles.insert(mid, task);
@@ -2280,9 +2605,13 @@ impl WorkspaceCatalogCoordinator {
     }
 
     pub(crate) fn abort_all(&self) {
+        drop(self.rotate_cancel());
         let mut tasks = self.tasks.lock();
         for task in tasks.drain(..) {
             task.abort();
+        }
+        if let Some(init) = self.init_task.lock().take() {
+            init.abort();
         }
         let mut m_tasks = self.machine_tasks.lock();
         for (_mid, task) in std::mem::take(&mut *m_tasks) {

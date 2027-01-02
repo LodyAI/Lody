@@ -1879,3 +1879,287 @@ async fn flush_session_after_mutation_never_clobbers_newer_delta_and_guards_inte
 
     h.shutdown();
 }
+
+#[tokio::test(start_paused = true)]
+async fn item54_catalog_observers_retry_storage_protocol_errors_replace_dead_handles_and_stop_on_close_or_detach()
+ {
+    use loro_repo_client::loro_repo_types::{RemoteHealthState, RemoteStatus, RepoError, RoomKind};
+
+    let (client_io, server_io) = duplex(256 * 1024);
+    let meta_sub_calls = Arc::new(AtomicUsize::new(0));
+    let ws_sub_calls = Arc::new(AtomicUsize::new(0));
+    let machine_sub_calls = Arc::new(AtomicUsize::new(0));
+    let status_sub_calls = Arc::new(AtomicUsize::new(0));
+    let ephem_sub_calls = Arc::new(AtomicUsize::new(0));
+
+    let meta_c = Arc::clone(&meta_sub_calls);
+    let ws_c = Arc::clone(&ws_sub_calls);
+    let machine_c = Arc::clone(&machine_sub_calls);
+    let status_c = Arc::clone(&status_sub_calls);
+    let ephem_c = Arc::clone(&ephem_sub_calls);
+
+    let ws = WorkspaceId("ws-item54-cat".to_string());
+    let ws_flock = workspace_flock_id(&ws);
+    let machine_flock = machine_flock_id(&ws, &MachineId("m-item54".to_string()));
+    let ws_flock_srv = ws_flock.clone();
+    let machine_flock_srv = machine_flock.clone();
+
+    let srv_task = tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server_io);
+        let mut next_sub_id = 10u64;
+        let mut len_buf = [0u8; 4];
+        while reader.read_exact(&mut len_buf).await.is_ok() {
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut payload = vec![0u8; len];
+            if reader.read_exact(&mut payload).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&payload) else {
+                continue;
+            };
+            let msg = match env.request {
+                ClientRequest::FlockSubscribeChanges { ref room, .. } => {
+                    let count = if room.kind == RoomKind::Meta {
+                        meta_c.fetch_add(1, Ordering::SeqCst)
+                    } else if room.id == ws_flock_srv {
+                        ws_c.fetch_add(1, Ordering::SeqCst)
+                    } else if room.id == machine_flock_srv {
+                        machine_c.fetch_add(1, Ordering::SeqCst)
+                    } else {
+                        0
+                    };
+                    match count {
+                        0 => ServerMessage::Err {
+                            req_id: env.req_id,
+                            error: RepoError::Storage("sqlite busy".into()),
+                        },
+                        1 => ServerMessage::Err {
+                            req_id: env.req_id,
+                            error: RepoError::Protocol("transient frame error".into()),
+                        },
+                        _ => {
+                            let sub_id = next_sub_id;
+                            next_sub_id += 1;
+                            ServerMessage::Ok {
+                                req_id: env.req_id,
+                                data: RpcResult::Subscribed {
+                                    sub_id,
+                                    tx_id: TxId(1),
+                                    room_tx_id: TxId(1),
+                                    snapshot: WireValue::default(),
+                                },
+                            }
+                        }
+                    }
+                }
+                ClientRequest::SubscribeRemoteStatus { .. } => {
+                    let count = status_c.fetch_add(1, Ordering::SeqCst);
+                    match count {
+                        0 => ServerMessage::Err {
+                            req_id: env.req_id,
+                            error: RepoError::Storage("status storage busy".into()),
+                        },
+                        1 => ServerMessage::Err {
+                            req_id: env.req_id,
+                            error: RepoError::Protocol("status protocol glitch".into()),
+                        },
+                        _ => {
+                            let sub_id = next_sub_id;
+                            next_sub_id += 1;
+                            ServerMessage::Ok {
+                                req_id: env.req_id,
+                                data: RpcResult::RemoteStatusSubscribed {
+                                    sub_id,
+                                    statuses: vec![RemoteStatus {
+                                        namespace: "ws-item54-cat".into(),
+                                        remote_id: DEFAULT_REMOTE_ID.into(),
+                                        health: RemoteHealthState::Current,
+                                        paused: false,
+                                        pending_outbox: 0,
+                                        blocked_rooms: Vec::new(),
+                                        last_error: None,
+                                        unsealed_outbox: 0,
+                                        sealed_outbox: 0,
+                                        upload_failures: Vec::new(),
+                                    }],
+                                },
+                            }
+                        }
+                    }
+                }
+                ClientRequest::EphemeralSubscribe { .. } => {
+                    let count = ephem_c.fetch_add(1, Ordering::SeqCst);
+                    match count {
+                        0 => ServerMessage::Err {
+                            req_id: env.req_id,
+                            error: RepoError::Storage("ephemeral storage busy".into()),
+                        },
+                        _ => {
+                            let sub_id = next_sub_id;
+                            next_sub_id += 1;
+                            ServerMessage::Ok {
+                                req_id: env.req_id,
+                                data: RpcResult::EphemeralSubscribed {
+                                    sub_id,
+                                    entries: Vec::new(),
+                                },
+                            }
+                        }
+                    }
+                }
+                ClientRequest::FlockScan { .. } => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::FlockEntries {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        entries: Vec::new(),
+                    },
+                },
+                ClientRequest::FlockScanPage { .. } => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::FlockPage {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        page: FlockReadPage {
+                            entries: Vec::new(),
+                            cursor: None,
+                            eof: true,
+                            examined_rows: 0,
+                            examined_bytes: 0,
+                        },
+                    },
+                },
+                ClientRequest::SyncRooms { .. } => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::SyncReport {
+                        tx_id: TxId(1),
+                        pushed_frames: 0,
+                        pulled_frames: 0,
+                        blocked_rooms: 0,
+                        receiving_held: false,
+                    },
+                },
+                _ => ServerMessage::Ok {
+                    req_id: env.req_id,
+                    data: RpcResult::Ack {
+                        tx_id: TxId(1),
+                        room_tx_id: TxId(1),
+                        receiving_held: false,
+                    },
+                },
+            };
+            if let Ok(frame) = encode_length_prefixed(&msg) {
+                drop(writer.write_all(&frame).await);
+            }
+        }
+    });
+
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_000));
+    let bus = Arc::new(ClientEventBus::new(Arc::clone(&clock), 16));
+    let hub = CatalogSyncHub::new(Arc::clone(&repo_client), clock, bus);
+    let ns = repo_client.namespace(&ws.0, NamespaceConfig::default());
+    let coord = hub.attach_workspace(&ws, ns, true);
+
+    // Seed a machine observer too.
+    let mut tracked = BTreeSet::new();
+    tracked.insert("m-item54".to_string());
+    coord.reconcile_machine_observers_with(tracked.clone());
+
+    // Advance paused virtual clock so capped-backoff retries run past the 2 injected failures.
+    for _ in 0..40 {
+        tokio::time::advance(Duration::from_millis(250)).await;
+        tokio::task::yield_now().await;
+    }
+
+    assert!(
+        meta_sub_calls.load(Ordering::SeqCst) >= 3,
+        "meta observer must retry after Storage + Protocol errors, got {}",
+        meta_sub_calls.load(Ordering::SeqCst)
+    );
+    assert!(
+        ws_sub_calls.load(Ordering::SeqCst) >= 3,
+        "workspace flock observer must retry after Storage + Protocol errors, got {}",
+        ws_sub_calls.load(Ordering::SeqCst)
+    );
+    assert!(
+        status_sub_calls.load(Ordering::SeqCst) >= 3,
+        "catalog remote_status observer must loop and retry after Storage + Protocol errors, got {}",
+        status_sub_calls.load(Ordering::SeqCst)
+    );
+    assert!(
+        machine_sub_calls.load(Ordering::SeqCst) >= 3,
+        "machine observer must retry after Storage + Protocol errors, got {}",
+        machine_sub_calls.load(Ordering::SeqCst)
+    );
+    assert!(
+        ephem_sub_calls.load(Ordering::SeqCst) >= 2,
+        "ephemeral observer must retry after Storage error, got {}",
+        ephem_sub_calls.load(Ordering::SeqCst)
+    );
+
+    // Stale finished handle in machine_tasks must NOT block recreation on reconcile.
+    let dead = tokio::spawn(async {});
+    tokio::task::yield_now().await;
+    assert!(dead.is_finished());
+    if let Some(prev) = coord
+        .machine_tasks
+        .lock()
+        .insert("m-item54".to_string(), dead)
+    {
+        prev.abort();
+    }
+    let before_reconcile = machine_sub_calls.load(Ordering::SeqCst);
+    coord.reconcile_machine_observers_with(tracked);
+    for _ in 0..10 {
+        tokio::time::advance(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        machine_sub_calls.load(Ordering::SeqCst) > before_reconcile,
+        "reconcile_machine_observers_with must replace finished handle instead of skipping it"
+    );
+
+    // Reverse permission/detach check: detaching the workspace (member removed / account switch)
+    // must immediately stop all observers and prevent any further resubscription attempts.
+    hub.detach_workspace(&ws);
+    for _ in 0..5 {
+        tokio::task::yield_now().await;
+    }
+    let meta_after_detach = meta_sub_calls.load(Ordering::SeqCst);
+    let status_after_detach = status_sub_calls.load(Ordering::SeqCst);
+    let machine_after_detach = machine_sub_calls.load(Ordering::SeqCst);
+    for _ in 0..20 {
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(meta_sub_calls.load(Ordering::SeqCst), meta_after_detach);
+    assert_eq!(status_sub_calls.load(Ordering::SeqCst), status_after_detach);
+    assert_eq!(
+        machine_sub_calls.load(Ordering::SeqCst),
+        machine_after_detach
+    );
+
+    // Reverse Closed check: attaching again and closing RepoClient must immediately stop observers.
+    let ns2 = repo_client.namespace(&ws.0, NamespaceConfig::default());
+    let _coord2 = hub.attach_workspace(&ws, ns2, true);
+    tokio::task::yield_now().await;
+    drop(repo_client.close().await);
+    for _ in 0..5 {
+        tokio::task::yield_now().await;
+    }
+    let status_after_close = status_sub_calls.load(Ordering::SeqCst);
+    let meta_after_close = meta_sub_calls.load(Ordering::SeqCst);
+    for _ in 0..20 {
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(status_sub_calls.load(Ordering::SeqCst), status_after_close);
+    assert_eq!(meta_sub_calls.load(Ordering::SeqCst), meta_after_close);
+
+    hub.stop_all();
+    srv_task.abort();
+}
