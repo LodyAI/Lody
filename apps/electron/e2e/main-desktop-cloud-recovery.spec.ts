@@ -162,6 +162,7 @@ async function runRecoverySuite(mode: 'roost' | 'loro', testInfo: TestInfo) {
       .filter({ hasText: projectName })
       .first()
     const sessionRow = projectGroup.getByText('Synthetic Session Title', { exact: false }).first()
+    const sessionRowById = projectGroup.locator(`[data-sidebar-session-id="${sessionId}"]`).first()
     await expect(sessionRow).toBeVisible({ timeout: 15000 })
 
     // 5a: Rename while offline.
@@ -176,22 +177,19 @@ async function runRecoverySuite(mode: 'roost' | 'loro', testInfo: TestInfo) {
       const offlineTitle = `Offline Rename ${mode}`
       await renameInput.fill(offlineTitle)
       await page.getByRole('button', { name: 'Save', exact: true }).click()
+      // The rename dialog closes synchronously before onRename finishes updating the row,
+      // and empty [role="status"] live regions exist continuously; wait for either the
+      // renamed title on the row or a non-empty toast/alert instead of !dialogOpen.
       await d.waitFor(
-        'offline rename outcome (dialog closed, toast shown, or renamed title rendered)',
+        'offline rename outcome (sidebar row updated or non-empty toast/alert shown)',
         async () => {
-          const dialogOpen = await page
-            .locator('[role="dialog"]')
-            .isVisible()
-            .catch(() => false)
-          const toastCount = await page
-            .locator('[data-sonner-toast], [role="status"], [role="alert"]')
-            .count()
-            .catch(() => 0)
-          const renamedCount = await projectGroup
-            .getByText(offlineTitle, { exact: false })
-            .count()
-            .catch(() => 0)
-          return !dialogOpen || toastCount > 0 || renamedCount > 0
+          const rowText = (await sessionRowById.textContent().catch(() => '')) ?? ''
+          if (rowText.includes(offlineTitle)) return true
+          const nonEmptyToasts = await page
+            .locator('[data-sonner-toast], [role="alert"]')
+            .allTextContents()
+            .catch(() => [])
+          return nonEmptyToasts.some((text) => text.trim().length > 0)
         },
         { timeoutMs: 10000 }
       )
