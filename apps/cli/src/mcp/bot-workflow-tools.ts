@@ -16,6 +16,7 @@ import {
   getServerNow,
   getSessionRoomId,
   groupWatchedPrStacks,
+  isReservedBotBoardFolderLabel,
   matchApprovedAutoMergeFence,
   normalizeBotAutoMergeFenceId,
   normalizeBotBoardEntityId,
@@ -890,6 +891,11 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
                 }
                 case 'add_folder': {
                   if (!args.label?.trim()) throw new Error('label is required');
+                  if (isReservedBotBoardFolderLabel(args.label)) {
+                    throw new Error(
+                      '"Done" is reserved for the automatic completed-sessions group; use a project folder name instead'
+                    );
+                  }
                   const id =
                     normalizeBotBoardEntityId(args.folderId) ?? `fld_${randomUUID().slice(0, 8)}`;
                   if (existing.folders.some((f) => f.id === id)) {
@@ -907,6 +913,11 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
                 }
                 case 'update_folder': {
                   if (!args.folderId) throw new Error('folderId is required');
+                  if (args.label && isReservedBotBoardFolderLabel(args.label)) {
+                    throw new Error(
+                      '"Done" is reserved for the automatic completed-sessions group; use a project folder name instead'
+                    );
+                  }
                   if (!existing.folders.some((f) => f.id === args.folderId)) {
                     throw new Error(`Unknown folderId: ${args.folderId}`);
                   }

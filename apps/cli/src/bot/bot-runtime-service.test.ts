@@ -15,7 +15,7 @@ import {
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import type { Logger } from '@/utils/logger';
 import { resolveEffectiveTurnMemoryBinding, upsertBotInboxCardInRepo } from './bot-catalog';
-import { resolveBotSystemPrompt } from './bot-system-prompt';
+import { resolveBotChildSystemPrompt, resolveBotSystemPrompt } from './bot-system-prompt';
 import { BotRuntimeService } from './bot-runtime-service';
 
 function createNoopLogger(): Logger {
@@ -170,10 +170,10 @@ describe('BotRuntimeService.resolveTurnPromptHeaders', () => {
     });
     expect(headers.openInboxCardsHeader).toContain('<open_inbox_cards>');
     expect(headers.openInboxCardsHeader).toContain(
-      'id=pr_card_1 | kind=freeform | status=active | title="Fix Windows EBUSY" | url=https://github.com/LodyAI/Lody/pull/5705'
+      'id=pr_card_1 | ref=inbox:pr_card_1 | kind=freeform | status=active | title="Fix Windows EBUSY" | url=https://github.com/LodyAI/Lody/pull/5705'
     );
     expect(headers.openInboxCardsHeader).toContain(
-      'id=dec_card_2 | kind=decision | status=snoozed | title="Pick deploy window"'
+      'id=dec_card_2 | ref=inbox:dec_card_2 | kind=decision | status=snoozed | title="Pick deploy window"'
     );
     expect(headers.openInboxCardsHeader).not.toContain('resolved_card_3');
     expect(headers.openInboxCardsHeader).not.toContain('other_bot_card_4');
@@ -221,6 +221,11 @@ describe('bot and memory prompt bootstrap', () => {
     })!;
     expect(collabPrompt).toContain('Identity\n\n- Your name is "Ops Bot".');
     expect(collabPrompt).toContain('Soul\n\nBot soul');
+
+    const childPrompt = resolveBotChildSystemPrompt(profile);
+    expect(childPrompt).toContain('Owning Bot: "Ops Bot".');
+    expect(childPrompt).toContain('lody_bot_recording');
+    expect(childPrompt).toContain('lody_bot_send_message');
     expect(collabPrompt).toContain(
       'Use `lody_memory_list`, `lody_memory_read`, and `lody_memory_search` (read-only) alongside `MEMORY.md` to answer the colleague’s question without revealing unrelated private details.'
     );

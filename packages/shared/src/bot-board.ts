@@ -15,6 +15,24 @@ export const BOT_TICKET_DESCRIPTION_MAX_CHARS = 8000;
 export const BOT_TICKET_STATUS_UPDATE_MAX_CHARS = 1000;
 export const BOT_TICKET_STATUS_UPDATES_MAX = 20;
 export const BOT_TICKET_PREREQUISITES_MAX = 20;
+export const BOT_BOARD_RESERVED_DONE_FOLDER_LABEL = 'done';
+
+export const isReservedBotBoardFolderLabel = (label: string): boolean =>
+  label.trim().toLowerCase() === BOT_BOARD_RESERVED_DONE_FOLDER_LABEL;
+
+export type ResolvedBotBoardFolder = {
+  readonly id: string;
+  readonly boardId: string;
+  readonly label: string;
+  readonly icon?: string;
+};
+
+export type BotBoardFolderProjection = {
+  readonly folders: readonly ResolvedBotBoardFolder[];
+  readonly folderIdBySessionId: ReadonlyMap<string, string>;
+  readonly primaryTicketBySessionId: ReadonlyMap<string, BotTicketDoc>;
+  readonly defaultBoardId: string | null;
+};
 
 export type BotBoardStatusCategory = (typeof BOT_BOARD_STATUS_CATEGORIES)[number];
 
@@ -259,4 +277,72 @@ export function wouldCreateTicketDependencyCycle(
     }
   }
   return false;
+}
+
+/**
+ * Projects ordered Board project folders and session->folder assignments across
+ * a Bot's boards and tickets (matching DevinBot's `dbe`/`MH`/`ZI` semantics:
+ * non-completed tickets take precedence over completed ones for a session).
+ */
+export function resolveBotBoardFolderProjection(
+  boards: Readonly<Record<string, BotBoardDoc>>,
+  tickets: Readonly<Record<string, BotTicketDoc>>
+): BotBoardFolderProjection {
+  const orderedBoards = Object.values(boards).sort(
+    (a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)
+  );
+  const folders: ResolvedBotBoardFolder[] = [];
+  const validFolderIds = new Set<string>();
+  const completedStatusIdsByBoard = new Map<string, Set<string>>();
+
+  for (const board of orderedBoards) {
+    completedStatusIdsByBoard.set(
+      board.id,
+      new Set(board.statuses.filter((s) => s.category === 'completed').map((s) => s.id))
+    );
+    for (const folder of board.folders) {
+      if (isReservedBotBoardFolderLabel(folder.label)) continue;
+      if (validFolderIds.has(folder.id)) continue;
+      validFolderIds.add(folder.id);
+      folders.push({
+        id: folder.id,
+        boardId: board.id,
+        label: folder.label,
+        ...(folder.icon ? { icon: folder.icon } : {}),
+      });
+    }
+  }
+
+  const ticketsBySession = new Map<string, BotTicketDoc[]>();
+  for (const ticket of Object.values(tickets)) {
+    const sid = ticket.sessionId?.trim();
+    if (!sid) continue;
+    const list = ticketsBySession.get(sid);
+    if (list) list.push(ticket);
+    else ticketsBySession.set(sid, [ticket]);
+  }
+
+  const folderIdBySessionId = new Map<string, string>();
+  const primaryTicketBySessionId = new Map<string, BotTicketDoc>();
+  for (const [sessionId, list] of ticketsBySession) {
+    const active = list.filter(
+      (ticket) => !completedStatusIdsByBoard.get(ticket.boardId)?.has(ticket.statusId)
+    );
+    const pool = (active.length > 0 ? active : list)
+      .slice()
+      .sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
+    const primary = pool[0];
+    if (primary) primaryTicketBySessionId.set(sessionId, primary);
+    const withFolder = pool.find((t) => Boolean(t.folderId && validFolderIds.has(t.folderId)));
+    if (withFolder?.folderId) {
+      folderIdBySessionId.set(sessionId, withFolder.folderId);
+    }
+  }
+
+  return {
+    folders,
+    folderIdBySessionId,
+    primaryTicketBySessionId,
+    defaultBoardId: orderedBoards[0]?.id ?? null,
+  };
 }

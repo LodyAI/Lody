@@ -3,10 +3,14 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   formatBotChatDisplayTitle,
+  getServerNow,
+  resolveBotBoardFolderProjection,
   sortBotInboxCards,
   type BotChatDoc,
   type BotChatLayout,
   type BotId,
+  type BotTicketDoc,
+  type SessionId,
   type WorkspaceBot,
 } from '@lody/shared';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
@@ -29,7 +33,13 @@ import { getAllAgentConfigAtom } from '@/atoms';
 import { useBotInboxCards } from '@/hooks/use-bot-inbox-cards';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { useStableNow } from '@/hooks/use-stable-now';
-import { resolveBotAvatarUrl, useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
+import {
+  resolveBotAvatarUrl,
+  useWorkspaceBotBoards,
+  useWorkspaceBotTicketActions,
+  useWorkspaceBotTickets,
+  useWorkspaceBotsCatalog,
+} from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import { getAppShareUrl } from '@/lib/app-location';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
@@ -265,7 +275,63 @@ const styles = stylex.create({
     gap: 1,
     paddingLeft: space[2],
   },
+  sectionHeaderRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[1],
+  },
+  groupingBtn: {
+    appearance: 'none',
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+    paddingBlock: 2,
+    paddingInline: 6,
+    borderWidth: 0,
+    borderRadius: radius.small,
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': colors.secondaryBackground,
+    },
+    color: {
+      default: colors.tertiaryLabel,
+      ':hover': colors.label,
+    },
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    cursor: 'pointer',
+  },
+  folderEmoji: {
+    fontSize: 12,
+    lineHeight: 1,
+    flexShrink: 0,
+  },
+  dropTargetRow: {
+    backgroundColor: `color-mix(in oklab, ${colors.accent} 14%, transparent)`,
+    color: colors.label,
+  },
 });
+
+const BOT_SIDEBAR_SESSIONS_GROUPING_STORAGE_KEY = 'lody:botSidebarSessionsGrouping:v1';
+const BOT_SIDEBAR_DRAG_SESSION_MIME = 'application/x-lody-bot-session-id';
+const NO_FOLDER_GROUP_KEY = '__no_folder__';
+
+type BotSidebarSessionsGrouping = 'folder' | 'status' | 'none';
+
+function readStoredSessionsGrouping(): BotSidebarSessionsGrouping {
+  try {
+    const raw = window.localStorage.getItem(BOT_SIDEBAR_SESSIONS_GROUPING_STORAGE_KEY);
+    if (raw === 'folder' || raw === 'status' || raw === 'none') return raw;
+  } catch {
+    // ignore storage errors
+  }
+  return 'folder';
+}
+
+function isEmojiIcon(icon: string): boolean {
+  return /[^\x20-\x7E]/.test(icon);
+}
 
 function formatCompactAge(timestampMs: number | undefined, nowMs: number): string {
   if (!timestampMs || !Number.isFinite(timestampMs)) return '';
@@ -300,13 +366,36 @@ function BotSidebarContextSections({
   const { t } = useTranslation();
   const nowMs = useStableNow().getTime();
   const { cards } = useBotInboxCards({ enabled: true });
+  const boards = useWorkspaceBotBoards(botId);
+  const tickets = useWorkspaceBotTickets(botId);
+  const { upsert: upsertBotTicket } = useWorkspaceBotTicketActions();
   const [deckSelection, setDeckSelection] = useAtom(botNeedsYouDeckSelectionAtom);
   const [needsYouOpen, setNeedsYouOpen] = useState(true);
   const [sessionsOpen, setSessionsOpen] = useState(true);
   const [doneOpen, setDoneOpen] = useState(false);
+  const [grouping, setGrouping] = useState<BotSidebarSessionsGrouping>(readStoredSessionsGrouping);
   const [collapsedSessionGroups, setCollapsedSessionGroups] = useState<
     Readonly<Record<string, boolean>>
   >({});
+  const [dragOverFolderKey, setDragOverFolderKey] = useState<string | null>(null);
+
+  const cycleSessionsGrouping = () => {
+    setGrouping((prev) => {
+      const next: BotSidebarSessionsGrouping =
+        prev === 'folder' ? 'status' : prev === 'status' ? 'none' : 'folder';
+      try {
+        window.localStorage.setItem(BOT_SIDEBAR_SESSIONS_GROUPING_STORAGE_KEY, next);
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const boardProjection = useMemo(
+    () => resolveBotBoardFolderProjection(boards, tickets),
+    [boards, tickets]
+  );
 
   const inboxBuckets = useMemo(() => {
     const mine = Object.values(cards).filter((c) => c.botId === botId);
@@ -336,21 +425,121 @@ function BotSidebarContextSections({
     [conversations]
   );
   const activeSessionGroups = useMemo(() => {
-    const hasAnyGroup = activeConversations.some((c) => Boolean(c.groupLabel));
-    if (!hasAnyGroup) return null;
-    const NO_FOLDER_KEY = '__no_folder__';
+    if (grouping === 'none') return null;
+
+    if (grouping === 'status') {
+      const needsYouItems = conversations.filter((c) => c.bucket === 'needsYou');
+      const workingItems = conversations.filter((c) => c.bucket === 'working');
+      const doneItems = conversations.filter((c) => c.bucket === 'accepted');
+      const out: Array<{
+        readonly key: string;
+        readonly label: string;
+        readonly kind: 'board_folder' | 'local' | 'github' | 'machine' | 'status' | 'none';
+        readonly statusTone?: 'needsYou' | 'working' | 'done';
+        readonly icon?: string;
+        readonly boardId?: string;
+        readonly folderId?: string | null;
+        readonly droppable?: boolean;
+        readonly defaultCollapsed?: boolean;
+        readonly items: BotNavigationConversation[];
+      }> = [];
+      if (needsYouItems.length > 0) {
+        out.push({
+          key: 'status:needsYou',
+          label: t('inbox.bot.needsYou', 'Needs you'),
+          kind: 'status',
+          statusTone: 'needsYou',
+          items: needsYouItems,
+        });
+      }
+      if (workingItems.length > 0) {
+        out.push({
+          key: 'status:working',
+          label: t('bot.board.working', 'Working'),
+          kind: 'status',
+          statusTone: 'working',
+          items: workingItems,
+        });
+      }
+      if (doneItems.length > 0) {
+        out.push({
+          key: 'status:done',
+          label: t('bot.board.done', 'Done'),
+          kind: 'status',
+          statusTone: 'done',
+          defaultCollapsed: true,
+          items: doneItems,
+        });
+      }
+      return out;
+    }
+
+    // `folder` grouping: exact DevinBot Board Folders first (with icon/emoji + drag-to-move),
+    // falling back to project/repo origin only when no Board Folders exist yet.
+    if (boardProjection.folders.length > 0) {
+      const byFolderId = new Map<string, BotNavigationConversation[]>();
+      for (const conv of activeConversations) {
+        const assignedFolderId =
+          boardProjection.folderIdBySessionId.get(conv.id) ?? NO_FOLDER_GROUP_KEY;
+        const list = byFolderId.get(assignedFolderId);
+        if (list) list.push(conv);
+        else byFolderId.set(assignedFolderId, [conv]);
+      }
+      const groups: Array<{
+        readonly key: string;
+        readonly label: string;
+        readonly kind: 'board_folder' | 'local' | 'github' | 'machine' | 'status' | 'none';
+        readonly statusTone?: 'needsYou' | 'working' | 'done';
+        readonly icon?: string;
+        readonly boardId?: string;
+        readonly folderId?: string | null;
+        readonly droppable?: boolean;
+        readonly defaultCollapsed?: boolean;
+        readonly items: BotNavigationConversation[];
+      }> = [];
+      for (const folder of boardProjection.folders) {
+        const items = byFolderId.get(folder.id) ?? [];
+        if (items.length === 0) continue;
+        groups.push({
+          key: `folder:${folder.id}`,
+          label: folder.label,
+          kind: 'board_folder',
+          ...(folder.icon ? { icon: folder.icon } : {}),
+          boardId: folder.boardId,
+          folderId: folder.id,
+          droppable: true,
+          items,
+        });
+      }
+      const unfiled = byFolderId.get(NO_FOLDER_GROUP_KEY) ?? [];
+      if (unfiled.length > 0) {
+        groups.push({
+          key: NO_FOLDER_GROUP_KEY,
+          label: t('bot.sidebar.noFolder', 'No folder'),
+          kind: 'none',
+          boardId: boardProjection.defaultBoardId ?? undefined,
+          folderId: null,
+          droppable: Boolean(boardProjection.defaultBoardId),
+          items: unfiled,
+        });
+      }
+      return groups;
+    }
+
+    const hasAnyOriginGroup = activeConversations.some((c) => Boolean(c.groupLabel));
+    if (!hasAnyOriginGroup) return null;
     const byKey = new Map<
       string,
       {
         readonly key: string;
         readonly label: string;
-        readonly kind: 'local' | 'github' | 'machine' | 'none';
+        readonly kind: 'board_folder' | 'local' | 'github' | 'machine' | 'status' | 'none';
         readonly items: BotNavigationConversation[];
         latestAt: number;
       }
     >();
     for (const conv of activeConversations) {
-      const key = conv.groupKey ?? NO_FOLDER_KEY;
+      const key = conv.groupKey ?? NO_FOLDER_GROUP_KEY;
       const label = conv.groupLabel ?? t('bot.sidebar.noFolder', 'No folder');
       const kind = conv.groupKind ?? 'none';
       const existing = byKey.get(key);
@@ -363,14 +552,72 @@ function BotSidebarContextSections({
       }
     }
     return Array.from(byKey.values()).sort((a, b) => {
-      if (a.key === NO_FOLDER_KEY && b.key !== NO_FOLDER_KEY) return 1;
-      if (b.key === NO_FOLDER_KEY && a.key !== NO_FOLDER_KEY) return -1;
+      if (a.key === NO_FOLDER_GROUP_KEY && b.key !== NO_FOLDER_GROUP_KEY) return 1;
+      if (b.key === NO_FOLDER_GROUP_KEY && a.key !== NO_FOLDER_GROUP_KEY) return -1;
       return b.latestAt - a.latestAt || a.label.localeCompare(b.label);
     });
-  }, [activeConversations, t]);
+  }, [activeConversations, boardProjection, conversations, grouping, t]);
 
-  const toggleSessionGroup = (groupKey: string) => {
-    setCollapsedSessionGroups((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));
+  const handleDropSessionOnFolder = useCallback(
+    async (
+      sessionId: string,
+      targetBoardId: string | undefined,
+      targetFolderId: string | null | undefined
+    ) => {
+      const existingTicket = boardProjection.primaryTicketBySessionId.get(sessionId);
+      const now = getServerNow();
+      if (existingTicket) {
+        if ((existingTicket.folderId ?? null) === (targetFolderId ?? null)) return;
+        const nextTicket: BotTicketDoc = {
+          ...existingTicket,
+          ...(targetFolderId ? { folderId: targetFolderId } : {}),
+          updatedAt: now,
+        };
+        if (!targetFolderId) delete (nextTicket as { folderId?: string }).folderId;
+        try {
+          await upsertBotTicket(botId, nextTicket);
+        } catch {
+          toast.error(t('bot.sidebar.moveFolderFailed', 'Could not move session folder'));
+        }
+        return;
+      }
+      const boardId = targetBoardId ?? boardProjection.defaultBoardId;
+      if (!boardId) return;
+      const board = boards[boardId];
+      if (!board) return;
+      const conv = conversations.find((c) => c.id === sessionId);
+      const statusId =
+        board.statuses.find((s) => s.category === 'started')?.id ?? board.statuses[0]?.id ?? 'todo';
+      const newTicket: BotTicketDoc = {
+        v: 1,
+        id: `tkt_${uuid().slice(0, 10)}`,
+        boardId,
+        botId,
+        statusId,
+        ...(targetFolderId ? { folderId: targetFolderId } : {}),
+        title: conv?.title ?? sessionId,
+        description: '',
+        statusUpdates: [],
+        prerequisiteIds: [],
+        sessionId: sessionId as SessionId,
+        dispatchState: 'claimed',
+        createdAt: now,
+        updatedAt: now,
+      };
+      try {
+        await upsertBotTicket(botId, newTicket);
+      } catch {
+        toast.error(t('bot.sidebar.moveFolderFailed', 'Could not move session folder'));
+      }
+    },
+    [boardProjection, boards, botId, conversations, t, upsertBotTicket]
+  );
+
+  const toggleSessionGroup = (groupKey: string, defaultCollapsed = false) => {
+    setCollapsedSessionGroups((prev) => ({
+      ...prev,
+      [groupKey]: !(prev[groupKey] ?? defaultCollapsed),
+    }));
   };
 
   const renderSessionRow = (conv: BotNavigationConversation, isDone = false) => (
@@ -379,13 +626,15 @@ function BotSidebarContextSections({
       type="button"
       draggable
       data-bot-sidebar-session={conv.id}
-      onDragStart={(event) =>
+      onDragStart={(event) => {
+        event.dataTransfer.setData(BOT_SIDEBAR_DRAG_SESSION_MIME, conv.id);
         startSessionMentionDrag(event, {
           sessionId: conv.id,
           title: conv.title,
           placeable: false,
-        })
-      }
+        });
+      }}
+      onDragEnd={() => setDragOverFolderKey(null)}
       onClick={() => onOpenConversation(botId, conv.id)}
       {...stylex.props(
         styles.contextRow,
@@ -520,21 +769,41 @@ function BotSidebarContextSections({
       <section
         aria-label={t('bot.sidebar.sessions', 'Sessions')}
         data-bot-sidebar-section="sessions"
+        data-bot-sidebar-sessions-grouping={grouping}
         {...stylex.props(styles.contextSection)}
       >
-        <button
-          type="button"
-          aria-expanded={sessionsOpen}
-          onClick={() => setSessionsOpen((v) => !v)}
-          {...stylex.props(styles.sectionTrigger)}
-        >
-          <span>{t('bot.sidebar.sessions', 'Sessions')}</span>
-          {sessionsOpen ? (
-            <ChevronDown size={12} aria-hidden="true" />
-          ) : (
-            <ChevronRight size={12} aria-hidden="true" />
-          )}
-        </button>
+        <div {...stylex.props(styles.sectionHeaderRow)}>
+          <button
+            type="button"
+            aria-expanded={sessionsOpen}
+            onClick={() => setSessionsOpen((v) => !v)}
+            {...stylex.props(styles.sectionTrigger)}
+          >
+            <span>{t('bot.sidebar.sessions', 'Sessions')}</span>
+            {sessionsOpen ? (
+              <ChevronDown size={12} aria-hidden="true" />
+            ) : (
+              <ChevronRight size={12} aria-hidden="true" />
+            )}
+          </button>
+          {conversations.length > 0 ? (
+            <button
+              type="button"
+              data-bot-sidebar-sessions-grouping-toggle=""
+              title={t('bot.sidebar.switchGrouping', 'Switch grouping (Folder / Status / Flat)')}
+              onClick={cycleSessionsGrouping}
+              {...stylex.props(styles.groupingBtn)}
+            >
+              <span>
+                {grouping === 'folder'
+                  ? t('bot.sidebar.groupFolder', 'Folder')
+                  : grouping === 'status'
+                    ? t('bot.sidebar.groupStatus', 'Status')
+                    : t('bot.sidebar.groupFlat', 'List')}
+              </span>
+            </button>
+          ) : null}
+        </div>
 
         {sessionsOpen ? (
           <>
@@ -546,28 +815,95 @@ function BotSidebarContextSections({
 
             {activeSessionGroups
               ? activeSessionGroups.map((group) => {
-                  const isCollapsed = collapsedSessionGroups[group.key] === true;
+                  const defaultCollapsed =
+                    'defaultCollapsed' in group && group.defaultCollapsed === true;
+                  const isCollapsed = collapsedSessionGroups[group.key] ?? defaultCollapsed;
+                  const isDroppable = 'droppable' in group && group.droppable === true;
+                  const isDropTarget = isDroppable && dragOverFolderKey === group.key;
+                  const iconText = 'icon' in group ? group.icon : undefined;
                   const GroupIcon =
                     group.kind === 'github'
                       ? GitBranch
                       : group.kind === 'machine'
                         ? Laptop
                         : Folder;
+                  const isDoneStatusGroup = 'statusTone' in group && group.statusTone === 'done';
                   return (
-                    <div key={group.key} data-bot-sidebar-session-group={group.key}>
+                    <div
+                      key={group.key}
+                      data-bot-sidebar-session-group={group.key}
+                      onDragOver={
+                        isDroppable
+                          ? (event) => {
+                              if (
+                                event.dataTransfer.types.includes(BOT_SIDEBAR_DRAG_SESSION_MIME)
+                              ) {
+                                event.preventDefault();
+                                event.dataTransfer.dropEffect = 'move';
+                                if (dragOverFolderKey !== group.key) {
+                                  setDragOverFolderKey(group.key);
+                                }
+                              }
+                            }
+                          : undefined
+                      }
+                      onDragLeave={
+                        isDroppable
+                          ? () => {
+                              if (dragOverFolderKey === group.key) setDragOverFolderKey(null);
+                            }
+                          : undefined
+                      }
+                      onDrop={
+                        isDroppable
+                          ? (event) => {
+                              const draggedId = event.dataTransfer.getData(
+                                BOT_SIDEBAR_DRAG_SESSION_MIME
+                              );
+                              setDragOverFolderKey(null);
+                              if (!draggedId) return;
+                              event.preventDefault();
+                              void handleDropSessionOnFolder(
+                                draggedId,
+                                'boardId' in group ? group.boardId : undefined,
+                                'folderId' in group ? group.folderId : null
+                              );
+                            }
+                          : undefined
+                      }
+                    >
                       <button
                         type="button"
                         aria-expanded={!isCollapsed}
                         data-bot-sidebar-session-group-toggle={group.key}
-                        onClick={() => toggleSessionGroup(group.key)}
-                        {...stylex.props(styles.contextRow, styles.contextRowMuted)}
+                        onClick={() => toggleSessionGroup(group.key, defaultCollapsed)}
+                        {...stylex.props(
+                          styles.contextRow,
+                          styles.contextRowMuted,
+                          isDropTarget && styles.dropTargetRow
+                        )}
                       >
                         {isCollapsed ? (
                           <ChevronRight size={12} aria-hidden="true" />
                         ) : (
                           <ChevronDown size={12} aria-hidden="true" />
                         )}
-                        <GroupIcon size={12} aria-hidden="true" />
+                        {'statusTone' in group && group.statusTone ? (
+                          <span
+                            aria-hidden="true"
+                            {...stylex.props(
+                              styles.dot,
+                              group.statusTone === 'needsYou' && styles.dotBlocking,
+                              group.statusTone === 'working' && styles.dotWorking
+                            )}
+                          />
+                        ) : iconText && isEmojiIcon(iconText) ? (
+                          <span aria-hidden="true" {...stylex.props(styles.folderEmoji)}>
+                            {iconText}
+                          </span>
+                        ) : (
+                          <GroupIcon size={12} aria-hidden="true" />
+                        )}
                         <span {...stylex.props(styles.contextRowTitle)} title={group.label}>
                           {group.label}
                         </span>
@@ -575,7 +911,7 @@ function BotSidebarContextSections({
                       </button>
                       {!isCollapsed ? (
                         <div {...stylex.props(styles.subGroupList)}>
-                          {group.items.map((conv) => renderSessionRow(conv))}
+                          {group.items.map((conv) => renderSessionRow(conv, isDoneStatusGroup))}
                         </div>
                       ) : null}
                     </div>
@@ -583,7 +919,7 @@ function BotSidebarContextSections({
                 })
               : activeConversations.map((conv) => renderSessionRow(conv))}
 
-            {doneConversations.length > 0 ? (
+            {grouping !== 'status' && doneConversations.length > 0 ? (
               <>
                 <button
                   type="button"

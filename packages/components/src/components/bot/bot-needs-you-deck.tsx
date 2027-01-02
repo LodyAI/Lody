@@ -4,6 +4,7 @@ import {
   isGenericInboxSettleAllowed,
   parsePermissionSubjectRef,
   parseSecretSubjectRef,
+  resolveBotBoardFolderProjection,
   sortBotInboxCards,
   type BotId,
   type BotInboxAttachment,
@@ -28,6 +29,7 @@ import {
   Clock,
   ExternalLink,
   FileText,
+  Folder,
   GitPullRequest,
   Info,
   KeyRound,
@@ -47,6 +49,7 @@ import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { parseGitHubReferenceUrl } from '@/components/ai-gui/github-reference-link';
 import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
 import { useBotInboxCards } from '@/hooks/use-bot-inbox-cards';
+import { useWorkspaceBotBoards, useWorkspaceBotTickets } from '@/hooks/use-workspace-bots-catalog';
 import { useGitHubPrDetails } from '@/hooks/use-github-pr-details';
 import { sendBotInboxAction } from '@/lib/bot-inbox-client';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
@@ -337,6 +340,36 @@ const styles = stylex.create({
   bucketCount: {
     color: colors.secondaryLabel,
     fontVariantNumeric: 'tabular-nums',
+  },
+  folderFilterBtn: {
+    appearance: 'none',
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 5,
+    marginLeft: 4,
+    paddingBlock: 3,
+    paddingInline: 8,
+    borderWidth: 0,
+    borderRadius: radius.small,
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': colors.hoverFill,
+    },
+    color: {
+      default: colors.secondaryLabel,
+      ':hover': colors.label,
+    },
+    fontFamily: 'inherit',
+    fontSize: 13,
+    lineHeight: '18px',
+    cursor: 'pointer',
+    maxWidth: 160,
+  },
+  folderFilterLabel: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
   },
   headerRight: {
     display: 'inline-flex',
@@ -1337,6 +1370,7 @@ export function BotNeedsYouDeck({
   const [error, setError] = useState<string | null>(null);
   const [retryFn, setRetryFn] = useState<(() => void) | null>(null);
   const [docPreviewOpen, setDocPreviewOpen] = useState(false);
+  const [selectedFolderKey, setSelectedFolderKey] = useState<string | null>(null);
   const primaryRef = useRef<HTMLButtonElement | null>(null);
 
   const buckets = useMemo(() => {
@@ -1359,11 +1393,72 @@ export function BotNeedsYouDeck({
   }, [botId, cards]);
 
   const activeBucket: DeckBucket = selection?.bucket ?? 'active';
-  const bucketItems = buckets[activeBucket];
+  const rawBucketItems = buckets[activeBucket];
+  const isSelectionOpen = Boolean(
+    selection && rawBucketItems.some((c) => c.id === selection.cardId)
+  );
+  const boards = useWorkspaceBotBoards(isSelectionOpen ? botId : null);
+  const tickets = useWorkspaceBotTickets(isSelectionOpen ? botId : null);
+  const boardProjection = useMemo(
+    () => resolveBotBoardFolderProjection(boards, tickets),
+    [boards, tickets]
+  );
+  const folderOptions = useMemo(() => {
+    if (boardProjection.folders.length === 0) return [];
+    const NO_FOLDER_KEY = '__no_folder__';
+    const byKey = new Map<string, BotInboxCardDoc[]>();
+    let hasMatchedFolder = false;
+    for (const card of rawBucketItems) {
+      const folderId =
+        (card.sourceSessionId
+          ? boardProjection.folderIdBySessionId.get(card.sourceSessionId)
+          : undefined) ?? NO_FOLDER_KEY;
+      if (folderId !== NO_FOLDER_KEY) hasMatchedFolder = true;
+      const list = byKey.get(folderId);
+      if (list) list.push(card);
+      else byKey.set(folderId, [card]);
+    }
+    if (!hasMatchedFolder) return [];
+    const opts: Array<{
+      readonly key: string;
+      readonly label: string;
+      readonly icon?: string;
+      readonly items: BotInboxCardDoc[];
+    }> = [];
+    for (const folder of boardProjection.folders) {
+      const items = byKey.get(folder.id);
+      if (!items?.length) continue;
+      opts.push({
+        key: folder.id,
+        label: folder.label,
+        ...(folder.icon ? { icon: folder.icon } : {}),
+        items,
+      });
+    }
+    const unfiled = byKey.get(NO_FOLDER_KEY);
+    if (unfiled?.length) {
+      opts.push({
+        key: NO_FOLDER_KEY,
+        label: t('bot.sidebar.noFolder', 'No folder'),
+        items: unfiled,
+      });
+    }
+    return opts;
+  }, [boardProjection, rawBucketItems, t]);
+  const activeFolderOption = selectedFolderKey
+    ? (folderOptions.find((f) => f.key === selectedFolderKey) ?? null)
+    : null;
+  const bucketItems = activeFolderOption ? activeFolderOption.items : rawBucketItems;
   const currentIndex = selection ? bucketItems.findIndex((c) => c.id === selection.cardId) : -1;
   const item = currentIndex >= 0 ? bucketItems[currentIndex] : undefined;
   const isExpanded = Boolean(item);
   const deferredCount = buckets.held.length + buckets.snoozed.length;
+
+  useEffect(() => {
+    if (selectedFolderKey && !activeFolderOption) {
+      setSelectedFolderKey(null);
+    }
+  }, [activeFolderOption, selectedFolderKey]);
 
   useEffect(() => {
     onExpandedChange?.(isExpanded, holdPeeking);
@@ -1786,6 +1881,58 @@ export function BotNeedsYouDeck({
                   <span {...stylex.props(styles.bucketCount)}>
                     {`${currentIndex + 1}/${bucketItems.length}`}
                   </span>
+                  {folderOptions.length > 0 ? (
+                    <Menu.Root>
+                      <Menu.Trigger
+                        render={
+                          <button
+                            type="button"
+                            data-bot-deck-folder-filter=""
+                            {...stylex.props(styles.folderFilterBtn)}
+                          />
+                        }
+                      >
+                        {activeFolderOption?.icon &&
+                        /[^\x20-\x7E]/.test(activeFolderOption.icon) ? (
+                          <span aria-hidden="true">{activeFolderOption.icon}</span>
+                        ) : (
+                          <Folder size={13} aria-hidden="true" />
+                        )}
+                        <span {...stylex.props(styles.folderFilterLabel)}>
+                          {activeFolderOption
+                            ? activeFolderOption.label
+                            : t('inbox.bot.allFolders', 'All folders')}
+                        </span>
+                        <ChevronDown size={12} aria-hidden="true" />
+                      </Menu.Trigger>
+                      <Menu.Content align="start">
+                        <Menu.Item
+                          onClick={() => {
+                            setSelectedFolderKey(null);
+                            if (rawBucketItems[0]) {
+                              setSelection({ bucket: activeBucket, cardId: rawBucketItems[0].id });
+                            }
+                          }}
+                        >
+                          {`${t('inbox.bot.allFolders', 'All folders')} (${rawBucketItems.length})`}
+                        </Menu.Item>
+                        <Menu.Separator />
+                        {folderOptions.map((opt) => (
+                          <Menu.Item
+                            key={opt.key}
+                            onClick={() => {
+                              setSelectedFolderKey(opt.key);
+                              if (opt.items[0]) {
+                                setSelection({ bucket: activeBucket, cardId: opt.items[0].id });
+                              }
+                            }}
+                          >
+                            {`${opt.icon && /[^\x20-\x7E]/.test(opt.icon) ? `${opt.icon} ` : ''}${opt.label} (${opt.items.length})`}
+                          </Menu.Item>
+                        ))}
+                      </Menu.Content>
+                    </Menu.Root>
+                  ) : null}
                 </div>
 
                 <div {...stylex.props(styles.headerRight)}>

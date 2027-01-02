@@ -141,7 +141,11 @@ import { commitWorkspaceFlockChange, type McpCatalogWriteResult } from '@/lib/wo
 import type { BotToolsExposure } from '@/mcp/lody-mcp-http-protocol';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
-import { resolveBotSystemPrompt, type MemoryPromptBootstrap } from './bot-system-prompt';
+import {
+  resolveBotChildSystemPrompt,
+  resolveBotSystemPrompt,
+  type MemoryPromptBootstrap,
+} from './bot-system-prompt';
 import { resolveBotToolsExposureForSession } from './bot-tools-policy';
 
 type ReadableFlockDoc = WorkspaceFlockReadableFlock & BotFlockReadable;
@@ -1729,7 +1733,11 @@ export async function resolveBotSessionBootstrap(
         options?.requesterUserId
       );
       if (exposeBotTools !== 'none') {
-        return { ...ORDINARY_SESSION_BOOTSTRAP, exposeBotTools };
+        return {
+          ...ORDINARY_SESSION_BOOTSTRAP,
+          systemPrompt: resolveBotChildSystemPrompt(owningBot ? toBotProfile(owningBot) : null),
+          exposeBotTools,
+        };
       }
     }
     return ORDINARY_SESSION_BOOTSTRAP;

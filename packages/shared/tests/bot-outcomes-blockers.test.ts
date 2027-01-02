@@ -1,12 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
   BOT_BLOCKER_VERSION,
+  BOT_BOARD_VERSION,
   BOT_BUDGET_VERSION,
   BOT_METRIC_VERSION,
   SystemNoticeSchema,
   buildMetricBudgetSubjectRef,
   buildMetricProposalSubjectRef,
+  createDefaultBoardStatuses,
   evaluateBotBudgetCap,
+  isReservedBotBoardFolderLabel,
   normalizeBotBlockerDoc,
   normalizeBotBudgetDoc,
   normalizeBotMetricDoc,
@@ -15,16 +18,19 @@ import {
   readBotBlockersFromBotFlock,
   readBotBudgetsFromBotFlock,
   readBotMetricsFromBotFlock,
+  resolveBotBoardFolderProjection,
   resolveBotBudgetState,
   selectPrunableBotBlockerIds,
   writeBotBlockerToBotFlock,
   writeBotBudgetToBotFlock,
   writeBotMetricToBotFlock,
   type BotBlockerDoc,
+  type BotBoardDoc,
   type BotBudgetDoc,
   type BotFlockScanRow,
   type BotId,
   type BotMetricDoc,
+  type BotTicketDoc,
   type SessionId,
 } from '../src';
 
@@ -274,5 +280,67 @@ describe('Bot outcomes, budgets, and blockers', () => {
         meta: { query: 'connector', resultsCount: 2, createdAt: 1000, extra: true },
       }).success
     ).toBe(false);
+  });
+
+  it('projects Bot Board folders in order, rejects reserved Done label, and prefers active over completed tickets', () => {
+    expect(isReservedBotBoardFolderLabel('Done')).toBe(true);
+    expect(isReservedBotBoardFolderLabel('  done  ')).toBe(true);
+    expect(isReservedBotBoardFolderLabel('Auth')).toBe(false);
+
+    const botId = 'bot:primary:ws1:u1' as BotId;
+    const board: BotBoardDoc = {
+      v: BOT_BOARD_VERSION,
+      id: 'brd_1',
+      botId,
+      name: 'Main',
+      statuses: createDefaultBoardStatuses(),
+      folders: [
+        { id: 'fld_auth', label: 'Auth', icon: '🔐' },
+        { id: 'fld_ui', label: 'UI Polish', icon: '🎨' },
+        { id: 'fld_done', label: 'Done' },
+      ],
+      createdAt: 100,
+      updatedAt: 100,
+    };
+    const tickets: Record<string, BotTicketDoc> = {
+      t1: {
+        v: BOT_BOARD_VERSION,
+        id: 't1',
+        boardId: 'brd_1',
+        botId,
+        statusId: 'done',
+        folderId: 'fld_auth',
+        title: 'Old completed ticket',
+        description: '',
+        statusUpdates: [],
+        prerequisiteIds: [],
+        sessionId: 'sess-1' as SessionId,
+        dispatchState: 'claimed',
+        createdAt: 100,
+        updatedAt: 500,
+      },
+      t2: {
+        v: BOT_BOARD_VERSION,
+        id: 't2',
+        boardId: 'brd_1',
+        botId,
+        statusId: 'in_progress',
+        folderId: 'fld_ui',
+        title: 'Active UI ticket',
+        description: '',
+        statusUpdates: [],
+        prerequisiteIds: [],
+        sessionId: 'sess-1' as SessionId,
+        dispatchState: 'claimed',
+        createdAt: 200,
+        updatedAt: 300,
+      },
+    };
+
+    const projection = resolveBotBoardFolderProjection({ brd_1: board }, tickets);
+    expect(projection.folders.map((f) => f.id)).toEqual(['fld_auth', 'fld_ui']);
+    expect(projection.folderIdBySessionId.get('sess-1')).toBe('fld_ui');
+    expect(projection.primaryTicketBySessionId.get('sess-1')?.id).toBe('t2');
+    expect(projection.defaultBoardId).toBe('brd_1');
   });
 });

@@ -228,8 +228,8 @@ const avatarsRooms = createKeyedSharedFlockRoomRegistry<Readonly<Record<string, 
   applyEvents: applyBotAvatarsFlockEvents,
 });
 
-const EMPTY_BOT_BOARDS: Readonly<Record<string, BotBoardDoc>> = Object.freeze({});
-const EMPTY_BOT_TICKETS: Readonly<Record<string, BotTicketDoc>> = Object.freeze({});
+export const EMPTY_BOT_BOARDS: Readonly<Record<string, BotBoardDoc>> = Object.freeze({});
+export const EMPTY_BOT_TICKETS: Readonly<Record<string, BotTicketDoc>> = Object.freeze({});
 const EMPTY_BOT_CHATS: Readonly<Record<string, BotChatDoc>> = Object.freeze({});
 
 const botChatsRooms = createKeyedSharedFlockRoomRegistry<Readonly<Record<string, BotChatDoc>>>({
@@ -328,6 +328,28 @@ export const botAvatarsRoom = (
   return {
     subscribe: (listener) => avatarsRooms.subscribe(runtime, docId, listener),
     getSnapshot: () => avatarsRooms.peek(runtime, docId),
+  };
+};
+
+export const botBoardsRoom = (
+  runtime: WorkspaceRuntime,
+  botId: BotId
+): BotRoom<Readonly<Record<string, BotBoardDoc>>> => {
+  const docId = getBotStateFlockDocId(runtime.workspaceId, botId);
+  return {
+    subscribe: (listener) => boardsRooms.subscribe(runtime, docId, listener),
+    getSnapshot: () => boardsRooms.peek(runtime, docId),
+  };
+};
+
+export const botTicketsRoom = (
+  runtime: WorkspaceRuntime,
+  botId: BotId
+): BotRoom<Readonly<Record<string, BotTicketDoc>>> => {
+  const docId = getBotStateFlockDocId(runtime.workspaceId, botId);
+  return {
+    subscribe: (listener) => ticketsRooms.subscribe(runtime, docId, listener),
+    getSnapshot: () => ticketsRooms.peek(runtime, docId),
   };
 };
 

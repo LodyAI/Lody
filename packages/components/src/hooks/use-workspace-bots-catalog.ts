@@ -9,9 +9,11 @@ import {
   readSessionBotId,
   toBotProfile,
   type BotAvatarRow,
+  type BotBoardDoc,
   type BotCollabRequestDoc,
   type BotId,
   type BotProfile,
+  type BotTicketDoc,
   type BotWorkItemDoc,
   type SessionId,
   type SessionMeta,
@@ -23,17 +25,25 @@ import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useWorkspaceCatalogSelector } from '@/hooks/use-workspace-catalog';
 import {
   botAvatarsRoom,
+  botBoardsRoom,
   botCollabHistoryRoom,
   botRequestsRoom,
+  botTicketsRoom,
   botWorkItemsRoom,
   EMPTY_BOT_AVATAR_ROWS,
+  EMPTY_BOT_BOARDS,
   EMPTY_BOT_REQUESTS,
   EMPTY_BOT_REQUESTS_BY_BOT,
+  EMPTY_BOT_TICKETS,
   EMPTY_BOT_WORK_ITEMS,
   type BotRoom,
 } from '@/lib/bot-flock-rooms';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
-import { writeWorkspaceBot, writeWorkspaceBotWorkItem } from '@/lib/workspace-catalog-write';
+import {
+  writeWorkspaceBot,
+  writeWorkspaceBotTicket,
+  writeWorkspaceBotWorkItem,
+} from '@/lib/workspace-catalog-write';
 
 const subscribeToNothing = () => () => {};
 
@@ -273,6 +283,52 @@ export function useWorkspaceBotWorkItemActions(): {
     async (botId: BotId, workItem: BotWorkItemDoc) => {
       if (!runtime) throw new Error('Workspace runtime is unavailable');
       await writeWorkspaceBotWorkItem(runtime, botId, workItem);
+    },
+    [runtime]
+  );
+  return { upsert };
+}
+
+/**
+ * Lazily subscribes to task boards owned by `botId` in `{workspaceId}:bot:{botKey}`.
+ * Passing `null`/`undefined` opens zero rooms.
+ */
+export function useWorkspaceBotBoards(
+  botId: BotId | string | null | undefined
+): Readonly<Record<string, BotBoardDoc>> {
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const targetBotId = (botId?.trim() || null) as BotId | null;
+  const room = useMemo(
+    () => (runtime && targetBotId ? botBoardsRoom(runtime, targetBotId) : null),
+    [runtime, targetBotId]
+  );
+  return useBotRoom(room, EMPTY_BOT_BOARDS);
+}
+
+/**
+ * Lazily subscribes to task-board tickets owned by `botId` in `{workspaceId}:bot:{botKey}`.
+ * Passing `null`/`undefined` opens zero rooms.
+ */
+export function useWorkspaceBotTickets(
+  botId: BotId | string | null | undefined
+): Readonly<Record<string, BotTicketDoc>> {
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const targetBotId = (botId?.trim() || null) as BotId | null;
+  const room = useMemo(
+    () => (runtime && targetBotId ? botTicketsRoom(runtime, targetBotId) : null),
+    [runtime, targetBotId]
+  );
+  return useBotRoom(room, EMPTY_BOT_TICKETS);
+}
+
+export function useWorkspaceBotTicketActions(): {
+  upsert: (botId: BotId, ticket: BotTicketDoc) => Promise<void>;
+} {
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const upsert = useCallback(
+    async (botId: BotId, ticket: BotTicketDoc) => {
+      if (!runtime) throw new Error('Workspace runtime is unavailable');
+      await writeWorkspaceBotTicket(runtime, botId, ticket);
     },
     [runtime]
   );
