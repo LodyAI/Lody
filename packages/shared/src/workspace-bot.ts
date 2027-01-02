@@ -29,6 +29,17 @@ export const BOT_UNPROMPTED_MSG_CAP = 3;
 
 type BotKind = 'primary' | 'specialist';
 export type BotVisibility = 'private' | 'workspace';
+export type BotChildPermissionPolicy = 'bypass' | 'ask';
+export const DEFAULT_BOT_CHILD_PERMISSION_POLICY: BotChildPermissionPolicy = 'bypass';
+
+export const normalizeBotChildPermissionPolicy = (
+  raw: unknown
+): BotChildPermissionPolicy | undefined => (raw === 'bypass' || raw === 'ask' ? raw : undefined);
+
+export const resolveBotChildPermissionPolicy = (
+  bot?: Pick<WorkspaceBot, 'childPermissionPolicy'> | null
+): BotChildPermissionPolicy =>
+  bot?.childPermissionPolicy === 'ask' ? 'ask' : DEFAULT_BOT_CHILD_PERMISSION_POLICY;
 
 /** Model-scoped option keys permitted in `WorkspaceBot.runConfig.configOptionValues`. */
 export type BotRunConfigOptionKey = ModelScopedSessionDefaultConfigId;
@@ -83,6 +94,8 @@ export type WorkspaceBot = {
   readonly agentConfigId?: AgentConfigId;
   /** Optional Bot-level model & thinking overrides shared across all surfaces/channels. */
   readonly runConfig?: BotRunConfig;
+  /** Default permission policy for child sessions spawned by this Bot (defaults to `'bypass'`). */
+  readonly childPermissionPolicy?: BotChildPermissionPolicy;
   /** Optional mounted memory binding (at most one per Bot). */
   readonly memory?: MemoryBinding;
   /** Bot-level default MCP servers; explicit project-level `[]` disables still take precedence. */
@@ -103,6 +116,7 @@ export type BotProfile = {
   readonly description?: string;
   readonly memory?: MemoryBinding;
   readonly runConfig?: BotRunConfig;
+  readonly childPermissionPolicy?: BotChildPermissionPolicy;
   readonly avatarUrl?: string;
   readonly visibility: BotVisibility;
   readonly mcpServerIds?: readonly McpServerId[];
@@ -370,6 +384,7 @@ export const normalizeWorkspaceBot = (raw: unknown): WorkspaceBot | undefined =>
       ? (raw.agentConfigId.trim() as AgentConfigId)
       : undefined;
   const runConfig = normalizeBotRunConfig(raw.runConfig);
+  const childPermissionPolicy = normalizeBotChildPermissionPolicy(raw.childPermissionPolicy);
   const parsedMemory =
     raw.memory !== undefined ? MemoryBindingSchema.safeParse(raw.memory) : undefined;
   const memory = parsedMemory?.success ? parsedMemory.data : undefined;
@@ -392,6 +407,7 @@ export const normalizeWorkspaceBot = (raw: unknown): WorkspaceBot | undefined =>
     machineId: machineId as MachineId,
     ...(agentConfigId ? { agentConfigId } : {}),
     ...(runConfig ? { runConfig } : {}),
+    ...(childPermissionPolicy ? { childPermissionPolicy } : {}),
     ...(memory ? { memory } : {}),
     ...(mcpServerIds !== undefined ? { mcpServerIds } : {}),
     ...(skillNames ? { skillNames } : {}),

@@ -19,6 +19,7 @@ import {
   normalizeBotSkillNames,
   normalizeMemoryRepoDoc,
   readMemoryRepoFromFlock,
+  rebindBotActiveSessionWorkflowsInFlock,
   selectBotAgentConfig,
   serializeWorkspaceBotRow,
   verifyWorkspaceBot,
@@ -44,6 +45,7 @@ import {
 import {
   readOwnedWorkspaceBotStrict,
   readVerifiedWorkspaceBotsFromRepo,
+  withBotStateFlockWrite,
   writeVerifiedWorkspaceBot,
 } from '@/bot/bot-catalog';
 import { listMergedAgentConfigs } from '@/lib/agent-config-machine-flock';
@@ -648,6 +650,15 @@ export async function resetSpecialistBot(args: {
       await archiveSessionBestEffort(daemon.manager, createdSession.sessionId);
       throw error;
     }
+
+    await withBotStateFlockWrite(daemon.manager.repo, workspaceId, existing.id, (flock) =>
+      rebindBotActiveSessionWorkflowsInFlock(
+        flock,
+        previousSessionId,
+        createdSession.sessionId,
+        now
+      )
+    ).catch(() => {});
 
     await archiveSessionBestEffort(daemon.manager, previousSessionId);
 

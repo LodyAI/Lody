@@ -4,6 +4,7 @@ import {
   SESSION_FILE_MAX_SIZE_BYTES,
   SESSION_IMAGE_MAX_COUNT,
   SESSION_IMAGE_MAX_SIZE_BYTES,
+  formatBotActiveThreadWorkHint,
   formatBotChannelMessagePrompt,
   getWorkspaceFlockDocId,
   maskExternalId,
@@ -26,12 +27,14 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import {
+  readBotWorkItemsFromRepo,
   readWorkspaceBotByIdFromRepo,
   resolveBotHostStatus,
   watchFlockKeyPrefix,
   type FlockPrefixWatcher,
 } from '@/bot/bot-catalog';
 import { enqueueBotSessionTurn } from '@/bot/bot-turn-enqueue';
+import { listAliveSessionMetas } from '@/lib/command-runtime';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { reportIfWasmFault } from '@/lib/loro/wasm-runtime-health';
 import type { SessionInputAttachment } from '@/lib/session-input-content';
@@ -1747,7 +1750,7 @@ export class BotConnectionRuntime {
         return;
       }
 
-      const prompt = formatBotChannelMessagePrompt({
+      const rawPrompt = formatBotChannelMessagePrompt({
         message: effectiveMessage,
         verifiedOwner: isOwner,
         images: {
@@ -1765,6 +1768,48 @@ export class BotConnectionRuntime {
       const userTurnId = randomUUID();
       const workItemId =
         ctxRow.work_item_id || `ch_${connectionId.slice(0, 16)}_${contextSessionId.slice(0, 8)}`;
+
+      const activeThreadWorkHint = effectiveBotId
+        ? await Promise.race<string | null>([
+            (async () => {
+              try {
+                const [items, aliveSessions] = await Promise.all([
+                  readBotWorkItemsFromRepo(
+                    this.deps.manager.repo,
+                    this.deps.workspaceId,
+                    effectiveBotId
+                  ),
+                  listAliveSessionMetas(this.deps.manager),
+                ]);
+                const activeChild = aliveSessions
+                  .map((row) => row.meta)
+                  .find(
+                    (meta) =>
+                      !meta.isArchived &&
+                      (meta.openedBySessionId === contextSessionId ||
+                        meta.workItemId === workItemId)
+                  );
+                if (!activeChild) return null;
+                const matchedItem =
+                  items[activeChild.workItemId ?? activeChild.id] ?? items[workItemId];
+                if (matchedItem?.stage === 'done') return null;
+                return formatBotActiveThreadWorkHint({
+                  childSessionId: activeChild.id,
+                  title: activeChild.title ?? matchedItem?.title,
+                  stage: matchedItem?.stage,
+                  status: activeChild.status?.type,
+                });
+              } catch {
+                return null;
+              }
+            })(),
+            new Promise<null>((resolve) => {
+              const timer = setTimeout(() => resolve(null), 1500);
+              timer.unref?.();
+            }),
+          ])
+        : null;
+      const prompt = activeThreadWorkHint ? `${activeThreadWorkHint}\n${rawPrompt}` : rawPrompt;
 
       if (effectiveBotId) {
         const firstAttachment = ingested.attachments[0];

@@ -407,6 +407,7 @@ import { SidebarSpecialistBotsSection } from '@/components/bot/sidebar-specialis
 import { BotChatsHost } from '@/components/bot/bot-chats-host';
 import { useOpenBotConversation } from '@/components/bot/bot-hosted-session';
 import { useWorkspaceBots } from '@/components/bot/use-workspace-bots';
+import { useHandSessionToBot } from '@/components/bot/bot-session-lifecycle';
 import { useBotHostedSessions } from '@/hooks/use-bot-hosted-sessions';
 import {
   navigationPlacesAtom,
@@ -4568,6 +4569,13 @@ export function LoroAppSidebar({
     hostedSessions: showsRail ? botHostedSessions : null,
     untitledSession: defaultSessionTitle,
   });
+  const { handSessionToBot } = useHandSessionToBot();
+  const handleHandSessionToBot = useMemo(() => {
+    if (!botModeEnabled || !primaryBot) return undefined;
+    return (sessionId: string) => {
+      void handSessionToBot(sessionId as SessionId, primaryBot);
+    };
+  }, [botModeEnabled, handSessionToBot, primaryBot]);
   const [specialistBotDialog, setSpecialistBotDialog] = useState<
     | { open: false }
     | { open: true; mode: 'create'; visibility?: 'private' | 'workspace' }
@@ -4939,6 +4947,7 @@ export function LoroAppSidebar({
         pinSectionMenu={workspacePinSectionMenu}
         onCopySessionUrl={handleCopySessionUrl}
         onShareSessionWithTeam={handleRequestShareSession}
+        onHandSessionToBot={handleHandSessionToBot}
         onToggleProjectGroupCollapsed={handleToggleProjectGroupCollapsed}
         onNewInProjectGroup={handleNewInProjectGroup}
         onOpenProjectGroupSettings={handleOpenProjectGroupSettings}
@@ -4971,6 +4980,7 @@ export function LoroAppSidebar({
         pinSectionMenu={workspacePinSectionMenu}
         onCopySessionUrl={handleCopySessionUrl}
         onShareSessionWithTeam={handleRequestShareSession}
+        onHandSessionToBot={handleHandSessionToBot}
         onToggleRepoCollapsed={handleToggleRepoCollapsed}
         onEditRepoProject={handleEditRepoProject}
         onViewRepoPullRequests={handleViewRepoPullRequests}
@@ -5537,6 +5547,7 @@ export function LoroAppSidebar({
       pinSectionMenu={workspacePinSectionMenu}
       onCopySessionUrl={handleCopySessionUrl}
       onShareSessionWithTeam={handleRequestShareSession}
+      onHandSessionToBot={handleHandSessionToBot}
       onToggleChatsCollapsed={handleToggleChatsCollapsed}
       getSessionHref={getSessionHref}
     />
@@ -5585,6 +5596,7 @@ export function LoroAppSidebar({
       pinSectionMenu: workspacePinSectionMenu,
       onCopySessionUrl: handleCopySessionUrl,
       onShareSessionWithTeam: handleRequestShareSession,
+      onHandSessionToBot: handleHandSessionToBot,
       onToggleRepoCollapsed: handleToggleRepoCollapsed,
       onMoveRepo: handleMoveRepo,
       onOpenPullRequest: handleOpenTaskPullRequest,
@@ -5603,6 +5615,7 @@ export function LoroAppSidebar({
       handleSettleSession,
       handleMarkSessionUnread,
       handleCopySessionUrl,
+      handleHandSessionToBot,
       handleRenameSession,
       handleSetSessionParentConversation,
       handleRequestShareSession,

@@ -125,7 +125,11 @@ import { getDaemonWorkspace, type DaemonWorkspace } from '@/lib/session-command-
 import { createSessionBackend } from '@/session/session-backend';
 import { getLogger } from '@/utils/logger';
 import { formatWorkspaceBotForMcp, registerBotManageTool } from './bot-manage';
-import { registerBotWorkflowTools } from './bot-workflow-tools';
+import {
+  registerBotWorkflowTools,
+  type TicketDispatchChildInput,
+  type TicketDispatchChildResult,
+} from './bot-workflow-tools';
 import type { BotToolsExposure } from './lody-mcp-http-protocol';
 import type { McpSessionContext } from './lody-mcp-server';
 import type { createSessionToolRegistrar } from './session-tool-router';
@@ -939,6 +943,7 @@ export interface BotToolsDeps {
     turnId: string,
     callerMachineId: MachineId
   ) => Promise<AttachmentHistoryTurn | undefined>;
+  dispatchChildSession?: (input: TicketDispatchChildInput) => Promise<TicketDispatchChildResult>;
 }
 
 export interface BotCatalogContext {
@@ -2460,6 +2465,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
     registerSessionTool,
     isToolAllowed,
     resolveBotToolContext,
+    ...(deps.dispatchChildSession ? { dispatchChildSession: deps.dispatchChildSession } : {}),
     jsonTextResult,
     mcpErrorResult,
   });

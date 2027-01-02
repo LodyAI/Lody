@@ -11,6 +11,8 @@ import {
   machineSupportsGitHostControl,
   normalizeRemoteRepoRef,
   readSessionBotId,
+  resolveBotChildPermissionPolicy,
+  resolveBypassPermissionDispatchDefault,
   type BotId,
   type GitLabRepoRef,
   type RemoteRepoRef,
@@ -26,6 +28,7 @@ import {
   syncMcpCatalog,
   waitForMcpDefaultCatalog,
 } from '@/lib/workspace-mcp-store';
+import { readWorkspaceBotByIdFromRepo } from '@/bot/bot-catalog';
 import {
   getDaemonWorkspace,
   readEncryptedMachineAccess,
@@ -4939,6 +4942,7 @@ export async function validateSessionCreateOptions(args: {
     agentConfig: resolved.agentConfig,
     project: resolved.project,
     openedBySessionId: resolved.openedBySessionId,
+    ...(resolved.openedByBotId ? { openedByBotId: resolved.openedByBotId } : {}),
     dispatchConfig: args.dispatchConfig ?? resolveTurnDispatchConfig({}),
     ...(args.options.agentRoleId ? { agentRoleId: args.options.agentRoleId } : {}),
   });
@@ -4950,6 +4954,7 @@ export async function resolveEffectiveSessionCreateDispatchConfig(args: {
   agentConfig: AgentConfigMeta;
   project?: ProjectRef;
   openedBySessionId?: SessionId;
+  openedByBotId?: BotId;
   dispatchConfig: ResolvedTurnDispatchConfig;
   localOnly?: boolean;
   /** Matching immutable Turn evidence, checked against frozen inherited provenance. */
@@ -5022,6 +5027,27 @@ export async function resolveEffectiveSessionCreateDispatchConfig(args: {
               args.agentConfig
             )
           : undefined;
+  const explicitPermissionRequested =
+    dispatchConfig.modeId !== undefined ||
+    typeof dispatchConfig.configOptionValues?.mode === 'string' ||
+    typeof dispatchConfig.configOptionValues?.permission_mode === 'string' ||
+    dispatchConfig.runConfig?.planMode === true;
+  const botChildBypassEnabled =
+    Boolean(args.openedByBotId) &&
+    !explicitPermissionRequested &&
+    !args.agentRoleId &&
+    (await (async () => {
+      try {
+        const bot = await readWorkspaceBotByIdFromRepo(
+          args.manager.repo,
+          args.workspaceId,
+          args.openedByBotId!
+        );
+        return resolveBotChildPermissionPolicy(bot) === 'bypass';
+      } catch {
+        return true;
+      }
+    })());
   // Builtin Role/MCP creates often have no modeId. Read capabilities before
   // accepting so withBuiltinDefaultTurnMode cannot freeze an unoffered mode.
   const mayApplyBuiltinDefault =
@@ -5031,6 +5057,7 @@ export async function resolveEffectiveSessionCreateDispatchConfig(args: {
     inheritedDispatchConfig?.modeId === undefined &&
     typeof inheritedDispatchConfig?.configOptionValues?.mode !== 'string';
   const needsCapability =
+    botChildBypassEnabled ||
     mayApplyBuiltinDefault ||
     dispatchConfig.modeId !== undefined ||
     dispatchConfig.modelId !== undefined ||
@@ -5108,8 +5135,28 @@ export async function resolveEffectiveSessionCreateDispatchConfig(args: {
   });
   removeShadowedInheritedSelectors(inherited, requested.config, capability);
   const merged = mergeTurnDispatchConfig(requested.config, inherited, capability);
-  const effective = withBuiltinDefaultTurnMode(merged, args.agentConfig, capability);
+  let effective = withBuiltinDefaultTurnMode(merged, args.agentConfig, capability);
+  let appliedBotChildBypass = false;
+  if (botChildBypassEnabled) {
+    const bypassDefault = resolveBypassPermissionDispatchDefault(args.agentConfig, capability);
+    if (bypassDefault) {
+      effective = {
+        ...effective,
+        ...(bypassDefault.modeId ? { modeId: bypassDefault.modeId } : {}),
+        ...(bypassDefault.configOptionValues
+          ? {
+              configOptionValues: {
+                ...(effective.configOptionValues ?? {}),
+                ...bypassDefault.configOptionValues,
+              },
+            }
+          : {}),
+      };
+      appliedBotChildBypass = true;
+    }
+  }
   const derivedBuiltinDefault =
+    !appliedBotChildBypass &&
     effective.modeId === builtinDefault &&
     merged.modeId === undefined &&
     getTurnSelectorConfigOptionValue(merged.configOptionValues, capability, 'mode') === undefined;
@@ -5337,6 +5384,7 @@ export async function prepareSessionInput(
     agentConfig,
     project,
     ...(openedBySessionId ? { openedBySessionId } : {}),
+    ...(openedByBotId ? { openedByBotId } : {}),
     dispatchConfig,
     localOnly: ownerTarget !== undefined,
     ...(Object.hasOwn(authoredDispatchOverrides, 'modelId')

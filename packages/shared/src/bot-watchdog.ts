@@ -17,6 +17,8 @@ export type BotWatchdogWakePayload = {
   readonly silentMs: number;
   readonly machineId?: MachineId;
   readonly lastActivitySummary?: string;
+  readonly consecutiveFailures?: number;
+  readonly circuitBreakerTripped?: boolean;
 };
 
 type ParsedBotWatchdogWake = {
@@ -74,6 +76,10 @@ export function formatBotWatchdogWakePrompt(payload: BotWatchdogWakePayload): st
     `silent_minutes: ${silentMinutes}`,
     ...(payload.machineId ? [`machine_id: ${payload.machineId}`] : []),
     ...(summary ? [`last_activity: ${summary}`] : []),
+    ...(payload.consecutiveFailures !== undefined && payload.consecutiveFailures > 0
+      ? [`consecutive_failures: ${payload.consecutiveFailures}`]
+      : []),
+    ...(payload.circuitBreakerTripped ? ['circuit_breaker: tripped'] : []),
     WATCHDOG_WAKE_CLOSE,
   ];
   return lines.join('\n');

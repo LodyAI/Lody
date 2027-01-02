@@ -5,6 +5,8 @@ import {
   MEMORY_SOUL_FILE,
   buildDefaultSoulMarkdown,
   isLodyMemoryBinding,
+  resolveBotChildPermissionPolicy,
+  type BotChildPermissionPolicy,
   type MachineId,
   type MemoryBinding,
 } from '@lody/shared';
@@ -180,6 +182,8 @@ interface BotSettingViewProps {
   readonly machineName?: string | null;
   readonly agentName?: string | null;
   readonly modelSummary?: string | null;
+  readonly childPermissionPolicy?: BotChildPermissionPolicy;
+  readonly onChildPermissionPolicyChange?: (policy: BotChildPermissionPolicy) => void;
   readonly saving?: boolean;
   readonly creatingNewConversation?: boolean;
   readonly onSave: (next: {
@@ -210,6 +214,8 @@ export function BotSettingView({
   machineName,
   agentName,
   modelSummary,
+  childPermissionPolicy = 'bypass',
+  onChildPermissionPolicyChange,
   saving = false,
   creatingNewConversation = false,
   onSave,
@@ -450,6 +456,40 @@ export function BotSettingView({
               )}
             >
               <span {...stylex.props(styles.metaValue)}>{modelSummary}</span>
+            </CompactRow>
+          ) : null}
+          {onChildPermissionPolicyChange ? (
+            <CompactRow label={t('settings.bot.childPermissionsLabel', 'Child task permissions')}>
+              <div {...stylex.props(styles.machineRowActions)} role="radiogroup">
+                <Button
+                  type="button"
+                  size="small"
+                  variant={childPermissionPolicy === 'bypass' ? 'primary' : 'secondary'}
+                  aria-pressed={childPermissionPolicy === 'bypass'}
+                  data-bot-settings-child-perm-bypass=""
+                  onClick={() => {
+                    if (childPermissionPolicy !== 'bypass') {
+                      onChildPermissionPolicyChange('bypass');
+                    }
+                  }}
+                >
+                  {t('settings.bot.childPermissionsBypass', 'Bypass')}
+                </Button>
+                <Button
+                  type="button"
+                  size="small"
+                  variant={childPermissionPolicy === 'ask' ? 'primary' : 'secondary'}
+                  aria-pressed={childPermissionPolicy === 'ask'}
+                  data-bot-settings-child-perm-ask=""
+                  onClick={() => {
+                    if (childPermissionPolicy !== 'ask') {
+                      onChildPermissionPolicyChange('ask');
+                    }
+                  }}
+                >
+                  {t('settings.bot.childPermissionsAsk', 'Ask')}
+                </Button>
+              </div>
             </CompactRow>
           ) : null}
           {onNewConversation ? (
@@ -788,6 +828,22 @@ export function BotSetting() {
     });
   };
 
+  const handleChildPermissionPolicyChange = (policy: BotChildPermissionPolicy) => {
+    if (!primaryBot) return;
+    void upsertBot({
+      ...primaryBot,
+      childPermissionPolicy: policy,
+      updatedAt: Date.now(),
+      revision: primaryBot.revision + 1,
+    }).catch((error: unknown) => {
+      toast.error(
+        error instanceof Error
+          ? error.message
+          : t('settings.bot.saveFailed', 'Could not save assistant settings.')
+      );
+    });
+  };
+
   return (
     <>
       <BotSettingView
@@ -806,6 +862,8 @@ export function BotSetting() {
         machineName={machineName}
         agentName={agentName}
         modelSummary={modelSummary}
+        childPermissionPolicy={resolveBotChildPermissionPolicy(primaryBot)}
+        onChildPermissionPolicyChange={primaryBot ? handleChildPermissionPolicyChange : undefined}
         saving={saving}
         creatingNewConversation={creatingNewConversation}
         onSave={handleSave}

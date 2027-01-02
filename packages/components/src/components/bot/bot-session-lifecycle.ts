@@ -1,9 +1,11 @@
 import {
   buildBotSessionAgentFields,
+  buildHumanMessageAuthor,
   DEFAULT_MEMORY_INDEX_CONTENT,
   LODY_MEMORY_PROVIDER_ID,
   MEMORY_INDEX_FILE,
   createSessionBotMarker,
+  formatBotHandoverWakePrompt,
   getServerNow,
   getSessionRoomId,
   type AgentConfigId,
@@ -37,7 +39,9 @@ import { openScheduleRepository } from '@/lib/schedule-repository-client';
 import { toast } from '@/lib/toast';
 import {
   deleteWorkspaceBotAvatar,
+  rebindWorkspaceBotWorkflows,
   writeWorkspaceBotAvatar,
+  writeWorkspaceBotWorkItem,
   type WorkspaceCatalogWriteDeps,
 } from '@/lib/workspace-catalog-write';
 import { resolveBotAgentConfig } from './bot-run-config';
@@ -251,6 +255,13 @@ function useCommitBotSessionTransition() {
       await upsertBot(nextBot);
 
       if (runtime) {
+        void rebindWorkspaceBotWorkflows(
+          runtime,
+          params.bot.id,
+          previousSessionId,
+          created.sessionId,
+          getServerNow()
+        ).catch(() => {});
         void retargetBotSchedules({
           runtime,
           scheduleRows: schedules.rows,
@@ -270,7 +281,16 @@ function useCommitBotSessionTransition() {
       void archiveSession(previousSessionId, { includeOpenedSessions: false }).catch(() => {});
       return nextBot;
     },
-    [archiveSession, createSession, markSessionRead, runtime, schedules.rows, store, upsertBot, userId]
+    [
+      archiveSession,
+      createSession,
+      markSessionRead,
+      runtime,
+      schedules.rows,
+      store,
+      upsertBot,
+      userId,
+    ]
   );
 }
 
@@ -353,7 +373,11 @@ export function useSwitchBotMachine() {
   const [switching, setSwitching] = useState(false);
 
   const switchBotMachine = useCallback(
-    async ({ bot, targetAgentConfig, memoryPlan }: SwitchBotMachineInput): Promise<WorkspaceBot> => {
+    async ({
+      bot,
+      targetAgentConfig,
+      memoryPlan,
+    }: SwitchBotMachineInput): Promise<WorkspaceBot> => {
       if (switching) throw new Error('A machine switch is already in progress.');
       if (!userId || !runtime || !workspaceId || runtime.workspaceId !== workspaceId) {
         throw new Error('Workspace runtime is unavailable.');
@@ -453,4 +477,115 @@ export function useSwitchBotMachine() {
   );
 
   return { switchBotMachine, switching };
+}
+
+/**
+ * Hands an existing standalone session over to a Bot without interrupting any
+ * active ACP turn: tags `openedByBotId`, registers a linked `BotWorkItem` in
+ * the Bot's state Flock, and dispatches a structured `<bot_handover>` wake to
+ * `bot.activeSessionId`.
+ */
+export function useHandSessionToBot() {
+  const { t } = useTranslation();
+  const store = useStore();
+  const userId = useWorkspaceLocalAccountId();
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const { updateSessionMetadata, addSessionHistory, requestSessionDispatch } = useSessionActions();
+
+  const handSessionToBot = useCallback(
+    async (
+      sessionId: SessionId,
+      bot: WorkspaceBot,
+      options?: { readonly goal?: string }
+    ): Promise<boolean> => {
+      if (!runtime || !userId) {
+        toast.error(t('bot.handover.failedToast', 'Could not hand session over to Bot.'));
+        return false;
+      }
+      const targetMeta = store.get(sessionMetaCacheAtom)[getSessionRoomId(sessionId)] as
+        | SessionMeta
+        | undefined;
+      if (!targetMeta || targetMeta.isArchived || targetMeta.bot) {
+        return false;
+      }
+      const now = getServerNow();
+      try {
+        await updateSessionMetadata(sessionId, { openedByBotId: bot.id, workItemId: sessionId });
+        const title = targetMeta.title?.trim() || 'Untitled session';
+        const isRunning = targetMeta.status?.type === 'running';
+        await writeWorkspaceBotWorkItem(runtime, bot.id, {
+          id: sessionId,
+          title,
+          stage: isRunning ? 'working' : 'review',
+          origin: 'chat',
+          mode: 'delegated',
+          ...(options?.goal?.trim() ? { summary: options.goal.trim().slice(0, 240) } : {}),
+          createdAt: now,
+          updatedAt: now,
+        });
+
+        const botSessionMeta = store.get(sessionMetaCacheAtom)[
+          getSessionRoomId(bot.activeSessionId)
+        ] as SessionMeta | undefined;
+        const prompt = formatBotHandoverWakePrompt({
+          sessionId,
+          sessionTitle: title,
+          machineId: targetMeta.machineId,
+          branchName: targetMeta.branchName ?? undefined,
+          prUrl: targetMeta.pullRequests?.[0]?.url ?? undefined,
+          goal: options?.goal,
+        });
+        const inputConfig = {
+          prompt,
+          inputBlocks: [{ type: 'text' as const, text: prompt }],
+          ...(botSessionMeta?.agentConfigId
+            ? { agentConfigId: botSessionMeta.agentConfigId }
+            : bot.agentConfigId
+              ? { agentConfigId: bot.agentConfigId }
+              : {}),
+          cliType: botSessionMeta?.cliType ?? 'builtin',
+          agentType: botSessionMeta?.agentType ?? 'sorbet',
+          chainDepth: 0,
+        };
+        const createdEntry = await addSessionHistory(
+          bot.activeSessionId,
+          {
+            role: 'user',
+            timestamp: new Date(now).toISOString(),
+            status: 'pending',
+            read: false,
+            userId,
+            author: buildHumanMessageAuthor(userId),
+            items: [{ type: 'text', text: prompt }],
+            inputConfig,
+            fileDiff: [],
+            finished: true,
+          },
+          { dispatch: true }
+        );
+        void requestSessionDispatch(bot.activeSessionId, createdEntry.id, {
+          entry: createdEntry,
+          inputConfig,
+          machineId: bot.machineId,
+        }).catch(() => {});
+
+        toast.success(
+          t('bot.handover.handedToast', 'Handed session to {{botName}}', {
+            botName: bot.name,
+          })
+        );
+        return true;
+      } catch (error) {
+        toast.error(
+          error instanceof Error
+            ? error.message
+            : t('bot.handover.failedToast', 'Could not hand session over to Bot.')
+        );
+        return false;
+      }
+    },
+    [addSessionHistory, requestSessionDispatch, runtime, store, t, updateSessionMetadata, userId]
+  );
+
+  return { handSessionToBot };
 }

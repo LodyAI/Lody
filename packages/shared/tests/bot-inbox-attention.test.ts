@@ -2,13 +2,20 @@ import { describe, expect, it } from 'vitest';
 import {
   buildWatchedPrKey,
   createAgentInboxCardDoc,
+  createBotChildWatchDoc,
+  createBotPromiseDoc,
   createDefaultBotPrWatchGuard,
   evaluateBotPrCommentEvent,
   evaluateBotPrWatchObservation,
   fenceUntrustedText,
+  normalizeWorkspaceBot,
+  rebindBotActiveSessionWorkflowsInFlock,
+  resolveBotChildPermissionPolicy,
+  resolveBypassPermissionDispatchDefault,
   stripUnsafeDisplayCharacters,
   type BotId,
   type BotWatchedPrDoc,
+  type MachineId,
   type SessionId,
 } from '../src';
 import {
@@ -236,5 +243,128 @@ describe('PR 4-layer watch guard, untrusted fencing, bypass defaults, and workfl
     const fenced = fenceUntrustedText(hostile, 'untrusted');
     expect(fenced.startsWith('<<<<< untrusted\n')).toBe(true);
     expect(fenced.endsWith('\nuntrusted >>>>>')).toBe(true);
+  });
+
+  it('resolves bypass permission defaults per provider and normalizes WorkspaceBot.childPermissionPolicy', () => {
+    expect(
+      resolveBypassPermissionDispatchDefault({ cliType: 'builtin', agentType: 'claude' })
+    ).toEqual({
+      modeId: 'bypassPermissions',
+    });
+    expect(
+      resolveBypassPermissionDispatchDefault({ cliType: 'builtin', agentType: 'codex' })
+    ).toEqual({
+      modeId: 'agent-full-access',
+    });
+    expect(
+      resolveBypassPermissionDispatchDefault({ cliType: 'builtin', agentType: 'grok' })
+    ).toEqual({
+      configOptionValues: { permission_mode: 'always-approve' },
+    });
+    expect(
+      resolveBypassPermissionDispatchDefault({ cliType: 'builtin', agentType: 'kimi' })
+    ).toEqual({
+      configOptionValues: { permission_mode: 'yolo' },
+    });
+
+    const baseBot = {
+      v: 1,
+      id: 'bot:primary:ws:alice' as BotId,
+      kind: 'primary' as const,
+      ownerUserId: 'alice',
+      visibility: 'workspace' as const,
+      name: 'Lody',
+      activeSessionId: 'sess-1' as SessionId,
+      machineId: 'machine-1' as MachineId,
+      createdAt: 1000,
+      updatedAt: 1000,
+      revision: 1,
+    };
+    expect(resolveBotChildPermissionPolicy(normalizeWorkspaceBot(baseBot))).toBe('bypass');
+    expect(
+      resolveBotChildPermissionPolicy(
+        normalizeWorkspaceBot({ ...baseBot, childPermissionPolicy: 'ask' })
+      )
+    ).toBe('ask');
+  });
+
+  it('rebinds open promises, armed child watches, and open watched PRs across Bot session reset', () => {
+    const store = new Map<string, { key: readonly string[]; value: unknown }>();
+    const flock = {
+      scan: ({ prefix }: { prefix: readonly string[] }) =>
+        [...store.values()].filter((row) =>
+          prefix.every((segment, index) => row.key[index] === segment)
+        ),
+      set: (key: readonly string[], value: unknown) => {
+        store.set(JSON.stringify(key), { key, value });
+      },
+      delete: (key: readonly string[]) => {
+        store.delete(JSON.stringify(key));
+      },
+      commit: () => {},
+    };
+    const oldSession = 'sess-old' as SessionId;
+    const newSession = 'sess-new' as SessionId;
+    const botId = 'bot:primary:ws:alice' as BotId;
+    const pendingPromise = createBotPromiseDoc({
+      id: 'prm_1',
+      botId,
+      ownerUserId: 'alice',
+      sourceSessionId: oldSession,
+      outcome: 'Follow up on release',
+      dueAt: 50_000,
+      now: 1000,
+    });
+    const deliveredPromise = { ...pendingPromise, id: 'prm_done', status: 'delivered' as const };
+    const watch = createBotChildWatchDoc({
+      childSessionId: 'child-1' as SessionId,
+      parentSessionId: oldSession,
+      botId,
+      ownerUserId: 'alice',
+      watchId: 'w1',
+      now: 1000,
+    });
+    const openPr = baseWatchedPr({ sourceSessionId: oldSession });
+    const mergedPr = baseWatchedPr({
+      key: buildWatchedPrKey('LodyAI/Lody', 43),
+      prNumber: 43,
+      url: 'https://github.com/LodyAI/Lody/pull/43',
+      sourceSessionId: oldSession,
+      status: 'merged',
+    });
+
+    flock.set(['promise', pendingPromise.id], pendingPromise);
+    flock.set(['promise', deliveredPromise.id], deliveredPromise);
+    flock.set(['childWatch', watch.childSessionId], watch);
+    flock.set(['watchedPr', openPr.key], openPr);
+    flock.set(['watchedPr', mergedPr.key], mergedPr);
+
+    const counts = rebindBotActiveSessionWorkflowsInFlock(
+      flock as never,
+      oldSession,
+      newSession,
+      9000
+    );
+    expect(counts).toEqual({ promises: 1, childWatches: 1, watchedPrs: 1 });
+    expect(
+      (store.get(JSON.stringify(['promise', 'prm_1']))?.value as { sourceSessionId: string })
+        .sourceSessionId
+    ).toBe(newSession);
+    expect(
+      (store.get(JSON.stringify(['promise', 'prm_done']))?.value as { sourceSessionId: string })
+        .sourceSessionId
+    ).toBe(oldSession);
+    expect(
+      (store.get(JSON.stringify(['childWatch', 'child-1']))?.value as { parentSessionId: string })
+        .parentSessionId
+    ).toBe(newSession);
+    expect(
+      (store.get(JSON.stringify(['watchedPr', openPr.key]))?.value as { sourceSessionId: string })
+        .sourceSessionId
+    ).toBe(newSession);
+    expect(
+      (store.get(JSON.stringify(['watchedPr', mergedPr.key]))?.value as { sourceSessionId: string })
+        .sourceSessionId
+    ).toBe(oldSession);
   });
 });
