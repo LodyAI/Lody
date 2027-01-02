@@ -7219,6 +7219,10 @@ export async function cancelSessionTurn(args: {
     return await resolveRunningAssistantTurnId(manager, sessionId);
   };
 
+  const isTargetDaemonOfflineError = (error: unknown): boolean =>
+    error instanceof MachineOfflineError ||
+    (error instanceof LocalDaemonAvailabilityError && error.code === 'DAEMON_NOT_RUNNING');
+
   const ensureOnlineOrAlreadyStopped = async () => {
     try {
       await ensureTargetMachineNotOffline({
@@ -7229,7 +7233,7 @@ export async function cancelSessionTurn(args: {
       });
       return undefined;
     } catch (error) {
-      if (error instanceof MachineOfflineError) {
+      if (isTargetDaemonOfflineError(error)) {
         // Already-stopped cancellation stays idempotent even when the daemon is offline.
         // Only trust synced session history here; never mistake an unsynced empty cache for stopped.
         let syncedTurnId: string | undefined;
@@ -7258,12 +7262,8 @@ export async function cancelSessionTurn(args: {
         ? { kind: 'stopped' as const, result: stopped }
         : { kind: 'turn' as const, turnId: live.activeTurnId };
     }
-    if (live.state === 'unknown') {
-      return {
-        kind: 'stopped' as const,
-        result: { ok: true as const, sessionId, alreadyStopped: true as const },
-      };
-    }
+    // No active turn id reported (including `unknown`): check synced history so dead
+    // unfinished assistant turns left by a crash/restart still reach `closeDeadAssistantTurn`.
     const fallbackTurnId = await resolveTurnIdFromSessionDoc();
     const stopped = alreadyStoppedIfMismatched(fallbackTurnId);
     return stopped
@@ -7285,7 +7285,16 @@ export async function cancelSessionTurn(args: {
   if (session.machineId === auth.machineId) {
     let turnId: string;
     if (localHost?.readActiveTurnId) {
-      const activeTurnId = localHost.readActiveTurnId(sessionId)?.trim();
+      let activeTurnId = localHost.readActiveTurnId(sessionId)?.trim();
+      if (!activeTurnId && localHost.readLiveStatus) {
+        const live = await localHost.readLiveStatus(sessionId, false, true);
+        if (live.success && live.activeTurnId) {
+          activeTurnId = live.activeTurnId;
+        }
+      }
+      if (!activeTurnId) {
+        activeTurnId = await resolveTurnIdFromSessionDoc();
+      }
       const stopped = alreadyStoppedIfMismatched(activeTurnId);
       if (stopped) return stopped;
       turnId = activeTurnId!;

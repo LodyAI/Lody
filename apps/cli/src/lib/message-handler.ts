@@ -24,6 +24,7 @@ import {
   isBotBackgroundContextSession,
   isBotWatchdogTurn,
   isContainedSession,
+  resolveActiveAssistantTurnId,
   resolveProjectFromSessionMeta,
   withAgentSessionDefaults,
 } from '@lody/shared';
@@ -74,6 +75,7 @@ import {
 import { AndroidEmulatorService } from '@/android-emulator/service';
 import {
   readLatestUserId,
+  readSessionHistoryMetadata,
   summarizeHistoryQuery,
   type PermissionRequestTarget,
   type SessionTurn,
@@ -9441,8 +9443,8 @@ export class MessageHandler {
    */
   private withDaemonCommandScope<T>(run: () => T): T {
     const localSessionHost = {
-      readLiveStatus: (sessionId, includeActivity) =>
-        this.readSessionLiveStatus(sessionId, includeActivity),
+      readLiveStatus: (sessionId, includeActivity, includeActiveTurnId) =>
+        this.readSessionLiveStatus(sessionId, includeActivity, includeActiveTurnId),
       cancelSession: async (sessionId, turnId, mode) => {
         const targetTurnId =
           turnId ?? this.executionService.getExecutionSnapshot(sessionId).activeTurnId;
@@ -10461,6 +10463,62 @@ export class MessageHandler {
     return dispatchReceipt({ sessionId, userTurnId: input.userTurnId }, disposition);
   }
 
+  private async readPersistedActiveAssistantTurnId(
+    sessionId: SessionId
+  ): Promise<string | undefined> {
+    if (sessionId.startsWith('ps1_')) return undefined;
+    const readFromHistory = async (
+      history: Pick<
+        import('@lody/shared/session-data').SessionHistoryReader,
+        'count' | 'readDirectory' | 'readLatestDirectoryPage' | 'readMetadata'
+      >
+    ): Promise<string | undefined> => {
+      const latestPage = history.readLatestDirectoryPage
+        ? await history.readLatestDirectoryPage(64)
+        : undefined;
+      const tailRows = latestPage
+        ? latestPage.rows
+        : await (async () => {
+            const total = await history.count();
+            return history.readDirectory(Math.max(0, total - 64), total);
+          })();
+      const scalars = tailRows.flatMap((row) => (row.scalars ? [row.scalars] : []));
+      if (scalars.some((row) => row.role === 'assistant')) {
+        return resolveActiveAssistantTurnId(scalars)?.trim();
+      }
+      const hasOlder = latestPage
+        ? latestPage.hasMoreOlder
+        : (await history.count()) > tailRows.length;
+      if (!hasOlder) return undefined;
+      return resolveActiveAssistantTurnId(await readSessionHistoryMetadata(history))?.trim();
+    };
+    try {
+      const cached = this.workspaceDocument.peekSessionDoc?.(sessionId);
+      if (cached) return await readFromHistory((await this.getSessionBackend(cached)).history);
+      const idle = await this.workspaceDocument.openIdleSessionReader?.(sessionId);
+      if (idle) return await readFromHistory(idle.history);
+      if (typeof this.workspaceDocument.readSessionDocTransiently === 'function') {
+        if (
+          typeof this.workspaceDocument.hasAliveDoc === 'function' &&
+          !(await this.workspaceDocument.hasAliveDoc(getSessionRoomId(sessionId)))
+        ) {
+          return undefined;
+        }
+        return await this.workspaceDocument.readSessionDocTransiently(
+          sessionId,
+          async (doc) => await readFromHistory((await this.getSessionBackend(doc)).history),
+          { list: 'replica' }
+        );
+      }
+      return undefined;
+    } catch (error) {
+      this.logger.debug(
+        `[${sessionId}] Persisted active assistant turn lookup unavailable: ${formatErrorMessage(error)}`
+      );
+      return undefined;
+    }
+  }
+
   private async readSessionLiveStatus(
     sessionId: SessionId,
     includeActivity = false,
@@ -10468,7 +10526,10 @@ export class MessageHandler {
   ): Promise<import('@lody/loro-streams-rpc').LoroSessionLiveStatusRpcResponse> {
     const activity = includeActivity ? await this.readSessionLiveActivity(sessionId) : undefined;
     const execution = this.executionService.getExecutionSnapshot(sessionId);
-    const activeTurnId = includeActiveTurnId ? execution.activeTurnId?.trim() : undefined;
+    const liveActiveTurnId = includeActiveTurnId ? execution.activeTurnId?.trim() : undefined;
+    const activeTurnId =
+      liveActiveTurnId ||
+      (includeActiveTurnId ? await this.readPersistedActiveAssistantTurnId(sessionId) : undefined);
     const liveStatus = resolveSessionLiveStatus({
       presence: this.sessionActivePresence.getStatus(sessionId),
       execution,

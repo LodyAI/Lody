@@ -1018,4 +1018,37 @@ describe('local IPC socket client', () => {
     expect(proxyErr.status).toBe(501);
     expect(proxyErr.errorCode).toBe('method_unavailable');
   });
+
+  it('classifies pre-dispatch HTTP 400 invalid_request from /machine-rpc-proxy as IpcProtocolError', async () => {
+    const socketPath = makeSocketPath('proxy-400');
+    let nextStatus = 400;
+    let nextBody = JSON.stringify({ ok: false, error: 'invalid_request' });
+    await listenSocket(socketPath, async (req, res) => {
+      await readBody(req);
+      res.writeHead(nextStatus, { 'content-type': 'application/json' });
+      res.end(nextBody);
+    });
+    const client = makeLocalControlClientSocket({ socketPath, token: 'tok-proxy-400' });
+    const req = {
+      requesterUserId: 'user-1',
+      requesterMachineId: 'machine-1',
+      request: {
+        machineId: 'machine-2',
+        workspaceId: 'workspace-1',
+        method: 'session/live-status' as const,
+        params: { sessionId: 'session-1', includeActiveTurnId: true as const },
+      },
+    };
+    const err = await Effect.runPromise(Effect.flip(client.machineRpcProxy(req)));
+    expect(err).toBeInstanceOf(IpcProtocolError);
+    expect(err.status).toBe(400);
+    expect(err.errorCode).toBe('invalid_request');
+    nextStatus = 200;
+    nextBody = JSON.stringify({ ok: false, code: 'invalid_request', error: 'remote_rejected' });
+    await expect(Effect.runPromise(client.machineRpcProxy(req))).resolves.toEqual({
+      ok: false,
+      code: 'invalid_request',
+      error: 'remote_rejected',
+    });
+  });
 });
