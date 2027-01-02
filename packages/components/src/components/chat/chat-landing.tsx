@@ -5582,6 +5582,7 @@ function WorkspaceChatLanding({
             value={desktopProjectSelection}
             onChange={handleDesktopProjectChange}
             localProjects={desktopLocalProjectOptions}
+            isLoading={visibleLocalProjectsLoading}
             gitlabRepositories={gitlabProjects}
             gitlabMachineId={gitlabSupported ? scopedMachineId : null}
             latestMessageAtByGitLabRepo={mobileSheetRecency.byGitLabRepo}
