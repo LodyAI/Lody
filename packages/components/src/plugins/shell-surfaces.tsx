@@ -284,6 +284,21 @@ export class SidebarSessionRowStore {
     };
   }
 
+  clear(onEmpty?: () => void): void {
+    if (this.rows.size === 0) {
+      this.currentToken = null;
+      if (this.isEmpty()) onEmpty?.();
+      return;
+    }
+    const prevIds = [...this.rows.keys()];
+    this.rows = new Map();
+    this.currentToken = null;
+    for (const id of prevIds) {
+      this.listenersBySession.get(id)?.forEach((fn) => fn());
+    }
+    if (this.isEmpty()) onEmpty?.();
+  }
+
   dispose(): void {
     const prevIds = [...this.rows.keys()];
     this.rows.clear();
@@ -506,13 +521,21 @@ export function scopedSlots(
   );
 }
 
-export function PluginRowDecorations(props: SessionRowSlotProps & { kind: string }) {
-  return useShellSlots(props.workspace.workspaceId, props.kind).map((s) => {
+function renderRowDecorationSlots(
+  slots: readonly Slot[],
+  props: SessionRowSlotProps & { kind: string }
+) {
+  return slots.map((s) => {
     if (props.session.businessKey === undefined || s.pluginId === props.session.createdByPluginId)
       return s.render(props);
     const { businessKey: _, ...session } = props.session;
     return s.render({ ...props, session });
   });
+}
+
+export function PluginRowDecorations(props: SessionRowSlotProps & { kind: string }) {
+  const slots = useShellSlots(props.workspace.workspaceId, props.kind);
+  return renderRowDecorationSlots(slots, props);
 }
 
 function ScreenLinks({ list }: { list: readonly Slot[] }) {
@@ -574,7 +597,20 @@ export function PluginSidebar({
   const [selected, select] = useState<AbortSignal>();
   const { t } = useTranslation();
   const active = views.find((s) => s.identity === selected);
-  const activeSession = useSidebarSessionRow(workspaceId, activeSessionId)?.session;
+  const needsActiveSession = headers.length > 0 || views.length > 0 || footers.length > 0;
+  const rawActiveSession = useSidebarSessionRow(
+    workspaceId,
+    needsActiveSession ? activeSessionId : null
+  )?.session;
+  const activeSession = useMemo(
+    () => rawActiveSession,
+    [
+      rawActiveSession?.workspaceId,
+      rawActiveSession?.machineId,
+      rawActiveSession?.sessionId,
+      rawActiveSession?.projectId,
+    ]
+  );
   const props: SidebarItemProps = { workspace: { workspaceId } as WorkspaceRef, activeSession };
   return (
     <SidebarWorkspace.Provider value={workspaceId}>
@@ -682,6 +718,35 @@ export function publishPluginSidebarRows(workspace: string, values: readonly Ses
   return store.publish(values, () => evictSidebarRowsIfIdle(workspace, store));
 }
 
+export function clearPluginSidebarRows(workspace: string): void {
+  const store = peekWorkspaceSidebarRowStore(workspace);
+  if (!store) return;
+  store.clear(() => evictSidebarRowsIfIdle(workspace, store));
+}
+
+function DecoratedNativePluginRow({
+  workspaceId,
+  sessionId,
+  active,
+  kind,
+  slots,
+}: {
+  workspaceId: string;
+  sessionId: string;
+  active: boolean;
+  kind: string;
+  slots: readonly Slot[];
+}) {
+  const session = useSidebarSessionRow(workspaceId, sessionId);
+  if (!session) return null;
+  return renderRowDecorationSlots(slots, {
+    workspace: { workspaceId } as WorkspaceRef,
+    session,
+    active,
+    kind,
+  });
+}
+
 export function NativePluginRow({
   sessionId,
   active,
@@ -692,15 +757,17 @@ export function NativePluginRow({
   kind: string;
 }) {
   const workspaceId = useContext(SidebarWorkspace);
-  const session = useSidebarSessionRow(workspaceId, sessionId);
-  return session && workspaceId ? (
-    <PluginRowDecorations
-      workspace={{ workspaceId } as WorkspaceRef}
-      session={session}
+  const slots = useShellSlots(workspaceId, kind);
+  if (!workspaceId || slots.length === 0) return null;
+  return (
+    <DecoratedNativePluginRow
+      workspaceId={workspaceId}
+      sessionId={sessionId}
       active={active}
       kind={kind}
+      slots={slots}
     />
-  ) : null;
+  );
 }
 
 export function PluginSessionActions({

@@ -7,19 +7,18 @@ import { pluginUi } from './plugin-ui';
 import { clientDiagnostics } from './client-diagnostics';
 import { composerContributions } from './composer-contributions';
 import { AttachmentAction } from './attachment-action';
-import type { ComposerActionProps } from '@lody/plugin-sdk/client';
+import type { ComposerActionProps, WorkspaceRef } from '@lody/plugin-sdk/client';
 import { lodyCommands } from '@lody/plugin-sdk';
 import { isNativeAppShell } from '../lib/native-platform';
 import { SidebarHoverCard } from '../components/session-info-hover-card';
 import { NavButton } from '../components/loro-sidebar';
 import { useIsMobile, useIsCompactDesktop } from '../hooks/use-mobile';
-import type { ClientHostBindings, WorkspaceRef } from '@lody/plugin-sdk/client';
 import { getIpcServices } from '../lib/electron-ipc-client';
 import { scopedSlots, PluginRowDecorations } from './shell-surfaces';
 import type { SurfaceFactory } from './workspace-plugin-registry';
 import { activatePluginTheme } from './appearance';
 import { surfaceSourceKey } from './identity';
-import { createTranscriptSurfaces } from './transcript-surfaces';
+import { createTranscriptSurfaces, type HostTranscriptBindings } from './transcript-surfaces';
 const styles = stylex.create({
   indentedRow: (paddingInlineStart: string) => ({
     boxSizing: 'border-box',
@@ -36,8 +35,9 @@ export const createProductionSurfaces: SurfaceFactory = (entry, signal, hooks, a
   const source = surfaceSourceKey(entry);
   const workspace = { workspaceId: entry.workspaceId } as WorkspaceRef;
 
-  const bindings: ClientHostBindings = {
+  const bindings: HostTranscriptBindings = {
     ...hooks,
+    ...(hooks.appendToDraft ? { appendToDraft: hooks.appendToDraft } : {}),
     ...settingsFields(entry, signal, hooks.resolveMachineConfig ?? hooks.resolveMachine),
     SidebarRow: ({ icon, label, trailing, onClick, selected }) => (
       <NavButton

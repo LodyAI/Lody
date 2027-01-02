@@ -1,6 +1,15 @@
+import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { useAtomValue } from 'jotai';
 import { internalExtensionsFeatureEnabledAtom } from '../atoms/settings';
-import { type WorkspaceFlockScanRow } from '@lody/shared';
+import {
+  createLodyQueryClient,
+  EnsureQueryClientProvider,
+} from '../lib/query-client';
+import {
+  invalidatePluginMachineRpc,
+  invalidatePluginQueriesForPlugin,
+} from '../queries/plugins';
+import { type MachineId, type SessionId, type SessionMeta, type WorkspaceFlockScanRow } from '@lody/shared';
 import { readStoredProjectPluginValues } from '@lody/shared/plugins/project-config';
 import {
   acquireWorkspaceSettingsFieldsRegistry,
@@ -249,6 +258,12 @@ export class WorkspaceClientPlugins {
   private localOnly = new Set<string>();
   private projectRows: WorkspaceFlockScanRow[] = [];
   private hasProjectRows = false;
+  private visibleSessions = new Map<SessionId, SessionMeta>();
+  private visibleMachineIds: ReadonlySet<MachineId> = new Set();
+  private navigationScopeReady = false;
+  private boundQueryClient: QueryClient | null = null;
+  private readonly fallbackQueryClient = createLodyQueryClient({ gcTime: Infinity });
+  private readonly eventsController = new AbortController();
 
   constructor(
     readonly workspaceId: string,
@@ -257,6 +272,25 @@ export class WorkspaceClientPlugins {
     this.store = new WorkspacePluginRuntimeStore(workspaceId, this);
     stores.set(workspaceId, this.store);
     activeOwners.set(workspaceId, this);
+    const bus = this.store.events.subscribe(workspaceId, this.eventsController.signal, () => {});
+    bus.on('session.tool.completed', (event) => {
+      if (this.disposed) return;
+      if (event.toolCall.toolName.startsWith('plugin__')) {
+        invalidatePluginMachineRpc(
+          this.getQueryClient(),
+          this.workspaceId,
+          event.machine.machineId
+        );
+      }
+    });
+  }
+
+  bindQueryClient(client: QueryClient): void {
+    this.boundQueryClient = client;
+  }
+
+  getQueryClient(): QueryClient {
+    return this.boundQueryClient ?? this.fallbackQueryClient;
   }
 
   projectWriter?: (
@@ -588,13 +622,16 @@ export class WorkspaceClientPlugins {
     inspection: NonNullable<ClientCatalogInstallation['inspection']>
   ) {
     if (this.disposed) return;
-    let updated = false;
+    let updatedMachineId: string | undefined;
     this.catalog = this.catalog.map((entry) => {
       if (entry.sourceKey !== sourceKey || entry.pluginId !== pluginId) return entry;
-      updated = true;
+      updatedMachineId = entry.machineId;
       return this.deriveInstallationRecord(entry, { inspection });
     });
-    if (updated) this.publish();
+    if (updatedMachineId !== undefined) {
+      this.publish();
+      invalidatePluginMachineRpc(this.getQueryClient(), this.workspaceId, updatedMachineId);
+    }
   }
 
   setOnlineMachines(ids: readonly string[]) {
@@ -602,6 +639,29 @@ export class WorkspaceClientPlugins {
   }
   setLocalOnlyMachines(ids: readonly string[]) {
     this.localOnly = new Set(ids);
+  }
+  setVisibleNavigationScope(
+    sessions: ReadonlyMap<SessionId, SessionMeta>,
+    machineIds: ReadonlySet<MachineId>
+  ) {
+    if (this.disposed) return;
+    this.visibleSessions = new Map(sessions);
+    this.visibleMachineIds = new Set(machineIds);
+    this.navigationScopeReady = true;
+  }
+  clearVisibleNavigationScope() {
+    this.visibleSessions.clear();
+    this.visibleMachineIds = new Set();
+    this.navigationScopeReady = false;
+  }
+  hasVisibleNavigationScope(): boolean {
+    return this.navigationScopeReady;
+  }
+  getVisibleSession(sessionId: string): SessionMeta | undefined {
+    return this.visibleSessions.get(sessionId as SessionId);
+  }
+  hasVisibleMachine(machineId: string): boolean {
+    return this.visibleMachineIds.has(machineId as MachineId);
   }
   machineOnline(id: string) {
     return this.online.has(id);
@@ -669,6 +729,37 @@ export class WorkspaceClientPlugins {
       .map((entry) => this.deriveInstallationRecord(entry));
     const previous = this.catalog;
     this.catalog = next;
+    for (const removed of previous) {
+      if (removed.sourceKey === 'workspace') continue;
+      if (!next.some((n) => n.sourceKey === removed.sourceKey && n.pluginId === removed.pluginId)) {
+        invalidatePluginQueriesForPlugin(
+          this.getQueryClient(),
+          this.workspaceId,
+          removed.pluginId,
+          removed.machineId
+        );
+      }
+    }
+    for (const entry of next) {
+      if (entry.sourceKey === 'workspace') continue;
+      const prior = previous.find(
+        (p) => p.sourceKey === entry.sourceKey && p.pluginId === entry.pluginId
+      );
+      if (
+        (!prior && entry.enabled) ||
+        (prior &&
+          (prior.invalidations !== entry.invalidations ||
+            prior.enabled !== entry.enabled ||
+            prior.digest !== entry.digest))
+      ) {
+        invalidatePluginQueriesForPlugin(
+          this.getQueryClient(),
+          this.workspaceId,
+          entry.pluginId,
+          entry.machineId
+        );
+      }
+    }
     const tasks = [
       ...previous
         .filter(
@@ -723,6 +814,8 @@ export class WorkspaceClientPlugins {
 
   async close() {
     this.disposed = true;
+    this.eventsController.abort();
+    this.clearVisibleNavigationScope();
     const entries = this.catalog;
     this.catalog = [];
     entries.forEach((entry) => this.store.diagnostics.clear(entry));
@@ -735,6 +828,8 @@ export class WorkspaceClientPlugins {
     try {
       await this.host.close();
     } finally {
+      this.fallbackQueryClient.clear();
+      this.boundQueryClient = null;
       this.store.dispose();
     }
   }
@@ -751,13 +846,14 @@ export const useWorkspaceClientPluginsState = () => {
 
 export const useWorkspaceClientPlugins = () => useWorkspaceClientPluginsState().owner;
 
-export function ClientPluginHostProvider({
+function ClientPluginHostInner({
   admission,
   children,
 }: {
   admission: { storageNamespace: string; workspaceId: string; signal: AbortSignal } | null;
   children: ReactNode;
 }) {
+  const queryClient = useQueryClient();
   const enabled = useAtomValue(internalExtensionsFeatureEnabledAtom);
   const [binding, setBinding] = useState<{
     admission: NonNullable<typeof admission>;
@@ -767,6 +863,7 @@ export function ClientPluginHostProvider({
     if (!enabled || !admission || admission.signal.aborted) return;
     const { workspaceId, signal } = admission;
     const owner = new WorkspaceClientPlugins(workspaceId, admission.storageNamespace);
+    owner.bindQueryClient(queryClient);
     const subscriptions = new AbortController();
     const close = () => {
       if (subscriptions.signal.aborted) return;
@@ -788,21 +885,32 @@ export function ClientPluginHostProvider({
       signal.removeEventListener('abort', close);
       close();
     };
-  }, [admission, enabled]);
+  }, [admission, enabled, queryClient]);
   const owner =
     enabled && binding && binding.admission === admission && !admission.signal.aborted
       ? binding.owner
       : null;
+  owner?.bindQueryClient(queryClient);
   return (
     <Context.Provider value={owner}>
       <PluginSecretEditorProvider>
-        {owner && (
-          <>
-            <PluginCatalogSubscriber />
-          </>
-        )}
+        {owner && <PluginCatalogSubscriber />}
         <PluginFileIcons workspaceId={owner?.workspaceId}>{children}</PluginFileIcons>
       </PluginSecretEditorProvider>
     </Context.Provider>
+  );
+}
+
+export function ClientPluginHostProvider({
+  admission,
+  children,
+}: {
+  admission: { storageNamespace: string; workspaceId: string; signal: AbortSignal } | null;
+  children: ReactNode;
+}) {
+  return (
+    <EnsureQueryClientProvider>
+      <ClientPluginHostInner admission={admission}>{children}</ClientPluginHostInner>
+    </EnsureQueryClientProvider>
   );
 }
