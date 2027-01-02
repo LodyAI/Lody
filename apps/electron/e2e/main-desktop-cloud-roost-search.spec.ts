@@ -1,9 +1,7 @@
-import { randomUUID } from 'node:crypto'
 import { channel } from 'node:diagnostics_channel'
 import { existsSync } from 'node:fs'
 import { appendFile, cp, mkdir, rm, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { createServer } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import {
   test,
@@ -12,6 +10,8 @@ import {
   type ElectronApplication,
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
+import { getCaseRng, resolveLocalCliHostEnv, selectProject } from './lib/host-endpoint.mts'
+import { closeDesktopApp } from './lib/cloud-fixture.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -31,34 +31,9 @@ const scriptedAcpBin =
 const COMPOSER_SELECTOR = '#chat-prompt, [data-keyboard-nav="composer"]'
 const VISIBLE_COMPOSER_SELECTOR = '#chat-prompt:visible, [data-keyboard-nav="composer"]:visible'
 const RUST_LOG_FILTER =
-  'warn,lody_app_server::router_dispatch=debug,lody_client::desktop_workspace=debug'
+  'warn,lody_diagnostics::pipeline=debug,lody_app_server::router_dispatch=debug,lody_client::desktop_workspace=debug'
 
 test.setTimeout(360000)
-
-function getFreePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const server = createServer()
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address()
-      if (!addr || typeof addr === 'string') {
-        server.close(() => reject(new Error('Failed to bind ephemeral port')))
-        return
-      }
-      server.close(() => resolvePort(addr.port))
-    })
-    server.on('error', reject)
-  })
-}
-
-async function closeDesktopApp(app: ElectronApplication, quitTimeoutMs = 20000): Promise<void> {
-  const child = app.process()
-  const timer = setTimeout(() => child.kill('SIGKILL'), quitTimeoutMs)
-  try {
-    await app.close()
-  } finally {
-    clearTimeout(timer)
-  }
-}
 
 function routePath(page: Page): string {
   return new URL(page.url()).hash.slice(1).split('?')[0] ?? ''
@@ -102,10 +77,10 @@ async function searchPaletteForGroup(
     if (await searchBtn.isVisible().catch(() => false)) {
       await searchBtn.click()
     } else {
-      await page.keyboard.press('Control+k')
+      await page.keyboard.press('ControlOrMeta+k')
     }
     if (!(await paletteInput.isVisible({ timeout: 3000 }).catch(() => false))) {
-      await page.keyboard.press('Control+k')
+      await page.keyboard.press('ControlOrMeta+k')
     }
   }
   await expect(paletteInput).toBeVisible({ timeout: 10000 })
@@ -211,7 +186,6 @@ async function createSearchFixture() {
       `${Buffer.from(workspaceId).toString('hex')}.db`
     ),
     async launch(): Promise<Page> {
-      const localHostPort = await getFreePort()
       const env = box.env({
         HOME: homeDir,
         XDG_STATE_HOME: xdgStateDir,
@@ -220,7 +194,7 @@ async function createSearchFixture() {
         LODY_CLI_RUNTIME: 'rust-strict',
         LODY_E2E: '1',
         LODY_E2E_SHOW_WINDOW: '1',
-        LODY_E2E_LOCAL_CLI_HOST_PORT: String(localHostPort),
+        ...resolveLocalCliHostEnv(),
         LODY_E2E_SELFHOST_URL: url,
         LODY_E2EE_DEV_CUSTODY: '1',
         LODY_APP_SERVER_BIN: appServerBin,
@@ -328,15 +302,7 @@ async function createSearchFixture() {
         command: scriptedAcpBin,
         args: ['--behave', 'next-options', '--event-log', server.acpEventLogPath]
       })
-      const pick = p.getByRole('button', { name: 'Select a project' })
-      if (await pick.isVisible().catch(() => false)) {
-        await pick.click()
-        await p.getByPlaceholder('Search projects').fill(project.name)
-        await p.getByText(project.name, { exact: true }).first().click({ timeout: 5000 })
-      }
-      await expect(p.getByRole('button', { name: project.name, exact: true })).toBeVisible({
-        timeout: 15000
-      })
+      await selectProject(p, project.name)
       await expect(p.locator(COMPOSER_SELECTOR).first()).toBeEditable({ timeout: 30000 })
       return p
     },
@@ -404,7 +370,7 @@ test('roost and legacy loro content search merges in command palette, updates li
     const page = await d.signInAndPickProject()
 
     // 1. Create a legacy `loro` session with distinctive body text.
-    const loroToken = `LOROBODY_${randomUUID().slice(0, 8)}`
+    const loroToken = `LOROBODY_${getCaseRng(test.info()).uuid().slice(0, 8)}`
     await sendAndWaitEcho(page, loroToken)
     await expect
       .poll(() => routePath(page), { timeout: 30000 })
@@ -420,7 +386,7 @@ test('roost and legacy loro content search merges in command palette, updates li
     await d.bridge('navigate', `/${d.workspaceSlug}/chat`)
     await expect(page.locator(COMPOSER_SELECTOR).first()).toBeEditable({ timeout: 30000 })
 
-    const roostToken = `ROOSTBODY_${randomUUID().slice(0, 8)}`
+    const roostToken = `ROOSTBODY_${getCaseRng(test.info()).uuid().slice(0, 8)}`
     await sendAndWaitEcho(page, roostToken)
     await expect
       .poll(() => routePath(page), { timeout: 30000 })
@@ -468,7 +434,7 @@ test('roost and legacy loro content search merges in command palette, updates li
     // 5. Sending a new message in Roost session becomes searchable within seconds.
     await d.bridge('navigate', `/${d.workspaceSlug}/sessions/${roostSessionId}`)
     await expect(page.locator(VISIBLE_COMPOSER_SELECTOR).first()).toBeEditable({ timeout: 20000 })
-    const liveToken = `ROOSTLIVE_${randomUUID().slice(0, 8)}`
+    const liveToken = `ROOSTLIVE_${getCaseRng(test.info()).uuid().slice(0, 8)}`
     await sendAndWaitEcho(page, liveToken)
     await d.bridge('navigate', `/${d.workspaceSlug}/chat`)
     await searchPaletteForGroup(page, liveToken, roostSessionId, 12000)

@@ -522,11 +522,24 @@ impl EventRecorder {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "scripted-acp test harness records wall-clock ts_ms on JSONL diagnostic events for timeline correlation"
+        )]
+        let ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path)
-            && let Ok(mut line) = serde_json::to_string(&event)
+            && let Ok(mut value) = serde_json::to_value(&event)
         {
-            line.push('\n');
-            let _ = file.write_all(line.as_bytes());
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("ts_ms".to_string(), json!(ts_ms));
+            }
+            if let Ok(mut line) = serde_json::to_string(&value) {
+                line.push('\n');
+                let _ = file.write_all(line.as_bytes());
+            }
         }
     }
 }
@@ -703,6 +716,10 @@ where
     reason = "test agent reads the marker its host process sets"
 )]
 fn session_new_mode(cwd: &Path) -> Option<String> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "standalone scripted-acp test binary has no lody_env dependency and inspects LODY_TITLE_AGENT"
+    )]
     if std::env::var_os("LODY_TITLE_AGENT").is_some_and(|v| v == "1")
         || cwd.to_string_lossy().contains("lody-title-agent-")
     {
