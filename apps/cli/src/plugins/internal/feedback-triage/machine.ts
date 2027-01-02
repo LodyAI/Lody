@@ -1,20 +1,10 @@
-import { rm } from 'node:fs/promises';
-import { join } from 'node:path';
-import { defineMutation, defineQuery, defineTool } from '@lody/plugin-sdk';
+import { defineTool } from '@lody/plugin-sdk';
 import { defineMachinePlugin } from '@lody/plugin-sdk/machine';
 import {
-  FEEDBACK_TRIAGE_DESCRIPTOR_IDS,
+  FEEDBACK_TRIAGE_DESCRIPTORS,
   FEEDBACK_TRIAGE_TOOL_IDS,
-  TriageApplyActionInputSchema,
-  TriageApplyActionOutputSchema,
-  TriageDeleteCardInputSchema,
-  TriageDeleteCardOutputSchema,
-  TriageEmptyInputSchema,
-  TriageGetDeckInputSchema,
-  TriageGetDeckOutputSchema,
   TriageListCardsToolInputSchema,
   TriageListCardsToolOutputSchema,
-  TriageSettingsSchema,
   TriageUpdateCardToolInputSchema,
   TriageUpdateCardToolOutputSchema,
   TriageUpsertCardInputSchema,
@@ -23,53 +13,10 @@ import {
 import { FeedbackTriageStore } from './store';
 
 /**
- * Machine half of the `feedback-triage` extension: owns the local SQLite deck
- * store (`ctx.dataDir/triage.sqlite`) and injects `lody-plugin-tools` MCP tools
- * (`upsert_card`, `list_cards`, `update_card`) so Agents can generate deduplicated
- * analysis cards directly into the review deck.
+ * Machine half of the `feedback-triage` extension: owns one generation-scoped
+ * SQLite store (`ctx.dataDir/triage.sqlite`) and exposes `lody-plugin-tools`
+ * MCP tools (`upsert_card`, `list_cards`, `update_card`).
  */
-
-const getDeckDescriptor = defineQuery('machine', FEEDBACK_TRIAGE_DESCRIPTOR_IDS.getDeck, {
-  input: TriageGetDeckInputSchema,
-  output: TriageGetDeckOutputSchema,
-});
-
-const getSettingsDescriptor = defineQuery('machine', FEEDBACK_TRIAGE_DESCRIPTOR_IDS.getSettings, {
-  input: TriageEmptyInputSchema,
-  output: TriageSettingsSchema,
-});
-
-const saveSettingsDescriptor = defineMutation(
-  'machine',
-  FEEDBACK_TRIAGE_DESCRIPTOR_IDS.saveSettings,
-  {
-    input: TriageSettingsSchema,
-    output: TriageSettingsSchema,
-  }
-);
-
-const upsertCardMutationDescriptor = defineMutation(
-  'machine',
-  FEEDBACK_TRIAGE_DESCRIPTOR_IDS.upsertCard,
-  {
-    input: TriageUpsertCardInputSchema,
-    output: TriageUpsertCardOutputSchema,
-  }
-);
-
-const applyCardActionDescriptor = defineMutation(
-  'machine',
-  FEEDBACK_TRIAGE_DESCRIPTOR_IDS.applyCardAction,
-  {
-    input: TriageApplyActionInputSchema,
-    output: TriageApplyActionOutputSchema,
-  }
-);
-
-const deleteCardDescriptor = defineMutation('machine', FEEDBACK_TRIAGE_DESCRIPTOR_IDS.deleteCard, {
-  input: TriageDeleteCardInputSchema,
-  output: TriageDeleteCardOutputSchema,
-});
 
 export const upsertCardToolDescriptor = defineTool(FEEDBACK_TRIAGE_TOOL_IDS.upsertCard, {
   title: 'Create or update a feedback triage card',
@@ -90,48 +37,49 @@ export const listCardsToolDescriptor = defineTool(FEEDBACK_TRIAGE_TOOL_IDS.listC
 export const updateCardToolDescriptor = defineTool(FEEDBACK_TRIAGE_TOOL_IDS.updateCard, {
   title: 'Update an existing feedback triage card',
   description:
-    'Update the status, assignee, analysis fields, or append a note to an existing triage card identified by sourceKey.',
+    'Update the status (pending, skipped, archived), assignee, analysis fields, or append a note to an existing triage card identified by sourceKey.',
   input: TriageUpdateCardToolInputSchema,
   output: TriageUpdateCardToolOutputSchema,
 });
 
 export const feedbackTriageMachine = defineMachinePlugin((machine) => {
-  const stores = new Map<string, FeedbackTriageStore>();
+  let boundDir: string | undefined;
+  let store: FeedbackTriageStore | undefined;
+
   const storeFor = (dataDir: string): FeedbackTriageStore => {
-    let store = stores.get(dataDir);
     if (!store) {
+      boundDir = dataDir;
       store = new FeedbackTriageStore(dataDir);
-      stores.set(dataDir, store);
+    } else if (boundDir !== dataDir) {
+      throw new Error(`Unexpected dataDir change for feedback-triage: ${dataDir}`);
     }
     return store;
   };
 
-  machine.query(getDeckDescriptor, (ctx, input) => storeFor(ctx.dataDir).getDeck(input));
+  machine.query(FEEDBACK_TRIAGE_DESCRIPTORS.getDeck, (ctx, input) =>
+    storeFor(ctx.dataDir).getDeck(input)
+  );
 
-  machine.query(getSettingsDescriptor, (ctx) => storeFor(ctx.dataDir).getSettings());
+  machine.query(FEEDBACK_TRIAGE_DESCRIPTORS.getSettings, (ctx) =>
+    storeFor(ctx.dataDir).getSettings()
+  );
 
-  machine.mutation(saveSettingsDescriptor, (ctx, input) => {
+  machine.mutation(FEEDBACK_TRIAGE_DESCRIPTORS.saveSettings, (ctx, input) => {
     const saved = storeFor(ctx.dataDir).saveSettings(input);
-    ctx.invalidate(getDeckDescriptor);
-    ctx.invalidate(getSettingsDescriptor);
+    ctx.invalidate(FEEDBACK_TRIAGE_DESCRIPTORS.getDeck);
+    ctx.invalidate(FEEDBACK_TRIAGE_DESCRIPTORS.getSettings);
     return saved;
   });
 
-  machine.mutation(upsertCardMutationDescriptor, (ctx, input) => {
-    const result = storeFor(ctx.dataDir).upsertCard(input);
-    ctx.invalidate(getDeckDescriptor);
-    return result;
-  });
-
-  machine.mutation(applyCardActionDescriptor, (ctx, input) => {
+  machine.mutation(FEEDBACK_TRIAGE_DESCRIPTORS.applyCardAction, (ctx, input) => {
     const card = storeFor(ctx.dataDir).applyAction(input);
-    ctx.invalidate(getDeckDescriptor);
+    ctx.invalidate(FEEDBACK_TRIAGE_DESCRIPTORS.getDeck);
     return { card };
   });
 
-  machine.mutation(deleteCardDescriptor, (ctx, input) => {
+  machine.mutation(FEEDBACK_TRIAGE_DESCRIPTORS.deleteCard, (ctx, input) => {
     const deleted = storeFor(ctx.dataDir).deleteCard(input.sourceKey);
-    if (deleted) ctx.invalidate(getDeckDescriptor);
+    if (deleted) ctx.invalidate(FEEDBACK_TRIAGE_DESCRIPTORS.getDeck);
     return { deleted };
   });
 
@@ -139,7 +87,7 @@ export const feedbackTriageMachine = defineMachinePlugin((machine) => {
     const result = storeFor(ctx.dataDir).upsertCard(input, {
       createdBySessionId: ctx.session.sessionId,
     });
-    if (!result.deduplicated) ctx.invalidate(getDeckDescriptor);
+    if (!result.deduplicated) ctx.invalidate(FEEDBACK_TRIAGE_DESCRIPTORS.getDeck);
     return result;
   });
 
@@ -151,26 +99,18 @@ export const feedbackTriageMachine = defineMachinePlugin((machine) => {
     const result = storeFor(ctx.dataDir).updateCardForTool(input, {
       sessionId: ctx.session.sessionId,
     });
-    if (result.updated) ctx.invalidate(getDeckDescriptor);
+    if (result.updated) ctx.invalidate(FEEDBACK_TRIAGE_DESCRIPTORS.getDeck);
     return result;
   });
 
-  machine.onUninstall(async (ctx) => {
-    const store = stores.get(ctx.dataDir);
-    if (store) {
-      store.close();
-      stores.delete(ctx.dataDir);
-    }
-    await Promise.all([
-      rm(join(ctx.dataDir, 'triage.sqlite'), { force: true }),
-      rm(join(ctx.dataDir, 'triage.sqlite-wal'), { force: true }),
-      rm(join(ctx.dataDir, 'triage.sqlite-shm'), { force: true }),
-    ]);
-  });
-
+  // `plugin-registry.ts` owns `ctx.dataDir` removal on `purgeData: true`;
+  // cleanup only closes handles so non-purge remove preserves stored cards
+  // and failed closes stay retryable by PluginHost.
   return () => {
-    for (const store of stores.values()) store.close();
-    stores.clear();
+    if (!store) return;
+    store.close();
+    store = undefined;
+    boundDir = undefined;
   };
 });
 
@@ -178,10 +118,10 @@ export const FEEDBACK_TRIAGE_SKILL_MARKDOWN = `# Feedback Triage Card Tools
 
 When \`feedback-triage\` is enabled on this machine, the \`lody-plugin-tools\` MCP server exposes:
 
-- \`plugin__feedback-triage__list_cards\`: returns \`sourceKeys\` and card summaries currently in the deck.
+- \`plugin__feedback-triage__list_cards\`: returns all stored \`sourceKeys\` (unfiltered) and card summaries currently in the deck.
 - \`plugin__feedback-triage__upsert_card\`: inserts an analyzed card deduplicated by \`(sourceKind, sourceId, repo)\`.
   - \`sourceKind\`: \`github_issue\` | \`github_pr\` | \`lody_feedback\` (user feedback from any channel) | \`custom\`
   - \`sourceId\`: issue/PR number (e.g. \`5565\`) or feedback ID
   - \`title\`, \`summary\`, \`background\` (Markdown), \`nextSteps\` (Markdown), plus optional \`repo\`, \`url\`, \`author\`, \`labels\`, \`priority\` (\`p0\`–\`p3\`), \`sourceCreatedAt\` (ISO timestamp), \`suggestedAction\` (\`left\` | \`right\` | \`skip\`), \`suggestedReason\`, \`rawExcerpt\`.
-- \`plugin__feedback-triage__update_card\`: updates \`status\`, \`assigneeUserId\`, \`note\`, or analysis fields by \`sourceKey\`.
+- \`plugin__feedback-triage__update_card\`: updates \`status\` (\`pending\` | \`skipped\` | \`archived\`), \`assigneeUserId\`/\`assigneeName\`, \`note\`, or analysis fields by \`sourceKey\`.
 `;

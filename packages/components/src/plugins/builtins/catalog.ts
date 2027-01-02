@@ -1,3 +1,4 @@
+import { FEEDBACK_TRIAGE_MANIFEST } from '@lody/shared/plugins/feedback-triage';
 import worktrees from './worktrees';
 import instabox from './instabox';
 import inlineAttachments from './inline-attachments';
@@ -250,19 +251,6 @@ export function builtinClientCatalog(
       },
       { definition: pulse }
     ),
-    builtin(
-      {
-        id: 'feedback-triage',
-        version: '0.1.1',
-        title: 'Feedback Triage',
-        description:
-          'Swipeable triage deck for Agent-analyzed GitHub issues, pull requests, and user feedback, with injected MCP card tools and customizable Agent actions.',
-        author: { name: 'Lody', official: true },
-        stage: 'internal',
-        permissions: ['sessions.write'],
-        skills: ['feedback-triage'],
-      },
-      { definition: feedbackTriage }
-    ),
+    builtin(FEEDBACK_TRIAGE_MANIFEST, { definition: feedbackTriage }),
   ];
 }

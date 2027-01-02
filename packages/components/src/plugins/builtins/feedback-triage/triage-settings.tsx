@@ -1,5 +1,4 @@
-import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
-import { useTranslation } from 'react-i18next';
+import { useId, useMemo, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { ChevronRight, Plus, RotateCcw, Trash2 } from 'lucide-react';
 import {
@@ -24,17 +23,16 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { duration, ease, space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   DEFAULT_TRIAGE_SETTINGS,
+  FEEDBACK_TRIAGE_DESCRIPTORS,
+  FEEDBACK_TRIAGE_PLUGIN_ID,
+  normalizeTriageSettings,
   type TriageActionPreset,
   type TriageSettings,
   type TriageSortBy,
 } from '@lody/shared/plugins/feedback-triage';
 import { CompactRow, CompactSection } from '../../../components/settings/compact-layout';
-import { getFeedbackTriageCopy, getTriageSortOptions, type FeedbackTriageCopy } from './copy';
-import {
-  getSettingsDescriptor,
-  saveSettingsDescriptor,
-  triageMachineInstallations,
-} from './descriptors';
+import { usePluginTargetMachine } from '../plugin-machines';
+import { getTriageSortOptions, useFeedbackTriageCopy, type FeedbackTriageCopy } from './copy';
 
 const UNSET_VALUE = '__none__';
 
@@ -92,6 +90,7 @@ const styles = stylex.create({
   },
   presetChevron: {
     color: colors.tertiaryLabel,
+    flexShrink: 0,
     transitionProperty: 'transform',
     transitionDuration: duration.fast,
     transitionTimingFunction: ease.standard,
@@ -141,19 +140,13 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: space[2],
   },
-  icon14: {
-    width: '14px',
-    height: '14px',
-    flexShrink: 0,
-  },
 });
 
 function formatRoleLabel(role: AgentRoleSummary): string {
-  const prefix = role.emoji ? `${role.emoji} ` : '';
-  return `${prefix}${role.name}`;
+  return role.emoji ? `${role.emoji} ${role.name}` : role.name;
 }
 
-function makePresetId(label: string, existing: readonly TriageActionPreset[]): string {
+export function makePresetId(label: string, existing: readonly TriageActionPreset[]): string {
   const slug =
     label
       .toLowerCase()
@@ -164,6 +157,43 @@ function makePresetId(label: string, existing: readonly TriageActionPreset[]): s
   let suffix = 2;
   while (taken.has(`${slug}-${suffix}`)) suffix += 1;
   return `${slug}-${suffix}`;
+}
+
+function OptionSelect<T extends string>({
+  items,
+  value,
+  onChange,
+  ariaLabel,
+  ariaLabelledBy,
+  testId,
+}: {
+  items: ReadonlyArray<{ value: T; label: string }>;
+  value: T;
+  onChange: (next: T) => void;
+  ariaLabel: string;
+  ariaLabelledBy?: string;
+  testId?: string;
+}) {
+  return (
+    <Select.Root
+      items={items}
+      value={value}
+      onValueChange={(next) => {
+        if (next) onChange(next);
+      }}
+    >
+      <Select.Trigger aria-label={ariaLabel} aria-labelledby={ariaLabelledBy} data-testid={testId}>
+        <Select.Value />
+      </Select.Trigger>
+      <Select.Content>
+        {items.map((item) => (
+          <Select.Item key={item.value} value={item.value}>
+            {item.label}
+          </Select.Item>
+        ))}
+      </Select.Content>
+    </Select.Root>
+  );
 }
 
 /** One swipe action: a line that names it, opening onto what it sends. */
@@ -184,7 +214,6 @@ function ActionPresetRow({
   onOpenChange: (open: boolean) => void;
   onChange: (patch: Partial<TriageActionPreset>) => void;
   copy: FeedbackTriageCopy;
-  /** Controls that belong to the line itself, such as removing it. */
   children?: ReactNode;
 }) {
   return (
@@ -195,11 +224,8 @@ function ActionPresetRow({
             <button {...props} type="button" {...stylex.props(styles.presetTrigger)}>
               <ChevronRight
                 aria-hidden="true"
-                {...stylex.props(
-                  styles.icon14,
-                  styles.presetChevron,
-                  open && styles.presetChevronOpen
-                )}
+                size={14}
+                {...stylex.props(styles.presetChevron, open && styles.presetChevronOpen)}
               />
               <span {...stylex.props(styles.presetName)}>{preset.label}</span>
               {open ? null : (
@@ -224,24 +250,12 @@ function ActionPresetRow({
             </label>
             <div {...stylex.props(styles.fieldStack)}>
               <span {...stylex.props(styles.fieldLabel)}>{copy.settings.roleOverride}</span>
-              <Select.Root
+              <OptionSelect
                 items={roleItems}
                 value={preset.roleId ?? UNSET_VALUE}
-                onValueChange={(next) =>
-                  onChange({ roleId: next && next !== UNSET_VALUE ? next : undefined })
-                }
-              >
-                <Select.Trigger aria-label={roleAriaLabel}>
-                  <Select.Value />
-                </Select.Trigger>
-                <Select.Content>
-                  {roleItems.map((item) => (
-                    <Select.Item key={item.value} value={item.value}>
-                      {item.label}
-                    </Select.Item>
-                  ))}
-                </Select.Content>
-              </Select.Root>
+                ariaLabel={roleAriaLabel}
+                onChange={(next) => onChange({ roleId: next === UNSET_VALUE ? undefined : next })}
+              />
             </div>
           </div>
           <label {...stylex.props(styles.fieldStack)}>
@@ -270,12 +284,19 @@ function MachineTriageSettingsForm({
   copy: FeedbackTriageCopy;
 }) {
   const lody = useLody();
-  const settingsQuery = useQuery(machine, getSettingsDescriptor, {});
-  const saveSettings = useMutation(machine, saveSettingsDescriptor);
+  const settingsQuery = useQuery(machine, FEEDBACK_TRIAGE_DESCRIPTORS.getSettings, {});
+  const saveSettings = useMutation(machine, FEEDBACK_TRIAGE_DESCRIPTORS.saveSettings);
 
+  // `draft` stays null while pristine so background refreshes flow straight into the form.
   const [draft, setDraft] = useState<TriageSettings | null>(null);
+  // Holds the saved settings until async query invalidation catches up, avoiding a 1-frame flash.
+  const [committed, setCommitted] = useState<{
+    forServer: TriageSettings;
+    value: TriageSettings;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [openPresets, setOpenPresets] = useState<ReadonlySet<string>>(() => new Set());
+
   const setPresetOpen = (key: string, open: boolean) => {
     setOpenPresets((prev) => {
       const next = new Set(prev);
@@ -285,21 +306,10 @@ function MachineTriageSettingsForm({
     });
   };
 
-  const serverSettings = settingsQuery.status === 'ready' ? settingsQuery.data : null;
-
-  useEffect(() => {
-    if (serverSettings && !draft) {
-      setDraft(serverSettings);
-    }
-  }, [serverSettings, draft]);
-
   const roleItems = useMemo(
     () => [
       { value: UNSET_VALUE, label: copy.settings.defaultAgent },
-      ...roles.map((role) => ({
-        value: role.roleId,
-        label: formatRoleLabel(role),
-      })),
+      ...roles.map((role) => ({ value: role.roleId, label: formatRoleLabel(role) })),
     ],
     [roles, copy.settings.defaultAgent]
   );
@@ -307,34 +317,24 @@ function MachineTriageSettingsForm({
   const overrideRoleItems = useMemo(
     () => [
       { value: UNSET_VALUE, label: copy.settings.inheritRole },
-      ...roles.map((role) => ({
-        value: role.roleId,
-        label: formatRoleLabel(role),
-      })),
+      ...roles.map((role) => ({ value: role.roleId, label: formatRoleLabel(role) })),
     ],
     [roles, copy.settings.inheritRole]
-  );
-
-  const machineProjects = useMemo(
-    () => projects.filter((item) => item.project.machineId === machine.machineId),
-    [projects, machine.machineId]
   );
 
   const projectItems = useMemo(
     () => [
       { value: UNSET_VALUE, label: copy.settings.noProject },
-      ...machineProjects.map((item) => ({
-        value: item.project.projectId,
-        label: item.name,
-      })),
+      ...projects
+        .filter((item) => item.project.machineId === machine.machineId)
+        .map((item) => ({ value: item.project.projectId, label: item.name })),
     ],
-    [machineProjects, copy.settings.noProject]
+    [projects, machine.machineId, copy.settings.noProject]
   );
 
   const sortOptions = useMemo(() => getTriageSortOptions(copy), [copy]);
 
   if (settingsQuery.status === 'loading') return null;
-
   if (settingsQuery.status === 'unavailable') {
     return (
       <Alert.Root tone="warning">
@@ -342,7 +342,6 @@ function MachineTriageSettingsForm({
       </Alert.Root>
     );
   }
-
   if (settingsQuery.status === 'error') {
     return (
       <Alert.Root tone="danger">
@@ -351,88 +350,76 @@ function MachineTriageSettingsForm({
     );
   }
 
-  const current = draft ?? settingsQuery.data;
-  const dirty = JSON.stringify(current) !== JSON.stringify(settingsQuery.data);
+  const baseline =
+    committed?.forServer === settingsQuery.data ? committed.value : settingsQuery.data;
+  const current = draft ?? baseline;
+  const dirty = draft !== null && JSON.stringify(draft) !== JSON.stringify(baseline);
+
+  const updateDraft = (fn: (prev: TriageSettings) => TriageSettings) => {
+    setDraft((prev) => fn(prev ?? baseline));
+  };
 
   const updateRightPreset = (index: number, patch: Partial<TriageActionPreset>) => {
-    setDraft((prev) => {
-      const base = prev ?? settingsQuery.data;
-      const nextActions = base.rightActions.map((item, idx) =>
+    updateDraft((prev) => ({
+      ...prev,
+      rightActions: prev.rightActions.map((item, idx) =>
         idx === index ? { ...item, ...patch } : item
-      );
-      return { ...base, rightActions: nextActions };
-    });
+      ),
+    }));
   };
 
   const addRightPreset = () => {
     const label = copy.settings.newActionLabel;
     const id = makePresetId(label, current.rightActions);
-    setDraft({
-      ...current,
+    updateDraft((prev) => ({
+      ...prev,
       rightActions: [
-        ...current.rightActions,
+        ...prev.rightActions,
         { id, label, promptTemplate: 'Follow up on this item:\n\n{{card}}' },
       ],
-    });
+    }));
     setPresetOpen(`right:${id}`, true);
   };
 
   const removeRightPreset = (index: number) => {
-    setDraft((prev) => {
-      const base = prev ?? settingsQuery.data;
-      if (base.rightActions.length <= 1) return base;
-      const removed = base.rightActions[index];
-      const nextActions = base.rightActions.filter((_, idx) => idx !== index);
+    updateDraft((prev) => {
+      if (prev.rightActions.length <= 1) return prev;
+      const removed = prev.rightActions[index];
+      const nextActions = prev.rightActions.filter((_, idx) => idx !== index);
       const nextDefault =
-        removed && removed.id === base.defaultRightActionId
+        removed && removed.id === prev.defaultRightActionId
           ? nextActions[0]!.id
-          : base.defaultRightActionId;
-      return { ...base, rightActions: nextActions, defaultRightActionId: nextDefault };
+          : prev.defaultRightActionId;
+      return { ...prev, rightActions: nextActions, defaultRightActionId: nextDefault };
     });
   };
 
   const handleSave = async () => {
     setError(null);
-    const cleanedRight = current.rightActions.map((action) => ({
-      ...action,
-      label: action.label.trim(),
-      promptTemplate: action.promptTemplate.trim(),
-      ...(action.roleId ? { roleId: action.roleId } : {}),
-    }));
     if (!current.leftAction.label.trim() || !current.leftAction.promptTemplate.trim()) {
       setError(copy.settings.validationLeft);
       setPresetOpen('left', true);
       return;
     }
-    const incomplete = cleanedRight.find((action) => !action.label || !action.promptTemplate);
+    const incomplete = current.rightActions.find(
+      (action) => !action.label.trim() || !action.promptTemplate.trim()
+    );
     if (incomplete) {
       setError(copy.settings.validationRight);
       setPresetOpen(`right:${incomplete.id}`, true);
       return;
     }
-    const payload: TriageSettings = {
-      ...(current.defaultRoleId ? { defaultRoleId: current.defaultRoleId } : {}),
-      ...(current.intakeRoleId ? { intakeRoleId: current.intakeRoleId } : {}),
-      ...(current.targetProjectId ? { targetProjectId: current.targetProjectId } : {}),
-      ...(current.defaultRepo?.trim() ? { defaultRepo: current.defaultRepo.trim() } : {}),
-      defaultSortBy: current.defaultSortBy ?? DEFAULT_TRIAGE_SETTINGS.defaultSortBy,
-      leftAction: {
-        ...current.leftAction,
-        label: current.leftAction.label.trim(),
-        promptTemplate: current.leftAction.promptTemplate.trim(),
-      },
-      rightActions: cleanedRight,
-      defaultRightActionId: cleanedRight.some((a) => a.id === current.defaultRightActionId)
-        ? current.defaultRightActionId
-        : cleanedRight[0]!.id,
+    const payload = normalizeTriageSettings({
+      ...current,
       customReplyTemplate:
         current.customReplyTemplate.trim() || DEFAULT_TRIAGE_SETTINGS.customReplyTemplate,
       intakePromptTemplate:
         current.intakePromptTemplate.trim() || DEFAULT_TRIAGE_SETTINGS.intakePromptTemplate,
-    };
+    });
     try {
       const saved = await saveSettings.mutate(payload);
-      setDraft(saved);
+      setCommitted({ forServer: settingsQuery.data, value: saved });
+      setDraft(null);
       lody.ui.toast(copy.settings.saved);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -450,53 +437,33 @@ function MachineTriageSettingsForm({
       <CompactSection boxed title={copy.settings.dispatchSection}>
         <CompactRow label={copy.settings.defaultRole}>
           <div {...stylex.props(styles.field)}>
-            <Select.Root
+            <OptionSelect
               items={roleItems}
               value={current.defaultRoleId ?? UNSET_VALUE}
-              onValueChange={(next) =>
-                setDraft({
-                  ...current,
-                  defaultRoleId: next && next !== UNSET_VALUE ? next : undefined,
-                })
+              ariaLabel={copy.settings.defaultRole}
+              onChange={(next) =>
+                updateDraft((prev) => ({
+                  ...prev,
+                  defaultRoleId: next === UNSET_VALUE ? undefined : next,
+                }))
               }
-            >
-              <Select.Trigger aria-label={copy.settings.defaultRole}>
-                <Select.Value />
-              </Select.Trigger>
-              <Select.Content>
-                {roleItems.map((item) => (
-                  <Select.Item key={item.value} value={item.value}>
-                    {item.label}
-                  </Select.Item>
-                ))}
-              </Select.Content>
-            </Select.Root>
+            />
           </div>
         </CompactRow>
 
         <CompactRow label={copy.settings.targetProject}>
           <div {...stylex.props(styles.field)}>
-            <Select.Root
+            <OptionSelect
               items={projectItems}
               value={current.targetProjectId ?? UNSET_VALUE}
-              onValueChange={(next) =>
-                setDraft({
-                  ...current,
-                  targetProjectId: next && next !== UNSET_VALUE ? next : undefined,
-                })
+              ariaLabel={copy.settings.targetProject}
+              onChange={(next) =>
+                updateDraft((prev) => ({
+                  ...prev,
+                  targetProjectId: next === UNSET_VALUE ? undefined : next,
+                }))
               }
-            >
-              <Select.Trigger aria-label={copy.settings.targetProject}>
-                <Select.Value />
-              </Select.Trigger>
-              <Select.Content>
-                {projectItems.map((item) => (
-                  <Select.Item key={item.value} value={item.value}>
-                    {item.label}
-                  </Select.Item>
-                ))}
-              </Select.Content>
-            </Select.Root>
+            />
           </div>
         </CompactRow>
 
@@ -506,34 +473,23 @@ function MachineTriageSettingsForm({
               aria-label={copy.settings.defaultRepo}
               value={current.defaultRepo ?? ''}
               placeholder="owner/repo"
-              onChange={(event) => setDraft({ ...current, defaultRepo: event.currentTarget.value })}
+              onChange={(event) => {
+                const value = event.currentTarget.value;
+                updateDraft((prev) => ({ ...prev, defaultRepo: value || undefined }));
+              }}
             />
           </div>
         </CompactRow>
 
         <CompactRow label={copy.settings.defaultSortBy}>
           <div {...stylex.props(styles.field)}>
-            <Select.Root
+            <OptionSelect<TriageSortBy>
               items={sortOptions}
-              value={current.defaultSortBy ?? DEFAULT_TRIAGE_SETTINGS.defaultSortBy ?? 'priority'}
-              onValueChange={(next) => {
-                if (next) setDraft({ ...current, defaultSortBy: next as TriageSortBy });
-              }}
-            >
-              <Select.Trigger
-                aria-label={copy.settings.defaultSortBy}
-                data-testid="triage-default-sort-select"
-              >
-                <Select.Value />
-              </Select.Trigger>
-              <Select.Content>
-                {sortOptions.map((item) => (
-                  <Select.Item key={item.value} value={item.value}>
-                    {item.label}
-                  </Select.Item>
-                ))}
-              </Select.Content>
-            </Select.Root>
+              value={current.defaultSortBy}
+              ariaLabel={copy.settings.defaultSortBy}
+              testId="triage-default-sort-select"
+              onChange={(next) => updateDraft((prev) => ({ ...prev, defaultSortBy: next }))}
+            />
           </div>
         </CompactRow>
       </CompactSection>
@@ -546,7 +502,7 @@ function MachineTriageSettingsForm({
           open={openPresets.has('left')}
           onOpenChange={(open) => setPresetOpen('left', open)}
           onChange={(patch) =>
-            setDraft({ ...current, leftAction: { ...current.leftAction, ...patch } })
+            updateDraft((prev) => ({ ...prev, leftAction: { ...prev.leftAction, ...patch } }))
           }
           copy={copy}
         />
@@ -557,7 +513,7 @@ function MachineTriageSettingsForm({
         title={copy.settings.rightSection}
         actions={
           <Button icon={false} size="small" variant="ghost" onClick={addRightPreset}>
-            <Plus {...stylex.props(styles.icon14)} />
+            <Plus size={14} />
             {copy.settings.addAction}
           </Button>
         }
@@ -579,7 +535,9 @@ function MachineTriageSettingsForm({
               <Button
                 size="mini"
                 variant="ghost"
-                onClick={() => setDraft({ ...current, defaultRightActionId: preset.id })}
+                onClick={() =>
+                  updateDraft((prev) => ({ ...prev, defaultRightActionId: preset.id }))
+                }
               >
                 {copy.settings.setDefault}
               </Button>
@@ -592,7 +550,7 @@ function MachineTriageSettingsForm({
                 aria-label={`${copy.actions.delete} ${preset.label}`}
                 onClick={() => removeRightPreset(index)}
               >
-                <Trash2 {...stylex.props(styles.icon14)} />
+                <Trash2 size={14} />
               </Button>
             ) : null}
           </ActionPresetRow>
@@ -606,9 +564,10 @@ function MachineTriageSettingsForm({
             <Textarea
               rows={5}
               value={current.customReplyTemplate}
-              onChange={(event) =>
-                setDraft({ ...current, customReplyTemplate: event.currentTarget.value })
-              }
+              onChange={(event) => {
+                const value = event.currentTarget.value;
+                updateDraft((prev) => ({ ...prev, customReplyTemplate: value }));
+              }}
             />
           </label>
         </div>
@@ -617,27 +576,17 @@ function MachineTriageSettingsForm({
       <CompactSection boxed title={copy.settings.intakeSection}>
         <CompactRow label={copy.settings.intakeRole}>
           <div {...stylex.props(styles.field)}>
-            <Select.Root
+            <OptionSelect
               items={overrideRoleItems}
               value={current.intakeRoleId ?? UNSET_VALUE}
-              onValueChange={(next) =>
-                setDraft({
-                  ...current,
-                  intakeRoleId: next && next !== UNSET_VALUE ? next : undefined,
-                })
+              ariaLabel={copy.settings.intakeRole}
+              onChange={(next) =>
+                updateDraft((prev) => ({
+                  ...prev,
+                  intakeRoleId: next === UNSET_VALUE ? undefined : next,
+                }))
               }
-            >
-              <Select.Trigger aria-label={copy.settings.intakeRole}>
-                <Select.Value />
-              </Select.Trigger>
-              <Select.Content>
-                {overrideRoleItems.map((item) => (
-                  <Select.Item key={item.value} value={item.value}>
-                    {item.label}
-                  </Select.Item>
-                ))}
-              </Select.Content>
-            </Select.Root>
+            />
           </div>
         </CompactRow>
         <div {...stylex.props(styles.textareaBlock)}>
@@ -646,9 +595,10 @@ function MachineTriageSettingsForm({
             <Textarea
               rows={4}
               value={current.intakePromptTemplate}
-              onChange={(event) =>
-                setDraft({ ...current, intakePromptTemplate: event.currentTarget.value })
-              }
+              onChange={(event) => {
+                const value = event.currentTarget.value;
+                updateDraft((prev) => ({ ...prev, intakePromptTemplate: value }));
+              }}
             />
           </label>
         </div>
@@ -661,7 +611,7 @@ function MachineTriageSettingsForm({
           disabled={saveSettings.pending}
           onClick={() => setDraft(DEFAULT_TRIAGE_SETTINGS)}
         >
-          <RotateCcw {...stylex.props(styles.icon14)} />
+          <RotateCcw size={14} />
           {copy.settings.resetDefaults}
         </Button>
         <div {...stylex.props(styles.footerButtons)}>
@@ -672,7 +622,7 @@ function MachineTriageSettingsForm({
               disabled={saveSettings.pending}
               onClick={() => {
                 setError(null);
-                setDraft(settingsQuery.data);
+                setDraft(null);
               }}
             >
               {copy.settings.cancel}
@@ -693,41 +643,18 @@ function MachineTriageSettingsForm({
 }
 
 export function FeedbackTriageSettingsPage({ workspace }: Omit<MachineSettingsProps, 'machine'>) {
-  const { i18n } = useTranslation();
-  const copy = useMemo(
-    () => getFeedbackTriageCopy(i18n.resolvedLanguage ?? i18n.language),
-    [i18n.language, i18n.resolvedLanguage]
-  );
+  const copy = useFeedbackTriageCopy();
   const machineLabelId = useId();
-  const machines = useLodyQuery(workspace, lodyQueries.machines);
-  const installed = useLodyQuery(workspace, lodyQueries.plugins);
+  const [chosenMachine, setChosenMachine] = useState<string | null>(null);
+  const { loading, rows, targetRow } = usePluginTargetMachine(
+    workspace,
+    FEEDBACK_TRIAGE_PLUGIN_ID,
+    chosenMachine
+  );
   const roles = useLodyQuery(workspace, lodyQueries.agentRoles);
   const projects = useLodyQuery(workspace, lodyQueries.projects);
 
-  const rows = machines.status === 'ready' ? machines.data.items : [];
-  const { installed: installedMachines, enabled: enabledMachines } = useMemo(
-    () =>
-      installed.status === 'ready'
-        ? triageMachineInstallations(installed.data.items)
-        : { installed: new Set<string>(), enabled: new Map<string, MachineRef>() },
-    [installed]
-  );
-
-  const [chosenMachine, setChosenMachine] = useState<string | null>(null);
-  const targetRow = useMemo(
-    () =>
-      rows.find((row) => row.machine.machineId === chosenMachine) ??
-      rows.find((row) => row.presence === 'online' && enabledMachines.has(row.machine.machineId)) ??
-      rows.find(
-        (row) => row.presence === 'online' && installedMachines.has(row.machine.machineId)
-      ) ??
-      rows.find((row) => row.presence === 'online') ??
-      rows[0] ??
-      null,
-    [chosenMachine, enabledMachines, installedMachines, rows]
-  );
-
-  if (machines.status === 'loading') return null;
+  if (loading) return null;
   if (!targetRow) {
     return (
       <Alert.Root tone="warning">
@@ -747,24 +674,13 @@ export function FeedbackTriageSettingsPage({ workspace }: Omit<MachineSettingsPr
         <CompactSection boxed>
           <CompactRow label={copy.settings.machine} labelId={machineLabelId}>
             <div {...stylex.props(styles.field)}>
-              <Select.Root
+              <OptionSelect
                 items={machineItems}
                 value={targetRow.machine.machineId}
-                onValueChange={(next) => {
-                  if (next) setChosenMachine(next);
-                }}
-              >
-                <Select.Trigger aria-label={copy.settings.machine} aria-labelledby={machineLabelId}>
-                  <Select.Value />
-                </Select.Trigger>
-                <Select.Content>
-                  {machineItems.map((item) => (
-                    <Select.Item key={item.value} value={item.value}>
-                      {item.label}
-                    </Select.Item>
-                  ))}
-                </Select.Content>
-              </Select.Root>
+                ariaLabel={copy.settings.machine}
+                ariaLabelledBy={machineLabelId}
+                onChange={setChosenMachine}
+              />
             </div>
           </CompactRow>
         </CompactSection>
@@ -776,6 +692,7 @@ export function FeedbackTriageSettingsPage({ workspace }: Omit<MachineSettingsPr
         </Alert.Root>
       ) : (
         <MachineTriageSettingsForm
+          key={targetRow.machine.machineId}
           machine={targetRow.machine}
           roles={roles.status === 'ready' ? roles.data.items : []}
           projects={projects.status === 'ready' ? projects.data.items : []}

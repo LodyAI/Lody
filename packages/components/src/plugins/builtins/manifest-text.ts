@@ -4,6 +4,10 @@ import type { ClientCatalogInstallation } from '../client-host-provider';
 /** The digest the built-in catalog gives each entry it creates. */
 export const builtinDigest = (pluginId: string) => `builtin:${pluginId}:1`;
 
+/** True when a catalog digest belongs to a compiled workspace built-in rather than a daemon installation. */
+export const isBuiltinClientDigest = (digest: string | undefined): boolean =>
+  Boolean(digest?.startsWith('builtin:'));
+
 type BuiltinManifest = ClientCatalogInstallation['dev']['manifest'];
 
 type BuiltinManifestText = {

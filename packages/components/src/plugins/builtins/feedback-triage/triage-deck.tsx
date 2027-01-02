@@ -70,6 +70,8 @@ const deal = stylex.keyframes({
   from: { opacity: 0, translate: '0 28px' },
   to: { opacity: 1, translate: '0 0' },
 });
+const fanOut = stylex.keyframes({ from: { opacity: 0, transform: 'none' } });
+const emptySettle = stylex.keyframes({ from: { opacity: 0, translate: '0 8px' } });
 
 const styles = stylex.create({
   root: { position: 'relative', height: '100%', width: '100%', overflow: 'clip' },
@@ -237,12 +239,77 @@ const styles = stylex.create({
   },
   icon: { width: '16px', height: '16px', flexShrink: 0 },
   smallIcon: { width: '14px', height: '14px', flexShrink: 0 },
+  // Empty deck outline.
+  emptyRoot: {
+    boxSizing: 'border-box',
+    height: '100%',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: space[6],
+  },
+  emptyDeck: { position: 'relative', width: '100%', maxWidth: '440px' },
+  emptyOutline: {
+    position: 'absolute',
+    transformOrigin: '50% 100%',
+    inset: 0,
+    borderRadius: radius.large,
+    cornerShape: corner.shape,
+    borderWidth: '1.5px',
+    borderStyle: 'dashed',
+    borderColor: `color-mix(in oklab, transparent, ${colors.label} 16%)`,
+    backgroundColor: colors.background,
+    animationName: { default: fanOut, [REDUCED_MOTION]: 'none' },
+    animationDuration: '520ms',
+    animationTimingFunction: SETTLE,
+  },
+  emptyOutlineBack: { transform: 'translateY(14px) scale(0.956)', opacity: 0.45 },
+  emptyOutlineMiddle: { transform: 'translateY(7px) scale(0.978)', opacity: 0.7 },
+  emptyContent: {
+    position: 'relative',
+    boxSizing: 'border-box',
+    minHeight: '260px',
+    display: 'flex',
+    flexDirection: 'column',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: space[2],
+    padding: space[8],
+    textAlign: 'center',
+    animationName: { default: emptySettle, [REDUCED_MOTION]: 'none' },
+    animationDuration: '520ms',
+    animationTimingFunction: SETTLE,
+  },
+  emptyTitle: {
+    margin: 0,
+    fontSize: 'calc(var(--ui-font-size, 14px) * 22 / 14)',
+    lineHeight: 1.3,
+    fontWeight: 600,
+    letterSpacing: '-0.02em',
+    textWrap: 'balance',
+    color: colors.label,
+  },
+  emptyTally: {
+    margin: 0,
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    color: colors.secondaryLabel,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  emptyActions: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+    gap: space[2],
+    paddingTop: space[4],
+  },
 });
 
 type Direction = 'left' | 'right';
 
 interface Drag {
   pointerId: number;
+  sourceKey: string;
   /** Pointer position that maps to the card's resting place. */
   x: number;
   y: number;
@@ -254,13 +321,79 @@ interface Drag {
   vy: number;
 }
 
-/** Keys typed into a field, or used to move inside an open list, are not decisions. */
-function ownsArrowKeys(target: EventTarget | null): boolean {
+/** Keys typed into a field, or used to move inside an open list or dialog, are not decisions. */
+export function ownsArrowKeys(target: EventTarget | null): boolean {
   return (
     target instanceof Element &&
     target.closest(
-      'input, textarea, select, [contenteditable="true"], [role="menu"], [role="listbox"], [role="tablist"], [role="dialog"], [aria-expanded="true"][aria-haspopup]'
+      'input, textarea, select, [contenteditable="true"], [role="menu"], [role="listbox"], [role="tablist"], [role="dialog"], [role="alertdialog"], [aria-expanded="true"][aria-haspopup]'
     ) !== null
+  );
+}
+
+export function TriageEmptyDeck({
+  copy,
+  kind,
+  dispatched,
+  skipped,
+  intakePending,
+  onClearFilters,
+  onIntake,
+  onReviewSkipped,
+}: {
+  copy: FeedbackTriageCopy;
+  /** Why nothing is here: the deck is done, a filter hides it, or a list has no rows. */
+  kind: 'reviewed' | 'filtered' | 'list';
+  dispatched: number;
+  skipped: number;
+  intakePending: boolean;
+  onClearFilters?: () => void;
+  onIntake: () => void;
+  onReviewSkipped: () => void;
+}) {
+  const title =
+    kind === 'filtered'
+      ? copy.status.emptyFiltered
+      : kind === 'list'
+        ? copy.status.emptyList
+        : copy.status.emptyDeck;
+
+  return (
+    <div {...stylex.props(styles.emptyRoot)}>
+      <div {...stylex.props(styles.emptyDeck)}>
+        <span aria-hidden="true" {...stylex.props(styles.emptyOutline, styles.emptyOutlineBack)} />
+        <span
+          aria-hidden="true"
+          {...stylex.props(styles.emptyOutline, styles.emptyOutlineMiddle)}
+        />
+        <span aria-hidden="true" {...stylex.props(styles.emptyOutline)} />
+        <div {...stylex.props(styles.emptyContent)}>
+          <h2 {...stylex.props(styles.emptyTitle)}>{title}</h2>
+          {kind === 'reviewed' && dispatched + skipped > 0 ? (
+            <p {...stylex.props(styles.emptyTally)}>{copy.status.tally(dispatched, skipped)}</p>
+          ) : null}
+          {kind === 'filtered' && onClearFilters ? (
+            <div {...stylex.props(styles.emptyActions)}>
+              <Button variant="secondary" onClick={onClearFilters}>
+                {copy.filter.clear}
+              </Button>
+            </div>
+          ) : null}
+          {kind === 'reviewed' ? (
+            <div {...stylex.props(styles.emptyActions)}>
+              <Button variant="primary" disabled={intakePending} onClick={onIntake}>
+                {intakePending ? copy.actions.syncing : copy.actions.syncCards}
+              </Button>
+              {skipped > 0 ? (
+                <Button variant="secondary" onClick={onReviewSkipped}>
+                  {copy.actions.reviewSkipped(skipped)}
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -372,29 +505,32 @@ function Disc({
 export function TriageDeck({
   cards,
   settings,
-  rightAction,
   copy,
   members,
   replyText,
+  emptyState,
   onReplyTextChange,
   onDecide,
-  onChooseRightAction,
   onReply,
   onSkip,
   onClosePr,
   onAssign,
   onOpenSession,
 }: {
-  /** Never empty: the screen shows its own empty state. */
   cards: readonly TriageCard[];
   settings: TriageSettings;
-  rightAction: TriageActionPreset;
   copy: FeedbackTriageCopy;
   members: readonly WorkspaceMemberSummary[];
   replyText: string;
+  emptyState: {
+    dispatched: number;
+    skipped: number;
+    intakePending: boolean;
+    onIntake: () => void;
+    onReviewSkipped: () => void;
+  };
   onReplyTextChange: (next: string) => void;
   onDecide: (card: TriageCard, direction: Direction, preset: TriageActionPreset) => void;
-  onChooseRightAction: (id: string) => void;
   onReply: (card: TriageCard, reply: string) => void;
   onSkip: (card: TriageCard) => void;
   /** Absent when this host cannot act on GitHub. */
@@ -402,8 +538,20 @@ export function TriageDeck({
   onAssign: (card: TriageCard, member: WorkspaceMemberSummary | null) => void;
   onOpenSession: (sessionId: string) => void;
 }) {
-  const front = cards[0]!;
+  const front = cards[0];
   const reduced = useReducedMotion();
+  const [selectedRightId, setSelectedRightId] = useState<string | null>(null);
+  const rightAction: TriageActionPreset = useMemo(() => {
+    const chosen = selectedRightId
+      ? settings.rightActions.find((item) => item.id === selectedRightId)
+      : undefined;
+    return (
+      chosen ??
+      settings.rightActions.find((item) => item.id === settings.defaultRightActionId) ??
+      settings.rightActions[0]!
+    );
+  }, [selectedRightId, settings.defaultRightActionId, settings.rightActions]);
+
   // Dragging moves these values, not React state, so a long card never re-renders per frame.
   const x = useMotionValue(0);
   const y = useMotionValue(0);
@@ -435,6 +583,30 @@ export function TriageDeck({
     const pending = timers.current;
     return () => pending.forEach(clearTimeout);
   }, []);
+
+  const returnHome = useCallback(
+    (velocity = { x: 0, y: 0 }) => {
+      dragRef.current = null;
+      setHeld(false);
+      if (reduced) {
+        x.set(0);
+        y.set(0);
+        return;
+      }
+      animate(x, 0, { ...SNAP_BACK, velocity: velocity.x * 1000 });
+      animate(y, 0, { ...SNAP_BACK, velocity: velocity.y * 1000 });
+    },
+    [reduced, x, y]
+  );
+
+  // Cancel any in-progress gesture if a background query swaps the front card.
+  const frontKey = front?.sourceKey;
+  useEffect(() => {
+    const drag = dragRef.current;
+    if (drag && drag.sourceKey !== frontKey) {
+      returnHome();
+    }
+  }, [frontKey, returnHome]);
 
   const leftLabel = settings.leftAction.label;
 
@@ -502,6 +674,7 @@ export function TriageDeck({
 
   const decide = useCallback(
     (direction: Direction, preset?: TriageActionPreset, velocity?: { x: number; y: number }) => {
+      if (!front) return;
       const action = direction === 'left' ? settings.leftAction : (preset ?? rightAction);
       sendAway(front, direction, action.label, velocity);
       onDecide(front, direction, action);
@@ -510,14 +683,15 @@ export function TriageDeck({
   );
 
   const skip = useCallback(() => {
+    if (!front) return;
     sendAway(front, 'skip', copy.actions.skip);
     onSkip(front);
   }, [copy.actions.skip, front, onSkip, sendAway]);
 
-  const frontPr = useMemo(() => pullRequestOfCard(front), [front]);
+  const frontPr = useMemo(() => (front ? pullRequestOfCard(front) : null), [front]);
   const closePr = useMemo(
     () =>
-      onClosePr && frontPr
+      front && onClosePr && frontPr
         ? () => {
             sendAway(front, 'close', copy.actions.closePr);
             onClosePr(front, frontPr);
@@ -527,8 +701,9 @@ export function TriageDeck({
   );
 
   useEffect(() => {
+    if (!front) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.repeat) return;
+      if (event.defaultPrevented || event.repeat || event.isComposing) return;
       if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
       if (ownsArrowKeys(event.target)) return;
       if (event.key === 'ArrowLeft') decide('left');
@@ -540,14 +715,15 @@ export function TriageDeck({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [decide, skip]);
+  }, [decide, front, skip]);
 
   const onPointerDown = (event: PointerEvent<HTMLElement>) => {
-    if (event.button !== 0 || !(event.target instanceof Element)) return;
+    if (!front || event.button !== 0 || !(event.target instanceof Element)) return;
     // Presses on a control, a scrollbar or selectable text belong to them.
     if (event.target.closest('button, a, input, [role^="menu"], [data-text-selectable]')) return;
     dragRef.current = {
       pointerId: event.pointerId,
+      sourceKey: front.sourceKey,
       x: event.clientX,
       y: event.clientY,
       locked: false,
@@ -562,6 +738,10 @@ export function TriageDeck({
   const onPointerMove = (event: PointerEvent<HTMLElement>) => {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
+    if (drag.sourceKey !== front?.sourceKey) {
+      returnHome();
+      return;
+    }
     if (!drag.locked) {
       const dx = event.clientX - drag.x;
       const dy = event.clientY - drag.y;
@@ -596,22 +776,14 @@ export function TriageDeck({
     y.set(event.clientY - drag.y);
   };
 
-  const returnHome = (velocity = { x: 0, y: 0 }) => {
-    dragRef.current = null;
-    setHeld(false);
-    if (reduced) {
-      x.set(0);
-      y.set(0);
-      return;
-    }
-    animate(x, 0, { ...SNAP_BACK, velocity: velocity.x * 1000 });
-    animate(y, 0, { ...SNAP_BACK, velocity: velocity.y * 1000 });
-  };
-
   const onPointerUp = (event: PointerEvent<HTMLElement>) => {
     const drag = dragRef.current;
     if (!drag?.locked) {
       dragRef.current = null;
+      return;
+    }
+    if (drag.sourceKey !== front?.sourceKey) {
+      returnHome();
       return;
     }
     const resting = event.timeStamp - drag.lastT > 80;
@@ -630,12 +802,17 @@ export function TriageDeck({
   const submitReply = (event: FormEvent) => {
     event.preventDefault();
     const reply = replyText.trim();
-    if (!reply) return;
+    if (!front || !reply) return;
     sendAway(front, 'reply', copy.actions.customReplyAction);
     onReply(front, reply);
   };
 
   const hasReply = replyText.trim().length > 0;
+  const visibleKeys = useMemo(() => new Set(cards.map((card) => card.sourceKey)), [cards]);
+  const activeFlights = useMemo(
+    () => flights.filter((flight) => !visibleKeys.has(flight.card.sourceKey)),
+    [flights, visibleKeys]
+  );
   const faceProps = {
     copy,
     members,
@@ -647,160 +824,166 @@ export function TriageDeck({
 
   return (
     <div ref={rootRef} {...stylex.props(styles.root)}>
-      <motion.div
-        aria-hidden="true"
-        {...stylex.props(styles.light, styles.lightLeft)}
-        style={{ opacity: leftHeat }}
-      />
-      <motion.div
-        aria-hidden="true"
-        {...stylex.props(styles.light, styles.lightRight)}
-        style={{ opacity: rightHeat }}
-      />
-      <div {...stylex.props(styles.stage, held && styles.stageHeld)}>
-        <div ref={stackRef} {...stylex.props(styles.stack)}>
-          {cards.slice(0, VISIBLE_WAITING + 2).map((card, index) => (
-            <StackCard
-              key={card.sourceKey}
-              // The card after the last visible one waits, unseen, where it will appear.
-              depth={Math.min(index, VISIBLE_WAITING)}
-              shown={index <= VISIBLE_WAITING}
-              x={x}
-              y={y}
-              grip={grip}
-              progress={progress}
-              leaving={leaving}
-              onPointerDown={onPointerDown}
-              onPointerMove={onPointerMove}
-              onPointerUp={onPointerUp}
-              onPointerCancel={() => returnHome()}
-            >
-              {index < 2 ? (
-                <div {...stylex.props(styles.face, index > 0 && styles.faceCovered)}>
-                  <TriageCardFace
-                    card={card}
-                    {...faceProps}
-                    onClosePr={index === 0 ? closePr : undefined}
-                  />
-                </div>
-              ) : null}
-              {index === 0 ? (
-                <>
-                  <Wash side="left" heat={leftHeat} />
-                  <Wash side="right" heat={rightHeat} />
-                  <Verdict side="left" heat={leftHeat} armed={armed === 'left'}>
-                    {leftLabel}
-                  </Verdict>
-                  <Verdict side="right" heat={rightHeat} armed={armed === 'right'}>
-                    {rightAction.label}
-                  </Verdict>
-                </>
-              ) : null}
-            </StackCard>
-          ))}
-        </div>
+      {front ? (
+        <>
+          <motion.div
+            aria-hidden="true"
+            {...stylex.props(styles.light, styles.lightLeft)}
+            style={{ opacity: leftHeat }}
+          />
+          <motion.div
+            aria-hidden="true"
+            {...stylex.props(styles.light, styles.lightRight)}
+            style={{ opacity: rightHeat }}
+          />
+          <div {...stylex.props(styles.stage, held && styles.stageHeld)}>
+            <div ref={stackRef} {...stylex.props(styles.stack)}>
+              {cards.slice(0, VISIBLE_WAITING + 2).map((card, index) => (
+                <StackCard
+                  key={card.sourceKey}
+                  // The card after the last visible one waits, unseen, where it will appear.
+                  depth={Math.min(index, VISIBLE_WAITING)}
+                  shown={index <= VISIBLE_WAITING}
+                  x={x}
+                  y={y}
+                  grip={grip}
+                  progress={progress}
+                  leaving={leaving}
+                  onPointerDown={onPointerDown}
+                  onPointerMove={onPointerMove}
+                  onPointerUp={onPointerUp}
+                  onPointerCancel={() => returnHome()}
+                >
+                  {index < 2 ? (
+                    <div {...stylex.props(styles.face, index > 0 && styles.faceCovered)}>
+                      <TriageCardFace
+                        card={card}
+                        {...faceProps}
+                        onClosePr={index === 0 ? closePr : undefined}
+                      />
+                    </div>
+                  ) : null}
+                  {index === 0 ? (
+                    <>
+                      <Wash side="left" heat={leftHeat} />
+                      <Wash side="right" heat={rightHeat} />
+                      <Verdict side="left" heat={leftHeat} armed={armed === 'left'}>
+                        {leftLabel}
+                      </Verdict>
+                      <Verdict side="right" heat={rightHeat} armed={armed === 'right'}>
+                        {rightAction.label}
+                      </Verdict>
+                    </>
+                  ) : null}
+                </StackCard>
+              ))}
+            </div>
 
-        <div {...stylex.props(styles.choices)}>
-          <div {...stylex.props(styles.side, styles.sideLeft)}>
-            <Button
-              variant="ghost"
-              shape="pill"
-              title="←"
-              data-testid="triage-left-action"
-              xstyle={styles.choice}
-              onClick={() => decide('left')}
-            >
-              <span {...stylex.props(styles.choiceBody, styles.choiceBodyLeft)}>
-                <Disc side="left" heat={leftHeat} pop={leftPop} discRef={leftDisc} />
-                <span {...stylex.props(styles.choiceLabel)}>{leftLabel}</span>
-              </span>
-            </Button>
-          </div>
-          <Button size="large" shape="pill" variant="ghost" title="S" onClick={skip}>
-            {copy.actions.skip}
-          </Button>
-          <div {...stylex.props(styles.side, styles.sideRight)}>
-            <Button
-              variant="ghost"
-              shape="pill"
-              title="→"
-              data-testid="triage-right-action"
-              xstyle={styles.choice}
-              onClick={() => decide('right')}
-            >
-              <span {...stylex.props(styles.choiceBody, styles.choiceBodyRight)}>
-                <Disc side="right" heat={rightHeat} pop={rightPop} discRef={rightDisc} />
-                <span {...stylex.props(styles.choiceLabel)}>{rightAction.label}</span>
-              </span>
-            </Button>
-            <Menu.Root>
-              <Menu.Trigger
-                render={
-                  <Button
-                    icon
-                    size="small"
-                    variant="ghost"
-                    aria-label={copy.actions.chooseRightAction}
-                    data-testid="triage-right-action-menu"
-                  >
-                    <ChevronDown {...stylex.props(styles.icon)} />
-                  </Button>
+            <div {...stylex.props(styles.choices)}>
+              <div {...stylex.props(styles.side, styles.sideLeft)}>
+                <Button
+                  variant="ghost"
+                  shape="pill"
+                  title="←"
+                  data-testid="triage-left-action"
+                  xstyle={styles.choice}
+                  onClick={() => decide('left')}
+                >
+                  <span {...stylex.props(styles.choiceBody, styles.choiceBodyLeft)}>
+                    <Disc side="left" heat={leftHeat} pop={leftPop} discRef={leftDisc} />
+                    <span {...stylex.props(styles.choiceLabel)}>{leftLabel}</span>
+                  </span>
+                </Button>
+              </div>
+              <Button size="large" shape="pill" variant="ghost" title="S" onClick={skip}>
+                {copy.actions.skip}
+              </Button>
+              <div {...stylex.props(styles.side, styles.sideRight)}>
+                <Button
+                  variant="ghost"
+                  shape="pill"
+                  title="→"
+                  data-testid="triage-right-action"
+                  xstyle={styles.choice}
+                  onClick={() => decide('right')}
+                >
+                  <span {...stylex.props(styles.choiceBody, styles.choiceBodyRight)}>
+                    <Disc side="right" heat={rightHeat} pop={rightPop} discRef={rightDisc} />
+                    <span {...stylex.props(styles.choiceLabel)}>{rightAction.label}</span>
+                  </span>
+                </Button>
+                <Menu.Root>
+                  <Menu.Trigger
+                    render={
+                      <Button
+                        icon
+                        size="small"
+                        variant="ghost"
+                        aria-label={copy.actions.chooseRightAction}
+                        data-testid="triage-right-action-menu"
+                      >
+                        <ChevronDown {...stylex.props(styles.icon)} />
+                      </Button>
+                    }
+                  />
+                  <Menu.Content align="end">
+                    {settings.rightActions.map((preset) => (
+                      <Menu.Item
+                        key={preset.id}
+                        onClick={() => {
+                          setSelectedRightId(preset.id);
+                          decide('right', preset);
+                        }}
+                      >
+                        <span {...stylex.props(styles.preset)}>
+                          {preset.label}
+                          {preset.id === rightAction.id ? (
+                            <Check {...stylex.props(styles.smallIcon)} />
+                          ) : null}
+                        </span>
+                      </Menu.Item>
+                    ))}
+                  </Menu.Content>
+                </Menu.Root>
+              </div>
+            </div>
+            <form onSubmit={submitReply} {...stylex.props(styles.reply)}>
+              <Input
+                ref={replyRef}
+                size="large"
+                value={replyText}
+                placeholder={copy.actions.customReplyPlaceholder}
+                aria-label={copy.actions.customReplyAction}
+                title="/"
+                data-testid="triage-custom-reply-input"
+                onChange={(event) => onReplyTextChange(event.currentTarget.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Escape') event.currentTarget.blur();
+                }}
+                trailing={
+                  hasReply ? (
+                    <Button
+                      type="submit"
+                      size="small"
+                      variant="primary"
+                      data-testid="triage-custom-reply-submit"
+                    >
+                      {copy.actions.send}
+                    </Button>
+                  ) : (
+                    <span />
+                  )
                 }
               />
-              <Menu.Content align="end">
-                {settings.rightActions.map((preset) => (
-                  <Menu.Item
-                    key={preset.id}
-                    onClick={() => {
-                      onChooseRightAction(preset.id);
-                      decide('right', preset);
-                    }}
-                  >
-                    <span {...stylex.props(styles.preset)}>
-                      {preset.label}
-                      {preset.id === rightAction.id ? (
-                        <Check {...stylex.props(styles.smallIcon)} />
-                      ) : null}
-                    </span>
-                  </Menu.Item>
-                ))}
-              </Menu.Content>
-            </Menu.Root>
+            </form>
           </div>
-        </div>
-        <form onSubmit={submitReply} {...stylex.props(styles.reply)}>
-          <Input
-            ref={replyRef}
-            size="large"
-            value={replyText}
-            placeholder={copy.actions.customReplyPlaceholder}
-            aria-label={copy.actions.customReplyAction}
-            title="/"
-            data-testid="triage-custom-reply-input"
-            onChange={(event) => onReplyTextChange(event.currentTarget.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Escape') event.currentTarget.blur();
-            }}
-            trailing={
-              hasReply ? (
-                <Button
-                  type="submit"
-                  size="small"
-                  variant="primary"
-                  data-testid="triage-custom-reply-submit"
-                >
-                  {copy.actions.send}
-                </Button>
-              ) : (
-                <span />
-              )
-            }
-          />
-        </form>
-      </div>
+        </>
+      ) : (
+        <TriageEmptyDeck copy={copy} kind="reviewed" {...emptyState} />
+      )}
 
       <div aria-hidden="true" inert {...stylex.props(styles.sky)}>
-        {flights.map((flight) => (
+        {activeFlights.map((flight) => (
           <Flight key={flight.id} flight={flight}>
             <TriageCardFace card={flight.card} {...faceProps} />
           </Flight>

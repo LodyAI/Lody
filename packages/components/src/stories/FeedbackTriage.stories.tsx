@@ -1,16 +1,22 @@
 import { useMemo, useState } from 'react';
 import type { Meta, StoryObj } from '@storybook/react';
-import { ClientHostProvider, type LodyClient } from '@lody/plugin-sdk/client';
-import type { MatchedToolRenderProps } from '@lody/plugin-sdk/client';
+import {
+  ClientHostProvider,
+  type LodyClient,
+  type MatchedToolRenderProps,
+} from '@lody/plugin-sdk/client';
 import type { CreateSessionRequest, MachineRef, SessionRef, WorkspaceRef } from '@lody/plugin-sdk';
 import {
+  applyTriageCardAction,
   DEFAULT_TRIAGE_SETTINGS,
   FEEDBACK_TRIAGE_DESCRIPTOR_IDS,
   FEEDBACK_TRIAGE_PLUGIN_ID,
+  normalizeTriageSettings,
+  queryTriageDeck,
   type TriageApplyActionInput,
   type TriageCard,
   type TriageGetDeckInput,
-  type TriageSortBy,
+  type TriageSettings,
 } from '@lody/shared/plugins/feedback-triage';
 import { InlineUpsertCardPreview } from '@/plugins/builtins/feedback-triage';
 import { FeedbackTriageScreen } from '@/plugins/builtins/feedback-triage/triage-deck-screen';
@@ -24,8 +30,6 @@ const MACHINE_REF = {
   machineId: STORY_MACHINE_ID,
 } as MachineRef;
 const WORKSPACE_REF = { workspaceId: STORY_WORKSPACE_ID } as WorkspaceRef;
-
-const PRIORITY_RANK: Readonly<Record<string, number>> = { p0: 0, p1: 1, p2: 2, p3: 3 };
 
 const INITIAL_CARDS: TriageCard[] = [
   {
@@ -125,41 +129,37 @@ const INITIAL_CARDS: TriageCard[] = [
     background: 'Helps extension authors spot malformed Zod schemas without checking CLI logs.',
     nextSteps: 'Add structured error line in inspector diagnostics.',
     status: 'dispatched',
-    dispatchedActionLabel: 'Review it',
-    dispatchedSessionId: 'story-dispatched-1',
+    dispatch: {
+      actionLabel: 'Review it',
+      prompt: 'Take a closer look at this item.',
+      sessionId: 'story-dispatched-1',
+    },
     history: [],
     createdAt: Date.parse('2026-12-28T10:00:00Z'),
     updatedAt: Date.parse('2026-12-31T09:30:00Z'),
   },
 ];
 
-function sortStoryCards(cards: TriageCard[], sortBy: TriageSortBy): TriageCard[] {
-  const copy = [...cards];
-  copy.sort((a, b) => {
-    if (sortBy === 'priority') {
-      const rankA = a.priority ? (PRIORITY_RANK[a.priority] ?? 9) : 9;
-      const rankB = b.priority ? (PRIORITY_RANK[b.priority] ?? 9) : 9;
-      if (rankA !== rankB) return rankA - rankB;
-      return b.createdAt - a.createdAt;
-    }
-    if (sortBy === 'newest') return b.createdAt - a.createdAt;
-    if (sortBy === 'oldest') return a.createdAt - b.createdAt;
-    if (sortBy === 'source_newest') {
-      return (
-        (b.sourceCreatedAt ? Date.parse(b.sourceCreatedAt) : b.createdAt) -
-        (a.sourceCreatedAt ? Date.parse(a.sourceCreatedAt) : a.createdAt)
-      );
-    }
-    if (sortBy === 'source_oldest') {
-      return (
-        (a.sourceCreatedAt ? Date.parse(a.sourceCreatedAt) : a.createdAt) -
-        (b.sourceCreatedAt ? Date.parse(b.sourceCreatedAt) : b.createdAt)
-      );
-    }
-    return b.updatedAt - a.updatedAt;
-  });
-  return copy;
-}
+const STORY_LODY_DATA: Readonly<Record<string, unknown[]>> = {
+  machines: [
+    { machine: MACHINE_REF, name: 'Mac Studio', presence: 'online', agentConfigs: [] },
+  ],
+  plugins: [
+    {
+      pluginId: FEEDBACK_TRIAGE_PLUGIN_ID,
+      title: 'Feedback Triage',
+      version: '0.1.1',
+      enabled: true,
+      state: 'running',
+      machine: MACHINE_REF,
+    },
+  ],
+  members: [
+    { userId: 'u-leon', displayName: 'Leon' },
+    { userId: 'u-maya', displayName: 'Maya' },
+    { userId: 'u-samir', displayName: 'Samir' },
+  ],
+};
 
 function FeedbackTriageStoryHarness({
   initialCards,
@@ -169,131 +169,25 @@ function FeedbackTriageStoryHarness({
   surface?: 'deck' | 'settings' | 'transcript';
 }) {
   const [cards, setCards] = useState<TriageCard[]>(initialCards);
+  const [settings, setSettings] = useState<TriageSettings>(DEFAULT_TRIAGE_SETTINGS);
 
   const bindings = useMemo(
     () => ({
-      PluginSecretField: () => null,
-      PluginConfigForm: () => null,
-      SidebarRow: () => null,
-      SessionRow: () => null,
-      useHostCapabilities: () => ({
-        platform: 'desktop' as const,
-        formFactor: 'wide' as const,
-        containers: {
-          sidebarViews: true,
-          sessionPanels: true,
-          screens: true,
-          projectPages: true,
-        },
+      useLodyQuery: (_target: unknown, descriptor: { id: string }) => ({
+        status: 'ready' as const,
+        data: { items: STORY_LODY_DATA[descriptor.id] ?? [] },
+        refresh: () => {},
       }),
-      usePluginConfig: () => ({ values: {}, set: async () => {} }),
-      useUnstableLodySnapshot: () => ({ status: 'loading' as const }),
-      useLodyCommand: () => ({ pending: false, mutate: async () => undefined as never }),
-      useLodyQuery: (_target: unknown, descriptor: { id: string }) => {
-        if (descriptor.id === 'machines') {
-          return {
-            status: 'ready' as const,
-            data: {
-              items: [
-                {
-                  machine: MACHINE_REF,
-                  name: 'Mac Studio',
-                  presence: 'online' as const,
-                  agentConfigs: [],
-                },
-              ],
-            },
-            refresh: () => {},
-          };
-        }
-        if (descriptor.id === 'plugins') {
-          return {
-            status: 'ready' as const,
-            data: {
-              items: [
-                {
-                  pluginId: FEEDBACK_TRIAGE_PLUGIN_ID,
-                  title: 'Feedback Triage',
-                  version: '0.1.0',
-                  enabled: true,
-                  state: 'running' as const,
-                  machine: MACHINE_REF,
-                },
-              ],
-            },
-            refresh: () => {},
-          };
-        }
-        if (descriptor.id === 'members') {
-          return {
-            status: 'ready' as const,
-            data: {
-              items: [
-                { userId: 'u-leon', displayName: 'Leon' },
-                { userId: 'u-maya', displayName: 'Maya' },
-                { userId: 'u-samir', displayName: 'Samir' },
-              ],
-            },
-            refresh: () => {},
-          };
-        }
-        return { status: 'ready' as const, data: { items: [] }, refresh: () => {} };
-      },
       useQuery: (_target: unknown, descriptor: { id: string }, input: unknown) => {
         if (descriptor.id === FEEDBACK_TRIAGE_DESCRIPTOR_IDS.getDeck) {
-          const query = (input ?? {}) as TriageGetDeckInput;
-          const status = query.status ?? 'pending';
-          const sourceKind = query.sourceKind ?? 'all';
-          const counts = {
-            pending: cards.filter((c) => c.status === 'pending').length,
-            skipped: cards.filter((c) => c.status === 'skipped').length,
-            dispatched: cards.filter((c) => c.status === 'dispatched').length,
-            archived: cards.filter((c) => c.status === 'archived').length,
-            github_issue: cards.filter(
-              (c) =>
-                (c.status === 'pending' || c.status === 'skipped') &&
-                c.sourceKind === 'github_issue'
-            ).length,
-            github_pr: cards.filter(
-              (c) =>
-                (c.status === 'pending' || c.status === 'skipped') && c.sourceKind === 'github_pr'
-            ).length,
-            lody_feedback: cards.filter(
-              (c) =>
-                (c.status === 'pending' || c.status === 'skipped') &&
-                c.sourceKind === 'lody_feedback'
-            ).length,
-            custom: cards.filter(
-              (c) => (c.status === 'pending' || c.status === 'skipped') && c.sourceKind === 'custom'
-            ).length,
-          };
-          const filtered = cards.filter((card) => {
-            if (status !== 'all' && card.status !== status) return false;
-            if (sourceKind !== 'all' && card.sourceKind !== sourceKind) return false;
-            if (query.assigneeUserId) {
-              if (query.assigneeUserId === '__unassigned__' && card.assigneeUserId) return false;
-              if (
-                query.assigneeUserId !== '__unassigned__' &&
-                card.assigneeUserId !== query.assigneeUserId
-              ) {
-                return false;
-              }
-            }
-            return true;
-          });
-          const resolvedSort = query.sortBy ?? (status === 'pending' ? 'priority' : 'updated');
           return {
             status: 'ready' as const,
-            data: {
-              cards: sortStoryCards(filtered, resolvedSort),
-              counts,
-              settings: DEFAULT_TRIAGE_SETTINGS,
-            },
+            data: queryTriageDeck(cards, (input ?? {}) as TriageGetDeckInput, settings),
             refresh: () => {},
           };
         }
         if (descriptor.id === FEEDBACK_TRIAGE_DESCRIPTOR_IDS.getSettings) {
-          return { status: 'ready' as const, data: DEFAULT_TRIAGE_SETTINGS, refresh: () => {} };
+          return { status: 'ready' as const, data: settings, refresh: () => {} };
         }
         return { status: 'loading' as const };
       },
@@ -302,52 +196,26 @@ function FeedbackTriageStoryHarness({
         mutate: async (input: unknown) => {
           if (descriptor.id === FEEDBACK_TRIAGE_DESCRIPTOR_IDS.applyCardAction) {
             const action = input as TriageApplyActionInput;
-            const now = Date.now();
-            let updated: TriageCard | undefined;
+            let nextCard = cards[0];
             setCards((prev) =>
               prev.map((card) => {
                 if (card.sourceKey !== action.sourceKey) return card;
-                if (action.kind === 'dispatch') {
-                  updated = {
-                    ...card,
-                    status: 'dispatched',
-                    dispatchedActionLabel: action.actionLabel,
-                    dispatchedSessionId: action.sessionId,
-                    updatedAt: now,
-                  };
-                  return updated;
-                }
-                if (action.kind === 'skip') {
-                  updated = { ...card, status: 'skipped', skippedAt: now, updatedAt: now };
-                  return updated;
-                }
-                if (action.kind === 'restore') {
-                  updated = { ...card, status: 'pending', skippedAt: undefined, updatedAt: now };
-                  return updated;
-                }
-                if (action.kind === 'assign') {
-                  updated = {
-                    ...card,
-                    assigneeUserId: action.assigneeUserId || undefined,
-                    assigneeName: action.assigneeUserId
-                      ? (action.assigneeName ?? undefined)
-                      : undefined,
-                    updatedAt: now,
-                  };
-                  return updated;
-                }
-                updated = { ...card, status: 'archived', updatedAt: now };
-                return updated;
+                nextCard = applyTriageCardAction(card, action);
+                return nextCard;
               })
             );
-            return { card: updated ?? cards[0] };
+            return { card: nextCard };
           }
           if (descriptor.id === FEEDBACK_TRIAGE_DESCRIPTOR_IDS.deleteCard) {
             const { sourceKey } = input as { sourceKey: string };
             setCards((prev) => prev.filter((card) => card.sourceKey !== sourceKey));
             return { deleted: true };
           }
-          if (descriptor.id === FEEDBACK_TRIAGE_DESCRIPTOR_IDS.saveSettings) return input;
+          if (descriptor.id === FEEDBACK_TRIAGE_DESCRIPTOR_IDS.saveSettings) {
+            const saved = normalizeTriageSettings(input as TriageSettings);
+            setSettings(saved);
+            return saved;
+          }
           return {};
         },
       }),
@@ -372,7 +240,7 @@ function FeedbackTriageStoryHarness({
           },
         }) as unknown as LodyClient,
     }),
-    [cards]
+    [cards, settings]
   );
 
   return (
@@ -387,7 +255,7 @@ function FeedbackTriageStoryHarness({
                 {surface === 'settings' ? (
                   <FeedbackTriageSettingsPage
                     pluginId={FEEDBACK_TRIAGE_PLUGIN_ID}
-                    version="0.1.0"
+                    version="0.1.1"
                     workspace={WORKSPACE_REF}
                   />
                 ) : (
@@ -451,15 +319,11 @@ export default meta;
 type Story = StoryObj<typeof FeedbackTriageStoryHarness>;
 
 export const ActiveDeck: Story = {
-  args: {
-    initialCards: INITIAL_CARDS,
-  },
+  args: { initialCards: INITIAL_CARDS },
 };
 
 export const InboxZero: Story = {
-  args: {
-    initialCards: INITIAL_CARDS.filter((card) => card.status !== 'pending'),
-  },
+  args: { initialCards: INITIAL_CARDS.filter((card) => card.status !== 'pending') },
 };
 
 export const Settings: Story = {

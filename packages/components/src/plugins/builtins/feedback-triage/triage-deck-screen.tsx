@@ -1,9 +1,17 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import { useAtomValue, useSetAtom } from 'jotai';
-import { useTranslation } from 'react-i18next';
 import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
-import { Settings } from 'lucide-react';
+import { Settings, Trash2 } from 'lucide-react';
+import type { CreateSessionRequest } from '@lody/plugin-sdk';
 import {
   lodyQueries,
   useLody,
@@ -18,27 +26,37 @@ import {
 } from '@lody/plugin-sdk/client';
 import { usePlatformCapability } from '@lody/platform/react';
 import { Alert } from '@lody/ui/alert';
+import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { ScrollArea } from '@lody/ui/scroll-area';
 import { Select } from '@lody/ui/select';
 import { Spinner } from '@lody/ui/spinner';
 import { Tabs } from '@lody/ui/tabs';
-import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space, text } from '@lody/ui/tokens/scales.stylex';
+import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
+import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import {
+  FEEDBACK_TRIAGE_DESCRIPTORS,
+  FEEDBACK_TRIAGE_PLUGIN_ID,
   renderIntakePrompt,
   renderTriagePrompt,
+  resolveTriageSortBy,
+  TRIAGE_UNASSIGNED_FILTER,
+  triageCardDispatch,
   triageIntakeNeedsRepo,
   type TriageActionPreset,
   type TriageCard,
+  type TriageDeckCounts,
   type TriageSettings,
   type TriageSortBy,
   type TriageSourceKind,
 } from '@lody/shared/plugins/feedback-triage';
 import { mainPageAtWindowEdgeAtom, showNavigationSidebarAtom } from '../../../atoms/layout-state';
+import { renderInlineMarkdown } from '../../../components/settings/skill-markdown';
 import { SidebarHistoryControls } from '../../../components/sidebar-history-controls';
 import { useMacWindowControlsOverPage } from '../../../hooks/use-mac-window-controls';
 import { useIsMobile } from '../../../hooks/use-mobile';
+import { isGitHubOperationTokenConnectionLostError } from '../../../lib/github-token';
+import { toast } from '../../../lib/toast';
 import {
   WINDOW_DRAG_EXEMPT_CLASS,
   useMacTrafficLightRowPadStyle,
@@ -46,19 +64,11 @@ import {
   useWindowsCaptionPadStyle,
   useWindowsCaptionRowPadStyle,
 } from '../../../ui/window-drag-region';
-import { isGitHubOperationTokenConnectionLostError } from '../../../lib/github-token';
-import { toast } from '../../../lib/toast';
-import { getFeedbackTriageCopy, getTriageSortOptions, type FeedbackTriageCopy } from './copy';
-import {
-  applyCardActionDescriptor,
-  deleteCardDescriptor,
-  getDeckDescriptor,
-  triageMachineInstallations,
-} from './descriptors';
+import { usePluginTargetMachine } from '../plugin-machines';
+import { AssignMenu, CardDate, PriorityBadge, SourceMark } from './card-parts';
+import { getTriageSortOptions, useFeedbackTriageCopy, type FeedbackTriageCopy } from './copy';
 import { setTriagePullRequestState, type TriagePullRequest } from './pull-request';
-import { TriageDeck } from './triage-deck';
-import { TriageEmptyDeck } from './triage-empty';
-import { TriageList } from './triage-list';
+import { TriageDeck, TriageEmptyDeck } from './triage-deck';
 
 type DeckTab = 'pending' | 'dispatched' | 'skipped' | 'all';
 type SourceFilter = 'all' | TriageSourceKind;
@@ -138,6 +148,70 @@ const styles = stylex.create({
     gap: space[4],
   },
   icon: { width: '14px', height: '14px', flexShrink: 0 },
+  // Non-pending record list.
+  listPage: {
+    boxSizing: 'border-box',
+    width: '100%',
+    maxWidth: '880px',
+    marginInline: 'auto',
+    paddingInline: space[4],
+    paddingBlock: space[4],
+  },
+  records: {
+    margin: 0,
+    padding: 0,
+    listStyleType: 'none',
+    borderRadius: radius.large,
+    cornerShape: corner.shape,
+    backgroundColor: colors.elevatedBackground,
+    boxShadow: shadow.card,
+    overflow: 'hidden',
+  },
+  row: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1],
+    paddingInline: space[4],
+    paddingBlock: space[3],
+    backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
+  },
+  rowRuled: {
+    backgroundImage: `linear-gradient(${colors.separator}, ${colors.separator})`,
+    backgroundSize: 'calc(100% - 32px) 1px',
+    backgroundPosition: '16px 0',
+    backgroundRepeat: 'no-repeat',
+  },
+  rowHead: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+  },
+  rowGroup: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: space[2] },
+  rowActions: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: space[1] },
+  rowDate: {
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    color: colors.secondaryLabel,
+  },
+  rowTitle: {
+    margin: 0,
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
+    fontWeight: 500,
+    color: colors.label,
+  },
+  rowSummary: {
+    margin: 0,
+    display: '-webkit-box',
+    WebkitBoxOrient: 'vertical',
+    WebkitLineClamp: 2,
+    overflow: 'hidden',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    color: colors.secondaryLabel,
+  },
 });
 
 function resolveSessionTarget(
@@ -152,6 +226,29 @@ function resolveSessionTarget(
     } as ProjectRef;
   }
   return machine;
+}
+
+export function buildTriageSessionRequest(
+  machine: MachineRef,
+  settings: TriageSettings,
+  card: TriageCard,
+  params: {
+    promptTemplate: string;
+    roleId?: string;
+    reply?: string;
+    requestId: string;
+  }
+): { target: MachineRef | ProjectRef; request: CreateSessionRequest; renderedPrompt: string } {
+  const renderedPrompt = renderTriagePrompt(params.promptTemplate, card, { reply: params.reply });
+  const roleId = params.roleId ?? settings.defaultRoleId;
+  const target = resolveSessionTarget(machine, settings);
+  const request: CreateSessionRequest = {
+    requestId: params.requestId,
+    ...(roleId ? { roleId } : {}),
+    prompt: renderedPrompt,
+    ...(card.sourceKind === 'github_pr' && card.url ? { pullRequestUrl: card.url } : {}),
+  };
+  return { target, request, renderedPrompt };
 }
 
 /**
@@ -199,6 +296,117 @@ function BarGroup({ children }: { children: ReactNode }) {
   );
 }
 
+function Notice({
+  tone,
+  message,
+  actionLabel,
+  onAction,
+}: {
+  tone: 'warning' | 'danger';
+  message: string;
+  actionLabel: string;
+  onAction: () => void;
+}) {
+  return (
+    <div {...stylex.props(styles.notice)}>
+      <Alert.Root tone={tone}>
+        <Alert.Description>{message}</Alert.Description>
+      </Alert.Root>
+      <Button size="small" variant="secondary" onClick={onAction}>
+        {actionLabel}
+      </Button>
+    </div>
+  );
+}
+
+function statusLabel(card: TriageCard, copy: FeedbackTriageCopy): string {
+  switch (card.status) {
+    case 'dispatched':
+      return card.dispatch.actionLabel;
+    case 'skipped':
+      return copy.tabs.skipped;
+    case 'archived':
+      return copy.status.archived;
+    case 'pending':
+      return copy.status.pending;
+  }
+}
+
+type OpState = 'in-flight' | 'settled';
+
+interface DeckOverlayState {
+  pendingOps: ReadonlyMap<string, OpState>;
+  replyByCard: Readonly<Record<string, string>>;
+  errorBanner: string | null;
+}
+
+type DeckOverlayAction =
+  | { type: 'start'; sourceKey: string; clearReply?: boolean }
+  | { type: 'settle'; sourceKey: string }
+  | { type: 'rollback'; sourceKey: string; restoreReply?: string; error?: string | null }
+  | { type: 'reconcile'; presentKeys: ReadonlySet<string> }
+  | { type: 'set_reply'; sourceKey: string; text: string }
+  | { type: 'set_error'; error: string | null };
+
+const INITIAL_OVERLAY: DeckOverlayState = {
+  pendingOps: new Map(),
+  replyByCard: {},
+  errorBanner: null,
+};
+
+function overlayReducer(state: DeckOverlayState, action: DeckOverlayAction): DeckOverlayState {
+  switch (action.type) {
+    case 'start': {
+      const pendingOps = new Map(state.pendingOps);
+      pendingOps.set(action.sourceKey, 'in-flight');
+      if (!action.clearReply || !(action.sourceKey in state.replyByCard)) {
+        return { ...state, pendingOps, errorBanner: null };
+      }
+      const { [action.sourceKey]: _removed, ...replyByCard } = state.replyByCard;
+      return { pendingOps, replyByCard, errorBanner: null };
+    }
+    case 'settle': {
+      if (!state.pendingOps.has(action.sourceKey)) return state;
+      const pendingOps = new Map(state.pendingOps);
+      pendingOps.set(action.sourceKey, 'settled');
+      return { ...state, pendingOps };
+    }
+    case 'rollback': {
+      const pendingOps = new Map(state.pendingOps);
+      pendingOps.delete(action.sourceKey);
+      const replyByCard =
+        action.restoreReply && !state.replyByCard[action.sourceKey]
+          ? { ...state.replyByCard, [action.sourceKey]: action.restoreReply }
+          : state.replyByCard;
+      return {
+        pendingOps,
+        replyByCard,
+        errorBanner: action.error !== undefined ? action.error : state.errorBanner,
+      };
+    }
+    case 'reconcile': {
+      let changed = false;
+      const pendingOps = new Map<string, OpState>();
+      for (const [key, opState] of state.pendingOps) {
+        // Keep in-flight cards hidden even across tab switches; only drop settled keys once absent.
+        if (opState === 'in-flight' || action.presentKeys.has(key)) {
+          pendingOps.set(key, opState);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? { ...state, pendingOps } : state;
+    }
+    case 'set_reply':
+      return {
+        ...state,
+        replyByCard: { ...state.replyByCard, [action.sourceKey]: action.text },
+      };
+    case 'set_error':
+      return { ...state, errorBanner: action.error };
+  }
+}
+
 function ActiveDeckBody({
   machine,
   workspaceId,
@@ -216,78 +424,55 @@ function ActiveDeckBody({
   const [tab, setTab] = useState<DeckTab>('pending');
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
   const [assigneeFilter, setAssigneeFilter] = useState<string>('all');
-  const [sortByOverride, setSortByOverride] = useState<TriageSortBy | null>(null);
-  const [selectedRightId, setSelectedRightId] = useState<string | null>(null);
-  const [replyText, setReplyText] = useState('');
-  const [errorBanner, setErrorBanner] = useState<string | null>(null);
-  const [optimisticHidden, setOptimisticHidden] = useState<ReadonlySet<string>>(() => new Set());
+  const [sortByByTab, setSortByByTab] = useState<Partial<Record<DeckTab, TriageSortBy>>>({});
   const [intakeSession, setIntakeSession] = useState<SessionRef | null>(null);
   const [intakePending, setIntakePending] = useState(false);
+  const [overlay, dispatchOverlay] = useReducer(overlayReducer, INITIAL_OVERLAY);
 
-  const deckQuery = useQuery(machine, getDeckDescriptor, {
+  // If `sessions.create` succeeds but `applyCardAction` fails, remember the
+  // created session ID so a retry records it instead of spawning a duplicate.
+  const orphanSessionsRef = useRef(new Map<string, string>());
+  // Keep last ready counts & settings across tab/filter queries so header controls stay stable.
+  const lastReadyRef = useRef<{ counts: TriageDeckCounts; settings: TriageSettings } | null>(null);
+
+  const tabSortOverride = sortByByTab[tab];
+
+  const deckQuery = useQuery(machine, FEEDBACK_TRIAGE_DESCRIPTORS.getDeck, {
     status: tab,
     sourceKind: sourceFilter,
     ...(assigneeFilter !== 'all' ? { assigneeUserId: assigneeFilter } : {}),
-    ...(sortByOverride ? { sortBy: sortByOverride } : {}),
+    ...(tabSortOverride ? { sortBy: tabSortOverride } : {}),
   });
-  const applyAction = useMutation(machine, applyCardActionDescriptor);
-  const deleteCard = useMutation(machine, deleteCardDescriptor);
-
-  useEffect(() => {
-    if (deckQuery.status !== 'ready' || optimisticHidden.size === 0) return;
-    const present = new Set(deckQuery.data.cards.map((card) => card.sourceKey));
-    const stillPresent = [...optimisticHidden].filter((key) => present.has(key));
-    if (stillPresent.length !== optimisticHidden.size) {
-      setOptimisticHidden(new Set(stillPresent));
-    }
-  }, [deckQuery, optimisticHidden]);
+  const applyAction = useMutation(machine, FEEDBACK_TRIAGE_DESCRIPTORS.applyCardAction);
+  const deleteCard = useMutation(machine, FEEDBACK_TRIAGE_DESCRIPTORS.deleteCard);
 
   const deckData = deckQuery.status === 'ready' ? deckQuery.data : null;
-  // Changing a tab, filter or sort starts a new query. The bar keeps the last
-  // counts meanwhile, so only the stage waits.
-  const [lastCounts, setLastCounts] = useState(deckData?.counts ?? null);
+  if (deckData) {
+    lastReadyRef.current = { counts: deckData.counts, settings: deckData.settings };
+  }
+
   useEffect(() => {
-    if (deckQuery.status !== 'ready') return;
-    const next = deckQuery.data.counts;
-    setLastCounts((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
-  }, [deckQuery]);
-  const settings = deckData?.settings ?? null;
+    if (!deckData || tab !== 'pending' || overlay.pendingOps.size === 0) return;
+    const presentKeys = new Set(deckData.cards.map((card) => card.sourceKey));
+    dispatchOverlay({ type: 'reconcile', presentKeys });
+  }, [deckData, overlay.pendingOps.size, tab]);
+
+  const settings = deckData?.settings ?? lastReadyRef.current?.settings ?? null;
 
   const visibleCards = useMemo(() => {
     if (!deckData) return [];
     if (tab !== 'pending') return deckData.cards;
-    return deckData.cards.filter((card) => !optimisticHidden.has(card.sourceKey));
-  }, [deckData, optimisticHidden, tab]);
+    return deckData.cards.filter((card) => !overlay.pendingOps.has(card.sourceKey));
+  }, [deckData, overlay.pendingOps, tab]);
 
-  const activeRightAction: TriageActionPreset | null = useMemo(() => {
-    if (!settings) return null;
-    const chosen = selectedRightId
-      ? settings.rightActions.find((item) => item.id === selectedRightId)
-      : undefined;
-    return (
-      chosen ??
-      settings.rightActions.find((item) => item.id === settings.defaultRightActionId) ??
-      settings.rightActions[0] ??
-      null
-    );
-  }, [selectedRightId, settings]);
-
-  const hideOptimistically = useCallback((sourceKey: string) => {
-    setOptimisticHidden((prev) => {
-      const next = new Set(prev);
-      next.add(sourceKey);
-      return next;
-    });
-  }, []);
-
-  const revealOptimistically = useCallback((sourceKey: string) => {
-    setOptimisticHidden((prev) => {
-      if (!prev.has(sourceKey)) return prev;
-      const next = new Set(prev);
-      next.delete(sourceKey);
-      return next;
-    });
-  }, []);
+  const hiddenPendingCount = useMemo(() => {
+    if (!deckData || tab !== 'pending') return 0;
+    let hidden = 0;
+    for (const card of deckData.cards) {
+      if (overlay.pendingOps.has(card.sourceKey)) hidden += 1;
+    }
+    return hidden;
+  }, [deckData, overlay.pendingOps, tab]);
 
   const dispatchCardToAgent = useCallback(
     async (
@@ -301,24 +486,31 @@ function ActiveDeckBody({
       }
     ) => {
       if (!settings) return;
-      setErrorBanner(null);
-      const renderedPrompt = renderTriagePrompt(params.promptTemplate, card, {
-        reply: params.reply,
-      });
-      const resolvedRoleId = params.roleId ?? settings.defaultRoleId;
-      const target = resolveSessionTarget(machine, settings);
-      const previousReply = params.reply ?? '';
+      const { target, request, renderedPrompt } = buildTriageSessionRequest(
+        machine,
+        settings,
+        card,
+        {
+          promptTemplate: params.promptTemplate,
+          roleId: params.roleId,
+          reply: params.reply,
+          requestId: `feedback-triage:${card.sourceKey}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`,
+        }
+      );
 
-      hideOptimistically(card.sourceKey);
-      if (params.direction === 'reply') setReplyText('');
+      dispatchOverlay({
+        type: 'start',
+        sourceKey: card.sourceKey,
+        clearReply: params.direction === 'reply',
+      });
 
       try {
-        const createdSession = await lody.sessions.create(target, {
-          requestId: `feedback-triage:${card.sourceKey}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`,
-          ...(resolvedRoleId ? { roleId: resolvedRoleId } : {}),
-          prompt: renderedPrompt,
-          ...(card.sourceKind === 'github_pr' && card.url ? { pullRequestUrl: card.url } : {}),
-        });
+        let sessionId = orphanSessionsRef.current.get(card.sourceKey);
+        if (!sessionId) {
+          const createdSession = await lody.sessions.create(target, request);
+          sessionId = createdSession.sessionId;
+          orphanSessionsRef.current.set(card.sourceKey, sessionId);
+        }
         await applyAction.mutate({
           kind: 'dispatch',
           sourceKey: card.sourceKey,
@@ -326,23 +518,24 @@ function ActiveDeckBody({
           actionLabel: params.actionLabel,
           prompt: renderedPrompt,
           ...(params.reply ? { note: params.reply } : {}),
-          sessionId: createdSession.sessionId,
+          sessionId,
         });
+        orphanSessionsRef.current.delete(card.sourceKey);
+        dispatchOverlay({ type: 'settle', sourceKey: card.sourceKey });
         lody.ui.toast(copy.status.dispatchedToast(params.actionLabel));
       } catch (err) {
-        revealOptimistically(card.sourceKey);
-        if (params.direction === 'reply' && previousReply) {
-          setReplyText(previousReply);
-        }
-        setErrorBanner(
-          copy.status.dispatchFailed(
+        dispatchOverlay({
+          type: 'rollback',
+          sourceKey: card.sourceKey,
+          restoreReply: params.direction === 'reply' ? params.reply : undefined,
+          error: copy.status.dispatchFailed(
             params.actionLabel,
             err instanceof Error ? err.message : String(err)
-          )
-        );
+          ),
+        });
       }
     },
-    [applyAction, copy.status, hideOptimistically, lody, machine, revealOptimistically, settings]
+    [applyAction, copy.status, lody, machine, settings]
   );
 
   const handleDecide = useCallback(
@@ -372,38 +565,44 @@ function ActiveDeckBody({
 
   const handleSkip = useCallback(
     async (card: TriageCard) => {
-      setErrorBanner(null);
-      hideOptimistically(card.sourceKey);
+      dispatchOverlay({ type: 'start', sourceKey: card.sourceKey });
       try {
         await applyAction.mutate({ kind: 'skip', sourceKey: card.sourceKey });
+        dispatchOverlay({ type: 'settle', sourceKey: card.sourceKey });
       } catch (err) {
-        revealOptimistically(card.sourceKey);
-        setErrorBanner(err instanceof Error ? err.message : String(err));
+        dispatchOverlay({
+          type: 'rollback',
+          sourceKey: card.sourceKey,
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
     },
-    [applyAction, hideOptimistically, revealOptimistically]
+    [applyAction]
   );
 
   const reopenPr = useCallback(
     async (card: TriageCard, pr: TriagePullRequest) => {
-      setErrorBanner(null);
+      dispatchOverlay({ type: 'set_error', error: null });
       try {
         await setTriagePullRequestState(workspaceId, pr, 'open');
         await applyAction.mutate({ kind: 'restore', sourceKey: card.sourceKey });
-        revealOptimistically(card.sourceKey);
+        dispatchOverlay({ type: 'rollback', sourceKey: card.sourceKey, error: null });
       } catch (err) {
-        setErrorBanner(
-          copy.status.prReopenFailed(pr.number, err instanceof Error ? err.message : String(err))
-        );
+        dispatchOverlay({
+          type: 'set_error',
+          error: copy.status.prReopenFailed(
+            pr.number,
+            err instanceof Error ? err.message : String(err)
+          ),
+        });
       }
     },
-    [applyAction, copy.status, revealOptimistically, workspaceId]
+    [applyAction, copy.status, workspaceId]
   );
 
   const handleClosePr = useCallback(
     async (card: TriageCard, pr: TriagePullRequest) => {
-      setErrorBanner(null);
-      hideOptimistically(card.sourceKey);
+      dispatchOverlay({ type: 'start', sourceKey: card.sourceKey });
       try {
         const { merged } = await setTriagePullRequestState(workspaceId, pr, 'closed');
         await applyAction.mutate({
@@ -411,6 +610,7 @@ function ActiveDeckBody({
           sourceKey: card.sourceKey,
           note: merged ? 'Pull request already merged' : 'Pull request closed',
         });
+        dispatchOverlay({ type: 'settle', sourceKey: card.sourceKey });
         if (merged) toast(copy.status.prAlreadyMerged(pr.number));
         else {
           toast.success(copy.status.prClosed(pr.number), {
@@ -418,37 +618,36 @@ function ActiveDeckBody({
           });
         }
       } catch (err) {
-        revealOptimistically(card.sourceKey);
-        // The host already shows that it is reconnecting.
-        if (isGitHubOperationTokenConnectionLostError(err)) return;
-        setErrorBanner(
-          copy.status.prCloseFailed(pr.number, err instanceof Error ? err.message : String(err))
-        );
+        dispatchOverlay({
+          type: 'rollback',
+          sourceKey: card.sourceKey,
+          // The host already shows that it is reconnecting.
+          error: isGitHubOperationTokenConnectionLostError(err)
+            ? null
+            : copy.status.prCloseFailed(
+                pr.number,
+                err instanceof Error ? err.message : String(err)
+              ),
+        });
       }
     },
-    [
-      applyAction,
-      copy.actions.reopenPr,
-      copy.status,
-      hideOptimistically,
-      reopenPr,
-      revealOptimistically,
-      workspaceId,
-    ]
+    [applyAction, copy.actions.reopenPr, copy.status, reopenPr, workspaceId]
   );
 
   const handleAssign = useCallback(
     async (card: TriageCard, member: WorkspaceMemberSummary | null) => {
-      setErrorBanner(null);
+      dispatchOverlay({ type: 'set_error', error: null });
       try {
         await applyAction.mutate({
           kind: 'assign',
           sourceKey: card.sourceKey,
-          assigneeUserId: member?.userId ?? null,
-          assigneeName: member?.displayName ?? null,
+          assignee: member ? { userId: member.userId, name: member.displayName } : null,
         });
       } catch (err) {
-        setErrorBanner(err instanceof Error ? err.message : String(err));
+        dispatchOverlay({
+          type: 'set_error',
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
     },
     [applyAction]
@@ -456,11 +655,14 @@ function ActiveDeckBody({
 
   const handleRestore = useCallback(
     async (card: TriageCard) => {
-      setErrorBanner(null);
+      dispatchOverlay({ type: 'set_error', error: null });
       try {
         await applyAction.mutate({ kind: 'restore', sourceKey: card.sourceKey });
       } catch (err) {
-        setErrorBanner(err instanceof Error ? err.message : String(err));
+        dispatchOverlay({
+          type: 'set_error',
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
     },
     [applyAction]
@@ -468,11 +670,14 @@ function ActiveDeckBody({
 
   const handleDelete = useCallback(
     async (card: TriageCard) => {
-      setErrorBanner(null);
+      dispatchOverlay({ type: 'set_error', error: null });
       try {
         await deleteCard.mutate({ sourceKey: card.sourceKey });
       } catch (err) {
-        setErrorBanner(err instanceof Error ? err.message : String(err));
+        dispatchOverlay({
+          type: 'set_error',
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
     },
     [deleteCard]
@@ -485,7 +690,7 @@ function ActiveDeckBody({
       lody.settings.open();
       return;
     }
-    setErrorBanner(null);
+    dispatchOverlay({ type: 'set_error', error: null });
     setIntakePending(true);
     try {
       const target = resolveSessionTarget(machine, settings);
@@ -499,7 +704,10 @@ function ActiveDeckBody({
       setIntakeSession(session);
       lody.ui.toast(copy.status.intakeStarted);
     } catch (err) {
-      setErrorBanner(copy.status.intakeFailed(err instanceof Error ? err.message : String(err)));
+      dispatchOverlay({
+        type: 'set_error',
+        error: copy.status.intakeFailed(err instanceof Error ? err.message : String(err)),
+      });
     } finally {
       setIntakePending(false);
     }
@@ -518,32 +726,28 @@ function ActiveDeckBody({
 
   if (deckQuery.status === 'unavailable') {
     return (
-      <div {...stylex.props(styles.notice)}>
-        <Alert.Root tone="warning">
-          <Alert.Description>{copy.status.machineDisabled}</Alert.Description>
-        </Alert.Root>
-        <Button size="small" variant="secondary" onClick={() => lody.settings.open()}>
-          {copy.actions.openSettings}
-        </Button>
-      </div>
+      <Notice
+        tone="warning"
+        message={copy.status.machineDisabled}
+        actionLabel={copy.actions.openSettings}
+        onAction={() => lody.settings.open()}
+      />
     );
   }
 
   if (deckQuery.status === 'error') {
     return (
-      <div {...stylex.props(styles.notice)}>
-        <Alert.Root tone="danger">
-          <Alert.Description>{deckQuery.message}</Alert.Description>
-        </Alert.Root>
-        <Button size="small" variant="secondary" onClick={deckQuery.refresh}>
-          {copy.actions.retry}
-        </Button>
-      </div>
+      <Notice
+        tone="danger"
+        message={deckQuery.message}
+        actionLabel={copy.actions.retry}
+        onAction={deckQuery.refresh}
+      />
     );
   }
 
-  const counts = deckData?.counts ?? lastCounts;
-  if (!counts) {
+  const counts = deckData?.counts ?? lastReadyRef.current?.counts ?? null;
+  if (!counts || !settings) {
     return (
       <div {...stylex.props(styles.notice)}>
         <Spinner />
@@ -552,8 +756,7 @@ function ActiveDeckBody({
   }
 
   const sortOptions = getTriageSortOptions(copy);
-  const activeSort: TriageSortBy =
-    sortByOverride ?? (tab === 'pending' ? (settings?.defaultSortBy ?? 'priority') : 'updated');
+  const activeSort = resolveTriageSortBy(tab, tabSortOverride, settings);
   const filtered = sourceFilter !== 'all' || assigneeFilter !== 'all';
   const clearFilters = () => {
     setSourceFilter('all');
@@ -562,7 +765,7 @@ function ActiveDeckBody({
 
   const tabLabels: Record<DeckTab, { label: string; count?: number }> = {
     // A card decided a moment ago is gone from the deck, so it leaves the count too.
-    pending: { label: copy.tabs.deck, count: Math.max(0, counts.pending - optimisticHidden.size) },
+    pending: { label: copy.tabs.deck, count: Math.max(0, counts.pending - hiddenPendingCount) },
     dispatched: { label: copy.tabs.dispatched, count: counts.dispatched },
     skipped: { label: copy.tabs.skipped, count: counts.skipped },
     all: { label: copy.tabs.all },
@@ -580,22 +783,53 @@ function ActiveDeckBody({
 
   const assigneeItems = [
     { value: 'all', label: copy.filter.allAssignees },
-    { value: '__unassigned__', label: copy.filter.unassigned },
+    { value: TRIAGE_UNASSIGNED_FILTER, label: copy.filter.unassigned },
     ...members.map((member) => ({ value: member.userId, label: member.displayName })),
   ];
 
+  const frontKey = visibleCards[0]?.sourceKey;
+  const activeReply = frontKey ? (overlay.replyByCard[frontKey] ?? '') : '';
+
   let stage;
-  if (!deckData || !settings || !activeRightAction) {
+  if (!deckData) {
     stage = (
       <div {...stylex.props(styles.notice)}>
         <Spinner />
       </div>
     );
+  } else if (tab === 'pending' && (!filtered || visibleCards.length > 0)) {
+    // Keep TriageDeck mounted on the unfiltered pending tab even at 0 cards
+    // so the final card's departure flight plays out over the empty outline.
+    stage = (
+      <TriageDeck
+        cards={visibleCards}
+        settings={settings}
+        copy={copy}
+        members={members}
+        replyText={activeReply}
+        emptyState={{
+          dispatched: counts.dispatched,
+          skipped: counts.skipped,
+          intakePending,
+          onIntake: () => void handleStartIntake(),
+          onReviewSkipped: () => setTab('skipped'),
+        }}
+        onReplyTextChange={(text) => {
+          if (frontKey) dispatchOverlay({ type: 'set_reply', sourceKey: frontKey, text });
+        }}
+        onDecide={handleDecide}
+        onReply={handleReply}
+        onSkip={handleSkip}
+        onClosePr={canActOnGitHub ? handleClosePr : undefined}
+        onAssign={handleAssign}
+        onOpenSession={openSession}
+      />
+    );
   } else if (visibleCards.length === 0) {
     stage = (
       <TriageEmptyDeck
         copy={copy}
-        kind={filtered ? 'filtered' : tab === 'pending' ? 'reviewed' : 'list'}
+        kind={filtered ? 'filtered' : 'list'}
         dispatched={counts.dispatched}
         skipped={counts.skipped}
         intakePending={intakePending}
@@ -604,37 +838,80 @@ function ActiveDeckBody({
         onReviewSkipped={() => setTab('skipped')}
       />
     );
-  } else if (tab === 'pending') {
-    stage = (
-      <TriageDeck
-        cards={visibleCards}
-        settings={settings}
-        rightAction={activeRightAction}
-        copy={copy}
-        members={members}
-        replyText={replyText}
-        onReplyTextChange={setReplyText}
-        onDecide={handleDecide}
-        onChooseRightAction={setSelectedRightId}
-        onReply={handleReply}
-        onSkip={handleSkip}
-        onClosePr={canActOnGitHub ? handleClosePr : undefined}
-        onAssign={handleAssign}
-        onOpenSession={openSession}
-      />
-    );
   } else {
     stage = (
       <ScrollArea {...stylex.props(styles.fill)}>
-        <TriageList
-          cards={visibleCards}
-          copy={copy}
-          members={members}
-          onAssign={handleAssign}
-          onRestore={handleRestore}
-          onDelete={handleDelete}
-          onOpenSession={openSession}
-        />
+        <div {...stylex.props(styles.listPage)}>
+          <ul {...stylex.props(styles.records)}>
+            {visibleCards.map((card, index) => {
+              const sessionId = triageCardDispatch(card)?.sessionId;
+              return (
+                <li
+                  key={card.sourceKey}
+                  {...stylex.props(styles.row, index > 0 && styles.rowRuled)}
+                >
+                  <div {...stylex.props(styles.rowHead)}>
+                    <div {...stylex.props(styles.rowGroup)}>
+                      <SourceMark
+                        kind={card.sourceKind}
+                        sourceId={card.sourceId}
+                        url={card.url}
+                        copy={copy}
+                      />
+                      <PriorityBadge priority={card.priority} />
+                      <Badge tone={card.status === 'dispatched' ? 'running' : 'neutral'}>
+                        {statusLabel(card, copy)}
+                      </Badge>
+                      <span {...stylex.props(styles.rowDate)}>
+                        <CardDate card={card} copy={copy} />
+                      </span>
+                    </div>
+                    <div {...stylex.props(styles.rowActions)}>
+                      {sessionId ? (
+                        <Button
+                          size="mini"
+                          variant="secondary"
+                          onClick={() => openSession(sessionId)}
+                        >
+                          {copy.actions.openSession}
+                        </Button>
+                      ) : null}
+                      {card.status !== 'pending' ? (
+                        <Button
+                          size="mini"
+                          variant="ghost"
+                          onClick={() => void handleRestore(card)}
+                        >
+                          {copy.actions.restore}
+                        </Button>
+                      ) : null}
+                      <AssignMenu
+                        card={card}
+                        members={members}
+                        copy={copy}
+                        onAssign={(targetCard, member) => void handleAssign(targetCard, member)}
+                      />
+                      <Button
+                        icon
+                        size="mini"
+                        variant="ghost"
+                        aria-label={copy.actions.delete}
+                        title={copy.actions.delete}
+                        onClick={() => void handleDelete(card)}
+                      >
+                        <Trash2 {...stylex.props(styles.icon)} />
+                      </Button>
+                    </div>
+                  </div>
+                  <h3 {...stylex.props(styles.rowTitle)}>{card.title}</h3>
+                  <p {...stylex.props(styles.rowSummary)}>
+                    {renderInlineMarkdown(card.summary, 'summary')}
+                  </p>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
       </ScrollArea>
     );
   }
@@ -714,7 +991,7 @@ function ActiveDeckBody({
             items={sortOptions}
             value={activeSort}
             onValueChange={(next) => {
-              if (next) setSortByOverride(next);
+              if (next) setSortByByTab((prev) => ({ ...prev, [tab]: next }));
             }}
           >
             <Select.Trigger
@@ -762,10 +1039,10 @@ function ActiveDeckBody({
         </BarGroup>
       </DeckBar>
 
-      {errorBanner ? (
+      {overlay.errorBanner ? (
         <div {...stylex.props(styles.error)}>
           <Alert.Root tone="danger">
-            <Alert.Description>{errorBanner}</Alert.Description>
+            <Alert.Description>{overlay.errorBanner}</Alert.Description>
           </Alert.Root>
         </div>
       ) : null}
@@ -776,38 +1053,12 @@ function ActiveDeckBody({
 }
 
 export function FeedbackTriageScreen({ workspace }: ScreenProps) {
-  const { i18n } = useTranslation();
-  const copy = useMemo(
-    () => getFeedbackTriageCopy(i18n.resolvedLanguage ?? i18n.language),
-    [i18n.language, i18n.resolvedLanguage]
-  );
+  const copy = useFeedbackTriageCopy();
   const lody = useLody();
-  const machines = useLodyQuery(workspace, lodyQueries.machines);
-  const installed = useLodyQuery(workspace, lodyQueries.plugins);
+  const { loading, targetRow } = usePluginTargetMachine(workspace, FEEDBACK_TRIAGE_PLUGIN_ID);
   const members = useLodyQuery(workspace, lodyQueries.members);
 
-  const rows = machines.status === 'ready' ? machines.data.items : [];
-  const { installed: installedMachines, enabled: enabledMachines } = useMemo(
-    () =>
-      installed.status === 'ready'
-        ? triageMachineInstallations(installed.data.items)
-        : { installed: new Set<string>(), enabled: new Map<string, MachineRef>() },
-    [installed]
-  );
-
-  const targetRow = useMemo(
-    () =>
-      rows.find((row) => row.presence === 'online' && enabledMachines.has(row.machine.machineId)) ??
-      rows.find(
-        (row) => row.presence === 'online' && installedMachines.has(row.machine.machineId)
-      ) ??
-      rows.find((row) => row.presence === 'online') ??
-      rows[0] ??
-      null,
-    [enabledMachines, installedMachines, rows]
-  );
-
-  if (machines.status === 'loading') {
+  if (loading) {
     return (
       <div {...stylex.props(styles.notice)}>
         <Spinner />
@@ -817,19 +1068,18 @@ export function FeedbackTriageScreen({ workspace }: ScreenProps) {
 
   if (!targetRow || targetRow.presence !== 'online') {
     return (
-      <div {...stylex.props(styles.notice)}>
-        <Alert.Root tone="warning">
-          <Alert.Description>{copy.status.noOnlineMachine}</Alert.Description>
-        </Alert.Root>
-        <Button size="small" variant="secondary" onClick={() => lody.settings.open()}>
-          {copy.actions.openSettings}
-        </Button>
-      </div>
+      <Notice
+        tone="warning"
+        message={copy.status.noOnlineMachine}
+        actionLabel={copy.actions.openSettings}
+        onAction={() => lody.settings.open()}
+      />
     );
   }
 
   return (
     <ActiveDeckBody
+      key={targetRow.machine.machineId}
       machine={targetRow.machine}
       workspaceId={workspace.workspaceId}
       members={members.status === 'ready' ? members.data.items : []}

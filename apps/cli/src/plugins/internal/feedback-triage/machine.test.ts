@@ -9,15 +9,16 @@ import {
   DEFAULT_TRIAGE_SETTINGS,
   FEEDBACK_TRIAGE_DESCRIPTOR_IDS,
   FEEDBACK_TRIAGE_PLUGIN_ID,
+  MAX_TRIAGE_HISTORY_ENTRIES,
+  parseTriageTimestamp,
   renderIntakePrompt,
   renderTriagePrompt,
+  TRIAGE_UNASSIGNED_FILTER,
   triageIntakeNeedsRepo,
   type TriageGetDeckOutput,
   type TriageSettings,
 } from '@lody/shared/plugins/feedback-triage';
 import { makePluginRuntime, Registry } from '../../plugin-runtime';
-import { bindPluginToolMcp } from '../../workflow/plugin-tool-mcp';
-import type { SessionBackend } from '../../../session/session-backend';
 import { FeedbackTriageStore } from './store';
 
 async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
@@ -29,24 +30,57 @@ async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
   }
 }
 
-function makeMemorySessionBackend(sessionId: string, turnId: string): SessionBackend {
-  const items: Array<{ type: 'text'; text: string }> = [];
-  return {
-    getMetaState: async () => ({ id: sessionId, isArchived: false }),
-    readTurn: async (id: string) =>
-      id === turnId
-        ? {
-            state: 'ready' as const,
-            turn: { id: turnId, role: 'assistant' as const, finished: false, items },
-          }
-        : { state: 'missing' as const },
-    applyAgentBatch: async () => {},
-    flushLocalWrites: async () => {},
-  } as unknown as SessionBackend;
-}
+describe('feedback-triage shared contract', () => {
+  it('normalizes canonical source keys and parses ISO/epoch timestamps', () => {
+    expect(
+      buildTriageSourceKey({
+        sourceKind: 'github_issue',
+        sourceId: ' #5565 ',
+        repo: 'https://github.com/LodyAI/Lody/',
+      })
+    ).toBe('github:issue:lodyai/lody#5565');
+    expect(
+      buildTriageSourceKey({ sourceKind: 'github_pr', sourceId: '5572', repo: 'LodyAI/Lody' })
+    ).toBe('github:pr:lodyai/lody#5572');
+    expect(buildTriageSourceKey({ sourceKind: 'github_issue', sourceId: '#9' })).toBe(
+      'github:issue:9'
+    );
+    expect(buildTriageSourceKey({ sourceKind: 'lody_feedback', sourceId: ' fb_991 ' })).toBe(
+      'lody:feedback:fb_991'
+    );
+    expect(buildTriageSourceKey({ sourceKind: 'custom', sourceId: 'ext-1' })).toBe('custom:ext-1');
 
-describe('feedback-triage machine plugin and store', () => {
-  it('pulls only from a repository or project the user chose', () => {
+    expect(parseTriageTimestamp('1700000000')).toBe(1_700_000_000_000);
+    expect(parseTriageTimestamp('1700000000123')).toBe(1_700_000_000_123);
+    expect(parseTriageTimestamp('2026-12-30T00:00:00Z')).toBe(Date.parse('2026-12-30T00:00:00Z'));
+    expect(parseTriageTimestamp('not-a-date')).toBeNull();
+  });
+
+  it('applies prompt template fallbacks for missing reply/card tokens and blank repo', () => {
+    const card = {
+      sourceKey: 'github:issue:lodyai/lody#5565',
+      sourceKind: 'github_issue' as const,
+      sourceId: '#5565',
+      repo: 'LodyAI/Lody',
+      labels: [],
+      title: 'Auto-scroll stalls',
+      summary: 'Streaming stops sticking to bottom.',
+      background: 'Virtual list recalculation.',
+      nextSteps: 'Check threshold.',
+      status: 'pending' as const,
+      history: [],
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    };
+
+    const rendered = renderTriagePrompt('Investigate {{unknownToken}}', card, {
+      reply: 'Check mobile Safari too.',
+    });
+    expect(rendered.startsWith('Check mobile Safari too.')).toBe(true);
+    expect(rendered).toContain('{{unknownToken}}');
+    expect(rendered).toContain('github:issue:lodyai/lody#5565');
+    expect(rendered).toContain('Streaming stops sticking to bottom.');
+
     expect(triageIntakeNeedsRepo(DEFAULT_TRIAGE_SETTINGS)).toBe(true);
     const repo = { ...DEFAULT_TRIAGE_SETTINGS, defaultRepo: 'acme/studio' };
     expect(triageIntakeNeedsRepo(repo)).toBe(false);
@@ -59,60 +93,35 @@ describe('feedback-triage machine plugin and store', () => {
       triageIntakeNeedsRepo({ ...DEFAULT_TRIAGE_SETTINGS, intakePromptTemplate: 'Read the inbox.' })
     ).toBe(false);
   });
+});
 
-  it('deduplicates canonical source keys across GitHub issues, PRs, and user feedback', async () => {
+describe('feedback-triage SQLite store invariants', () => {
+  it('deduplicates canonical keys and preserves workflow state on overwrite', async () => {
     await withTempDir(async (dir) => {
       const store = new FeedbackTriageStore(dir);
       try {
-        expect(
-          buildTriageSourceKey({
-            sourceKind: 'github_issue',
-            sourceId: '#5565',
-            repo: 'https://github.com/LodyAI/Lody/',
-          })
-        ).toBe('github:issue:lodyai/lody#5565');
-        expect(
-          buildTriageSourceKey({
-            sourceKind: 'github_pr',
-            sourceId: '5572',
-            repo: 'LodyAI/Lody',
-          })
-        ).toBe('github:pr:lodyai/lody#5572');
-        expect(
-          buildTriageSourceKey({
-            sourceKind: 'lody_feedback',
-            sourceId: 'fb_991',
-          })
-        ).toBe('lody:feedback:fb_991');
-
         const first = store.upsertCard(
           {
             sourceKind: 'github_issue',
             sourceId: '#5565',
             repo: 'LodyAI/Lody',
-            url: 'https://github.com/LodyAI/Lody/issues/5565',
-            author: 'alice',
-            priority: 'p1',
-            labels: ['bug'],
             title: 'Auto-scroll stalls on active chat',
             summary: 'Streaming messages stop sticking to bottom after resize.',
-            background: 'Occurs when virtual list height recalculates mid-turn.',
-            nextSteps: 'Check `useStickToBottom` threshold in chat view.',
+            background: 'Virtual list height recalculates mid-turn.',
+            nextSteps: 'Check threshold.',
           },
           { createdBySessionId: 'sess-analyzer', now: 1_000 }
         );
         expect(first.created).toBe(true);
         expect(first.deduplicated).toBe(false);
-        expect(first.sourceKey).toBe('github:issue:lodyai/lody#5565');
 
-        // Re-inserting same issue without `#` and with different repo casing deduplicates.
         const duplicate = store.upsertCard(
           {
             sourceKind: 'github_issue',
             sourceId: '5565',
             repo: 'lodyai/lody',
-            title: 'Different duplicate title',
-            summary: 'Should not overwrite when overwrite is false.',
+            title: 'Ignored duplicate title',
+            summary: 'Ignored.',
             background: '',
             nextSteps: '',
           },
@@ -121,14 +130,13 @@ describe('feedback-triage machine plugin and store', () => {
         expect(duplicate.created).toBe(false);
         expect(duplicate.deduplicated).toBe(true);
         expect(duplicate.card.title).toBe('Auto-scroll stalls on active chat');
+        expect(duplicate.card.updatedAt).toBe(1_000);
 
-        // Assigning then overwriting preserves assignee and triage status while updating analysis.
         store.applyAction(
           {
             kind: 'assign',
             sourceKey: first.sourceKey,
-            assigneeUserId: 'user-bob',
-            assigneeName: 'Bob',
+            assignee: { userId: 'user-bob', name: 'Bob' },
           },
           2_500
         );
@@ -137,109 +145,104 @@ describe('feedback-triage machine plugin and store', () => {
             sourceKind: 'github_issue',
             sourceId: '5565',
             repo: 'LodyAI/Lody',
-            title: 'Auto-scroll stalls on active chat (updated)',
+            title: 'Auto-scroll stalls (updated)',
             summary: 'Updated root-cause analysis.',
-            background: 'Confirmed in `session-chat-interface.tsx`.',
-            nextSteps: 'Fix observer disconnect on layout shift.',
+            background: 'Confirmed in chat view.',
+            nextSteps: 'Fix observer disconnect.',
             overwrite: true,
           },
           { createdBySessionId: 'sess-analyzer-2', now: 3_000 }
         );
         expect(refreshed.created).toBe(false);
         expect(refreshed.deduplicated).toBe(false);
-        expect(refreshed.card.assigneeUserId).toBe('user-bob');
+        expect(refreshed.card.assignee).toEqual({ userId: 'user-bob', name: 'Bob' });
         expect(refreshed.card.status).toBe('pending');
-        expect(refreshed.card.summary).toBe('Updated root-cause analysis.');
-
-        // Priority sorting places P0 ahead of P1 in pending deck.
-        store.upsertCard(
-          {
-            sourceKind: 'lody_feedback',
-            sourceId: 'fb_urgent',
-            priority: 'p0',
-            title: 'Daemon crash on startup',
-            summary: 'Immediate crash on fresh macOS install.',
-            background: 'Missing runtime check.',
-            nextSteps: 'Reproduce with fresh profile.',
-          },
-          { now: 4_000 }
-        );
-
-        const deck = store.getDeck({ status: 'pending' });
-        expect(deck.cards.map((c) => c.sourceKey)).toEqual([
-          'lody:feedback:fb_urgent',
-          'github:issue:lodyai/lody#5565',
-        ]);
-        expect(deck.counts.pending).toBe(2);
-        expect(deck.counts.github_issue).toBe(1);
-        expect(deck.counts.lody_feedback).toBe(1);
-
-        // Prompt template interpolation includes card context and custom reply cleanly.
-        const prompt = renderTriagePrompt(
-          DEFAULT_TRIAGE_SETTINGS.customReplyTemplate,
-          refreshed.card,
-          {
-            reply: 'Please check mobile Safari too.',
-          }
-        );
-        expect(prompt).toContain('Please check mobile Safari too.');
-        expect(prompt).toContain('github:issue:lodyai/lody#5565');
-        expect(prompt).toContain('Updated root-cause analysis.');
+        expect(refreshed.card.createdAt).toBe(1_000);
+        expect(refreshed.card.createdBySessionId).toBe('sess-analyzer');
       } finally {
         store.close();
       }
     });
   });
 
-  it('persists settings normalization and supports skip, dispatch, restore, and delete transitions', async () => {
+  it('enforces settings normalization, paired assignee updates, unfiltered sourceKeys, active source counts, bounded history, and closed fencing', async () => {
     await withTempDir(async (dir) => {
       const store = new FeedbackTriageStore(dir);
       try {
         const customSettings: TriageSettings = {
           ...DEFAULT_TRIAGE_SETTINGS,
-          defaultRoleId: 'role-reviewer',
-          leftAction: {
-            id: 'not-planned',
-            label: 'Close as duplicate',
-            promptTemplate: 'Close duplicate:\n\n{{card}}',
-          },
-          rightActions: [
-            {
-              id: 'deep-dive',
-              label: 'Deep dive',
-              promptTemplate: 'Deep dive:\n\n{{card}}',
-            },
-          ],
-          // Pointing defaultRightActionId at a removed id normalizes back to first rightAction.
           defaultRightActionId: 'deleted-id',
+          rightActions: [
+            { id: 'deep-dive', label: 'Deep dive', promptTemplate: 'Deep dive:\n\n{{card}}' },
+          ],
         };
         const saved = store.saveSettings(customSettings, 1_000);
-        expect(saved.defaultRoleId).toBe('role-reviewer');
         expect(saved.defaultRightActionId).toBe('deep-dive');
-        expect(store.getSettings().leftAction.label).toBe('Close as duplicate');
+        expect(store.getSettings().defaultRightActionId).toBe('deep-dive');
 
         const { sourceKey } = store.upsertCard(
           {
             sourceKind: 'github_pr',
             sourceId: '5572',
             repo: 'LodyAI/Lody',
-            url: 'https://github.com/LodyAI/Lody/pull/5572',
             title: 'Preload composer skill catalog',
             summary: 'Coalesces skill loads.',
-            background: 'Removes latency on first `/` open.',
-            nextSteps: 'Review race condition on workspace switch.',
+            background: '',
+            nextSteps: '',
+            assigneeUserId: 'user-alice',
+            assigneeName: 'Alice',
           },
           { now: 2_000 }
         );
+        const { sourceKey: secondKey } = store.upsertCard(
+          {
+            sourceKind: 'lody_feedback',
+            sourceId: 'fb_2',
+            title: 'Second item',
+            summary: 'Summary.',
+            background: '',
+            nextSteps: '',
+          },
+          { now: 2_050 }
+        );
 
-        const skipped = store.applyAction({ kind: 'skip', sourceKey }, 2_100);
+        // Switching assignee without assigneeName must drop the previous user's display name.
+        const reassigned = store.updateCardForTool(
+          { sourceKey, assigneeUserId: 'user-bob' },
+          { now: 2_100 }
+        );
+        expect(reassigned.updated).toBe(true);
+        expect(reassigned.card?.assignee).toEqual({ userId: 'user-bob' });
+
+        // Clearing assigneeUserId with null clears the whole assignee pair.
+        const unassigned = store.updateCardForTool(
+          { sourceKey, assigneeUserId: null },
+          { now: 2_150 }
+        );
+        expect(unassigned.card?.assignee).toBeUndefined();
+        expect(
+          store.getDeck({ status: 'pending', assigneeUserId: TRIAGE_UNASSIGNED_FILTER }).cards
+        ).toHaveLength(2);
+
+        // Missing card semantics differ: updateCardForTool returns updated=false, applyAction throws.
+        expect(store.updateCardForTool({ sourceKey: 'custom:missing' })).toEqual({
+          updated: false,
+          card: null,
+        });
+        expect(() => store.applyAction({ kind: 'skip', sourceKey: 'custom:missing' })).toThrow(
+          /Card not found/
+        );
+
+        // Skip sets skippedAt; restore clears it back to pending.
+        const skipped = store.applyAction({ kind: 'skip', sourceKey }, 2_200);
         expect(skipped.status).toBe('skipped');
-        expect(store.getDeck({ status: 'pending' }).cards).toHaveLength(0);
-        expect(store.getDeck({ status: 'skipped' }).cards).toHaveLength(1);
+        if (skipped.status === 'skipped') expect(skipped.skippedAt).toBe(2_200);
 
-        const restored = store.applyAction({ kind: 'restore', sourceKey }, 2_200);
+        const restored = store.applyAction({ kind: 'restore', sourceKey }, 2_250);
         expect(restored.status).toBe('pending');
+        expect('skippedAt' in restored).toBe(false);
 
+        // Dispatch moves card out of active sourceKind counts, while listCardsForTool still returns all sourceKeys.
         const dispatched = store.applyAction(
           {
             kind: 'dispatch',
@@ -252,15 +255,34 @@ describe('feedback-triage machine plugin and store', () => {
           2_300
         );
         expect(dispatched.status).toBe('dispatched');
-        expect(dispatched.dispatchedSessionId).toBe('sess-spawned');
-        expect(store.getDeck({ status: 'dispatched' }).counts.dispatched).toBe(1);
+        const deckAfterDispatch = store.getDeck({ status: 'pending' });
+        expect(deckAfterDispatch.counts.dispatched).toBe(1);
+        expect(deckAfterDispatch.counts.github_pr).toBe(0);
+        expect(deckAfterDispatch.counts.lody_feedback).toBe(1);
 
-        expect(store.deleteCard(sourceKey)).toBe(true);
-        expect(store.deleteCard(sourceKey)).toBe(false);
-        expect(store.getDeck({ status: 'all' }).cards).toHaveLength(0);
+        const listed = store.listCardsForTool({ status: 'pending', limit: 1 });
+        expect(listed.items).toHaveLength(1);
+        expect(listed.sourceKeys.sort()).toEqual([sourceKey, secondKey].sort());
+
+        // History caps cleanly at MAX_TRIAGE_HISTORY_ENTRIES without failing schema validation.
+        for (let i = 0; i < MAX_TRIAGE_HISTORY_ENTRIES + 5; i += 1) {
+          store.applyAction(
+            {
+              kind: 'assign',
+              sourceKey: secondKey,
+              assignee: { userId: `u-${i}` },
+            },
+            3_000 + i
+          );
+        }
+        const capped = store.getDeck({ status: 'pending' }).cards[0]!;
+        expect(capped.history).toHaveLength(MAX_TRIAGE_HISTORY_ENTRIES);
       } finally {
         store.close();
       }
+
+      // Closed stores refuse further access instead of resurrecting an unowned handle.
+      expect(() => store.getDeck({})).toThrow(/closed/i);
     });
   });
 
@@ -272,21 +294,19 @@ describe('feedback-triage machine plugin and store', () => {
         const t2 = Date.parse('2026-12-02T00:00:00Z');
         const t3 = Date.parse('2026-12-03T00:00:00Z');
 
-        // Card A: created first, no priority, newest sourceCreatedAt, then touched last (highest updatedAt)
         const cardA = store.upsertCard(
           {
             sourceKind: 'github_issue',
             sourceId: '101',
             repo: 'LodyAI/Lody',
-            sourceCreatedAt: '2026-12-10T12:00:00Z',
+            sourceCreatedAt: String(Math.floor(Date.parse('2026-12-10T12:00:00Z') / 1000)),
             title: 'Card A',
-            summary: 'No priority, newest source.',
+            summary: 'No priority, newest source (unix seconds).',
             background: '',
             nextSteps: '',
           },
           { now: t1 }
         );
-        // Card B: created second, P2 priority, no sourceCreatedAt (falls back to createdAt = Dec 2)
         const cardB = store.upsertCard(
           {
             sourceKind: 'lody_feedback',
@@ -299,7 +319,6 @@ describe('feedback-triage machine plugin and store', () => {
           },
           { now: t2 }
         );
-        // Card C: created third (newest createdAt), P0 priority, oldest sourceCreatedAt
         const cardC = store.upsertCard(
           {
             sourceKind: 'github_pr',
@@ -314,13 +333,11 @@ describe('feedback-triage machine plugin and store', () => {
           },
           { now: t3 }
         );
-        // Touch Card A so updatedAt order is A > C > B
         store.applyAction(
           {
             kind: 'assign',
             sourceKey: cardA.sourceKey,
-            assigneeUserId: 'user-alice',
-            assigneeName: 'Alice',
+            assignee: { userId: 'user-alice', name: 'Alice' },
           },
           Date.parse('2026-12-05T00:00:00Z')
         );
@@ -337,23 +354,72 @@ describe('feedback-triage machine plugin and store', () => {
         expect(keys('source_oldest')).toEqual([cardC.sourceKey, cardB.sourceKey, cardA.sourceKey]);
         expect(keys('updated')).toEqual([cardA.sourceKey, cardC.sourceKey, cardB.sourceKey]);
 
-        // Persisted defaultSortBy drives pending deck order when sortBy is omitted,
-        // while an explicit sortBy parameter still overrides it.
+        // defaultSortBy drives pending order when sortBy is omitted; non-pending defaults to updated.
         store.saveSettings({ ...DEFAULT_TRIAGE_SETTINGS, defaultSortBy: 'oldest' }, t3 + 1_000);
         expect(keys()).toEqual([cardA.sourceKey, cardB.sourceKey, cardC.sourceKey]);
         expect(keys('source_newest')).toEqual([cardA.sourceKey, cardB.sourceKey, cardC.sourceKey]);
+
+        store.applyAction(
+          {
+            kind: 'dispatch',
+            sourceKey: cardA.sourceKey,
+            direction: 'right',
+            actionLabel: 'Review it',
+            prompt: 'Review A',
+          },
+          t3 + 2_000
+        );
+        store.applyAction(
+          {
+            kind: 'dispatch',
+            sourceKey: cardB.sourceKey,
+            direction: 'right',
+            actionLabel: 'Review it',
+            prompt: 'Review B',
+          },
+          t3 + 3_000
+        );
+        expect(store.getDeck({ status: 'dispatched' }).cards.map((c) => c.sourceKey)).toEqual([
+          cardB.sourceKey,
+          cardA.sourceKey,
+        ]);
       } finally {
         store.close();
       }
     });
   });
+});
 
-  it('exposes MCP card tools over lody-plugin-tools and updates machine queries via invalidation', async () => {
+describe('feedback-triage plugin registry & lifecycle boundary', () => {
+  it('registers MCP tools + skill, invalidates selectively, and honors purgeData on remove', async () => {
     await withTempDir(async (root) => {
       const workspaceId = 'ws-triage';
       const machineId = 'machine-local';
       const runtime = makePluginRuntime(root, workspaceId, machineId, () => {});
-      let binding: Awaited<ReturnType<typeof bindPluginToolMcp>> | undefined;
+      const turn = {
+        sessionId: 'sess-intake',
+        userId: 'user-owner',
+        isCurrent: () => true,
+        executeHostCall: async () => {
+          throw new Error('unexpected host call');
+        },
+      };
+      const getInvalidations = async () => {
+        const res = await runtime.runPromise(
+          Effect.flatMap(Registry, (r) =>
+            r.machineRpc(
+              { method: 'plugin/catalog', workspaceId, machineId, params: {} },
+              { userId: 'user-owner', machineOwner: true }
+            )
+          )
+        );
+        if (res.type !== 'plugin/catalog') throw new Error('expected plugin/catalog');
+        return (
+          res.installations.find((item) => item.manifest.id === FEEDBACK_TRIAGE_PLUGIN_ID)
+            ?.invalidations ?? 0
+        );
+      };
+
       try {
         await runtime.runPromise(
           Effect.flatMap(Registry, (r) =>
@@ -361,7 +427,6 @@ describe('feedback-triage machine plugin and store', () => {
           )
         );
 
-        // Verify bundled skill is published and MCP tools are registered.
         const [tools, workflows] = await runtime.runPromise(
           Effect.flatMap(Registry, (r) =>
             Effect.succeed([r.sessionTools(), r.workflow.catalog()] as const)
@@ -376,106 +441,49 @@ describe('feedback-triage machine plugin and store', () => {
           true
         );
 
-        // Mount real HTTP MCP server and invoke tools/list + tools/call.
-        binding = await bindPluginToolMcp(
-          runtime,
-          {
-            sessionId: 'sess-intake',
-            userId: 'user-owner',
-            isCurrent: () => true,
-            executeHostCall: async () => {
-              throw new Error('unexpected host call');
-            },
-          },
-          async (toolCallId, signal) => ({
-            documents: { pluginResultRepository: root },
-            history: makeMemorySessionBackend('sess-intake', 'turn-1'),
-            sessionId: 'sess-intake',
-            turnId: 'turn-1',
-            toolCallId,
-            signal,
-            authorize: async () => {},
-          })
-        );
-
-        const mcpCall = async (id: number, method: string, params: Record<string, unknown>) => {
-          const response = await fetch(binding!.entry.url, {
-            method: 'POST',
-            headers: {
-              authorization: binding!.entry.headers[0]!.value,
-              'Content-Type': 'application/json',
-              Accept: 'application/json, text/event-stream',
-            },
-            body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
-          });
-          expect(response.status).toBe(200);
-          return (await response.json()) as {
-            result: { tools?: Array<{ name: string }>; content?: Array<{ text: string }> };
-          };
-        };
-
-        const listedTools = await mcpCall(1, 'tools/list', {});
-        expect(listedTools.result.tools?.map((t) => t.name)).toEqual(
-          expect.arrayContaining([
-            'plugin__feedback-triage__upsert_card',
-            'plugin__feedback-triage__list_cards',
-            'plugin__feedback-triage__update_card',
-          ])
-        );
-
-        const createdResp = await mcpCall(2, 'tools/call', {
-          name: 'plugin__feedback-triage__upsert_card',
-          arguments: {
-            sourceKind: 'lody_feedback',
-            sourceId: 'fb_mcp_42',
-            title: 'Keyboard shortcut conflict in sidebar',
-            summary: 'Cmd+K conflicts with custom shortcut.',
-            background: 'Reported via `lody_feedback` MCP tool on macOS.',
-            nextSteps: 'Audit shortcut registration priority.',
-            priority: 'p1',
-            suggestedAction: 'right',
-            suggestedReason: 'Reproducible UX regression.',
-          },
-        });
-        const createdPayload = JSON.parse(createdResp.result.content![0]!.text) as {
-          created: boolean;
-          deduplicated: boolean;
-          sourceKey: string;
-          card: { createdBySessionId?: string };
-        };
-        expect(createdPayload.created).toBe(true);
-        expect(createdPayload.deduplicated).toBe(false);
-        expect(createdPayload.sourceKey).toBe('lody:feedback:fb_mcp_42');
-        expect(createdPayload.card.createdBySessionId).toBe('sess-intake');
-
-        const listResp = await mcpCall(3, 'tools/call', {
-          name: 'plugin__feedback-triage__list_cards',
-          arguments: {},
-        });
-        const listPayload = JSON.parse(listResp.result.content![0]!.text) as {
-          total: number;
-          sourceKeys: string[];
-        };
-        expect(listPayload.total).toBe(1);
-        expect(listPayload.sourceKeys).toEqual(['lody:feedback:fb_mcp_42']);
-
-        // Client query over machineRpc sees the card created by MCP tool and incremented invalidations.
-        const catalogRes = await runtime.runPromise(
+        const beforeCreate = await getInvalidations();
+        const created = (await runtime.runPromise(
           Effect.flatMap(Registry, (r) =>
-            r.machineRpc(
-              { method: 'plugin/catalog', workspaceId, machineId, params: {} },
-              { userId: 'user-owner', machineOwner: true }
+            r.invokeSessionTool(
+              'plugin__feedback-triage__upsert_card',
+              {
+                sourceKind: 'lody_feedback',
+                sourceId: 'fb_mcp_42',
+                title: 'Keyboard shortcut conflict in sidebar',
+                summary: 'Cmd+K conflicts with custom shortcut.',
+                background: 'Reported via `lody_feedback`.',
+                nextSteps: 'Audit shortcut registration priority.',
+                priority: 'p1',
+                suggestedAction: 'right',
+                suggestedReason: 'Reproducible UX regression.',
+              },
+              turn
             )
           )
-        );
-        expect(catalogRes.type).toBe('plugin/catalog');
-        if (catalogRes.type === 'plugin/catalog') {
-          const entry = catalogRes.installations.find(
-            (item) => item.manifest.id === FEEDBACK_TRIAGE_PLUGIN_ID
-          );
-          expect(entry?.enabled).toBe(true);
-          expect((entry?.invalidations ?? 0) >= 1).toBe(true);
-        }
+        )) as { created: boolean; deduplicated: boolean; card: { createdBySessionId?: string } };
+        expect(created.created).toBe(true);
+        expect(created.card.createdBySessionId).toBe('sess-intake');
+
+        const afterCreate = await getInvalidations();
+        expect(afterCreate).toBe(beforeCreate + 1);
+
+        // Deduplicated upsert_card must NOT trigger query invalidation.
+        const dedup = (await runtime.runPromise(
+          Effect.flatMap(Registry, (r) =>
+            r.invokeSessionTool(
+              'plugin__feedback-triage__upsert_card',
+              {
+                sourceKind: 'lody_feedback',
+                sourceId: 'fb_mcp_42',
+                title: 'Duplicate',
+                summary: 'Duplicate.',
+              },
+              turn
+            )
+          )
+        )) as { deduplicated: boolean };
+        expect(dedup.deduplicated).toBe(true);
+        expect(await getInvalidations()).toBe(afterCreate);
 
         const deckRes = await runtime.runPromise(
           Effect.flatMap(Registry, (r) =>
@@ -499,16 +507,61 @@ describe('feedback-triage machine plugin and store', () => {
         expect(deckRes.type).toBe('plugin/query');
         if (deckRes.type === 'plugin/query') {
           const deck = deckRes.data as TriageGetDeckOutput;
-          expect(deck.cards).toHaveLength(1);
-          expect(deck.cards[0]!.sourceKey).toBe('lody:feedback:fb_mcp_42');
+          expect(deck.cards.map((c) => c.sourceKey)).toEqual(['lody:feedback:fb_mcp_42']);
         }
 
-        // Removing with purgeData cleans up triage.sqlite cleanly.
+        // Remove WITHOUT purgeData closes SQLite cleanly while preserving triage.sqlite.
         const sqlitePath = join(root, 'data', FEEDBACK_TRIAGE_PLUGIN_ID, 'triage.sqlite');
         expect(existsSync(sqlitePath)).toBe(true);
-        await binding.release();
-        binding = undefined;
         await runtime.runPromise(
+          Effect.flatMap(Registry, (r) =>
+            r.dispatch({
+              action: 'remove',
+              pluginId: FEEDBACK_TRIAGE_PLUGIN_ID,
+            })
+          )
+        );
+        expect(existsSync(sqlitePath)).toBe(true);
+      } finally {
+        await runtime.dispose();
+      }
+
+      // On a subsequent runtime boot, re-enabling sees the preserved card,
+      // and remove WITH purgeData: true deletes triage.sqlite.
+      const restarted = makePluginRuntime(root, workspaceId, machineId, () => {});
+      try {
+        await restarted.runPromise(
+          Effect.flatMap(Registry, (r) =>
+            r.dispatch({ action: 'enable', pluginId: FEEDBACK_TRIAGE_PLUGIN_ID, changes: {} })
+          )
+        );
+        const preserved = await restarted.runPromise(
+          Effect.flatMap(Registry, (r) =>
+            r.machineRpc(
+              {
+                method: 'plugin/query',
+                workspaceId,
+                machineId,
+                params: {
+                  pluginId: FEEDBACK_TRIAGE_PLUGIN_ID,
+                  descriptorId: FEEDBACK_TRIAGE_DESCRIPTOR_IDS.getDeck,
+                  scope: 'machine',
+                  target: { workspaceId, machineId },
+                  input: { status: 'pending' },
+                },
+              },
+              { userId: 'user-owner', machineOwner: true }
+            )
+          )
+        );
+        expect(preserved.type).toBe('plugin/query');
+        if (preserved.type === 'plugin/query') {
+          expect((preserved.data as TriageGetDeckOutput).cards.map((c) => c.sourceKey)).toEqual([
+            'lody:feedback:fb_mcp_42',
+          ]);
+        }
+
+        await restarted.runPromise(
           Effect.flatMap(Registry, (r) =>
             r.dispatch({
               action: 'remove',
@@ -517,10 +570,11 @@ describe('feedback-triage machine plugin and store', () => {
             })
           )
         );
-        expect(existsSync(sqlitePath)).toBe(false);
+        expect(existsSync(join(root, 'data', FEEDBACK_TRIAGE_PLUGIN_ID, 'triage.sqlite'))).toBe(
+          false
+        );
       } finally {
-        await binding?.release();
-        await runtime.dispose();
+        await restarted.dispose();
       }
     });
   });

@@ -1,4 +1,8 @@
 import type { MachinePluginDefinition } from '@lody/plugin-sdk/machine';
+import {
+  FEEDBACK_TRIAGE_MANIFEST,
+  FEEDBACK_TRIAGE_PLUGIN_ID,
+} from '@lody/shared/plugins/feedback-triage';
 import type { PluginManifest } from '@lody/shared/plugins/manifest-schema';
 import { FEEDBACK_TRIAGE_SKILL_MARKDOWN, feedbackTriageMachine } from './feedback-triage/machine';
 import { instaboxMachine } from './instabox/machine';
@@ -90,7 +94,7 @@ export const internalExtensions = new Map<string, InternalExtension>([
     },
   ],
   [
-    'feedback-triage',
+    FEEDBACK_TRIAGE_PLUGIN_ID,
     {
       machine: feedbackTriageMachine,
       skills: {
@@ -98,16 +102,8 @@ export const internalExtensions = new Map<string, InternalExtension>([
       },
       roles: {},
       manifest: {
-        id: 'feedback-triage',
-        version: '0.1.1',
-        title: 'Feedback Triage',
-        author: { name: 'Lody', official: true },
-        stage: 'internal',
-        description:
-          'Swipeable triage deck for Agent-analyzed GitHub issues, pull requests, and user feedback, with injected MCP card tools and customizable Agent actions.',
-        permissions: ['sessions.write'],
+        ...FEEDBACK_TRIAGE_MANIFEST,
         machine: 'internal',
-        skills: ['feedback-triage'],
       },
     },
   ],

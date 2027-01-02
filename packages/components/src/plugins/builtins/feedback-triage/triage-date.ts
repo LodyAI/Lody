@@ -1,4 +1,4 @@
-import type { TriageCard } from '@lody/shared/plugins/feedback-triage';
+import { parseTriageTimestamp, type TriageCard } from '@lody/shared/plugins/feedback-triage';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -24,10 +24,8 @@ function parseSourceDate(raw: string | undefined): { time: number; dayOnly: bool
       dayOnly: true,
     };
   }
-  const time = /^\d+$/.test(value)
-    ? Number(value) * (value.length <= 10 ? 1000 : 1)
-    : Date.parse(value);
-  return Number.isFinite(new Date(time).getTime()) ? { time, dayOnly: false } : null;
+  const time = parseTriageTimestamp(value);
+  return time !== null ? { time, dayOnly: false } : null;
 }
 
 function calendarDaysBetween(from: Date, to: Date): number {

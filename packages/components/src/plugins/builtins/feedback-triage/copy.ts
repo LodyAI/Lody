@@ -1,3 +1,4 @@
+import { useTranslation } from 'react-i18next';
 import type { TriageSortBy } from '@lody/shared/plugins/feedback-triage';
 
 export interface FeedbackTriageCopy {
@@ -384,6 +385,11 @@ const ZH_COPY: FeedbackTriageCopy = {
 
 export function getFeedbackTriageCopy(language: string | undefined): FeedbackTriageCopy {
   return language?.toLowerCase().startsWith('zh') ? ZH_COPY : EN_COPY;
+}
+
+export function useFeedbackTriageCopy(): FeedbackTriageCopy {
+  const { i18n } = useTranslation();
+  return getFeedbackTriageCopy(i18n.resolvedLanguage ?? i18n.language);
 }
 
 export function getTriageSortOptions(

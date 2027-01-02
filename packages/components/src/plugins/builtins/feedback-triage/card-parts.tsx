@@ -283,12 +283,12 @@ export function AssignMenu({
         render={
           <Button size="mini" variant="ghost" aria-label={copy.actions.assign}>
             <UserPlus {...stylex.props(styles.icon)} />
-            {card.assigneeName ?? copy.actions.assign}
+            {card.assignee?.name ?? card.assignee?.userId ?? copy.actions.assign}
           </Button>
         }
       />
       <Menu.Content align="end">
-        {card.assigneeUserId ? (
+        {card.assignee ? (
           <Menu.Item onClick={() => onAssign(card, null)}>
             <X {...stylex.props(styles.icon)} />
             {copy.actions.unassign}

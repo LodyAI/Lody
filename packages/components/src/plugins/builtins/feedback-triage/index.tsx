@@ -1,14 +1,10 @@
-import { useMemo } from 'react';
-import { useTranslation } from 'react-i18next';
 import i18next from 'i18next';
 import * as stylex from '@stylexjs/stylex';
 import { Layers } from 'lucide-react';
 import {
   SidebarRow,
   defineClientPlugin,
-  lodyQueries,
   useLody,
-  useLodyQuery,
   useQuery,
   type MachineRef,
   type MatchedToolRenderProps,
@@ -20,23 +16,20 @@ import { Button } from '@lody/ui/button';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import {
+  FEEDBACK_TRIAGE_DESCRIPTORS,
   FEEDBACK_TRIAGE_PLUGIN_ID,
   FEEDBACK_TRIAGE_TOOL_IDS,
   TriageUpsertCardInputSchema,
   TriageUpsertCardOutputSchema,
 } from '@lody/shared/plugins/feedback-triage';
 import { renderInlineMarkdown } from '../../../components/settings/skill-markdown';
+import { usePluginTargetMachine } from '../plugin-machines';
 import { PriorityBadge, SourceMark } from './card-parts';
-import { getFeedbackTriageCopy } from './copy';
-import { getDeckDescriptor, triageMachineInstallations } from './descriptors';
+import { useFeedbackTriageCopy } from './copy';
 import { FeedbackTriageScreen } from './triage-deck-screen';
 import { FeedbackTriageSettingsPage } from './triage-settings';
 
 const styles = stylex.create({
-  sidebarIcon: {
-    width: '16px',
-    height: '16px',
-  },
   // The same card the deck deals, small enough to sit in a conversation.
   toolCard: {
     marginTop: space[2],
@@ -85,46 +78,33 @@ const styles = stylex.create({
 });
 
 function SidebarPendingBadge({ machine }: { machine: MachineRef }) {
-  const deck = useQuery(machine, getDeckDescriptor, { status: 'pending', limit: 1 });
+  const deck = useQuery(machine, FEEDBACK_TRIAGE_DESCRIPTORS.getDeck, {
+    status: 'pending',
+    limit: 1,
+  });
   if (deck.status !== 'ready' || deck.data.counts.pending === 0) return null;
   return <Badge tone="running">{deck.data.counts.pending}</Badge>;
 }
 
 function FeedbackTriageSidebarEntry({ workspace }: SidebarItemProps) {
-  const { i18n } = useTranslation();
-  const copy = useMemo(
-    () => getFeedbackTriageCopy(i18n.resolvedLanguage ?? i18n.language),
-    [i18n.language, i18n.resolvedLanguage]
-  );
+  const copy = useFeedbackTriageCopy();
   const lody = useLody();
-  const machines = useLodyQuery(workspace, lodyQueries.machines);
-  const installed = useLodyQuery(workspace, lodyQueries.plugins);
-
-  const activeMachine = useMemo(() => {
-    if (machines.status !== 'ready' || installed.status !== 'ready') return null;
-    const { enabled } = triageMachineInstallations(installed.data.items);
-    const online = machines.data.items.find(
-      (row) => row.presence === 'online' && enabled.has(row.machine.machineId)
-    );
-    return online?.machine ?? null;
-  }, [installed, machines]);
+  const { onlineEnabledMachine } = usePluginTargetMachine(workspace, FEEDBACK_TRIAGE_PLUGIN_ID);
 
   return (
     <SidebarRow
-      icon={<Layers {...stylex.props(styles.sidebarIcon)} />}
+      icon={<Layers size={16} />}
       label={copy.title}
-      trailing={activeMachine ? <SidebarPendingBadge machine={activeMachine} /> : undefined}
+      trailing={
+        onlineEnabledMachine ? <SidebarPendingBadge machine={onlineEnabledMachine} /> : undefined
+      }
       onClick={() => lody.screens.open(workspace, 'deck')}
     />
   );
 }
 
 function InlineUpsertCardPreview({ call, session }: MatchedToolRenderProps) {
-  const { i18n } = useTranslation();
-  const copy = useMemo(
-    () => getFeedbackTriageCopy(i18n.resolvedLanguage ?? i18n.language),
-    [i18n.language, i18n.resolvedLanguage]
-  );
+  const copy = useFeedbackTriageCopy();
   const lody = useLody();
   const input = TriageUpsertCardInputSchema.safeParse(call.rawInput);
   const output =
