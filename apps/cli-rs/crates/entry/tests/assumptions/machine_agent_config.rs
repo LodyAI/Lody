@@ -409,12 +409,16 @@ fn live_daemon_machine_agent_config_rpc_persists_restarts_projects_and_prevents_
     .unwrap();
     assert_eq!(save_code, 200, "{save_body}");
     let save_json: Value = serde_json::from_str(&save_body).unwrap();
+    // Revisions count across the whole store, and the setup above may finish before its cancel.
+    let revision = save_json["result"]["outcome"]["revision"]
+        .as_u64()
+        .expect("saved revision");
     assert_eq!(
         save_json["result"],
         json!({
             "type": "machine/agent-config",
             "action": "operation",
-            "outcome": { "ok": true, "id": "cfg-http-1", "revision": 1 }
+            "outcome": { "ok": true, "id": "cfg-http-1", "revision": revision }
         })
     );
 
@@ -472,7 +476,7 @@ fn live_daemon_machine_agent_config_rpc_persists_restarts_projects_and_prevents_
     let list_json: Value = serde_json::from_str(&list_body).unwrap();
     let cfg_view = &list_json["result"]["outcome"]["configs"][0];
     assert_eq!(cfg_view["id"], "cfg-http-1");
-    assert_eq!(cfg_view["revision"], 1);
+    assert_eq!(cfg_view["revision"], revision);
     assert_eq!(cfg_view["env"]["ANTHROPIC_API_KEY"], json!({ "set": true }));
     assert_eq!(cfg_view["env"]["CUSTOM_BASE_URL"], json!({ "set": true }));
     assert_eq!(cfg_view["env"]["UNSAFE_BASE_URL"], json!({ "set": true }));
@@ -509,7 +513,7 @@ fn live_daemon_machine_agent_config_rpc_persists_restarts_projects_and_prevents_
         save_json
     );
 
-    // Edit with expectedRevision=1 and env null preservation -> revision 2; stale edit conflicts.
+    // Edit at the current revision with env null preservation -> newer revision; stale edit conflicts.
     let (edit_code, edit_body) = send_unix_http(
         control_sock,
         "POST",
@@ -522,7 +526,7 @@ fn live_daemon_machine_agent_config_rpc_persists_restarts_projects_and_prevents_
             "params": {
                 "action": "save",
                 "operationId": "00000000-0000-4000-8000-000000000102",
-                "expectedRevision": 1,
+                "expectedRevision": revision,
                 "config": {
                     "id": "cfg-http-1",
                     "machineId": fixed_machine_id,
@@ -541,7 +545,10 @@ fn live_daemon_machine_agent_config_rpc_persists_restarts_projects_and_prevents_
     .unwrap();
     assert_eq!(edit_code, 200, "{edit_body}");
     let edit_json: Value = serde_json::from_str(&edit_body).unwrap();
-    assert_eq!(edit_json["result"]["outcome"]["revision"], 2);
+    let edited_revision = edit_json["result"]["outcome"]["revision"]
+        .as_u64()
+        .expect("edited revision");
+    assert!(edited_revision > revision);
 
     let (conflict_code, conflict_body) = send_unix_http(
         control_sock,
@@ -555,7 +562,7 @@ fn live_daemon_machine_agent_config_rpc_persists_restarts_projects_and_prevents_
             "params": {
                 "action": "save",
                 "operationId": "00000000-0000-4000-8000-000000000103",
-                "expectedRevision": 1,
+                "expectedRevision": revision,
                 "config": {
                     "id": "cfg-http-1",
                     "machineId": fixed_machine_id,
@@ -603,7 +610,7 @@ fn live_daemon_machine_agent_config_rpc_persists_restarts_projects_and_prevents_
     );
     assert_eq!(
         relist_json["result"]["outcome"]["configs"][0]["revision"],
-        2
+        edited_revision
     );
     assert_eq!(
         relist_json["result"]["outcome"]["configs"][0]["env"]["ANTHROPIC_API_KEY"],
@@ -650,7 +657,7 @@ fn live_daemon_machine_agent_config_rpc_persists_restarts_projects_and_prevents_
                 "action": "delete",
                 "operationId": "00000000-0000-4000-8000-000000000104",
                 "id": "cfg-http-1",
-                "expectedRevision": 2
+                "expectedRevision": edited_revision
             }
         })),
     )
