@@ -19,7 +19,11 @@ import { AuthenticatedConvexContext } from '@/hooks/use-authenticated-convex';
 import { StableSessionContext } from '@/hooks/useStableSession';
 import type { LodyAuthClient } from '@/lib/auth';
 import { cloudOperations } from '@/lib/cloud-api-operations';
-import { clearPendingE2eeWorkspace, listPendingE2eeWorkspaces } from '@/lib/e2ee-workspace-storage';
+import {
+  clearPendingE2eeWorkspace,
+  listPendingE2eeWorkspaces,
+  savePendingE2eeWorkspace,
+} from '@/lib/e2ee-workspace-storage';
 import { AuthProvider } from '@/providers/convex-provider';
 
 /* The real mobile create sheet in its encrypted-preview states. Every port is
@@ -186,3 +190,16 @@ export const Creating: Story = { args: { service: 'slow' }, play: createEncrypte
 
 /** The answer was lost: the reason is above the button, and the request is kept. */
 export const CreationFailed: Story = { play: createEncrypted };
+
+/** A creation that stopped partway leads the form. */
+export const SavedRequest: Story = {
+  beforeEach: () => {
+    clearSaved();
+    savePendingE2eeWorkspace(localStorage, {
+      accountId: user.id,
+      requestId: 'story-request',
+      name: 'Studio',
+      slug: 'studio',
+    });
+  },
+};

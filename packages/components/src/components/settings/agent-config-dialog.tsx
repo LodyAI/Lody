@@ -71,6 +71,7 @@ import {
   type MachineAcpCapabilitiesRefreshResponse,
   type MachineId,
   type MachineViewMeta,
+  resolveAgentBrandId,
   type AgentSessionDefaults,
   type TitleGenerationConfig,
 } from '@lody/shared';
@@ -1395,7 +1396,7 @@ export type AgentConfigDialogProps = BinaryActions & {
 const DEFAULT_FORM: AgentConfigFormData = {
   name: '',
   cliType: 'builtin',
-  agentType: 'kimi',
+  agentType: '',
   prompt: '',
   env: {},
 };
@@ -1476,6 +1477,22 @@ export function listAddableProviders(t: Translate): AddableProvider[] {
       name: getOptionLabel(t, option),
     },
   }));
+}
+
+/** Addable providers this machine has no plain config for yet, in dialog order. */
+export function listAvailableAddableProviders(
+  t: Translate,
+  configs: readonly AgentConfigMeta[]
+): AddableProvider[] {
+  return listAddableProviders(t).filter(
+    (provider) =>
+      !configs.some(
+        (config) =>
+          !resolveAgentBrandId(config) &&
+          config.cliType === provider.cliType &&
+          config.agentType === provider.agentType
+      )
+  );
 }
 
 export function buildCreateFormFromLinkTarget(
@@ -1810,6 +1827,13 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     : undefined;
   const waitingForBuiltinSetup = testingBuiltinSetup && !publishedSetupConfig;
 
+  // Snapshot the config list when the mode changes: a config update while the
+  // dialog is open must not rebuild the initial form and reset typed input.
+  const existingConfigsRef = useRef(resolvedExistingConfigs);
+  existingConfigsRef.current = resolvedExistingConfigs;
+  const translateRef = useRef(t);
+  translateRef.current = t;
+
   const initialForm = useMemo<AgentConfigFormData>(() => {
     if (mode.draft) return mode.draft.formData;
     if (mode.kind === 'edit') {
@@ -1829,7 +1853,16 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
         titleGeneration: mode.config.titleGeneration,
       });
     }
-    return hydrateDeepSeekEndpointForm({ ...DEFAULT_FORM, ...mode.initialForm });
+    // "Add provider" opens on the first addable provider this machine lacks,
+    // matching the empty-machine list; a partial initial form keeps that type.
+    const defaultProvider =
+      listAvailableAddableProviders(translateRef.current, existingConfigsRef.current)[0] ??
+      listAddableProviders(translateRef.current)[0];
+    return hydrateDeepSeekEndpointForm({
+      ...DEFAULT_FORM,
+      ...defaultProvider?.initialForm,
+      ...mode.initialForm,
+    });
   }, [mode]);
 
   const [formData, setFormData] = useState<AgentConfigFormData>(initialForm);
