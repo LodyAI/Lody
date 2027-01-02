@@ -879,6 +879,8 @@ fn load_external_mcp_entries(
     entries
 }
 
+#[cfg(test)]
+#[allow(dead_code, reason = "used by the mcp_mounts_auth integration test")]
 pub(crate) async fn resolve_external_mcp(
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
     workspace_id: &WorkspaceId,
@@ -940,6 +942,8 @@ impl McpTurnContext {
     }
 }
 
+#[cfg(test)]
+#[allow(dead_code, reason = "used by the mcp_mounts_auth integration test")]
 pub(crate) async fn resolve_external_mcp_for_turn(
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
     workspace_id: &WorkspaceId,

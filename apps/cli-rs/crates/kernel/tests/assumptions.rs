@@ -1779,3 +1779,95 @@ fn stale_acp_retry_guards_and_non_detaching_turn_failure() {
         }
     ));
 }
+
+#[test]
+fn request_steer_preserves_running_adapter_and_mcp_digest_without_inbox_mismatch_trap() {
+    let mut initial = human_turn("t_running", "work with mcp");
+    initial.adapter_id = "cfg-custom-mcp".to_string();
+    initial.mcp_selection_digest = "sha256-real-mounted-mcp".to_string();
+
+    let mut agent = agent_handle("a_mcp");
+    agent.adapter_id = "cfg-custom-mcp".to_string();
+    agent.mcp_selection_digest = "sha256-real-mounted-mcp".to_string();
+
+    let s0 = SessionState::new("s_steer_mcp", false, 0);
+    let (s1, _) = step(
+        s0,
+        KernelEvent::SubmitInput {
+            invocation: initial,
+        },
+    );
+    let (s2, _) = step(
+        s1,
+        KernelEvent::AgentPrepared {
+            generation: Generation(1),
+            agent,
+        },
+    );
+
+    // Caller passes default adapter/digest (runtime already validated MCP compatibility).
+    let mut steer = human_turn("t_steer", "adjust direction");
+    steer.adapter_id = "default".to_string();
+    steer.mcp_selection_digest = "default".to_string();
+
+    let (s3, steer_actions) = step(
+        s2,
+        KernelEvent::RequestSteer {
+            invocation: steer.clone(),
+        },
+    );
+    assert!(
+        steer_actions.iter().any(|a| matches!(
+            a,
+            KernelAction::SendAgentSteer {
+                generation: Generation(1),
+                steer_turn_id,
+                prompt_text,
+            } if steer_turn_id == "t_steer" && prompt_text == "adjust direction"
+        )),
+        "RequestSteer must emit SendAgentSteer instead of trapping in inbox: {steer_actions:?}"
+    );
+    assert!(
+        s3.inbox
+            .entries
+            .iter()
+            .all(|e| e.invocation.turn_id != "t_steer"),
+        "RequestSteer must not silently admit steer into kernel inbox before agent verdict"
+    );
+
+    // Applied preserves the running agent's real adapter_id and mcp_selection_digest.
+    let (s_applied, _) = step(
+        s3.clone(),
+        KernelEvent::SteerVerdictReceived {
+            generation: Generation(1),
+            outcome: SteerOutcome::Applied,
+        },
+    );
+    match &s_applied.phase {
+        SessionPhase::Running(r) => {
+            assert_eq!(r.invocation.turn_id, "t_steer");
+            assert_eq!(r.invocation.adapter_id, "cfg-custom-mcp");
+            assert_eq!(r.invocation.mcp_selection_digest, "sha256-real-mounted-mcp");
+        }
+        other => panic!("expected Running after applied steer, got {other:?}"),
+    }
+
+    // NotApplied requeues into inbox (used by actor.rs) with the running adapter/MCP digest intact.
+    let (s_declined, _) = step(
+        s3,
+        KernelEvent::SteerVerdictReceived {
+            generation: Generation(1),
+            outcome: SteerOutcome::NotApplied,
+        },
+    );
+    let queued = &s_declined
+        .inbox
+        .entries
+        .iter()
+        .find(|e| e.invocation.turn_id == "t_steer")
+        .expect("declined steer must be requeued in kernel inbox")
+        .invocation;
+    assert_eq!(queued.turn_id, "t_steer");
+    assert_eq!(queued.adapter_id, "cfg-custom-mcp");
+    assert_eq!(queued.mcp_selection_digest, "sha256-real-mounted-mcp");
+}

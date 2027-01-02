@@ -1738,16 +1738,13 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                 return actions;
             }
             if let SessionPhase::Running(running) = &mut state.phase {
-                if invocation.mcp_selection_digest != running.invocation.mcp_selection_digest {
-                    state.inbox.admit(invocation, state.workspace_encrypted);
-                    return actions;
-                }
                 let steer_turn_id = invocation.turn_id.clone();
                 let prompt_text = invocation.prompt_text.clone();
                 let generation = running.generation;
-                running.steer_flight = SteerFlightState::WaitingVerdict {
-                    replacement: invocation,
-                };
+                let mut replacement = invocation;
+                replacement.adapter_id = running.invocation.adapter_id.clone();
+                replacement.mcp_selection_digest = running.invocation.mcp_selection_digest.clone();
+                running.steer_flight = SteerFlightState::WaitingVerdict { replacement };
                 actions.push(KernelAction::SendAgentSteer {
                     generation,
                     steer_turn_id,

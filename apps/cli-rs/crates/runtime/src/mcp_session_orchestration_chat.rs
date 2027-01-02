@@ -1054,6 +1054,15 @@ impl DaemonRuntime {
             ));
         }
 
+        let local_steer_mcp_compatible = req.mcp_server_ids.is_none()
+            || local_runner_opt.is_some_and(|runner| {
+                runner.running_mcp_selection_matches(
+                    &req.workspace_id,
+                    &target_sid,
+                    mcp_server_ids.as_deref().unwrap_or(&[]),
+                )
+            });
+
         if already_progressed {
             if is_roost
                 && entry_status.as_deref() == Some("pending_apply")
@@ -1074,6 +1083,7 @@ impl DaemonRuntime {
             && target_busy
             && !has_ready_mq
             && !already_has_user_entry
+            && local_steer_mcp_compatible
             && let Some(runner) = local_runner_opt
         {
             if let Ok(lody_ports::WorkspaceSecurityMode::Encrypted { genesis_hash }) =
@@ -1175,32 +1185,13 @@ impl DaemonRuntime {
                 ));
             }
 
-            let (steer_adapter_id, steer_mcp_digest) = if req.mcp_server_ids.is_none()
-                && let Some((adapter_id, digest)) =
-                    runner.running_invocation_digests(&req.workspace_id, &target_sid)
-            {
-                (adapter_id, digest)
-            } else {
-                let ids = mcp_server_ids.clone().unwrap_or_default();
-                let mounts = crate::mcp_mounts::resolve_external_mcp(
-                    Some(Arc::clone(&data_plane)),
-                    &req.workspace_id,
-                    &SessionId(target_sid.clone()),
-                    ids,
-                )
-                .await;
-                (
-                    agent_config_id.clone(),
-                    crate::mcp_mounts::external_mcp_digest(&mounts),
-                )
-            };
             let invocation = FrozenTurnInvocation {
                 turn_id: user_turn_id.clone(),
                 requester_user_id: requester_uid.0.clone(),
                 prompt_text: effective_prompt.clone(),
                 source: TurnSourceKind::AgentDelegationChat,
-                adapter_id: steer_adapter_id,
-                mcp_selection_digest: steer_mcp_digest,
+                adapter_id: agent_config_id.clone(),
+                mcp_selection_digest: "default".to_string(),
                 signed_intent_verified: true,
                 from_inbox: false,
             };
