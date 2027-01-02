@@ -130,6 +130,8 @@ export const rowSchema = z.object({
   /** Prompt slug this row installed under, when a local clash changed it. */
   slug: z.string().optional(),
   rolePath: z.string().optional(),
+  /** Pre-existing workspace resource recognized rather than created by this workflow. */
+  adopted: z.boolean().optional(),
   state: rowStateSchema,
 });
 export type ReceiptRow = z.infer<typeof rowSchema>;

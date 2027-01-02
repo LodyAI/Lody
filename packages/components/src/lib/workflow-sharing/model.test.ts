@@ -110,6 +110,44 @@ it('keeps an unreadable baseline out of a migrated receipt', () => {
   expect(migrated.settings).toEqual({ timeZone: 'UTC', applyRecommendations: false });
 });
 
+it('deserializes persisted v2 receipts with or without optional adopted provenance', () => {
+  const persisted = migrateReceipt({
+    v: 2,
+    id: 'receipt-v2',
+    title: 'Review',
+    source: 'review',
+    originKey: 'origin-1',
+    origin: { kind: 'declared-source', url: 'https://example.com/review' },
+    machineId: 'machine',
+    agentConfigId: 'agent',
+    settings: { timeZone: 'UTC', applyRecommendations: false },
+    revision: 'rev-1',
+    history: [{ revision: 'rev-1', at: 100 }],
+    rows: [
+      { path: 'created.yaml', id: 'p-1', kind: 'prompt', baseline: 'b1', state: 'created' },
+      {
+        path: 'adopted.yaml',
+        id: 'p-2',
+        kind: 'prompt',
+        baseline: 'b2',
+        adopted: true,
+        state: 'created',
+      },
+    ],
+  });
+  expect(persisted.rows).toEqual([
+    { path: 'created.yaml', id: 'p-1', kind: 'prompt', baseline: 'b1', state: 'created' },
+    {
+      path: 'adopted.yaml',
+      id: 'p-2',
+      kind: 'prompt',
+      baseline: 'b2',
+      adopted: true,
+      state: 'created',
+    },
+  ]);
+});
+
 it('separates a declared upstream URL from the folder a person picked', async () => {
   const declared = await originKey({ kind: 'declared-source', url: 'https://example.com/review' });
   const folder = await originKey({

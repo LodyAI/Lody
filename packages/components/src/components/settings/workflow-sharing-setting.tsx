@@ -320,7 +320,7 @@ export function WorkflowSharingSetting() {
             <AlertDialog.Description>
               {t(
                 'workflow.removeHelp',
-                'Remove only resources this workflow installed or recognized, and only while they are unchanged. Anything you edited is kept.'
+                'Remove only unchanged resources created by this workflow. Pre-existing and edited resources are kept.'
               )}
             </AlertDialog.Description>
           </AlertDialog.Header>

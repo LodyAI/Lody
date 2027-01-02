@@ -1,12 +1,14 @@
 // @vitest-environment jsdom
-import { act, createElement } from 'react';
+import { act, createElement, type ReactNode } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
 import { Provider, createStore } from 'jotai';
 import { PlatformContext } from '@lody/platform/react';
 import { LoroRepo } from 'loro-repo';
 import { LocalShortcutStore, PromptShortcutRuntime } from '@lody/shared/prompt-shortcuts';
-import type { AgentConfigMeta, MachineId, MachineViewMeta } from '@lody/shared';
+import { ScheduleRepository } from '@lody/shared/schedule-repository';
+import type { AgentConfigMeta, MachineId, MachineViewMeta, WorkspaceId } from '@lody/shared';
+import type { i18n } from 'i18next';
 import { userAtom } from '../src/atoms';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
@@ -16,13 +18,11 @@ import { WorkflowImportDialogView } from '../src/components/settings/workflow-im
 import { WorkflowSharingSetting } from '../src/components/settings/workflow-sharing-setting';
 import { parseRecipe } from '../src/lib/workflow-sharing/portable';
 import { WorkflowSharing } from '../src/lib/workflow-sharing/workspace';
-import { initI18n } from '../src/i18n';
 import { createStaticStore } from '@lody/platform';
+import { createTestI18n, withTestI18n } from './test-i18n';
 import { TEST_CLOUD_PLATFORM } from './test-platform';
 
-(
-  globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
-).IS_REACT_ACT_ENVIRONMENT = true;
+type ActGlobal = typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean };
 
 const binding = { machineId: 'machine', agentConfigId: 'agent', timeZone: 'UTC' };
 const config = { id: 'agent', name: 'Codex', machineId: 'machine' } as unknown as AgentConfigMeta;
@@ -51,10 +51,19 @@ function reviewFiles(alpha: string, beta: string) {
 
 let root: Root | undefined;
 let container: HTMLDivElement | undefined;
+let testI18n: i18n | undefined;
+let prevLocksDescriptor: PropertyDescriptor | undefined;
+let hadActEnvironment = false;
+let prevActEnvironment: boolean | undefined;
 
-beforeEach(async () => {
-  await initI18n('en');
+beforeEach(() => {
+  hadActEnvironment = Object.prototype.hasOwnProperty.call(globalThis, 'IS_REACT_ACT_ENVIRONMENT');
+  prevActEnvironment = (globalThis as ActGlobal).IS_REACT_ACT_ENVIRONMENT;
+  (globalThis as ActGlobal).IS_REACT_ACT_ENVIRONMENT = true;
+
+  testI18n = createTestI18n();
   localStorage.clear();
+  prevLocksDescriptor = Object.getOwnPropertyDescriptor(navigator, 'locks');
   Object.defineProperty(navigator, 'locks', {
     configurable: true,
     value: { request: async (_key: string, run: () => Promise<unknown>) => run() },
@@ -68,23 +77,31 @@ afterEach(async () => {
   if (root) await act(async () => root?.unmount());
   root = undefined;
   container?.remove();
+  container = undefined;
+  testI18n = undefined;
+
+  if (prevLocksDescriptor) {
+    Object.defineProperty(navigator, 'locks', prevLocksDescriptor);
+  } else {
+    Reflect.deleteProperty(navigator, 'locks');
+  }
+  prevLocksDescriptor = undefined;
+
+  if (hadActEnvironment) {
+    (globalThis as ActGlobal).IS_REACT_ACT_ENVIRONMENT = prevActEnvironment;
+  } else {
+    Reflect.deleteProperty(globalThis, 'IS_REACT_ACT_ENVIRONMENT');
+  }
 });
 
-const flush = async () => {
-  await act(async () => {
-    await Promise.resolve();
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    await Promise.resolve();
-  });
-};
+const renderWithI18n = (node: ReactNode) => root?.render(withTestI18n(node, testI18n!));
 
 /** Wait for the observable state the next step depends on, never a fixed delay. */
 const waitFor = async (predicate: () => boolean) => {
-  for (let attempt = 0; attempt < 200; attempt += 1) {
-    if (predicate()) return;
-    await flush();
-  }
-  throw Error('The dialog never reached the expected state');
+  await vi.waitFor(async () => {
+    await act(async () => {});
+    expect(predicate()).toBe(true);
+  });
 };
 
 const dialogText = () =>
@@ -130,7 +147,7 @@ it('shows what changes, keeps an edited resource by default, and applies a chose
     let applied = false;
 
     await act(async () => {
-      root?.render(
+      renderWithI18n(
         createElement(WorkflowImportDialogView, {
           open: true,
           onOpenChange: () => {},
@@ -164,6 +181,79 @@ it('shows what changes, keeps an edited resource by default, and applies a chose
     expect(await read('alpha')).toBe('alpha two');
     expect(await read('beta')).toBe('beta two');
     expect(service.list()[0]?.revision).toBe(next.revision);
+  } finally {
+    await shortcuts.dispose();
+    await repo.destroy();
+  }
+});
+
+it('disables primary submission when recipe contains schedules and target machine lacks schedule protocol', async () => {
+  const workspaceId = 'workflow-schedule-gate' as WorkspaceId;
+  const repo = await LoroRepo.create({});
+  const shortcuts = new PromptShortcutRuntime(
+    await LocalShortcutStore.open({ repo, workspaceId, userId: 'owner' })
+  );
+  const service = new WorkflowSharing(
+    {
+      workspaceId,
+      repo,
+      contentMode: 'plaintext',
+      withScheduleStore: async (_id: string, run: () => Promise<unknown>) => run(),
+    } as unknown as WorkspaceRuntime,
+    'owner',
+    shortcuts
+  );
+  try {
+    const recipe = await parseRecipe(
+      new Map([
+        [
+          'README.md',
+          '---\ntitle: Scheduled check\ndescription: Synthetic workflow fixture\nauthors: [{name: Example}]\nlanguages: [en]\nresources: [alpha.yaml, schedule.yaml]\n---\n',
+        ],
+        [
+          'alpha.yaml',
+          'schemaVersion: 1\nkind: prompt\nname: Alpha\nslug: alpha\npromptFile: alpha.md\n',
+        ],
+        ['alpha.md', 'Check status.'],
+        [
+          'schedule.yaml',
+          'schemaVersion: 1\nkind: schedule\nname: Daily check\npromptFile: alpha.md\ntrigger:\n  kind: interval\n  everyMs: 60000\n',
+        ],
+      ]),
+      'scheduled-check'
+    );
+    let applied = false;
+
+    await act(async () => {
+      renderWithI18n(
+        createElement(WorkflowImportDialogView, {
+          open: true,
+          onOpenChange: () => {},
+          onApplied: () => {
+            applied = true;
+          },
+          service,
+          recipe,
+          configs: [config],
+          machines: new Map([[machine.id as MachineId, machine]]),
+          canManageMachine: () => true,
+        })
+      );
+    });
+    await waitFor(() => button('Continue')?.hasAttribute('disabled') === false);
+
+    await act(async () => button('Continue')?.click());
+    await waitFor(() => dialogText().includes('Update the target machine to import Schedules.'));
+
+    const submitButton = button('Install 2 items');
+    expect(submitButton).toBeDefined();
+    expect(submitButton?.hasAttribute('disabled')).toBe(true);
+
+    await act(async () => submitButton?.click());
+    expect(applied).toBe(false);
+    expect(service.list()).toHaveLength(0);
+    expect(shortcuts.getSnapshot().entries).toHaveLength(0);
+    expect(await new ScheduleRepository(repo, workspaceId).list()).toHaveLength(0);
   } finally {
     await shortcuts.dispose();
     await repo.destroy();
@@ -213,7 +303,7 @@ it('exports workflow.zip from an E2EE workspace in one action', async () => {
       binding
     );
     await act(async () => {
-      root?.render(
+      renderWithI18n(
         createElement(
           PlatformContext.Provider,
           {

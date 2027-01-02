@@ -338,7 +338,7 @@ export function WorkflowImportDialogView({
   );
 
   function submit() {
-    if (!service || !recipe || !machineId || !agentConfigId) return;
+    if (!service || !recipe || !machineId || !agentConfigId || scheduleUnsupported) return;
     const overrides: Record<string, RowDecision> = { ...decisions };
     for (const [path, value] of Object.entries(slugDrafts)) {
       const slug = value.trim();
@@ -491,7 +491,11 @@ export function WorkflowImportDialogView({
       : updating
         ? t('workflow.applyAction', 'Apply {{count}} updates', { count: writing })
         : t('workflow.installAction', 'Install {{count}} items', { count: writing });
-  const disabled = planning || upToDate || (!(step < 3 && !finishesHere) && writing === 0);
+  const disabled =
+    planning ||
+    upToDate ||
+    (step >= 2 && (scheduleUnsupported || !machineId || !agentConfigId)) ||
+    (!(step < 3 && !finishesHere) && writing === 0);
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>

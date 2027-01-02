@@ -156,7 +156,7 @@
   "workflow.update": "从文件夹更新",
   "workflow.export": "导出当前资源",
   "workflow.remove": "移除工作流",
-  "workflow.removeHelp": "只移除本次安装创建或认领、且内容未被修改的资源；你改过的都会保留。",
+  "workflow.removeHelp": "只移除由该工作流创建且内容未修改的资源。原有资源与你编辑过的资源都会保留。",
   "workflow.confirmRemove": "确认移除",
   "workflow.exportRow": "导出工作流",
   "workflow.exportHelp": "导出内容包含当前资源正文，不包含凭据、机器 ID 或运行状态。分享前请检查提示词正文，其中可能包含你自行输入的信息。",
