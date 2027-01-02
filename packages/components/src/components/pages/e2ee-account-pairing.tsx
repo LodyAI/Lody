@@ -1,4 +1,4 @@
-import { useRequestedDeviceName } from '@/components/e2ee/e2ee-device-note';
+import { E2eeRequestedAt, useRequestedDeviceName } from '@/components/e2ee/e2ee-device-note';
 import { rememberE2eeDeviceApproval } from '@/lib/e2ee-device-notes';
 import { isRequestUnavailable, requestFailureCode } from '@/lib/e2ee-actionable-failure';
 import * as stylex from '@stylexjs/stylex';
@@ -34,6 +34,8 @@ import { usePoll } from '@/hooks/use-poll';
 import { LedgerQrCode, useQrCamera } from './e2ee-ledger-verification';
 import { isWebE2eeShell } from './e2ee-pairing-shared';
 import { E2eeDevicePairArt } from '../e2ee/e2ee-illustrations';
+import { E2eeRequestingDevice } from '../e2ee/e2ee-requesting-device';
+import { E2eeWorkspacesToApprove } from '../e2ee/e2ee-workspaces-to-approve';
 
 /** A card of its own, or a plain column inside the card that hosts it. */
 function Surface({
@@ -78,10 +80,6 @@ const styles = stylex.create({
   muted: { color: colors.secondaryLabel, margin: 0 },
   art: { display: 'flex', justifyContent: 'center', paddingBlock: space[2] },
   list: { margin: 0, paddingInlineStart: 0, listStyle: 'none', display: 'grid', gap: space[2] },
-  row: { display: 'flex', alignItems: 'center', gap: space[2] },
-  facts: { margin: 0, display: 'grid', gridTemplateColumns: 'auto 1fr', gap: space[2] },
-  term: { color: colors.secondaryLabel },
-  detail: { margin: 0 },
   video: { width: '100%', maxWidth: 320 },
 });
 
@@ -701,47 +699,40 @@ export function E2eeAccountPairingApprove(props: {
             <Alert.Title>{t('e2ee.accountPair.approve.warningTitle')}</Alert.Title>
             <Alert.Description>{t('e2ee.accountPair.approve.warning')}</Alert.Description>
           </Alert.Root>
-          <dl {...stylex.props(styles.facts)}>
-            <dt {...stylex.props(styles.term)}>{t('e2ee.accountPair.approve.device')}</dt>
-            <dd {...stylex.props(styles.detail)}>
-              <span data-testid="e2ee-account-pairing-device">
-                {requestedName(phase.preview.deviceName)}
-              </span>
-              <p {...stylex.props(styles.muted)}>{t('e2ee.addPhone.confirm.device')}</p>
-            </dd>
-            <dt {...stylex.props(styles.term)}>{t('e2ee.accountPair.approve.location')}</dt>
-            <dd {...stylex.props(styles.detail)}>
-              {phase.preview.approximateLocation ?? t('e2ee.accountPair.approve.locationUnknown')}
-            </dd>
-            <dt {...stylex.props(styles.term)}>{t('e2ee.accountPair.approve.requestedAt')}</dt>
-            <dd {...stylex.props(styles.detail)}>{time(phase.preview.requestedAt)}</dd>
-          </dl>
+          <E2eeRequestingDevice
+            deviceName={phase.preview.deviceName}
+            testId="e2ee-account-pairing-device"
+          >
+            <span>{t('e2ee.addPhone.confirm.device')}</span>
+            <span>
+              {t('e2ee.accountPair.approve.location', {
+                location:
+                  phase.preview.approximateLocation ??
+                  t('e2ee.accountPair.approve.locationUnknown'),
+              })}
+            </span>
+            <span>
+              <E2eeRequestedAt at={phase.preview.requestedAt} />
+            </span>
+          </E2eeRequestingDevice>
           <p>
             {t('e2ee.accountPair.approve.scope', {
               count: selected.size,
               total: phase.preview.workspaces.length,
             })}
           </p>
-          <ul {...stylex.props(styles.list)}>
-            {phase.preview.workspaces.map((workspace) => (
-              <li key={workspace.workspaceId} {...stylex.props(styles.row)}>
-                <Checkbox
-                  checked={selected.has(workspace.workspaceId)}
-                  aria-label={workspace.name}
-                  data-workspace-id={workspace.workspaceId}
-                  onCheckedChange={(checked) =>
-                    setSelected((current) => {
-                      const next = new Set(current);
-                      if (checked) next.add(workspace.workspaceId);
-                      else next.delete(workspace.workspaceId);
-                      return next;
-                    })
-                  }
-                />
-                <span>{workspace.name}</span>
-              </li>
-            ))}
-          </ul>
+          <E2eeWorkspacesToApprove
+            workspaces={phase.preview.workspaces}
+            isTicked={(id) => selected.has(id)}
+            onToggle={(id, ticked) =>
+              setSelected((current) => {
+                const next = new Set(current);
+                if (ticked) next.add(id);
+                else next.delete(id);
+                return next;
+              })
+            }
+          />
           {phase.preview.unavailable.length > 0 && (
             <p {...stylex.props(styles.muted)}>
               {t('e2ee.accountPair.approve.unavailable', {
