@@ -1030,20 +1030,33 @@ impl LoroSessionRunner {
         self.wake_history_sync_slot(workspace_id, session_id);
 
         if meta_opt.is_some() {
-            let pending = dp_read_pending_turns(
+            match dp_read_pending_turns(
                 std::sync::Arc::clone(&self.data_plane),
                 workspace_id.clone(),
                 session_id.to_string(),
             )
-            .await;
-            for turn in pending {
-                if turn_id_matches_target(&turn.turn_id, target_turn_id)
-                    && self
-                        .settled_turn_outcome(workspace_id, session_id, &turn.turn_id)
-                        .is_none()
-                    && !matched_ids.contains(&turn.turn_id)
-                {
-                    matched_ids.push(turn.turn_id);
+            .await
+            {
+                Ok(pending) => {
+                    for turn in pending {
+                        if turn_id_matches_target(&turn.turn_id, target_turn_id)
+                            && self
+                                .settled_turn_outcome(workspace_id, session_id, &turn.turn_id)
+                                .is_none()
+                            && !matched_ids.contains(&turn.turn_id)
+                        {
+                            matched_ids.push(turn.turn_id);
+                        }
+                    }
+                }
+                Err(err) => {
+                    lody_telemetry::tracing::warn!(
+                        workspace_id = %workspace_id.0,
+                        session_id = session_id,
+                        target_turn_id = target_turn_id,
+                        error = %err,
+                        "failed reading pending turns during targeted cancel"
+                    );
                 }
             }
         }
@@ -1180,7 +1193,7 @@ impl LoroSessionRunner {
                         slot,
                         skip_auto_promote.then_some(turn_id),
                     )
-                    .await
+                    .await?
             {
                 return Ok(OfferedWaitOutcome::PromotedQueued);
             }

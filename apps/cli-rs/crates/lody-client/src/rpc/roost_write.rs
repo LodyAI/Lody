@@ -48,7 +48,7 @@ use super::{
 use crate::catalog_sync::WorkspaceCatalogCoordinator;
 use crate::e2ee_runtime::{ROOST_WRITER_OWNER, turn_execution_content};
 use crate::error::map_client_err;
-use crate::host_bridge::{EncryptedTurnAction, EncryptedTurnTarget};
+use crate::host_bridge::EncryptedTurnTarget;
 use crate::rooms::{json_from_wire_value, session_doc_id, session_roost_id};
 use crate::roost_index_client::{
     clear_room_unconfirmed_uploads_matching, ensure_client_roost_index_caught_up,
@@ -848,10 +848,11 @@ async fn read_roost_turn_sealed_hash(
 }
 
 /// Atomically creates and seals one Roost turn in a single `write_batch` transaction
-/// (`CreateOnce` + `SealOnce { expected_next_seq: 1 }`) with explicit causal `parents` and an
-/// idempotency receipt so crashes never leave orphan turns and duplicate retries are idempotent.
+/// (`CreateOnce` + `SealOnce { expected_next_seq: 1 }`) with explicit causal `parents`, an
+/// idempotency receipt, and optional additional local index puts committed in the same SQLite
+/// transaction. Once `roost.write_batch` commits, secondary metadata lookups never fail the call.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn atomic_write_and_seal_roost_turn_with_parents(
+pub(crate) async fn atomic_write_and_seal_roost_turn_with_parents_and_puts(
     ns: &Namespace,
     ws: &WorkspaceId,
     sid: &SessionId,
@@ -859,6 +860,7 @@ pub(crate) async fn atomic_write_and_seal_roost_turn_with_parents(
     key_b64: &str,
     envelope: &Value,
     parents: Vec<RoostParentRef>,
+    extra_index_puts: Vec<RoostIndexPut>,
 ) -> PortResult<AtomicRoostWriteResult> {
     let content_json = serde_json::to_string(envelope).map_err(|err| {
         PortError::new(
@@ -880,24 +882,26 @@ pub(crate) async fn atomic_write_and_seal_roost_turn_with_parents(
             expected_next_seq: 1,
         },
     ];
+    let mut index_puts = Vec::with_capacity(2 + extra_index_puts.len());
+    index_puts.push(RoostIndexPut {
+        table: CLIENT_ONCE_RECEIPTS_TABLE.to_string(),
+        key_b64: key_b64.to_string(),
+        value_b64: marker_b64.clone(),
+        once_key_b64: None,
+        emit_event: false,
+    });
+    index_puts.push(RoostIndexPut {
+        table: CLIENT_ONCE_TURNS_TABLE.to_string(),
+        key_b64: key_b64.to_string(),
+        value_b64: String::new(),
+        once_key_b64: Some(key_b64.to_string()),
+        emit_event: false,
+    });
+    index_puts.extend(extra_index_puts);
+
     let opts = RoostWriteBatchOpts {
         owner_b64: owner_b64.to_string(),
-        index_puts: vec![
-            RoostIndexPut {
-                table: CLIENT_ONCE_RECEIPTS_TABLE.to_string(),
-                key_b64: key_b64.to_string(),
-                value_b64: marker_b64.clone(),
-                once_key_b64: None,
-                emit_event: false,
-            },
-            RoostIndexPut {
-                table: CLIENT_ONCE_TURNS_TABLE.to_string(),
-                key_b64: key_b64.to_string(),
-                value_b64: String::new(),
-                once_key_b64: Some(key_b64.to_string()),
-                emit_event: false,
-            },
-        ],
+        index_puts,
         receipt_checks: vec![RoostIndexEntry {
             table: CLIENT_ONCE_RECEIPTS_TABLE.to_string(),
             key_b64: key_b64.to_string(),
@@ -910,16 +914,25 @@ pub(crate) async fn atomic_write_and_seal_roost_turn_with_parents(
         Ok(res) => {
             if let Some(first) = res.updates.first() {
                 let tid = first.turn_id_hex.to_ascii_lowercase();
-                let sealed_hash = read_roost_turn_sealed_hash(&roost, &tid).await?;
+                let sealed_hash = read_roost_turn_sealed_hash(&roost, &tid)
+                    .await
+                    .ok()
+                    .flatten();
                 Ok(AtomicRoostWriteResult {
                     turn_id_hex: Some(tid),
                     sealed_hash,
                     replayed: false,
                 })
             } else {
-                let recorded = read_recorded_once_turn_id(&roost, key_b64).await?;
+                let recorded = read_recorded_once_turn_id(&roost, key_b64)
+                    .await
+                    .ok()
+                    .flatten();
                 let sealed_hash = match recorded.as_deref() {
-                    Some(tid) => read_roost_turn_sealed_hash(&roost, tid).await?,
+                    Some(tid) => read_roost_turn_sealed_hash(&roost, tid)
+                        .await
+                        .ok()
+                        .flatten(),
                     None => None,
                 };
                 Ok(AtomicRoostWriteResult {
@@ -943,6 +956,32 @@ pub(crate) async fn atomic_write_and_seal_roost_turn_with_parents(
         }
         Err(err) => Err(map_client_err(err)),
     }
+}
+
+/// Atomically creates and seals one Roost turn in a single `write_batch` transaction
+/// (`CreateOnce` + `SealOnce { expected_next_seq: 1 }`) with explicit causal `parents` and an
+/// idempotency receipt so crashes never leave orphan turns and duplicate retries are idempotent.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn atomic_write_and_seal_roost_turn_with_parents(
+    ns: &Namespace,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    owner_b64: &str,
+    key_b64: &str,
+    envelope: &Value,
+    parents: Vec<RoostParentRef>,
+) -> PortResult<AtomicRoostWriteResult> {
+    atomic_write_and_seal_roost_turn_with_parents_and_puts(
+        ns,
+        ws,
+        sid,
+        owner_b64,
+        key_b64,
+        envelope,
+        parents,
+        Vec::new(),
+    )
+    .await
 }
 
 /// Atomically creates and seals one Roost turn in a single `write_batch` transaction
@@ -1264,7 +1303,7 @@ impl EncryptedTurnTarget<'_> {
             && self.machine == ctx.target_machine_id
     }
 
-    fn require_current(&self, ctx: &RoostSendTurnContext<'_>) -> PortResult<()> {
+    pub(crate) fn require_current(&self, ctx: &RoostSendTurnContext<'_>) -> PortResult<()> {
         if !self.matches(ctx)
             || !self.current(ctx.runtime.e2ee_engine().as_ref())
             || ctx.runtime.read_only_offline()
@@ -1565,297 +1604,13 @@ async fn send_bound_roost_turn_inner(
     encrypted_input: Option<EncryptedSubmission<'_>>,
     interrupt_turn_id: Option<&str>,
 ) -> PortResult<SendTurnResult> {
-    let (owner_b64, owner_hex) = load_roost_writer_identity(ctx.runtime).await?;
-    let normalized_cfg =
-        normalize_roost_input_config(ctx.input_config, ctx.composed_text, ctx.meta_fields);
-    let roost_entry = build_roost_user_entry(RoostUserEntryInput {
-        turn_id: &ctx.turn_id,
-        user_id: ctx.user_id,
-        timestamp: ctx.iso,
-        input_config: &normalized_cfg,
-        fallback_prompt: ctx.composed_text,
-        author: None,
-        user_name: None,
-        e2ee_intent: ctx.e2ee_intent,
-        derived_from: None,
-        background_task_id: ctx.background_task_id,
-        is_steer: false,
-        meta_fields: ctx.meta_fields,
-    });
-    let envelope = build_lody_message_envelope(&ctx.turn_id, "primary", &roost_entry);
-    let key_b64 = roost_binding_key_b64("message", &ctx.turn_id, "primary");
-    let roost = ctx.ns.roost(session_roost_id(ctx.ws, ctx.sid));
-    let parents = latest_sealed_parent(&roost).await;
-    let target = encrypted_input.as_ref().map(|input| input.target);
-    if let Some(input) = encrypted_input {
-        let target = input.target;
-        if ctx.e2ee_intent.is_none_or(str::is_empty) || normalized_cfg != *ctx.input_config {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "e2ee_intent_missing",
-            ));
-        }
-        target.require_current(&ctx)?;
-        target.verify(ctx.runtime.e2ee_engine().as_ref()).await?;
-        super::roost_access::pregate_workspace_write(ctx.runtime, ctx.ws).await?;
-        let (_, fields) = load_session_meta_fields_cas(ctx.runtime, ctx.ws, ctx.sid).await?;
-        if fields != *ctx.meta_fields || owner_hex != input.writer || !(input.observed)() {
-            return Err(PortError::new(
-                PortErrorKind::Conflict,
-                "cloud_input_changed",
-            ));
-        }
-        target.require_current(&ctx)?;
-        *input.started = true;
-    }
-    let write_res = atomic_write_and_seal_roost_turn_with_parents(
-        ctx.ns, ctx.ws, ctx.sid, &owner_b64, &key_b64, &envelope, parents,
-    )
-    .await?;
-
-    // Immediately fence the sealed turn as uncertain before any secondary write so a post-seal
-    // failure can never leak `NotSent` on retry (`INV-4`, `REQ-WRITE-08`).
-    ctx.session_coord
-        .mark_uncertain_input(ctx.sid, ctx.turn_id.clone());
-    if let Some(target) = target {
-        target.require_current(&ctx)?;
-    }
-    let remote_configured = ctx.session_coord.is_remote_configured();
-    let encrypted = target.is_some()
-        || matches!(
-            ctx.runtime.e2ee_engine().workspace_security_mode(ctx.ws),
-            WorkspaceSecurityMode::Encrypted { .. }
-        );
-    let upload_tracker = RoostPendingUploadTracker::begin(
-        ctx.runtime,
-        ctx.ns,
-        ctx.ws,
-        ctx.sid,
-        ctx.session_coord,
-        &write_res,
-        "user_turn",
-        &ctx.turn_id,
-        ctx.now_ms,
-        remote_configured,
-    )
-    .await?;
-    // Persist `humanInputReceipts` strictly against local SQLite after seal (zero extra post-seal
-    // network pull); finalize tracker and return `Unknown` cleanly on CAS error.
-    if let Some(target) = target {
-        target.require_current(&ctx)?;
-    }
-    let receipt_doc = match persist_roost_control_receipt(
-        ctx.doc,
-        ReadMode::LocalOnly,
-        &ctx.turn_id,
-        ctx.user_id,
-        None,
-    )
-    .await
-    {
-        Ok(doc_val) => doc_val,
-        Err(err) => {
-            let outcome = RoostUploadOutcome::OfflineOrTimeout {
-                reason: Some(err.message.clone()),
-            };
-            drop(upload_tracker.finish(ctx.runtime, ctx.ws, &outcome).await);
-            drop(
-                ctx.session_coord
-                    .refresh_session(ctx.sid, false, true)
-                    .await,
-            );
-            return Ok(SendTurnResult::Unknown {
-                id: ctx.turn_id,
-                reason: Some(err.message),
-            });
-        }
-    };
-    ctx.session_coord
-        .set_doc_value_and_flush(ctx.sid, receipt_doc);
-
-    let target_rooms = session_roost_and_doc_rooms(ctx.ws, ctx.sid);
-    let upload = confirm_room_upload_bounded(
-        ctx.runtime,
-        ctx.ns,
-        ctx.ws,
-        ctx.sid,
-        &target_rooms,
-        remote_configured,
-        ROOST_UPLOAD_ACK_TIMEOUT_MS,
-    )
-    .await;
-    upload_tracker.finish(ctx.runtime, ctx.ws, &upload).await?;
-
-    if let Some(reason) = upload.failure_reason(None) {
-        drop(
-            ctx.session_coord
-                .refresh_session(ctx.sid, false, true)
-                .await,
-        );
-        return Ok(SendTurnResult::Unknown {
-            id: ctx.turn_id,
-            reason,
-        });
-    }
-
-    // Defense-in-depth TOCTOU replay guard: if `CreateOnce` replayed an existing primary, pull
-    // `:meta`, re-inspect `{ws}:sh:{sid}`, check terminal/settled/assistant-reply, and use the
-    // post-sync authoritative `fresh_primary_id` for monotonic `:meta` CAS.
-    let target_primary_turn_id = if write_res.replayed {
-        match Box::pin(super::send_replay::evaluate_post_sync_roost_direct_replay(
-            ctx.runtime,
-            ctx.ns,
-            ctx.ws,
-            ctx.sid,
-            ctx.session_coord,
-            &ctx.turn_id,
-            encrypted,
-            remote_configured,
-            Some(owner_hex.as_str()),
-        ))
-        .await?
-        {
-            Ok(fresh_primary_id) => Some(fresh_primary_id),
-            Err(early) => return Ok(early),
-        }
-    } else {
-        write_res.turn_id_hex.clone()
-    };
-
-    if let Some(target) = target {
-        target.verify(ctx.runtime.e2ee_engine().as_ref()).await?;
-        target.require_current(&ctx)?;
-    }
-    Box::pin(publish_roost_latest_user_msg_cas(
-        ctx.runtime,
-        ctx.ws,
-        ctx.ns,
-        ctx.sid,
-        &ctx.turn_id,
-        target_primary_turn_id.as_deref(),
-        ctx.now_ms,
-        remote_configured,
-        encrypted,
-        Some(owner_hex.as_str()),
+    let sealed = Box::pin(super::post_seal::prepare_direct_roost_turn(
+        ctx,
+        encrypted_input,
+        interrupt_turn_id,
     ))
     .await?;
-    let meta_upload = confirm_room_upload_bounded(
-        ctx.runtime,
-        ctx.ns,
-        ctx.ws,
-        ctx.sid,
-        &[RoomKey::meta()],
-        remote_configured,
-        ROOST_UPLOAD_ACK_TIMEOUT_MS,
-    )
-    .await;
-    if let Some(reason) = meta_upload.failure_reason(None) {
-        drop(ctx.catalog_coord.flush_after_mutation().await);
-        drop(
-            ctx.session_coord
-                .refresh_session(ctx.sid, false, true)
-                .await,
-        );
-        return Ok(SendTurnResult::Unknown {
-            id: ctx.turn_id,
-            reason,
-        });
-    }
-    ctx.session_coord
-        .clear_uncertain_input(ctx.sid, &ctx.turn_id);
-    if let Some(expected_turn_id) = interrupt_turn_id
-        && !ctx.target_machine_id.is_empty()
-        && let Ok(cancel_id) = crate::util::random_uuid_v4()
-    {
-        drop(
-            best_effort_feature_rpc(
-                ctx.runtime,
-                ctx.ws,
-                ctx.target_machine_id,
-                "session/cancel",
-                json!({
-                    "sessionId": ctx.sid.0,
-                    "turnId": expected_turn_id,
-                    "cancelId": cancel_id,
-                    "pauseInbox": false,
-                }),
-            )
-            .await,
-        );
-    }
-    let mut rpc_accepted = Some(false);
-    let activation = if let Some(target) = target {
-        target.require_current(&ctx)?;
-        match ctx.runtime.host_bridge_ref().remote_machine_rpc() {
-            Some(rpc) => rpc
-                .send_encrypted_turn(
-                    target,
-                    EncryptedTurnAction::Dispatch {
-                        id: &ctx.turn_id,
-                        timestamp: ctx.iso,
-                        config: &normalized_cfg,
-                    },
-                )
-                .await?
-                .map(|reply| reply.result),
-            None => return Err(PortError::capability_unavailable("encrypted_turn")),
-        }
-    } else if ctx.target_machine_id.is_empty() {
-        None
-    } else {
-        let rpc_res = best_effort_feature_rpc(
-            ctx.runtime,
-            ctx.ws,
-            ctx.target_machine_id,
-            "session/dispatch-turn",
-            build_roost_dispatch_turn_params(
-                &ctx.sid.0,
-                &ctx.turn_id,
-                ctx.user_id,
-                ctx.iso,
-                &normalized_cfg,
-                ctx.background_task_id,
-            ),
-        )
-        .await;
-        let accepted = rpc_res
-            .as_ref()
-            .ok()
-            .and_then(|reply| reply.get("accepted").and_then(Value::as_bool))
-            == Some(true);
-        let error_kind = rpc_res.as_ref().err().map(|err| format!("{:?}", err.kind));
-        lody_telemetry::tracing::debug!(
-            target: "lody_diagnostics::pipeline",
-            stage = "dispatch_rpc",
-            session_id = %ctx.sid.0,
-            input_id = %ctx.turn_id,
-            target_machine_id = %ctx.target_machine_id,
-            accepted,
-            error_kind = error_kind.as_deref().unwrap_or(""),
-            "pipeline stage"
-        );
-        rpc_res.ok()
-    };
-    if let Some(reply) = activation {
-        let accepted = reply.get("accepted").and_then(Value::as_bool) == Some(true);
-        if accepted {
-            ctx.session_coord
-                .mark_rpc_delivered(ctx.sid, ctx.turn_id.clone());
-        }
-        rpc_accepted = Some(accepted);
-    }
-    ctx.catalog_coord
-        .flush_session_after_mutation(ctx.sid)
-        .await?;
-    drop(
-        ctx.session_coord
-            .refresh_session(ctx.sid, false, true)
-            .await,
-    );
-    Ok(SendTurnResult::Accepted {
-        id: ctx.turn_id,
-        rpc_accepted,
-    })
+    Ok(Box::pin(super::post_seal::finish_direct_roost_turn(sealed)).await)
 }
 
 /// Replays an existing pending/seen Roost primary user turn WITHOUT re-sealing via owner-scoped
@@ -1864,172 +1619,8 @@ async fn send_bound_roost_turn_inner(
 pub(crate) async fn replay_existing_roost_direct_turn(
     ctx: RoostSendTurnContext<'_>,
 ) -> PortResult<SendTurnResult> {
-    let remote_configured = ctx.session_coord.is_remote_configured();
-    let encrypted = matches!(
-        ctx.runtime.e2ee_engine().workspace_security_mode(ctx.ws),
-        WorkspaceSecurityMode::Encrypted { .. }
-    );
-    let normalized_cfg =
-        normalize_roost_input_config(ctx.input_config, ctx.composed_text, ctx.meta_fields);
-    ctx.session_coord
-        .mark_uncertain_input(ctx.sid, ctx.turn_id.clone());
-
-    // Always invoke `confirm_room_upload_bounded` with the workspace's true `remote_configured`
-    // so `INV-7` (`Degraded` / `OfflineLocalOnly` / `Stopped` / `ReceiveHalted`) fails closed,
-    // wrapped in `RoostPendingUploadTracker` so any FIFO-drained prior suppressed turn in
-    // `lody_mc_supp_v1` is cleared on `Confirmed` (`REQ-WRITE-14`).
-    let drain_marker = AtomicRoostWriteResult {
-        turn_id_hex: None,
-        sealed_hash: None,
-        replayed: true,
-    };
-    let upload_tracker = RoostPendingUploadTracker::begin(
-        ctx.runtime,
-        ctx.ns,
-        ctx.ws,
-        ctx.sid,
-        ctx.session_coord,
-        &drain_marker,
-        "replay_drain",
-        &ctx.turn_id,
-        ctx.now_ms,
-        remote_configured,
-    )
-    .await?;
-    let target_rooms = session_roost_and_doc_rooms(ctx.ws, ctx.sid);
-    let upload = confirm_room_upload_bounded(
-        ctx.runtime,
-        ctx.ns,
-        ctx.ws,
-        ctx.sid,
-        &target_rooms,
-        remote_configured,
-        ROOST_UPLOAD_ACK_TIMEOUT_MS,
-    )
-    .await;
-    upload_tracker.finish(ctx.runtime, ctx.ws, &upload).await?;
-    if let Some(reason) = upload.failure_reason(None) {
-        drop(
-            ctx.session_coord
-                .refresh_session(ctx.sid, false, true)
-                .await,
-        );
-        return Ok(SendTurnResult::Unknown {
-            id: ctx.turn_id,
-            reason,
-        });
-    }
-
-    let local_owner_hex = ctx
-        .session_coord
-        .roost_projection_options_for(ctx.sid)
-        .local_owner_hex;
-    // Pull `:meta` and re-inspect `{ws}:sh:{sid}` after `sync_rooms` so any pulled remote
-    // transition (`isArchived`, soft-delete, `canceled`, `failed`, `delivery_unknown`,
-    // `superseded`, `handled`, `processing`, or authoritative assistant reply) blocks receipt
-    // writes, `:meta.latestUserMsgId` mutation, and `session/dispatch-turn`.
-    let fresh_primary_id =
-        match Box::pin(super::send_replay::evaluate_post_sync_roost_direct_replay(
-            ctx.runtime,
-            ctx.ns,
-            ctx.ws,
-            ctx.sid,
-            ctx.session_coord,
-            &ctx.turn_id,
-            encrypted,
-            remote_configured,
-            local_owner_hex.as_deref(),
-        ))
-        .await?
-        {
-            Ok(primary_id) => primary_id,
-            Err(early) => return Ok(early),
-        };
-
-    let receipt_doc = persist_roost_control_receipt(
-        ctx.doc,
-        ReadMode::LocalOnly,
-        &ctx.turn_id,
-        ctx.user_id,
-        None,
-    )
-    .await?;
-    ctx.session_coord
-        .set_doc_value_and_flush(ctx.sid, receipt_doc);
-
-    Box::pin(publish_roost_latest_user_msg_cas(
-        ctx.runtime,
-        ctx.ws,
-        ctx.ns,
-        ctx.sid,
-        &ctx.turn_id,
-        Some(fresh_primary_id.as_str()),
-        ctx.now_ms,
-        remote_configured,
-        encrypted,
-        local_owner_hex.as_deref(),
-    ))
-    .await?;
-    let meta_upload = confirm_room_upload_bounded(
-        ctx.runtime,
-        ctx.ns,
-        ctx.ws,
-        ctx.sid,
-        &[RoomKey::doc(session_doc_id(ctx.sid)), RoomKey::meta()],
-        remote_configured,
-        ROOST_UPLOAD_ACK_TIMEOUT_MS,
-    )
-    .await;
-    if let Some(reason) = meta_upload.failure_reason(None) {
-        drop(ctx.catalog_coord.flush_after_mutation().await);
-        drop(
-            ctx.session_coord
-                .refresh_session(ctx.sid, false, true)
-                .await,
-        );
-        return Ok(SendTurnResult::Unknown {
-            id: ctx.turn_id,
-            reason,
-        });
-    }
-    ctx.session_coord.clear_steer_receipt(ctx.sid, &ctx.turn_id);
-    ctx.session_coord
-        .clear_uncertain_input(ctx.sid, &ctx.turn_id);
-    let mut rpc_accepted = Some(false);
-    if !ctx.target_machine_id.is_empty()
-        && let Ok(reply) = best_effort_feature_rpc(
-            ctx.runtime,
-            ctx.ws,
-            ctx.target_machine_id,
-            "session/dispatch-turn",
-            build_roost_dispatch_turn_params(
-                &ctx.sid.0,
-                &ctx.turn_id,
-                ctx.user_id,
-                ctx.iso,
-                &normalized_cfg,
-                ctx.background_task_id,
-            ),
-        )
-        .await
-    {
-        let accepted = reply.get("accepted").and_then(Value::as_bool) == Some(true);
-        if accepted {
-            ctx.session_coord
-                .mark_rpc_delivered(ctx.sid, ctx.turn_id.clone());
-        }
-        rpc_accepted = Some(accepted);
-    }
-    ctx.catalog_coord.flush_after_mutation().await?;
-    drop(
-        ctx.session_coord
-            .refresh_session(ctx.sid, false, true)
-            .await,
-    );
-    Ok(SendTurnResult::Accepted {
-        id: ctx.turn_id,
-        rpc_accepted,
-    })
+    let sealed = Box::pin(super::post_seal::prepare_replay_roost_direct_turn(ctx)).await?;
+    Ok(Box::pin(super::post_seal::finish_direct_roost_turn(sealed)).await)
 }
 
 /// Outcome of sealing and confirming the initial Roost turn during `createSession` (`REQ-WRITE-11`).
@@ -2095,8 +1686,53 @@ pub(crate) async fn write_and_sync_roost_initial_turn(
     });
     let envelope = build_lody_message_envelope(turn_id, "primary", &roost_entry);
     let key_b64 = roost_binding_key_b64("message", turn_id, "primary");
-    let write_res =
-        atomic_write_and_seal_roost_turn(ns, ws, sid, &owner_b64, &key_b64, &envelope).await?;
+    let roost = ns.roost(session_roost_id(ws, sid));
+    let parents = latest_sealed_parent(&roost).await;
+    let track_owed = !lody_ports::is_local_workspace_id(&ws.0)
+        && (remote_configured || runtime.remote_streams_configured());
+    let owed_guard = if track_owed {
+        Some(runtime.owed_owner().begin_session_write(ws, sid).await?)
+    } else {
+        None
+    };
+    let extra_puts = if track_owed {
+        let crt = crate::owed_dispatch::PendingCreateRowRecord {
+            logical_turn_id: turn_id.to_string(),
+            physical_turn_id: None,
+            created_at_ms: i64::try_from(now_ms).unwrap_or(i64::MAX),
+            meta_fields: meta_kv.clone(),
+        };
+        vec![crate::owed_dispatch::pending_create_row_index_put(&crt)?]
+    } else {
+        Vec::new()
+    };
+    let write_res = match atomic_write_and_seal_roost_turn_with_parents_and_puts(
+        ns, ws, sid, &owner_b64, &key_b64, &envelope, parents, extra_puts,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            drop(owed_guard);
+            if track_owed {
+                runtime
+                    .owed_owner()
+                    .maybe_remove_session_index(ws, sid, ns)
+                    .await;
+            }
+            return Err(err);
+        }
+    };
+    if track_owed && (write_res.turn_id_hex.is_some() || write_res.replayed) {
+        let crt = crate::owed_dispatch::PendingCreateRowRecord {
+            logical_turn_id: turn_id.to_string(),
+            physical_turn_id: write_res.turn_id_hex.clone(),
+            created_at_ms: i64::try_from(now_ms).unwrap_or(i64::MAX),
+            meta_fields: meta_kv.clone(),
+        };
+        drop(crate::owed_dispatch::upsert_pending_create_row(&roost, &crt).await);
+    }
+    drop(owed_guard);
 
     session_coord.mark_uncertain_input(sid, turn_id.to_string());
     let Ok(upload_tracker) = RoostPendingUploadTracker::begin(
@@ -2113,6 +1749,9 @@ pub(crate) async fn write_and_sync_roost_initial_turn(
     )
     .await
     else {
+        if track_owed {
+            runtime.owed_owner().schedule_session(ws, sid);
+        }
         return Ok(RoostInitialTurnWriteOutcome::Unconfirmed);
     };
     if let Err(err) =
@@ -2122,6 +1761,9 @@ pub(crate) async fn write_and_sync_roost_initial_turn(
             reason: Some(err.message),
         };
         drop(upload_tracker.finish(runtime, ws, &outcome).await);
+        if track_owed {
+            runtime.owed_owner().schedule_session(ws, sid);
+        }
         return Ok(RoostInitialTurnWriteOutcome::Unconfirmed);
     }
 
@@ -2137,6 +1779,9 @@ pub(crate) async fn write_and_sync_roost_initial_turn(
     )
     .await;
     if upload_tracker.finish(runtime, ws, &upload).await.is_err() {
+        if track_owed {
+            runtime.owed_owner().schedule_session(ws, sid);
+        }
         return Ok(RoostInitialTurnWriteOutcome::Unconfirmed);
     }
 
@@ -2144,9 +1789,22 @@ pub(crate) async fn write_and_sync_roost_initial_turn(
         RoostUploadOutcome::Confirmed => {
             Ok(RoostInitialTurnWriteOutcome::Confirmed { normalized_cfg })
         }
-        RoostUploadOutcome::OfflineOrTimeout { .. }
-        | RoostUploadOutcome::Terminal { .. }
-        | RoostUploadOutcome::WriteBlocked { .. } => Ok(RoostInitialTurnWriteOutcome::Unconfirmed),
+        RoostUploadOutcome::OfflineOrTimeout { .. } => {
+            if track_owed {
+                runtime.owed_owner().schedule_session(ws, sid);
+            }
+            Ok(RoostInitialTurnWriteOutcome::Unconfirmed)
+        }
+        RoostUploadOutcome::Terminal { .. } | RoostUploadOutcome::WriteBlocked { .. } => {
+            if track_owed {
+                drop(crate::owed_dispatch::remove_pending_create_row(&roost, turn_id).await);
+                runtime
+                    .owed_owner()
+                    .maybe_remove_session_index(ws, sid, ns)
+                    .await;
+            }
+            Ok(RoostInitialTurnWriteOutcome::Unconfirmed)
+        }
     }
 }
 

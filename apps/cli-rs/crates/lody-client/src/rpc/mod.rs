@@ -5,6 +5,7 @@ pub(crate) mod cloud_create;
 pub(crate) mod collab;
 pub(crate) mod guide_steer;
 pub(crate) mod owned_input;
+pub(crate) mod post_seal;
 pub(crate) mod roost_access;
 pub(crate) mod roost_mq;
 pub(crate) mod roost_ops;

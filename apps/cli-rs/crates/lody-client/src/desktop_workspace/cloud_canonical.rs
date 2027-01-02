@@ -26,9 +26,7 @@ use crate::rpc::{
         ROOST_UPLOAD_ACK_TIMEOUT_MS, RoostSendTurnContext, meta_fields_mark_turn_retired,
         send_roost_direct_turn, send_roost_direct_turn_interrupting,
     },
-    turns_helpers::{
-        append_mq_turn_doc_cas, pause_unpaused_mq_items_doc_cas, publish_send_meta_cas,
-    },
+    turns_helpers::pause_unpaused_mq_items_doc_cas,
 };
 use lody_mobile_projection::{
     ClearableString, ManageMessageQueueParams, ManageMessageQueueResult,
@@ -718,64 +716,21 @@ impl DesktopWindow {
                     "userId": user.0,
                     "acpSessionConfig": input_config,
                 });
-                let (updated_doc, _, _, already_recorded) =
-                    append_mq_turn_doc_cas(&doc, ReadMode::LocalOnly, input_id, &user.0, &mq_item)
-                        .await?;
-                if already_recorded {
-                    sessions.set_doc_value_and_flush(sid, updated_doc);
-                    drop(sessions.refresh_session(sid, false, true).await);
-                    return Ok(SendTurnResult::Unknown {
-                        id: input_id.to_owned(),
-                        reason: Some("queue_item_removed".to_owned()),
-                    });
-                }
-                let remote_configured = sessions.is_remote_configured();
-                let doc_room = RoomKey::doc(crate::rooms::session_doc_id(sid));
-                sessions.mark_uncertain_input(sid, input_id.to_owned());
-                sessions.set_doc_value_and_flush(sid, updated_doc);
-                let doc_upload = confirm_room_upload_bounded(
+                let sealed = Box::pin(crate::rpc::post_seal::prepare_roost_queued_send(
                     runtime,
-                    &ns,
                     ws,
-                    sid,
-                    std::slice::from_ref(&doc_room),
-                    remote_configured,
-                    ROOST_UPLOAD_ACK_TIMEOUT_MS,
-                )
-                .await;
-                if let Some(reason) = doc_upload.failure_reason(None) {
-                    drop(sessions.refresh_session(sid, false, true).await);
-                    return Ok(SendTurnResult::Unknown {
-                        id: input_id.to_owned(),
-                        reason,
-                    });
-                }
-                publish_send_meta_cas(runtime, ws, &ns, sid, input_id, now_ms, false).await?;
-                let meta_upload = confirm_room_upload_bounded(
-                    runtime,
                     &ns,
-                    ws,
                     sid,
-                    &[RoomKey::meta()],
-                    remote_configured,
-                    ROOST_UPLOAD_ACK_TIMEOUT_MS,
-                )
-                .await;
-                if let Some(reason) = meta_upload.failure_reason(None) {
-                    drop(catalog.flush_after_mutation().await);
-                    drop(sessions.refresh_session(sid, false, true).await);
-                    return Ok(SendTurnResult::Unknown {
-                        id: input_id.to_owned(),
-                        reason,
-                    });
-                }
-                sessions.clear_uncertain_input(sid, input_id);
-                catalog.flush_after_mutation().await?;
-                drop(sessions.refresh_session(sid, false, true).await);
-                Ok(SendTurnResult::Queued {
-                    id: input_id.to_owned(),
-                    revision_id: None,
-                })
+                    &doc,
+                    &catalog,
+                    &sessions,
+                    input_id.to_owned(),
+                    &user.0,
+                    &mq_item,
+                    now_ms,
+                ))
+                .await?;
+                Ok(Box::pin(crate::rpc::post_seal::finish_roost_queued_send(sealed)).await)
             }
             PlaintextCloudSubmitMode::Steer { expected_turn_id } => {
                 Box::pin(send_roost_guide_turn(ctx, &expected_turn_id)).await

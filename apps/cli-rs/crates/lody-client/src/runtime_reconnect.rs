@@ -36,6 +36,7 @@ impl LodyClientRuntime {
 
         self.catalog_sync.reconnect_all();
         self.session_sync.reconnect_all();
+        self.owed_owner.scan_startup_and_wake();
 
         if tokio::runtime::Handle::try_current().is_ok() {
             for (ws_id, ns) in sync_targets {

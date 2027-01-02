@@ -295,7 +295,7 @@ pub(crate) async fn promote_first_queued_loro(
     is_roost: bool,
     slot: &Arc<Mutex<SessionSlot>>,
     expected_user_turn_id: Option<&str>,
-) -> bool {
+) -> PortResult<bool> {
     let now_ms = deps.clock.now_epoch_ms().as_u64();
     let new_turn_id = slot.lock().state.promotion_allocator.next_turn_id(now_ms);
     let promoted = dp_promote_first_queued(
@@ -308,7 +308,7 @@ pub(crate) async fn promote_first_queued_loro(
         Some(now_ms),
         expected_user_turn_id.map(str::to_owned),
     )
-    .await;
+    .await?;
     if let Some(promoted_id) = promoted {
         lody_telemetry::tracing::debug!(
             workspace_id = %workspace_id.0,
@@ -325,11 +325,21 @@ pub(crate) async fn promote_first_queued_loro(
         } else {
             data_plane.read_loro_session_history_entry(workspace_id, session_id, &promoted_id)
         };
-        if let Ok(Some(entry)) = entry
-            && crate::loro_cancel::is_human_history_entry(&entry)
-        {
-            slot.lock().state.inbox.paused = false;
-            crate::loro_cancel::clear_pause_inbox_and_mq(deps, workspace_id, session_id);
+        match entry {
+            Ok(Some(entry)) if crate::loro_cancel::is_human_history_entry(&entry) => {
+                slot.lock().state.inbox.paused = false;
+                crate::loro_cancel::clear_pause_inbox_and_mq(deps, workspace_id, session_id);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %workspace_id.0,
+                    session_id = session_id,
+                    promoted_id = %promoted_id,
+                    error = %err,
+                    "failed reading promoted history entry for inbox unpause check"
+                );
+            }
         }
         if is_roost && let Some(cb) = roost_mutated.read().clone() {
             cb(workspace_id, session_id);
@@ -345,9 +355,9 @@ pub(crate) async fn promote_first_queued_loro(
             );
             sink.notify_room_updated(&workspace_id.0, DataPlaneRoom::Meta);
         }
-        return true;
+        return Ok(true);
     }
-    false
+    Ok(false)
 }
 
 pub(crate) fn evict_slot_if_same(

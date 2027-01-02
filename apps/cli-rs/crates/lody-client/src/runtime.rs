@@ -14,11 +14,13 @@ use crate::e2ee_runtime::LoroE2eeRuntimeEngine;
 use crate::error::map_client_err;
 use crate::event_bus::ClientEventBus;
 use crate::host_bridge::ClientHostBridge;
+use crate::owed_dispatch_owner::{OwedBackoffConfig, OwedDispatchOwner, OwedRuntimeHandles};
 use crate::port::{
     CatalogEvent, ClientCommand, ClientEvent, ClientEventKind, ClientReply, ClientStartConfig,
     ClientStatus, ConnectivityMode, E2eeState, LodyClientPort, WorkspaceRolePolicy,
 };
 use crate::rooms::workspace_remote_config;
+use crate::runtime_eviction::WorkspaceEvictionHandles;
 use crate::session_sync::{SessionSyncHub, WorkspaceSessionCoordinator};
 use async_trait::async_trait;
 use lody_core::{LodyControlBackend, ServerProfile, StreamsSyncUrl};
@@ -27,14 +29,14 @@ use lody_mobile_projection::{
     RuntimeHelloParams, RuntimeHelloResult, RuntimePingResult, supported_methods,
 };
 use lody_ports::{
-    ClockPort, DataPlaneRoom, E2eeAction, PortError, PortErrorKind, PortResult, WorkspaceId,
-    WorkspaceSecurityMode, is_local_workspace_id,
+    ClockPort, DataPlaneRoom, E2eeAction, PortError, PortErrorKind, PortResult, UserId,
+    WorkspaceId, WorkspaceSecurityMode, is_local_workspace_id,
 };
 use loro_repo_client::loro_repo_types::EncryptionPolicy;
 use loro_repo_client::{Namespace, RepoClient};
 use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use tokio::sync::broadcast;
 
@@ -117,8 +119,6 @@ impl RuntimePhase {
     }
 }
 
-const DROP_NAMESPACE_MAX_ATTEMPTS: usize = 8;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorkspaceEvictionReason {
     Detached,
@@ -132,110 +132,6 @@ pub(crate) struct CachedPlaintextRpcToken {
     pub(crate) gateway_base_url: String,
     pub(crate) bucket_id: String,
     pub(crate) expires_at_ms: u64,
-}
-
-/// Shared handles for idempotent, reentrancy-safe workspace eviction (`REQ-SYNC-07`).
-#[derive(Clone)]
-struct WorkspaceEvictionHandles {
-    repo_client: Arc<RepoClient>,
-    doc_bridge: Arc<LodyExternalDocBridge>,
-    catalog_sync: Arc<CatalogSyncHub>,
-    session_sync: Arc<SessionSyncHub>,
-    state: Arc<Mutex<RuntimePhase>>,
-    plain_reads: Arc<Mutex<Option<Arc<crate::streams_remote_rpc::plain_reads::PlainReads>>>>,
-    plaintext_rpc_tokens: Arc<Mutex<BTreeMap<WorkspaceId, CachedPlaintextRpcToken>>>,
-    plaintext_rpc_token_gen: Arc<AtomicU64>,
-    role_policies: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceRolePolicy>>>,
-    control_backend: Arc<RwLock<Arc<dyn LodyControlBackend>>>,
-}
-
-impl WorkspaceEvictionHandles {
-    fn stop_search_worker(&self, workspace_id: &WorkspaceId) {
-        let base_dir = match &*self.state.lock() {
-            RuntimePhase::Running { start_config, .. } => Some(start_config.base_data_dir.clone()),
-            _ => None,
-        };
-        if let Some(dir) = base_dir {
-            crate::desktop_workspace::stop_roost_search_worker(
-                &dir.join("native-repo").join("v1"),
-                &workspace_id.0,
-            );
-        }
-    }
-
-    /// Executes the 7-step fail-closed eviction sequence without nested locks or reentering
-    /// `e2ee_engine` from synchronous E2EE event sinks (`REQ-SYNC-07`).
-    fn evict_workspace(
-        &self,
-        workspace_id: &WorkspaceId,
-        reason: WorkspaceEvictionReason,
-        e2ee_engine_for_detach: Option<&Arc<dyn ClientE2eeEngine>>,
-    ) {
-        if reason == WorkspaceEvictionReason::Revoked {
-            self.session_sync.halt_workspace_for_e2ee(
-                workspace_id,
-                "e2ee_device_revoked",
-                lody_mobile_projection::RoostHistorySyncState {
-                    source: "streams".to_string(),
-                    phase: "refused".to_string(),
-                    http_status: Some(403),
-                    write_blocked: Some(true),
-                },
-                true,
-            );
-        }
-        self.session_sync.detach_workspace(workspace_id);
-        self.catalog_sync.detach_workspace(workspace_id);
-        self.doc_bridge.close_workspace(workspace_id);
-        if let Some(engine) = e2ee_engine_for_detach {
-            engine.set_content_remote_ready(workspace_id, false);
-        }
-
-        let mut invalidate_plain_reads = false;
-        let base_dir = {
-            let mut guard = self.state.lock();
-            if let RuntimePhase::Running {
-                start_config,
-                active_workspace,
-                workspaces,
-                ..
-            } = &mut *guard
-            {
-                let _removed = workspaces.remove(workspace_id);
-                if active_workspace.as_ref() == Some(workspace_id) {
-                    *active_workspace = None;
-                    invalidate_plain_reads = true;
-                }
-                Some(start_config.base_data_dir.clone())
-            } else {
-                None
-            }
-        };
-        if invalidate_plain_reads {
-            let reads = self.plain_reads.lock().clone();
-            if let Some(reads) = reads {
-                reads.invalidate();
-            }
-        }
-        let _removed_policy = self.role_policies.write().remove(workspace_id);
-        {
-            let mut map = self.plaintext_rpc_tokens.lock();
-            self.plaintext_rpc_token_gen.fetch_add(1, Ordering::AcqRel);
-            map.remove(workspace_id);
-        }
-        let backend = Arc::clone(&self.control_backend.read());
-        backend.release_streams_grant(&format!("ws:{}", workspace_id.0));
-        backend.release_streams_grant(&format!("e2ee:{}", workspace_id.0));
-        backend.release_streams_grant(&format!("rpc:{}", workspace_id.0));
-
-        crate::desktop_workspace::evict_workspace_search_and_drop_ns(
-            base_dir.as_deref(),
-            Arc::clone(&self.repo_client),
-            workspace_id.0.clone(),
-            reason == WorkspaceEvictionReason::Revoked,
-            DROP_NAMESPACE_MAX_ATTEMPTS,
-        );
-    }
 }
 
 /// Shared L2 client runtime implementing [`LodyClientPort`] over [`loro_repo_client::RepoClient`].
@@ -260,6 +156,8 @@ pub struct LodyClientRuntime {
     doc_bridge: Arc<LodyExternalDocBridge>,
     pub(crate) catalog_sync: Arc<CatalogSyncHub>,
     pub(crate) session_sync: Arc<SessionSyncHub>,
+    pub(crate) owed_owner: Arc<OwedDispatchOwner>,
+    last_account_id: Arc<Mutex<Option<UserId>>>,
     role_policies: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceRolePolicy>>>,
     default_role_policy: Arc<RwLock<WorkspaceRolePolicy>>,
     pub(crate) state: Arc<Mutex<RuntimePhase>>,
@@ -326,11 +224,28 @@ impl LodyClientRuntime {
         let plaintext_rpc_token_gen = Arc::new(AtomicU64::new(0));
         let state = Arc::new(Mutex::new(RuntimePhase::Stopped));
         let control_backend = Arc::new(RwLock::new(control_backend));
+        let local_edits = broadcast::channel(LOCAL_EDITS_CAPACITY).0;
+        let owed_owner = OwedDispatchOwner::new(OwedRuntimeHandles {
+            repo_client: Arc::clone(&repo_client),
+            e2ee_engine: Arc::clone(&e2ee_engine),
+            clock: Arc::clone(&clock),
+            catalog_sync: Arc::clone(&catalog_sync),
+            session_sync: Arc::clone(&session_sync),
+            role_policies: Arc::clone(&role_policies),
+            default_role_policy: Arc::clone(&default_role_policy),
+            control_backend: Arc::clone(&control_backend),
+            local_edits: local_edits.clone(),
+            running: Arc::new(AtomicBool::new(false)),
+            read_only_offline: Arc::new(AtomicBool::new(false)),
+            attached_namespaces: Arc::new(RwLock::new(BTreeMap::new())),
+        });
+        let last_account_id: Arc<Mutex<Option<UserId>>> = Arc::new(Mutex::new(None));
         let eviction = WorkspaceEvictionHandles {
             repo_client: Arc::clone(&repo_client),
             doc_bridge: Arc::clone(&doc_bridge),
             catalog_sync: Arc::clone(&catalog_sync),
             session_sync: Arc::clone(&session_sync),
+            owed_owner: Arc::clone(&owed_owner),
             state: Arc::clone(&state),
             plain_reads: Arc::clone(&plain_reads),
             plaintext_rpc_tokens: Arc::clone(&plaintext_rpc_tokens),
@@ -343,9 +258,13 @@ impl LodyClientRuntime {
         let eviction_v1 = eviction.clone();
         let e2ee_engine_v1 = Arc::clone(&e2ee_engine);
         let session_sync_pre_logout = Arc::clone(&session_sync);
+        let owed_owner_pre_logout = Arc::clone(&owed_owner);
+        let last_account_pre_logout = Arc::clone(&last_account_id);
         let plaintext_tokens_pre_logout = Arc::clone(&plaintext_rpc_tokens);
         let plaintext_token_gen_pre_logout = Arc::clone(&plaintext_rpc_token_gen);
         e2ee_engine.attach_pre_logout_hook(Arc::new(move || {
+            owed_owner_pre_logout.purge_all_sync();
+            *last_account_pre_logout.lock() = None;
             session_sync_pre_logout.halt_all_for_logout();
             let mut map = plaintext_tokens_pre_logout.lock();
             plaintext_token_gen_pre_logout.fetch_add(1, Ordering::AcqRel);
@@ -419,11 +338,13 @@ impl LodyClientRuntime {
             doc_bridge,
             catalog_sync,
             session_sync,
+            owed_owner,
+            last_account_id,
             role_policies,
             default_role_policy,
             state,
             provider_auth_flows: Arc::default(),
-            local_edits: broadcast::channel(LOCAL_EDITS_CAPACITY).0,
+            local_edits,
             connecting: Mutex::new(HashMap::new()),
             cached_engine_info: tokio::sync::OnceCell::new(),
         };
@@ -510,6 +431,7 @@ impl LodyClientRuntime {
             doc_bridge: Arc::clone(&self.doc_bridge),
             catalog_sync: Arc::clone(&self.catalog_sync),
             session_sync: Arc::clone(&self.session_sync),
+            owed_owner: Arc::clone(&self.owed_owner),
             state: Arc::clone(&self.state),
             plain_reads: Arc::clone(&self.plain_reads),
             plaintext_rpc_tokens: Arc::clone(&self.plaintext_rpc_tokens),
@@ -517,6 +439,22 @@ impl LodyClientRuntime {
             role_policies: Arc::clone(&self.role_policies),
             control_backend: Arc::clone(&self.control_backend),
         }
+    }
+
+    pub(crate) fn owed_owner(&self) -> &Arc<OwedDispatchOwner> {
+        &self.owed_owner
+    }
+
+    /// Configures capped exponential backoff for background owed-dispatch retries.
+    pub fn set_owed_dispatch_backoff(&self, config: OwedBackoffConfig) {
+        self.owed_owner.set_backoff(config);
+    }
+
+    /// Cancels all owed-dispatch workers and purges all index files and SQLite `disp:`/`qst:`/`crt:`
+    /// records (invoked on explicit logout or account switch).
+    pub async fn purge_owed_dispatches_all(&self) {
+        *self.last_account_id.lock() = None;
+        self.owed_owner.purge_all_async().await;
     }
 
     /// Convenience constructor backed by [`PlaintextStubE2eeEngine`] for Phase 1
@@ -1364,6 +1302,7 @@ impl LodyClientRuntime {
                 backend.release_streams_grant(&format!("rpc:{}", ws.0));
             }
         }
+        self.owed_owner.stop_all();
         self.close_plain_reads();
         self.clear_plaintext_rpc_tokens();
         self.e2ee_engine.clear_content_remotes();
@@ -1762,6 +1701,8 @@ impl LodyClientRuntime {
                 Some(Arc::clone(&cat_coord)),
                 true,
             ));
+            self.owed_owner
+                .on_workspace_connected(workspace_id, promoted_ns.clone(), true);
             return Ok((promoted_ns, Some(cat_coord)));
         }
         Ok((ns, None))
@@ -1893,6 +1834,8 @@ impl LodyClientRuntime {
             workspace_id,
             remote_configured && matches!(security_mode, WorkspaceSecurityMode::Encrypted { .. }),
         );
+        self.owed_owner
+            .on_workspace_connected(workspace_id, ns.clone(), remote_configured);
         Ok((security_mode, ns, remote_state))
     }
 
@@ -2020,6 +1963,23 @@ impl LodyClientPort for LodyClientRuntime {
         self.catalog_sync.stop_all();
         self.doc_bridge.close_all();
 
+        let curr_account = self
+            .control_backend()
+            .auth_and_access()
+            .current_user_id()
+            .await
+            .ok()
+            .flatten();
+        let prev_account = self.last_account_id.lock().clone();
+        self.owed_owner
+            .configure_start(&scoped_dir, connectivity.is_offline());
+        if prev_account.is_some() && curr_account.is_some() && prev_account != curr_account {
+            self.owed_owner.purge_all_async().await;
+            self.owed_owner
+                .configure_start(&scoped_dir, connectivity.is_offline());
+        }
+        *self.last_account_id.lock() = curr_account;
+
         let remote_id = connectivity
             .streams_sync_url()
             .map(|_| DEFAULT_REMOTE_ID.to_string());
@@ -2054,6 +2014,8 @@ impl LodyClientPort for LodyClientRuntime {
             }
         }
 
+        self.owed_owner.scan_startup_and_wake();
+
         drop(
             self.event_bus
                 .emit(ClientEventKind::Status(ClientStatus::Ready {
@@ -2080,6 +2042,7 @@ impl LodyClientPort for LodyClientRuntime {
         self.close_plain_reads();
         self.clear_plaintext_rpc_tokens();
         let was_started = prev.is_running();
+        self.owed_owner.stop_all();
         self.e2ee_engine.clear_content_remotes();
         self.session_sync.stop_all();
         self.catalog_sync.stop_all();

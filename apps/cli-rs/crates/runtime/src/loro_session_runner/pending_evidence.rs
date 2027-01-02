@@ -5,6 +5,7 @@ use super::*;
 const PENDING_EVIDENCE_RECHECK_INITIAL_DELAY: Duration = Duration::from_secs(1);
 // Cap at 30s because ledger unlock does not currently push a wake to waiting sessions.
 const PENDING_EVIDENCE_RECHECK_MAX_DELAY: Duration = Duration::from_secs(30);
+const META_SCAN_BACKOFF_SESSION_KEY: &str = "\0__meta_scan__";
 
 fn pending_evidence_backoff_delay(attempt: u32) -> Duration {
     let shift = attempt.min(5);
@@ -61,6 +62,45 @@ impl LoroSessionRunner {
         self.pending_evidence_backoff
             .lock()
             .remove(&(workspace_id.0.clone(), session_id.to_string()));
+    }
+
+    pub(super) fn clear_meta_scan_backoff(&self, workspace_id: &WorkspaceId) {
+        self.pending_evidence_backoff.lock().remove(&(
+            workspace_id.0.clone(),
+            META_SCAN_BACKOFF_SESSION_KEY.to_owned(),
+        ));
+    }
+
+    pub(super) fn schedule_delayed_meta_scan_retry(&self, workspace_id: WorkspaceId) {
+        if self.shutdown_token.is_cancelled() {
+            return;
+        }
+        let (delay, expected_seq) = self.next_pending_evidence_recheck_delay(
+            &workspace_id,
+            META_SCAN_BACKOFF_SESSION_KEY,
+            "meta_lifecycle_scan",
+        );
+        let runner = self.clone();
+        let shutdown = self.shutdown_token.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            self.spawn_tracked_task(&handle, async move {
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = tokio::time::sleep(delay) => {}
+                }
+                let still_current = runner
+                    .pending_evidence_backoff
+                    .lock()
+                    .get(&(
+                        workspace_id.0.clone(),
+                        META_SCAN_BACKOFF_SESSION_KEY.to_owned(),
+                    ))
+                    .is_some_and(|e| e.seq == expected_seq);
+                if still_current {
+                    runner.notify_room_changed(&workspace_id, &DataPlaneRoom::Meta);
+                }
+            });
+        }
     }
 
     pub(super) fn schedule_delayed_pending_evidence_recheck(

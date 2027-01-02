@@ -233,6 +233,7 @@ async fn tail_page(
     before: u64,
     limit: usize,
     encrypted: bool,
+    local_owner_hex: Option<&str>,
     read_hot: impl Future<Output = Result<NextRoostPage, RoostReadError>>,
 ) -> PortResult<NextRoostPage> {
     // Both the bounded update and the subsequent scan can encounter a
@@ -247,7 +248,7 @@ async fn tail_page(
         Err(error) if !corrupt_index(&error) => return Err(map_read_err(error)),
         _ => {}
     }
-    cold_page(roost, true, None, limit, encrypted)
+    cold_page(roost, true, None, limit, encrypted, local_owner_hex)
         .await
         .map_err(map_read_err)
 }
@@ -327,13 +328,22 @@ impl DesktopWindow {
             .map_err(map_read_err)?;
         let page = match boundary.as_deref() {
             None if reverse && observed_revision.is_none() => {
-                tail_page(
+                let local_owner_hex = if open.encrypted {
+                    None
+                } else {
+                    crate::rpc::roost_write::load_roost_writer_identity(self.runtime())
+                        .await
+                        .ok()
+                        .map(|(_, hex)| hex)
+                };
+                Box::pin(tail_page(
                     &open.roost,
                     before,
                     limit,
                     open.encrypted,
+                    local_owner_hex.as_deref(),
                     hot_page(self, &open.roost, true, None, limit, before, open.encrypted),
-                )
+                ))
                 .await?
             }
             None => return Err(stale()),
@@ -509,7 +519,7 @@ mod tests {
             .namespace(&ws.0, NamespaceConfig::default());
         let roost = ns.roost(session_roost_id(&ws, &sid));
         let before = read_roost_event_cursor(&roost).await.unwrap();
-        let first = tail_page(&roost, before, 2, false, async { unreachable!() })
+        let first = tail_page(&roost, before, 2, false, None, async { unreachable!() })
             .await
             .unwrap();
         assert_eq!(first.entries[0].key, format!("{:032x}", LAST - 1));
@@ -520,7 +530,7 @@ mod tests {
                 .is_none()
         );
         let current = read_roost_event_cursor(&roost).await.unwrap();
-        let page = tail_page(&roost, current, 2, false, async {
+        let page = tail_page(&roost, current, 2, false, None, async {
             scan_turn_entries(&roost, true, 2, None).await?;
             unreachable!("the derived row is malformed")
         })
@@ -529,7 +539,7 @@ mod tests {
         // A receive halt after a successful header check must never fall
         // through to a physical read.
         assert_eq!(
-            tail_page(&roost, current, 2, false, async {
+            tail_page(&roost, current, 2, false, None, async {
                 Err(RoostReadError::ReceiveHalted)
             })
             .await

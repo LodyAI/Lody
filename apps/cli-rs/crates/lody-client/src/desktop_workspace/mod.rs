@@ -56,10 +56,12 @@ pub(crate) use search::{clear_pending_text_index_drop, persist_pending_text_inde
 pub(crate) fn evict_workspace_search_and_drop_ns(
     base_dir: Option<&std::path::Path>,
     repo_client: Arc<loro_repo_client::RepoClient>,
-    ws_name: String,
+    workspace_id: WorkspaceId,
+    owed_sessions: Vec<lody_ports::SessionId>,
     revoked: bool,
     max_attempts: usize,
 ) {
+    let ws_name = workspace_id.0.clone();
     let search_dir = base_dir.map(|b| b.join("native-repo").join("v1"));
     if let Some(ref dir) = search_dir {
         if revoked {
@@ -69,8 +71,21 @@ pub(crate) fn evict_workspace_search_and_drop_ns(
             stop_roost_search_worker(dir, &ws_name);
         }
     }
-    if revoked && let Ok(handle) = tokio::runtime::Handle::try_current() {
-        drop(handle.spawn(async move {
+    if (revoked || !owed_sessions.is_empty()) && tokio::runtime::Handle::try_current().is_ok() {
+        lody_task_scope::spawn_named("desktop_workspace.evict", async move {
+            // Clear owed `disp:`/`qst:`/`crt:` SQLite records FIRST, strictly before dropping a
+            // revoked namespace so we never race with or re-open a dropped namespace DB.
+            if !owed_sessions.is_empty() {
+                crate::owed_dispatch_owner::clear_sessions_in_sqlite(
+                    &repo_client,
+                    &workspace_id,
+                    &owed_sessions,
+                )
+                .await;
+            }
+            if !revoked {
+                return;
+            }
             if let Some(ref dir) = search_dir {
                 stop_and_drop_roost_search_workspace(dir, &ws_name).await;
             }
@@ -103,7 +118,7 @@ pub(crate) fn evict_workspace_search_and_drop_ns(
                     }
                 }
             }
-        }));
+        });
     }
 }
 pub use visibility::is_session_scoped_doc_id;
