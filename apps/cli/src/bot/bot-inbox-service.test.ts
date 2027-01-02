@@ -317,6 +317,50 @@ describe('BotInboxService', () => {
     expect(isToolAllowedForBotExposure('none', 'lody_bot_inbox')).toBe(false);
   });
 
+  it('allows card actions from Bot child sessions while rejecting ordinary sessions', async () => {
+    const now = { value: 1000 };
+    const h = await createHarness(now);
+    const created = await h.service.manage(
+      { action: 'create', kind: 'fyi', title: 'Child card' },
+      { sessionId, meta: h.meta, bot: null }
+    );
+    const childSession = 'sess-alice-child' as SessionId;
+    await h.repo.upsertDocMeta(getSessionRoomId(childSession), {
+      id: childSession,
+      machineId,
+      userId: 'alice',
+      openedByBotId: botId,
+      createdAt: '2026-12-20T00:00:00.000Z',
+      cliType: 'builtin',
+      agentType: 'sorbet',
+    } as never);
+    const childResolution = await h.service.handleAction(childSession, {
+      kind: 'dismiss',
+      cardId: created.item!.id,
+    });
+    expect(childResolution.ok).toBe(true);
+
+    const createdPlain = await h.service.manage(
+      { action: 'create', kind: 'fyi', title: 'Plain session card' },
+      { sessionId, meta: h.meta, bot: null }
+    );
+    const plainSession = 'sess-alice-plain' as SessionId;
+    await h.repo.upsertDocMeta(getSessionRoomId(plainSession), {
+      id: plainSession,
+      machineId,
+      userId: 'alice',
+      createdAt: '2026-12-20T00:00:00.000Z',
+      cliType: 'builtin',
+      agentType: 'sorbet',
+    } as never);
+    const plainResolution = await h.service.handleAction(plainSession, {
+      kind: 'dismiss',
+      cardId: createdPlain.item!.id,
+    });
+    expect(plainResolution.ok).toBe(false);
+    expect(plainResolution.error).toMatch(/access denied/);
+  });
+
   it('supports engagedAt backdating on auto cards, keeps human engagement sticky, and skips wake on notifyAgent=false', async () => {
     const now = { value: 5_000 };
     const h = await createHarness(now);

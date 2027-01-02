@@ -773,14 +773,14 @@ export class BotInboxService {
     action: BotInboxHumanActionRequest
   ): Promise<SessionBotInboxResponse> {
     const meta = await this.readSessionMeta(sessionId);
-    if (!meta || !isBotSession(meta)) {
+    const sessionBotId = meta ? (readSessionBotId(meta) ?? meta.openedByBotId?.trim()) : undefined;
+    if (!meta || !sessionBotId) {
       return response(sessionId, { ok: false, error: 'Bot inbox access denied' });
     }
     const owner = meta.userId?.trim();
     if (!owner || owner !== this.deps.userId) {
       return response(sessionId, { ok: false, error: 'Bot inbox access denied' });
     }
-    const sessionBotId = readSessionBotId(meta);
     const existing = await this.readCard(action.cardId);
     if (!existing) {
       return response(sessionId, { ok: false, error: 'Inbox card not found' });
@@ -796,7 +796,7 @@ export class BotInboxService {
         error: 'Domain inbox cards require their own settlement path',
       });
     }
-    if (sessionBotId && existing.botId !== sessionBotId) {
+    if (existing.botId !== sessionBotId) {
       return response(sessionId, { ok: false, error: 'Inbox card belongs to another Bot' });
     }
     if (action.kind === 'approve_merge') {
