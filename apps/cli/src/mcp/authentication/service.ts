@@ -32,6 +32,7 @@ import {
 type Reason = NonNullable<McpAuthenticationResult['reason']>;
 export class McpAuthenticationError extends Data.TaggedError('McpAuthenticationError')<{
   readonly reason: Reason;
+  readonly accountMismatch?: boolean;
 }> {
   override get message() {
     return `MCP authentication failed (${this.reason}).`;
@@ -535,7 +536,10 @@ export function mcpAuthenticationLayer(options: {
             )
               return yield* new McpAuthenticationError({ reason: 'unsupported' });
             if (!own && server.connection?.authentication === 'local')
-              return yield* new McpAuthenticationError({ reason: 'oauth_required' });
+              return yield* new McpAuthenticationError({
+                reason: 'oauth_required',
+                accountMismatch: true,
+              });
             if (!('type' in resolved)) {
               const record = own ? yield* locked(server, read(server)) : undefined;
               if (server.connection?.authentication === 'local' && !record)
