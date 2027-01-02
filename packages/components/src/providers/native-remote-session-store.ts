@@ -282,7 +282,12 @@ export async function createNativeRemoteSessionStore(options: {
         applyHistoryImport: unsupported('applyHistoryImport'),
       },
       snapshots: {
-        capture: unsupported('capture'),
+        capture: isCloudWorkspace
+          ? async () =>
+              Object.freeze({
+                history: await getFallbackRoostPort().readSnapshot(),
+              }) as unknown as SessionSnapshot
+          : unsupported('capture'),
         copyFrom: unsupported('copyFrom'),
       },
       ...(isCloudWorkspace
