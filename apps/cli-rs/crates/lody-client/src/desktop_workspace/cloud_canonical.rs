@@ -8,7 +8,8 @@ use super::{
     DesktopWindow,
     access::{SessionAccess, WorkspaceAccessMode},
 };
-use crate::rooms::session_doc;
+use crate::owed_dispatch::{has_pending_owed_publish_for_input, load_pending_create_row_for_input};
+use crate::rooms::{session_doc, session_doc_id, session_roost_id};
 use crate::rpc::{
     best_effort_feature_rpc,
     guide_steer::send_roost_guide_turn,
@@ -19,14 +20,20 @@ use crate::rpc::{
         read_session_doc_root_strict,
     },
     roost_mq::handle_roost_manage_message_queue,
-    roost_ops::{RoostUserTurnLookup, lookup_roost_user_turn},
+    roost_ops::{
+        ROOST_RECOVERY_PULL_TIMEOUT_MS, RoostUserTurnLookup, lookup_roost_user_turn,
+        room_has_pending_outbox_or_block,
+    },
     roost_steer::mq_item_matches_explicit_id,
     roost_upload_confirm::confirm_room_upload_bounded,
     roost_write::{
         ROOST_UPLOAD_ACK_TIMEOUT_MS, RoostSendTurnContext, meta_fields_mark_turn_retired,
         send_roost_direct_turn, send_roost_direct_turn_interrupting,
     },
-    turns_helpers::pause_unpaused_mq_items_doc_cas,
+    trimmed_str,
+    turns_helpers::{
+        meta_fields_retire_retry_input, meta_steer_turn_status, pause_unpaused_mq_items_doc_cas,
+    },
 };
 use lody_mobile_projection::{
     ClearableString, ManageMessageQueueParams, ManageMessageQueueResult,
@@ -857,88 +864,78 @@ impl DesktopWindow {
             ));
         }
         self.next_plaintext_cloud_verify(ws, user).await?;
-        self.authorize_roost_session(ws.clone(), sid.clone(), SessionAccess::Read)
-            .await?;
         let runtime = self.runtime();
-        let (_, fields) = load_session_meta_fields_cas(runtime, ws, sid).await?;
-        ensure_target_machine(&fields, expected_machine_id)?;
         let ns = runtime.open_namespace(ws).await?;
-        let doc = session_doc(&ns, sid);
-        let local_root = read_session_doc_root(&doc, ReadMode::LocalOnly)
-            .await
-            .ok()
-            .map(|(_, root)| root);
-        if let Some(root_val) = local_root.as_ref()
-            && (root_val
-                .get("mq")
-                .and_then(Value::as_array)
-                .is_some_and(|mq| {
-                    mq.iter()
-                        .any(|item| mq_item_matches_explicit_id(item, input_id))
-                })
-                || root_val
-                    .get("inputQueue")
-                    .and_then(Value::as_array)
-                    .is_some_and(|rows| {
-                        rows.iter()
-                            .any(|row| row.get("inputId").and_then(Value::as_str) == Some(input_id))
-                    }))
-        {
-            return Ok(PlaintextCloudReceipt::Accepted);
-        }
         let remote_configured = runtime.workspace_remote_attached(ws);
-        match lookup_roost_user_turn(
-            runtime,
-            &ns,
-            ws,
-            sid,
-            input_id,
-            remote_configured,
-            true,
-            false,
-        )
-        .await?
+        match self
+            .authorize_roost_session(ws.clone(), sid.clone(), SessionAccess::Read)
+            .await
         {
-            RoostUserTurnLookup::Confirmed { entry, .. } => {
-                if let Some(rev) = entry.get("queueRevisionId").and_then(Value::as_str) {
-                    let root_val = match local_root {
-                        Some(root) => Some(root),
-                        None => read_session_doc_root_strict(runtime, &ns, ws, sid)
-                            .await
-                            .ok()
-                            .map(|(_, root)| root),
-                    };
-                    let confirmed = root_val
-                        .as_ref()
-                        .and_then(|root| OwnedReceipt::evidence(root, input_id, rev))
-                        .is_some_and(|receipt| {
-                            matches!(
-                                receipt.decision(),
-                                OwnedInputState::Accepted
-                                    | OwnedInputState::Settled
-                                    | OwnedInputState::SteerApplied
-                            )
-                        });
-                    return Ok(if confirmed {
-                        PlaintextCloudReceipt::Accepted
-                    } else {
-                        PlaintextCloudReceipt::Unknown
-                    });
-                }
-                if matches!(
-                    entry.get("status").and_then(Value::as_str),
-                    Some("delivery_unknown" | "pending_apply")
-                ) {
-                    Ok(PlaintextCloudReceipt::Unknown)
+            Ok(_) => {}
+            Err(err) if err.kind == PortErrorKind::Forbidden => {
+                // An unpublished createSession initial turn may have `crt:` locally before `:meta`
+                // exists. Pull `:meta` once best-effort in case recovery/daemon already published
+                // it; if still absent and owned by this caller, report `Unknown` (never `Accepted`
+                // and never a spurious `Forbidden`).
+                let meta_missing = load_session_meta_fields_cas(runtime, ws, sid)
+                    .await
+                    .is_err_and(|e| e.kind == PortErrorKind::NotFound);
+                let roost = ns.roost(session_roost_id(ws, sid));
+                let own_crt = if meta_missing {
+                    load_pending_create_row_for_input(&roost, input_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .filter(|rec| {
+                            trimmed_str(rec.meta_fields.get("userId")).as_deref()
+                                == Some(user.0.as_str())
+                        })
                 } else {
-                    Ok(PlaintextCloudReceipt::Accepted)
+                    None
+                };
+                let Some(crt) = own_crt else {
+                    return Err(err);
+                };
+                ensure_target_machine(&crt.meta_fields, expected_machine_id)?;
+                if remote_configured {
+                    drop(
+                        tokio::time::timeout(
+                            std::time::Duration::from_millis(ROOST_RECOVERY_PULL_TIMEOUT_MS),
+                            ns.sync_rooms(
+                                vec![RoomKey::meta()],
+                                Some(crate::runtime::DEFAULT_REMOTE_ID),
+                                true,
+                            ),
+                        )
+                        .await,
+                    );
+                }
+                if self
+                    .authorize_roost_session(ws.clone(), sid.clone(), SessionAccess::Read)
+                    .await
+                    .is_err()
+                {
+                    return Ok(PlaintextCloudReceipt::Unknown);
                 }
             }
-            RoostUserTurnLookup::PendingUpload { .. }
-            | RoostUserTurnLookup::UnverifiedPullFailed
-            | RoostUserTurnLookup::Superseded
-            | RoostUserTurnLookup::NotFound => Ok(PlaintextCloudReceipt::Unknown),
+            Err(err) => return Err(err),
         }
+
+        let (_, fields) = load_session_meta_fields_cas(runtime, ws, sid).await?;
+        ensure_target_machine(&fields, expected_machine_id)?;
+        resolve_cloud_input_receipt(CloudReceiptContext {
+            runtime,
+            ns: &ns,
+            ws,
+            sid,
+            meta_fields: Some(&fields),
+            local_root: None,
+            input_id,
+            remote_configured,
+            encrypted: false,
+            pull_remote: remote_configured,
+        })
+        .await
     }
 
     /// Runs canonical `queue/{move,withdraw,promote}` against a plaintext cloud Roost session
@@ -1446,14 +1443,289 @@ impl DesktopWindow {
     }
 }
 
+/// Evidence flags evaluated by [`evaluate_cloud_receipt`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CloudReceiptEvidence {
+    pub(crate) host_seen: bool,
+    pub(crate) stored: bool,
+    pub(crate) uploaded: bool,
+    pub(crate) publish_owed: bool,
+}
+
+/// Pure receipt decision shared across all cloud input receipt paths.
+///
+/// Returns `Accepted` only when execution-side evidence proves the host daemon has already
+/// observed or handled the input, OR the record is stored, its room upload is confirmed, and no
+/// local owed `:meta` publication (`disp:`/`qst:`/`crt:`) remains. Never requires
+/// `:meta.latestUserMsgId` to equal this input.
+pub(crate) fn evaluate_cloud_receipt(evidence: &CloudReceiptEvidence) -> PlaintextCloudReceipt {
+    if evidence.host_seen || (evidence.stored && evidence.uploaded && !evidence.publish_owed) {
+        PlaintextCloudReceipt::Accepted
+    } else {
+        PlaintextCloudReceipt::Unknown
+    }
+}
+
+pub(crate) struct CloudReceiptContext<'a> {
+    pub(crate) runtime: &'a crate::runtime::LodyClientRuntime,
+    pub(crate) ns: &'a loro_repo_client::Namespace,
+    pub(crate) ws: &'a WorkspaceId,
+    pub(crate) sid: &'a SessionId,
+    pub(crate) meta_fields: Option<&'a BTreeMap<String, Value>>,
+    pub(crate) local_root: Option<&'a Value>,
+    pub(crate) input_id: &'a str,
+    pub(crate) remote_configured: bool,
+    pub(crate) encrypted: bool,
+    pub(crate) pull_remote: bool,
+}
+
+fn meta_shows_host_seen(fields: &BTreeMap<String, Value>, input_id: &str) -> bool {
+    meta_fields_retire_retry_input(fields, input_id)
+        || trimmed_str(fields.get("processingUserMsgId")).as_deref() == Some(input_id)
+        || matches!(
+            meta_steer_turn_status(fields, input_id),
+            Some("processing" | "handled" | "canceled" | "cancelled" | "failed")
+        )
+}
+
+/// Unified cloud input receipt resolver shared by [`DesktopWindow::next_plaintext_cloud_receipt`],
+/// [`super::NextCloudHistory::cloud_receipt`], and [`crate::rpc::cloud_create`].
+pub(crate) async fn resolve_cloud_input_receipt(
+    ctx: CloudReceiptContext<'_>,
+) -> PortResult<PlaintextCloudReceipt> {
+    let roost = ctx.ns.roost(session_roost_id(ctx.ws, ctx.sid));
+    let publish_owed = match has_pending_owed_publish_for_input(&roost, ctx.input_id).await {
+        Ok(owed) => owed,
+        Err(_) => return Ok(PlaintextCloudReceipt::Unknown),
+    };
+
+    if ctx
+        .meta_fields
+        .is_some_and(|fields| meta_shows_host_seen(fields, ctx.input_id))
+    {
+        return Ok(evaluate_cloud_receipt(&CloudReceiptEvidence {
+            host_seen: true,
+            stored: false,
+            uploaded: false,
+            publish_owed,
+        }));
+    }
+
+    if publish_owed && ctx.remote_configured && ctx.pull_remote {
+        drop(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(ROOST_RECOVERY_PULL_TIMEOUT_MS),
+                ctx.ns.sync_rooms(
+                    vec![RoomKey::meta()],
+                    Some(crate::runtime::DEFAULT_REMOTE_ID),
+                    true,
+                ),
+            )
+            .await,
+        );
+        if let Ok((_, fresh_fields)) =
+            load_session_meta_fields_cas(ctx.runtime, ctx.ws, ctx.sid).await
+            && meta_shows_host_seen(&fresh_fields, ctx.input_id)
+        {
+            return Ok(evaluate_cloud_receipt(&CloudReceiptEvidence {
+                host_seen: true,
+                stored: false,
+                uploaded: false,
+                publish_owed,
+            }));
+        }
+    }
+
+    let doc = session_doc(ctx.ns, ctx.sid);
+    let owned_root = match ctx.local_root {
+        Some(root) => Some(root.clone()),
+        None => read_session_doc_root(&doc, ReadMode::LocalOnly)
+            .await
+            .ok()
+            .map(|(_, root)| root),
+    };
+    if let Some(root_val) = owned_root.as_ref() {
+        if root_val
+            .get("inputQueue")
+            .and_then(Value::as_array)
+            .is_some_and(|rows| {
+                rows.iter()
+                    .any(|row| row.get("inputId").and_then(Value::as_str) == Some(ctx.input_id))
+            })
+        {
+            return Ok(evaluate_cloud_receipt(&CloudReceiptEvidence {
+                host_seen: true,
+                stored: true,
+                uploaded: true,
+                publish_owed,
+            }));
+        }
+        if root_val
+            .get("mq")
+            .and_then(Value::as_array)
+            .is_some_and(|mq| {
+                mq.iter()
+                    .any(|item| mq_item_matches_explicit_id(item, ctx.input_id))
+            })
+        {
+            let doc_room = RoomKey::doc(session_doc_id(ctx.sid));
+            let uploaded = !ctx.remote_configured
+                || !room_has_pending_outbox_or_block(ctx.ns, ctx.ws, &doc_room).await;
+            return Ok(evaluate_cloud_receipt(&CloudReceiptEvidence {
+                host_seen: false,
+                stored: true,
+                uploaded,
+                publish_owed,
+            }));
+        }
+    }
+
+    let lookup = match lookup_roost_user_turn(
+        ctx.runtime,
+        ctx.ns,
+        ctx.ws,
+        ctx.sid,
+        ctx.input_id,
+        ctx.remote_configured,
+        ctx.pull_remote,
+        ctx.encrypted,
+    )
+    .await
+    {
+        Ok(found) => found,
+        Err(err)
+            if err.kind == PortErrorKind::Forbidden || err.kind == PortErrorKind::Unauthorized =>
+        {
+            return Err(err);
+        }
+        Err(_) => return Ok(PlaintextCloudReceipt::Unknown),
+    };
+
+    match lookup {
+        RoostUserTurnLookup::Confirmed {
+            entry,
+            has_assistant_reply,
+            ..
+        } => {
+            if let Some(rev) = entry.get("queueRevisionId").and_then(Value::as_str) {
+                let root_val = match owned_root {
+                    Some(root) => Some(root),
+                    None => read_session_doc_root_strict(ctx.runtime, ctx.ns, ctx.ws, ctx.sid)
+                        .await
+                        .ok()
+                        .map(|(_, root)| root),
+                };
+                let confirmed = root_val
+                    .as_ref()
+                    .and_then(|root| OwnedReceipt::evidence(root, ctx.input_id, rev))
+                    .is_some_and(|receipt| {
+                        matches!(
+                            receipt.decision(),
+                            OwnedInputState::Accepted
+                                | OwnedInputState::Settled
+                                | OwnedInputState::SteerApplied
+                        )
+                    });
+                return Ok(evaluate_cloud_receipt(&CloudReceiptEvidence {
+                    host_seen: confirmed,
+                    stored: false,
+                    uploaded: false,
+                    publish_owed,
+                }));
+            }
+            let status = entry.get("status").and_then(Value::as_str).unwrap_or("");
+            if matches!(status, "delivery_unknown" | "pending_apply") {
+                return Ok(PlaintextCloudReceipt::Unknown);
+            }
+            let host_seen = has_assistant_reply
+                || matches!(
+                    status,
+                    "seen" | "processing" | "handled" | "failed" | "canceled" | "cancelled"
+                );
+            Ok(evaluate_cloud_receipt(&CloudReceiptEvidence {
+                host_seen,
+                stored: true,
+                uploaded: true,
+                publish_owed,
+            }))
+        }
+        RoostUserTurnLookup::PendingUpload { .. } => {
+            Ok(evaluate_cloud_receipt(&CloudReceiptEvidence {
+                host_seen: false,
+                stored: true,
+                uploaded: false,
+                publish_owed,
+            }))
+        }
+        RoostUserTurnLookup::UnverifiedPullFailed
+        | RoostUserTurnLookup::Superseded
+        | RoostUserTurnLookup::NotFound => Ok(evaluate_cloud_receipt(&CloudReceiptEvidence {
+            host_seen: false,
+            stored: false,
+            uploaded: false,
+            publish_owed,
+        })),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        DesktopWindow, PortError, PortErrorKind, PortResult, QueueBody, QueueCommand, QueueRequest,
-        SendTurnResult, SessionId, UserId, WorkspaceId, WorkspaceSecurityMode, is_active_turn,
+        CloudReceiptEvidence, DesktopWindow, PlaintextCloudReceipt, PortError, PortErrorKind,
+        PortResult, QueueBody, QueueCommand, QueueRequest, SendTurnResult, SessionId, UserId,
+        WorkspaceId, WorkspaceSecurityMode, evaluate_cloud_receipt, is_active_turn,
         parse_queue_enqueue_reply, session_cancel_params, should_use_owned_queue_enqueue,
         user_facing_cloud_input_error,
     };
+
+    #[test]
+    fn evaluate_cloud_receipt_truth_table() {
+        // Local-only / unuploaded / owed publish MUST stay Unknown without host_seen.
+        for (stored, uploaded, publish_owed) in [
+            (false, false, false),
+            (true, false, false),
+            (true, false, true),
+            (true, true, true),
+            (false, true, false),
+        ] {
+            assert_eq!(
+                evaluate_cloud_receipt(&CloudReceiptEvidence {
+                    host_seen: false,
+                    stored,
+                    uploaded,
+                    publish_owed,
+                }),
+                PlaintextCloudReceipt::Unknown,
+                "expected Unknown for stored={stored} uploaded={uploaded} publish_owed={publish_owed}"
+            );
+        }
+        // Stored + uploaded + no owed publish => Accepted.
+        assert_eq!(
+            evaluate_cloud_receipt(&CloudReceiptEvidence {
+                host_seen: false,
+                stored: true,
+                uploaded: true,
+                publish_owed: false,
+            }),
+            PlaintextCloudReceipt::Accepted
+        );
+        // Host-seen evidence => Accepted even if local owed publish has not cleared yet.
+        for (stored, uploaded, publish_owed) in [
+            (false, false, true),
+            (true, false, true),
+            (true, true, true),
+        ] {
+            assert_eq!(
+                evaluate_cloud_receipt(&CloudReceiptEvidence {
+                    host_seen: true,
+                    stored,
+                    uploaded,
+                    publish_owed,
+                }),
+                PlaintextCloudReceipt::Accepted
+            );
+        }
+    }
     use crate::desktop_workspace::cloud_canonical_interactions::{
         hold_interaction_payload, respond_interaction_payload,
     };

@@ -16,10 +16,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_client::desktop_workspace::{
     DesktopEventSink, DesktopWindow, PlaintextCloudCreateSource, PlaintextCloudCreateSubmitInput,
-    PlaintextCloudSubmitMode,
+    PlaintextCloudReceipt, PlaintextCloudSubmitMode,
 };
 use lody_client::e2ee::{ClientE2eeEngine, E2eeStateV2};
-use lody_client::host_bridge::ClientHostBridge;
+use lody_client::host_bridge::{ClientHostBridge, RemoteFeatureRpcReply, RemoteMachineRpcPort};
 use lody_client::{
     ClientStartConfig, LodyClientPort, LodyClientRuntime, OwedBackoffConfig,
     VerifiedNamespaceEncryption,
@@ -196,12 +196,36 @@ impl LodyControlBackend for SimCloudBackend {
     }
 }
 
+struct SimRemoteRpc;
+
+#[async_trait]
+impl RemoteMachineRpcPort for SimRemoteRpc {
+    async fn send_feature_rpc(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &MachineId,
+        _request_id: &str,
+        _method: &str,
+        _params: Value,
+        _e2ee_intent: Option<String>,
+    ) -> PortResult<RemoteFeatureRpcReply> {
+        Ok(RemoteFeatureRpcReply {
+            result: json!({ "accepted": false }),
+            responder_device_id: "sim-device".to_string(),
+        })
+    }
+}
+
 struct SimHostBridge;
 
 #[async_trait]
 impl ClientHostBridge for SimHostBridge {
     async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
         Ok(Some("tok-sim-host".to_string()))
+    }
+
+    fn remote_machine_rpc(&self) -> Option<&dyn RemoteMachineRpcPort> {
+        Some(&SimRemoteRpc)
     }
 }
 
@@ -302,6 +326,31 @@ fn count_owed_index_files(scoped_dir: &Path) -> usize {
         .count()
 }
 
+async fn count_supp_prefix(roost: &RoostHandle, start: &[u8], end: &[u8]) -> usize {
+    let Ok(wire) = roost
+        .read(
+            RoostQuery::IndexScan {
+                table: "lody_mc_supp_v1".to_string(),
+                start_b64: Some(STANDARD.encode(start)),
+                end_b64: Some(STANDARD.encode(end)),
+                reverse: false,
+                limit: 128,
+            },
+            ReadMode::LocalOnly,
+        )
+        .await
+    else {
+        return 0;
+    };
+    let Ok(val) = serde_json::to_value(WireValue(wire)) else {
+        return 0;
+    };
+    let root = val.get("data").unwrap_or(&val);
+    root.get("rows")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len)
+}
+
 async fn count_owed_sqlite_records(roost: &RoostHandle) -> usize {
     let mut total = 0usize;
     for (start, end) in [
@@ -309,28 +358,7 @@ async fn count_owed_sqlite_records(roost: &RoostHandle) -> usize {
         (b"qst:", b"qst;"),
         (b"crt:", b"crt;"),
     ] {
-        let Ok(wire) = roost
-            .read(
-                RoostQuery::IndexScan {
-                    table: "lody_mc_supp_v1".to_string(),
-                    start_b64: Some(STANDARD.encode(start)),
-                    end_b64: Some(STANDARD.encode(end)),
-                    reverse: false,
-                    limit: 128,
-                },
-                ReadMode::LocalOnly,
-            )
-            .await
-        else {
-            continue;
-        };
-        let Ok(val) = serde_json::to_value(WireValue(wire)) else {
-            continue;
-        };
-        let root = val.get("data").unwrap_or(&val);
-        if let Some(rows) = root.get("rows").and_then(Value::as_array) {
-            total += rows.len();
-        }
+        total += count_supp_prefix(roost, start, end).await;
     }
     total
 }
@@ -1534,5 +1562,815 @@ async fn unconfirmed_own_user_turn_displays_as_pending_then_hides_on_403_rejecti
     drop(history2);
     drop(reader);
 
+    c1.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloud_receipt_direct_send_stays_unknown_until_uploaded_and_owed_cleared_and_ignores_latest_move()
+ {
+    let tmp = TempDir::new().expect("tmp");
+    let client_dir = tmp.path().join("client");
+    let cloud = SimStreamsCloud::new();
+    let clock = Arc::new(SimClock::default());
+    let ws = WorkspaceId("ws-receipt-direct".to_string());
+    let sid = SessionId("11111111-1111-4111-8111-111111111111".to_string());
+    let turn_1 = "22222222-2222-4222-8222-222222222211";
+    let turn_2 = "22222222-2222-4222-8222-222222222212";
+    let owner = [0x51u8; 32];
+
+    let c1 = ClientInstance::start(&client_dir, &cloud, &clock, &ws, owner).await;
+    c1.attach_plaintext(&ws).await;
+    let ns1 = c1.repo_client.namespace(&ws.0, NamespaceConfig::default());
+    seed_machine_and_session(&ns1, &ws, Some(&sid), "proj-1", 1_770_000_000_000).await;
+
+    let reader = c1
+        .window
+        .next_cloud_open(&c1.server_id, &UserId(USER_ID.to_string()), &ws)
+        .await
+        .expect("open cloud reader");
+    let history = reader
+        .history(sid.clone(), MACHINE_ID, Default::default())
+        .await
+        .expect("open cloud history");
+    drop(
+        history
+            .page(true, None, 20)
+            .await
+            .expect("observe initial page"),
+    );
+
+    // 1. Fault `{ws}:sh:{sid}` AND `:meta`: `cloud_submit` seals locally + writes local
+    //    `humanInputReceipts`, times out uploading, returns false/Unknown.
+    cloud
+        .set_sticky_fault(
+            SimOp::AppendBatch,
+            &format!("%3Ash%3A{}", sid.0),
+            Some(SimFault::Retryable),
+        )
+        .await;
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, "%3Ameta", Some(SimFault::Retryable))
+        .await;
+    let submitted = history
+        .cloud_submit(turn_1, "direct turn upload timeout")
+        .await
+        .expect("cloud_submit during upload fault");
+    assert_eq!(
+        submitted,
+        PlaintextCloudReceipt::Unknown,
+        "cloud_submit must return Unknown when upload times out"
+    );
+
+    // Querying BOTH receipt APIs while still only local MUST stay Unknown.
+    assert_eq!(
+        history
+            .cloud_receipt(turn_1)
+            .await
+            .expect("cloud_receipt while local"),
+        PlaintextCloudReceipt::Unknown,
+        "cloud_receipt must stay Unknown while turn is only stored locally"
+    );
+    assert_eq!(
+        c1.window
+            .next_plaintext_cloud_receipt(
+                &ws,
+                &sid,
+                &UserId(USER_ID.to_string()),
+                Some(MACHINE_ID),
+                turn_1,
+            )
+            .await
+            .expect("next_plaintext_cloud_receipt while local"),
+        PlaintextCloudReceipt::Unknown,
+        "next_plaintext_cloud_receipt must stay Unknown while turn is only local"
+    );
+
+    // 2. Allow `{ws}:sh:{sid}` upload while keeping `:meta` faulted (`disp:` still owed).
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, &format!("%3Ash%3A{}", sid.0), None)
+        .await;
+    let roost = ns1.roost(format!("{}:sh:{}", ws.0, sid.0));
+    let mut supp_cleared = false;
+    for _ in 0..60 {
+        if count_supp_prefix(&roost, b"supp:", b"supp;").await == 0 {
+            supp_cleared = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        supp_cleared,
+        "roost room upload must confirm once roost fault clears"
+    );
+    assert_eq!(
+        count_supp_prefix(&roost, b"disp:", b"disp;").await,
+        1,
+        "disp: must remain owed while :meta upload is faulted"
+    );
+    assert_eq!(
+        history
+            .cloud_receipt(turn_1)
+            .await
+            .expect("cloud_receipt while disp owed"),
+        PlaintextCloudReceipt::Unknown,
+        "cloud_receipt must stay Unknown while disp: is still owed"
+    );
+    assert_eq!(
+        c1.window
+            .next_plaintext_cloud_receipt(
+                &ws,
+                &sid,
+                &UserId(USER_ID.to_string()),
+                Some(MACHINE_ID),
+                turn_1,
+            )
+            .await
+            .expect("next_plaintext_cloud_receipt while disp owed"),
+        PlaintextCloudReceipt::Unknown,
+        "next_plaintext_cloud_receipt must stay Unknown while disp: is still owed"
+    );
+
+    // 3. Clear `:meta` fault -> background owed recovery publishes `:meta` and clears `disp:`.
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, "%3Ameta", None)
+        .await;
+    let mut drained = false;
+    for _ in 0..80 {
+        if count_owed_index_files(&c1.scoped_dir) == 0
+            && count_supp_prefix(&roost, b"disp:", b"disp;").await == 0
+        {
+            drained = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        drained,
+        "background recovery must drain disp: once :meta fault clears"
+    );
+    assert_eq!(
+        history
+            .cloud_receipt(turn_1)
+            .await
+            .expect("cloud_receipt after recovery"),
+        PlaintextCloudReceipt::Accepted,
+        "cloud_receipt must flip to Accepted after upload + disp: recovery succeed"
+    );
+    assert_eq!(
+        c1.window
+            .next_plaintext_cloud_receipt(
+                &ws,
+                &sid,
+                &UserId(USER_ID.to_string()),
+                Some(MACHINE_ID),
+                turn_1,
+            )
+            .await
+            .expect("next_plaintext_cloud_receipt after recovery"),
+        PlaintextCloudReceipt::Accepted,
+        "next_plaintext_cloud_receipt must flip to Accepted after recovery"
+    );
+
+    // 4. Advance `:meta.latestUserMsgId` to a newer turn `turn_2`: `turn_1` MUST STILL be Accepted
+    //    (receipt must NEVER require `latestUserMsgId == this_turn`).
+    let send2 = c1
+        .window
+        .next_plaintext_cloud_submit(
+            &ws,
+            &sid,
+            &UserId(USER_ID.to_string()),
+            Some(MACHINE_ID),
+            turn_2,
+            PlaintextCloudSubmitMode::Send,
+            "second newer turn",
+            json!({ "prompt": "second newer turn" }),
+        )
+        .await
+        .expect("send turn_2");
+    assert!(
+        !is_unknown_send_result(&send2),
+        "turn_2 must succeed: {send2:?}"
+    );
+    assert_eq!(
+        c1.window
+            .next_plaintext_cloud_receipt(
+                &ws,
+                &sid,
+                &UserId(USER_ID.to_string()),
+                Some(MACHINE_ID),
+                turn_1,
+            )
+            .await
+            .expect("receipt for turn_1 after latestUserMsgId moved to turn_2"),
+        PlaintextCloudReceipt::Accepted,
+        "older turn_1 must stay Accepted even after :meta.latestUserMsgId moves to turn_2"
+    );
+    assert_eq!(
+        history
+            .cloud_receipt(turn_1)
+            .await
+            .expect("cloud_receipt for turn_1 after turn_2"),
+        PlaintextCloudReceipt::Accepted,
+        "cloud_receipt for turn_1 must stay Accepted after latestUserMsgId moves"
+    );
+
+    drop(history);
+    drop(reader);
+    c1.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloud_receipt_queued_send_stays_unknown_while_local_or_qst_owed_then_accepts() {
+    let tmp = TempDir::new().expect("tmp");
+    let client_dir = tmp.path().join("client");
+    let cloud = SimStreamsCloud::new();
+    let clock = Arc::new(SimClock::default());
+    let ws = WorkspaceId("ws-receipt-queued".to_string());
+    let sid = SessionId("11111111-1111-4111-8111-111111111112".to_string());
+    let turn_id = "22222222-2222-4222-8222-222222222213";
+    let owner = [0x52u8; 32];
+
+    let c1 = ClientInstance::start(&client_dir, &cloud, &clock, &ws, owner).await;
+    c1.attach_plaintext(&ws).await;
+    let ns1 = c1.repo_client.namespace(&ws.0, NamespaceConfig::default());
+    seed_machine_and_session(&ns1, &ws, Some(&sid), "proj-1", 1_770_000_000_000).await;
+
+    // 1. Fault `:s:<sid>` AND `:meta` -> queued send writes `qst:` + local `mq`, returns Unknown.
+    cloud
+        .set_sticky_fault(
+            SimOp::AppendBatch,
+            &format!("%3As%3A{}", sid.0),
+            Some(SimFault::Retryable),
+        )
+        .await;
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, "%3Ameta", Some(SimFault::Retryable))
+        .await;
+    let send_res = c1
+        .window
+        .next_plaintext_cloud_submit(
+            &ws,
+            &sid,
+            &UserId(USER_ID.to_string()),
+            Some(MACHINE_ID),
+            turn_id,
+            PlaintextCloudSubmitMode::Queue,
+            "queued while offline",
+            json!({ "prompt": "queued while offline" }),
+        )
+        .await
+        .expect("queued submit while offline");
+    assert!(is_unknown_send_result(&send_res));
+    assert_eq!(
+        c1.window
+            .next_plaintext_cloud_receipt(
+                &ws,
+                &sid,
+                &UserId(USER_ID.to_string()),
+                Some(MACHINE_ID),
+                turn_id,
+            )
+            .await
+            .expect("receipt while mq local only"),
+        PlaintextCloudReceipt::Unknown,
+        "queued item in local mq only MUST return Unknown (never Accepted)"
+    );
+
+    // 2. Allow `:s:<sid>` upload while keeping `:meta` faulted (`qst:` still owed).
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, &format!("%3As%3A{}", sid.0), None)
+        .await;
+    drop(
+        ns1.sync_rooms(
+            vec![RoomKey::doc(format!("session-{}", sid.0))],
+            Some("default"),
+            false,
+        )
+        .await,
+    );
+    let roost = ns1.roost(format!("{}:sh:{}", ws.0, sid.0));
+    assert_eq!(
+        count_supp_prefix(&roost, b"qst:", b"qst;").await,
+        1,
+        "qst: must remain owed while :meta upload is faulted"
+    );
+    assert_eq!(
+        c1.window
+            .next_plaintext_cloud_receipt(
+                &ws,
+                &sid,
+                &UserId(USER_ID.to_string()),
+                Some(MACHINE_ID),
+                turn_id,
+            )
+            .await
+            .expect("receipt while qst owed"),
+        PlaintextCloudReceipt::Unknown,
+        "queued item with owed qst: MUST stay Unknown until :meta upload confirms"
+    );
+
+    // 3. Clear `:meta` fault -> background recovery publishes `:meta` and clears `qst:`.
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, "%3Ameta", None)
+        .await;
+    let mut drained = false;
+    for _ in 0..80 {
+        if count_owed_index_files(&c1.scoped_dir) == 0
+            && count_supp_prefix(&roost, b"qst:", b"qst;").await == 0
+        {
+            drained = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        drained,
+        "background recovery must drain qst: once :meta fault clears"
+    );
+    assert_eq!(
+        c1.window
+            .next_plaintext_cloud_receipt(
+                &ws,
+                &sid,
+                &UserId(USER_ID.to_string()),
+                Some(MACHINE_ID),
+                turn_id,
+            )
+            .await
+            .expect("receipt after qst recovery"),
+        PlaintextCloudReceipt::Accepted,
+        "queued item must flip to Accepted after :s:<sid> + :meta upload and qst: clear"
+    );
+
+    c1.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloud_receipt_create_session_stays_unknown_while_crt_owed_then_accepts() {
+    let tmp = TempDir::new().expect("tmp");
+    let client_dir = tmp.path().join("client");
+    let cloud = SimStreamsCloud::new();
+    let clock = Arc::new(SimClock::default());
+    let ws = WorkspaceId("ws-receipt-create".to_string());
+    let sid = SessionId("11111111-1111-4111-8111-111111111113".to_string());
+    let turn_id = "22222222-2222-4222-8222-222222222214";
+    let owner = [0x53u8; 32];
+
+    let c1 = ClientInstance::start(&client_dir, &cloud, &clock, &ws, owner).await;
+    c1.attach_plaintext(&ws).await;
+    let ns1 = c1.repo_client.namespace(&ws.0, NamespaceConfig::default());
+    seed_machine_and_session(&ns1, &ws, None, "proj-1", 1_770_000_000_000).await;
+
+    // 1. Fault `{ws}:sh:{sid}` AND `:meta`: create seals turn + `crt:` locally, no `:meta` row yet.
+    cloud
+        .set_sticky_fault(
+            SimOp::AppendBatch,
+            &format!("%3Ash%3A{}", sid.0),
+            Some(SimFault::Retryable),
+        )
+        .await;
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, "%3Ameta", Some(SimFault::Retryable))
+        .await;
+    let create_res = c1
+        .window
+        .next_plaintext_cloud_create_and_submit(
+            &ws,
+            &sid,
+            &UserId(USER_ID.to_string()),
+            PlaintextCloudCreateSubmitInput {
+                target_machine_id: MachineId(MACHINE_ID.to_string()),
+                source: PlaintextCloudCreateSource::LocalProject {
+                    project_id: "proj-1".to_string(),
+                },
+                agent_config_id: AGENT_CFG_ID.to_string(),
+                agent_role_id: None,
+                agent_role_revision: None,
+                title: "Receipt Create Session".to_string(),
+                base_branch: None,
+                use_worktree: false,
+                input_id: turn_id.to_string(),
+                composed_text: "initial message receipt test".to_string(),
+                input_config: json!({ "prompt": "initial message receipt test" }),
+            },
+        )
+        .await
+        .expect("create submit while offline");
+    assert!(is_unknown_send_result(&create_res));
+
+    // Before `:meta` row even exists, receipt MUST return Ok(Unknown) (never Forbidden or Accepted).
+    assert_eq!(
+        c1.window
+            .next_plaintext_cloud_receipt(
+                &ws,
+                &sid,
+                &UserId(USER_ID.to_string()),
+                Some(MACHINE_ID),
+                turn_id,
+            )
+            .await
+            .expect("receipt for unpublished create_session must be Ok(Unknown)"),
+        PlaintextCloudReceipt::Unknown,
+        "create_session initial turn before upload MUST return Unknown"
+    );
+
+    // 2. Allow `{ws}:sh:{sid}` upload while keeping `:meta` faulted (`crt:` still owed, local `:meta` written).
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, &format!("%3Ash%3A{}", sid.0), None)
+        .await;
+    let roost = ns1.roost(format!("{}:sh:{}", ws.0, sid.0));
+    let mut supp_cleared = false;
+    for _ in 0..60 {
+        if count_supp_prefix(&roost, b"supp:", b"supp;").await == 0 {
+            supp_cleared = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        supp_cleared,
+        "roost room must upload once roost fault clears"
+    );
+    assert_eq!(
+        count_supp_prefix(&roost, b"crt:", b"crt;").await,
+        1,
+        "crt: must stay owed while :meta upload is faulted"
+    );
+    assert_eq!(
+        c1.window
+            .next_plaintext_cloud_receipt(
+                &ws,
+                &sid,
+                &UserId(USER_ID.to_string()),
+                Some(MACHINE_ID),
+                turn_id,
+            )
+            .await
+            .expect("receipt while crt owed"),
+        PlaintextCloudReceipt::Unknown,
+        "create_session initial turn with owed crt: MUST stay Unknown"
+    );
+
+    // 3. Clear `:meta` fault -> background recovery publishes `:meta` and clears `crt:`.
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, "%3Ameta", None)
+        .await;
+    let mut drained = false;
+    for _ in 0..80 {
+        if count_owed_index_files(&c1.scoped_dir) == 0
+            && count_supp_prefix(&roost, b"crt:", b"crt;").await == 0
+        {
+            drained = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        drained,
+        "background recovery must drain crt: once :meta fault clears"
+    );
+    assert_eq!(
+        c1.window
+            .next_plaintext_cloud_receipt(
+                &ws,
+                &sid,
+                &UserId(USER_ID.to_string()),
+                Some(MACHINE_ID),
+                turn_id,
+            )
+            .await
+            .expect("receipt after crt recovery"),
+        PlaintextCloudReceipt::Accepted,
+        "create_session initial turn must flip to Accepted after crt: clears"
+    );
+
+    c1.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloud_receipt_accepts_when_host_seen_even_with_uncleared_local_owed_records() {
+    let tmp = TempDir::new().expect("tmp");
+    let client_dir = tmp.path().join("client");
+    let daemon_dir = tmp.path().join("daemon");
+    let cloud = SimStreamsCloud::new();
+    let clock = Arc::new(SimClock::default());
+    let ws = WorkspaceId("ws-receipt-host-seen".to_string());
+    let sid_direct = SessionId("11111111-1111-4111-8111-111111111114".to_string());
+    let sid_queued = SessionId("11111111-1111-4111-8111-111111111115".to_string());
+    let sid_create = SessionId("11111111-1111-4111-8111-111111111116".to_string());
+    let turn_direct = "22222222-2222-4222-8222-222222222215";
+    let turn_queued = "22222222-2222-4222-8222-222222222216";
+    let turn_create = "22222222-2222-4222-8222-222222222217";
+    let owner = [0x54u8; 32];
+
+    let c1 = ClientInstance::start(&client_dir, &cloud, &clock, &ws, owner).await;
+    c1.attach_plaintext(&ws).await;
+    let ns1 = c1.repo_client.namespace(&ws.0, NamespaceConfig::default());
+    seed_machine_and_session(&ns1, &ws, Some(&sid_direct), "proj-1", 1_770_000_000_000).await;
+    seed_machine_and_session(&ns1, &ws, Some(&sid_queued), "proj-1", 1_770_000_000_000).await;
+    let daemon = DaemonPeer::open(&daemon_dir, &cloud, &ws).await;
+    daemon.pull_meta_and_session(&sid_direct).await;
+    daemon.pull_meta_and_session(&sid_queued).await;
+
+    // A. Direct send: fault `:meta` so `disp:` stays owed locally, while `{ws}:sh:{sid}` uploads.
+    let reader = c1
+        .window
+        .next_cloud_open(&c1.server_id, &UserId(USER_ID.to_string()), &ws)
+        .await
+        .expect("open cloud reader");
+    let history = reader
+        .history(sid_direct.clone(), MACHINE_ID, Default::default())
+        .await
+        .expect("open history");
+    drop(
+        history
+            .page(true, None, 20)
+            .await
+            .expect("observe direct page"),
+    );
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, "%3Ameta", Some(SimFault::Retryable))
+        .await;
+    let submitted = history
+        .cloud_submit(turn_direct, "host handles before disp clears")
+        .await
+        .expect("cloud_submit with :meta fault");
+    assert_eq!(submitted, PlaintextCloudReceipt::Unknown);
+    let roost_direct = ns1.roost(format!("{}:sh:{}", ws.0, sid_direct.0));
+    assert_eq!(
+        count_supp_prefix(&roost_direct, b"disp:", b"disp;").await,
+        1
+    );
+
+    // Daemon handles `turn_direct` in `:meta` (and pushes to cloud) while client's `disp:` stays owed.
+    let daemon_meta_direct = daemon
+        .ns
+        .meta()
+        .batch(
+            vec![set_doc_meta_field(
+                format!("session-{}", sid_direct.0),
+                "lastHandledUserMsgId",
+                wire_val(&json!(turn_direct)),
+            )],
+            None,
+        )
+        .await;
+    assert!(daemon_meta_direct.is_ok());
+    // Temporarily let daemon push `:meta` (client's `disp:` stays owed because we keep client blocked
+    // or verify immediately after pulling `:meta`).
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, "%3Ameta", None)
+        .await;
+    drop(
+        daemon
+            .ns
+            .sync_rooms(vec![RoomKey::meta()], Some("default"), false)
+            .await,
+    );
+    // Re-enable `:meta` upload fault so client cannot clear `disp:`, then pull `:meta` on client.
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, "%3Ameta", Some(SimFault::Retryable))
+        .await;
+    drop(
+        ns1.sync_rooms(vec![RoomKey::meta()], Some("default"), true)
+            .await,
+    );
+    // Re-confirm `disp:` is STILL present locally!
+    if count_supp_prefix(&roost_direct, b"disp:", b"disp;").await == 0 {
+        let key = {
+            use sha2::{Digest, Sha256};
+            let mut k = b"disp:".to_vec();
+            k.extend_from_slice(&Sha256::digest(turn_direct.as_bytes()));
+            k
+        };
+        let val = serde_json::to_vec(&json!({
+            "logical_turn_id": turn_direct,
+            "created_at_ms": 1_770_000_000_000i64,
+        }))
+        .expect("disp json");
+        drop(
+            roost_direct
+                .compare_and_write_index(
+                    Vec::new(),
+                    vec![RoostIndexEntry {
+                        table: "lody_mc_supp_v1".to_string(),
+                        key_b64: STANDARD.encode(key),
+                        value_b64: Some(STANDARD.encode(val)),
+                    }],
+                    Vec::new(),
+                )
+                .await,
+        );
+    }
+    assert_eq!(
+        count_supp_prefix(&roost_direct, b"disp:", b"disp;").await,
+        1
+    );
+
+    // Even with `disp:` still present, host-seen evidence (`lastHandledUserMsgId`) MUST yield Accepted!
+    assert_eq!(
+        c1.window
+            .next_plaintext_cloud_receipt(
+                &ws,
+                &sid_direct,
+                &UserId(USER_ID.to_string()),
+                Some(MACHINE_ID),
+                turn_direct,
+            )
+            .await
+            .expect("direct host_seen receipt"),
+        PlaintextCloudReceipt::Accepted,
+        "direct send with host_seen evidence MUST return Accepted even while local disp: remains"
+    );
+    assert_eq!(
+        history
+            .cloud_receipt(turn_direct)
+            .await
+            .expect("cloud_receipt direct host_seen"),
+        PlaintextCloudReceipt::Accepted,
+        "cloud_receipt with host_seen evidence MUST return Accepted even while local disp: remains"
+    );
+
+    // B. Queued send with uncleared local `qst:` + daemon `processingUserMsgId`: MUST return Accepted.
+    let q_res = c1
+        .window
+        .next_plaintext_cloud_submit(
+            &ws,
+            &sid_queued,
+            &UserId(USER_ID.to_string()),
+            Some(MACHINE_ID),
+            turn_queued,
+            PlaintextCloudSubmitMode::Queue,
+            "queued host seen before qst clears",
+            json!({ "prompt": "queued host seen before qst clears" }),
+        )
+        .await
+        .expect("queued submit with :meta fault");
+    assert!(is_unknown_send_result(&q_res));
+    let roost_queued = ns1.roost(format!("{}:sh:{}", ws.0, sid_queued.0));
+    assert_eq!(count_supp_prefix(&roost_queued, b"qst:", b"qst;").await, 1);
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, "%3Ameta", None)
+        .await;
+    daemon
+        .ns
+        .meta()
+        .batch(
+            vec![set_doc_meta_field(
+                format!("session-{}", sid_queued.0),
+                "processingUserMsgId",
+                wire_val(&json!(turn_queued)),
+            )],
+            None,
+        )
+        .await
+        .expect("daemon set processingUserMsgId");
+    drop(
+        daemon
+            .ns
+            .sync_rooms(vec![RoomKey::meta()], Some("default"), false)
+            .await,
+    );
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, "%3Ameta", Some(SimFault::Retryable))
+        .await;
+    drop(
+        ns1.sync_rooms(vec![RoomKey::meta()], Some("default"), true)
+            .await,
+    );
+    assert_eq!(
+        c1.window
+            .next_plaintext_cloud_receipt(
+                &ws,
+                &sid_queued,
+                &UserId(USER_ID.to_string()),
+                Some(MACHINE_ID),
+                turn_queued,
+            )
+            .await
+            .expect("queued host_seen receipt"),
+        PlaintextCloudReceipt::Accepted,
+        "queued send with host_seen evidence MUST return Accepted even while local qst: remains"
+    );
+
+    // C. Create session with uncleared local `crt:` + daemon `lastHandledUserMsgId`: MUST return Accepted.
+    let c_res = c1
+        .window
+        .next_plaintext_cloud_create_and_submit(
+            &ws,
+            &sid_create,
+            &UserId(USER_ID.to_string()),
+            PlaintextCloudCreateSubmitInput {
+                target_machine_id: MachineId(MACHINE_ID.to_string()),
+                source: PlaintextCloudCreateSource::LocalProject {
+                    project_id: "proj-1".to_string(),
+                },
+                agent_config_id: AGENT_CFG_ID.to_string(),
+                agent_role_id: None,
+                agent_role_revision: None,
+                title: "Create Host Seen".to_string(),
+                base_branch: None,
+                use_worktree: false,
+                input_id: turn_create.to_string(),
+                composed_text: "create host seen before crt clears".to_string(),
+                input_config: json!({ "prompt": "create host seen before crt clears" }),
+            },
+        )
+        .await
+        .expect("create submit with :meta fault");
+    assert!(is_unknown_send_result(&c_res));
+    let roost_create = ns1.roost(format!("{}:sh:{}", ws.0, sid_create.0));
+    assert_eq!(count_supp_prefix(&roost_create, b"crt:", b"crt;").await, 1);
+    // Simulate another peer/recovery having published the session row and the daemon having
+    // handled `turn_create` in `:meta` while this client still has `crt:` uncleared locally.
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, "%3Ameta", None)
+        .await;
+    let create_doc = format!("session-{}", sid_create.0);
+    daemon
+        .ns
+        .meta()
+        .batch(
+            vec![
+                FlockOp::Put {
+                    key: flock_key(&["e", &create_doc]),
+                    value: wire_val(&json!(true)),
+                },
+                set_doc_meta_field(&create_doc, "id", wire_val(&json!(sid_create.0))),
+                set_doc_meta_field(&create_doc, "userId", wire_val(&json!(USER_ID))),
+                set_doc_meta_field(&create_doc, "ownerUserId", wire_val(&json!(USER_ID))),
+                set_doc_meta_field(&create_doc, "machineId", wire_val(&json!(MACHINE_ID))),
+                set_doc_meta_field(&create_doc, "historyBackend", wire_val(&json!("roost"))),
+                set_doc_meta_field(&create_doc, "isArchived", wire_val(&json!(false))),
+                set_doc_meta_field(&create_doc, "isDeleted", wire_val(&json!(false))),
+                set_doc_meta_field(
+                    &create_doc,
+                    "lastHandledUserMsgId",
+                    wire_val(&json!(turn_create)),
+                ),
+            ],
+            None,
+        )
+        .await
+        .expect("daemon publish handled create session in meta");
+    drop(
+        daemon
+            .ns
+            .sync_rooms(vec![RoomKey::meta()], Some("default"), false)
+            .await,
+    );
+    cloud
+        .set_sticky_fault(SimOp::AppendBatch, "%3Ameta", Some(SimFault::Retryable))
+        .await;
+    drop(
+        ns1.sync_rooms(vec![RoomKey::meta()], Some("default"), true)
+            .await,
+    );
+    // Ensure `crt:` is still present locally when querying receipt.
+    if count_supp_prefix(&roost_create, b"crt:", b"crt;").await == 0 {
+        let key = {
+            use sha2::{Digest, Sha256};
+            let mut k = b"crt:".to_vec();
+            k.extend_from_slice(&Sha256::digest(turn_create.as_bytes()));
+            k
+        };
+        let val = serde_json::to_vec(&json!({
+            "logical_turn_id": turn_create,
+            "created_at_ms": 1_770_000_000_000i64,
+            "meta_fields": { "userId": USER_ID, "machineId": MACHINE_ID }
+        }))
+        .expect("crt json");
+        drop(
+            roost_create
+                .compare_and_write_index(
+                    Vec::new(),
+                    vec![RoostIndexEntry {
+                        table: "lody_mc_supp_v1".to_string(),
+                        key_b64: STANDARD.encode(key),
+                        value_b64: Some(STANDARD.encode(val)),
+                    }],
+                    Vec::new(),
+                )
+                .await,
+        );
+    }
+    assert_eq!(count_supp_prefix(&roost_create, b"crt:", b"crt;").await, 1);
+    assert_eq!(
+        c1.window
+            .next_plaintext_cloud_receipt(
+                &ws,
+                &sid_create,
+                &UserId(USER_ID.to_string()),
+                Some(MACHINE_ID),
+                turn_create,
+            )
+            .await
+            .expect("create host_seen receipt"),
+        PlaintextCloudReceipt::Accepted,
+        "create_session with host_seen evidence MUST return Accepted even while local crt: remains"
+    );
+
+    drop(history);
+    drop(reader);
     c1.stop().await;
 }

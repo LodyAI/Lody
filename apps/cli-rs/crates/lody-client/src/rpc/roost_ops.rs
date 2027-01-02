@@ -262,10 +262,11 @@ pub(crate) fn build_roost_notice_state_envelope(
 /// this session's Roost stream room. Fails conservatively (`true`) on `remote_status` error
 /// or any non-zero `pending_outbox` so callers never skip upload confirmation before publishing
 /// `:meta` or reporting `Accepted`.
-pub(crate) async fn roost_stream_has_pending_outbox_or_block(
+/// Returns `true` when `room` has a pending upload, block, or degraded remote health state.
+pub(crate) async fn room_has_pending_outbox_or_block(
     ns: &Namespace,
     ws: &WorkspaceId,
-    sid: &SessionId,
+    room: &RoomKey,
 ) -> bool {
     let Ok(statuses) = ns.remote_status(Some(DEFAULT_REMOTE_ID)).await else {
         return true;
@@ -277,9 +278,8 @@ pub(crate) async fn roost_stream_has_pending_outbox_or_block(
     else {
         return false;
     };
-    let roost_room = RoomKey::new(RoomKind::RoostStream, session_roost_id(ws, sid));
-    let session_blocked = status.blocked_rooms.iter().any(|b| b.room == roost_room);
-    session_blocked
+    let room_blocked = status.blocked_rooms.iter().any(|b| b.room == *room);
+    room_blocked
         || status.pending_outbox > 0
         || status.paused
         || matches!(
@@ -289,6 +289,15 @@ pub(crate) async fn roost_stream_has_pending_outbox_or_block(
                 | RemoteHealthState::WriteDenied
                 | RemoteHealthState::Retrying
         )
+}
+
+pub(crate) async fn roost_stream_has_pending_outbox_or_block(
+    ns: &Namespace,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+) -> bool {
+    let roost_room = RoomKey::new(RoomKind::RoostStream, session_roost_id(ws, sid));
+    room_has_pending_outbox_or_block(ns, ws, &roost_room).await
 }
 
 /// Matches a permission item against a projected or raw `itemId`, handling the exact

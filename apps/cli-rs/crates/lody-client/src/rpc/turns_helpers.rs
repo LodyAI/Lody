@@ -1130,7 +1130,7 @@ pub(super) fn same_permission_outcome(a: &Value, b: &Value) -> bool {
 
 /// Reads the daemon-owned `steerTurnStatuses[input_id]` value from `:meta`
 /// (`'pending' | 'processing' | 'handled' | 'failed' | 'canceled' | 'delivery_unknown'`).
-pub(super) fn meta_steer_turn_status<'a>(
+pub(crate) fn meta_steer_turn_status<'a>(
     meta_fields: &'a BTreeMap<String, Value>,
     input_id: &str,
 ) -> Option<&'a str> {
@@ -1142,7 +1142,7 @@ pub(super) fn meta_steer_turn_status<'a>(
 }
 
 /// Returns `true` when `:meta` already marks `input_id` retired/terminal for `retryPendingInput`.
-pub(super) fn meta_fields_retire_retry_input(
+pub(crate) fn meta_fields_retire_retry_input(
     meta_fields: &BTreeMap<String, Value>,
     input_id: &str,
 ) -> bool {

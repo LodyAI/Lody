@@ -4,7 +4,7 @@
 use super::{Directory, Error, Observation, Scope, Window, reader_error, wire};
 use async_trait::async_trait;
 use lody_app_service::ticket::InputTicket;
-use lody_client::desktop_workspace::NextCloudHistory;
+use lody_client::desktop_workspace::{NextCloudHistory, PlaintextCloudReceipt};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -58,8 +58,8 @@ pub(in crate::next::cloud) trait Sender: Send + Sync {
     fn encrypted(&self) -> bool;
     fn target_id(&self) -> Result<String, Error>;
     async fn availability(&self) -> Result<(bool, Option<String>), Error>;
-    async fn submit(&self, id: &str, text: &str) -> Result<bool, Error>;
-    async fn receipt(&self, id: &str) -> Result<bool, Error>;
+    async fn submit(&self, id: &str, text: &str) -> Result<PlaintextCloudReceipt, Error>;
+    async fn receipt(&self, id: &str) -> Result<PlaintextCloudReceipt, Error>;
     async fn stop(&self, expected: &str) -> Result<bool, Error>;
 }
 
@@ -77,11 +77,11 @@ impl Sender for NextCloudHistory {
         self.cloud_input_state().await.map_err(reader_error)
     }
 
-    async fn submit(&self, id: &str, text: &str) -> Result<bool, Error> {
+    async fn submit(&self, id: &str, text: &str) -> Result<PlaintextCloudReceipt, Error> {
         self.cloud_submit(id, text).await.map_err(reader_error)
     }
 
-    async fn receipt(&self, id: &str) -> Result<bool, Error> {
+    async fn receipt(&self, id: &str) -> Result<PlaintextCloudReceipt, Error> {
         self.cloud_receipt(id).await.map_err(reader_error)
     }
 
@@ -109,10 +109,10 @@ impl Ticket {
             }
             _ => {}
         }
-        let receipt = |id: &str, result: Result<bool, Error>| {
+        let receipt = |id: &str, result: Result<PlaintextCloudReceipt, Error>| {
             let state = match result {
-                Ok(true) => "accepted",
-                Ok(false) | Err(Error::Unconfirmed) => "unknown",
+                Ok(PlaintextCloudReceipt::Accepted) => "accepted",
+                Ok(PlaintextCloudReceipt::Unknown) | Err(Error::Unconfirmed) => "unknown",
                 Err(Error::Stale) => "conflict",
                 Err(err) => return Err(err),
             };

@@ -857,7 +857,11 @@ impl open::history::send::Sender for ObservedHistory {
         Ok((active.is_none(), active))
     }
 
-    async fn submit(&self, id: &str, text: &str) -> Result<bool, Error> {
+    async fn submit(
+        &self,
+        id: &str,
+        text: &str,
+    ) -> Result<lody_client::desktop_workspace::PlaintextCloudReceipt, Error> {
         self.data
             .inputs
             .lock()
@@ -866,11 +870,18 @@ impl open::history::send::Sender for ObservedHistory {
         self.stop.cancel();
         self.data.publishing.enter().await;
         // The acceptance reply was lost after the mutation.
-        Ok(false)
+        Ok(lody_client::desktop_workspace::PlaintextCloudReceipt::Unknown)
     }
 
-    async fn receipt(&self, id: &str) -> Result<bool, Error> {
-        Ok(self.data.inputs.lock().contains_key(id))
+    async fn receipt(
+        &self,
+        id: &str,
+    ) -> Result<lody_client::desktop_workspace::PlaintextCloudReceipt, Error> {
+        Ok(if self.data.inputs.lock().contains_key(id) {
+            lody_client::desktop_workspace::PlaintextCloudReceipt::Accepted
+        } else {
+            lody_client::desktop_workspace::PlaintextCloudReceipt::Unknown
+        })
     }
 
     async fn stop(&self, expected: &str) -> Result<bool, Error> {

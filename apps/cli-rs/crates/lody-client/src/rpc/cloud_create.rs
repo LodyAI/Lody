@@ -598,8 +598,17 @@ impl Proof {
         }
         let doc = session_doc(ns, &self.session);
         let (_, root) = read_session_doc_root(&doc, ReadMode::LocalOnly).await?;
-        Ok(root["meta"]["sessionId"] == self.session.0
-            && root["humanInputReceipts"][self.input.as_str()]["userId"] == self.owner)
+        Ok(root
+            .get("meta")
+            .and_then(|m| m.get("sessionId"))
+            .and_then(Value::as_str)
+            == Some(self.session.0.as_str())
+            && root
+                .get("humanInputReceipts")
+                .and_then(|m| m.get(self.input.as_str()))
+                .and_then(|r| r.get("userId"))
+                .and_then(Value::as_str)
+                == Some(self.owner.as_str()))
     }
 
     pub(crate) async fn receipt(&self, access: &Access<'_>) -> PortResult<bool> {
@@ -607,7 +616,28 @@ impl Proof {
         let ns = access.runtime.open_namespace(access.ws).await?;
         let fields = load_session_meta_fields_cas(access.runtime, access.ws, &self.session).await;
         match fields {
-            Ok((_, fields)) if self.matches_catalog(&fields) => self.check_input(access, &ns).await,
+            Ok((_, fields)) if self.matches_catalog(&fields) => {
+                if !self.check_input(access, &ns).await? {
+                    return Ok(false);
+                }
+                let remote_configured = access.runtime.workspace_remote_attached(access.ws);
+                let verdict = crate::desktop_workspace::resolve_cloud_input_receipt(
+                    crate::desktop_workspace::CloudReceiptContext {
+                        runtime: access.runtime,
+                        ns: &ns,
+                        ws: access.ws,
+                        sid: &self.session,
+                        meta_fields: Some(&fields),
+                        local_root: None,
+                        input_id: &self.input,
+                        remote_configured,
+                        encrypted: false,
+                        pull_remote: remote_configured,
+                    },
+                )
+                .await?;
+                Ok(verdict == crate::desktop_workspace::PlaintextCloudReceipt::Accepted)
+            }
             Ok(_) => Err(stale()),
             Err(error) if error.kind == PortErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),

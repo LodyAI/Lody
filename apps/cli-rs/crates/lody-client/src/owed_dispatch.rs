@@ -278,6 +278,40 @@ pub(crate) async fn remove_pending_create_row(
     Ok(())
 }
 
+/// Returns `true` if `lody_mc_supp_v1` holds an un-cleared `disp:`, `qst:`, or `crt:` record for
+/// `logical_turn_id`. Used by the unified cloud receipt evaluator so inputs with owed `:meta`
+/// publication never prematurely report `Accepted` without host-seen evidence.
+pub(crate) async fn has_pending_owed_publish_for_input(
+    roost: &RoostHandle,
+    logical_turn_id: &str,
+) -> Result<bool, RoostReadError> {
+    let keys = [
+        index_key(MC_IDX_SUPP_TABLE, &disp_key(logical_turn_id)),
+        index_key(MC_IDX_SUPP_TABLE, &qst_key(logical_turn_id)),
+        index_key(MC_IDX_SUPP_TABLE, &crt_key(logical_turn_id)),
+    ];
+    let rows = index_read_batch(roost, &keys).await?;
+    Ok(rows.into_iter().any(|opt| opt.is_some()))
+}
+
+/// Reads the local-only `crt:<sha256(logical_turn_id)>` record if present.
+pub(crate) async fn load_pending_create_row_for_input(
+    roost: &RoostHandle,
+    logical_turn_id: &str,
+) -> Result<Option<PendingCreateRowRecord>, RoostReadError> {
+    let key = index_key(MC_IDX_SUPP_TABLE, &crt_key(logical_turn_id));
+    let rows = index_read_batch(roost, &[key]).await?;
+    let Some(bytes) = rows.into_iter().next().flatten() else {
+        return Ok(None);
+    };
+    let mut rec = decode_index_json::<PendingCreateRowRecord>(&bytes, MC_IDX_SUPP_TABLE)?;
+    rec.physical_turn_id = rec
+        .physical_turn_id
+        .map(|tid| tid.to_ascii_lowercase())
+        .filter(|tid| !tid.is_empty());
+    Ok(Some(rec))
+}
+
 /// Returns `true` if `roost` still holds any `disp:`, `qst:`, `crt:`, or non-403 `supp:` record.
 pub(crate) async fn has_remaining_retryable_owed_records(
     roost: &RoostHandle,

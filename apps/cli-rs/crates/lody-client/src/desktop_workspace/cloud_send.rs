@@ -3,6 +3,9 @@
 //! enters the send path, publishes Meta, advances a queue or wakes a machine.
 
 use super::{DesktopWindow, NextCloudHistory, SessionAccess, denied, stale};
+use crate::desktop_workspace::{
+    CloudReceiptContext, PlaintextCloudReceipt, resolve_cloud_input_receipt,
+};
 use crate::host_bridge::{EncryptedTurnAction, EncryptedTurnTarget};
 use crate::rooms::{session_doc, session_roost_id};
 use crate::rpc::{
@@ -380,7 +383,7 @@ impl NextCloudHistory {
         }))
     }
 
-    pub async fn cloud_submit(&self, id: &str, text: &str) -> PortResult<bool> {
+    pub async fn cloud_submit(&self, id: &str, text: &str) -> PortResult<PlaintextCloudReceipt> {
         if !validate_uuid_like(id) || text.len() > 8192 || text.trim().is_empty() {
             return Err(PortError::new(
                 PortErrorKind::InvalidInput,
@@ -495,7 +498,7 @@ impl NextCloudHistory {
         };
         if !matches!(result, Ok(SendTurnResult::Accepted { id: ref accepted, .. }) if accepted == id)
         {
-            return Ok(false);
+            return Ok(PlaintextCloudReceipt::Unknown);
         }
         // Our own seal invalidates the read observation. Bind the response to
         // the same still-authorized owner, not to that old read generation.
@@ -506,7 +509,9 @@ impl NextCloudHistory {
             .inspect_err(report_input_failure("history"))
         {
             Ok((current, _, _)) => current,
-            Err(error) if error.kind == PortErrorKind::Conflict => return Ok(false),
+            Err(error) if error.kind == PortErrorKind::Conflict => {
+                return Ok(PlaintextCloudReceipt::Unknown);
+            }
             Err(error) => return Err(error),
         };
         if !Arc::ptr_eq(&window, &current) {
@@ -515,17 +520,21 @@ impl NextCloudHistory {
         self.prove(&window, &proof).await
     }
 
-    pub async fn cloud_receipt(&self, id: &str) -> PortResult<bool> {
+    pub async fn cloud_receipt(&self, id: &str) -> PortResult<PlaintextCloudReceipt> {
         let target = self.cloud_target_id()?;
         let window = self.authorized_input(false).await?;
         let runtime = window.runtime();
         let Some(proof) = Evidence::find(runtime, &target, id) else {
-            return Ok(false);
+            return Ok(PlaintextCloudReceipt::Unknown);
         };
         self.prove(&window, &proof).await
     }
 
-    async fn prove(&self, window: &DesktopWindow, proof: &Evidence) -> PortResult<bool> {
+    async fn prove(
+        &self,
+        window: &DesktopWindow,
+        proof: &Evidence,
+    ) -> PortResult<PlaintextCloudReceipt> {
         let runtime = window.runtime();
         let id = proof.id.as_str();
         let ws = &self.reader.workspace;
@@ -533,21 +542,22 @@ impl NextCloudHistory {
         let roost = ns.roost(session_roost_id(ws, &self.session));
         let key = roost_binding_key_b64("message", id, "primary");
         let Some(physical) = read_recorded_once_turn_id(&roost, &key).await? else {
-            return Ok(false);
+            return Ok(PlaintextCloudReceipt::Unknown);
         };
         let turns = fetch_roost_turns_batch(&roost, vec![physical.clone()], ReadMode::LocalOnly)
             .await
             .map_err(|_| unavailable())?;
         let Some(turn) = turns.get(&physical) else {
-            return Ok(false);
+            return Ok(PlaintextCloudReceipt::Unknown);
         };
         if !proof.matches(turn, &physical)? {
-            return Ok(false);
+            return Ok(PlaintextCloudReceipt::Unknown);
         }
         let (_, root) =
             read_session_doc_root(&session_doc(&ns, &self.session), ReadMode::LocalOnly).await?;
         self.reader.ready()?;
-        if self.encrypted_input() {
+        let encrypted = self.encrypted_input();
+        if encrypted {
             self.reader
                 .authorize_history(&self.session, &self.machine)
                 .await
@@ -556,7 +566,33 @@ impl NextCloudHistory {
                 return Err(stale());
             }
         }
-        Ok(root["humanInputReceipts"][id]["userId"] == self.reader.user.0)
+        let receipt_matches = root
+            .get("humanInputReceipts")
+            .and_then(|map| map.get(id))
+            .and_then(|entry| entry.get("userId"))
+            .and_then(Value::as_str)
+            == Some(self.reader.user.0.as_str());
+        if !receipt_matches {
+            return Ok(PlaintextCloudReceipt::Unknown);
+        }
+        let meta_fields = load_session_meta_fields_cas(runtime, ws, &self.session)
+            .await
+            .ok()
+            .map(|(_, fields)| fields);
+        let remote_configured = runtime.workspace_remote_attached(ws);
+        resolve_cloud_input_receipt(CloudReceiptContext {
+            runtime,
+            ns: &ns,
+            ws,
+            sid: &self.session,
+            meta_fields: meta_fields.as_ref(),
+            local_root: Some(&root),
+            input_id: id,
+            remote_configured,
+            encrypted,
+            pull_remote: remote_configured,
+        })
+        .await
     }
 }
 

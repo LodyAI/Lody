@@ -34,6 +34,7 @@ pub(crate) mod visibility;
 pub use cloud_attachment_blocks::{
     cloud_file_block, cloud_image_block, cloud_turn_input, upload_file_name,
 };
+pub(crate) use cloud_canonical::{CloudReceiptContext, resolve_cloud_input_receipt};
 pub use cloud_canonical::{
     PlaintextCloudReceipt, PlaintextCloudSubmitMode, user_facing_cloud_input_error,
 };

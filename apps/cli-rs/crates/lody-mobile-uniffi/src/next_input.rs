@@ -200,21 +200,27 @@ impl MobileNextSession {
                 Reply::State((enabled, active))
             }
             Operation::Submit { id, text } => {
-                let confirmed = Box::pin(history.cloud_submit(&id, &text))
+                let verdict = Box::pin(history.cloud_submit(&id, &text))
                     .await
                     .map_err(port)?;
-                Reply::Outcome(if confirmed {
-                    Outcome::Accepted
-                } else {
-                    Outcome::Unknown
+                Reply::Outcome(match verdict {
+                    lody_client::desktop_workspace::PlaintextCloudReceipt::Accepted => {
+                        Outcome::Accepted
+                    }
+                    lody_client::desktop_workspace::PlaintextCloudReceipt::Unknown => {
+                        Outcome::Unknown
+                    }
                 })
             }
             Operation::Receipt { id } => {
-                let confirmed = history.cloud_receipt(&id).await.map_err(port)?;
-                Reply::Outcome(if confirmed {
-                    Outcome::Accepted
-                } else {
-                    Outcome::Unknown
+                let verdict = history.cloud_receipt(&id).await.map_err(port)?;
+                Reply::Outcome(match verdict {
+                    lody_client::desktop_workspace::PlaintextCloudReceipt::Accepted => {
+                        Outcome::Accepted
+                    }
+                    lody_client::desktop_workspace::PlaintextCloudReceipt::Unknown => {
+                        Outcome::Unknown
+                    }
                 })
             }
             Operation::Stop { expected } => {
