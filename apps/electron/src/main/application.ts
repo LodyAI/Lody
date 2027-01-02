@@ -590,7 +590,7 @@ export function startApplication(
         }
         if (nextBuild) {
           console.error(
-            '[Electron] LODY_NEXT=1 refused legacy CLI fallback; AppServer did not start'
+            '[Electron] LODY_NEXT=1 refused legacy CLI fallback; AppServer will retry automatically'
           )
           return
         }

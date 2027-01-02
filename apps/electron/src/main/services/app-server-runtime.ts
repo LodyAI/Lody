@@ -356,8 +356,33 @@ export interface ActiveRuntimeState {
   unsubscribers: Array<() => void>
 }
 
+export interface StartFailure {
+  readonly reason: string
+  readonly detail?: string
+  readonly fatal: boolean
+  readonly attempts: number
+}
+
+type EstablishServerResult =
+  | {
+      readonly ok: true
+      readonly spawned: SpawnedAppServerHandle
+      readonly discovery: ReadyDiscovery
+    }
+  | { readonly ok: false; readonly cancelled: true }
+  | {
+      readonly ok: false
+      readonly cancelled: false
+      readonly reason: string
+      readonly detail?: string
+    }
+
+type StartInternalOutcome =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly failure?: StartFailure; readonly handled?: boolean }
+
 export type RuntimeState =
-  | { readonly kind: 'stopped' }
+  | { readonly kind: 'stopped'; readonly failure: StartFailure | null }
   | {
       readonly kind: 'starting'
       readonly generation: number
@@ -426,6 +451,16 @@ function isHostSlotActive(state: RuntimeState): state is ActiveRuntimeState & {
 
 function getSpawnedHandle(state: ActiveRuntimeState): SpawnedAppServerHandle | null {
   return state.ownership.kind === 'spawned' ? state.ownership.handle : null
+}
+
+function stoppedFailureEvent(state: RuntimeState): BridgeRecoveryEvent | null {
+  if (state.kind !== 'stopped' || !state.failure) return null
+  return {
+    reason: state.failure.reason,
+    fatal: state.failure.fatal,
+    crashCount: state.failure.attempts,
+    ...(state.failure.detail ? { detail: state.failure.detail } : {})
+  }
 }
 
 function isSpawnedServerExited(state: ActiveRuntimeState): boolean {
@@ -812,7 +847,7 @@ export class AppServerRuntime {
   private readonly logWarn: (message: string, detail?: unknown) => void
   private readonly logInfo: (message: string, detail?: unknown) => void
 
-  private state: RuntimeState = { kind: 'stopped' }
+  private state: RuntimeState = { kind: 'stopped', failure: null }
   private agentSubsystem: AgentSubsystemState = createStoppedAgentState()
   private accountEpoch = 1
   private workspaceEpoch = 1
@@ -829,6 +864,9 @@ export class AppServerRuntime {
   private readonly serverCrashTracker: BridgeCrashTracker
   private readonly recoveryBackoffMs: readonly number[]
   private transientRecoveryFailures = 0
+  private coldStartFailures = 0
+  private coldStartRetryTimer: ReturnType<typeof setTimeout> | null = null
+  private lastColdStartReadAutoStart: (() => boolean) | null = null
   private stableResetTimer: ReturnType<typeof setTimeout> | null = null
   private unsubscribeEarlyPortAcquire: (() => void) | null = null
   private readonly pendingPortAcquires = new Map<
@@ -1144,8 +1182,138 @@ export class AppServerRuntime {
       activeAgentTurns: active?.activeAgentTurns ?? null,
       runningServerVersion: active?.runningServerVersion ?? null,
       targetServerVersion: active?.targetServerVersion ?? null,
-      recovery: active?.recoveryRequired ?? null
+      recovery: active?.recoveryRequired ?? stoppedFailureEvent(this.state)
     }
+  }
+
+  private currentRecoveryEvent(): BridgeRecoveryEvent | null {
+    return this.activeState?.recoveryRequired ?? stoppedFailureEvent(this.state)
+  }
+
+  private clearColdStartRetryTimer(): void {
+    if (this.coldStartRetryTimer !== null) {
+      clearTimeout(this.coldStartRetryTimer)
+      this.coldStartRetryTimer = null
+    }
+  }
+
+  private makeStartFailure(reason: string, detail?: string): StartFailure {
+    this.coldStartFailures += 1
+    return {
+      reason,
+      ...(detail ? { detail } : {}),
+      fatal: false,
+      attempts: this.coldStartFailures
+    }
+  }
+
+  private scheduleColdStartRetry(failure: StartFailure): void {
+    this.clearColdStartRetryTimer()
+    const event: BridgeRecoveryEvent = {
+      reason: failure.reason,
+      fatal: failure.fatal,
+      crashCount: failure.attempts,
+      ...(failure.detail ? { detail: failure.detail } : {})
+    }
+    this.logWarn('[app-server-runtime] initial app-server start failed; scheduling retry', event)
+    this.onRecoveryStateChanged?.(event)
+    this.onRecoveryRequired?.(event)
+    const idx = Math.min(Math.max(failure.attempts - 1, 0), this.recoveryBackoffMs.length - 1)
+    const delayMs = Math.min(this.recoveryBackoffMs[idx] ?? 3000, 30_000)
+    const timer = setTimeout(() => {
+      this.coldStartRetryTimer = null
+      if (this.state.kind !== 'stopped' || !this.getCutoverSwitch().enabled) return
+      void this.start()
+        .then(async (ok) => {
+          if (!ok || !this.isHostControlActive) return
+          const readAutoStart =
+            this.lastColdStartReadAutoStart ?? this.getLocalAgentAutoStartEnabled
+          await this.initializeWorkspaceAndAgent(readAutoStart)
+        })
+        .catch((error) => {
+          this.logWarn('[app-server-runtime] cold-start retry failed', error)
+        })
+    }, delayMs)
+    timer.unref?.()
+    this.coldStartRetryTimer = timer
+  }
+
+  private async establishServer(options: {
+    readonly binaryPath: string
+    readonly dataDir: string | undefined
+    readonly gen: number
+    readonly isCancelled: () => boolean
+    readonly context: 'start' | 'upgrade' | 'respawn'
+  }): Promise<EstablishServerResult> {
+    const { binaryPath, dataDir, gen, isCancelled, context } = options
+    const spawnFailedReason =
+      context === 'respawn' ? 'app_server_respawn_failed' : 'app_server_spawn_failed'
+    const timeoutReason =
+      context === 'respawn' ? 'app_server_respawn_timeout' : 'app_server_spawn_timeout'
+
+    let spawned: SpawnedAppServerHandle
+    try {
+      spawned = await this.spawnManagedServer(binaryPath, dataDir, gen)
+    } catch (err) {
+      this.logWarn(`[app-server-runtime] failed to ${context} lody-app-server`, err)
+      return {
+        ok: false,
+        cancelled: false,
+        reason: spawnFailedReason,
+        detail: err instanceof Error ? err.message : String(err)
+      }
+    }
+    if (isCancelled()) {
+      await spawned.stop().catch(() => {})
+      return { ok: false, cancelled: true }
+    }
+    const readyDiscovery = await this.waitForSpawnedServerReady(
+      this.spawnReadyTimeoutMs,
+      spawned.pid,
+      gen,
+      spawned.exited
+    )
+    if (isCancelled()) {
+      await spawned.stop().catch(() => {})
+      return { ok: false, cancelled: true }
+    }
+    if (
+      readyDiscovery.status !== 'ready' ||
+      (spawned.pid && readyDiscovery.metadata?.pid !== spawned.pid)
+    ) {
+      this.logWarn(
+        `[app-server-runtime] ${context} lody-app-server did not become ready`,
+        readyDiscovery
+      )
+      await spawned.stop().catch(() => {})
+      return {
+        ok: false,
+        cancelled: false,
+        reason: timeoutReason,
+        detail: readyDiscovery.status
+      }
+    }
+    // Never send our credential to a different winner of the profile lock.
+    if (isNextBuildEnabled() && !spawned.hostSecret) {
+      await spawned.stop().catch(() => {})
+      return {
+        ok: false,
+        cancelled: false,
+        reason: 'app_server_credentials_unavailable'
+      }
+    }
+    if (spawned.hostSecret) {
+      if (!spawned.pid || readyDiscovery.metadata?.pid !== spawned.pid) {
+        await spawned.stop().catch(() => {})
+        return { ok: false, cancelled: false, reason: 'spawn_pid_mismatch' }
+      }
+      return {
+        ok: true,
+        spawned,
+        discovery: { ...readyDiscovery, hostSecret: spawned.hostSecret }
+      }
+    }
+    return { ok: true, spawned, discovery: readyDiscovery }
   }
 
   private setRecoveryRequired(state: ActiveRuntimeState, event: BridgeRecoveryEvent | null): void {
@@ -1354,21 +1522,34 @@ export class AppServerRuntime {
     return true
   }
 
-  private async restoreWorkspaceAndAgentAfterRecovery(
-    gen: number
+  private async restoreWorkspaceAndAgent(
+    gen: number,
+    options: {
+      readonly readAutoStart: () => boolean
+      readonly mode: 'cold' | 'recovery'
+    }
   ): Promise<{ ok: boolean; retryReason?: string }> {
     const state = this.state
     if (state.kind !== 'active' || state.generation !== gen || !isHostSlotActive(state)) {
       return { ok: false }
     }
+    state.lastReadAutoStart = options.readAutoStart
     if (this.authService?.isAccountRetiring?.()) {
       // Reconnect the UI while the browser is pending or cancelled. Only
       // successful authentication may bind a new workspace client.
       state.workspaceClientNeedsRestore = false
       return { ok: true }
     }
-    const readAutoStart = state.lastReadAutoStart ?? this.getLocalAgentAutoStartEnabled
     const owner = state.host.control
+    if (options.mode === 'cold' && options.readAutoStart()) {
+      const result = await this.setAgentSubsystemEnabled(true, undefined, options.readAutoStart)
+      if (result || !isNextBuildEnabled() || options.readAutoStart()) {
+        if (this.state.kind === 'active' && this.state.generation === gen) {
+          this.state.workspaceClientNeedsRestore = false
+        }
+        return { ok: true }
+      }
+    }
     if (owner.startDaemon) {
       const started = await this.enqueueAgentControl(async () => {
         const current = this.state
@@ -1381,37 +1562,46 @@ export class AppServerRuntime {
         ) {
           return false
         }
-        const resumed = await this.ensureResumedBeforeDaemonStart(current)
-        if (!resumed) {
-          return false
-        }
-        const accountId = this.resolveVerifiedAccountId()
-        const params: DaemonStartParams = accountId ? { accountId } : {}
-        await owner.startDaemon(params)
-        return true
+        return await this.startWorkspaceClientLocked(current, owner)
       }).catch((error) => {
         this.logWarn('[app-server-runtime] failed to restore workspace client runtime', error)
         return false
       })
       if (!started) {
-        if (this.state.kind === 'active' && this.state.generation === gen) {
+        if (
+          this.state.kind === 'active' &&
+          this.state.generation === gen &&
+          isHostSlotActive(this.state) &&
+          this.state.host.control === owner
+        ) {
           this.state.workspaceClientNeedsRestore = true
+          return { ok: false, retryReason: 'workspace_client_restore_failed' }
         }
-        return { ok: false, retryReason: 'workspace_client_restore_failed' }
+        return { ok: false }
       }
     }
     if (this.state.kind === 'active' && this.state.generation === gen) {
       this.state.workspaceClientNeedsRestore = false
     }
 
-    if (readAutoStart()) {
+    if (options.mode === 'recovery' && options.readAutoStart()) {
       try {
-        await this.setAgentSubsystemEnabled(true, undefined, readAutoStart)
+        await this.setAgentSubsystemEnabled(true, undefined, options.readAutoStart)
       } catch (error) {
         this.logWarn('[app-server-runtime] failed to restore agent after recovery', error)
       }
     }
     return { ok: true }
+  }
+
+  private async restoreWorkspaceAndAgentAfterRecovery(
+    gen: number
+  ): Promise<{ ok: boolean; retryReason?: string }> {
+    const readAutoStart =
+      this.activeState?.lastReadAutoStart ??
+      this.lastColdStartReadAutoStart ??
+      this.getLocalAgentAutoStartEnabled
+    return await this.restoreWorkspaceAndAgent(gen, { readAutoStart, mode: 'recovery' })
   }
 
   private async triggerServerRecovery(
@@ -1668,54 +1858,20 @@ export class AppServerRuntime {
       if (!binaryPath) {
         return { ok: false, retryReason: 'app_server_binary_missing' }
       }
-      let spawned: SpawnedAppServerHandle
-      try {
-        spawned = await this.spawnManagedServer(binaryPath, discovery.dataDir, gen)
-      } catch (err) {
-        this.logWarn('[app-server-runtime] failed to respawn lody-app-server', err)
-        return { ok: false, retryReason: 'app_server_respawn_failed' }
-      }
-      if (isCancelled()) {
-        await spawned.stop().catch(() => {})
-        return { ok: false }
-      }
-      const readyDiscovery = await this.waitForSpawnedServerReady(
-        this.spawnReadyTimeoutMs,
-        spawned.pid,
+      const established = await this.establishServer({
+        binaryPath,
+        dataDir: discovery.dataDir,
         gen,
-        spawned.exited
-      )
-      if (isCancelled()) {
-        await spawned.stop().catch(() => {})
-        return { ok: false }
+        isCancelled,
+        context: 'respawn'
+      })
+      if (!established.ok) {
+        return established.cancelled ? { ok: false } : { ok: false, retryReason: established.reason }
       }
-      if (
-        readyDiscovery.status !== 'ready' ||
-        (spawned.pid && readyDiscovery.metadata?.pid !== spawned.pid)
-      ) {
-        this.logWarn(
-          '[app-server-runtime] respawned lody-app-server did not become ready',
-          readyDiscovery
-        )
-        await spawned.stop().catch(() => {})
-        return { ok: false, retryReason: 'app_server_respawn_timeout' }
-      }
-      if (isNextBuildEnabled() && !spawned.hostSecret) {
-        await spawned.stop()
-        return { ok: false, retryReason: 'app_server_credentials_unavailable' }
-      }
-      if (spawned.hostSecret) {
-        if (!spawned.pid || readyDiscovery.metadata?.pid !== spawned.pid) {
-          await spawned.stop().catch(() => {})
-          return { ok: false, retryReason: 'spawn_pid_mismatch' }
-        }
-        discovery = { ...readyDiscovery, hostSecret: spawned.hostSecret }
-      } else {
-        discovery = readyDiscovery
-      }
-      state.ownership = { kind: 'spawned', handle: spawned, exited: false }
+      discovery = established.discovery
+      state.ownership = { kind: 'spawned', handle: established.spawned, exited: false }
       state.runningServerVersion =
-        state.targetServerVersion ?? readyDiscovery.metadata?.version ?? null
+        state.targetServerVersion ?? established.discovery.metadata?.version ?? null
     } else if (discovery.status === 'ready') {
       state.ownership = { kind: 'attached' }
       state.runningServerVersion = discovery.metadata?.version ?? null
@@ -1799,8 +1955,10 @@ export class AppServerRuntime {
     if (active) {
       this.clearRecoveryTimer(active)
     }
+    this.clearColdStartRetryTimer()
     this.clearStableResetTimer()
     this.transientRecoveryFailures = 0
+    this.coldStartFailures = 0
     this.serverCrashTracker.reset()
     try {
       if (active) {
@@ -1840,6 +1998,9 @@ export class AppServerRuntime {
         const current = this.activeState
         if (current) {
           this.setRecoveryRequired(current, null)
+          if (this.lastColdStartReadAutoStart && this.isHostControlActive) {
+            await this.initializeWorkspaceAndAgent(this.lastColdStartReadAutoStart)
+          }
         }
         return { ok: true }
       }
@@ -1961,6 +2122,7 @@ export class AppServerRuntime {
     if (this.state.kind === 'starting') {
       return await this.state.promise
     }
+    this.clearColdStartRetryTimer()
     const gen = ++this.startGeneration
     let resolveStart!: (ok: boolean) => void
     let rejectStart!: (error: unknown) => void
@@ -1968,12 +2130,32 @@ export class AppServerRuntime {
       resolveStart = resolve
       rejectStart = reject
     })
+    let outcome: StartInternalOutcome = { ok: false }
     this.state = { kind: 'starting', generation: gen, promise }
     this.startInternal(gen)
-      .then(resolveStart, rejectStart)
+      .then(
+        (res) => {
+          outcome = res
+          resolveStart(res.ok)
+        },
+        (error) => {
+          outcome = {
+            ok: false,
+            failure: this.makeStartFailure(
+              'app_server_start_error',
+              error instanceof Error ? error.message : String(error)
+            )
+          }
+          rejectStart(error)
+        }
+      )
       .finally(() => {
         if (this.state.kind === 'starting' && this.state.generation === gen) {
-          this.state = { kind: 'stopped' }
+          const failure = !outcome.ok ? (outcome.failure ?? null) : null
+          this.state = { kind: 'stopped', failure }
+          if (failure && !outcome.handled) {
+            this.scheduleColdStartRetry(failure)
+          }
         } else if (this.state.kind === 'active' && this.state.generation === gen) {
           this.state.startPromise = null
         }
@@ -2475,16 +2657,17 @@ export class AppServerRuntime {
     return exited
   }
 
-  private async startInternal(gen: number): Promise<boolean> {
+  private async startInternal(gen: number): Promise<StartInternalOutcome> {
     const cutover = this.getCutoverSwitch()
     if (!cutover.enabled) {
-      return false
+      return { ok: false }
     }
 
+    const isCancelled = (): boolean => this.startGeneration !== gen
     let discovery = this.discoverEndpoint()
     const binaryPath = this.resolveAppServerBinary()
     const targetVersion = binaryPath ? await this.queryBinaryVersion(binaryPath) : null
-    if (this.startGeneration !== gen) return false
+    if (isCancelled()) return { ok: false }
 
     let nextOwnership: AppServerOwnership = 'none'
     let nextSpawned: SpawnedAppServerHandle | null = null
@@ -2515,7 +2698,7 @@ export class AppServerRuntime {
         }
       } else {
         const probe = await this.probeEndpoint(discovery.ipcPath)
-        if (this.startGeneration !== gen) return false
+        if (isCancelled()) return { ok: false }
         if (probe.status === 'not_listening') {
           this.logInfo('[app-server-runtime] ignoring stale app-server metadata', {
             pid: pid ?? null,
@@ -2545,7 +2728,7 @@ export class AppServerRuntime {
           pid !== undefined
         ) {
           const reclaimed = await this.reclaimOrphanedDesktopServer(discovery, pid, gen)
-          if (this.startGeneration !== gen) return false
+          if (isCancelled()) return { ok: false }
           if (reclaimed) {
             discovery = {
               status: 'absent',
@@ -2561,44 +2744,27 @@ export class AppServerRuntime {
 
     if (discovery.status === 'absent') {
       if (!binaryPath) {
-        return false
+        return {
+          ok: false,
+          failure: this.makeStartFailure('app_server_binary_missing')
+        }
       }
-      let spawned: SpawnedAppServerHandle
-      try {
-        spawned = await this.spawnManagedServer(binaryPath, discovery.dataDir, gen)
-      } catch (err) {
-        this.logWarn('[app-server-runtime] failed to spawn lody-app-server', err)
-        return false
-      }
-      if (this.startGeneration !== gen) {
-        await spawned.stop().catch(() => {})
-        return false
-      }
-      const readyDiscovery = await this.waitForSpawnedServerReady(
-        this.spawnReadyTimeoutMs,
-        spawned.pid,
+      const established = await this.establishServer({
+        binaryPath,
+        dataDir: discovery.dataDir,
         gen,
-        spawned.exited
-      )
-      if (this.startGeneration !== gen) {
-        await spawned.stop().catch(() => {})
-        return false
+        isCancelled,
+        context: 'start'
+      })
+      if (!established.ok) {
+        return established.cancelled
+          ? { ok: false }
+          : { ok: false, failure: this.makeStartFailure(established.reason, established.detail) }
       }
-      if (
-        readyDiscovery.status !== 'ready' ||
-        (spawned.pid && readyDiscovery.metadata?.pid !== spawned.pid)
-      ) {
-        this.logWarn(
-          '[app-server-runtime] spawned lody-app-server did not become ready',
-          readyDiscovery
-        )
-        await spawned.stop().catch(() => {})
-        return false
-      }
-      discovery = readyDiscovery
-      nextSpawned = spawned
+      discovery = established.discovery
+      nextSpawned = established.spawned
       nextOwnership = 'spawned'
-      nextRunningServerVersion = targetVersion ?? discovery.metadata?.version ?? null
+      nextRunningServerVersion = targetVersion ?? established.discovery.metadata?.version ?? null
     } else if (discovery.status === 'ready') {
       nextOwnership = 'attached'
       nextRunningServerVersion = discovery.metadata?.version ?? null
@@ -2620,9 +2786,9 @@ export class AppServerRuntime {
               nextConnectionEpoch = initRes.connectionEpoch
             }
             const status = await existingHost.agentSubsystem.status()
-            if (this.startGeneration !== gen) {
+            if (isCancelled()) {
               existingHost.close('start_cancelled')
-              return false
+              return { ok: false }
             }
             const effectiveRunningVersion = status.version ?? nextRunningServerVersion
             nextRunningServerVersion = effectiveRunningVersion
@@ -2648,48 +2814,34 @@ export class AppServerRuntime {
                   this.shutdownHandoffTimeoutMs,
                   gen
                 )
-                if (this.startGeneration !== gen) return false
+                if (isCancelled()) return { ok: false }
                 if (!exited) {
                   this.logWarn(
                     '[app-server-runtime] timed out waiting for old lody-app-server exit during 2A handoff'
                   )
-                  return false
+                  return {
+                    ok: false,
+                    failure: this.makeStartFailure('upgrade_handoff_timeout')
+                  }
                 }
 
-                let spawned: SpawnedAppServerHandle
-                try {
-                  spawned = await this.spawnManagedServer(binaryPath, discovery.dataDir, gen)
-                } catch (err) {
-                  this.logWarn('[app-server-runtime] failed to spawn new lody-app-server', err)
-                  return false
-                }
-                if (this.startGeneration !== gen) {
-                  await spawned.stop().catch(() => {})
-                  return false
-                }
-                const nextDiscovery = await this.waitForSpawnedServerReady(
-                  this.spawnReadyTimeoutMs,
-                  spawned.pid,
+                const established = await this.establishServer({
+                  binaryPath,
+                  dataDir: discovery.dataDir,
                   gen,
-                  spawned.exited
-                )
-                if (this.startGeneration !== gen) {
-                  await spawned.stop().catch(() => {})
-                  return false
+                  isCancelled,
+                  context: 'upgrade'
+                })
+                if (!established.ok) {
+                  return established.cancelled
+                    ? { ok: false }
+                    : {
+                        ok: false,
+                        failure: this.makeStartFailure(established.reason, established.detail)
+                      }
                 }
-                if (
-                  nextDiscovery.status !== 'ready' ||
-                  (spawned.pid && nextDiscovery.metadata?.pid !== spawned.pid)
-                ) {
-                  this.logWarn(
-                    '[app-server-runtime] spawned replacement lody-app-server did not become ready',
-                    nextDiscovery
-                  )
-                  await spawned.stop().catch(() => {})
-                  return false
-                }
-                discovery = nextDiscovery
-                nextSpawned = spawned
+                discovery = established.discovery
+                nextSpawned = established.spawned
                 nextOwnership = 'spawned'
                 nextUpgradeState = 'upgraded'
                 nextRunningServerVersion = targetVersion
@@ -2711,27 +2863,19 @@ export class AppServerRuntime {
         status: discovery.status,
         reason: discovery.reason
       })
-      return false
+      return {
+        ok: false,
+        failure: this.makeStartFailure('app_server_endpoint_unavailable', discovery.reason)
+      }
     }
 
     if (discovery.status !== 'ready') {
       existingHost?.close('discovery_unavailable')
       await nextSpawned?.stop().catch(() => {})
-      return false
-    }
-
-    // Never send our credential to a different winner of the profile lock.
-    if (isNextBuildEnabled() && nextSpawned && !nextSpawned.hostSecret) {
-      await nextSpawned.stop()
-      return false
-    }
-    if (nextSpawned?.hostSecret) {
-      if (!nextSpawned.pid || discovery.metadata?.pid !== nextSpawned.pid) {
-        existingHost?.close('spawn_pid_mismatch')
-        await nextSpawned.stop().catch(() => {})
-        return false
+      return {
+        ok: false,
+        failure: this.makeStartFailure('app_server_endpoint_unavailable')
       }
-      discovery = { ...discovery, hostSecret: nextSpawned.hostSecret }
     }
 
     if (
@@ -2741,7 +2885,10 @@ export class AppServerRuntime {
       this.logWarn('[app-server-runtime] missing hostSecret/uiToken; bridge remains inactive')
       existingHost?.close('missing_credentials')
       await nextSpawned?.stop().catch(() => {})
-      return false
+      return {
+        ok: false,
+        failure: this.makeStartFailure('app_server_credentials_unavailable')
+      }
     }
 
     const hostControl =
@@ -2753,10 +2900,10 @@ export class AppServerRuntime {
     if (hostControl?.connect && nextServerInstanceId === null) {
       try {
         const initRes = await hostControl.connect()
-        if (this.startGeneration !== gen) {
+        if (isCancelled()) {
           hostControl.close('start_cancelled')
           await nextSpawned?.stop().catch(() => {})
-          return false
+          return { ok: false }
         }
         const negotiated = hostControl.isNextHostNegotiated === true
         nextServerInstanceId = negotiated
@@ -2768,13 +2915,18 @@ export class AppServerRuntime {
       }
     }
 
-    if (
-      this.startGeneration !== gen ||
-      (isNextBuildEnabled() && nextSpawned && hostControl?.isNextHostNegotiated !== true)
-    ) {
+    if (isCancelled()) {
       hostControl?.close('start_cancelled')
       await nextSpawned?.stop()
-      return false
+      return { ok: false }
+    }
+    if (isNextBuildEnabled() && nextSpawned && hostControl?.isNextHostNegotiated !== true) {
+      hostControl?.close('host_capability_missing')
+      await nextSpawned?.stop()
+      return {
+        ok: false,
+        failure: this.makeStartFailure('host_capability_missing')
+      }
     }
 
     const nextUpgrade: UpgradeStatus =
@@ -2794,10 +2946,12 @@ export class AppServerRuntime {
       : { kind: 'none' }
     const previousStartPromise =
       this.state.kind === 'starting' && this.state.generation === gen ? this.state.promise : null
-    const previousRecovery = this.state.kind === 'active' ? this.state.recoveryRequired : null
+    const previousRecovery = this.currentRecoveryEvent()
 
+    this.clearColdStartRetryTimer()
     this.clearStableResetTimer()
     this.transientRecoveryFailures = 0
+    this.coldStartFailures = 0
     this.serverCrashTracker.reset()
     const resolveConfig = async (): Promise<AppServerBridgeConfig> => {
       const currentState = this.activeState
@@ -2914,11 +3068,23 @@ export class AppServerRuntime {
 
     try {
       await manager.start()
-      return this.startGeneration === gen
+      if (this.startGeneration === gen) {
+        return { ok: true }
+      }
+      return { ok: false }
     } catch (error) {
       this.logWarn('[app-server-runtime] failed to start utility bridge', error)
+      const failure = this.makeStartFailure(
+        'bridge_start_failed',
+        error instanceof Error ? error.message : String(error)
+      )
       await this.shutdown('bridge_start_failed')
-      return false
+      if (this.state.kind === 'stopped' && this.startGeneration === gen + 1) {
+        this.coldStartFailures = failure.attempts
+        this.state = { kind: 'stopped', failure }
+        this.scheduleColdStartRetry(failure)
+      }
+      return { ok: false, failure, handled: true }
     }
   }
 
@@ -3250,26 +3416,29 @@ export class AppServerRuntime {
     state: ActiveRuntimeState,
     owner: HostControlLike,
     explicitAccountId?: string
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (
       !owner.startDaemon ||
       this.state !== state ||
       getHostControl(state) !== owner ||
       owner.isPreempted
     ) {
-      return
+      return false
     }
     if (isNextBuildEnabled() && !(await this.ensureResumedBeforeDaemonStart(state))) {
-      return
+      return false
     }
     if (this.state !== state || getHostControl(state) !== owner || owner.isPreempted) {
-      return
+      return false
     }
     const accountId = explicitAccountId ?? this.resolveVerifiedAccountId()
     const params: DaemonStartParams = accountId ? { accountId } : {}
     const session = { accountId: accountId ?? null }
     state.workspaceClientSession = session
-    await owner.startDaemon(params).catch((error) => {
+    try {
+      await owner.startDaemon(params)
+      return true
+    } catch (error) {
       if (
         this.state === state &&
         getHostControl(state) === owner &&
@@ -3278,7 +3447,8 @@ export class AppServerRuntime {
         state.workspaceClientSession = null
       }
       this.logWarn('[app-server-runtime] failed to start workspace client runtime', error)
-    })
+      return false
+    }
   }
 
   /**
@@ -3299,13 +3469,18 @@ export class AppServerRuntime {
    * setting, and enables the local agent when auto-start is on.
    */
   async initializeWorkspaceAndAgent(readAutoStart: () => boolean): Promise<void> {
+    this.lastColdStartReadAutoStart = readAutoStart
     if (!isHostSlotActive(this.state)) return
-    this.state.lastReadAutoStart = readAutoStart
-    if (readAutoStart()) {
-      const result = await this.setAgentSubsystemEnabled(true, undefined, readAutoStart)
-      if (result || !isNextBuildEnabled() || readAutoStart()) return
+    const gen = this.state.generation
+    const res = await this.restoreWorkspaceAndAgent(gen, { readAutoStart, mode: 'cold' })
+    if (
+      !res.ok &&
+      res.retryReason &&
+      this.state.kind === 'active' &&
+      this.state.generation === gen
+    ) {
+      this.scheduleServerRecovery(res.retryReason)
     }
-    await this.ensureWorkspaceClientStarted()
   }
 
   private captureHostGuard(state: ActiveRuntimeState, owner: HostControlLike) {
@@ -3600,8 +3775,10 @@ export class AppServerRuntime {
       this.clearRecoveryTimer(active)
     }
     this.clearEarlyPortBroker()
+    this.clearColdStartRetryTimer()
     this.clearStableResetTimer()
     this.transientRecoveryFailures = 0
+    this.coldStartFailures = 0
     this.serverCrashTracker.reset()
     const startupRelease =
       reason === 'app_quit' && previousState.kind === 'starting' && previousState.releaseSpawn
@@ -3613,7 +3790,10 @@ export class AppServerRuntime {
     this.state = { kind: 'shutting_down', generation: gen, startupRelease }
 
     try {
-      if (active && active.recoveryRequired !== null) {
+      if (
+        (active && active.recoveryRequired !== null) ||
+        stoppedFailureEvent(previousState) !== null
+      ) {
         this.onRecoveryStateChanged?.(null)
       }
 
@@ -3711,7 +3891,7 @@ export class AppServerRuntime {
     } finally {
       const finish = (confirmed: boolean) => {
         if (confirmed && this.state.kind === 'shutting_down' && this.state.generation === gen) {
-          this.state = { kind: 'stopped' }
+          this.state = { kind: 'stopped', failure: null }
         }
       }
       // A deadline cannot release an outstanding writer for reuse.

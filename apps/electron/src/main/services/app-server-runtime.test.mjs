@@ -7183,3 +7183,106 @@ void test('reclaims orphaned desktop-spawned lody-app-server after Electron SIGK
     )
   }
 })
+
+void test('item 51: cold-start failure surfaces banner and auto-retries with backoff until ready', async (t) => {
+  let spawnAttempts = 0
+  let bridgeStartAttempts = 0
+  let startDaemonCalls = 0
+  const recoveryStateChanges = []
+
+  const h = await createRuntimeHarness(t, {
+    fakeTimers: true,
+    runtimeOptions: {
+      recoveryBackoffMs: [10, 20, 40],
+      discoverEndpoint: () => ({ status: 'absent', dataDir: '/tmp/lody-cold-retry' }),
+      spawnAppServer: async () => {
+        spawnAttempts += 1
+        if (spawnAttempts === 1) {
+          throw new Error('spawn_ENOENT')
+        }
+        return {
+          hostSecret: 'secret-cold',
+          pid: 9800 + spawnAttempts,
+          exited: new Promise(() => {}),
+          stop: async () => {}
+        }
+      },
+      waitForServerReady: async (_timeout, expectedPid) => ({
+        status: 'ready',
+        source: 'metadata',
+        endpoint: `unix:///tmp/lody-cold-retry-${expectedPid}.sock`,
+        ipcPath: `/tmp/lody-cold-retry-${expectedPid}.sock`,
+        uiToken: `ui-${expectedPid}`,
+        dataDir: '/tmp/lody-cold-retry',
+        metadata: { version: '0.121.0', pid: expectedPid }
+      }),
+      onRecoveryStateChanged: (event) => {
+        recoveryStateChanges.push(event)
+      }
+    },
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {
+        bridgeStartAttempts += 1
+        if (bridgeStartAttempts === 1) {
+          throw new Error('bridge_boot_transient')
+        }
+      },
+      updateAccessFence: () => {},
+      reissueActiveWindowPorts: async () => 0,
+      shutdown: async () => {}
+    }),
+    createHostControl: (_opts, id) => ({
+      isConnected: true,
+      connect: async () => ({
+        serverInstanceId: `srv-cold-${id}`,
+        connectionEpoch: id,
+        assignedConnectionId: `c-cold-${id}`,
+        serverVersion: '0.121.0'
+      }),
+      startDaemon: async () => {
+        startDaemonCalls += 1
+        if (startDaemonCalls === 1) {
+          throw new Error('BUSY')
+        }
+        return { running: true, state: 'idle', connectionEpoch: id }
+      },
+      agentSubsystem: {
+        status: async () => ({ running: false, state: 'stopped', connectionEpoch: id }),
+        setEnabled: async () => {
+          throw new Error('local agent auto-start is off')
+        }
+      },
+      mintUiToken: async () => ({ uiToken: `tok-cold-${id}` }),
+      close: () => {}
+    })
+  })
+
+  // 1. Spawn fails -> stopped state exposes non-fatal recovery banner.
+  assert.equal(await h.rt.start(), false)
+  assert.equal(h.rt.getStatus().active, false)
+  assert.equal(h.rt.getStatus().recovery?.reason, 'app_server_spawn_failed')
+  assert.equal(h.rt.getStatus().recovery?.fatal, false)
+  assert.equal(h.rt.getStatus().recovery?.crashCount, 1)
+
+  // 2. First retry spawns ok, fails bridge start -> attempt count advances to 2 and retries again.
+  await advanceFakeTimers(t, 10)
+  assert.equal(spawnAttempts, 2)
+  assert.equal(bridgeStartAttempts, 1)
+  assert.equal(h.rt.getStatus().recovery?.reason, 'bridge_start_failed')
+  assert.equal(h.rt.getStatus().recovery?.crashCount, 2)
+
+  // 3. Second retry succeeds and clears the banner.
+  await advanceFakeTimers(t, 20)
+  assert.equal(h.rt.isActive, true)
+  assert.equal(h.rt.getStatus().recovery, null)
+  assert.equal(recoveryStateChanges.at(-1), null)
+
+  // 4. Cold-start daemon/start BUSY failure retries automatically through shared restore path.
+  await h.rt.initializeWorkspaceAndAgent(() => false)
+  assert.equal(startDaemonCalls, 1)
+  await advanceFakeTimers(t, 10)
+  assert.equal(startDaemonCalls, 2)
+  assert.equal(h.rt.getStatus().recovery, null)
+  await h.rt.shutdown('test_done')
+})
