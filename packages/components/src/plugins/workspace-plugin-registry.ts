@@ -89,7 +89,10 @@ export function createWorkspacePluginRegistry(
               (f.scope === 'project'
                 ? (entry.readProject?.(project!.machineId, project!.projectId) ??
                     entry.projectValues?.[project!.projectId])?.[key]
-                : entry.inspection?.preferences[key]) ?? ('default' in f ? f.default : undefined);
+                : entry.sourceKey === 'workspace'
+                  ? entry.clientPreferences?.[key]
+                  : (entry.clientPreferences?.[key] ?? entry.inspection?.preferences[key])) ??
+              ('default' in f ? f.default : undefined);
             return value === undefined ? [] : [[key, value]];
           })
         )

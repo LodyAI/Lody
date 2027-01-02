@@ -865,37 +865,41 @@ it('routes to the requested machine and prefers a usable compiled client over ma
   }
 });
 
-it('registers inline-attachments policy dynamically and tears down cleanly on AbortSignal', async () => {
-  const { builtinClientCatalog } = await import('../src/plugins/builtins/catalog');
+it('registers inline-attachments policy from workspace config and tears down cleanly on AbortSignal', async () => {
   const {
-    default: inlineAttachmentsPlugin,
-    readInlineAttachmentsPreferences,
-    writeInlineAttachmentsPreferences,
-  } = await import('../src/plugins/builtins/inline-attachments');
-  const { composerContributions, getComposerInlineAttachmentsPolicy } =
+    builtinClientCatalog,
+    resetBuiltinClientPluginConfigCache,
+    setBuiltinClientPluginEnabled,
+  } = await import('../src/plugins/builtins/catalog');
+  const { WorkspaceClientPlugins: FreshWorkspaceClientPlugins } =
+    await import('../src/plugins/client-host-provider');
+  const { getComposerInlineAttachmentsPolicy } =
     await import('../src/plugins/composer-contributions');
-
-  const catalog = builtinClientCatalog('w', 'm', () => () => ({}) as never);
-  expect(catalog.some((entry) => entry.pluginId === 'inline-attachments')).toBe(true);
+  const { createWorkspacePluginRegistry } =
+    await import('../src/plugins/workspace-plugin-registry');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
 
   const workspace = 'ws-inline-attachments-test';
+  const otherWorkspace = 'ws-inline-attachments-other';
+  resetBuiltinClientPluginConfigCache();
   expect(getComposerInlineAttachmentsPolicy(workspace)).toBeNull();
 
-  const life = new AbortController();
-  const previousPrefs = readInlineAttachmentsPreferences();
+  const owner = new FreshWorkspaceClientPlugins(workspace, 'inline-policy');
+  const otherOwner = new FreshWorkspaceClientPlugins(otherWorkspace, 'inline-policy-other');
+  const reads = new WorkspacePluginReads(workspace);
+  const otherReads = new WorkspacePluginReads(otherWorkspace);
   try {
-    writeInlineAttachmentsPreferences({
-      enabled: true,
-      autoInsert: 'all',
-      chipDetail: 'smart',
-      atMenuMode: 'top-flat',
-    });
-    const composer = composerContributions(workspace, 'inline-attachments', life.signal);
-    const dispose = inlineAttachmentsPlugin.register({
-      signal: life.signal,
-      composer,
-      settings: { pages: { add: () => {} } },
-    } as never);
+    setBuiltinClientPluginEnabled(workspace, 'inline-attachments', true);
+    setBuiltinClientPluginEnabled(otherWorkspace, 'inline-attachments', true);
+    const entries = builtinClientCatalog(workspace, 'm', (entry) =>
+      createWorkspacePluginRegistry(entry, reads, owner)
+    );
+    const otherEntries = builtinClientCatalog(otherWorkspace, 'm', (entry) =>
+      createWorkspacePluginRegistry(entry, otherReads, otherOwner)
+    );
+    await owner.update(entries);
+    await otherOwner.update(otherEntries);
+
     expect(getComposerInlineAttachmentsPolicy(workspace)).toEqual({
       enabled: true,
       autoInsert: 'all',
@@ -903,7 +907,11 @@ it('registers inline-attachments policy dynamically and tears down cleanly on Ab
       atMenuMode: 'top-flat',
     });
 
-    writeInlineAttachmentsPreferences({
+    const inlineEntry = owner
+      .installations()
+      .find((entry) => entry.pluginId === 'inline-attachments')!;
+    expect(inlineEntry.configureClient).toBeTypeOf('function');
+    await inlineEntry.configureClient!({
       autoInsert: 'paste-and-drop',
       chipDetail: 'full',
       atMenuMode: 'category-only',
@@ -914,29 +922,34 @@ it('registers inline-attachments policy dynamically and tears down cleanly on Ab
       chipDetail: 'full',
       atMenuMode: 'category-only',
     });
+    // Sibling workspace stays isolated on its own defaults.
+    expect(getComposerInlineAttachmentsPolicy(otherWorkspace)).toEqual({
+      enabled: true,
+      autoInsert: 'all',
+      chipDetail: 'smart',
+      atMenuMode: 'top-flat',
+    });
 
-    writeInlineAttachmentsPreferences({ enabled: false });
-    expect(getComposerInlineAttachmentsPolicy(workspace)).toBeNull();
-
-    writeInlineAttachmentsPreferences({ enabled: true });
-    expect(getComposerInlineAttachmentsPolicy(workspace)?.enabled).toBe(true);
-
-    life.abort();
-    if (typeof dispose === 'function') dispose();
+    await owner.close();
     expect(getComposerInlineAttachmentsPolicy(workspace)).toBeNull();
   } finally {
-    life.abort();
-    writeInlineAttachmentsPreferences(previousPrefs);
+    setBuiltinClientPluginEnabled(workspace, 'inline-attachments', false);
+    setBuiltinClientPluginEnabled(otherWorkspace, 'inline-attachments', false);
+    resetBuiltinClientPluginConfigCache();
+    await owner.close();
+    await otherOwner.close();
   }
 });
 
-it('toggles built-in client plugins at the host level while preserving the plugin internal switch', async () => {
+it('toggles built-in client plugins via single host switch and preserves workspace configureClient overrides across disable/enable', async () => {
   const { WorkspaceClientPlugins: FreshWorkspaceClientPlugins } =
     await import('../src/plugins/client-host-provider');
-  const { builtinClientCatalog, isBuiltinClientPluginEnabled, setBuiltinClientPluginEnabled } =
-    await import('../src/plugins/builtins/catalog');
-  const { readInlineAttachmentsPreferences, writeInlineAttachmentsPreferences } =
-    await import('../src/plugins/builtins/inline-attachments');
+  const {
+    builtinClientCatalog,
+    isBuiltinClientPluginEnabled,
+    resetBuiltinClientPluginConfigCache,
+    setBuiltinClientPluginEnabled,
+  } = await import('../src/plugins/builtins/catalog');
   const { getComposerInlineAttachmentsPolicy } =
     await import('../src/plugins/composer-contributions');
   const { createWorkspacePluginRegistry } =
@@ -944,9 +957,9 @@ it('toggles built-in client plugins at the host level while preserving the plugi
   const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
 
   const workspace = 'ws-host-toggle-test';
+  resetBuiltinClientPluginConfigCache();
   const owner = new FreshWorkspaceClientPlugins(workspace, 'host-toggle');
   const reads = new WorkspacePluginReads(workspace);
-  const previousPrefs = readInlineAttachmentsPreferences();
   try {
     // By default, official built-ins (worktrees, aqua) start enabled, while personal
     // experimental inline-attachments stays opt-in (disabled) until explicitly turned on.
@@ -955,12 +968,6 @@ it('toggles built-in client plugins at the host level while preserving the plugi
     expect(isBuiltinClientPluginEnabled(workspace, 'inline-attachments')).toBe(false);
     expect(isBuiltinClientPluginEnabled(workspace, 'pulse')).toBe(false);
 
-    writeInlineAttachmentsPreferences({
-      enabled: true,
-      autoInsert: 'all',
-      chipDetail: 'smart',
-      atMenuMode: 'top-flat',
-    });
     const entries = builtinClientCatalog(workspace, 'm', (entry) =>
       createWorkspacePluginRegistry(entry, reads, owner)
     );
@@ -972,19 +979,32 @@ it('toggles built-in client plugins at the host level while preserving the plugi
     expect(isBuiltinClientPluginEnabled(workspace, 'inline-attachments')).toBe(true);
     expect(getComposerInlineAttachmentsPolicy(workspace)?.enabled).toBe(true);
 
-    // Turning OFF the host switch unloads the plugin via AbortSignal, while keeping its internal secondary switch true.
+    const inlineEntry = owner
+      .installations()
+      .find((entry) => entry.pluginId === 'inline-attachments')!;
+    await inlineEntry.configureClient!({ autoInsert: 'manual', chipDetail: 'minimal' });
+    expect(getComposerInlineAttachmentsPolicy(workspace)).toMatchObject({
+      enabled: true,
+      autoInsert: 'manual',
+      chipDetail: 'minimal',
+    });
+
+    // Turning OFF the host switch unloads the plugin via AbortSignal while preserving workspace preferences.
     await owner.setClientPluginEnabled('inline-attachments', false);
     expect(isBuiltinClientPluginEnabled(workspace, 'inline-attachments')).toBe(false);
     expect(getComposerInlineAttachmentsPolicy(workspace)).toBeNull();
-    expect(readInlineAttachmentsPreferences().enabled).toBe(true);
 
-    // Turning ON the host switch again re-registers the plugin and restores its saved policy.
+    // Turning ON the host switch again re-registers the plugin and restores its saved workspace policy.
     await owner.setClientPluginEnabled('inline-attachments', true);
     expect(isBuiltinClientPluginEnabled(workspace, 'inline-attachments')).toBe(true);
-    expect(getComposerInlineAttachmentsPolicy(workspace)?.enabled).toBe(true);
+    expect(getComposerInlineAttachmentsPolicy(workspace)).toMatchObject({
+      enabled: true,
+      autoInsert: 'manual',
+      chipDetail: 'minimal',
+    });
   } finally {
     setBuiltinClientPluginEnabled(workspace, 'inline-attachments', false);
-    writeInlineAttachmentsPreferences(previousPrefs);
+    resetBuiltinClientPluginConfigCache();
     await owner.close();
   }
 });
@@ -1176,4 +1196,316 @@ it('isolates throwing plugin registrations while advancing revision and preserve
   } finally {
     await owner.close();
   }
+});
+
+describe('plugin configuration scopes and E2EE project sharing', () => {
+  it('enforces E2EE machine sharing rules and prunes obsolete keys in writeProjectConfig', async () => {
+    const { writeProjectConfig } = await import('../src/plugins/project-config-write');
+    type WorkspaceId = import('@lody/shared').WorkspaceId;
+
+    const projectManifest = pluginManifestSchema.parse({
+      id: 'proj-cfg',
+      version: '1.0.0',
+      title: 'Project Config',
+      client: 'client.js',
+      config: {
+        branchPrefix: { type: 'string', scope: 'project', label: 'Branch prefix' },
+        autoAssign: { type: 'boolean', scope: 'project', label: 'Auto assign' },
+      },
+    });
+
+    let storedRow: unknown = {
+      branchPrefix: 'legacy/',
+      removedOldKey: 'obsolete',
+    };
+    const writer = {
+      flockRowUpdate: async (
+        _docId: string,
+        _key: readonly string[],
+        updater: (current: unknown) => unknown
+      ) => {
+        storedRow = updater(storedRow);
+      },
+    };
+
+    const baseView = {
+      machineId: 'm-1',
+      removed: false,
+      unavailable: false,
+      canManage: false,
+      sharedWithTeam: false,
+      projects: [] as string[],
+      deniedReason: null as string | null,
+    };
+
+    // Machine owner (`canManage: true`) can write even without `sharedWithTeam`.
+    await writeProjectConfig({
+      workspaceId: 'ws-e2ee' as WorkspaceId,
+      machine: 'm-1',
+      project: 'proj-a',
+      manifest: projectManifest,
+      changes: { autoAssign: true },
+      writer: writer as never,
+      check: () => {},
+      readSharing: async () => ({ ...baseView, canManage: true }) as never,
+    });
+    expect(storedRow).toEqual({ branchPrefix: 'legacy/', autoAssign: true });
+
+    // Team member with active `sharedWithTeam` and matching `projects` can write & clear optional field.
+    await writeProjectConfig({
+      workspaceId: 'ws-e2ee' as WorkspaceId,
+      machine: 'm-1',
+      project: 'proj-a',
+      manifest: projectManifest,
+      changes: { branchPrefix: null },
+      writer: writer as never,
+      check: () => {},
+      readSharing: async () =>
+        ({ ...baseView, sharedWithTeam: true, projects: ['proj-a'] }) as never,
+    });
+    expect(storedRow).toEqual({ autoAssign: true });
+
+    // Rejected when removed, unavailable, deniedReason present, machine mismatch, or project unshared.
+    for (const badView of [
+      undefined,
+      { ...baseView, machineId: 'm-other', canManage: true },
+      { ...baseView, canManage: true, removed: true },
+      { ...baseView, canManage: true, unavailable: true },
+      {
+        ...baseView,
+        sharedWithTeam: true,
+        projects: ['proj-a'],
+        deniedReason: 'revoked',
+      },
+      { ...baseView, sharedWithTeam: true, projects: ['proj-other'] },
+    ]) {
+      await expect(
+        writeProjectConfig({
+          workspaceId: 'ws-e2ee' as WorkspaceId,
+          machine: 'm-1',
+          project: 'proj-a',
+          manifest: projectManifest,
+          changes: { branchPrefix: 'nope/' },
+          writer: writer as never,
+          check: () => {},
+          readSharing: async () => badView as never,
+        })
+      ).rejects.toThrow('Project configuration forbidden');
+    }
+    expect(storedRow).toEqual({ autoAssign: true });
+  });
+
+  it('returns manifest defaults for unconfigured projects and reconciles live when setProjectRows publishes Flock updates', async () => {
+    const { WorkspaceClientPlugins: FreshWorkspaceClientPlugins } =
+      await import('../src/plugins/client-host-provider');
+    const { createWorkspacePluginRegistry } =
+      await import('../src/plugins/workspace-plugin-registry');
+    const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+    const { projectConfigPrefix } = await import('@lody/shared');
+
+    const workspaceId = 'ws-live-flock';
+    const owner = new FreshWorkspaceClientPlugins(workspaceId, 'live-flock');
+    const reads = new WorkspacePluginReads(workspaceId);
+    const observedConfigs: Array<Record<string, unknown>> = [];
+
+    const entry: import('../src/plugins/client-host-provider').ClientCatalogInstallation = {
+      workspaceId,
+      machineId: 'm-1',
+      sourceKey: 'machine:m-1',
+      pluginId: 'project-sync',
+      digest: 'v1',
+      enabled: true,
+      dev: {
+        workspaceId,
+        machineId: 'm-1',
+        owner: true,
+        manifest: {
+          id: 'project-sync',
+          title: 'Project Sync',
+          version: '1.0.0',
+          client: 'client.js',
+          config: {
+            branchPrefix: {
+              type: 'string',
+              scope: 'project',
+              label: 'Branch prefix',
+              default: 'feat/',
+            },
+            strictChecks: {
+              type: 'boolean',
+              scope: 'project',
+              label: 'Strict checks',
+              default: false,
+            },
+          },
+        },
+      },
+      definition: {
+        kind: 'client-plugin',
+        register: (lody) => {
+          observedConfigs.push({
+            ...lody.config.get({
+              workspaceId,
+              machineId: 'm-1',
+              projectId: 'proj-1',
+            } as import('@lody/plugin-sdk').ProjectRef),
+          });
+        },
+      },
+      registry: (...args) => createWorkspacePluginRegistry(entry, reads, owner)(...args),
+    };
+
+    try {
+      await owner.update([entry]);
+      // Unconfigured project does not throw and resolves manifest defaults.
+      expect(entry.readProject?.('m-1', 'proj-1')).toEqual({});
+      expect(observedConfigs).toEqual([{ branchPrefix: 'feat/', strictChecks: false }]);
+
+      // Live Flock update with an obsolete key prunes the obsolete key, updates projectValues, and re-reconciles.
+      await owner.setProjectRows([
+        {
+          key: [...projectConfigPrefix('m-1', 'project-sync'), 'proj-1'],
+          value: {
+            branchPrefix: 'release/',
+            strictChecks: true,
+            removedHistoricalKey: 123,
+          },
+        } as never,
+      ]);
+      expect(entry.readProject?.('m-1', 'proj-1')).toEqual({
+        branchPrefix: 'release/',
+        strictChecks: true,
+      });
+      expect(entry.projectValues?.['proj-1']).toEqual({
+        branchPrefix: 'release/',
+        strictChecks: true,
+      });
+      expect(observedConfigs).toEqual([
+        { branchPrefix: 'feat/', strictChecks: false },
+        { branchPrefix: 'release/', strictChecks: true },
+      ]);
+    } finally {
+      await owner.close();
+    }
+  });
+
+  it('persists workspace-isolated client preferences and migrates legacy inline-attachments and pulse localStorage keys once', async () => {
+    const { vi } = await import('vitest');
+    const storage = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storage.set(k, v);
+      },
+      removeItem: (k: string) => {
+        storage.delete(k);
+      },
+    });
+
+    const {
+      BUILTIN_CLIENT_PLUGINS_CONFIG_STORAGE_KEY,
+      builtinClientCatalog,
+      isBuiltinClientPluginEnabled,
+      resetBuiltinClientPluginConfigCache,
+      setBuiltinClientPluginEnabled,
+    } = await import('../src/plugins/builtins/catalog');
+    const { INLINE_ATTACHMENTS_PREFERENCES_STORAGE_KEY } =
+      await import('../src/plugins/builtins/inline-attachments');
+    const { PULSE_PREFERENCES_STORAGE_KEY } =
+      await import('../src/plugins/builtins/pulse/preferences');
+    const { WorkspaceClientPlugins: FreshWorkspaceClientPlugins } =
+      await import('../src/plugins/client-host-provider');
+    const { createWorkspacePluginRegistry } =
+      await import('../src/plugins/workspace-plugin-registry');
+    const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+
+    resetBuiltinClientPluginConfigCache();
+    // Seed legacy unscoped localStorage records:
+    // - inline-attachments with inner `enabled: false` and `autoInsert: 'manual'`
+    // - pulse with numeric `sampleLimit: 25`
+    storage.set(
+      INLINE_ATTACHMENTS_PREFERENCES_STORAGE_KEY,
+      JSON.stringify({ enabled: false, autoInsert: 'manual', chipDetail: 'full' })
+    );
+    storage.set(
+      PULSE_PREFERENCES_STORAGE_KEY,
+      JSON.stringify({ showSidebarEntry: false, defaultRange: '30d', sampleLimit: 25 })
+    );
+
+    const wsA = 'ws-legacy-migrate-a';
+    const wsB = 'ws-isolated-b';
+    setBuiltinClientPluginEnabled(wsA, 'inline-attachments', true);
+    setBuiltinClientPluginEnabled(wsA, 'pulse', true);
+
+    const ownerA = new FreshWorkspaceClientPlugins(wsA, 'migrate-a');
+    const ownerB = new FreshWorkspaceClientPlugins(wsB, 'isolated-b');
+    const readsA = new WorkspacePluginReads(wsA);
+    const readsB = new WorkspacePluginReads(wsB);
+
+    try {
+      const catalogA = builtinClientCatalog(wsA, 'm', (e) =>
+        createWorkspacePluginRegistry(e, readsA, ownerA)
+      );
+      await ownerA.update(catalogA);
+
+      // Legacy `enabled: false` disables host enablement for wsA once so chips do not unexpectedly turn on.
+      expect(isBuiltinClientPluginEnabled(wsA, 'inline-attachments')).toBe(false);
+      const inlineA = ownerA.installations().find((e) => e.pluginId === 'inline-attachments')!;
+      expect(inlineA.enabled).toBe(false);
+      expect(inlineA.clientPreferences).toEqual({ autoInsert: 'manual', chipDetail: 'full' });
+
+      // Legacy numeric Pulse `sampleLimit: 25` is coerced to string `'25'`.
+      const pulseA = ownerA.installations().find((e) => e.pluginId === 'pulse')!;
+      expect(pulseA.clientPreferences).toEqual({
+        showSidebarEntry: false,
+        defaultRange: '30d',
+        sampleLimit: '25',
+      });
+
+      // Re-enabling inline-attachments in wsA stays enabled across cache reloads (migration is one-time).
+      await ownerA.setClientPluginEnabled('inline-attachments', true);
+      resetBuiltinClientPluginConfigCache();
+      const reloadedA = builtinClientCatalog(wsA, 'm', (e) =>
+        createWorkspacePluginRegistry(e, readsA, ownerA)
+      );
+      expect(isBuiltinClientPluginEnabled(wsA, 'inline-attachments')).toBe(true);
+      expect(
+        reloadedA.find((e) => e.pluginId === 'inline-attachments')?.clientPreferences
+      ).toEqual({
+        autoInsert: 'manual',
+        chipDetail: 'full',
+      });
+
+      // Updating Pulse preferences via configureClient in wsA does not bleed into wsB after legacy key removal.
+      storage.delete(INLINE_ATTACHMENTS_PREFERENCES_STORAGE_KEY);
+      storage.delete(PULSE_PREFERENCES_STORAGE_KEY);
+      await pulseA.configureClient!({ defaultRange: '24h', sampleLimit: '100' });
+
+      setBuiltinClientPluginEnabled(wsB, 'pulse', true);
+      const catalogB = builtinClientCatalog(wsB, 'm', (e) =>
+        createWorkspacePluginRegistry(e, readsB, ownerB)
+      );
+      await ownerB.update(catalogB);
+      const pulseB = ownerB.installations().find((e) => e.pluginId === 'pulse')!;
+      expect(pulseB.clientPreferences).toEqual({});
+
+      const persistedRaw = JSON.parse(
+        storage.get(BUILTIN_CLIENT_PLUGINS_CONFIG_STORAGE_KEY) ?? '{}'
+      ) as Record<string, Record<string, unknown>>;
+      expect(persistedRaw[wsA]?.pulse).toEqual({
+        showSidebarEntry: false,
+        defaultRange: '24h',
+        sampleLimit: '100',
+      });
+      expect(persistedRaw[wsB]?.pulse).toBeUndefined();
+    } finally {
+      setBuiltinClientPluginEnabled(wsA, 'inline-attachments', false);
+      setBuiltinClientPluginEnabled(wsA, 'pulse', false);
+      setBuiltinClientPluginEnabled(wsB, 'pulse', false);
+      resetBuiltinClientPluginConfigCache();
+      await ownerA.close();
+      await ownerB.close();
+      vi.unstubAllGlobals();
+    }
+  });
 });

@@ -1,6 +1,9 @@
 import {
   builtinClientCatalog,
+  hasBuiltinClientScopedConfig,
   isBuiltinClientPluginEnabled,
+  readBuiltinClientPluginConfig,
+  subscribeBuiltinClientPluginConfig,
   subscribeBuiltinClientPluginEnabled,
 } from './builtins/catalog';
 import { usePlatform } from '@lody/platform/react';
@@ -403,6 +406,12 @@ export function PluginCatalogSubscriber() {
       try {
         owner!.setLocalOnlyMachines([...localOnly]);
         for (const entry of entries) {
+          if (hasBuiltinClientScopedConfig(entry.dev.manifest)) {
+            entry.clientPreferences = readBuiltinClientPluginConfig(
+              runtime.workspaceId,
+              entry.dev.manifest
+            );
+          }
           entry.enabled = isBuiltinClientPluginEnabled(runtime.workspaceId, entry.pluginId);
         }
         await owner!.update([...entries, ...snapshots.values()].flat());
@@ -412,6 +421,9 @@ export function PluginCatalogSubscriber() {
       }
     };
     const unsubscribeBuiltins = subscribeBuiltinClientPluginEnabled(() => {
+      void publish();
+    });
+    const unsubscribeBuiltinConfig = subscribeBuiltinClientPluginConfig(() => {
       void publish();
     });
     void publish();
@@ -454,6 +466,7 @@ export function PluginCatalogSubscriber() {
     return () => {
       active = false;
       unsubscribeBuiltins();
+      unsubscribeBuiltinConfig();
       clearTimeout(timer);
     };
   }, [owner, runtime, targets, reads]);

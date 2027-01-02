@@ -1,6 +1,14 @@
 import { LocalMachineRpcRequestSchema } from '../src/local-machine-rpc';
 import { isE2eeFeatureMethod } from '../src/e2ee-rpc';
-import { pluginInspectionSchema, pluginRpcResultSchema } from '../src/plugins/machine-rpc';
+import {
+  pluginControlParams,
+  pluginInspectionSchema,
+  pluginRpcResultSchema,
+} from '../src/plugins/machine-rpc';
+import {
+  projectPluginValues,
+  readStoredProjectPluginValues,
+} from '../src/plugins/project-config';
 import { describe, it, expect } from 'vitest';
 import { normalizePluginAuthor, pluginManifestSchema } from '../src/plugins/manifest-schema';
 const manifest = {
@@ -175,5 +183,92 @@ describe('plugin wire boundaries', () => {
         themes: [{ ...theme, tokens: { ...theme.tokens, geometry: { buttonRadiusSmall: 12 } } }],
       }).success
     ).toBe(false);
+  });
+
+  it('accepts null field-clearing changes and empty secret clears on control RPC while keeping inspection preferences non-null', () => {
+    const base = { workspaceId: 'workspace', machineId: 'machine' };
+    expect(
+      LocalMachineRpcRequestSchema.safeParse({
+        ...base,
+        method: 'plugin/control',
+        params: {
+          action: 'configure-many',
+          pluginId: 'sample',
+          changes: { bootstrapCommand: null, autoSuspendSeconds: 900, enabledFlag: true },
+        },
+      }).success
+    ).toBe(true);
+    expect(
+      pluginControlParams.safeParse({
+        action: 'set-secret',
+        pluginId: 'sample',
+        fieldKey: 'registrationToken',
+        value: '',
+      }).success
+    ).toBe(true);
+    expect(
+      pluginInspectionSchema.safeParse({
+        lifecycle: 'Running',
+        registrations: [],
+        diagnostics: [],
+        logs: [],
+        preferences: { templateId: 'agent-browser', autoSuspendSeconds: 900 },
+        configured: ['templateId', 'autoSuspendSeconds'],
+      }).success
+    ).toBe(true);
+    expect(
+      pluginInspectionSchema.safeParse({
+        lifecycle: 'Running',
+        registrations: [],
+        diagnostics: [],
+        logs: [],
+        preferences: { bootstrapCommand: null },
+        configured: [],
+      }).success
+    ).toBe(false);
+  });
+
+  it('reads stored project values leniently across unconfigured or evolved manifests while keeping writes strict', () => {
+    const projectManifest = pluginManifestSchema.parse({
+      ...manifest,
+      config: {
+        branchPrefix: { type: 'string', scope: 'project', label: 'Branch prefix' },
+        maxRetries: {
+          type: 'number',
+          scope: 'project',
+          label: 'Max retries',
+          min: 1,
+          max: 5,
+        },
+        mode: {
+          type: 'select',
+          scope: 'project',
+          label: 'Mode',
+          options: [
+            { value: 'fast', label: 'Fast' },
+            { value: 'safe', label: 'Safe' },
+          ],
+        },
+      },
+    });
+    expect(readStoredProjectPluginValues(projectManifest, undefined)).toEqual({});
+    expect(readStoredProjectPluginValues(projectManifest, null)).toEqual({});
+    expect(
+      readStoredProjectPluginValues(projectManifest, {
+        branchPrefix: 'feat/',
+        removedLegacyField: 'stale',
+        maxRetries: 99,
+        mode: 'removed-option',
+      })
+    ).toEqual({ branchPrefix: 'feat/' });
+    expect(() => projectPluginValues(projectManifest, undefined)).toThrow(
+      'Invalid project configuration'
+    );
+    expect(() =>
+      projectPluginValues(projectManifest, { branchPrefix: 'feat/', removedLegacyField: 'stale' })
+    ).toThrow('Invalid project configuration field');
+    expect(
+      projectPluginValues(projectManifest, { branchPrefix: 'feat/', maxRetries: 3, mode: 'safe' })
+    ).toEqual({ branchPrefix: 'feat/', maxRetries: 3, mode: 'safe' });
   });
 });
