@@ -663,6 +663,7 @@ test('plain-cloud desktop schedules and scheduled messages (roost & loro): once 
     await d.signInAndOpenWorkspace(true)
     const { projectName } = await d.configureLocalAgent()
     const roostSid = await createSessionOfFormat(d, ctx, 'roost', projectName)
+    const roostSoloSid = await createSessionOfFormat(d, ctx, 'roost', projectName)
     const loroSid = await createSessionOfFormat(d, ctx, 'loro', projectName)
 
     const id = getCaseRng(test.info()).uuid().slice(0, 6)
@@ -713,14 +714,17 @@ test('plain-cloud desktop schedules and scheduled messages (roost & loro): once 
     ).toBeVisible({ timeout: 15_000 })
 
     const roostSessionTitle = `RoostSched-${id}`
+    const roostSoloSessionTitle = `RoostLiveSolo-${id}`
     const loroSessionTitle = `LoroSched-${id}`
     await renameSession(d, roostSid, roostSessionTitle)
+    await renameSession(d, roostSoloSid, roostSoloSessionTitle)
     await renameSession(d, loroSid, loroSessionTitle)
     const roostTaskTitle = `OnceRoost-${id}`
     const loroTaskTitle = `OnceLoro-${id}`
     const roostTaskTok = `once-task-roost-${id}`
     const loroTaskTok = `once-task-loro-${id}`
     const roostMsgLiveTok = `msg-live-roost-${id}`
+    const roostSoloMsgLiveTok = `msg-live-roost-solo-${id}`
     const loroMsgLiveTok = `msg-live-loro-${id}`
     const roostMsgCancelTok = `msg-cancel-roost-${id}`
     const loroMsgCancelTok = `msg-cancel-loro-${id}`
@@ -736,7 +740,7 @@ test('plain-cloud desktop schedules and scheduled messages (roost & loro): once 
     // =========================================================================
     // Window T1: once tasks (roost & loro) + live scheduled messages + cancel
     // =========================================================================
-    const t1 = nextWholeMinute(35_000)
+    const t1 = nextWholeMinute(40_000)
     await createOneTimeSchedule(d, ctx.workspaceSlug, {
       title: roostTaskTitle,
       prompt: `[MARK:${roostTaskTok}]`,
@@ -755,6 +759,10 @@ test('plain-cloud desktop schedules and scheduled messages (roost & loro): once 
       text: `[MARK:${roostMsgLiveTok}]`,
       runAtMs: t1
     })
+    await scheduleMessageInSession(d, ctx.workspaceSlug, roostSoloSid, {
+      text: `[MARK:${roostSoloMsgLiveTok}]`,
+      runAtMs: t1
+    })
     await scheduleMessageInSession(d, ctx.workspaceSlug, loroSid, {
       text: `[MARK:${loroMsgLiveTok}]`,
       runAtMs: t1
@@ -771,6 +779,21 @@ test('plain-cloud desktop schedules and scheduled messages (roost & loro): once 
     await cancelScheduledMessage(d, ctx.workspaceSlug, loroMsgCancelTok)
     expect(Date.now()).toBeLessThan(t1)
 
+    // Non-conflicting Roost live scheduled message must deliver on time (not delayed by busy retry).
+    await expect
+      .poll(
+        async () => {
+          const evs = await readAcpEvents(ctx.acpEventLogPath)
+          return countMarkerStarts(evs, roostSoloMsgLiveTok)
+        },
+        { timeout: Math.max(45_000, t1 - Date.now() + 45_000), intervals: [500, 1000] }
+      )
+      .toBe(1)
+    console.log(`[schedules] roostSoloLive delivered at t1+${Date.now() - t1}ms`)
+
+    // Same-session, same-minute tasks may hit the 30s SESSION_BUSY retry delay
+    // (matching stable's retry convention); wait past the retry cycle and assert
+    // both execute exactly once.
     await expect
       .poll(
         async () => {
@@ -779,12 +802,14 @@ test('plain-cloud desktop schedules and scheduled messages (roost & loro): once 
             roostTask: countMarkerStarts(evs, roostTaskTok),
             loroTask: countMarkerStarts(evs, loroTaskTok),
             roostLive: countMarkerStarts(evs, roostMsgLiveTok),
-            loroLive: countMarkerStarts(evs, loroMsgLiveTok)
+            loroLive: countMarkerStarts(evs, loroMsgLiveTok),
+            roostSoloLive: countMarkerStarts(evs, roostSoloMsgLiveTok)
           }
         },
-        { timeout: Math.max(45_000, t1 - Date.now() + 45_000), intervals: [500, 1000] }
+        { timeout: Math.max(95_000, t1 - Date.now() + 95_000), intervals: [500, 1000] }
       )
-      .toEqual({ roostTask: 1, loroTask: 1, roostLive: 1, loroLive: 1 })
+      .toEqual({ roostTask: 1, loroTask: 1, roostLive: 1, loroLive: 1, roostSoloLive: 1 })
+    console.log(`[schedules] all T1 tasks & live messages executed once by t1+${Date.now() - t1}ms`)
 
     // Verify UI results: tasks show completion/result; live messages disappeared from waiting list;
     // cancelled messages stayed cancelled and never executed.
@@ -794,7 +819,7 @@ test('plain-cloud desktop schedules and scheduled messages (roost & loro): once 
       await expect(row).toBeVisible({ timeout: 15000 })
       await expect(row).not.toContainText(/Runs /i, { timeout: 20000 })
     }
-    for (const tok of [roostMsgLiveTok, loroMsgLiveTok]) {
+    for (const tok of [roostMsgLiveTok, roostSoloMsgLiveTok, loroMsgLiveTok]) {
       await expect(
         d
           .page!.locator('[data-schedule-row]')
@@ -819,6 +844,13 @@ test('plain-cloud desktop schedules and scheduled messages (roost & loro): once 
       d
         .page!.locator('[data-conversation-scroll-engine]')
         .getByText(`Echo: [MARK:${roostMsgLiveTok}]`, { exact: false })
+        .first()
+    ).toBeVisible({ timeout: 20000 })
+    await navigateToSession(d, ctx.workspaceSlug, roostSoloSid)
+    await expect(
+      d
+        .page!.locator('[data-conversation-scroll-engine]')
+        .getByText(`Echo: [MARK:${roostSoloMsgLiveTok}]`, { exact: false })
         .first()
     ).toBeVisible({ timeout: 20000 })
     await navigateToSession(d, ctx.workspaceSlug, loroSid)
@@ -864,6 +896,7 @@ test('plain-cloud desktop schedules and scheduled messages (roost & loro): once 
             roostTask: countMarkerStarts(evs, roostTaskTok),
             loroTask: countMarkerStarts(evs, loroTaskTok),
             roostLive: countMarkerStarts(evs, roostMsgLiveTok),
+            roostSoloLive: countMarkerStarts(evs, roostSoloMsgLiveTok),
             loroLive: countMarkerStarts(evs, loroMsgLiveTok),
             roostCancel: countMarkerStarts(evs, roostMsgCancelTok),
             loroCancel: countMarkerStarts(evs, loroMsgCancelTok),
@@ -877,6 +910,7 @@ test('plain-cloud desktop schedules and scheduled messages (roost & loro): once 
         roostTask: 1,
         loroTask: 1,
         roostLive: 1,
+        roostSoloLive: 1,
         loroLive: 1,
         roostCancel: 0,
         loroCancel: 0,
@@ -939,6 +973,7 @@ test('plain-cloud desktop schedules and scheduled messages (roost & loro): once 
       roostTask: countMarkerStarts(finalEvs, roostTaskTok),
       loroTask: countMarkerStarts(finalEvs, loroTaskTok),
       roostLive: countMarkerStarts(finalEvs, roostMsgLiveTok),
+      roostSoloLive: countMarkerStarts(finalEvs, roostSoloMsgLiveTok),
       loroLive: countMarkerStarts(finalEvs, loroMsgLiveTok),
       roostCancel: countMarkerStarts(finalEvs, roostMsgCancelTok),
       loroCancel: countMarkerStarts(finalEvs, loroMsgCancelTok),
@@ -952,6 +987,7 @@ test('plain-cloud desktop schedules and scheduled messages (roost & loro): once 
       roostTask: 1,
       loroTask: 1,
       roostLive: 1,
+      roostSoloLive: 1,
       loroLive: 1,
       roostCancel: 0,
       loroCancel: 0,
