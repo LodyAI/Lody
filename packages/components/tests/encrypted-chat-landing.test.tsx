@@ -34,7 +34,7 @@ import {
   buildTourMachine,
   buildTourAgentConfig,
 } from '../src/components/onboarding/tour/tour-fixtures';
-import { runtimeAtom } from '../src/atoms/runtime';
+import { runtimeAtom, activeWorkspaceRuntimeAtom } from '../src/atoms/runtime';
 import { runtimeInitializingAtom } from '../src/atoms/control-connection';
 import { localProbeAttemptedAtom, localProbeResultAtom } from '../src/atoms/local-probe';
 import {
@@ -78,6 +78,7 @@ import {
   chatLandingDraftSessionIdAtomFamily,
   chatLandingPendingFilesAtomFamily,
   chatLandingPendingImagesAtomFamily,
+  updateChatLandingRunConfigDraftAtom,
 } from '../src/atoms/chat-landing-draft';
 import { chatLandingSessionStateAtomFamily } from '../src/atoms/local-storage-cache';
 import { createSessionSendResources } from '../src/lib/session-send-resources';
@@ -86,6 +87,7 @@ import {
   readChatLandingDefaults,
   writeChatLandingDefaults,
 } from '../src/lib/chat-landing-defaults';
+import { writeWorkspaceAgentRole } from '../src/lib/workspace-catalog-write';
 import type { WorkspaceWriter } from '../src/providers/workspace-writer';
 
 vi.hoisted(() => {
@@ -1030,7 +1032,7 @@ function RemountableComposer() {
   );
 }
 it.each(['', 'Existing question'])(
-  'opens setup target without replacing workspace defaults or draft %j',
+  'persists setup target as workspace default and switches composer while preserving draft %j',
   async (prompt) => {
     const agentId = 'configured-sorbet' as AgentConfigId;
     const machineId = 'configured-machine' as typeof TOUR_MACHINE_ID;
@@ -1085,21 +1087,116 @@ it.each(['', 'Existing question'])(
       })
     );
     expect(store.get(firstChatIntentAtom)).toBeNull();
-    expect(readChatLandingDefaults(TOUR_WORKSPACE_ID)?.agentId).toBe(TOUR_AGENT_CONFIG_ID);
-    expect(container.querySelector('textarea')?.placeholder).toBe(
-      prompt ? DEFAULT_TOUR_IDENTITY.agentName : 'Configured Lody Agent'
-    );
-    await act(async () => container.querySelector<HTMLButtonElement>('[data-remount]')!.click());
-    expect(container.querySelector('textarea')?.placeholder).toBe(
-      prompt ? DEFAULT_TOUR_IDENTITY.agentName : 'Configured Lody Agent'
-    );
     expect(readChatLandingDefaults(TOUR_WORKSPACE_ID)).toMatchObject({
-      agentId: TOUR_AGENT_CONFIG_ID,
-      machineId: TOUR_MACHINE_ID,
+      agentId,
+      machineId,
+      ordinaryAgentId: agentId,
+      ordinaryMachineId: machineId,
+    });
+    expect(container.querySelector('textarea')?.placeholder).toBe('Configured Lody Agent');
+    expect(container.querySelector('textarea')?.value).toBe(prompt);
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-remount]')!.click());
+    expect(container.querySelector('textarea')?.placeholder).toBe('Configured Lody Agent');
+    expect(readChatLandingDefaults(TOUR_WORKSPACE_ID)).toMatchObject({
+      agentId,
+      machineId,
     });
     expect(container.querySelector('textarea')?.value).toBe(prompt);
   }
 );
+
+it('persists setup target as ordinary default while respecting an active AgentRole on the composer', async () => {
+  const repo = await LoroRepo.create({});
+  const agentId = 'configured-sorbet' as AgentConfigId;
+  const machineId = 'configured-machine' as typeof TOUR_MACHINE_ID;
+  const { store } = await renderLanding(
+    (store) => {
+      store.set(runtimeAtom, {
+        ...store.get(runtimeAtom)!,
+        repo,
+        writer: createDirectWorkspaceWriter({ repo } as never),
+      });
+      store.set(localProbeResultAtom, {
+        ok: true,
+        machineId,
+        workspaceId: TOUR_WORKSPACE_ID,
+      });
+      const original = buildTourAgentConfig(DEFAULT_TOUR_IDENTITY);
+      store.set(agentConfigMetaCacheAtom, {
+        ...store.get(agentConfigMetaCacheAtom),
+        [getAgentConfigRoomId(agentId)]: {
+          ...original,
+          machineId,
+          id: agentId,
+          name: 'Configured Lody Agent',
+          agentType: 'sorbet',
+        },
+      });
+      store.set(machineMetaCacheAtom, {
+        [getMachineRoomId(machineId)]: {
+          ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+          id: machineId,
+          ownerUserId: TOUR_USER_ID,
+        },
+        [getMachineRoomId(TOUR_MACHINE_ID)]: {
+          ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+          ownerUserId: TOUR_USER_ID,
+        },
+      });
+      writeChatLandingDefaults(TOUR_WORKSPACE_ID, {
+        contextType: 'chat',
+        machineId: TOUR_MACHINE_ID,
+        agentId: TOUR_AGENT_CONFIG_ID,
+        agentRoleId: 'role-reviewer',
+      });
+      store.set(updateChatLandingRunConfigDraftAtom, {
+        type: 'select-role',
+        draftKey: PAGE_DRAFT_KEY,
+        roleId: 'role-reviewer' as never,
+        targetKey: `${TOUR_MACHINE_ID}:${TOUR_AGENT_CONFIG_ID}`,
+      });
+    },
+    'chat',
+    <RemountableComposer />
+  );
+  await act(async () => {
+    await writeWorkspaceAgentRole(store.get(activeWorkspaceRuntimeAtom)!, {
+      v: 1,
+      id: 'role-reviewer' as never,
+      ownerUserId: TOUR_USER_ID,
+      visibility: 'workspace',
+      name: 'Code Reviewer',
+      machineId: TOUR_MACHINE_ID,
+      agentConfigId: TOUR_AGENT_CONFIG_ID,
+      runConfig: {},
+      createdAt: 1,
+      updatedAt: 1,
+      revision: 1,
+    });
+    store.set(updateChatLandingRunConfigDraftAtom, {
+      type: 'select-role',
+      draftKey: PAGE_DRAFT_KEY,
+      roleId: 'role-reviewer' as never,
+      targetKey: `${TOUR_MACHINE_ID}:${TOUR_AGENT_CONFIG_ID}`,
+    });
+  });
+  await act(async () =>
+    store.set(firstChatIntentAtom, {
+      workspaceId: TOUR_WORKSPACE_ID,
+      machineId,
+      agentId,
+    })
+  );
+  expect(store.get(firstChatIntentAtom)).toBeNull();
+  expect(container.querySelector('textarea')?.placeholder).toBe('Code Reviewer');
+  expect(readChatLandingDefaults(TOUR_WORKSPACE_ID)).toMatchObject({
+    agentId: TOUR_AGENT_CONFIG_ID,
+    machineId: TOUR_MACHINE_ID,
+    agentRoleId: 'role-reviewer',
+    ordinaryAgentId: agentId,
+    ordinaryMachineId: machineId,
+  });
+});
 
 it('a setup-target draft in the local context selects a project on the configured machine', async () => {
   const agentId = 'configured-sorbet' as AgentConfigId;

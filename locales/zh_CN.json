@@ -10962,5 +10962,6 @@
   "sessions.messageQueue.pausedTitle": "已暂停草稿",
   "sessions.messageQueue.pausedCount": "{{count}} 条已暂停",
   "sessions.messageQueue.pausedTag": "已暂停",
-  "sessions.editPendingSendSavedToDraft": "已恢复到输入框草稿，关闭当前提示后即可编辑。"
+  "sessions.editPendingSendSavedToDraft": "已恢复到输入框草稿，关闭当前提示后即可编辑。",
+  "harness.bootstrap.readyFromEnvironment": "{{name}} 上已有可用模型。可直接启用 Lody Agent，或在下方连接其他提供商。"
 }

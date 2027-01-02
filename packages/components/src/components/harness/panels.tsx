@@ -234,10 +234,12 @@ function lockedReason(state: Pick<SorbetState, 'status'>, t: TFunction): string 
 function ProviderSetupNotice({
   machineName,
   needsSetup,
+  hasReadyModels = false,
   selectedProviderName,
 }: {
   machineName: string;
   needsSetup: boolean;
+  hasReadyModels?: boolean;
   selectedProviderName?: string;
 }) {
   const { t } = useTranslation();
@@ -315,6 +317,31 @@ function ProviderSetupNotice({
       );
     }
     if (!needsSetup || !bootstrap.supported) return null;
+    if (hasReadyModels) {
+      return (
+        <NoticeBanner
+          tone="info"
+          title={title}
+          action={
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={bootstrap.busy}
+              onClick={() => void bootstrap.prepare(null, null)}
+            >
+              {bootstrap.busy ? <Spinner size={13} /> : null}{' '}
+              {t('spotlight.lodyAgent.configure', 'Set up Lody Agent')}
+            </Button>
+          }
+        >
+          {t(
+            'harness.bootstrap.readyFromEnvironment',
+            'Models are already available on {{name}}. Set up Lody Agent directly, or connect another provider below.',
+            { name: machineName }
+          )}
+        </NoticeBanner>
+      );
+    }
     return (
       <NoticeBanner tone="info" title={title}>
         {t(
@@ -579,6 +606,7 @@ function ProvidersContent() {
       <ProviderSetupNotice
         machineName={machineName}
         needsSetup={state.status === 'no-agent'}
+        hasReadyModels={state.models.length > 0}
         selectedProviderName={
           allProviders.find((provider) => provider.id === bootstrap?.selectedProvider)?.name
         }

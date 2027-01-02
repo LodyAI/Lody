@@ -166,11 +166,12 @@ export const MCP_AUTHENTICATION_CALLBACK_PASTE_PROTOCOL_VERSION = 2;
 /** v2 adds machine-wide authentication discovery before Provider publication. */
 export const SORBET_CREDENTIALS_PROTOCOL_VERSION = 2;
 export const SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION = 2;
-/** v2 (the page's minimum): list, create, delete, refresh, models. v3 adds update. v4 adds authMode/kind/presetId. */
-export const SORBET_PROVIDERS_PROTOCOL_VERSION = 4;
+/** v2 (the page's minimum): list, create, delete, refresh, models. v3 adds update. v4 adds authMode/kind/presetId. v5 allows pre-config `sorbet/models-list` without `configId`. */
+export const SORBET_PROVIDERS_PROTOCOL_VERSION = 5;
 export const SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION = 2;
 export const SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION = 3;
 export const SORBET_PROVIDERS_AUTH_MODE_PROTOCOL_VERSION = 4;
+export const SORBET_PROVIDERS_PRECONFIG_MODELS_PROTOCOL_VERSION = 5;
 /**
  * The encrypted feature path forwards every `sorbet/providers-*` and `sorbet/models-list`
  * method to the same owner-scoped handler, so the remote version tracks the local one.

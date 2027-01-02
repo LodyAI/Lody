@@ -10658,6 +10658,22 @@ export class MessageHandler {
             throw new Error('Sorbet credentials operation failed');
           }
         }
+        if (request.method === 'sorbet/models-list') {
+          try {
+            const { SorbetProvidersResultSchema } = await import('@lody/shared/local-machine-rpc');
+            const modelsConfigId = request.params.configId as AgentConfigId | undefined;
+            return SorbetProvidersResultSchema.parse({
+              type: 'sorbet/models-list',
+              models: await this.sorbetCredentials.listModels(
+                modelsConfigId,
+                request.params.providerId,
+                signal
+              ),
+            });
+          } catch {
+            throw new Error('Sorbet provider operation failed');
+          }
+        }
         const configId = request.params.configId as AgentConfigId;
         const config = await this.workspaceDocument.getAgentConfigForMachineLaunch(
           configId,

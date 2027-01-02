@@ -32,7 +32,13 @@ type Bootstrap = {
   /** Deletes this machine's setup row (with its cancellation intent), so a durable failed/active setup can be cleared from this page. */
   removeSetup: () => Promise<void>;
 };
+type BootstrapSelection = {
+  providerId: string | null;
+  methodId: string | null;
+};
+
 const preparations = new WeakMap<object, Map<string, Promise<PreparationOutcome>>>();
+const storedSelections = new Map<string, BootstrapSelection>();
 const BootstrapContext = createContext<Bootstrap | null>(null);
 export const useProviderBootstrap = () => useContext(BootstrapContext);
 export function ProviderBootstrap({ children }: { children: ReactNode }) {
@@ -60,17 +66,42 @@ function ProviderBootstrapTarget({ children }: { children: ReactNode }) {
   // recreate setup without remounting.
   const createdId = useRef<string | null>(null);
   const sawPublishedCreatedConfig = useRef(false);
-  const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [selectedMethod, setSelectedMethod] = useState<string | null>(null);
-  const [selectedProvider, setSelectedProvider] = useState<string | null>(null);
   const setup = setups.find(
     (task) =>
       task.machineId === machineId &&
       task.config.cliType === 'builtin' &&
       task.config.agentType === 'sorbet'
   );
+  const shared = runtime
+    ? (preparations.get(runtime) ?? new Map<string, Promise<PreparationOutcome>>())
+    : null;
+  if (runtime && shared) preparations.set(runtime, shared);
+  const selectionScopeKey = runtime && machineId ? `${runtime.workspaceId}:${machineId}` : null;
+  const hasActiveBootstrap = Boolean(setup || (machineId && shared?.has(machineId)));
+  const initialSelection =
+    selectionScopeKey && hasActiveBootstrap ? storedSelections.get(selectionScopeKey) : undefined;
+  if (selectionScopeKey && !hasActiveBootstrap) {
+    storedSelections.delete(selectionScopeKey);
+  }
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [selectedMethod, setSelectedMethod] = useState<string | null>(
+    () => initialSelection?.methodId ?? null
+  );
+  const [selectedProvider, setSelectedProvider] = useState<string | null>(
+    () => initialSelection?.providerId ?? null
+  );
+  const writeSelection = (providerId: string | null, methodId: string | null) => {
+    setSelectedProvider(providerId);
+    setSelectedMethod(methodId);
+    if (!selectionScopeKey) return;
+    if (providerId === null && methodId === null) {
+      storedSelections.delete(selectionScopeKey);
+    } else {
+      storedSelections.set(selectionScopeKey, { providerId, methodId });
+    }
+  };
   const hasPublishedConfig = configs.some(
     (config) =>
       config.machineId === machineId &&
@@ -86,17 +117,12 @@ function ProviderBootstrapTarget({ children }: { children: ReactNode }) {
     }
   }, [hasPublishedConfig]);
   const supported = !!runtime && !!machineId && machineSupportsProviderSetupProtocol(machine);
-  const shared = runtime
-    ? (preparations.get(runtime) ?? new Map<string, Promise<PreparationOutcome>>())
-    : null;
-  if (runtime && shared) preparations.set(runtime, shared);
   if (setup && machineId) shared?.delete(machineId);
   const prepare = async (providerId: string | null, method: string | null) => {
     // Record intent first, unconditionally: a click while setup is running,
     // already prepared this mount, or in flight from another mount only
     // retargets where authentication auto-starts at awaiting-auth.
-    setSelectedProvider(providerId);
-    setSelectedMethod(method);
+    writeSelection(providerId, method);
     setFailed(false);
     setError(null);
     if (operation.current) {
@@ -181,8 +207,7 @@ function ProviderBootstrapTarget({ children }: { children: ReactNode }) {
     setFailed(false);
     setError(null);
     if (!setup) {
-      setSelectedProvider(null);
-      setSelectedMethod(null);
+      writeSelection(null, null);
       return;
     }
     try {
@@ -199,8 +224,7 @@ function ProviderBootstrapTarget({ children }: { children: ReactNode }) {
     createdId.current = null;
     sawPublishedCreatedConfig.current = false;
     if (machineId) shared?.delete(machineId);
-    setSelectedProvider(null);
-    setSelectedMethod(null);
+    writeSelection(null, null);
   };
   return (
     <BootstrapContext.Provider
@@ -214,7 +238,7 @@ function ProviderBootstrapTarget({ children }: { children: ReactNode }) {
         selectedMethod,
         prepare,
         removeSetup,
-        consumeAuthentication: () => setSelectedMethod(null),
+        consumeAuthentication: () => writeSelection(selectedProvider, null),
       }}
     >
       {children}

@@ -11137,5 +11137,6 @@
   "sessions.messageQueue.pausedTitle": "Приостановленные черновики",
   "sessions.messageQueue.pausedCount": "Приостановлено: {{count}}",
   "sessions.messageQueue.pausedTag": "Пауза",
-  "sessions.editPendingSendSavedToDraft": "Восстановлено в черновик поля ввода. Появится после закрытия запроса."
+  "sessions.editPendingSendSavedToDraft": "Восстановлено в черновик поля ввода. Появится после закрытия запроса.",
+  "harness.bootstrap.readyFromEnvironment": "На {{name}} уже есть доступные модели. Настройте Lody Agent напрямую или подключите другого провайдера ниже."
 }

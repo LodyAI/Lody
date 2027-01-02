@@ -124,7 +124,8 @@ export function Setup({ onSkip, onFinish }: SetupProps = {}) {
 
   const publishedTarget = useSorbetTarget();
   const connectedCount = Object.keys(sorbet.credentials).length;
-  const connected = connectedCount > 0;
+  const availableModelsCount = sorbet.models.length;
+  const connected = connectedCount > 0 || availableModelsCount > 0;
   const answered = sorbet.status === 'ready' || storeMirrored(sorbet);
   const canContinue =
     current.id === 'providers'
@@ -288,18 +289,24 @@ export function Setup({ onSkip, onFinish }: SetupProps = {}) {
               </Button>
             ) : (
               <span {...stylex.props(s.footHint)}>
-                {connected
+                {connectedCount > 0
                   ? t('harness.setup.connectedCount', '{{count}} connected', {
                       count: connectedCount,
                     })
-                  : storeMirrored(sorbet)
-                    ? t('harness.setup.hintMirrored', 'Read-only view · connect on that machine')
-                    : answered || sorbet.status === 'no-agent'
-                      ? t('harness.setup.hintConnectOne', 'Connect one to continue')
-                      : t(
-                          'harness.setup.hintUnreadable',
-                          'This app cannot read this machine’s connections'
-                        )}
+                  : availableModelsCount > 0
+                    ? availableModelsCount === 1
+                      ? t('harness.providers.modelsCountOne', '{{count}} model', { count: 1 })
+                      : t('harness.providers.modelsCountMany', '{{count}} models', {
+                          count: availableModelsCount,
+                        })
+                    : storeMirrored(sorbet)
+                      ? t('harness.setup.hintMirrored', 'Read-only view · connect on that machine')
+                      : answered || sorbet.status === 'no-agent'
+                        ? t('harness.setup.hintConnectOne', 'Connect one to continue')
+                        : t(
+                            'harness.setup.hintUnreadable',
+                            'This app cannot read this machine’s connections'
+                          )}
               </span>
             )}
             <span {...stylex.props(s.footActions)}>
@@ -431,7 +438,7 @@ function useSetupChecks(): SetupCheck[] {
       ? {
           id: 'provider',
           label: t('harness.review.checkProvider', 'A provider is connected'),
-          ok: Object.keys(sorbet.credentials).length > 0,
+          ok: Object.keys(sorbet.credentials).length > 0 || sorbet.models.length > 0,
         }
       : {
           id: 'provider-readable',
@@ -493,16 +500,20 @@ function Review({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [at]);
 
+  const activeProviderIds = new Set([
+    ...Object.keys(sorbet.credentials),
+    ...sorbet.models.map((model) => model.providerId),
+  ]);
   const providers = [
     ...providerRows(
       sorbet.authenticationMethods,
-      Object.keys(sorbet.credentials),
+      [...activeProviderIds],
       sorbet.customs.map((custom) => custom.id)
     )
-      .filter((p) => sorbet.credentials[p.id])
+      .filter((p) => activeProviderIds.has(p.id))
       .map((p) => p.name.trim() || t('lodyAgentConnections.unnamedProvider', 'Unnamed provider')),
     ...sorbet.customs
-      .filter((c) => sorbet.credentials[c.id])
+      .filter((c) => activeProviderIds.has(c.id))
       .map((c) => c.name.trim() || t('lodyAgentConnections.unnamedEndpoint', 'Unnamed endpoint')),
   ];
   const providersValue = providers.length

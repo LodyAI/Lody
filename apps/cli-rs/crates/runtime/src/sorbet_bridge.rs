@@ -419,7 +419,6 @@ pub fn validate_sorbet_config_in_flock(
             | "sorbet/providers-update"
             | "sorbet/providers-delete"
             | "sorbet/providers-refresh"
-            | "sorbet/models-list"
     );
 
     let raw_config_id = params

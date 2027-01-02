@@ -366,8 +366,12 @@ export function createSorbetCredentialsHandler(
         await control.close();
       }
     },
-    async listModels(configId: AgentConfigId, providerId?: string, signal?: AbortSignal) {
-      await validate(configId);
+    async listModels(
+      configId: AgentConfigId | undefined,
+      providerId?: string,
+      signal?: AbortSignal
+    ) {
+      if (configId) await validate(configId);
       const control = await openSorbetControl({ signal });
       try {
         return (await control.providers.availableModels({ providerId, signal })).map((model) => ({

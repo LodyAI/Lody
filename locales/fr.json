@@ -10969,5 +10969,6 @@
   "sessions.messageQueue.pausedTitle": "Brouillons en pause",
   "sessions.messageQueue.pausedCount": "{{count}} en pause",
   "sessions.messageQueue.pausedTag": "En pause",
-  "sessions.editPendingSendSavedToDraft": "Restauré dans le brouillon. Il apparaîtra une fois la boîte de dialogue fermée."
+  "sessions.editPendingSendSavedToDraft": "Restauré dans le brouillon. Il apparaîtra une fois la boîte de dialogue fermée.",
+  "harness.bootstrap.readyFromEnvironment": "Des modèles sont déjà disponibles sur {{name}}. Configurez Lody Agent directement ou connectez un autre fournisseur ci-dessous."
 }

@@ -170,6 +170,8 @@ export const sorbetQueryKeys = {
       configId,
       'models',
     ] as const,
+  preconfigModels: (workspaceId: string, machineId: string) =>
+    [...machineRpcKeys.machine(workspaceId, machineId), 'sorbet', 'preconfig-models'] as const,
   providerEndpoints: (workspaceId: string, machineId: string) =>
     [...machineRpcKeys.machine(workspaceId, machineId), 'sorbet', 'provider-endpoints'] as const,
   localProbe: (workspaceId: string, machineId: string) =>
@@ -284,19 +286,17 @@ export function sorbetModelsQueryOptions(args: {
 }) {
   const { runtime, workspaceId, machineId, configId, enabled } = args;
   return queryOptions<SorbetModel[]>({
-    queryKey: sorbetQueryKeys.models(
-      workspaceId,
-      machineId ?? '',
-      (configId ?? '') as AgentConfigId
-    ),
-    enabled: Boolean(enabled && runtime && machineId && configId),
+    queryKey: configId
+      ? sorbetQueryKeys.models(workspaceId, machineId ?? '', configId)
+      : sorbetQueryKeys.preconfigModels(workspaceId, machineId ?? ''),
+    enabled: Boolean(enabled && runtime && machineId),
     queryFn: async () => {
-      if (!runtime || !machineId || !configId) {
+      if (!runtime || !machineId) {
         throw new Error('Sorbet models unavailable');
       }
       const result = await runtime.requestLocalSorbetProviders(machineId, {
         method: 'sorbet/models-list',
-        params: { configId },
+        params: configId ? { configId } : {},
       });
       if (result.type !== 'sorbet/models-list') {
         throw new Error('Unexpected models response');

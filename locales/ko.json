@@ -10967,5 +10967,6 @@
   "sessions.messageQueue.pausedTitle": "일시 중지된 초안",
   "sessions.messageQueue.pausedCount": "{{count}}개 일시 중지됨",
   "sessions.messageQueue.pausedTag": "일시 중지됨",
-  "sessions.editPendingSendSavedToDraft": "입력창 초안으로 복원했습니다. 현재 프롬프트를 닫으면 표시됩니다."
+  "sessions.editPendingSendSavedToDraft": "입력창 초안으로 복원했습니다. 현재 프롬프트를 닫으면 표시됩니다.",
+  "harness.bootstrap.readyFromEnvironment": "{{name}}에 이미 사용 가능한 모델이 있습니다. 바로 Lody Agent를 설정하거나 아래에서 다른 제공자를 연결하세요."
 }

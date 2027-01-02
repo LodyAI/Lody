@@ -186,25 +186,36 @@ replace the wizard with another setup page. Switching workspace
 or machine resets local action state without discarding durable tasks.
 Skipping the wizard does not mark it complete. Opening a fresh browser session
 against a machine that already has a published Sorbet config and at least one
-saved credential marks local setup complete and enters Settings directly. Review
-retains its progressive check display, but completion also requires an online
-device, a published config, a readable connected provider and an available
-selected model. Optional MCP synchronization remains visible without blocking
-completion. Once the first step meets the same conditions, its primary action is
-already **Open chat**; the later steps only tune defaults and stay reachable through
-**Adjust defaults**.
+saved credential or discovered environment/keyless model marks local setup
+complete and enters Settings directly. When a machine already exposes models
+before a Sorbet config is created (`sorbet/models-list` without `configId`,
+Providers protocol v5), the Providers panel offers a 1-click setup action and
+`Setup` treats available models as provider readiness even when `credentials.json`
+holds zero stored entries. On initial readiness without a stored `sessionDefaults`
+main model, `SorbetBridge` seeds a coding-flagship model aligned with the
+workspace's previous default Agent family (deprioritizing ambient cloud IAM
+behind explicit providers). Review retains its progressive check display,
+requiring an online device, a published config, a readable connected provider
+(or available models) and an available selected model. Optional MCP
+synchronization remains visible without blocking completion. Once the first step
+meets the same conditions, its primary action is already **Open chat**; the
+later steps only tune defaults and stay reachable through **Adjust defaults**.
 
 **Open chat** opens the workspace composer (the new-chat sheet on narrow screens)
-without sending. An empty draft can use the configured machine and Agent once,
-without changing the workspace’s remembered Agent. A draft with content, run-setting
-edits, a Role or a conflicting project keeps its selection. If settings already
-covers the composer, its project and pin-section address stay intact. In the local
-context the draft needs a project to send, so the first visible project on the
-configured machine is selected — including when that machine's project data only
-arrives after the intent — while projects on other machines stay untouched.
-Opening chat does not change any run settings: a selected Role supplies its run
-configuration; “Use for new conversations” saves a permission in the Provider’s
-`sessionDefaults`, not in the device’s last-used values.
+without sending, and persists the configured machine and Agent as the workspace's
+remembered ordinary Agent (`lody:chatLandingDefaults`) so subsequent conversations
+stay on Lody Agent. When no `AgentRole` or conflicting off-machine project scope
+is active, the current composer switches immediately to Lody Agent while
+preserving any unsent prompt text, pasted drafts, file attachments and images
+and clearing stale per-target run-setting edits. When an `AgentRole` or a
+conflicting project scope is active, the current composer keeps that Role or
+project selection and records Lody Agent as `ordinaryAgentId`/`ordinaryMachineId`.
+If settings already covers the composer, its project and pin-section address
+stay intact. In the local context the draft needs a project to send, so the
+first visible project on the configured machine is selected — including when
+that machine's project data only arrives after the intent — while projects on
+other machines stay untouched. “Use for new conversations” saves a permission in
+the Provider’s `sessionDefaults`, not in the device’s last-used values.
 
 The Lody Agent page exposes saved connections and custom endpoints while the
 initial setup is awaiting authentication, using the pending config on the target

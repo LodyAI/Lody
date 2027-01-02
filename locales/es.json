@@ -10969,5 +10969,6 @@
   "sessions.messageQueue.pausedTitle": "Borradores en pausa",
   "sessions.messageQueue.pausedCount": "{{count}} en pausa",
   "sessions.messageQueue.pausedTag": "En pausa",
-  "sessions.editPendingSendSavedToDraft": "Restaurado al borrador del editor. Aparecerá al cerrar el aviso."
+  "sessions.editPendingSendSavedToDraft": "Restaurado al borrador del editor. Aparecerá al cerrar el aviso.",
+  "harness.bootstrap.readyFromEnvironment": "Ya hay modelos disponibles en {{name}}. Configura Lody Agent directamente o conecta otro proveedor abajo."
 }

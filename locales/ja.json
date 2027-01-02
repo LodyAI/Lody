@@ -10967,5 +10967,6 @@
   "sessions.messageQueue.pausedTitle": "一時停止中の下書き",
   "sessions.messageQueue.pausedCount": "{{count}} 件一時停止中",
   "sessions.messageQueue.pausedTag": "一時停止",
-  "sessions.editPendingSendSavedToDraft": "入力欄の下書きに復元しました。現在のプロンプトを閉じると編集できます。"
+  "sessions.editPendingSendSavedToDraft": "入力欄の下書きに復元しました。現在のプロンプトを閉じると編集できます。",
+  "harness.bootstrap.readyFromEnvironment": "{{name}} ではすでに利用可能なモデルがあります。このまま Lody Agent を設定するか、下から別のプロバイダーを接続してください。"
 }

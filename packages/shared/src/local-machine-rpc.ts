@@ -709,7 +709,10 @@ export const SorbetRemoteControlOperationSchema = z.discriminatedUnion('method',
     .object({
       method: z.literal('sorbet/models-list'),
       params: z
-        .object({ configId: AgentConfigIdSchema, providerId: SorbetProviderIdSchema.optional() })
+        .object({
+          configId: AgentConfigIdSchema.optional(),
+          providerId: SorbetProviderIdSchema.optional(),
+        })
         .strict(),
     })
     .strict(),
@@ -1027,7 +1030,10 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('sorbet/models-list'),
     params: z
-      .object({ configId: AgentConfigIdSchema, providerId: SorbetProviderIdSchema.optional() })
+      .object({
+        configId: AgentConfigIdSchema.optional(),
+        providerId: SorbetProviderIdSchema.optional(),
+      })
       .strict(),
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({

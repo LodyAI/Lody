@@ -10966,5 +10966,6 @@
   "sessions.messageQueue.pausedTitle": "Paused drafts",
   "sessions.messageQueue.pausedCount": "{{count}} paused",
   "sessions.messageQueue.pausedTag": "Paused",
-  "sessions.editPendingSendSavedToDraft": "Restored to your composer draft. It will appear once the prompt closes."
+  "sessions.editPendingSendSavedToDraft": "Restored to your composer draft. It will appear once the prompt closes.",
+  "harness.bootstrap.readyFromEnvironment": "Models are already available on {{name}}. Set up Lody Agent directly, or connect another provider below."
 }

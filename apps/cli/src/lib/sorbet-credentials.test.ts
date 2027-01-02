@@ -385,6 +385,19 @@ describe('daemon Sorbet credentials', () => {
     expect(SorbetHostSettingsSchema.parse(await handler.getHostSettings(false))).toEqual({
       sandboxMode: 'workspace-write',
     });
+
+    const preconfigDocument = { getAgentConfigForMachineLaunch: vi.fn(async () => null) };
+    const preconfigHandler = createSorbetCredentialsHandler(preconfigDocument, machine);
+    openSorbetControl.mockResolvedValueOnce(instance);
+    expect(await preconfigHandler.listModels(undefined)).toEqual([
+      {
+        selector: 'anthropic/claude',
+        providerId: 'anthropic',
+        modelId: 'claude',
+        displayName: 'Claude',
+      },
+    ]);
+    expect(preconfigDocument.getAgentConfigForMachineLaunch).not.toHaveBeenCalled();
   });
 
   it('edits an endpoint over its stored definition, keeping what Sorbet discovered', async () => {

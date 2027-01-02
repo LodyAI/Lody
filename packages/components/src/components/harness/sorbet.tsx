@@ -9,7 +9,15 @@
  */
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useAtomValue, useSetAtom } from 'jotai';
-import { createContext, useCallback, useContext, useMemo, useRef, type ReactNode } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  type ReactNode,
+} from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   getMachineFlockSorbetStore,
@@ -26,6 +34,7 @@ import {
   SORBET_PROVIDER_ENDPOINTS_PROTOCOL_VERSION,
   SORBET_PROVIDERS_AUTH_MODE_PROTOCOL_VERSION,
   SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION,
+  SORBET_PROVIDERS_PRECONFIG_MODELS_PROTOCOL_VERSION,
   SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION,
   SORBET_REMOTE_RPC_PROTOCOL_VERSION,
   type AgentConfigId,
@@ -39,6 +48,7 @@ import type { SorbetHostSettings, SorbetHostSettingsUpdate } from '@lody/shared/
 import {
   cmdPatchAgentConfigAtom,
   getAgentConfigsByMachineAtomFamily,
+  getAllAgentConfigAtom,
   getAllProviderSetupsAtom,
 } from '@/atoms/agents';
 import { localMachineIdAtom, localProbeAttemptedAtom } from '@/atoms/local-probe';
@@ -46,6 +56,7 @@ import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-flock-agent-configs';
 import { useMachineFlockRows } from '@/hooks/use-machine-flock-rows';
 import { useRefreshMachineAcpCapabilities } from '@/hooks/use-refresh-machine-acp-capabilities';
+import { readChatLandingDefaults } from '@/lib/chat-landing-defaults';
 import { isElectronRenderer } from '@/lib/electron';
 import { EnsureQueryClientProvider } from '@/lib/query-client';
 import {
@@ -65,7 +76,14 @@ import {
 } from '@/queries/sorbet';
 
 import type { AuthenticationMethod } from './catalog';
+import { selectInitialSorbetDefaultModel } from './default-model-alignment';
 import { useHarnessDevices } from './machines';
+import {
+  readSessionDefault,
+  SORBET_MODEL_CONFIG_ID,
+  SORBET_THOUGHT_LEVEL_CONFIG_ID,
+  writeSessionDefault,
+} from './session-defaults';
 import {
   modelSelectorUsesProvider,
   type ConfigurableEndpoint,
@@ -344,6 +362,31 @@ export function supportsSorbetProviderAuthMode(
         machine,
         'sorbetProviders',
         SORBET_PROVIDERS_AUTH_MODE_PROTOCOL_VERSION
+      ))
+  );
+}
+
+/** Whether the machine serves pre-config `sorbet/models-list` without a published `configId`. */
+export function supportsSorbetPreconfigModels(
+  machine: MachineViewMeta,
+  localMachineId: MachineId | null
+) {
+  return (
+    machineSupportsProtocolCapability(
+      machine,
+      machine.id === localMachineId ? 'sorbetProviders' : 'sorbetProvidersRemote',
+      SORBET_PROVIDERS_PRECONFIG_MODELS_PROTOCOL_VERSION
+    ) ||
+    (machine.id !== localMachineId &&
+      machineSupportsProtocolCapability(
+        machine,
+        MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+        SORBET_REMOTE_RPC_PROTOCOL_VERSION
+      ) &&
+      machineSupportsProtocolCapability(
+        machine,
+        'sorbetProviders',
+        SORBET_PROVIDERS_PRECONFIG_MODELS_PROTOCOL_VERSION
       ))
   );
 }
@@ -639,6 +682,7 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
   const machineIds = useMemo(() => [...machines.keys()], [machines]);
   useMachineFlockAgentConfigsForMachineIds(machineIds);
   const configs = useAtomValue(getAgentConfigsByMachineAtomFamily(machineId ?? undefined));
+  const allConfigs = useAtomValue(getAllAgentConfigAtom);
   const setups = useAtomValue(getAllProviderSetupsAtom);
   const patchAgentConfig = useSetAtom(cmdPatchAgentConfigAtom);
   const mirrorRows = useMachineFlockRows(machineId, { families: ['sorbetStore'] });
@@ -687,8 +731,20 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
     })
   );
 
+  const preconfigModelsCapable = Boolean(
+    machine && supportsSorbetPreconfigModels(machine, localMachineId)
+  );
   const storeRpcEnabled =
     !effectiveLoading && hasMachine && access === 'store' && Boolean(target) && Boolean(runtime);
+  const preconfigModelsEnabled =
+    !effectiveLoading &&
+    hasMachine &&
+    access === 'store' &&
+    !target &&
+    !pendingSetup &&
+    preconfigModelsCapable &&
+    Boolean(runtime);
+  const modelsRpcEnabled = storeRpcEnabled || preconfigModelsEnabled;
 
   const credentialsQuery = useQuery(
     sorbetCredentialsQueryOptions({
@@ -712,9 +768,9 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
     sorbetModelsQueryOptions({
       runtime,
       workspaceId: workspaceScope,
-      machineId: target?.machineId ?? null,
+      machineId: target?.machineId ?? machineId,
       configId: target?.configId ?? null,
-      enabled: storeRpcEnabled,
+      enabled: modelsRpcEnabled,
     })
   );
 
@@ -865,14 +921,14 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
         mirroredAt: null,
         credentials: EMPTY_CREDENTIALS,
         customs: EMPTY_CUSTOMS,
-        models: EMPTY_MODELS,
+        models: preconfigModelsEnabled ? (modelsQuery.data ?? EMPTY_MODELS) : EMPTY_MODELS,
         authenticationMethods,
         authenticationStatus,
         configurableEndpoints,
         localProbeResults,
         localProbeScanning,
         credentialsFetching: false,
-        modelsFetching: false,
+        modelsFetching: Boolean(preconfigModelsEnabled && modelsQuery.isFetching),
       };
     }
     if (!runtime) {
@@ -934,6 +990,7 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
     mirrored,
     modelsQuery.data,
     modelsQuery.isFetching,
+    preconfigModelsEnabled,
     providerEndpointsQuery.data,
     providersQuery.data,
     providersQuery.isError,
@@ -947,6 +1004,63 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
   refreshCapabilitiesRef.current = refreshCapabilities;
   const publishedTargetRef = useRef(publishedTarget);
   publishedTargetRef.current = publishedTarget;
+  const alignedConfigsRef = useRef(new Set<string>());
+
+  useEffect(() => {
+    if (!publishedTarget || sorbetState.status !== 'ready' || sorbetState.models.length === 0) {
+      return;
+    }
+    const defaultIds = {
+      model: SORBET_MODEL_CONFIG_ID,
+      effort: SORBET_THOUGHT_LEVEL_CONFIG_ID,
+    };
+    if (readSessionDefault(publishedTarget.config.sessionDefaults, 'mainModel', defaultIds)) {
+      return;
+    }
+    const alignKey = `${workspaceScope}:${publishedTarget.machineId}:${publishedTarget.configId}`;
+    if (alignedConfigsRef.current.has(alignKey)) return;
+
+    const landingDefaults = readChatLandingDefaults(workspaceScope);
+    const previousDefaultAgentId =
+      landingDefaults?.ordinaryAgentId ?? landingDefaults?.agentId ?? null;
+    const previousConfig = previousDefaultAgentId
+      ? allConfigs.find((candidate) => candidate.id === previousDefaultAgentId)
+      : undefined;
+    const previousAgentType =
+      previousConfig && !isSorbetConfig(previousConfig) ? previousConfig.agentType : null;
+    const alignedSelector = selectInitialSorbetDefaultModel({
+      models: sorbetState.models,
+      previousAgentType,
+    });
+    if (!alignedSelector) return;
+
+    alignedConfigsRef.current.add(alignKey);
+    void Promise.resolve(
+      patchAgentConfig({
+        config: publishedTarget.config,
+        patch: (latest) => {
+          if (readSessionDefault(latest.sessionDefaults, 'mainModel', defaultIds)) {
+            return {};
+          }
+          return {
+            sessionDefaults: writeSessionDefault(
+              latest.sessionDefaults,
+              'mainModel',
+              alignedSelector,
+              defaultIds
+            ),
+          };
+        },
+      })
+    ).catch(() => {});
+  }, [
+    allConfigs,
+    patchAgentConfig,
+    publishedTarget,
+    sorbetState.models,
+    sorbetState.status,
+    workspaceScope,
+  ]);
   const hostClearRef = useRef({
     machineId,
     workspaceScope,
@@ -1083,16 +1197,34 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
         },
         refresh: async () => {
           if (machineId) {
-            await queryClient.invalidateQueries({
-              queryKey: sorbetQueryKeys.authCatalog(workspaceScope, machineId),
-            });
+            await Promise.all([
+              queryClient.invalidateQueries({
+                queryKey: sorbetQueryKeys.authCatalog(workspaceScope, machineId),
+              }),
+              ...(preconfigModelsCapable
+                ? [
+                    queryClient.invalidateQueries({
+                      queryKey: sorbetQueryKeys.preconfigModels(workspaceScope, machineId),
+                    }),
+                  ]
+                : []),
+            ]);
           }
         },
         syncStore: async () => {
           if (machineId) {
-            await queryClient.invalidateQueries({
-              queryKey: sorbetQueryKeys.authCatalog(workspaceScope, machineId),
-            });
+            await Promise.all([
+              queryClient.invalidateQueries({
+                queryKey: sorbetQueryKeys.authCatalog(workspaceScope, machineId),
+              }),
+              ...(preconfigModelsCapable
+                ? [
+                    queryClient.invalidateQueries({
+                      queryKey: sorbetQueryKeys.preconfigModels(workspaceScope, machineId),
+                    }),
+                  ]
+                : []),
+            ]);
           }
         },
         updateHostSettings: (patch) => hostClearRef.current.updateHostSettings(patch),

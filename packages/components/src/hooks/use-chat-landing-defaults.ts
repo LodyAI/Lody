@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   AgentConfigId,
   AgentConfigMeta,
@@ -179,10 +179,16 @@ export function useChatLandingDefaults({
 
     // Apply agent selection
     let agentRestored = false;
-    if (!selectedAgent && (stored?.agentId || stored?.machineId)) {
+    const preferredStoredAgentId = stored?.agentRoleId
+      ? (stored.agentId ?? null)
+      : (stored?.ordinaryAgentId ?? stored?.agentId ?? null);
+    const preferredStoredMachineId = stored?.agentRoleId
+      ? (stored.machineId ?? null)
+      : (stored?.ordinaryMachineId ?? stored?.machineId ?? null);
+    if (!selectedAgent && (preferredStoredAgentId || preferredStoredMachineId)) {
       const resolvedSelection = resolvePreferredChatLandingAgentSelection({
-        preferredAgentId: stored.agentId ?? null,
-        preferredMachineId: stored.machineId ?? null,
+        preferredAgentId: preferredStoredAgentId,
+        preferredMachineId: preferredStoredMachineId,
         requiredMachineId,
         executorConfigs,
         machines,
@@ -278,18 +284,27 @@ export function useChatLandingDefaults({
       automaticFallback && isSameSelection(selectedAgent, automaticFallback.fallback)
         ? automaticFallback.intended
         : selectedAgent;
+    const effectiveRoleId =
+      selectedAgentRoleId === undefined ? (previous?.agentRoleId ?? null) : selectedAgentRoleId;
+    const nextAgentId = persistedAgent?.agentId ?? previous?.agentId ?? null;
+    const nextMachineId = persistedAgent?.machineId ?? previous?.machineId ?? null;
     writeChatLandingDefaults(workspaceId, {
       lastUsedProject: previous?.lastUsedProject,
       contextType,
-      agentId: persistedAgent?.agentId ?? previous?.agentId ?? null,
-      machineId: persistedAgent?.machineId ?? previous?.machineId ?? null,
+      agentId: nextAgentId,
+      machineId: nextMachineId,
+      ordinaryAgentId: effectiveRoleId
+        ? (previous?.ordinaryAgentId ?? previous?.agentId ?? nextAgentId)
+        : nextAgentId,
+      ordinaryMachineId: effectiveRoleId
+        ? (previous?.ordinaryMachineId ?? previous?.machineId ?? nextMachineId)
+        : nextMachineId,
       repoFullName: selectedRepo ?? null,
       branch: selectedBranch ?? null,
       localMachineId: selectedLocalProject?.machineId ?? null,
       localProjectId: selectedLocalProject?.localProjectId ?? null,
       localBranch: selectedLocalBranch ?? null,
-      agentRoleId:
-        selectedAgentRoleId === undefined ? (previous?.agentRoleId ?? null) : selectedAgentRoleId,
+      agentRoleId: effectiveRoleId,
     });
   }, [
     workspaceId,
@@ -429,5 +444,9 @@ export function useChatLandingDefaults({
     workspaceId,
   ]);
 
-  return { defaultsReady: canPersist, repoDefaultsReady };
+  const clearAutomaticFallback = useCallback(() => {
+    automaticFallbackRef.current = null;
+  }, []);
+
+  return { defaultsReady: canPersist, repoDefaultsReady, clearAutomaticFallback };
 }
