@@ -184,7 +184,7 @@ impl TurnImageGenState {
 }
 
 fn is_local_workspace(workspace_id: &str) -> bool {
-    workspace_id == "local"
+    lody_ports::names_local_workspace(workspace_id)
 }
 
 fn resolve_saved_path(saved_path: Option<&str>, host_workdir: Option<&Path>) -> Option<PathBuf> {
@@ -800,6 +800,110 @@ mod tests {
             assert!(items[0]["images"][0].get("downloadUrl").is_none());
             assert_eq!(items[0]["images"][0]["mimeType"], "image/png");
         }
+    }
+
+    #[test]
+    fn lw_local_workspace_stores_generated_images_locally_even_when_signed_in_and_never_uploads_to_cloud()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cloud = make_stub_backend();
+        let (deps_signed_in, attachments_signed_in) =
+            make_deps(dir.path(), Some(Arc::clone(&cloud) as Arc<dyn BackendPort>));
+        let dp_signed_in = Arc::new(RecordingDataPlane {
+            appended_items: Mutex::new(Vec::new()),
+        });
+        let lw = WorkspaceId("lw_local_demo_1".to_string());
+        let inline = AcpInlineImage {
+            data: TINY_PNG_B64.to_string(),
+            mime_type: "image/png".to_string(),
+            uri: Some("gen-local.png".to_string()),
+        };
+
+        // 1. Signed-in daemon with a real `lw_*` local workspace must store locally, never call cloud upload.
+        let ctx_signed_in = ImageGenUploadContext {
+            deps: deps_signed_in,
+            data_plane: Arc::clone(&dp_signed_in) as Arc<dyn DataPlaneSyncPort>,
+            attachments: attachments_signed_in,
+            local_e2ee_control: Arc::new(RwLock::new(None)),
+            push_sink: Arc::new(RwLock::new(None)),
+            roost_mutated: Arc::new(RwLock::new(None)),
+            workspace_id: lw.clone(),
+            session_id: "sess-lw-1".to_string(),
+            workspace_encrypted: false,
+            is_roost: false,
+            host_workdir: Some(dir.path().to_path_buf()),
+        };
+        upload_and_attach_image(
+            &ctx_signed_in,
+            Some("asst-lw-1"),
+            "call-lw-1",
+            None,
+            Some(&inline),
+        )
+        .expect("lw_* local workspace must store image locally when signed in");
+        assert_eq!(
+            cloud.uploader.calls.load(Ordering::SeqCst),
+            0,
+            "lw_* local workspace must never send generated images to cloud_attachment_upload"
+        );
+        assert_eq!(dp_signed_in.appended_items.lock().len(), 1);
+
+        // 2. Local-only (signed-out) daemon with `lw_*` must also attach locally instead of failing Unavailable.
+        let (deps_offline, attachments_offline) = make_deps(dir.path(), None);
+        let dp_offline = Arc::new(RecordingDataPlane {
+            appended_items: Mutex::new(Vec::new()),
+        });
+        let ctx_offline = ImageGenUploadContext {
+            deps: deps_offline,
+            data_plane: Arc::clone(&dp_offline) as Arc<dyn DataPlaneSyncPort>,
+            attachments: attachments_offline,
+            local_e2ee_control: Arc::new(RwLock::new(None)),
+            push_sink: Arc::new(RwLock::new(None)),
+            roost_mutated: Arc::new(RwLock::new(None)),
+            workspace_id: lw,
+            session_id: "sess-lw-2".to_string(),
+            workspace_encrypted: false,
+            is_roost: false,
+            host_workdir: Some(dir.path().to_path_buf()),
+        };
+        upload_and_attach_image(
+            &ctx_offline,
+            Some("asst-lw-2"),
+            "call-lw-2",
+            None,
+            Some(&inline),
+        )
+        .expect("lw_* local workspace must attach image locally without cloud backend");
+        assert_eq!(dp_offline.appended_items.lock().len(), 1);
+
+        // 3. Control: non-local cloud workspace still uses cloud_attachment_upload.
+        let (deps_cloud, attachments_cloud) =
+            make_deps(dir.path(), Some(Arc::clone(&cloud) as Arc<dyn BackendPort>));
+        let dp_cloud = Arc::new(RecordingDataPlane {
+            appended_items: Mutex::new(Vec::new()),
+        });
+        let ctx_cloud = ImageGenUploadContext {
+            deps: deps_cloud,
+            data_plane: Arc::clone(&dp_cloud) as Arc<dyn DataPlaneSyncPort>,
+            attachments: attachments_cloud,
+            local_e2ee_control: Arc::new(RwLock::new(None)),
+            push_sink: Arc::new(RwLock::new(None)),
+            roost_mutated: Arc::new(RwLock::new(None)),
+            workspace_id: WorkspaceId("ws_cloud_1".to_string()),
+            session_id: "sess-cloud-1".to_string(),
+            workspace_encrypted: false,
+            is_roost: false,
+            host_workdir: Some(dir.path().to_path_buf()),
+        };
+        upload_and_attach_image(
+            &ctx_cloud,
+            Some("asst-cloud-1"),
+            "call-cloud-1",
+            None,
+            Some(&inline),
+        )
+        .expect("cloud workspace must upload via cloud backend");
+        assert_eq!(cloud.uploader.calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
