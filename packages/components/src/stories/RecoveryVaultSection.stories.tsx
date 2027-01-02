@@ -427,3 +427,61 @@ const themeStyles = stylex.create({
     padding: 'calc(var(--spacing) * 4)',
   },
 });
+
+const SYNTHETIC_PASSPHRASE = 'synthetic passphrase only';
+
+/** The confirmation differs, which is said where its hint was. */
+export const CreateWithPasswordMismatch: Story = {
+  args: NoVault.args,
+  play: async ({ canvasElement }) => {
+    await userEvent.click(
+      await within(canvasElement).findByRole('button', { name: 'Set up with password' })
+    );
+    const body = within(document.body);
+    await userEvent.type(
+      await body.findByTestId('e2ee-recovery-new-password'),
+      SYNTHETIC_PASSPHRASE
+    );
+    await userEvent.type(body.getByTestId('e2ee-recovery-confirm-password'), 'synthetic pass');
+  },
+};
+
+/** Without a passkey, changing asks for the current password or the saved file. */
+export const ChangePassword: Story = {
+  args: {
+    plan: {
+      hasVault: true,
+      replaceable: true,
+      replacing: false,
+      methods: { hasFile: true, hasPassword: true, hasPasskey: false },
+      covered: [workspace('a', 'Design', { kind: 'verified', update: 3 })],
+      uncovered: [],
+    },
+  },
+  play: async ({ canvasElement }) => {
+    await userEvent.click(await within(canvasElement).findByTestId('e2ee-recovery-more-password'));
+    const body = within(document.body);
+    await userEvent.click(await body.findByRole('menuitem', { name: 'Change' }));
+    await expect(await body.findByTestId('e2ee-recovery-current-password')).toBeVisible();
+  },
+};
+
+export const UnlockWithPassword: Story = {
+  args: ReadySinglePassword.args,
+  play: async ({ canvasElement }) => {
+    await userEvent.click(await within(canvasElement).findByTestId('e2ee-recovery-more-passkey'));
+    const body = within(document.body);
+    await userEvent.click((await body.findAllByRole('menuitem'))[0]!);
+    await expect(await body.findByTestId('e2ee-recovery-unlock-password')).toBeVisible();
+  },
+};
+
+export const NameFirstPasskey: Story = {
+  args: NoVault.args,
+  play: async ({ canvasElement }) => {
+    await userEvent.click(
+      await within(canvasElement).findByRole('button', { name: 'Set up with passkey' })
+    );
+    await expect(await within(document.body).findByRole('alertdialog')).toBeVisible();
+  },
+};
