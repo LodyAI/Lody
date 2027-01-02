@@ -100,3 +100,92 @@ describe('mermaid colors for copies that leave the block', () => {
     host.remove();
   });
 });
+
+describe('CommonMark AST transcript code-fence extraction', () => {
+  it('parses 4-backtick outer fences, tilde fences, and streaming open state while ignoring indented, inline, blockquote, and list fences', async () => {
+    const { fenceOrdinal, fences } = await import('../src/plugins/transcript-surfaces');
+
+    // Fast path for plain prose without fences.
+    expect(fences('Plain assistant prose with `inline` code only.')).toEqual([]);
+
+    // 4-space indented code blocks, inline code spans, blockquotes, and list items are ignored
+    // so TranscriptMarkdown never slices mid-container.
+    const nestedAndIndented = [
+      'Paragraph with ```inline-span``` inside.',
+      '',
+      '    ```mermaid',
+      '    indented-->ignored',
+      '    ```',
+      '',
+      '> ```mermaid',
+      '> quoted-->ignored',
+      '> ```',
+      '',
+      '- list item',
+      '  ```mermaid',
+      '  listed-->ignored',
+      '  ```',
+    ].join('\n');
+    expect(fences(nestedAndIndented)).toEqual([]);
+
+    // 4-backtick outer fence containing 3-backtick inner lines stays open until 4+ backticks close it.
+    const streamingFourBacktick = [
+      '````markdown title="nested.md"',
+      'Here is an inner diagram:',
+      '```mermaid',
+      'graph TD',
+      '  A-->B',
+      '```',
+    ].join('\n');
+    expect(fences(streamingFourBacktick)).toEqual([
+      expect.objectContaining({
+        language: 'markdown',
+        meta: 'title="nested.md"',
+        open: true,
+        code: ['Here is an inner diagram:', '```mermaid', 'graph TD', '  A-->B', '```'].join('\n'),
+      }),
+    ]);
+
+    const closedFourBacktickAndTilde = [
+      streamingFourBacktick,
+      '````',
+      '',
+      '~~~mermaid theme=dark',
+      'graph LR',
+      '  X-->Y',
+      '~~~',
+    ].join('\n');
+    const extracted = fences(closedFourBacktickAndTilde);
+    expect(extracted).toHaveLength(2);
+    expect(extracted[0]).toMatchObject({
+      language: 'markdown',
+      meta: 'title="nested.md"',
+      open: false,
+      code: ['Here is an inner diagram:', '```mermaid', 'graph TD', '  A-->B', '```'].join('\n'),
+    });
+    expect(extracted[1]).toMatchObject({
+      language: 'mermaid',
+      meta: 'theme=dark',
+      open: false,
+      code: 'graph LR\n  X-->Y',
+    });
+
+    // Unclosed streaming chunks keep open: true until closing fence arrives.
+    expect(fences('```mermaid')).toMatchObject([{ language: 'mermaid', code: '', open: true }]);
+    expect(fences('```mermaid\ngraph TD')).toMatchObject([
+      { language: 'mermaid', code: 'graph TD', open: true },
+    ]);
+    expect(fences('```mermaid\ngraph TD\n```')).toMatchObject([
+      { language: 'mermaid', code: 'graph TD', open: false },
+    ]);
+
+    // fenceOrdinal counts only top-level fenced blocks deterministically across MessageContent items.
+    const items = [
+      { type: 'text' as const, text: `${nestedAndIndented}\n\n\`\`\`mermaid\nA-->B\n\`\`\`` },
+      { type: 'text' as const, text: '~~~chart\n1,2,3\n~~~' },
+    ];
+    expect(fenceOrdinal(items, 0)).toBe(0);
+    expect(fenceOrdinal(items, 1)).toBe(1);
+    expect(fenceOrdinal(items, 2)).toBe(2);
+  });
+});

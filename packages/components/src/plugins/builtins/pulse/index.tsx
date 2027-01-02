@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
+import { useRouter, useRouterState } from '@tanstack/react-router';
 import { useTranslation } from 'react-i18next';
 import { Activity } from 'lucide-react';
 import {
@@ -51,9 +52,21 @@ const styles = stylex.create({
   },
 });
 
+function PulsePathnameProbe({ onChange }: { onChange: (pathname: string) => void }) {
+  const pathname = useRouterState({ select: (state) => state.location.pathname });
+  useLayoutEffect(() => {
+    onChange(pathname);
+  }, [onChange, pathname]);
+  return null;
+}
+
 function PulseSidebarEntry({ workspace }: SidebarItemProps) {
   const lody = useLody();
   const prefs = usePulsePreferences();
+  const router = useRouter({ warn: false }) as ReturnType<typeof useRouter> | undefined;
+  const [pathname, setPathname] = useState<string | undefined>(
+    () => router?.state.location.pathname
+  );
   const sessionsQuery = useLodyQuery(workspace, lodyQueries.sessions, {
     archived: false,
     limit: 120,
@@ -69,20 +82,28 @@ function PulseSidebarEntry({ workspace }: SidebarItemProps) {
     else if (s.status === 'busy') runningCount += 1;
   }
   const activeTotal = runningCount + waitingCount;
+  const activePathname = router ? pathname : undefined;
+  const isPulseActive = Boolean(
+    activePathname && /^\/[^/]+\/p\/pulse\/overview(?:\/|$)/.test(activePathname)
+  );
 
   return (
-    <SidebarRow
-      icon={<Activity {...stylex.props(styles.sidebarIcon)} />}
-      label="Pulse"
-      trailing={
-        activeTotal > 0 ? (
-          <Badge tone={waitingCount > 0 ? 'warning' : 'running'}>{activeTotal}</Badge>
-        ) : undefined
-      }
-      onClick={() =>
-        lody.screens.open(workspace, 'overview', activeTotal > 0 ? { tab: 'active' } : undefined)
-      }
-    />
+    <>
+      {router ? <PulsePathnameProbe onChange={setPathname} /> : null}
+      <SidebarRow
+        active={isPulseActive}
+        icon={<Activity {...stylex.props(styles.sidebarIcon)} />}
+        label="Pulse"
+        trailing={
+          activeTotal > 0 ? (
+            <Badge tone={waitingCount > 0 ? 'warning' : 'running'}>{activeTotal}</Badge>
+          ) : undefined
+        }
+        onClick={() =>
+          lody.screens.open(workspace, 'overview', activeTotal > 0 ? { tab: 'active' } : undefined)
+        }
+      />
+    </>
   );
 }
 

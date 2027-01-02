@@ -2,6 +2,7 @@ import { toast } from 'sonner';
 import type { LodyClient } from '@lody/plugin-sdk/client';
 import { openExternalUrl } from '../lib/native-browser';
 import { copyTextToClipboard } from '../lib/clipboard';
+import { requestPluginConfirmation } from './plugin-confirm-dialog';
 
 export function pluginUi(title: string, signal: AbortSignal): LodyClient['ui'] {
   return {
@@ -11,7 +12,7 @@ export function pluginUi(title: string, signal: AbortSignal): LodyClient['ui'] {
     },
     async confirm(message) {
       signal.throwIfAborted();
-      return window.confirm(title + '\n\n' + message);
+      return requestPluginConfirmation({ title, description: message, signal });
     },
     async openExternalUrl(value) {
       signal.throwIfAborted();

@@ -66,6 +66,7 @@ import {
   Unlink,
   Users,
   SquareArrowOutUpRight,
+  X,
 } from 'lucide-react';
 import { CuidaSidebarExpandOutline } from '@lody/ui';
 import { SidebarHistoryControls } from '../sidebar-history-controls';
@@ -131,7 +132,7 @@ import {
   type DraftSessionSendPayload,
 } from '@/components/sessions/draft-session-chat-interface';
 import { SessionMentionDropLayer } from '@/components/sessions/session-mention-drop-layer';
-import { PluginSessionActions } from '../../plugins/shell-surfaces';
+import { PluginSessionActions, usePluginPanelTitle } from '../../plugins/shell-surfaces';
 import { eventRefs } from '../../plugins/session-events';
 import { BaseHeader } from '@/components/page-headers/base-header';
 import { useIsMobile } from '@/hooks/use-mobile';
@@ -975,6 +976,32 @@ const detailStyles = stylex.create({
     height: '100%',
     minHeight: 0,
   },
+  pluginPanelHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    paddingInline: space[3],
+    paddingBlock: space[2],
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: 'hsl(var(--border) / 0.7)',
+    flexShrink: 0,
+  },
+  pluginPanelTitle: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: '0.875rem',
+    fontWeight: 600,
+    color: 'hsl(var(--foreground))',
+  },
+  pluginPanelBody: {
+    flex: '1 1 0%',
+    minHeight: 0,
+    overflowY: 'auto',
+  },
   absoluteFill: {
     position: 'absolute',
     inset: 0,
@@ -1739,6 +1766,14 @@ const SessionDetail = ({
     isStandaloneOptimisticForkPlacement(activeOptimisticWorktreeFork.placement)
       ? activeOptimisticWorktreeFork.optimisticMeta
       : null);
+  const [activePluginId, activePanelId] =
+    new URLSearchParams(panelSearch).get('panel')?.split(':') ?? [];
+  const pluginPanelTitle = usePluginPanelTitle(
+    currentWorkspaceId ?? undefined,
+    activePluginId,
+    activePanelId,
+    activeSession?.machineId
+  );
   const hasHostedGitHub = usePlatformCapability('githubIntegration');
   const prLinkOpenDestination = useAtomValue(prLinkOpenDestinationAtom);
   const legacyQueryStatus = useGithubWorkspaceStatus(currentWorkspaceId);
@@ -8263,7 +8298,7 @@ const SessionDetail = ({
                   />
                 )}
                 {pluginPanel && (
-                  <MobilePluginContainer close={closePanel} title={panelId}>
+                  <MobilePluginContainer close={closePanel} title={pluginPanelTitle}>
                     {pluginPanel}
                   </MobilePluginContainer>
                 )}
@@ -9753,10 +9788,22 @@ const SessionDetail = ({
           terminalDock={<TerminalDockHost />}
           secondaryPanel={
             pluginPanel ? (
-              <>
-                <button onClick={closePanel}>{t('common.close')}</button>
-                {pluginPanel}
-              </>
+              <div {...stylex.props(detailStyles.desktopPanelShell)}>
+                <header {...stylex.props(detailStyles.pluginPanelHeader)}>
+                  <span {...stylex.props(detailStyles.pluginPanelTitle)}>{pluginPanelTitle}</span>
+                  <Button
+                    type="button"
+                    size="mini"
+                    variant="ghost"
+                    icon
+                    aria-label={t('common.close')}
+                    onClick={closePanel}
+                  >
+                    <X size={14} />
+                  </Button>
+                </header>
+                <div {...stylex.props(detailStyles.pluginPanelBody)}>{pluginPanel}</div>
+              </div>
             ) : (
               desktopSecondaryPanel
             )

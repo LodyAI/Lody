@@ -2266,10 +2266,12 @@ describe('useSessionActions', () => {
         actions,
         new AbortController().signal
       );
-    const { registerComposerTransform } = await import('../src/plugins/composer-before-send');
+    const { registerComposerTransform, setPluginConfirmHandlerForTests } =
+      await import('../src/plugins/composer-before-send');
     const owner = new AbortController();
     registerComposerTransform(runtime.workspaceId, owner.signal, ({ text }) => `${text}: signed`);
-    const approval = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    const approval = vi.fn<(options: { previewCode?: string }) => boolean>(() => false);
+    setPluginConfirmHandlerForTests(approval);
     try {
       await expect(send()).rejects.toThrow('cancelled');
       expect(rows).toEqual([]);
@@ -2277,7 +2279,7 @@ describe('useSessionActions', () => {
       approval.mockReturnValue(true);
       const receipt = await send();
       expect(approval).toHaveBeenLastCalledWith(
-        'Send this plugin-modified message?\n\nhello: signed'
+        expect.objectContaining({ previewCode: 'hello: signed' })
       );
       expect(signer.signed[0]?.inputConfig).toMatchObject({ prompt: 'hello: signed' });
       expect(rows[0]?.acpSessionConfig).toMatchObject({ prompt: 'hello: signed' });
@@ -2293,7 +2295,7 @@ describe('useSessionActions', () => {
       await expect(send()).rejects.toThrow();
       expect(rows).toHaveLength(1);
     } finally {
-      approval.mockRestore();
+      setPluginConfirmHandlerForTests(null);
       owner.abort();
     }
   });

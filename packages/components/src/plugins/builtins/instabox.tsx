@@ -18,6 +18,7 @@ import {
   PluginConfigForm,
   defineClientPlugin,
   lodyQueries,
+  useLody,
   useLodyQuery,
   useMutation,
   useQuery,
@@ -482,6 +483,7 @@ function InstaboxMachinePanel({
   }>;
 }) {
   const { t } = useTranslation();
+  const lody = useLody();
   const adoptLabelId = useId();
   const adoptHelperId = useId();
   const platform = useContext(PlatformContext);
@@ -719,8 +721,11 @@ function InstaboxMachinePanel({
     );
 
   const handleCopyId = () => {
-    if (!sandbox?.sandboxId || typeof navigator === 'undefined' || !navigator.clipboard) return;
-    void navigator.clipboard.writeText(sandbox.sandboxId).catch(() => {});
+    if (!sandbox?.sandboxId) return;
+    void lody.ui
+      .copyToClipboard(sandbox.sandboxId)
+      .then(() => lody.ui.toast(t('common.copied', 'Copied')))
+      .catch(() => {});
   };
 
   if (!machineEnabled) {

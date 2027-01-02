@@ -2,13 +2,11 @@ import i18next from 'i18next';
 import * as stylex from '@stylexjs/stylex';
 import { Layers } from 'lucide-react';
 import {
-  SidebarRow,
   defineClientPlugin,
   useLody,
   useQuery,
   type MachineRef,
   type MatchedToolRenderProps,
-  type SidebarItemProps,
   type WorkspaceRef,
 } from '@lody/plugin-sdk/client';
 import { Badge } from '@lody/ui/badge';
@@ -86,21 +84,10 @@ function SidebarPendingBadge({ machine }: { machine: MachineRef }) {
   return <Badge tone="running">{deck.data.counts.pending}</Badge>;
 }
 
-function FeedbackTriageSidebarEntry({ workspace }: SidebarItemProps) {
-  const copy = useFeedbackTriageCopy();
-  const lody = useLody();
+function FeedbackTriageSidebarTrailing({ workspace }: { workspace: WorkspaceRef }) {
   const { onlineEnabledMachine } = usePluginTargetMachine(workspace, FEEDBACK_TRIAGE_PLUGIN_ID);
-
-  return (
-    <SidebarRow
-      icon={<Layers size={16} />}
-      label={copy.title}
-      trailing={
-        onlineEnabledMachine ? <SidebarPendingBadge machine={onlineEnabledMachine} /> : undefined
-      }
-      onClick={() => lody.screens.open(workspace, 'deck')}
-    />
-  );
+  if (!onlineEnabledMachine) return null;
+  return <SidebarPendingBadge machine={onlineEnabledMachine} />;
 }
 
 function InlineUpsertCardPreview({ call, session }: MatchedToolRenderProps) {
@@ -153,19 +140,17 @@ function InlineUpsertCardPreview({ call, session }: MatchedToolRenderProps) {
 export default defineClientPlugin((lody) => {
   lody.screens.add({
     id: 'deck',
-    title: i18next.t('extensions.feedbackTriage.title', 'Feedback Triage'),
-    nav: 'command-only',
+    title: () => i18next.t('extensions.feedbackTriage.title', 'Feedback Triage') || 'Feedback Triage',
+    nav: 'sidebar',
+    order: 20,
+    icon: Layers,
+    trailing: FeedbackTriageSidebarTrailing,
     Component: FeedbackTriageScreen,
-  });
-
-  lody.sidebar.headerItems.add({
-    id: 'feedback-triage-sidebar-entry',
-    Component: FeedbackTriageSidebarEntry,
   });
 
   lody.settings.pages.add({
     id: 'feedback-triage',
-    title: i18next.t('extensions.feedbackTriage.title', 'Feedback Triage'),
+    title: i18next.t('extensions.feedbackTriage.title', 'Feedback Triage') || 'Feedback Triage',
     binding: 'workspace',
     Component: FeedbackTriageSettingsPage,
   });
@@ -183,6 +168,6 @@ export default defineClientPlugin((lody) => {
 export {
   FeedbackTriageScreen,
   FeedbackTriageSettingsPage,
-  FeedbackTriageSidebarEntry,
+  FeedbackTriageSidebarTrailing,
   InlineUpsertCardPreview,
 };

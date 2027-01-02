@@ -2382,3 +2382,120 @@ it('hardens readWorkspaceResource PR URLs, HTTP fetch status, and AbortSignal le
     uninstallGitHub();
   }
 });
+
+it('runs composer.beforeSend transforms in descending priority order with pluginId tie-breaking and aborts pending confirmations cleanly', async () => {
+  const { WorkspaceClientPlugins } = await import('../src/plugins/client-host-provider');
+  const { createWorkspacePluginRegistry } =
+    await import('../src/plugins/workspace-plugin-registry');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+  const {
+    confirmPluginPrompt,
+    prepareComposerText,
+    requestPluginConfirmation,
+    setPluginConfirmHandlerForTests,
+  } = await import('../src/plugins/composer-before-send');
+
+  const workspaceId = 'ws-before-send-priority';
+  const owner = new WorkspaceClientPlugins(workspaceId, 'ns-priority');
+  const reads = new WorkspacePluginReads(workspaceId);
+
+  const makeEntry = (
+    pluginId: string,
+    register: import('@lody/plugin-sdk/client').ClientPluginDefinition['register']
+  ): import('../src/plugins/client-host-provider').ClientCatalogInstallation => {
+    const entry: import('../src/plugins/client-host-provider').ClientCatalogInstallation = {
+      workspaceId,
+      machineId: 'm-1',
+      sourceKey: 'workspace',
+      pluginId,
+      digest: `v1-${pluginId}`,
+      enabled: true,
+      dev: {
+        workspaceId,
+        machineId: 'm-1',
+        owner: true,
+        manifest: {
+          id: pluginId,
+          title: pluginId,
+          version: '1.0.0',
+        },
+      },
+      definition: { kind: 'client-plugin', register },
+      registry: (...args) => createWorkspacePluginRegistry(entry, reads, owner)(...args),
+    };
+    return entry;
+  };
+
+  // Register deliberately out of priority and alphabetical order:
+  // - zeta: default priority (0)
+  // - beta: priority 5
+  // - alpha: priority 5 (tie-breaks before beta via pluginId)
+  // - top: priority 10
+  const entries = [
+    makeEntry('zeta', (lody) => {
+      lody.composer.beforeSend(({ text }) => `${text} -> zeta(0)`);
+    }),
+    makeEntry('beta', (lody) => {
+      lody.composer.beforeSend(({ text }) => `${text} -> beta(5)`, { priority: 5 });
+    }),
+    makeEntry('alpha', (lody) => {
+      lody.composer.beforeSend(({ text }) => `${text} -> alpha(5)`, { priority: 5 });
+    }),
+    makeEntry('top', (lody) => {
+      lody.composer.beforeSend(({ text }) => `${text} -> top(10)`, { priority: 10 });
+    }),
+  ];
+
+  try {
+    await owner.update(entries);
+
+    // Without a mounted dialog provider or test handler, confirmPluginPrompt fails closed (false).
+    setPluginConfirmHandlerForTests(null);
+    expect(await confirmPluginPrompt('draft')).toBe(false);
+
+    const observedPreviews: string[] = [];
+    setPluginConfirmHandlerForTests(({ previewCode }) => {
+      observedPreviews.push(previewCode ?? '');
+      return true;
+    });
+
+    const result = await prepareComposerText(
+      workspaceId,
+      'start',
+      new AbortController().signal,
+      () => true,
+      confirmPluginPrompt
+    );
+    expect(result).toEqual({
+      changed: true,
+      text: 'start -> top(10) -> alpha(5) -> beta(5) -> zeta(0)',
+    });
+    expect(observedPreviews).toEqual(['start -> top(10) -> alpha(5) -> beta(5) -> zeta(0)']);
+
+    // Aborting signal while confirmation is awaiting immediately resolves requestPluginConfirmation(false)
+    // and throws AbortError at prepareComposerText's post-confirm signal fence.
+    const pendingConfirm = Promise.withResolvers<boolean>();
+    setPluginConfirmHandlerForTests(() => pendingConfirm.promise);
+    const abortDuringConfirm = new AbortController();
+    const directConfirm = requestPluginConfirmation({
+      title: 'Confirm',
+      description: 'Pending check',
+      signal: abortDuringConfirm.signal,
+    });
+    const preparedDuringAbort = prepareComposerText(
+      workspaceId,
+      'start',
+      abortDuringConfirm.signal,
+      () => true,
+      confirmPluginPrompt
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    abortDuringConfirm.abort();
+    expect(await directConfirm).toBe(false);
+    await expect(preparedDuringAbort).rejects.toMatchObject({ name: 'AbortError' });
+  } finally {
+    setPluginConfirmHandlerForTests(null);
+    await owner.close();
+  }
+});

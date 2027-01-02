@@ -1,8 +1,10 @@
 import { FileIconContext } from '../components/icons/file-icons/context';
+import { NavButton } from '../components/loro-sidebar';
+import { useIsMobile } from '../hooks/use-mobile';
 import { commands } from '../lib/commands/registry';
 import { useVisibleLocalProjects } from '../hooks/use-visible-local-projects';
 import { getLocalProjectVisibilityKey } from '../lib/visible-local-project-index';
-import { Link, useParams, useRouter } from '@tanstack/react-router';
+import { useRouter, useRouterState } from '@tanstack/react-router';
 import { usePluginNavigation } from './routed-navigation';
 
 import { shellIdentity } from './shell-generation';
@@ -15,6 +17,7 @@ import { space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   createContext,
   useContext,
@@ -25,9 +28,9 @@ import {
 } from 'react';
 import { Alert } from '@lody/ui/alert';
 import { Button } from '@lody/ui/button';
+import { Select } from '@lody/ui/select';
 import { useTranslation } from 'react-i18next';
 import {
-  ClientHostProvider,
   type ClientHostBindings,
   type FileEditorProps,
   type SidebarItemProps,
@@ -36,6 +39,7 @@ import {
   type SessionRowSlotProps,
 } from '@lody/plugin-sdk/client';
 import { SurfaceErrorBoundary } from './surface-error-boundary';
+import { MountedPluginHostProvider, type HostTranscriptBindings } from './transcript-surfaces';
 export { SurfaceErrorBoundary };
 
 export type ShellSlotKind =
@@ -65,9 +69,12 @@ type Slot = {
   key: string;
   workspaceId: string;
   kind: ShellSlotKind;
-  title?: string;
+  title?: string | (() => string);
+  inSidebar?: boolean;
   order?: number;
   iconUrl?: string;
+  IconComponent?: ComponentType<{ className?: string; size?: number }>;
+  renderTrailing?: (workspace: WorkspaceRef) => ReactNode;
   machineId?: string;
   pluginId?: string;
   version?: string;
@@ -158,12 +165,19 @@ export class ShellSurfaceRegistry {
       kind: ShellSlotKind,
       id: string,
       C: ComponentType<P>,
-      title?: string,
+      title?: string | (() => string),
       order?: number,
-      iconUrl?: string
+      iconUrl?: string,
+      screenOptions?: {
+        readonly inSidebar?: boolean;
+        readonly IconComponent?: ComponentType<{ className?: string; size?: number }>;
+        readonly TrailingComponent?: ComponentType<{ workspace: WorkspaceRef }>;
+      }
     ) => {
       signal.throwIfAborted();
       const key = surfaceSlotKey(source, id, kind);
+      const inSidebar = screenOptions?.inSidebar ?? order !== undefined;
+      const Trailing = screenOptions?.TrailingComponent;
       const slot: Slot = {
         id,
         identity: shellIdentity(signal, shellGenerationKey(kind, id)),
@@ -175,8 +189,23 @@ export class ShellSurfaceRegistry {
         key,
         kind,
         title,
-        order,
+        inSidebar,
+        order: inSidebar ? (order ?? 0) : order,
         iconUrl,
+        IconComponent: screenOptions?.IconComponent,
+        renderTrailing: Trailing
+          ? (workspace: WorkspaceRef) => (
+              <SurfaceErrorBoundary
+                key={`${key}:trailing`}
+                fallback={null}
+                onCrash={(stack) => report?.(stack)}
+              >
+                <MountedPluginHostProvider bindings={bindings as HostTranscriptBindings}>
+                  <Trailing workspace={workspace} />
+                </MountedPluginHostProvider>
+              </SurfaceErrorBoundary>
+            )
+          : undefined,
         render: (props: unknown, onCrash?: (stack: string) => void, fallback?: ReactNode) => (
           <SurfaceErrorBoundary
             key={key}
@@ -186,9 +215,9 @@ export class ShellSurfaceRegistry {
               onCrash?.(stack);
             }}
           >
-            <ClientHostProvider value={bindings}>
+            <MountedPluginHostProvider bindings={bindings as HostTranscriptBindings}>
               <C {...(props as P)} />
-            </ClientHostProvider>
+            </MountedPluginHostProvider>
           </SurfaceErrorBoundary>
         ),
       };
@@ -538,43 +567,168 @@ export function PluginRowDecorations(props: SessionRowSlotProps & { kind: string
   return renderRowDecorationSlots(slots, props);
 }
 
-function ScreenLinks({ list }: { list: readonly Slot[] }) {
-  const { workspaceName } = useParams({ strict: false });
-  const router = useRouter();
+const screenNavStyles = stylex.create({
+  stack: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '1px',
+  },
+  iconImg: {
+    width: '16px',
+    height: '16px',
+    objectFit: 'contain',
+    flexShrink: 0,
+  },
+});
+
+function readRouterWorkspaceName(
+  router: ReturnType<typeof useRouter> | undefined
+): string | undefined {
+  return router?.state.matches.flatMap(({ params }) =>
+    'workspaceName' in params && typeof params.workspaceName === 'string'
+      ? [params.workspaceName]
+      : []
+  )[0];
+}
+
+function inferWorkspaceNameFromPathname(pathname: string | undefined): string | undefined {
+  if (!pathname) return undefined;
+  const match = /^\/([^/]+)\/(?:p|chat|sessions|projects|settings|today|prs|archive|schedules)(?:\/|$)/.exec(
+    pathname
+  );
+  if (!match?.[1]) return undefined;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return match[1];
+  }
+}
+
+function buildScreenHref(workspaceName: string, pluginId: string, screenId: string): string {
+  return `/${[workspaceName, 'p', pluginId, screenId].map(encodeURIComponent).join('/')}`;
+}
+
+function isScreenPathActive(
+  pathname: string | undefined,
+  workspaceName: string | undefined,
+  pluginId: string | undefined,
+  screenId: string
+): boolean {
+  if (!pathname || !workspaceName || !pluginId) return false;
+  const prefix = buildScreenHref(workspaceName, pluginId, screenId);
+  return pathname === prefix || pathname.startsWith(`${prefix}/`);
+}
+
+function RouterLocationProbe({
+  onChange,
+}: {
+  onChange: (next: { pathname: string; workspaceName?: string }) => void;
+}) {
+  const pathname = useRouterState({ select: (state) => state.location.pathname });
+  const workspaceName = useRouterState({
+    select: (state) =>
+      state.matches.flatMap(({ params }) =>
+        'workspaceName' in params && typeof params.workspaceName === 'string'
+          ? [params.workspaceName]
+          : []
+      )[0],
+  });
+  useLayoutEffect(() => {
+    onChange({ pathname, workspaceName });
+  }, [onChange, pathname, workspaceName]);
+  return null;
+}
+
+function ScreenLinks({
+  list,
+  workspace,
+}: {
+  list: readonly Slot[];
+  workspace: WorkspaceRef;
+}) {
+  const router = useRouter({ warn: false }) as ReturnType<typeof useRouter> | undefined;
+  const isMobile = useIsMobile();
   const { t } = useTranslation();
+  const [routeState, setRouteState] = useState<{ pathname?: string; workspaceName?: string }>(() => ({
+    pathname: router?.state.location.pathname,
+    workspaceName: readRouterWorkspaceName(router),
+  }));
+  const handleRouteChange = useCallback(
+    (next: { pathname: string; workspaceName?: string }) => {
+      setRouteState((prev) =>
+        prev.pathname === next.pathname && prev.workspaceName === next.workspaceName ? prev : next
+      );
+    },
+    []
+  );
+  const pathname = router ? routeState.pathname : undefined;
+  const workspaceName = router
+    ? (routeState.workspaceName ?? inferWorkspaceNameFromPathname(pathname))
+    : undefined;
+  const sorted = useMemo(
+    () =>
+      [...list].sort(
+        (a, b) =>
+          (a.order ?? 0) - (b.order ?? 0) ||
+          (a.pluginId ?? '').localeCompare(b.pluginId ?? '') ||
+          a.id.localeCompare(b.id)
+      ),
+    [list]
+  );
   useEffect(() => {
-    if (!workspaceName) return;
-    const unregister = list.map((s) =>
-      commands.register({
-        id: `plugin-screen:${s.key}`,
-        title: s.title ?? s.id,
-        category: 'Workspace',
-        keybindings: [],
-        run: () =>
-          router.navigate({
-            to: '/$workspaceName/p/$pluginId/$screenId',
-            params: { workspaceName, pluginId: s.pluginId!, screenId: s.id },
-          }),
-      })
+    if (!router || !workspaceName) return;
+    const unregister = sorted.flatMap((s) =>
+      s.pluginId
+        ? [
+            commands.register({
+              id: `plugin-screen:${s.key}`,
+              title: resolveSlotTitle(s.title) ?? s.id,
+              category: 'Workspace',
+              keybindings: [],
+              run: () =>
+                router.navigate({
+                  href: buildScreenHref(workspaceName, s.pluginId!, s.id),
+                }),
+            }),
+          ]
+        : []
     );
     return () => unregister.forEach((remove) => remove());
-  }, [list, router, workspaceName]);
-  if (!workspaceName) return null;
+  }, [router, sorted, workspaceName]);
   return (
-    <nav aria-label={t('plugins.apps')}>
-      <h3>{t('plugins.apps')}</h3>
-      {[...list]
-        .sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
-        .map((s) => (
-          <Link
+    <nav aria-label={t('plugins.apps')} {...stylex.props(screenNavStyles.stack)}>
+      {router ? <RouterLocationProbe onChange={handleRouteChange} /> : null}
+      {sorted.map((s) => {
+        const IconComponent = s.IconComponent;
+        const icon = IconComponent ? (
+          <IconComponent size={16} />
+        ) : s.iconUrl ? (
+          <img
+            src={s.iconUrl}
+            alt=""
+            width={16}
+            height={16}
+            {...stylex.props(screenNavStyles.iconImg)}
+          />
+        ) : null;
+        return (
+          <NavButton
             key={s.key}
-            to="/$workspaceName/p/$pluginId/$screenId"
-            params={{ workspaceName, pluginId: s.pluginId!, screenId: s.id }}
-            activeProps={{ 'aria-current': 'page', style: { fontWeight: 'bold' } }}
-          >
-            {s.title}
-          </Link>
-        ))}
+            isMobile={isMobile}
+            active={isScreenPathActive(pathname, workspaceName, s.pluginId, s.id)}
+            icon={icon}
+            label={resolveSlotTitle(s.title) ?? s.id}
+            action={s.renderTrailing?.(workspace)}
+            onClick={() => {
+              if (router && workspaceName && s.pluginId) {
+                void router.navigate({
+                  href: buildScreenHref(workspaceName, s.pluginId, s.id),
+                });
+              }
+            }}
+          />
+        );
+      })}
     </nav>
   );
 }
@@ -593,7 +747,10 @@ export function PluginSidebar({
   const views = useShellSlots(workspaceId, 'view');
   const footers = useShellSlots(workspaceId, 'footer');
   const statusItems = useShellSlots(workspaceId, 'statusItem');
-  const screens = useMemo(() => screenSlots.filter((s) => s.order !== undefined), [screenSlots]);
+  const screens = useMemo(
+    () => screenSlots.filter((s) => s.inSidebar ?? s.order !== undefined),
+    [screenSlots]
+  );
   const [selected, select] = useState<AbortSignal>();
   const { t } = useTranslation();
   const active = views.find((s) => s.identity === selected);
@@ -615,7 +772,7 @@ export function PluginSidebar({
   return (
     <SidebarWorkspace.Provider value={workspaceId}>
       {headers.map((s) => s.render(props))}
-      {screens.length > 0 && <ScreenLinks list={screens} />}
+      {screens.length > 0 && <ScreenLinks list={screens} workspace={props.workspace} />}
       {views.length > 0 && (
         <>
           <Button aria-pressed={!active} onClick={() => select(undefined)}>
@@ -623,7 +780,7 @@ export function PluginSidebar({
           </Button>
           {views.map((s) => (
             <Button key={s.key} aria-pressed={active === s} onClick={() => select(s.identity)}>
-              {s.title}
+              {resolveSlotTitle(s.title)}
             </Button>
           ))}
         </>
@@ -639,6 +796,36 @@ export function PluginSidebar({
   );
 }
 
+function resolveSlotTitle(title: string | (() => string) | undefined): string | undefined {
+  return typeof title === 'function' ? title() : title;
+}
+
+const projectHeaderStyles = stylex.create({
+  header: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    paddingInline: space[4],
+    paddingBlock: space[2],
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    color: colors.secondaryLabel,
+  },
+  projectName: {
+    color: colors.secondaryLabel,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  staticTitle: {
+    color: colors.label,
+    fontWeight: 600,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+});
+
 function ProjectPageHeader({
   slot,
   pages,
@@ -648,29 +835,45 @@ function ProjectPageHeader({
   pages: readonly Slot[];
   project: { machineId: string; projectId: string };
 }) {
-  const { workspaceName } = useParams({ strict: false });
+  const router = useRouter({ warn: false }) as ReturnType<typeof useRouter> | undefined;
+  const workspaceName = router?.state.matches.flatMap(({ params }) =>
+    'workspaceName' in params && typeof params.workspaceName === 'string'
+      ? [params.workspaceName]
+      : []
+  )[0];
   const { projects } = useVisibleLocalProjects();
   const route = usePluginNavigation();
   const projectName =
     projects.get(getLocalProjectVisibilityKey(project.machineId, project.projectId))?.project
       .name ?? project.projectId;
+  const slotTitle = resolveSlotTitle(slot.title) ?? slot.id;
   return (
-    <header>
-      {projectName} /{' '}
-      <select
-        aria-label={slot.title}
-        value={slot.key}
-        onChange={(e) => {
-          const next = pages.find((p) => p.key === e.currentTarget.value);
-          if (next && workspaceName) route(next.pluginId!, next.id, 'project', {}, project);
-        }}
-      >
-        {pages.map((p) => (
-          <option key={p.key} value={p.key}>
-            {p.title}
-          </option>
-        ))}
-      </select>
+    <header {...stylex.props(projectHeaderStyles.header)}>
+      <span {...stylex.props(projectHeaderStyles.projectName)}>{projectName}</span>
+      <span aria-hidden="true">/</span>
+      {pages.length > 1 ? (
+        <Select.Root
+          items={pages.map((p) => ({ value: p.key, label: resolveSlotTitle(p.title) ?? p.id }))}
+          value={slot.key}
+          onValueChange={(nextKey) => {
+            const next = pages.find((p) => p.key === nextKey);
+            if (next && workspaceName) route(next.pluginId!, next.id, 'project', {}, project);
+          }}
+        >
+          <Select.Trigger size="small" aria-label={slotTitle}>
+            <Select.Value />
+          </Select.Trigger>
+          <Select.Content>
+            {pages.map((p) => (
+              <Select.Item key={p.key} value={p.key}>
+                {resolveSlotTitle(p.title) ?? p.id}
+              </Select.Item>
+            ))}
+          </Select.Content>
+        </Select.Root>
+      ) : (
+        <span {...stylex.props(projectHeaderStyles.staticTitle)}>{slotTitle}</span>
+      )}
     </header>
   );
 }
@@ -798,7 +1001,7 @@ export function PluginComposerActions(
   return matched.map((s) =>
     s.kind === 'panel' ? (
       <Button key={s.key} onClick={() => route(s.pluginId!, s.id, 'panel', {}, props.session)}>
-        {s.title}
+        {resolveSlotTitle(s.title)}
       </Button>
     ) : (
       s.render(props)
@@ -822,7 +1025,7 @@ export function PluginProjectMenu({
         key={s.key}
         onClick={() => route(s.pluginId!, s.id, 'project', {}, { machineId, projectId })}
       >
-        {s.title}
+        {resolveSlotTitle(s.title)}
       </ContextMenu.Item>
     ));
 }
@@ -844,7 +1047,7 @@ export function ProjectPluginSettings(props: {
     .filter((s) => s.machineId === props.machineId)
     .map((s) => (
       <section key={s.key}>
-        <h3 {...stylex.props(pluginPageStyles.title)}>{s.title}</h3>
+        <h3 {...stylex.props(pluginPageStyles.title)}>{resolveSlotTitle(s.title)}</h3>
         <div {...stylex.props(pluginPageStyles.body)}>
           {s.render(
             { workspace: { workspaceId: props.workspaceId }, project: props, params: {} },
@@ -959,11 +1162,13 @@ export function PluginInstallationSettings({
     workspacePages,
     page,
   });
-  return slots.map((s) => (
-    <section key={s.key}>
-      {s.title && !(hideSingleTitle && slots.length === 1) ? (
-        <h3 {...stylex.props(pluginPageStyles.title)}>{s.title}</h3>
-      ) : null}
+  return slots.map((s) => {
+    const title = resolveSlotTitle(s.title);
+    return (
+      <section key={s.key}>
+        {title && !(hideSingleTitle && slots.length === 1) ? (
+          <h3 {...stylex.props(pluginPageStyles.title)}>{title}</h3>
+        ) : null}
       <div {...stylex.props(pluginPageStyles.body)}>
         {s.render(
           {
@@ -979,7 +1184,8 @@ export function PluginInstallationSettings({
         )}
       </div>
     </section>
-  ));
+    );
+  });
 }
 
 // File rows only carry paths, so only workspace-wide editors can supply their icons.
@@ -1022,4 +1228,21 @@ export function usePluginSlot(
   return useShellSlots(workspaceId, kind).find(
     (s) => s.pluginId === pluginId && s.id === id && (!machineId || s.machineId === machineId)
   );
+}
+
+export function usePluginPanelTitle(
+  workspaceId: string | undefined,
+  pluginId: string | undefined,
+  panelId: string | undefined,
+  machineId?: string
+): string | undefined {
+  const panels = useShellSlots(workspaceId, 'panel');
+  if (!pluginId || !panelId) return panelId;
+  const slot = panels.find(
+    (s) =>
+      s.pluginId === pluginId &&
+      s.id === panelId &&
+      (!machineId || !s.machineId || s.machineId === machineId)
+  );
+  return resolveSlotTitle(slot?.title) || panelId;
 }

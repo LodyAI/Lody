@@ -17,6 +17,7 @@ import {
   releaseWorkspaceSettingsFieldsRegistry,
   type SettingsFieldsSlotRegistry,
 } from './settings-fields';
+import { PluginConfirmDialogProvider } from './plugin-confirm-dialog';
 import {
   acquireWorkspaceDiagnosticsStore,
   releaseWorkspaceDiagnosticsStore,
@@ -895,10 +896,12 @@ function ClientPluginHostInner({
   owner?.bindQueryClient(queryClient);
   return (
     <Context.Provider value={owner}>
-      <PluginSecretEditorProvider>
-        {owner && <PluginCatalogSubscriber />}
-        <PluginFileIcons workspaceId={owner?.workspaceId}>{children}</PluginFileIcons>
-      </PluginSecretEditorProvider>
+      <PluginConfirmDialogProvider>
+        <PluginSecretEditorProvider>
+          {owner && <PluginCatalogSubscriber />}
+          <PluginFileIcons workspaceId={owner?.workspaceId}>{children}</PluginFileIcons>
+        </PluginSecretEditorProvider>
+      </PluginConfirmDialogProvider>
     </Context.Provider>
   );
 }

@@ -2394,7 +2394,8 @@ it('enforces receipt owner match, concurrent deduplication, existing-turn idempo
   const { createLoroSessionData } = await import('@lody/shared/session-data');
   const { getSessionRoomId } = await import('@lody/shared');
   const { bindClientSessionCreate } = await import('../src/plugins/client-session-create');
-  const { registerComposerTransform } = await import('../src/plugins/composer-before-send');
+  const { registerComposerTransform, setPluginConfirmHandlerForTests } =
+    await import('../src/plugins/composer-before-send');
 
   const workspaceId = 'ws-bind-create';
   const machineId = 'm-create';
@@ -2451,7 +2452,7 @@ it('enforces receipt owner match, concurrent deduplication, existing-turn idempo
     },
   } as unknown as import('../src/atoms/runtime').WorkspaceRuntime;
 
-  const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+  setPluginConfirmHandlerForTests(() => false);
   try {
     // 1. Receipt owner mismatch is rejected before touching history.
     const mismatchCreate = bindClientSessionCreate(
@@ -2535,7 +2536,7 @@ it('enforces receipt owner match, concurrent deduplication, existing-turn idempo
     const storedTurn = await sessionData.history.readTurn(`plugin-create:${sessionId}`);
     expect(storedTurn.state).toBe('ready');
   } finally {
-    confirmSpy.mockRestore();
+    setPluginConfirmHandlerForTests(null);
     sessionData.dispose();
   }
 });
@@ -4739,6 +4740,399 @@ it('keeps idle ClientPluginHostProvider quiet with zero 2s catalog polls, polls 
     mockedVisibleMachines.accessByMachineId = new Map();
     setBuiltinClientPluginEnabled(workspaceId, 'feedback-triage', false);
     resetBuiltinClientPluginConfigCache();
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
+it('renders @lody/ui AlertDialog for composer.beforeSend and lody.ui.confirm without calling window.confirm, handling Escape and AbortSignal teardown', async () => {
+  const { PluginConfirmDialogProvider, setPluginConfirmHandlerForTests } =
+    await import('../src/plugins/plugin-confirm-dialog');
+  const { prepareInteractivePrompt, registerComposerTransform } =
+    await import('../src/plugins/composer-before-send');
+  const { pluginUi } = await import('../src/plugins/plugin-ui');
+  const { createTestI18n, withTestI18n } = await import('./test-i18n');
+
+  setPluginConfirmHandlerForTests(null);
+  const windowConfirmSpy = vi.spyOn(window, 'confirm').mockImplementation(() => {
+    throw new Error('window.confirm must not be called');
+  });
+  const i18n = createTestI18n();
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  const transformScope = new AbortController();
+
+  try {
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          <PluginConfirmDialogProvider>
+            <div data-testid="host-child" />
+          </PluginConfirmDialogProvider>,
+          i18n
+        )
+      );
+    });
+
+    registerComposerTransform(
+      'ws-dialog-test',
+      transformScope.signal,
+      ({ text }) => `${text} [rewritten]`
+    );
+
+    // 1. Pressing Escape dismisses the beforeSend AlertDialog and cancels submission cleanly.
+    let escapeOutcome: { text: string; changed: boolean } | undefined | 'pending' = 'pending';
+    await act(async () => {
+      void prepareInteractivePrompt(
+        'ws-dialog-test',
+        'ship release',
+        new AbortController().signal
+      ).then((res) => {
+        escapeOutcome = res;
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const dialogBeforeEscape = document.querySelector<HTMLElement>('[data-lody-dialog-content]');
+    expect(dialogBeforeEscape).not.toBeNull();
+    expect(dialogBeforeEscape?.querySelector('pre')?.textContent).toBe(
+      'ship release [rewritten]'
+    );
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(escapeOutcome).toBeUndefined();
+    expect(document.querySelector('[data-lody-dialog-content]')).toBeNull();
+
+    // 2. Clicking Send in the AlertDialog approves the modified prompt.
+    let approvedOutcome: { text: string; changed: boolean } | undefined;
+    await act(async () => {
+      void prepareInteractivePrompt(
+        'ws-dialog-test',
+        'ship release',
+        new AbortController().signal
+      ).then((res) => {
+        approvedOutcome = res;
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const confirmDialog = document.querySelector<HTMLElement>('[data-lody-dialog-content]')!;
+    expect(confirmDialog).not.toBeNull();
+    const sendBtn = [...confirmDialog.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes('Send')
+    )!;
+    expect(sendBtn).toBeDefined();
+    await act(async () => {
+      sendBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(approvedOutcome).toEqual({ changed: true, text: 'ship release [rewritten]' });
+
+    // 3. lody.ui.confirm queues requests in FIFO order and resolves false on Cancel or signal abort.
+    const uiScopeA = new AbortController();
+    const uiScopeB = new AbortController();
+    const uiA = pluginUi('Deploy Guard', uiScopeA.signal);
+    const uiB = pluginUi('Cleanup Guard', uiScopeB.signal);
+
+    let firstAnswer: boolean | undefined;
+    let secondAnswer: boolean | undefined;
+    let thirdAnswer: boolean | undefined;
+    await act(async () => {
+      void uiA.confirm('Approve production deploy?').then((ok) => {
+        firstAnswer = ok;
+      });
+      void uiA.confirm('Keep previous release snapshot?').then((ok) => {
+        secondAnswer = ok;
+      });
+      void uiB.confirm('Abort on plugin disable?').then((ok) => {
+        thirdAnswer = ok;
+      });
+      await Promise.resolve();
+    });
+
+    const firstDialog = document.querySelector<HTMLElement>('[data-lody-dialog-content]')!;
+    expect(firstDialog.textContent).toContain('Deploy Guard');
+    expect(firstDialog.textContent).toContain('Approve production deploy?');
+    const confirmBtn = [...firstDialog.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes('Confirm')
+    )!;
+    await act(async () => {
+      confirmBtn.click();
+      await Promise.resolve();
+    });
+    expect(firstAnswer).toBe(true);
+
+    const secondDialog = document.querySelector<HTMLElement>('[data-lody-dialog-content]')!;
+    expect(secondDialog.textContent).toContain('Keep previous release snapshot?');
+    const cancelBtn = [...secondDialog.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes('Cancel')
+    )!;
+    await act(async () => {
+      cancelBtn.click();
+      await Promise.resolve();
+    });
+    expect(secondAnswer).toBe(false);
+
+    const thirdDialog = document.querySelector<HTMLElement>('[data-lody-dialog-content]')!;
+    expect(thirdDialog.textContent).toContain('Abort on plugin disable?');
+    await act(async () => {
+      uiScopeB.abort();
+      await Promise.resolve();
+    });
+    expect(thirdAnswer).toBe(false);
+    expect(document.querySelector('[data-lody-dialog-content]')).toBeNull();
+    expect(windowConfirmSpy).not.toHaveBeenCalled();
+  } finally {
+    transformScope.abort();
+    windowConfirmSpy.mockRestore();
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
+it('renders screens.add sidebar NavButton rows in order with icons, trailing badges, active route state, and router-less safety', async () => {
+  const {
+    RouterProvider,
+    createMemoryHistory,
+    createRootRoute,
+    createRoute,
+    createRouter,
+  } = await import('@tanstack/react-router');
+  const { Layers } = await import('lucide-react');
+  const { createProductionSurfaces } = await import('../src/plugins/surface-factory');
+  const { PluginSidebar } = await import('../src/plugins/shell-surfaces');
+  const { createTestI18n, withTestI18n } = await import('./test-i18n');
+
+  const workspaceId = 'ws-screens-nav';
+  const scope = new AbortController();
+  const i18n = createTestI18n();
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+
+  const entry = {
+    workspaceId,
+    sourceKey: 'workspace' as const,
+    pluginId: 'navigator',
+    digest: 'v1',
+    dev: {
+      workspaceId,
+      machineId: 'm-1',
+      owner: true,
+      manifest: { id: 'navigator', title: 'Navigator', version: '1.0.0' },
+    },
+  } as Parameters<typeof createProductionSurfaces>[0];
+
+  const surfaces = createProductionSurfaces(
+    entry,
+    scope.signal,
+    {} as Parameters<typeof createProductionSurfaces>[2],
+    { url: (rel) => `blob:test/${rel}` }
+  );
+
+  surfaces.screens.add({
+    id: 'later',
+    title: () => 'Second Screen',
+    nav: 'sidebar',
+    order: 20,
+    icon: Layers,
+    trailing: ({ workspace }) => <span data-testid="later-badge">{workspace.workspaceId}:7</span>,
+    Component: () => <div>Later body</div>,
+  });
+  surfaces.screens.add({
+    id: 'earlier',
+    title: 'First Screen',
+    nav: 'sidebar',
+    order: 5,
+    icon: 'icons/first.svg',
+    Component: () => <div>Earlier body</div>,
+  });
+  surfaces.screens.add({
+    id: 'hidden',
+    title: 'Command Only Screen',
+    Component: () => <div>Hidden body</div>,
+  });
+
+  try {
+    // 1. Router-less <PluginSidebar> renders native NavButton rows in order without throwing or raw <h3>.
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          <PluginSidebar workspaceId={workspaceId}>
+            <div data-testid="sidebar-children" />
+          </PluginSidebar>,
+          i18n
+        )
+      );
+    });
+    expect(container.querySelector('h3')).toBeNull();
+    const navEl = container.querySelector('nav')!;
+    expect(navEl).not.toBeNull();
+    const buttons = [...navEl.querySelectorAll<HTMLButtonElement>('button')];
+    expect(buttons.map((b) => b.textContent?.trim())).toEqual(['First Screen', 'Second Screen']);
+    expect(navEl.querySelector('img')?.getAttribute('src')).toBe('blob:test/icons/first.svg');
+    expect(navEl.querySelector('svg')).not.toBeNull();
+    expect(navEl.querySelector('[data-testid="later-badge"]')?.textContent).toBe(
+      `${workspaceId}:7`
+    );
+
+    // 2. Inside a RouterProvider, active route matches the current screen and clicking navigates cleanly.
+    const rootRoute = createRootRoute({
+      component: () =>
+        withTestI18n(
+          <PluginSidebar workspaceId={workspaceId}>
+            <div data-testid="sidebar-children" />
+          </PluginSidebar>,
+          i18n
+        ),
+    });
+    const screenRoute = createRoute({
+      getParentRoute: () => rootRoute,
+      path: '/$workspaceName/p/$pluginId/$screenId',
+      component: () => null,
+    });
+    const router = createRouter({
+      routeTree: rootRoute.addChildren([screenRoute]),
+      history: createMemoryHistory({ initialEntries: ['/acme/p/navigator/later'] }),
+    });
+    await router.load();
+
+    await act(async () => {
+      root.render(<RouterProvider router={router} />);
+    });
+    const routedButtons = [...container.querySelectorAll<HTMLButtonElement>('nav button')];
+    expect(routedButtons).toHaveLength(2);
+    const firstClassOnLaterRoute = routedButtons[0]!.className;
+    const secondClassOnLaterRoute = routedButtons[1]!.className;
+    // Only the active button ("Second Screen") carries the selected class token (`x11ez73y` vs hover).
+    const firstTokensBefore = new Set(firstClassOnLaterRoute.split(/\s+/));
+    const selectedOnlyTokens = secondClassOnLaterRoute
+      .split(/\s+/)
+      .filter((token) => !firstTokensBefore.has(token));
+    expect(selectedOnlyTokens.length).toBeGreaterThan(0);
+
+    await act(async () => {
+      routedButtons[0]!.click();
+      await router.latestLoadPromise;
+    });
+    expect(router.state.location.pathname).toBe('/acme/p/navigator/earlier');
+    const updatedButtons = [...container.querySelectorAll<HTMLButtonElement>('nav button')];
+    expect(updatedButtons[0]!.className).not.toBe(firstClassOnLaterRoute);
+    expect(updatedButtons[1]!.className).not.toBe(secondClassOnLaterRoute);
+    // The selected token moved from "Second Screen" onto "First Screen".
+    const movedSelectedTokens = selectedOnlyTokens.filter(
+      (token) =>
+        updatedButtons[0]!.classList.contains(token) &&
+        !updatedButtons[1]!.classList.contains(token)
+    );
+    expect(movedSelectedTokens.length).toBeGreaterThan(0);
+  } finally {
+    scope.abort();
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
+it('keeps TranscriptMarkdown blockIds stable across streaming CommonMark fences while leaving blockquotes, lists, and indented code intact', async () => {
+  const { createTranscriptSurfaces, TranscriptMarkdown } =
+    await import('../src/plugins/transcript-surfaces');
+
+  const scope = new AbortController();
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  const session = { workspaceId: 'ws-mdast', machineId: 'm-1', sessionId: 's-1' };
+
+  const { messages } = createTranscriptSurfaces(
+    {
+      workspaceId: 'ws-mdast',
+      dev: { machineId: 'm-1' },
+      pluginId: 'mermaid-ext',
+      digest: 'v1',
+    } as Parameters<typeof createTranscriptSurfaces>[0],
+    scope.signal,
+    { appendToDraft: () => {}, useLody: () => ({ drafts: {} }) } as unknown as Parameters<
+      typeof createTranscriptSurfaces
+    >[2]
+  );
+
+  messages.renderBlock({
+    id: 'mermaid',
+    languages: ['mermaid'],
+    Component: ({ blockId, streaming, code, meta }) => (
+      <div data-testid={blockId} data-streaming={String(streaming)} data-meta={meta ?? ''}>
+        {code}
+      </div>
+    ),
+  });
+
+  const prefixProse = [
+    '> ```mermaid',
+    '> quoted-->untouched',
+    '> ```',
+    '',
+    '    ```mermaid',
+    '    indented-->untouched',
+    '    ```',
+    '',
+    '- bullet',
+    '  ```mermaid',
+    '  listed-->untouched',
+    '  ```',
+    '',
+  ].join('\n');
+
+  try {
+    // Stream an unclosed 4-backtick mermaid block containing an inner 3-backtick line.
+    const streamingChunk = `${prefixProse}\`\`\`\`mermaid title="flow"\ngraph TD\n\`\`\`\n  A-->B`;
+    await act(async () => {
+      root.render(
+        <TranscriptMarkdown
+          target={{ session: session as never }}
+          turnId="t-ast"
+          ordinal={0}
+          streaming
+          text={streamingChunk}
+          render={(chunk) => <article data-prose="">{chunk}</article>}
+        />
+      );
+    });
+
+    const blockNode = container.querySelector<HTMLElement>('[data-testid="t-ast:block:0"]')!;
+    expect(blockNode).not.toBeNull();
+    expect(blockNode.dataset.streaming).toBe('true');
+    expect(blockNode.dataset.meta).toBe('title="flow"');
+    const proseText = container.querySelector('[data-prose]')?.textContent ?? '';
+    expect(proseText).toContain('> ```mermaid\n> quoted-->untouched\n> ```');
+    expect(proseText).toContain('    ```mermaid\n    indented-->untouched\n    ```');
+    expect(proseText).toContain('- bullet\n  ```mermaid\n  listed-->untouched\n  ```');
+
+    // Close the 4-backtick block and stream a second ~~~mermaid fence: mount identity stays preserved.
+    const closedPlusSecond = `${streamingChunk}\n\`\`\`\`\n\n~~~mermaid\ngraph LR\n  C-->D`;
+    await act(async () => {
+      root.render(
+        <TranscriptMarkdown
+          target={{ session: session as never }}
+          turnId="t-ast"
+          ordinal={0}
+          streaming
+          text={closedPlusSecond}
+          render={(chunk) => <article data-prose="">{chunk}</article>}
+        />
+      );
+    });
+
+    expect(container.querySelector('[data-testid="t-ast:block:0"]')).toBe(blockNode);
+    expect(blockNode.dataset.streaming).toBe('false');
+    const secondNode = container.querySelector<HTMLElement>('[data-testid="t-ast:block:1"]')!;
+    expect(secondNode).not.toBeNull();
+    expect(secondNode.dataset.streaming).toBe('true');
+  } finally {
+    scope.abort();
     await act(async () => root.unmount());
     container.remove();
   }
