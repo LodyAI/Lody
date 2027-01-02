@@ -72,14 +72,141 @@ enum TerminalClientMessage {
     },
 }
 
+const TERMINAL_TRIM_RESET: &str = "\u{001b}c";
+const MAX_ESCAPE_LOOKBACK_BYTES: usize = 256;
+
+fn is_csi_final(byte: u8) -> bool {
+    (0x40..=0x7E).contains(&byte)
+}
+
+fn find_st_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    while let Some(&b) = bytes.get(i) {
+        if b == 0x1B && bytes.get(i.saturating_add(1)) == Some(&b'\\') {
+            return Some(i.saturating_add(2));
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+fn find_osc_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    while let Some(&b) = bytes.get(i) {
+        if b == 0x07 {
+            return Some(i.saturating_add(1));
+        }
+        if b == 0x1B && bytes.get(i.saturating_add(1)) == Some(&b'\\') {
+            return Some(i.saturating_add(2));
+        }
+        i = i.saturating_add(1);
+    }
+    None
+}
+
+/// Advances `start` past any UTF-8 continuation bytes and past the end of any ANSI escape
+/// sequence that began before `start` so truncated terminal output never renders partial
+/// escape garbage.
+fn advance_past_incomplete_escape(s: &str, mut start: usize) -> usize {
+    let bytes = s.as_bytes();
+    while start < bytes.len() && !s.is_char_boundary(start) {
+        start = start.saturating_add(1);
+    }
+    let lookback_start = start.saturating_sub(MAX_ESCAPE_LOOKBACK_BYTES);
+    let mut esc_pos = None;
+    let mut i = start;
+    while i > lookback_start {
+        i = i.saturating_sub(1);
+        if bytes.get(i) == Some(&0x1B) {
+            esc_pos = Some(i);
+            break;
+        }
+    }
+    if let Some(esc) = esc_pos {
+        let next = bytes.get(esc.saturating_add(1)).copied();
+        let body_start = esc.saturating_add(2);
+        let skip_to = match next {
+            Some(b'[') => {
+                let mut closed = false;
+                let mut j = body_start;
+                while j < start {
+                    if bytes.get(j).copied().is_some_and(is_csi_final) {
+                        closed = true;
+                        break;
+                    }
+                    j = j.saturating_add(1);
+                }
+                if closed {
+                    None
+                } else {
+                    let mut k = start;
+                    let mut end = bytes.len();
+                    while let Some(&b) = bytes.get(k) {
+                        if is_csi_final(b) {
+                            end = k.saturating_add(1);
+                            break;
+                        }
+                        k = k.saturating_add(1);
+                    }
+                    Some(end)
+                }
+            }
+            Some(b']') => {
+                let mut closed = false;
+                let mut j = body_start;
+                while j < start {
+                    if bytes.get(j) == Some(&0x07) {
+                        closed = true;
+                        break;
+                    }
+                    if bytes.get(j) == Some(&0x1B) && bytes.get(j.saturating_add(1)) == Some(&b'\\')
+                    {
+                        closed = true;
+                        break;
+                    }
+                    j = j.saturating_add(1);
+                }
+                if closed {
+                    None
+                } else {
+                    Some(find_osc_end(bytes, start).unwrap_or(bytes.len()))
+                }
+            }
+            Some(b'P' | b'X' | b'^' | b'_') => {
+                let mut closed = false;
+                let mut j = body_start;
+                while j < start {
+                    if bytes.get(j) == Some(&0x1B) && bytes.get(j.saturating_add(1)) == Some(&b'\\')
+                    {
+                        closed = true;
+                        break;
+                    }
+                    j = j.saturating_add(1);
+                }
+                if closed {
+                    None
+                } else {
+                    Some(find_st_end(bytes, start).unwrap_or(bytes.len()))
+                }
+            }
+            Some(_) if start == esc.saturating_add(1) => Some(body_start),
+            _ => None,
+        };
+        if let Some(next_start) = skip_to {
+            start = next_start.min(bytes.len());
+        }
+    }
+    while start < bytes.len() && !s.is_char_boundary(start) {
+        start = start.saturating_add(1);
+    }
+    start
+}
+
 fn utf8_tail_within_bytes(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
     }
-    let mut start = s.len().saturating_sub(max_bytes);
-    while start < s.len() && !s.is_char_boundary(start) {
-        start = start.saturating_add(1);
-    }
+    let start = advance_past_incomplete_escape(s, s.len().saturating_sub(max_bytes));
     s.get(start..).unwrap_or("")
 }
 
@@ -239,7 +366,7 @@ impl TerminalOutboundQueue {
                 if let Some(mut ev) = st.queue.pop_front() {
                     if let TerminalOutboundEvent::Data {
                         ref terminal_id,
-                        ref data,
+                        ref mut data,
                         ref mut replay,
                         ..
                     } = ev
@@ -247,6 +374,9 @@ impl TerminalOutboundQueue {
                         st.pending_bytes = st.pending_bytes.saturating_sub(data.len());
                         if st.trimmed_terminals.remove(terminal_id) {
                             *replay = Some(true);
+                            if !data.starts_with(TERMINAL_TRIM_RESET) {
+                                data.insert_str(0, TERMINAL_TRIM_RESET);
+                            }
                         }
                     }
                     return TerminalQueueRecv::Event(ev);
@@ -1383,6 +1513,10 @@ mod tests {
                     ..
                 } if terminal_id == "t1" && data.ends_with("TAIL-SENTINEL") => {
                     assert_eq!(replay, Some(true));
+                    assert!(
+                        data.starts_with(TERMINAL_TRIM_RESET),
+                        "trimmed replay frame must prepend terminal reset"
+                    );
                     saw_tail_replay = true;
                 }
                 TerminalOutboundEvent::Exit { terminal_id, .. } if terminal_id == "t1" => {
@@ -1397,5 +1531,71 @@ mod tests {
             "tail sentinel must be delivered with replay=true"
         );
         assert!(saw_exit, "exit event must be preserved");
+    }
+
+    #[test]
+    fn terminal_trim_starts_at_safe_escape_boundary_and_subsequent_output_is_clean() {
+        // Mid-CSI sequence: cutting inside `\x1b[38;5;196m` must skip to `ok`.
+        let csi = "prefix-\u{001b}[38;5;196mok";
+        assert_eq!(utf8_tail_within_bytes(csi, 8), "ok");
+
+        // Mid-OSC sequence terminated by BEL.
+        let osc = "p\u{001b}]0;title-text\u{0007}after";
+        assert_eq!(utf8_tail_within_bytes(osc, 12), "after");
+
+        // Mid-DCS sequence terminated by ST.
+        let dcs = "p\u{001b}Ppayload\u{001b}\\done";
+        assert_eq!(utf8_tail_within_bytes(dcs, 10), "done");
+
+        // Mid-UTF-8 multibyte character.
+        assert_eq!(utf8_tail_within_bytes("aé", 1), "");
+        assert_eq!(utf8_tail_within_bytes("abé", 2), "é");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let subscribed = Arc::new(parking_lot::Mutex::new(HashSet::from(["t1".to_string()])));
+            let q = TerminalOutboundQueue::new(14, subscribed);
+
+            // Push an oversized chunk whose cut lands inside `\x1b[38;5;196m` (64 + 11 + 7 - 14 = 68).
+            let burst = format!("{}\u{001b}[38;5;196mTAIL-OK", "X".repeat(64));
+            q.push(TerminalOutboundEvent::Data {
+                terminal_id: "t1".into(),
+                data: burst,
+                replay: None,
+                seq: 1,
+            });
+            let first = q.recv().await;
+            assert!(matches!(
+                &first,
+                TerminalQueueRecv::Event(TerminalOutboundEvent::Data { .. })
+            ));
+            if let TerminalQueueRecv::Event(TerminalOutboundEvent::Data { data, replay, .. }) =
+                first
+            {
+                assert_eq!(replay, Some(true));
+                assert_eq!(data, format!("{TERMINAL_TRIM_RESET}TAIL-OK"));
+            }
+
+            // Follow-up normal output must arrive without replay flag or reset prefix.
+            q.push(TerminalOutboundEvent::Data {
+                terminal_id: "t1".into(),
+                data: "NEXT-NORMAL\r\n".into(),
+                replay: None,
+                seq: 2,
+            });
+            let second = q.recv().await;
+            assert!(matches!(
+                &second,
+                TerminalQueueRecv::Event(TerminalOutboundEvent::Data { .. })
+            ));
+            if let TerminalQueueRecv::Event(TerminalOutboundEvent::Data { data, replay, .. }) =
+                second
+            {
+                assert_eq!(replay, None);
+                assert_eq!(data, "NEXT-NORMAL\r\n");
+            }
+        });
     }
 }
