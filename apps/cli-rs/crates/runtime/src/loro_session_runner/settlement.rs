@@ -90,11 +90,10 @@ impl LoroSessionRunner {
         *self.settlement_hook.write() = Some(hook);
     }
 
-    pub(super) fn release_rejected_steer_inbox_turn(
-        slot: &Arc<Mutex<SessionSlot>>,
+    pub(super) fn release_rejected_steer_inbox_turn_locked(
+        guard: &mut SessionSlot,
         steer_turn_id: &str,
     ) {
-        let mut guard = slot.lock();
         guard
             .state
             .inbox
@@ -211,23 +210,29 @@ impl LoroSessionRunner {
             })
     }
 
-    pub(crate) fn running_invocation_digests(
+    pub(crate) fn running_mcp_selection_matches(
         &self,
         ws: &WorkspaceId,
         sid: &str,
-    ) -> Option<(String, String)> {
-        self.existing_targets(ws, sid)
-            .into_iter()
-            .find_map(|(_, slot)| {
-                let guard = slot.lock();
-                match &guard.state.phase {
-                    SessionPhase::Running(running) => Some((
-                        running.invocation.adapter_id.clone(),
-                        running.invocation.mcp_selection_digest.clone(),
-                    )),
-                    _ => None,
+        requested_mcp_server_ids: &[String],
+    ) -> bool {
+        let req_set: std::collections::BTreeSet<&str> = requested_mcp_server_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+        self.existing_targets(ws, sid).into_iter().any(|(_, slot)| {
+            let guard = slot.lock();
+            if !matches!(guard.state.phase, SessionPhase::Running(_)) {
+                return false;
+            }
+            match guard.active_turn_config.as_ref() {
+                Some(active) => {
+                    req_set.len() == active.mcp_server_ids.len()
+                        && req_set.iter().all(|id| active.mcp_server_ids.contains(*id))
                 }
-            })
+                None => req_set.is_empty(),
+            }
+        })
     }
 
     /// The owner records one outcome for the execution. Legacy readers also

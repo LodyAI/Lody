@@ -382,13 +382,14 @@ impl LoroSessionRunner {
                             },
                             "steer_verdict",
                         ));
+                        if outcome == SteerOutcome::NotApplied {
+                            Self::release_rejected_steer_inbox_turn_locked(
+                                &mut guard,
+                                &steer_turn_id,
+                            );
+                        }
                     }
-                    if outcome == SteerOutcome::NotApplied {
-                        Self::release_rejected_steer_inbox_turn(&slot, &steer_turn_id);
-                    } else if outcome == SteerOutcome::Applied
-                        && !is_roost
-                        && owned_attempt.is_none()
-                    {
+                    if outcome == SteerOutcome::Applied && !is_roost && owned_attempt.is_none() {
                         sink.mark_applied_steer(&steer_turn_id).await;
                     }
                 }

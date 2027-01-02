@@ -63,6 +63,9 @@ struct ControlledAcpState {
     terminate_count: AtomicUsize,
     terminated_sessions: Mutex<Vec<usize>>,
     spawned_session_configs: Mutex<Vec<Option<lody_ports::AcpSessionStartupConfig>>>,
+    mcp_mounts: Mutex<Vec<Vec<lody_ports::McpServerMount>>>,
+    steers_sent: Mutex<Vec<String>>,
+    steer_result: Mutex<Option<SteerVerdict>>,
 }
 
 struct ControlledAcpSession {
@@ -86,8 +89,19 @@ impl AcpSessionPort for ControlledAcpSession {
         Ok(())
     }
 
-    fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
-        Ok(SteerVerdict::Applied)
+    fn steer(&self, prompt: &str) -> PortResult<SteerVerdict> {
+        self.state
+            .steers_sent
+            .lock()
+            .expect("steers")
+            .push(prompt.to_string());
+        Ok(self
+            .state
+            .steer_result
+            .lock()
+            .expect("steer_result")
+            .take()
+            .unwrap_or(SteerVerdict::Applied))
     }
 
     fn reply_permission(&self, _: &PermissionDecision) -> PortResult<()> {
@@ -149,6 +163,11 @@ impl AcpLauncherPort for ControlledAcpLauncher {
             .lock()
             .expect("spawned_session_configs")
             .push(spec.session_config.clone());
+        self.state
+            .mcp_mounts
+            .lock()
+            .expect("mcp_mounts")
+            .push(spec.mcp_mounts.clone());
         let idx = self.state.launch_count.fetch_add(1, Ordering::SeqCst);
         if idx == 0 && self.state.panic_on_first_launch.load(Ordering::SeqCst) {
             panic!("simulated launch panic for DrainActiveGuard test");
@@ -2308,4 +2327,215 @@ async fn cancel_active_turns_for_workspace_stops_only_revoked_workspace_turns() 
     sink_other.on_acp_event(AcpInboundEvent::PromptFinished {
         stop_reason: "end_turn".to_string(),
     });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn actor_steer_with_mounted_mcp_applies_preserves_digest_and_requeues_declined_turn() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let ws = WorkspaceId("ws_actor_mcp".to_string());
+    let sid = SessionId("s_actor_mcp".to_string());
+    let hub = lody_engine::LoroEngineHub::open_dir(temp.path(), MachineId("m_actor".to_string()))
+        .expect("open hub");
+    let wf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:wf:workspace", ws.0),
+    };
+    hub.flock_put_batch(
+        &ws,
+        &wf_room,
+        &[(
+            &["mcpServer", "mcp-actor"],
+            &json!({
+                "id": "mcp-actor",
+                "name": "mcp-actor",
+                "transport": "stdio",
+                "connection": {
+                    "transport": "stdio",
+                    "command": "/opt/lody-test/mcp-actor",
+                    "args": ["--stdio"],
+                    "env": {},
+                },
+            }),
+        )],
+    )
+    .expect("seed workspace mcpServer");
+
+    let acp_state = Arc::new(ControlledAcpState::default());
+    let history = Arc::new(MemoryHistory::default());
+    let runtime = DaemonRuntime::with_settling_timeout(
+        build_deps(
+            Arc::new(ControlledAcpLauncher {
+                state: Arc::clone(&acp_state),
+            }),
+            Arc::new(TestEngine::default()),
+            Arc::clone(&history) as Arc<dyn HistoryPort>,
+            Arc::new(MemoryInbox::default()),
+            Arc::new(RecordingDiff::default()),
+            Arc::new(VirtualClock::new(20_000)),
+        ),
+        Duration::from_millis(50),
+    )
+    .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+    let caller = local_caller();
+
+    let prompt_1 = acp_state.prompt_notify.subscribe_next();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CreateSession {
+                mcp_server_ids: vec!["mcp-actor".to_string()],
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: TurnId("t_actor_1".to_string()),
+                local_project_id: None,
+                base_branch: None,
+                new_branch: None,
+                use_worktree: false,
+                adapter_id: "ok".to_string(),
+                custom_acp: None,
+                prompt: "initial actor prompt".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
+            },
+        )
+        .await
+        .expect("create actor session");
+    tokio::time::timeout(Duration::from_secs(3), prompt_1)
+        .await
+        .expect("t_actor_1 prompt sent");
+
+    {
+        let mounts = acp_state.mcp_mounts.lock().expect("mcp_mounts");
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(
+            mounts[0]
+                .iter()
+                .map(|m| m.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["mcp-actor"]
+        );
+    }
+
+    let handle = runtime.session_handle(&ws, &sid).expect("actor handle");
+    let initial_digest = match handle.inspect_phase().await.expect("inspect initial phase") {
+        SessionPhase::Running(r) => {
+            assert_ne!(
+                r.invocation.mcp_selection_digest, "default",
+                "mounted MCP must produce non-default digest"
+            );
+            r.invocation.mcp_selection_digest
+        }
+        other => panic!("expected Running, got {other:?}"),
+    };
+
+    // 1. Applied steer reaches actor's ACP and preserves the real MCP digest on Running state.
+    let steer_resp = runtime
+        .execute_async(
+            &caller,
+            AppCommand::SteerTurn {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: TurnId("t_actor_steer_ok".to_string()),
+                prompt: "actor live steer".to_string(),
+            },
+        )
+        .await
+        .expect("actor steer ok");
+    assert!(
+        matches!(
+            steer_resp,
+            AppResponse::TurnSteered {
+                verdict: SteerVerdict::Applied,
+                ..
+            }
+        ),
+        "actor steer on mounted MCP must apply: {steer_resp:?}"
+    );
+    match handle.inspect_phase().await.expect("inspect steered phase") {
+        SessionPhase::Running(r) => {
+            assert_eq!(r.invocation.turn_id, "t_actor_steer_ok");
+            assert_eq!(
+                r.invocation.mcp_selection_digest, initial_digest,
+                "applied steer must preserve running MCP digest"
+            );
+        }
+        other => panic!("expected Running after applied steer, got {other:?}"),
+    }
+
+    // 2. Declined steer (NotApplied) still requeues in actor.rs kernel inbox and runs after turn
+    // finishes, reusing the warm MCP agent without respawning.
+    *acp_state.steer_result.lock().expect("steer_result") = Some(SteerVerdict::NotApplied);
+    let declined_resp = runtime
+        .execute_async(
+            &caller,
+            AppCommand::SteerTurn {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: TurnId("t_actor_steer_declined".to_string()),
+                prompt: "actor follow-up after decline".to_string(),
+            },
+        )
+        .await
+        .expect("actor steer declined");
+    assert!(
+        matches!(
+            declined_resp,
+            AppResponse::TurnSteered {
+                verdict: SteerVerdict::NotApplied,
+                ..
+            }
+        ),
+        "expected NotApplied verdict: {declined_resp:?}"
+    );
+
+    let sink = acp_state
+        .sinks
+        .lock()
+        .expect("sinks")
+        .first()
+        .cloned()
+        .expect("sink");
+    let prompt_2 = acp_state.prompt_notify.subscribe_next();
+    sink.on_acp_event(AcpInboundEvent::MessageChunk {
+        text: "done turn 1".to_string(),
+    });
+    sink.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    tokio::time::timeout(Duration::from_secs(3), prompt_2)
+        .await
+        .expect("declined steer must run from actor kernel inbox after turn 1 finishes");
+    assert_eq!(
+        acp_state.launch_count.load(Ordering::SeqCst),
+        1,
+        "declined steer requeued in actor.rs must reuse warm MCP agent"
+    );
+    let prompts: Vec<String> = acp_state
+        .prompts_sent
+        .lock()
+        .expect("prompts")
+        .iter()
+        .map(|(_, p)| p.clone())
+        .collect();
+    assert_eq!(
+        prompts,
+        vec![
+            "initial actor prompt".to_string(),
+            "actor follow-up after decline".to_string()
+        ]
+    );
+    sink.on_acp_event(AcpInboundEvent::MessageChunk {
+        text: "done turn 2".to_string(),
+    });
+    sink.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !matches!(handle.inspect_phase().await, Ok(SessionPhase::Idle { .. })) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("actor idle after follow-up");
+    runtime.shutdown().await;
 }
