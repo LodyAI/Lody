@@ -1572,6 +1572,11 @@ export async function createCloudAcceptanceFixture(
         events: faultEvents
       }
       await writeFile(faultReplayPath, `${JSON.stringify(replayPayload, null, 2)}\n`, 'utf8')
+      await writeFile(
+        join(artifactDir, 'fault-replay.json'),
+        `${JSON.stringify({ ...replayPayload, passed: false, faultCount: faultEvents.length }, null, 2)}\n`,
+        'utf8'
+      )
 
       const rerunCommand = formatRerunCommand({
         seed: roundSeed,
@@ -1736,6 +1741,25 @@ export async function createCloudAcceptanceFixture(
       if (testDidNotPass && !artifactsSaved) {
         // Ensure artifacts are archived even when Playwright hard-times-out and skips catch blocks.
         await fixture.saveFailureArtifacts('teardown-failure').catch(() => undefined)
+      }
+      if (!artifactsSaved) {
+        // Persist fault-replay.json on passed cases too so reviewers can verify faults actually fired.
+        const faultEvents = proxy.getFaultLog()
+        const replayPayload: FaultReplayFile & { passed: boolean; faultCount: number } = {
+          schemaVersion: 1,
+          recordedAt: new Date().toISOString(),
+          seed: roundSeed,
+          caseName,
+          events: faultEvents,
+          passed: !testDidNotPass,
+          faultCount: faultEvents.length
+        }
+        await mkdir(artifactDir, { recursive: true }).catch(() => undefined)
+        await writeFile(
+          join(artifactDir, 'fault-replay.json'),
+          `${JSON.stringify(replayPayload, null, 2)}\n`,
+          'utf8'
+        ).catch(() => undefined)
       }
       proxy.setOffline(false, 'dispose')
       if (fixture.app) {
