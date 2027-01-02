@@ -8,19 +8,25 @@ import type { PdfRangeReader, PdfRangeResult } from './pdf-file-preview';
 export class LocalPdfRangeTransport extends PDFDataRangeTransport {
   private readonly controller = new AbortController();
   private outstanding = 0;
+  private errorHandler: ((error: unknown) => void) | null;
 
   constructor(
     initial: PdfRangeResult,
     signal: AbortSignal,
     private readonly readRange: PdfRangeReader,
-    private readonly onError: (error: unknown) => void
+    onError: (error: unknown) => void
   ) {
     super(initial.length, initial.bytes);
+    this.errorHandler = onError;
     if (signal.aborted) {
       this.abort();
     } else {
       signal.addEventListener('abort', () => this.abort(), { once: true });
     }
+  }
+
+  setErrorHandler(handler: ((error: unknown) => void) | null): void {
+    this.errorHandler = handler;
   }
 
   open(rangeChunkSize: number) {
@@ -65,7 +71,7 @@ export class LocalPdfRangeTransport extends PDFDataRangeTransport {
       .catch((error: unknown) => {
         if (this.controller.signal.aborted) return;
         this.abort();
-        this.onError(error);
+        this.errorHandler?.(error);
       });
   }
 

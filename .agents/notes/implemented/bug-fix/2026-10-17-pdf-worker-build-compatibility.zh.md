@@ -12,7 +12,8 @@ PDF.js 的 legacy Worker 仍然调用 Safari 16.4 缺少的 `Promise.withResolve
 无法保护 PDF 加载。查看器现在使用经过 Vite 构建的项目自有 Worker 入口，同时保留
 PDF.js 在无法使用独立 Worker 时所需的导出。产物测试在缺少原生 API 的独立环境中
 打开并重新打开 PDF，也验证了主线程回退；这些检查不能替代旧系统真机验收。
-关闭一个预览时还会清空其文档并取消生命周期 signal，释放对应的文档、编辑器监听器。
+关闭一个预览时还会清空查看器的文档并取消其生命周期 signal，释放对应的文档、编辑器监听器；
+缓存的本地 PDF 只在自己的有界空闲窗口内保留加载任务和 Worker。
 全局文本选择监听器直到最后一个文本层关闭才释放，避免关闭一个 PDF 后破坏其他已打开 PDF。
 
 ## 决定与证据
@@ -27,8 +28,10 @@ PDF.js 在无法使用独立 Worker 时所需的导出。产物测试在缺少�
 资源，无法提供这个保证。
 
 PDF.js 继续通过原有文档加载任务创建、持有和终止 Worker。不引入共享 `workerPort`，
-以免改变销毁和复用行为。它的回退路径会动态导入 Worker URL，再从模块命名空间读取
-`WorkerMessageHandler`；因此，即使独立 Worker 通过副作用自动启动，也必须保留导出。
+以免改变销毁和复用行为。有界的本地文档缓存复用缓存文档自己的加载任务和专用 Worker；
+每个空闲条目在窗口到期或范围读取失败时销毁二者。它的回退路径会动态导入 Worker URL，
+再从模块命名空间读取 `WorkerMessageHandler`；因此，即使独立 Worker 通过副作用自动启动，
+也必须保留导出。
 
 Vite 7 会把 `worker.rollupOptions.preserveEntrySignatures` 强制覆盖为 `false`。
 `preservePdfWorkerExports()` 在随后执行的 Rollup options hook 中设为 `strict`，

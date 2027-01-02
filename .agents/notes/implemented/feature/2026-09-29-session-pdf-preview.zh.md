@@ -11,7 +11,9 @@ Translation: current
 
 ## 决策与证据
 
-会话查看器采用 PDF.js；`lody-resource://` 文件使用 `PDFDataRangeTransport`。PDF.js 只把 HTTP(S) URL 视为可使用 Range 的资源，因此直接传入 Electron 自定义 URL 可能导致读取整个文件。Range transport 先读取一个有界数据块，校验 `Content-Range` 和精确响应长度，再响应 PDF.js 的后续范围请求。组件卸载时会中止未完成的请求；不会新增完整文件快照传给 renderer。
+会话查看器采用 PDF.js；`lody-resource://` 文件使用 `PDFDataRangeTransport`。PDF.js 只把 HTTP(S) URL 视为可使用 Range 的资源，因此直接传入 Electron 自定义 URL 可能导致读取整个文件。Range transport 先读取一个有界数据块，校验 `Content-Range` 和精确响应长度，再响应 PDF.js 的后续范围请求。销毁 transport 会中止未完成的请求；预览卸载时会清空查看器文档并释放租约，缓存文档在空闲期结束后才销毁 transport。不会新增完整文件快照传给 renderer。
+
+通过 `lody-resource://` 加载的本地 PDF 文档会进入有界的 renderer 缓存，使最近关闭的预览重新打开时复用已解析文档及其专用 PDF.js Worker。条目以本就带版本范围的能力 URL 为 key，查看器在卸载前持有租约。最多保留两个空闲文档 30 秒，到期后销毁；活跃文档不会被淘汰。范围读取失败会使条目失效并销毁，同时通知所有活跃查看器，下次打开会重新加载，而不是复用已损坏文档。每个缓存文档持有自己的加载任务和 Worker；不引入共享 `workerPort`。
 
 查看器、worker、Range transport 和解析测试统一使用 PDF.js 的 `legacy` 构建。现代构建会调用仓库支持的 Node 22 CI 运行时没有的 `Promise.try`；legacy 构建提供了兼容层。所有入口使用同一构建，也能保持 `getDocument` 所要求的 `PDFDataRangeTransport` 类身份一致。
 
@@ -24,6 +26,7 @@ PDF.js 查看器负责分页渲染，每页画布限制为 8 百万像素。界�
 ## 验证
 
 - PDF Range、解析与预览分发针对性测试：5 项通过。
+- 缓存单测覆盖空闲到期、容量淘汰、活跃租约保留和失败失效；本地 Range 集成测试验证释放后的文档可无新增读取地复用，以及过期范围失败会使其失效。
 - PDF Range 测试在 CI 使用的 Node 22.23.2 和 legacy 构建下通过。
 - Electron 本地文件资源测试：10 项通过。
 - `@lody/components` 类型检查和翻译 key 检查通过。

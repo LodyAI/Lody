@@ -14,9 +14,11 @@ uses a project-owned Worker entry built through Vite, while preserving the expor
 PDF.js needs when dedicated Workers are unavailable. A built-asset test opens and
 reopens a PDF in a separate realm without the native API and also exercises the
 main-thread fallback; this does not replace validation on an older physical device.
-Closing a preview also clears its document and aborts its lifetime, releasing its
-document/editor listeners. Global text-selection listeners remain active until
-the final text layer closes, so closing one PDF does not break another open PDF.
+Closing a preview also clears the viewer's document and aborts its lifetime,
+releasing its document/editor listeners; a cached local PDF retains its own
+loading task and Worker only for its bounded idle window. Global text-selection
+listeners remain active until the final text layer closes, so closing one PDF
+does not break another open PDF.
 
 ## Decision and evidence
 
@@ -33,9 +35,11 @@ as an asset and cannot provide that guarantee.
 
 PDF.js continues to create, own and terminate its Worker through the existing
 document loading task. Do not introduce a shared `workerPort`: that would change
-teardown and reuse behavior. Its fallback dynamically imports the Worker URL and
-reads `WorkerMessageHandler` from the module namespace, so the export is required
-even though a dedicated Worker starts through side effects.
+teardown and reuse behavior. The bounded local document cache reuses a cached
+document's own loading task and dedicated Worker; each idle entry disposes both
+when its window expires or a range read fails. Its fallback dynamically imports
+the Worker URL and reads `WorkerMessageHandler` from the module namespace, so the
+export is required even though a dedicated Worker starts through side effects.
 
 Vite 7 overwrites `worker.rollupOptions.preserveEntrySignatures` with `false`.
 `preservePdfWorkerExports()` applies `strict` in the later Rollup options hook,
