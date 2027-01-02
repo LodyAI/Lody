@@ -117,7 +117,8 @@ export function createWorkspacePluginRegistry(
           entry.pluginId,
           entry.dev.manifest.permissions?.includes('unstable.rawState')
         ),
-        useNavigation: () => useWorkspaceNavigation(entry.workspaceId, entry.dev.machineId, signal),
+        useNavigation: () =>
+          useWorkspaceNavigation(entry.workspaceId, entry.dev.machineId, signal, entry.sourceKey),
         useExecute: () =>
           usePluginCommandBindings(
             entry.workspaceId,
@@ -125,7 +126,12 @@ export function createWorkspacePluginRegistry(
             signal,
             entry.dev.manifest.permissions ?? [],
             resolveMachine,
-            entry.pluginId
+            entry.pluginId,
+            {
+              sourceKey: entry.sourceKey,
+              isActive: () =>
+                owner.hasActiveInstallation(entry.sourceKey, entry.pluginId, entry.digest),
+            }
           ).execute,
         useLodyCommand(target, command) {
           return usePluginCommandBindings(
@@ -134,7 +140,12 @@ export function createWorkspacePluginRegistry(
             signal,
             entry.dev.manifest.permissions ?? [],
             resolveMachine,
-            entry.pluginId
+            entry.pluginId,
+            {
+              sourceKey: entry.sourceKey,
+              isActive: () =>
+                owner.hasActiveInstallation(entry.sourceKey, entry.pluginId, entry.digest),
+            }
           ).useLodyCommand(target, command);
         },
       },

@@ -1,12 +1,24 @@
 import { appendUnmountedSessionDraft } from '../lib/session-composer-drafts';
-import type { SessionId } from '@lody/shared';
+import type { MachineId, SessionId } from '@lody/shared';
 import { pluginLandingDraftAtom } from './workspace-drafts';
 import type { LodyClient } from '@lody/plugin-sdk/client';
 import { useRouter } from '@tanstack/react-router';
 import { useStore } from 'jotai';
 import type { SessionRef } from '@lody/plugin-sdk';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '../atoms/workspace-context';
-import { useVisibleSessionMetas } from '../hooks/use-visible-session-metas';
+import {
+  settingsActiveTabAtom,
+  settingsContextAtom,
+  settingsDialogOpenAtom,
+  settingsPluginTargetAtom,
+} from '../atoms/settings';
+import { preloadSettings } from '../components/settings/settings-code';
+import { useIsMobile } from '../hooks/use-mobile';
+import {
+  useVisibleArchivedSessionMetas,
+  useVisibleSessionMetas,
+} from '../hooks/use-visible-session-metas';
+import type { InstallationKey } from './client-host';
 import { useLayoutEffect, useRef } from 'react';
 import type { DraftItem } from '@lody/plugin-sdk/client';
 
@@ -25,18 +37,26 @@ export function registerPluginDraftComposer(
 export function useWorkspaceNavigation(
   workspaceId: string,
   machineId: string,
-  signal: AbortSignal
+  signal: AbortSignal,
+  sourceKey?: InstallationKey['sourceKey']
 ) {
   const router = useRouter(),
-    store = useStore();
-  const { allActiveSessions: sessions } = useVisibleSessionMetas();
-  const visible = useRef(sessions);
+    store = useStore(),
+    isMobile = useIsMobile();
+  const { allActiveSessions: sessions, visibleMachineIds } = useVisibleSessionMetas();
+  const { archivedSessions } = useVisibleArchivedSessionMetas();
+  const visible = useRef<
+    readonly { id: string; machineId: string; parentSessionId?: string }[]
+  >([...sessions, ...archivedSessions]);
+  const machines = useRef(visibleMachineIds);
   useLayoutEffect(() => {
-    visible.current = sessions;
+    visible.current = [...sessions, ...archivedSessions];
+    machines.current = visibleMachineIds;
     return () => {
       visible.current = [];
+      machines.current = new Set();
     };
-  }, [sessions]);
+  }, [archivedSessions, sessions, visibleMachineIds]);
   function check(ref: SessionRef) {
     signal.throwIfAborted();
     if (
@@ -52,10 +72,23 @@ export function useWorkspaceNavigation(
       const workspaceName = store.get(currentWorkspaceSlugAtom);
       if (!workspaceName || store.get(currentWorkspaceIdAtom) !== workspaceId)
         throw Error('Workspace unavailable');
+      if (!isMobile) {
+        store.set(settingsContextAtom, {
+          machineId: null,
+          projectKey: null,
+          machineOwnerUserId: null,
+          encryptionSection: null,
+        });
+        void preloadSettings('plugins').catch(() => {});
+        store.set(settingsPluginTargetAtom, { pluginId, page });
+        store.set(settingsActiveTabAtom, 'plugins');
+        store.set(settingsDialogOpenAtom, true);
+        return;
+      }
       void router.navigate({
         to: '/$workspaceName/settings/plugins/$pluginId',
         params: { workspaceName, pluginId },
-        search: { page },
+        search: { page, from: router.state.location.href },
       });
     },
     openSession(ref: SessionRef) {
@@ -72,10 +105,14 @@ export function useWorkspaceNavigation(
     openDraft(...[target, draft]: Parameters<LodyClient['drafts']['open']>) {
       signal.throwIfAborted();
       const slug = store.get(currentWorkspaceSlugAtom);
+      const machineAllowed =
+        sourceKey === 'workspace'
+          ? machines.current.has(target.machineId as MachineId)
+          : target.machineId === machineId;
       if (
         !slug ||
         workspaceId !== target.workspaceId ||
-        target.machineId !== machineId ||
+        !machineAllowed ||
         store.get(currentWorkspaceIdAtom) !== workspaceId
       )
         throw Error('Draft target unavailable');

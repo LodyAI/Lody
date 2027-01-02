@@ -308,7 +308,9 @@ export function TranscriptTool({
     if (!target) return false;
     if (
       s.entry.workspaceId !== target.session.workspaceId ||
-      (s.kind === 'own' && s.entry.dev.machineId !== target.session.machineId)
+      (s.kind === 'own' &&
+        s.entry.sourceKey !== 'workspace' &&
+        s.entry.dev.machineId !== target.session.machineId)
     )
       return false;
     if (s.kind === 'own') return call.toolName === `plugin__${s.entry.pluginId}__${s.id}`;

@@ -1055,3 +1055,125 @@ it('allows bundled internal extensions without a clientDigest to reserve session
     },
   });
 });
+
+it('isolates throwing plugin registrations while advancing revision and preserves configureProject across catalog refreshes', async () => {
+  const { WorkspaceClientPlugins: FreshWorkspaceClientPlugins } =
+    await import('../src/plugins/client-host-provider');
+  const { clientDiagnostics } = await import('../src/plugins/client-diagnostics');
+  const { createWorkspacePluginRegistry } =
+    await import('../src/plugins/workspace-plugin-registry');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+
+  const workspace = 'ws-tla-isolation';
+  const owner = new FreshWorkspaceClientPlugins(workspace, 'tla-isolation');
+  const reads = new WorkspacePluginReads(workspace);
+  const projectWrites: Array<{
+    machine: string;
+    project: string;
+    changes: Record<string, string | number | boolean>;
+  }> = [];
+  owner.projectWriter = async (_entry, machine, project, changes) => {
+    projectWrites.push({ machine, project, changes });
+  };
+
+  let siblingMounted = false;
+  let capturedEntry:
+    | import('../src/plugins/client-host-provider').ClientCatalogInstallation
+    | null = null;
+
+  const makeHealthyEntry =
+    (): import('../src/plugins/client-host-provider').ClientCatalogInstallation => {
+      const entry: import('../src/plugins/client-host-provider').ClientCatalogInstallation = {
+        workspaceId: workspace,
+        machineId: 'm-1',
+        sourceKey: 'workspace',
+        pluginId: 'healthy-sibling',
+        digest: 'v1',
+        enabled: true,
+        dev: {
+          workspaceId: workspace,
+          machineId: 'm-1',
+          owner: true,
+          manifest: {
+            id: 'healthy-sibling',
+            title: 'Healthy Sibling',
+            version: '1.0.0',
+            config: {
+              branchPrefix: {
+                type: 'string',
+                scope: 'project',
+                label: 'Branch prefix',
+                default: 'feat/',
+              },
+            },
+          },
+        },
+        definition: {
+          kind: 'client-plugin',
+          register: () => {
+            siblingMounted = true;
+            capturedEntry = entry;
+            return () => {
+              siblingMounted = false;
+            };
+          },
+        },
+        registry: (...args) => createWorkspacePluginRegistry(entry, reads, owner)(...args),
+      };
+      return entry;
+    };
+
+  const throwingEntry: import('../src/plugins/client-host-provider').ClientCatalogInstallation = {
+    workspaceId: workspace,
+    machineId: 'm-1',
+    sourceKey: 'workspace',
+    pluginId: 'broken-sibling',
+    digest: 'v1',
+    enabled: true,
+    dev: {
+      workspaceId: workspace,
+      machineId: 'm-1',
+      owner: true,
+      manifest: { id: 'broken-sibling', title: 'Broken Sibling', version: '1.0.0' },
+    },
+    definition: {
+      kind: 'client-plugin',
+      register: () => {
+        throw new Error('synthetic register crash');
+      },
+    },
+    registry: () => ({}) as never,
+  };
+
+  try {
+    expect(owner.snapshot()).toBe(0);
+    const firstHealthy = makeHealthyEntry();
+    await owner.update([throwingEntry, firstHealthy]);
+
+    expect(owner.snapshot()).toBeGreaterThan(0);
+    expect(siblingMounted).toBe(true);
+    expect(clientDiagnostics.read(throwingEntry)).toContain(
+      'registration_failed: Error: synthetic register crash'
+    );
+
+    // A subsequent catalog poll (e.g. machine presence update) replaces the catalog array with
+    // fresh entry instances while ClientPluginHost.reconcile fast-paths the unchanged digest.
+    const refreshedHealthy = makeHealthyEntry();
+    expect(refreshedHealthy).not.toBe(capturedEntry);
+    await owner.update([refreshedHealthy]);
+    expect(owner.installations()[0]).toBe(refreshedHealthy);
+
+    await capturedEntry!.configureProject!('m-1', 'proj-1', { branchPrefix: 'release/' });
+    expect(projectWrites).toEqual([
+      { machine: 'm-1', project: 'proj-1', changes: { branchPrefix: 'release/' } },
+    ]);
+
+    // Disabling the installation revokes project configuration writes immediately.
+    await owner.update([{ ...refreshedHealthy, enabled: false }]);
+    await expect(
+      capturedEntry!.configureProject!('m-1', 'proj-1', { branchPrefix: 'hotfix/' })
+    ).rejects.toThrow('Project configuration unavailable');
+  } finally {
+    await owner.close();
+  }
+});

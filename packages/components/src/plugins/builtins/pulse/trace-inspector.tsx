@@ -863,7 +863,10 @@ export function TraceInspector({
                         onClick={() => {
                           void forkCmd
                             .mutate({ fromTurnId: selectedStep.turnId })
-                            .then((forked) => lody.sessions.open(forked));
+                            .then((forked) => lody.sessions.open(forked))
+                            .catch((err) =>
+                              lody.ui.toast(err instanceof Error ? err.message : String(err))
+                            );
                         }}
                       >
                         <GitFork style={{ width: 12, height: 12 }} />

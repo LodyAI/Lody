@@ -1,4 +1,6 @@
 import { useRouter } from '@tanstack/react-router';
+import { useStore } from 'jotai';
+import { allSessionsIncludingArchivedAtom } from '@/atoms/doc-meta';
 
 export function buildPluginPanelCloseNavigation(
   pathname: string,
@@ -15,21 +17,33 @@ export function buildPluginPanelCloseNavigation(
 
 export function usePluginNavigation() {
   const router = useRouter({ warn: false });
+  const store = useStore();
   const navigate = (
     caller: string,
     id: string,
     kind: 'screen' | 'project' | 'panel',
     params: Readonly<Record<string, string>> = {},
-    target?: { machineId: string; projectId?: string; sessionId?: string }
+    target?: {
+      machineId: string;
+      projectId?: string;
+      sessionId?: string;
+      parentSessionId?: string;
+    }
   ) => {
     const workspace = router.state.matches.flatMap(({ params }) =>
       'workspaceName' in params ? [params.workspaceName] : []
     )[0];
     if (!workspace) throw Error('Workspace unavailable');
     const [plugin, item] = id.includes(':') ? id.split(':') : [caller, id];
+    const parentSessionId =
+      kind === 'panel' && target?.sessionId
+        ? (target.parentSessionId ??
+          store.get(allSessionsIncludingArchivedAtom).find((s) => s.id === target.sessionId)
+            ?.parentSessionId)
+        : undefined;
     const segments =
       kind === 'panel'
-        ? ['sessions', target!.sessionId!]
+        ? ['sessions', parentSessionId ?? target!.sessionId!]
         : kind === 'project'
           ? ['projects', target!.machineId, target!.projectId!, 'p', plugin, item]
           : ['p', plugin, item];
@@ -37,7 +51,10 @@ export function usePluginNavigation() {
     const samePathPanel = kind === 'panel' && path === router.state.location.pathname;
     const search = new URLSearchParams(samePathPanel ? router.state.location.searchStr : '');
     for (const [key, value] of Object.entries(params)) search.set(key, value);
-    if (kind === 'panel') search.set('panel', `${plugin}:${item}`);
+    if (kind === 'panel') {
+      if (parentSessionId && target?.sessionId) search.set('tab', target.sessionId);
+      search.set('panel', `${plugin}:${item}`);
+    }
     void router.navigate({
       href: path + (search.size ? '?' + search : ''),
       ...(samePathPanel ? { replace: true } : {}),

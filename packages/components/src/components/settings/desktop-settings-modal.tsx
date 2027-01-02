@@ -692,7 +692,6 @@ const SIMPLE_LAZY_PANELS = {
   data: WorkspaceDataSetting,
   github: IntegrationsSettingsComponent,
   'keyboard-shortcuts': KeyboardShortcutsSetting,
-  plugins: PluginsSettings,
   feedback: FeedbackSettingsComponent,
   about: AboutSettingsComponent,
 } as const;
@@ -702,6 +701,7 @@ function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
   // so Account shortcuts can select a machine before switching tabs.
   const [selectedMachineId, setSelectedMachineId] = useAtom(settingsSelectedMachineIdAtom);
   const [machineOwnerFilter, setMachineOwnerFilter] = useAtom(settingsMachineOwnerFilterAtom);
+  const [pluginTarget, setPluginTarget] = useAtom(settingsPluginTargetAtom);
   const encryptionSection = useAtomValue(settingsEncryptionSectionAtom);
   // Latch readiness on tab entry so preloaded panels bypass `<Suspense>` without
   // swapping React element types mid-visit if an unpreloaded panel resolves later.
@@ -741,6 +741,16 @@ function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
           onSelectedMachineChange={setSelectedMachineId}
           ownerFilterUserId={machineOwnerFilter}
           onOwnerFilterClear={() => setMachineOwnerFilter(null)}
+        />
+      );
+    }
+    case 'plugins': {
+      const Panel = panel('plugins', PluginsSettings);
+      return (
+        <Panel
+          pluginId={pluginTarget?.pluginId}
+          page={pluginTarget?.page}
+          onBack={pluginTarget ? () => setPluginTarget(null) : undefined}
         />
       );
     }
