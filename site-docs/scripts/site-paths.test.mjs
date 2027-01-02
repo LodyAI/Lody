@@ -920,16 +920,31 @@ await test('sitemap date generator derives deterministic published and updatedAt
   }
 });
 
-await test('IndexNow submission helper collects canonical sitemap URLs and validates key format', async () => {
-  const { buildIndexNowPayloads, collectSitemapUrls } = await import('./submit-indexnow.mjs');
-  const urls = collectSitemapUrls(path.join(packageRoot, 'public'));
+await test('IndexNow submission helper discovers the committed verification key, collects sitemap URLs, and validates format', async () => {
+  const { buildIndexNowPayloads, collectSitemapUrls, resolveIndexNowKey } =
+    await import('./submit-indexnow.mjs');
+  const publicDir = path.join(packageRoot, 'public');
+  const discovered = resolveIndexNowKey(publicDir);
+  assert.ok(discovered, 'public/ must contain a committed IndexNow verification key file');
+  assert.match(discovered.key, /^[0-9a-f]{32}$/u);
+  assert.equal(readFileSync(discovered.keyFile, 'utf8').trim(), discovered.key);
+
+  const tmpDir = mkdtempSync(path.join(tmpdir(), 'lody-indexnow-key-'));
+  try {
+    writeFileSync(path.join(tmpDir, '0123456789abcdef0123456789abcdef.txt'), 'wrong-key\n');
+    assert.throws(() => resolveIndexNowKey(tmpDir), /must match its filename key/u);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  const urls = collectSitemapUrls(publicDir);
   assert.ok(urls.length > 0);
   assert.ok(urls.every((url) => url.startsWith('https://lody.ai/')));
 
   const payloads = buildIndexNowPayloads({
     host: 'lody.ai',
-    key: '0123456789abcdef0123456789abcdef',
-    keyLocation: 'https://lody.ai/0123456789abcdef0123456789abcdef.txt',
+    key: discovered.key,
+    keyLocation: `https://lody.ai/${discovered.key}.txt`,
     urls,
   });
   assert.equal(payloads.length, 1);

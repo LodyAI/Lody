@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * Opt-in IndexNow URL submission script for https://lody.ai.
+ * IndexNow URL submission script for https://lody.ai.
  *
- * Requires an IndexNow key supplied via INDEXNOW_KEY (never committed to git)
- * and a matching verification file at public/<INDEXNOW_KEY>.txt deployed at
- * https://lody.ai/<INDEXNOW_KEY>.txt.
+ * Uses INDEXNOW_KEY if set, or auto-discovers the committed public verification
+ * file `public/<32-hex-key>.txt` (deployed at `https://lody.ai/<key>.txt`, which
+ * is intentionally public per the IndexNow protocol).
  *
  * Defaults to dry-run mode. Pass --submit to POST batches to api.indexnow.org.
  */
@@ -16,6 +16,7 @@ import { SITE_URL } from '../lib/site-url.mjs';
 const INDEXNOW_ENDPOINT = 'https://api.indexnow.org/indexnow';
 const INDEXNOW_BATCH_SIZE = 10_000;
 const KEY_PATTERN = /^[a-zA-Z0-9-]{8,128}$/u;
+const COMMITTED_KEY_FILE_PATTERN = /^([0-9a-f]{32})\.txt$/u;
 
 export function collectSitemapUrls(publicDir) {
   const urls = new Set();
@@ -27,6 +28,50 @@ export function collectSitemapUrls(publicDir) {
     }
   }
   return [...urls].sort();
+}
+
+export function resolveIndexNowKey(publicDir, envKey = '') {
+  const explicit = envKey.trim();
+  if (explicit) {
+    if (!KEY_PATTERN.test(explicit)) {
+      throw new Error('INDEXNOW_KEY must be 8–128 alphanumeric or hyphen characters');
+    }
+    const keyFile = path.join(publicDir, `${explicit}.txt`);
+    if (!existsSync(keyFile)) {
+      throw new Error(
+        `Missing IndexNow verification file ${path.basename(keyFile)} (must contain the exact key).`
+      );
+    }
+    const content = readFileSync(keyFile, 'utf8').trim();
+    if (content !== explicit) {
+      throw new Error(
+        `IndexNow verification file ${path.basename(keyFile)} content does not match INDEXNOW_KEY.`
+      );
+    }
+    return { key: explicit, keyFile };
+  }
+
+  const matches = [];
+  for (const name of readdirSync(publicDir).sort()) {
+    const match = COMMITTED_KEY_FILE_PATTERN.exec(name);
+    if (!match) continue;
+    const key = match[1];
+    const keyFile = path.join(publicDir, name);
+    const content = readFileSync(keyFile, 'utf8').trim();
+    if (content !== key) {
+      throw new Error(
+        `IndexNow verification file ${name} content must match its filename key (${key}).`
+      );
+    }
+    matches.push({ key, keyFile });
+  }
+
+  if (matches.length > 1) {
+    throw new Error(
+      `Multiple IndexNow key files found in public/: ${matches.map((m) => path.basename(m.keyFile)).join(', ')}. Keep only one or set INDEXNOW_KEY.`
+    );
+  }
+  return matches[0] ?? null;
 }
 
 export function buildIndexNowPayloads({ host, key, keyLocation, urls }) {
@@ -49,7 +94,6 @@ async function main() {
   const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const publicDir = path.join(packageRoot, 'public');
   const submit = process.argv.includes('--submit');
-  const key = process.env.INDEXNOW_KEY?.trim() ?? '';
   const urls = collectSitemapUrls(publicDir);
 
   if (urls.length === 0) {
@@ -58,20 +102,15 @@ async function main() {
     );
   }
 
-  if (!key) {
+  const resolved = resolveIndexNowKey(publicDir, process.env.INDEXNOW_KEY ?? '');
+  if (!resolved) {
     console.log(
       `IndexNow dry-run: found ${urls.length} sitemap URLs. Set INDEXNOW_KEY and place public/<INDEXNOW_KEY>.txt, then re-run with --submit.`
     );
     return;
   }
 
-  const keyFile = path.join(publicDir, `${key}.txt`);
-  if (!existsSync(keyFile)) {
-    throw new Error(
-      `Missing IndexNow verification file ${path.relative(packageRoot, keyFile)} (must contain the exact key).`
-    );
-  }
-
+  const { key } = resolved;
   const host = new URL(SITE_URL).host;
   const keyLocation = `${SITE_URL}/${key}.txt`;
   const payloads = buildIndexNowPayloads({ host, key, keyLocation, urls });
