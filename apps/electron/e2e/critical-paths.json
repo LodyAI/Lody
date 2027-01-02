@@ -41,7 +41,7 @@
     {
       "file": "main-desktop-cloud-queue-drain.spec.ts",
       "migrated": false,
-      "expectedCases": 1,
+      "expectedCases": 2,
       "lane": "extended"
     },
     {
