@@ -1495,6 +1495,7 @@ mod suite {
         let t_bad_body = "000000000000000000000000000000e2";
         let t_bad_hash = "000000000000000000000000000000e3";
         let t_legacy = "000000000000000000000000000000e4";
+        let t_partial_child = "000000000000000000000000000000e5";
 
         let turns = vec![
             json!({
@@ -1593,6 +1594,28 @@ mod suite {
                         "role": "user",
                         "timestamp": "2026-12-01T00:03:00Z",
                         "items": [{ "type": "text", "text": "legacy non-envelope disallowed" }]
+                    }
+                }
+            }),
+            json!({
+                "status": "found",
+                "turn": {
+                    "turn_id": t_partial_child,
+                    "owner": "aa".repeat(16),
+                    "parents": [{ "id": t_ok, "hash": "bb".repeat(32) }],
+                    "next_seq": 2,
+                    "sealed": true,
+                    "body_verified": true,
+                    "hash_verified": false,
+                    "content": {
+                        "lodyHistory": { "version": "1", "kind": "message", "businessId": "m-partial-child", "segmentId": "primary" },
+                        "content": {
+                            "id": "m-partial-child",
+                            "role": "assistant",
+                            "timestamp": "2026-12-06T00:00:00Z",
+                            "finished": true,
+                            "items": [{ "type": "text", "text": "partial ancestor beta needle" }]
+                        }
                     }
                 }
             }),
@@ -1734,51 +1757,77 @@ mod suite {
             .expect("cursors");
         assert_eq!(cursors.get(sid).copied(), Some(0));
 
-        // Verified sealed turn IS indexed and searchable.
-        assert_eq!(
+        let query_hits = |st: &Arc<WorkspaceIndexState>, d: &Path, q: &str| {
             sqlite_impl::query_sync(
-                &state,
-                &dir,
+                st,
+                d,
                 &ws.0,
                 &allowed,
-                "verified encrypted needle",
+                q,
                 RoostSearchOrder::Recent,
                 2,
                 160,
                 2000,
                 None,
             )
-            .expect("verified query")
+            .expect("query")
             .0
-            .len(),
-            1
-        );
+            .len()
+        };
 
-        // Unverified sealed turns and legacy non-envelope turns MUST NOT be indexed.
+        // Verified sealed turn IS indexed and searchable.
+        assert_eq!(query_hits(&state, &dir, "verified encrypted needle"), 1);
+
+        // Unverified sealed turns (including partial-ancestor `hash_verified=false`) and legacy
+        // non-envelope turns MUST NOT be indexed in encrypted mode.
         for forbidden in [
             "tampered body unverified",
             "forged hash unverified",
             "legacy non-envelope disallowed",
+            "partial ancestor beta needle",
         ] {
-            assert!(
-                sqlite_impl::query_sync(
-                    &state,
-                    &dir,
-                    &ws.0,
-                    &allowed,
-                    forbidden,
-                    RoostSearchOrder::Recent,
-                    2,
-                    160,
-                    2000,
-                    None,
-                )
-                .expect("forbidden query")
-                .0
-                .is_empty(),
+            assert_eq!(
+                query_hits(&state, &dir, forbidden),
+                0,
                 "unverified/disallowed turn must not be indexed: {forbidden}"
             );
         }
+
+        // In plaintext mode on the same stream, the partial-ancestor sealed child
+        // (`body_verified=true, hash_verified=false, !parents.is_empty()`) IS indexed while
+        // `body_verified=false` and root `hash_verified=false` (`parents=[]`) remain rejected.
+        let dir_plain = temp_dir("plain-partial-verify");
+        let state_plain = workspace_state(&dir_plain, &ws.0);
+        assert!(matches!(
+            sync_one_session_strict(
+                &state_plain,
+                &repo,
+                &ns,
+                &dir_plain,
+                &ws,
+                sid,
+                None,
+                1000,
+                1000,
+                state_plain.current_epoch(),
+                false,
+                None,
+            )
+            .await,
+            SessionSyncOutcome::Unsynced
+        ));
+        assert_eq!(
+            query_hits(&state_plain, &dir_plain, "partial ancestor beta needle"),
+            1
+        );
+        for forbidden in ["tampered body unverified", "forged hash unverified"] {
+            assert_eq!(
+                query_hits(&state_plain, &dir_plain, forbidden),
+                0,
+                "plaintext must still reject {forbidden}"
+            );
+        }
+        drop(std::fs::remove_dir_all(&dir_plain));
 
         // Revocation/sign-out drop removes DB, WAL, and SHM files.
         let db = db_path(&dir, &ws.0);

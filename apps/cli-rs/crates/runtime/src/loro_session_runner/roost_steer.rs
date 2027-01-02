@@ -202,6 +202,10 @@ impl LoroSessionRunner {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one call carries the whole frozen steer request"
+    )]
     pub(super) async fn steer_session_targeted(
         &self,
         workspace_id: &WorkspaceId,

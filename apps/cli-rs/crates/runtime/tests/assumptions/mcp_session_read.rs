@@ -1865,6 +1865,7 @@ async fn wait_until_mcp_execution_state(
     sid: &str,
     expected_state: &str,
 ) {
+    let mut last_exec = serde_json::Value::Null;
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let st = unwrap_mcp_json(
@@ -1879,7 +1880,7 @@ async fn wait_until_mcp_execution_state(
                     .await
                     .expect("query status"),
             );
-            let exec = &st["items"][0]["value"]["execution"];
+            let exec = st["items"][0]["value"]["execution"].clone();
             let ready = if expected_state == "busy" {
                 exec["executionState"] == "busy"
                     && exec["liveSource"] == "rpc"
@@ -1887,6 +1888,7 @@ async fn wait_until_mcp_execution_state(
             } else {
                 exec["executionState"] == expected_state
             };
+            last_exec = exec;
             if ready {
                 break;
             }
@@ -1894,7 +1896,11 @@ async fn wait_until_mcp_execution_state(
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("session {sid} did not reach executionState={expected_state}"));
+    .unwrap_or_else(|_| {
+        panic!(
+            "session {sid} did not reach executionState={expected_state}; last execution={last_exec}"
+        )
+    });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

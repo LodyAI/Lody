@@ -921,11 +921,14 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
 
+    /// Workspace, repo, requester, machine and invalidated personal token.
+    type ManagedTokenCall = (String, String, String, String, Option<String>);
+
     struct TestScmBackend {
         profile: BackendProfile,
         user_id: Mutex<Option<UserId>>,
         responses: Mutex<VecDeque<PortResult<ManagedGithubTokenOutcome>>>,
-        calls: Mutex<Vec<(String, String, String, String, Option<String>)>>,
+        calls: Mutex<Vec<ManagedTokenCall>>,
         call_count: AtomicUsize,
         entered: Mutex<Option<Arc<Notify>>>,
         gate: Mutex<Option<Arc<Notify>>>,

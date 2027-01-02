@@ -377,10 +377,16 @@ pub(crate) fn precheck_slot_cancel(
                 return SlotCancelPrecheck::Skip;
             }
             let should_pause = ctx.pause_inbox && ctx.target_turn_id.is_none();
-            guard.pre_submit_canceled_turn_id = Some(inflight_tid);
-            guard.interrupt_cancel = !should_pause;
-            guard.turn_cancel.cancel();
-            *any_applied = true;
+            let already_canceled =
+                guard.pre_submit_canceled_turn_id.as_deref() == Some(inflight_tid.as_str());
+            if !already_canceled {
+                guard.pre_submit_canceled_turn_id = Some(inflight_tid);
+                guard.interrupt_cancel = !should_pause;
+                guard.turn_cancel.cancel();
+                *any_applied = true;
+            } else if should_pause {
+                guard.interrupt_cancel = false;
+            }
             if should_pause {
                 guard.state.inbox.paused = true;
                 paused_workspaces.push(ctx.ws.clone());
@@ -438,5 +444,124 @@ pub(crate) fn apply_slot_post_cancel(
         Some(rx)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_ctx<'a>(ws: &'a WorkspaceId, target_turn_id: Option<&'a str>) -> SlotCancelCtx<'a> {
+        SlotCancelCtx {
+            ws,
+            session_id: "sid-cancel",
+            target_turn_id,
+            pause_inbox: true,
+            marker: None,
+            now_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn precheck_slot_cancel_ignores_settled_in_flight_turn() {
+        let ws = WorkspaceId("ws-cancel".to_string());
+        let seen = SeenCancelMarkerMap::default();
+        let mut slot = SessionSlot::new("sid-cancel", false, None);
+        slot.in_flight_turn_id = Some("u_cur_1".to_string());
+        slot.in_flight_turn_settled = true;
+        slot.turn_cancel.cancel();
+
+        let mut any_applied = false;
+        let mut paused = Vec::new();
+        let res = precheck_slot_cancel(
+            &mut slot,
+            &seen,
+            &test_ctx(&ws, None),
+            false,
+            &mut any_applied,
+            &mut paused,
+        );
+
+        assert!(matches!(res, SlotCancelPrecheck::IdleMatchedPause));
+        assert!(
+            !any_applied,
+            "re-cancelling a settled turn must report applied=false"
+        );
+        assert!(slot.pre_submit_canceled_turn_id.is_none());
+        assert!(slot.state.inbox.paused);
+        assert_eq!(paused, vec![ws]);
+    }
+
+    #[test]
+    fn precheck_slot_cancel_applies_once_per_pre_submit_turn() {
+        let ws = WorkspaceId("ws-cancel".to_string());
+        let seen = SeenCancelMarkerMap::default();
+        let mut slot = SessionSlot::new("sid-cancel", false, None);
+        slot.in_flight_turn_id = Some("u_cur_1".to_string());
+
+        let mut any_applied = false;
+        let mut paused = Vec::new();
+        let first = precheck_slot_cancel(
+            &mut slot,
+            &seen,
+            &test_ctx(&ws, Some("u_cur_1")),
+            false,
+            &mut any_applied,
+            &mut paused,
+        );
+        assert!(matches!(
+            first,
+            SlotCancelPrecheck::InFlightPreSubmit { .. }
+        ));
+        assert!(any_applied);
+        assert!(slot.turn_cancel.is_cancelled());
+        assert_eq!(slot.pre_submit_canceled_turn_id.as_deref(), Some("u_cur_1"));
+
+        let mut second_applied = false;
+        let mut second_paused = Vec::new();
+        let second = precheck_slot_cancel(
+            &mut slot,
+            &seen,
+            &test_ctx(&ws, Some("u_cur_1")),
+            false,
+            &mut second_applied,
+            &mut second_paused,
+        );
+        assert!(matches!(
+            second,
+            SlotCancelPrecheck::InFlightPreSubmit { .. }
+        ));
+        assert!(
+            !second_applied,
+            "duplicate pre-submit cancel must report applied=false"
+        );
+    }
+
+    #[test]
+    fn precheck_slot_cancel_cancels_new_turn_even_if_prior_token_was_cancelled() {
+        let ws = WorkspaceId("ws-cancel".to_string());
+        let seen = SeenCancelMarkerMap::default();
+        let mut slot = SessionSlot::new("sid-cancel", false, None);
+        slot.in_flight_turn_id = Some("u_next_2".to_string());
+        slot.in_flight_turn_settled = false;
+        slot.turn_cancel.cancel();
+
+        let mut any_applied = false;
+        let mut paused = Vec::new();
+        let res = precheck_slot_cancel(
+            &mut slot,
+            &seen,
+            &test_ctx(&ws, None),
+            false,
+            &mut any_applied,
+            &mut paused,
+        );
+
+        assert!(matches!(res, SlotCancelPrecheck::InFlightPreSubmit { .. }));
+        assert!(any_applied);
+        assert_eq!(
+            slot.pre_submit_canceled_turn_id.as_deref(),
+            Some("u_next_2")
+        );
     }
 }
