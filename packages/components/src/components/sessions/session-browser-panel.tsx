@@ -44,7 +44,10 @@ export type SessionBrowserUrlNavigationRequest = {
 
 type PanelProps = Pick<
   React.ComponentProps<typeof ManagedPreviewSurface>,
-  'visualAnnotationReferenceKeys' | 'onAddVisualAnnotationToChat' | 'onToggleVisualAnnotationInChat'
+  | 'visualAnnotationReferenceKeys'
+  | 'onAddVisualAnnotationToChat'
+  | 'onToggleVisualAnnotationInChat'
+  | 'onAddSelectionToChat'
 > & {
   session: S.SessionMeta;
   instanceId?: string;
@@ -911,6 +914,8 @@ function SessionBrowserPanelController(props: PanelProps) {
           onNavigationRequest={(url) => tryOpen(url, { fromPage: true })}
           onAddVisualAnnotationToChat={props.onAddVisualAnnotationToChat}
           onToggleVisualAnnotationInChat={props.onToggleVisualAnnotationInChat}
+          onAddSelectionToChat={props.onAddSelectionToChat}
+          onCloseAnnotation={() => setS((c) => ({ ...c, annotOn: false }))}
           focusCapture={focusCapture}
         />
       ) : null}

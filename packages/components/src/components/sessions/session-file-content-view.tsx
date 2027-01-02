@@ -1890,7 +1890,11 @@ function SessionFileContentViewImpl({
       </SessionLinkProvider>
     </div>
   ) : isSvgTextFile && data.status === 'ready' && data.snapshot.kind === 'text' ? (
-    <SessionFileImagePreview path={normalizedPath} svgText={data.snapshot.text} />
+    <SessionFileImagePreview
+      path={normalizedPath}
+      svgText={data.snapshot.text}
+      onAddSelectionToChat={onAddSelectionToChat}
+    />
   ) : null;
   const fileContentRenderBranch = showProviderConnecting
     ? 'provider-connecting'
@@ -2065,6 +2069,8 @@ function SessionFileContentViewImpl({
           onNavigationRequest={handleHtmlNavigationRequest}
           onAddVisualAnnotationToChat={onAddVisualAnnotationToChat}
           onToggleVisualAnnotationInChat={onToggleVisualAnnotationInChat}
+          onAddSelectionToChat={onAddSelectionToChat}
+          onCloseAnnotation={() => setHtmlAnnotationEnabled(false)}
         />
         {htmlPreviewLoading ? (
           <div {...stylex.props(styles.previewLoading)}>

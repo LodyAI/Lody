@@ -802,6 +802,11 @@ const WorkspaceDetachedPanelItem = memo(function WorkspaceDetachedPanelItem({
         onToggleVisualAnnotationInChat={(reference) =>
           callChatBridge((b) => b.toggleVisualAnnotationReference?.(reference), false)
         }
+        onAddSelectionToChat={
+          activeSession.isArchived
+            ? undefined
+            : (selection) => callChatBridge((b) => b.addDocumentSelection?.(selection), false)
+        }
       />
     );
   } else if (
