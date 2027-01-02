@@ -254,10 +254,12 @@ export type SorbetMirrorProviderProtocol =
   | 'openai-completions';
 export type SorbetMirrorProviderAuthMode = 'api_key' | 'optional' | 'none';
 export type SorbetMirrorProviderKind = 'custom' | 'local';
+export type SorbetMirrorProviderModelSelection = 'all' | 'selected';
 /**
- * A custom Provider as the machine holds it. Each model keeps its id and name
- * only: curated fields (context window, reasoning, catalog refs) stay Sorbet's,
- * and a client that cannot write the store has nothing to do with them.
+ * A custom Provider as the machine holds it. Each model keeps its id, optional
+ * display name, and optional vendor owner: curated fields (context window,
+ * reasoning, catalog refs) stay Sorbet's, and a client that cannot write the
+ * store has nothing to do with them.
  */
 export type SorbetMirrorProvider = {
   id: string;
@@ -267,7 +269,8 @@ export type SorbetMirrorProvider = {
   authMode?: SorbetMirrorProviderAuthMode;
   kind?: SorbetMirrorProviderKind;
   presetId?: string;
-  models: Array<{ id: string; name?: string }>;
+  modelSelection?: SorbetMirrorProviderModelSelection;
+  models: Array<{ id: string; name?: string; ownedBy?: string }>;
 };
 /** One selectable model, by the `providerId/modelId` selector a session uses. */
 export type SorbetMirrorModel = {
@@ -2391,6 +2394,10 @@ const isSorbetMirrorAuthMode = (value: unknown): value is SorbetMirrorProviderAu
 const isSorbetMirrorKind = (value: unknown): value is SorbetMirrorProviderKind =>
   value === 'custom' || value === 'local';
 
+const isSorbetMirrorModelSelection = (
+  value: unknown
+): value is SorbetMirrorProviderModelSelection => value === 'all' || value === 'selected';
+
 /** A mirror row's shared half; every family carries the read it came from. */
 const isSorbetMirrorStamp = (value: Record<string, unknown>): boolean =>
   value.v === 1 && typeof value.mirroredAt === 'number' && Number.isFinite(value.mirroredAt);
@@ -2417,6 +2424,7 @@ const normalizeSorbetMirrorProvider = (value: unknown): SorbetMirrorProvider | u
     models.push({
       id: model.id,
       ...(isNonEmptyString(model.name) ? { name: model.name } : {}),
+      ...(isNonEmptyString(model.ownedBy) ? { ownedBy: model.ownedBy } : {}),
     });
   }
   return {
@@ -2427,6 +2435,9 @@ const normalizeSorbetMirrorProvider = (value: unknown): SorbetMirrorProvider | u
     ...(isSorbetMirrorAuthMode(value.authMode) ? { authMode: value.authMode } : {}),
     ...(isSorbetMirrorKind(value.kind) ? { kind: value.kind } : {}),
     ...(isNonEmptyString(value.presetId) ? { presetId: value.presetId } : {}),
+    ...(isSorbetMirrorModelSelection(value.modelSelection)
+      ? { modelSelection: value.modelSelection }
+      : {}),
     models,
   };
 };

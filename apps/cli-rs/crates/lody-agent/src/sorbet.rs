@@ -27,6 +27,8 @@ pub struct SorbetCustomProviderModel {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owned_by: Option<String>,
 }
 
 /// Authentication mode for a custom or local provider endpoint in Sorbet.
@@ -49,6 +51,14 @@ pub enum SorbetCustomProviderKind {
     Local,
 }
 
+/// How Sorbet exposes models for a custom or local endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SorbetCustomProviderModelSelection {
+    All,
+    Selected,
+}
+
 /// Input payload for creating a custom provider in Sorbet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,6 +72,9 @@ pub struct SorbetCustomProviderInput {
     pub kind: Option<SorbetCustomProviderKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_selection: Option<SorbetCustomProviderModelSelection>,
+    #[serde(default)]
     pub models: Vec<SorbetCustomProviderModel>,
 }
 
@@ -78,6 +91,10 @@ pub struct SorbetCustomProviderEdit {
     pub kind: Option<SorbetCustomProviderKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_selection: Option<SorbetCustomProviderModelSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<Vec<SorbetCustomProviderModel>>,
 }
 
 /// Stored custom provider definition returned by Sorbet and store mirrors.
@@ -94,7 +111,12 @@ pub struct SorbetCustomProvider {
     pub kind: Option<SorbetCustomProviderKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_selection: Option<SorbetCustomProviderModelSelection>,
+    #[serde(default)]
     pub models: Vec<SorbetCustomProviderModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovered_models: Option<Vec<SorbetCustomProviderModel>>,
 }
 
 /// Persisted or native endpoint configuration for an official Sorbet provider.
@@ -700,7 +722,9 @@ mod tests {
                         auth_mode: provider.auth_mode,
                         kind: provider.kind,
                         preset_id: provider.preset_id,
+                        model_selection: provider.model_selection,
                         models: provider.models,
+                        discovered_models: None,
                     };
                     let snapshot = SorbetStoreMirror {
                         credentials: Vec::new(),
@@ -725,7 +749,9 @@ mod tests {
                         auth_mode: provider.auth_mode,
                         kind: provider.kind,
                         preset_id: provider.preset_id,
-                        models: Vec::new(),
+                        model_selection: provider.model_selection,
+                        models: provider.models.unwrap_or_default(),
+                        discovered_models: None,
                     },
                 }),
                 SorbetControlCommand::ProvidersDelete { .. } => {
@@ -818,9 +844,11 @@ mod tests {
                     auth_mode: Some(SorbetCustomProviderAuthMode::Optional),
                     kind: Some(SorbetCustomProviderKind::Local),
                     preset_id: Some("litellm".to_string()),
+                    model_selection: Some(SorbetCustomProviderModelSelection::Selected),
                     models: vec![SorbetCustomProviderModel {
                         id: "gpt-5".to_string(),
                         name: Some("GPT-5".to_string()),
+                        owned_by: Some("openai".to_string()),
                     }],
                 },
             },
@@ -833,6 +861,8 @@ mod tests {
                     auth_mode: None,
                     kind: None,
                     preset_id: None,
+                    model_selection: Some(SorbetCustomProviderModelSelection::All),
+                    models: Some(vec![]),
                 },
             },
             SorbetControlCommand::ProvidersDelete {
@@ -950,6 +980,7 @@ mod tests {
                     auth_mode: Some(SorbetCustomProviderAuthMode::None),
                     kind: Some(SorbetCustomProviderKind::Local),
                     preset_id: Some("llama-cpp".to_string()),
+                    model_selection: None,
                     models: vec![],
                 },
             })

@@ -248,19 +248,47 @@ export function createSorbetCredentialsHandler(
       try {
         // Sorbet persists extra provider/model metadata (e.g. modelsSource, catalogRefs,
         // contextWindow) that the strict machine RPC wire contract omits.
-        return (await control.providers.listCustom({ signal })).map((provider) => ({
-          id: provider.id,
-          name: provider.name,
-          protocol: provider.protocol,
-          baseUrl: provider.baseUrl,
-          ...(provider.authMode !== undefined ? { authMode: provider.authMode } : {}),
-          ...(provider.kind !== undefined ? { kind: provider.kind } : {}),
-          ...(provider.presetId !== undefined ? { presetId: provider.presetId } : {}),
-          models: provider.models.map((model) => ({
-            id: model.id,
-            ...(model.name?.trim() ? { name: model.name } : {}),
-          })),
-        }));
+        const providers = await control.providers.listCustom({ signal });
+        const providersApi = control.providers as typeof control.providers & {
+          discoveredModels?: (
+            providerId: string,
+            options?: { signal?: AbortSignal }
+          ) => Promise<readonly { id: string; name?: string; ownedBy?: string }[]>;
+        };
+        const formatModel = (model: { id: string; name?: string; ownedBy?: string }) => ({
+          id: model.id,
+          ...(model.name?.trim() ? { name: model.name.trim() } : {}),
+          ...(model.ownedBy?.trim() ? { ownedBy: model.ownedBy.trim() } : {}),
+        });
+        return await Promise.all(
+          providers.map(async (provider) => {
+            const extended = provider as typeof provider & {
+              modelSelection?: 'all' | 'selected';
+            };
+            const discoveredRaw = providersApi.discoveredModels
+              ? await providersApi.discoveredModels(provider.id, { signal }).catch(() => [])
+              : [];
+            const discoveredModels = discoveredRaw
+              .filter((model) => model.id.trim().length > 0)
+              .map(formatModel);
+            return {
+              id: provider.id,
+              name: provider.name,
+              protocol: provider.protocol,
+              baseUrl: provider.baseUrl,
+              ...(provider.authMode !== undefined ? { authMode: provider.authMode } : {}),
+              ...(provider.kind !== undefined ? { kind: provider.kind } : {}),
+              ...(provider.presetId !== undefined ? { presetId: provider.presetId } : {}),
+              ...(extended.modelSelection !== undefined
+                ? { modelSelection: extended.modelSelection }
+                : {}),
+              models: provider.models.map((model) =>
+                formatModel(model as { id: string; name?: string; ownedBy?: string })
+              ),
+              ...(discoveredModels.length > 0 ? { discoveredModels } : {}),
+            };
+          })
+        );
       } finally {
         await control.close();
       }
@@ -276,7 +304,8 @@ export function createSorbetCredentialsHandler(
     },
     /**
      * Sorbet's update replaces the whole definition, so the edit is applied over
-     * the stored one: models and catalog references stay what the machine holds.
+     * the stored one: curated per-model fields survive for kept IDs, and omitting
+     * `models` leaves the machine's stored list untouched.
      */
     async updateProvider(
       configId: AgentConfigId,
@@ -291,6 +320,35 @@ export function createSorbetCredentialsHandler(
           (provider) => provider.id === providerId
         );
         if (!stored) throw new Error('Custom provider not found');
+        const storedExtended = stored as typeof stored & {
+          modelSelection?: 'all' | 'selected';
+        };
+        const storedModelsById = new Map(stored.models.map((model) => [model.id, model]));
+        const nextModels =
+          edit.models !== undefined
+            ? (() => {
+                const seen = new Set<string>();
+                const merged: typeof stored.models = [];
+                for (const entry of edit.models) {
+                  const id = entry.id.trim();
+                  if (!id || seen.has(id)) continue;
+                  seen.add(id);
+                  const existing = storedModelsById.get(id);
+                  merged.push({
+                    ...existing,
+                    id,
+                    ...(entry.name?.trim() ? { name: entry.name.trim() } : {}),
+                    ...(entry.ownedBy?.trim() ? { ownedBy: entry.ownedBy.trim() } : {}),
+                  } as (typeof stored.models)[number]);
+                }
+                return merged;
+              })()
+            : stored.models;
+        const { editModels: _ignored, ...restEdit } = {
+          ...edit,
+          editModels: edit.models,
+        };
+        const nextModelSelection = edit.modelSelection ?? storedExtended.modelSelection;
         const { updateLocalSorbetProvider } = await import('@/agent/sorbet-provider-connection');
         return await updateLocalSorbetProvider(
           {
@@ -298,10 +356,11 @@ export function createSorbetCredentialsHandler(
             ...(stored.authMode !== undefined ? { authMode: stored.authMode } : {}),
             ...(stored.kind !== undefined ? { kind: stored.kind } : {}),
             ...(stored.presetId !== undefined ? { presetId: stored.presetId } : {}),
-            ...edit,
-            models: stored.models,
+            ...restEdit,
+            ...(nextModelSelection !== undefined ? { modelSelection: nextModelSelection } : {}),
+            models: nextModels,
             ...(stored.catalogRefs ? { catalogRefs: stored.catalogRefs } : {}),
-          },
+          } as Parameters<typeof updateLocalSorbetProvider>[0],
           signal
         );
       } finally {

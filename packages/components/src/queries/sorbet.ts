@@ -24,6 +24,8 @@ import type {
   CustomProvider,
   EndpointAuthMode,
   EndpointKind,
+  EndpointModel,
+  EndpointModelSelection,
   EndpointProtocol,
   HostSettingsStatus,
   LocalGatewayProbeResult,
@@ -269,7 +271,23 @@ export function sorbetProvidersQueryOptions(args: {
           : {}),
         ...(provider.kind !== undefined ? { kind: provider.kind as EndpointKind } : {}),
         ...(provider.presetId !== undefined ? { presetId: provider.presetId } : {}),
-        models: provider.models.map((model) => ({ id: model.id, name: model.name })),
+        ...(provider.modelSelection !== undefined
+          ? { modelSelection: provider.modelSelection as EndpointModelSelection }
+          : {}),
+        models: provider.models.map((model): EndpointModel => ({
+          id: model.id,
+          ...(model.name ? { name: model.name } : {}),
+          ...(model.ownedBy ? { ownedBy: model.ownedBy } : {}),
+        })),
+        ...(provider.discoveredModels && provider.discoveredModels.length > 0
+          ? {
+              discoveredModels: provider.discoveredModels.map((model): EndpointModel => ({
+                id: model.id,
+                ...(model.name ? { name: model.name } : {}),
+                ...(model.ownedBy ? { ownedBy: model.ownedBy } : {}),
+              })),
+            }
+          : {}),
       }));
     },
   });

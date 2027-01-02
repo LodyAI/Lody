@@ -163,7 +163,9 @@ impl SorbetControlPort for RecordingSorbetControl {
                     auth_mode: provider.auth_mode,
                     kind: provider.kind,
                     preset_id: provider.preset_id,
+                    model_selection: provider.model_selection,
                     models: provider.models,
+                    discovered_models: None,
                 };
                 let snapshot = SorbetStoreMirror {
                     credentials: vec![SorbetCredentialSummary {
@@ -196,7 +198,9 @@ impl SorbetControlPort for RecordingSorbetControl {
                     auth_mode: provider.auth_mode,
                     kind: provider.kind,
                     preset_id: provider.preset_id,
-                    models: Vec::new(),
+                    model_selection: provider.model_selection,
+                    models: provider.models.unwrap_or_default(),
+                    discovered_models: None,
                 },
             }),
             SorbetControlCommand::ProvidersDelete { .. } => {

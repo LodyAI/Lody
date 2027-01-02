@@ -21,10 +21,12 @@ export interface Credential {
 export type EndpointProtocol = 'anthropic-messages' | 'openai-responses' | 'openai-completions';
 export type EndpointAuthMode = 'api_key' | 'optional' | 'none';
 export type EndpointKind = 'custom' | 'local';
+export type EndpointModelSelection = 'all' | 'selected';
 
 export interface EndpointModel {
   id: string;
   name?: string;
+  ownedBy?: string;
 }
 
 export interface SorbetModel {
@@ -43,8 +45,11 @@ export interface CustomProvider {
   authMode?: EndpointAuthMode;
   kind?: EndpointKind;
   presetId?: string;
-  /** What the endpoint reported it serves; the agent discovers, Lody shows. */
+  modelSelection?: EndpointModelSelection;
+  /** User-configured / selected models stored on the definition. */
   models: EndpointModel[];
+  /** Full discovered `/v1/models` pool cached on the machine for curation UI. */
+  discoveredModels?: EndpointModel[];
 }
 
 export interface ConfigurableEndpoint {

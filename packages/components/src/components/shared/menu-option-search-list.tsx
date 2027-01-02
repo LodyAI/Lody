@@ -21,12 +21,23 @@ const styles = stylex.create({
     overflowY: 'auto',
     scrollbarGutter: 'auto',
   },
+  groupLabel: {
+    paddingTop: '6px',
+    paddingBottom: '2px',
+    paddingInline: '8px',
+    fontSize: '11px',
+    fontWeight: 600,
+    letterSpacing: '0.02em',
+    color: 'var(--color-muted-foreground, var(--muted-foreground))',
+    userSelect: 'none',
+  },
 });
 
 export type MenuSearchableOption = {
   value: string;
   label: string;
   description?: string;
+  group?: string;
   disabled?: boolean;
 };
 
@@ -73,10 +84,29 @@ export function MenuOptionSearchList<TOption extends MenuSearchableOption>({
         primary: option.label,
         // The id behind a pretty label and the provider's own blurb are worth
         // finding by, but never ahead of a visible name.
-        secondary: [option.value, option.description],
+        secondary: [option.value, option.group, option.description],
       })),
     [options, query]
   );
+
+  const grouped = useMemo(() => {
+    // Keep relevance-sorted flat matches while actively searching; group by
+    // vendor/category when browsing if at least two distinct groups exist.
+    if (query.trim().length > 0) return null;
+    const distinct = new Set<string>();
+    for (const option of filtered) {
+      if (option.group) distinct.add(option.group);
+    }
+    if (distinct.size < 2) return null;
+    const buckets = new Map<string, TOption[]>();
+    for (const option of filtered) {
+      const key = option.group ?? '';
+      const list = buckets.get(key);
+      if (list) list.push(option);
+      else buckets.set(key, [option]);
+    }
+    return [...buckets.entries()];
+  }, [filtered, query]);
 
   const select = (option: TOption) => {
     if (searchAnalyticsPicker) {
@@ -112,6 +142,13 @@ export function MenuOptionSearchList<TOption extends MenuSearchableOption>({
       <div {...withClassName(stylex.props(styles.list), 'scroll-pro scrollbar-pro')}>
         {filtered.length === 0 ? (
           <div {...stylex.props(composerSurface.empty)}>{emptyText}</div>
+        ) : grouped ? (
+          grouped.map(([groupName, groupOptions]) => (
+            <div key={groupName || '__ungrouped'}>
+              {groupName ? <div {...stylex.props(styles.groupLabel)}>{groupName}</div> : null}
+              {groupOptions.map((option) => renderOption(option, () => select(option)))}
+            </div>
+          ))
         ) : (
           filtered.map((option) => renderOption(option, () => select(option)))
         )}

@@ -68,6 +68,7 @@ import {
 } from '@/components/shared/cloud-machine-status';
 import { MachineResourceSummary } from '@/components/shared/machine-resource-summary';
 import { MenuOptionSearchList } from '@/components/shared/menu-option-search-list';
+import { SorbetComposerModelList } from './sorbet-composer-model-list';
 import {
   formatCloudMachineDisplayStateShortLabel,
   formatCloudMachineShapeCompactLabel,
@@ -911,6 +912,11 @@ export function DesktopRunConfigMenu({
   });
 
   /* Model (free-standing modelOptions first, else the model config selector). */
+  const isSorbetAgent =
+    (selectedAgentConfig?.cliType === 'builtin' && selectedAgentConfig.agentType === 'sorbet') ||
+    (!selectedAgentConfig &&
+      fallbackAgent?.cliType === 'builtin' &&
+      fallbackAgent.agentType === 'sorbet');
   const modelConfigSelector: AcpSelectConfigOptionSelector | undefined = modelSelectors[0];
   const modelPickerOptions = useMemo(
     () => (modelOptions.length > 0 ? modelOptions : (modelConfigSelector?.options ?? [])),
@@ -1413,32 +1419,46 @@ export function DesktopRunConfigMenu({
                 {...submenuPlacement}
                 // Lift the 28px search field + 4px gap above the trigger so the
                 // option area, not the input, starts beside the Model row.
-                {...COMPACT_OPTION_SUBMENU_BOUNDS}
-                alignOffset={shouldOfferOptionSearch(modelPickerOptions.length) ? -32 : 0}
+                {...(isSorbetAgent
+                  ? { minWidth: '320px', maxWidth: '368px' }
+                  : COMPACT_OPTION_SUBMENU_BOUNDS)}
+                alignOffset={
+                  isSorbetAgent || shouldOfferOptionSearch(modelPickerOptions.length) ? -32 : 0
+                }
                 // The popup is already a column: holding its own overflow keeps the
                 // search row put while only the options under it scroll.
                 xstyle={[styles.compactOption, styles.noOverflowY]}
               >
                 {/* Menu.Content's style prop sizes the positioner, so cap
                     the list inside the popup to keep its measured height accurate. */}
-                <div {...stylex.props(styles.modelList)}>
-                  <MenuOptionSearchList
+                {isSorbetAgent ? (
+                  <SorbetComposerModelList
                     options={modelPickerOptions}
-                    onSelect={(opt) => handleModelSelect(opt.value)}
-                    searchAnalyticsPicker="model"
+                    selectedValue={modelValue}
+                    onSelect={handleModelSelect}
                     searchPlaceholder={modelSearchPlaceholder}
                     emptyText={modelSearchEmptyLabel}
-                    renderOption={(opt, select) => (
-                      <OptionItem
-                        key={opt.value}
-                        label={opt.label}
-                        selected={opt.value === modelValue}
-                        disabled={opt.disabled}
-                        onSelect={select}
-                      />
-                    )}
                   />
-                </div>
+                ) : (
+                  <div {...stylex.props(styles.modelList)}>
+                    <MenuOptionSearchList
+                      options={modelPickerOptions}
+                      onSelect={(opt) => handleModelSelect(opt.value)}
+                      searchAnalyticsPicker="model"
+                      searchPlaceholder={modelSearchPlaceholder}
+                      emptyText={modelSearchEmptyLabel}
+                      renderOption={(opt, select) => (
+                        <OptionItem
+                          key={opt.value}
+                          label={opt.label}
+                          selected={opt.value === modelValue}
+                          disabled={opt.disabled}
+                          onSelect={select}
+                        />
+                      )}
+                    />
+                  </div>
+                )}
               </Menu.Content>
             </Menu.Submenu>
           ) : null}

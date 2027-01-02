@@ -501,7 +501,9 @@ mod e2ee_sorbet_ipc_conformance {
                         auth_mode: provider.auth_mode,
                         kind: provider.kind,
                         preset_id: provider.preset_id,
+                        model_selection: provider.model_selection,
                         models: provider.models,
+                        discovered_models: None,
                     };
                     let snapshot = SorbetStoreMirror {
                         credentials: vec![SorbetCredentialSummary {

@@ -32,6 +32,7 @@ import {
   Plus,
   RefreshCw,
   ShieldCheck,
+  SlidersHorizontal,
   Trash2,
   X,
 } from 'lucide-react';
@@ -97,6 +98,7 @@ import { settingsStyles as page } from './settings.styles';
 import {
   supportsSorbetEndpointEdit,
   supportsSorbetLocalProviders,
+  supportsSorbetModelSelection,
   supportsSorbetProviderAuthMode,
   supportsSorbetProviderEndpoints,
   useHarnessMachine,
@@ -116,9 +118,19 @@ import {
   type CustomProvider,
   type EndpointAuthMode,
   type EndpointKind,
+  type EndpointModel,
+  type EndpointModelSelection,
   type EndpointProtocol,
   type LocalGatewayProbeResult,
 } from './store';
+import { ManageModelsDialog } from './manage-models-dialog';
+import { ModelVendorMark, resolveModelVendorBrand } from './model-vendor-mark';
+import {
+  ROUTING_GROUP_VENDOR_KEY,
+  inferModelVendor,
+  isRoutingGroupModel,
+  parsePermissiveModelIds,
+} from './model-vendor';
 import {
   ENDPOINT_AUTH_MODES,
   ENDPOINT_PROTOCOLS,
@@ -1281,7 +1293,10 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
   const localMachineId = useAtomValue(localMachineIdAtom);
   const locked = storeLocked(state);
   const canEdit = !locked && !!machine && supportsSorbetEndpointEdit(machine, localMachineId);
+  const canManageModels =
+    !locked && !!machine && supportsSorbetModelSelection(machine, localMachineId);
   const [editing, setEditing] = useState(false);
+  const [managingModels, setManagingModels] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -1296,6 +1311,8 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
   const rawModels = discovered.length ? discovered : custom.models;
   const models = rawModels.filter((model) => Boolean(model.name?.trim() || model.id.trim()));
   const shown = showAll ? models : models.slice(0, ENDPOINT_MODEL_PREVIEW);
+  const discoveredPoolCount = custom.discoveredModels?.length ?? 0;
+  const isSelectedMode = custom.modelSelection === 'selected';
   const customDisplayName =
     custom.name.trim() || t('lodyAgentConnections.unnamedEndpoint', 'Unnamed endpoint');
 
@@ -1323,6 +1340,7 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
         <EndpointForm
           initial={custom}
           kind={custom.kind ?? 'custom'}
+          allowInitialModels={canManageModels}
           submitLabel={t('common.save')}
           busyLabel={t('harness.endpoint.saving')}
           hint={t('harness.endpoint.editHint')}
@@ -1375,6 +1393,16 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
                 {t('harness.endpoint.authModeOptionalTag', 'Key optional')}
               </span>
             ) : null}
+            {isSelectedMode ? (
+              <span {...stylex.props(parts.tag)}>
+                {discoveredPoolCount > 0
+                  ? t('harness.endpoint.curatedCount', 'Selected {{selected}}/{{total}}', {
+                      selected: models.length,
+                      total: Math.max(discoveredPoolCount, models.length),
+                    })
+                  : t('harness.endpoint.curatedTag', 'Selected models')}
+              </span>
+            ) : null}
           </div>
           {custom.baseUrl.trim() ? (
             <div
@@ -1390,12 +1418,27 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
               <>
                 {shown.map((model, modelIndex) => {
                   const chipLabel = model.name?.trim() || model.id.trim();
+                  const chipMeta =
+                    custom.discoveredModels?.find((entry) => entry.id === model.id) ??
+                    custom.models.find((entry) => entry.id === model.id);
+                  const chipVendor = inferModelVendor({
+                    modelId: model.id,
+                    ownedBy: chipMeta?.ownedBy,
+                    displayName: chipLabel,
+                  });
                   return (
                     <span
                       key={model.id || `${chipLabel}-${modelIndex}`}
                       {...stylex.props(ps.modelChip)}
                       title={model.id || chipLabel}
                     >
+                      <ModelVendorMark
+                        vendor={chipVendor}
+                        modelId={model.id}
+                        displayName={chipLabel}
+                        size={13}
+                        hideFallback
+                      />
                       <bdi dir="auto">{chipLabel}</bdi>
                     </span>
                   );
@@ -1413,26 +1456,53 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
                         })}
                   </button>
                 ) : null}
+                {canManageModels ? (
+                  <button
+                    type="button"
+                    {...stylex.props(ps.modelAdd)}
+                    onClick={() => setManagingModels(true)}
+                  >
+                    <SlidersHorizontal size={11} />
+                    {t('harness.endpoint.manageModels', 'Manage models')}
+                  </button>
+                ) : null}
               </>
             ) : (
-              <span {...stylex.props(parts.provMeta)}>
-                {locked
-                  ? t(
-                      'harness.endpoint.modelsLocked',
-                      'Models on this endpoint are read on the machine that owns it.'
-                    )
-                  : refreshing
-                    ? t('harness.endpoint.discovering', 'Discovering models…')
-                    : credential || keylessReady
-                      ? t(
-                          'harness.endpoint.noModelsDiscovered',
-                          'No models discovered yet — refresh to ask the endpoint again.'
-                        )
-                      : t(
-                          'harness.endpoint.addKeyToDiscover',
-                          'Add a key, then refresh to discover models.'
-                        )}
-              </span>
+              <>
+                <span {...stylex.props(parts.provMeta)}>
+                  {locked
+                    ? t(
+                        'harness.endpoint.modelsLocked',
+                        'Models on this endpoint are read on the machine that owns it.'
+                      )
+                    : refreshing
+                      ? t('harness.endpoint.discovering', 'Discovering models…')
+                      : isSelectedMode
+                        ? t(
+                            'harness.endpoint.noSelectedModels',
+                            'No models selected — manage models to pick or add some.'
+                          )
+                        : credential || keylessReady
+                          ? t(
+                              'harness.endpoint.noModelsDiscovered',
+                              'No models discovered yet — refresh to ask the endpoint again.'
+                            )
+                          : t(
+                              'harness.endpoint.addKeyToDiscover',
+                              'Add a key, then refresh to discover models.'
+                            )}
+                </span>
+                {canManageModels ? (
+                  <button
+                    type="button"
+                    {...stylex.props(ps.modelAdd)}
+                    onClick={() => setManagingModels(true)}
+                  >
+                    <SlidersHorizontal size={11} />
+                    {t('harness.endpoint.manageModels', 'Manage models')}
+                  </button>
+                ) : null}
+              </>
             )}
           </div>
           {error ? (
@@ -1538,6 +1608,28 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
           </>
         )}
       </div>
+      {canManageModels ? (
+        <ManageModelsDialog
+          open={managingModels}
+          onOpenChange={setManagingModels}
+          custom={custom}
+          fallbackDiscovered={discovered}
+          refreshing={refreshing}
+          onRefresh={() => refresh()}
+          onSave={async ({ modelSelection, models: nextModels }) => {
+            await actionsRef.current.updateEndpoint(custom.id, {
+              name: custom.name,
+              protocol: custom.protocol,
+              baseUrl: custom.baseUrl,
+              authMode: custom.authMode,
+              kind: custom.kind,
+              presetId: custom.presetId,
+              modelSelection,
+              models: nextModels,
+            });
+          }}
+        />
+      ) : null}
     </div>
   );
 }
@@ -1723,7 +1815,8 @@ function AddEndpointForm({
       authMode?: EndpointAuthMode;
       kind?: EndpointKind;
       presetId?: string;
-      models?: { id: string }[];
+      modelSelection?: EndpointModelSelection;
+      models?: EndpointModel[];
     };
   } | null>(null);
   async function reload() {
@@ -1915,18 +2008,6 @@ function normalizeEndpointBaseUrlInput(value: string): string {
   return value.replace(/^https?:\/\/(https?:\/\/)/i, '$1');
 }
 
-function parseManualModelIds(raw: string): { id: string }[] {
-  const seen = new Set<string>();
-  const models: { id: string }[] = [];
-  for (const part of raw.split(/[\n,]+/)) {
-    const id = part.trim();
-    if (!id || seen.has(id)) continue;
-    seen.add(id);
-    models.push({ id });
-  }
-  return models;
-}
-
 /** The endpoint fields, shared by adding a new endpoint and editing a stored one. */
 function EndpointForm({
   initial,
@@ -1958,6 +2039,8 @@ function EndpointForm({
     authMode?: EndpointAuthMode;
     kind?: EndpointKind;
     presetId?: string;
+    modelSelection?: EndpointModelSelection;
+    models?: EndpointModel[];
   };
   submitLabel: string;
   busyLabel: string;
@@ -1971,7 +2054,8 @@ function EndpointForm({
     authMode?: EndpointAuthMode;
     kind?: EndpointKind;
     presetId?: string;
-    models?: { id: string }[];
+    modelSelection?: EndpointModelSelection;
+    models?: EndpointModel[];
   }) => Promise<void>;
 }) {
   const { t } = useTranslation();
@@ -1979,6 +2063,9 @@ function EndpointForm({
   const { machine } = useHarnessMachine();
   const localMachineId = useAtomValue(localMachineIdAtom);
   const canAuthMode = Boolean(machine && supportsSorbetProviderAuthMode(machine, localMachineId));
+  const canModelSelection = Boolean(
+    machine && supportsSorbetModelSelection(machine, localMachineId)
+  );
   const [name, setName] = useState(initial?.name ?? '');
   const [protocol, setProtocol] = useState<EndpointProtocol>(
     initial?.protocol ?? (kind === 'local' ? 'openai-completions' : 'openai-completions')
@@ -1989,8 +2076,12 @@ function EndpointForm({
   const [authMode, setAuthMode] = useState<EndpointAuthMode>(
     initial?.authMode ?? (kind === 'local' ? 'optional' : 'api_key')
   );
-  const [showManualModels, setShowManualModels] = useState(false);
-  const [modelsText, setModelsText] = useState('');
+  const initialModelsText = (initial?.models ?? []).map((model) => model.id).join(', ');
+  const [showManualModels, setShowManualModels] = useState(
+    Boolean(initial?.models?.length || initial?.modelSelection === 'selected')
+  );
+  const [modelsText, setModelsText] = useState(initialModelsText);
+  const [modelsEdited, setModelsEdited] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -2012,8 +2103,17 @@ function EndpointForm({
     setBusy(true);
     setError('');
     try {
-      const manualModels = allowInitialModels ? parseManualModelIds(modelsText) : [];
+      const manualModels = allowInitialModels ? parsePermissiveModelIds(modelsText) : [];
       const effectiveKind = initial?.kind ?? kind;
+      const isEditingExisting = Boolean(initial);
+      const shouldSendModels =
+        allowInitialModels && (!isEditingExisting ? manualModels.length > 0 : modelsEdited);
+      const nextModelSelection: EndpointModelSelection | undefined =
+        canModelSelection && shouldSendModels
+          ? manualModels.length > 0
+            ? 'selected'
+            : 'all'
+          : undefined;
       await onSubmit({
         name: name.trim(),
         protocol,
@@ -2022,7 +2122,8 @@ function EndpointForm({
         ...(canAuthMode && (initial?.presetId ?? preset?.presetId)
           ? { presetId: initial?.presetId ?? preset?.presetId }
           : {}),
-        ...(manualModels.length ? { models: manualModels } : {}),
+        ...(nextModelSelection !== undefined ? { modelSelection: nextModelSelection } : {}),
+        ...(shouldSendModels ? { models: manualModels } : {}),
       });
     } catch {
       setError(failure);
@@ -2157,7 +2258,10 @@ function EndpointForm({
                 'harness.endpoint.modelsPlaceholder',
                 'Auto-discover, or e.g. gpt-4.1, deepseek-chat'
               )}
-              onValueChange={(value) => setModelsText(value)}
+              onValueChange={(value) => {
+                setModelsText(value);
+                setModelsEdited(true);
+              }}
             />
           </label>
         ) : null}
@@ -2482,9 +2586,16 @@ function ModelSelect({
   const { models } = useDeviceCapabilities();
   const { authenticationMethods, customs } = useSorbetState();
   const fallbackGroupLabel = t('harness.nav.models', 'Models');
+  const routingGroupLabel = t('harness.endpoint.vendorRoutingGroup', 'Routing groups');
   const groups = useMemo(
     () =>
-      modelGroups(models, fallbackGroupLabel, authenticationMethods, customs).map((group) => ({
+      modelGroups(
+        models,
+        fallbackGroupLabel,
+        routingGroupLabel,
+        authenticationMethods,
+        customs
+      ).map((group) => ({
         key: group.key,
         label: group.label,
         options: group.models.map((model) => ({
@@ -2494,10 +2605,35 @@ function ModelSelect({
           group,
         })),
       })),
-    [authenticationMethods, customs, fallbackGroupLabel, models]
+    [authenticationMethods, customs, fallbackGroupLabel, models, routingGroupLabel]
   );
-  const mark = ({ group }: ModelOption, size: number) =>
-    group.provider ? <ProviderMark provider={group.provider} size={size} /> : null;
+  const mark = ({ group, model }: ModelOption, size: number) => {
+    const iconVendor = group.vendor === routingGroupLabel ? undefined : group.vendor;
+    const brand = resolveModelVendorBrand({
+      vendor: iconVendor,
+      modelId: model.modelId ?? model.id,
+      displayName: model.name,
+    });
+    if (brand) {
+      return (
+        <ModelVendorMark
+          vendor={iconVendor}
+          modelId={model.modelId ?? model.id}
+          displayName={model.name}
+          size={size}
+        />
+      );
+    }
+    if (group.provider) return <ProviderMark provider={group.provider} size={size} />;
+    return (
+      <ModelVendorMark
+        vendor={group.vendor === routingGroupLabel ? ROUTING_GROUP_VENDOR_KEY : iconVendor}
+        modelId={model.modelId ?? model.id}
+        displayName={model.name}
+        size={size}
+      />
+    );
+  };
   const meta = ({ model }: ModelOption) =>
     model.meta ? <span {...stylex.props(ps.modelMeta)}>{model.meta}</span> : undefined;
 
@@ -2562,15 +2698,44 @@ const modelProvider = (
 };
 
 /**
- * The vendor a gateway-served model id names (`opencode-go` in
- * `opencode-go/deepseek-v4.1-flash`). Only meaningful as a sub-group when one
- * endpoint serves several vendors; a single-vendor endpoint stays one group
- * under its own name.
+ * The vendor a gateway-served model belongs to, combining slash prefixes
+ * (`opencode-go/…`), endpoint-reported `ownedBy`, and well-known model family
+ * names (`claude-*`, `gpt-*`, `deepseek-*`, `glm-*`, `gemini-*`, …). Only
+ * meaningful as a sub-group when one endpoint serves several vendors; a
+ * single-vendor endpoint stays one group under its own name.
  */
-const modelVendor = (model: HarnessModel): string | undefined => {
-  const id = model.modelId ?? '';
-  const slash = id.indexOf('/');
-  return slash > 0 ? id.slice(0, slash) : undefined;
+const modelVendor = (
+  model: HarnessModel,
+  customs: readonly CustomProvider[],
+  routingGroupLabel: string
+): string | undefined => {
+  const custom = model.providerId
+    ? customs.find((endpoint) => endpoint.id === model.providerId)
+    : undefined;
+  const rawId = model.modelId ?? '';
+  const matchedMeta =
+    custom?.discoveredModels?.find((entry) => entry.id === rawId) ??
+    custom?.models.find((entry) => entry.id === rawId);
+  const isMagpie = custom?.presetId === 'magpie';
+  const hasSlashModels =
+    isMagpie &&
+    Boolean(
+      custom?.discoveredModels?.some((entry) => entry.id.includes('/')) ||
+      custom?.models.some((entry) => entry.id.includes('/'))
+    );
+  if (
+    isRoutingGroupModel(
+      { modelId: rawId, ownedBy: matchedMeta?.ownedBy, displayName: model.name },
+      { isMagpie, hasSlashModels }
+    )
+  ) {
+    return routingGroupLabel;
+  }
+  return inferModelVendor({
+    modelId: rawId,
+    ownedBy: matchedMeta?.ownedBy,
+    displayName: model.name,
+  });
 };
 
 interface ModelGroup {
@@ -2585,6 +2750,7 @@ interface ModelGroup {
 function modelGroups(
   models: HarnessModel[],
   fallbackLabel: string,
+  routingGroupLabel: string,
   authenticationMethods: AuthenticationMethod[],
   customs: CustomProvider[]
 ): ModelGroup[] {
@@ -2594,7 +2760,7 @@ function modelGroups(
   for (const model of models) {
     if (model.group) continue;
     const provider = modelProvider(model, authenticationMethods, customs);
-    const vendor = modelVendor(model);
+    const vendor = modelVendor(model, customs, routingGroupLabel);
     if (!provider || !vendor) continue;
     const vendors = providerVendors.get(provider.id) ?? new Set<string>();
     vendors.add(vendor);
@@ -2603,9 +2769,11 @@ function modelGroups(
   const groups = new Map<string, ModelGroup>();
   for (const model of models) {
     const provider = model.group ? undefined : modelProvider(model, authenticationMethods, customs);
+    const inferredVendor = provider ? modelVendor(model, customs, routingGroupLabel) : undefined;
     const vendor =
-      provider && (providerVendors.get(provider.id)?.size ?? 0) > 1
-        ? modelVendor(model)
+      provider &&
+      (inferredVendor === routingGroupLabel || (providerVendors.get(provider.id)?.size ?? 0) > 1)
+        ? inferredVendor
         : undefined;
     const key =
       model.group ?? (provider ? `${provider.id}${vendor ? `:${vendor}` : ''}` : 'models');

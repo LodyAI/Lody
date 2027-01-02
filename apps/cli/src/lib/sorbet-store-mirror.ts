@@ -24,6 +24,9 @@ export const SORBET_STORE_MIRROR_INTERVAL_MS = 5 * 60_000;
 
 /** A stored endpoint as the mirror row carries it; curated model fields stay Sorbet's. */
 export function toSorbetMirrorProvider(provider: CustomProviderDefinition): SorbetMirrorProvider {
+  const extended = provider as CustomProviderDefinition & {
+    modelSelection?: 'all' | 'selected';
+  };
   return {
     id: provider.id,
     name: provider.name,
@@ -32,10 +35,15 @@ export function toSorbetMirrorProvider(provider: CustomProviderDefinition): Sorb
     ...(provider.authMode !== undefined ? { authMode: provider.authMode } : {}),
     ...(provider.kind !== undefined ? { kind: provider.kind } : {}),
     ...(provider.presetId !== undefined ? { presetId: provider.presetId } : {}),
-    models: provider.models.map((model) => ({
-      id: model.id,
-      ...(model.name ? { name: model.name } : {}),
-    })),
+    ...(extended.modelSelection !== undefined ? { modelSelection: extended.modelSelection } : {}),
+    models: provider.models.map((model) => {
+      const m = model as { id: string; name?: string; ownedBy?: string };
+      return {
+        id: m.id,
+        ...(m.name ? { name: m.name } : {}),
+        ...(m.ownedBy ? { ownedBy: m.ownedBy } : {}),
+      };
+    }),
   };
 }
 

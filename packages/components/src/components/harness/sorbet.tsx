@@ -26,6 +26,7 @@ import {
   SORBET_PROVIDER_ENDPOINTS_PROTOCOL_VERSION,
   SORBET_PROVIDERS_AUTH_MODE_PROTOCOL_VERSION,
   SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION,
+  SORBET_PROVIDERS_MODEL_SELECTION_PROTOCOL_VERSION,
   SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION,
   SORBET_REMOTE_RPC_PROTOCOL_VERSION,
   type AgentConfigId,
@@ -73,6 +74,8 @@ import {
   type CustomProvider,
   type EndpointAuthMode,
   type EndpointKind,
+  type EndpointModel,
+  type EndpointModelSelection,
   type EndpointProtocol,
   type HostSettingsStatus,
   type LocalGatewayProbeResult,
@@ -137,9 +140,10 @@ export interface SorbetActions {
     authMode?: EndpointAuthMode;
     kind?: EndpointKind;
     presetId?: string;
-    models?: { id: string; name?: string }[];
+    modelSelection?: EndpointModelSelection;
+    models?: EndpointModel[];
   }) => Promise<string>;
-  /** Name, protocol, base URL and optional authMode/kind/presetId; Sorbet keeps the endpoint's models. */
+  /** Updates endpoint metadata and optionally its modelSelection / curated models list. */
   updateEndpoint: (
     providerId: string,
     endpoint: {
@@ -149,6 +153,8 @@ export interface SorbetActions {
       authMode?: EndpointAuthMode;
       kind?: EndpointKind;
       presetId?: string;
+      modelSelection?: EndpointModelSelection;
+      models?: EndpointModel[];
     }
   ) => Promise<void>;
   checkEndpoint: (endpoint: {
@@ -344,6 +350,31 @@ export function supportsSorbetProviderAuthMode(
         machine,
         'sorbetProviders',
         SORBET_PROVIDERS_AUTH_MODE_PROTOCOL_VERSION
+      ))
+  );
+}
+
+/** Whether the machine supports `modelSelection` and editable `models` on `sorbet/providers-{create,update}`. */
+export function supportsSorbetModelSelection(
+  machine: MachineViewMeta,
+  localMachineId: MachineId | null
+) {
+  return (
+    machineSupportsProtocolCapability(
+      machine,
+      machine.id === localMachineId ? 'sorbetProviders' : 'sorbetProvidersRemote',
+      SORBET_PROVIDERS_MODEL_SELECTION_PROTOCOL_VERSION
+    ) ||
+    (machine.id !== localMachineId &&
+      machineSupportsProtocolCapability(
+        machine,
+        MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+        SORBET_REMOTE_RPC_PROTOCOL_VERSION
+      ) &&
+      machineSupportsProtocolCapability(
+        machine,
+        'sorbetProviders',
+        SORBET_PROVIDERS_MODEL_SELECTION_PROTOCOL_VERSION
       ))
   );
 }
@@ -584,7 +615,12 @@ function mirroredStore(
       ...(provider.authMode !== undefined ? { authMode: provider.authMode } : {}),
       ...(provider.kind !== undefined ? { kind: provider.kind } : {}),
       ...(provider.presetId !== undefined ? { presetId: provider.presetId } : {}),
-      models: provider.models.map((model) => ({ id: model.id, name: model.name })),
+      ...(provider.modelSelection !== undefined ? { modelSelection: provider.modelSelection } : {}),
+      models: provider.models.map((model) => ({
+        id: model.id,
+        ...(model.name ? { name: model.name } : {}),
+        ...(model.ownedBy ? { ownedBy: model.ownedBy } : {}),
+      })),
     })),
     models: (mirror.models?.models ?? []).map((model) => ({
       selector: model.selector,
@@ -726,6 +762,9 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
   );
   const authModeCapable = Boolean(
     machine && supportsSorbetProviderAuthMode(machine, localMachineId)
+  );
+  const modelSelectionCapable = Boolean(
+    machine && supportsSorbetModelSelection(machine, localMachineId)
   );
 
   const providerEndpointsQuery = useQuery(
@@ -1138,12 +1177,13 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
         ]);
       },
       createEndpoint: async (endpoint) => {
-        const { models = [], authMode, kind, presetId, ...rest } = endpoint;
+        const { models = [], authMode, kind, presetId, modelSelection, ...rest } = endpoint;
         const provider = {
           ...rest,
           ...(authModeCapable && authMode !== undefined ? { authMode } : {}),
           ...(authModeCapable && kind !== undefined ? { kind } : {}),
           ...(authModeCapable && presetId !== undefined ? { presetId } : {}),
+          ...(modelSelectionCapable && modelSelection !== undefined ? { modelSelection } : {}),
           models,
         };
         const result = await runtime.requestLocalSorbetProviders(activeMachineId, {
@@ -1170,7 +1210,23 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
             : {}),
           ...(provider.kind !== undefined ? { kind: provider.kind as EndpointKind } : {}),
           ...(provider.presetId !== undefined ? { presetId: provider.presetId } : {}),
-          models: provider.models.map((model) => ({ id: model.id, name: model.name })),
+          ...(provider.modelSelection !== undefined
+            ? { modelSelection: provider.modelSelection as EndpointModelSelection }
+            : {}),
+          models: provider.models.map((model) => ({
+            id: model.id,
+            ...(model.name ? { name: model.name } : {}),
+            ...(model.ownedBy ? { ownedBy: model.ownedBy } : {}),
+          })),
+          ...(provider.discoveredModels && provider.discoveredModels.length > 0
+            ? {
+                discoveredModels: provider.discoveredModels.map((model) => ({
+                  id: model.id,
+                  ...(model.name ? { name: model.name } : {}),
+                  ...(model.ownedBy ? { ownedBy: model.ownedBy } : {}),
+                })),
+              }
+            : {}),
         }));
         queryClient.setQueryData(
           sorbetQueryKeys.providers(workspaceScope, activeMachineId, activeConfigId),
@@ -1203,12 +1259,14 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
           throw new Error('Endpoint sign-in method unavailable');
       },
       updateEndpoint: async (providerId, endpoint) => {
-        const { authMode, kind, presetId, ...rest } = endpoint;
+        const { authMode, kind, presetId, modelSelection, models, ...rest } = endpoint;
         const provider = {
           ...rest,
           ...(authModeCapable && authMode !== undefined ? { authMode } : {}),
           ...(authModeCapable && kind !== undefined ? { kind } : {}),
           ...(authModeCapable && presetId !== undefined ? { presetId } : {}),
+          ...(modelSelectionCapable && modelSelection !== undefined ? { modelSelection } : {}),
+          ...(modelSelectionCapable && models !== undefined ? { models } : {}),
         };
         let updated = false;
         try {
@@ -1322,6 +1380,7 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
     endpointsCapable,
     localProvidersCapable,
     machineId,
+    modelSelectionCapable,
     queryClient,
     reprobe,
     runtime,

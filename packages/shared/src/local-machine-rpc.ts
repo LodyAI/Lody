@@ -235,13 +235,25 @@ export const SorbetCustomProviderProtocolSchema = z.enum([
 ]);
 export const SorbetCustomProviderAuthModeSchema = z.enum(['api_key', 'optional', 'none']);
 export const SorbetCustomProviderKindSchema = z.enum(['custom', 'local']);
+export const SorbetCustomProviderModelSelectionSchema = z.enum(['all', 'selected']);
 export const SORBET_CUSTOM_PROVIDER_MODELS_MAX_COUNT = 10_000;
 const SorbetCustomProviderModelSchema = z
   .object({
     id: z.string().trim().min(1).max(1024),
-    name: z.string().trim().min(1).max(1024).optional(),
+    name: z
+      .string()
+      .trim()
+      .max(1024)
+      .transform((value) => (value.length > 0 ? value : undefined))
+      .optional(),
+    ownedBy: z
+      .string()
+      .trim()
+      .max(256)
+      .transform((value) => (value.length > 0 ? value : undefined))
+      .optional(),
   })
-  .strict();
+  .strip();
 export const SorbetCustomProviderInputSchema = z
   .object({
     name: z.string().trim().min(1).max(200),
@@ -250,18 +262,30 @@ export const SorbetCustomProviderInputSchema = z
     authMode: SorbetCustomProviderAuthModeSchema.optional(),
     kind: SorbetCustomProviderKindSchema.optional(),
     presetId: z.string().trim().min(1).max(64).optional(),
-    models: z.array(SorbetCustomProviderModelSchema).max(SORBET_CUSTOM_PROVIDER_MODELS_MAX_COUNT),
+    modelSelection: SorbetCustomProviderModelSelectionSchema.optional(),
+    models: z
+      .array(SorbetCustomProviderModelSchema)
+      .max(SORBET_CUSTOM_PROVIDER_MODELS_MAX_COUNT)
+      .default([]),
   })
   .strict();
 /**
- * What the user can change on a stored endpoint. Models stay Sorbet's: the
- * machine keeps the discovered list and any curated fields it holds.
+ * What the user can change on a stored endpoint. When `models` is omitted,
+ * Sorbet keeps its stored list untouched; when supplied, Sorbet merges over
+ * curated per-model metadata for surviving IDs.
  */
-export const SorbetCustomProviderEditSchema = SorbetCustomProviderInputSchema.omit({
-  models: true,
+export const SorbetCustomProviderEditSchema = SorbetCustomProviderInputSchema.extend({
+  models: z
+    .array(SorbetCustomProviderModelSchema)
+    .max(SORBET_CUSTOM_PROVIDER_MODELS_MAX_COUNT)
+    .optional(),
 }).strict();
 export const SorbetCustomProviderSchema = SorbetCustomProviderInputSchema.extend({
   id: SorbetProviderIdSchema,
+  discoveredModels: z
+    .array(SorbetCustomProviderModelSchema)
+    .max(SORBET_CUSTOM_PROVIDER_MODELS_MAX_COUNT)
+    .optional(),
 }).strict();
 
 export const SorbetProviderEndpointConfigSchema = z

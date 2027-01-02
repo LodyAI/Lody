@@ -93,7 +93,9 @@ impl SorbetControlPort for RecordingSorbetControl {
                     auth_mode: provider.auth_mode,
                     kind: provider.kind,
                     preset_id: provider.preset_id,
+                    model_selection: provider.model_selection,
                     models: provider.models,
+                    discovered_models: None,
                 };
                 let snapshot = SorbetStoreMirror {
                     credentials: vec![SorbetCredentialSummary {
@@ -123,7 +125,9 @@ impl SorbetControlPort for RecordingSorbetControl {
                     auth_mode: provider.auth_mode,
                     kind: provider.kind,
                     preset_id: provider.preset_id,
-                    models: Vec::new(),
+                    model_selection: provider.model_selection,
+                    models: provider.models.unwrap_or_default(),
+                    discovered_models: None,
                 },
             }),
             SorbetControlCommand::ProvidersDelete { .. } => {
@@ -1253,7 +1257,9 @@ async fn store_mirror_sink_debounces_renews_on_clock_and_rejects_secret_leaks() 
             auth_mode: None,
             kind: None,
             preset_id: None,
+            model_selection: None,
             models: Vec::new(),
+            discovered_models: None,
         }],
         models: vec![SorbetAvailableModel {
             selector: "proxy-1/claude-sonnet".to_string(),
@@ -1306,7 +1312,9 @@ async fn store_mirror_sink_debounces_renews_on_clock_and_rejects_secret_leaks() 
             auth_mode: None,
             kind: None,
             preset_id: None,
+            model_selection: None,
             models: Vec::new(),
+            discovered_models: None,
         }],
         ..Default::default()
     };

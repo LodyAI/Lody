@@ -31,6 +31,7 @@ import {
   AGENT_ROLE_UNAVAILABLE_REASON_KEYS,
   type ComposerAgentRoleItem,
 } from '@/lib/composer-agent-roles';
+import { inferSelectorVendor } from '@/components/harness/model-vendor';
 import { shouldOfferOptionSearch } from '@/lib/fuzzy-option-filter';
 import { useKeyboardAwareSheet } from '@/hooks/use-keyboard-aware-scroll-into-view';
 import { Drawer, DrawerContent, DrawerDescription, DrawerTitle } from '@/ui/drawer';
@@ -440,13 +441,16 @@ function MobileRunConfigSheetRows({
   const modelConfigSelector: AcpSelectConfigOptionSelector | undefined = modelSelectors[0];
   const modelPickerOptions = useMemo<MobileInlinePickerOption<string>[]>(() => {
     const source = modelOptions.length > 0 ? modelOptions : (modelConfigSelector?.options ?? []);
-    return source.map((opt) => ({
-      value: opt.value,
-      label: opt.label,
-      searchText: [opt.label, opt.description, opt.value].filter(Boolean).join(' '),
-      description: opt.description,
-      disabled: opt.disabled,
-    }));
+    return source.map((opt) => {
+      const vendor = inferSelectorVendor(opt.value, opt.label);
+      return {
+        value: opt.value,
+        label: opt.label,
+        searchText: [opt.label, vendor, opt.description, opt.value].filter(Boolean).join(' '),
+        description: opt.description,
+        disabled: opt.disabled,
+      };
+    });
   }, [modelConfigSelector, modelOptions]);
   const modelValue: string | null =
     modelOptions.length > 0

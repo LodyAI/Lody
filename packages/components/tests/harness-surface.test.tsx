@@ -212,6 +212,7 @@ vi.mock('../src/components/harness/sorbet', () => {
     useHarnessMachine: () => ({ machine: { id: 'machine-a' } }),
     supportsSorbetEndpointEdit: () => machine.supportsEdit,
     supportsSorbetProviderAuthMode: () => machine.supportsAuthMode,
+    supportsSorbetModelSelection: () => machine.supportsAuthMode,
     supportsSorbetProviderEndpoints: () => machine.supportsEndpoints,
     supportsSorbetLocalProviders: () => machine.supportsLocalProviders,
     useSorbetState: () =>

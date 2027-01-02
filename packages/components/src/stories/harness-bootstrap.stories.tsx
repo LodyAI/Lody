@@ -152,7 +152,8 @@ function Preview({ phase }: { phase: Phase }) {
       protocolCapabilities: {
         ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
         sorbetCredentials: 2,
-        sorbetProviders: 3,
+        sorbetProviders: 5,
+        sorbetLocalProviders: 1,
         sorbetHostSettings: 4,
         sorbetPlugins: 2,
       },
@@ -193,7 +194,8 @@ function Preview({ phase }: { phase: Phase }) {
       protocolCapabilities: {
         ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
         sorbetCredentials: 2,
-        sorbetProviders: 3,
+        sorbetProviders: 5,
+        sorbetLocalProviders: 1,
         sorbetHostSettings: 4,
         sorbetPlugins: 2,
       },
@@ -256,6 +258,34 @@ function Preview({ phase }: { phase: Phase }) {
       baseUrl: 'https://ai-gateway.internal.acme.dev/v1',
       models: [],
     };
+    const magpieGateway = {
+      id: 'local-magpie-1',
+      name: 'Magpie',
+      protocol: 'openai-responses' as const,
+      baseUrl: 'http://127.0.0.1:3425/v1',
+      authMode: 'optional' as const,
+      kind: 'local' as const,
+      presetId: 'magpie',
+      modelSelection: 'selected' as const,
+      models: [
+        { id: 'claude-opus-5-6', name: 'Claude Opus 5.6', ownedBy: 'anthropic' },
+        { id: 'gpt-6.3-astra', name: 'GPT-6.3 Astra', ownedBy: 'openai' },
+        { id: 'gemini-4-neon', name: 'Gemini 4 Neon', ownedBy: 'google' },
+        { id: 'deepseek-v4.1-flash', ownedBy: 'deepseek' },
+      ],
+      discoveredModels: [
+        { id: 'claude-opus-5-6', name: 'Claude Opus 5.6', ownedBy: 'anthropic' },
+        { id: 'claude-opus-5.5', name: 'Claude Opus 5.5', ownedBy: 'anthropic' },
+        { id: 'gpt-6.3-astra', name: 'GPT-6.3 Astra', ownedBy: 'openai' },
+        { id: 'gpt-6.2-astra', name: 'GPT-6.2 Astra', ownedBy: 'openai' },
+        { id: 'gemini-4-neon', name: 'Gemini 4 Neon', ownedBy: 'google' },
+        { id: 'deepseek-v4.1-flash', ownedBy: 'deepseek' },
+        { id: 'glm-5.4', ownedBy: 'zhipu' },
+        { id: 'minimax-m4', ownedBy: 'minimax' },
+        { id: 'hy4-flash' },
+        { id: 'muse-ember-1.1' },
+      ],
+    };
     const customMethod = {
       id: 'gateway-key-method',
       providerId: custom.id,
@@ -295,39 +325,73 @@ function Preview({ phase }: { phase: Phase }) {
         return request.method === 'sorbet/providers-list'
           ? {
               type: request.method,
-              providers: phase === 'custom-endpoint' || hasConnection ? [custom] : [],
+              providers:
+                phase === 'custom-endpoint'
+                  ? [custom]
+                  : hasConnection
+                    ? [magpieGateway, custom]
+                    : [],
             }
-          : {
-              type: 'sorbet/models-list',
-              models: hasConnection
-                ? [
-                    {
-                      selector: 'anthropic/claude-opus-4-6',
-                      providerId: 'anthropic',
-                      modelId: 'claude-opus-4-6',
-                      displayName: 'Claude Opus 4.6',
-                    },
-                    {
-                      selector: 'anthropic/claude-sonnet-4-6',
-                      providerId: 'anthropic',
-                      modelId: 'claude-sonnet-4-6',
-                      displayName: 'Claude Sonnet 4.6',
-                    },
-                    {
-                      selector: 'first-gateway/qwen-3-coder',
-                      providerId: custom.id,
-                      modelId: 'qwen-3-coder',
-                      displayName: 'Qwen 3 Coder Plus',
-                    },
-                    {
-                      selector: 'first-gateway/deepseek-r1',
-                      providerId: custom.id,
-                      modelId: 'deepseek-r1',
-                      displayName: 'DeepSeek R1 671B',
-                    },
-                  ]
-                : [],
-            };
+          : request.method === 'sorbet/local-providers-probe'
+            ? {
+                type: 'sorbet/local-providers-probe',
+                results: [],
+              }
+            : {
+                type: 'sorbet/models-list',
+                models: hasConnection
+                  ? [
+                      {
+                        selector: 'anthropic/claude-opus-4-6',
+                        providerId: 'anthropic',
+                        modelId: 'claude-opus-4-6',
+                        displayName: 'Claude Opus 4.6',
+                      },
+                      {
+                        selector: 'anthropic/claude-sonnet-4-6',
+                        providerId: 'anthropic',
+                        modelId: 'claude-sonnet-4-6',
+                        displayName: 'Claude Sonnet 4.6',
+                      },
+                      {
+                        selector: 'local-magpie-1/claude-opus-5-6',
+                        providerId: magpieGateway.id,
+                        modelId: 'claude-opus-5-6',
+                        displayName: 'Claude Opus 5.6',
+                      },
+                      {
+                        selector: 'local-magpie-1/gpt-6.3-astra',
+                        providerId: magpieGateway.id,
+                        modelId: 'gpt-6.3-astra',
+                        displayName: 'GPT-6.3 Astra',
+                      },
+                      {
+                        selector: 'local-magpie-1/gemini-4-neon',
+                        providerId: magpieGateway.id,
+                        modelId: 'gemini-4-neon',
+                        displayName: 'Gemini 4 Neon',
+                      },
+                      {
+                        selector: 'local-magpie-1/deepseek-v4.1-flash',
+                        providerId: magpieGateway.id,
+                        modelId: 'deepseek-v4.1-flash',
+                        displayName: 'deepseek-v4.1-flash',
+                      },
+                      {
+                        selector: 'first-gateway/qwen-3-coder',
+                        providerId: custom.id,
+                        modelId: 'qwen-3-coder',
+                        displayName: 'Qwen 3 Coder Plus',
+                      },
+                      {
+                        selector: 'first-gateway/deepseek-r1',
+                        providerId: custom.id,
+                        modelId: 'deepseek-r1',
+                        displayName: 'DeepSeek R1 671B',
+                      },
+                    ]
+                  : [],
+              };
       },
       requestLocalSorbetHostSettings: async () => {
         if (phase === 'remote-loading') return neverSettles();

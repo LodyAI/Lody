@@ -427,7 +427,9 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
                         auth_mode: provider.auth_mode,
                         kind: provider.kind,
                         preset_id: provider.preset_id,
+                        model_selection: provider.model_selection,
                         models: provider.models,
+                        discovered_models: None,
                     };
                     let snapshot = SorbetStoreMirror {
                         credentials: vec![SorbetCredentialSummary {
@@ -463,7 +465,9 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
                         auth_mode: None,
                         kind: None,
                         preset_id: None,
+                        model_selection: None,
                         models: Vec::new(),
+                        discovered_models: None,
                     }],
                 }),
             }

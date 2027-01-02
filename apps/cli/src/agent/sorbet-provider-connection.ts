@@ -23,9 +23,9 @@ const capability = z.object({
 const response = z.object({
   provider: SorbetCustomProviderSchema.strip()
     .extend({
-      models: z.array(SorbetCustomProviderSchema.shape.models.element.strip()),
+      models: z.array(SorbetCustomProviderSchema.shape.models.unwrap().element.strip()).default([]),
     })
-    .pipe(SorbetCustomProviderSchema),
+    .transform((provider) => SorbetCustomProviderSchema.parse(provider)),
 });
 
 export async function createLocalSorbetProvider(

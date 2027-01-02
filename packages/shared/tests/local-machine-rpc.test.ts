@@ -73,7 +73,7 @@ describe('local Machine RPC', () => {
     expect(LocalMachineRpcResponseSchema.parse(response)).toEqual(response);
   });
 
-  it('edits a stored endpoint without letting the client rewrite its models', () => {
+  it('edits a stored endpoint with optional modelSelection and permissive models curation', () => {
     const request = {
       machineId: 'm',
       workspaceId: 'w',
@@ -85,12 +85,27 @@ describe('local Machine RPC', () => {
       },
     };
     expect(LocalMachineRpcRequestSchema.parse(request)).toEqual(request);
-    expect(
-      LocalMachineRpcRequestSchema.safeParse({
-        ...request,
-        params: { ...request.params, provider: { ...request.params.provider, models: [] } },
-      }).success
-    ).toBe(false);
+    const curated = {
+      ...request,
+      params: {
+        ...request.params,
+        provider: {
+          ...request.params.provider,
+          modelSelection: 'selected' as const,
+          models: [{ id: 'claude-opus-4-6', name: '  ', ownedBy: 'anthropic' }],
+        },
+      },
+    };
+    expect(LocalMachineRpcRequestSchema.parse(curated)).toEqual({
+      ...curated,
+      params: {
+        ...curated.params,
+        provider: {
+          ...curated.params.provider,
+          models: [{ id: 'claude-opus-4-6', name: undefined, ownedBy: 'anthropic' }],
+        },
+      },
+    });
     expect(isE2eeFeatureMethod('sorbet/providers-update')).toBe(true);
   });
 

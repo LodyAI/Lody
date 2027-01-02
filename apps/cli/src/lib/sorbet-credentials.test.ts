@@ -900,4 +900,86 @@ describe('daemon Sorbet credentials', () => {
       presetId: 'ollama',
     });
   });
+
+  it('forwards modelSelection, discoveredModels, and merges curated model metadata on updateProvider', async () => {
+    const config = { id, machineId: machine, cliType: 'builtin', agentType: 'sorbet' };
+    const document = { getAgentConfigForMachineLaunch: async () => config as never };
+    const stored = {
+      id: 'local-magpie-1',
+      name: 'Magpie',
+      protocol: 'openai-responses' as const,
+      baseUrl: 'http://127.0.0.1:3425/v1',
+      authMode: 'optional' as const,
+      kind: 'local' as const,
+      presetId: 'magpie',
+      modelSelection: 'selected' as const,
+      models: [
+        {
+          id: 'claude-opus-4-6',
+          name: 'Claude Opus 4.6',
+          contextWindow: 200_000,
+        },
+      ],
+    };
+    const instance = control();
+    instance.providers.listCustom = vi.fn(async () => [stored as never]);
+    (instance.providers as Record<string, unknown>).discoveredModels = vi.fn(async () => [
+      { id: 'claude-opus-4-6', name: 'Claude Opus 4.6', ownedBy: 'anthropic' },
+      { id: 'gpt-5.4', ownedBy: 'openai' },
+    ]);
+    openSorbetControl.mockResolvedValue(instance);
+
+    const handler = createSorbetCredentialsHandler(document, machine);
+    const listed = await handler.listProviders(id);
+    expect(listed).toEqual([
+      {
+        id: 'local-magpie-1',
+        name: 'Magpie',
+        protocol: 'openai-responses',
+        baseUrl: 'http://127.0.0.1:3425/v1',
+        authMode: 'optional',
+        kind: 'local',
+        presetId: 'magpie',
+        modelSelection: 'selected',
+        models: [{ id: 'claude-opus-4-6', name: 'Claude Opus 4.6' }],
+        discoveredModels: [
+          { id: 'claude-opus-4-6', name: 'Claude Opus 4.6', ownedBy: 'anthropic' },
+          { id: 'gpt-5.4', ownedBy: 'openai' },
+        ],
+      },
+    ]);
+
+    updateLocalSorbetProvider.mockImplementationOnce(async (input) => ({
+      id: input.providerId,
+      name: input.name,
+      protocol: input.protocol,
+      baseUrl: input.baseUrl,
+      authMode: input.authMode,
+      kind: input.kind,
+      presetId: input.presetId,
+      modelSelection: (input as { modelSelection?: 'all' | 'selected' }).modelSelection,
+      models: input.models,
+    }));
+
+    await handler.updateProvider(id, 'local-magpie-1', {
+      name: 'Magpie',
+      protocol: 'openai-responses',
+      baseUrl: 'http://127.0.0.1:3425/v1',
+      modelSelection: 'selected',
+      models: [{ id: 'claude-opus-4-6' }, { id: 'gpt-5.4', ownedBy: 'openai' }],
+    });
+
+    // Preserves Sorbet-owned contextWindow on surviving model while adding gpt-5.4.
+    expect(updateLocalSorbetProvider).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        providerId: 'local-magpie-1',
+        modelSelection: 'selected',
+        models: [
+          { id: 'claude-opus-4-6', name: 'Claude Opus 4.6', contextWindow: 200_000 },
+          { id: 'gpt-5.4', ownedBy: 'openai' },
+        ],
+      }),
+      undefined
+    );
+  });
 });
