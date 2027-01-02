@@ -49,6 +49,17 @@ describe('resolveOptimisticWorkspaceRouteGuard', () => {
     ).toBe('redirect');
   });
 
+  it('waits instead of redirecting when a freshly created workspace is missing from the stale org list while server access is pending', () => {
+    expect(
+      resolveOptimisticWorkspaceRouteGuard({
+        workspaceName: 'new-workspace',
+        organizations: [{ slug: 'current-workspace' }],
+        activeOrganization: { slug: 'current-workspace' },
+        serverAccessPending: true,
+      })
+    ).toBe('wait-for-access');
+  });
+
   it('renders when the target workspace is accessible but active organization is still hydrating', () => {
     expect(
       resolveOptimisticWorkspaceRouteGuard({
