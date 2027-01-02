@@ -13,11 +13,16 @@ import {
   writeSelftestProfileStamp
 } from '../../cli-rs/scripts/selftest-profile-stamp.mjs'
 import {
+  assertPackagedCanonicalNextWasm,
   defaultCanonicalWasmOutDir,
   ensureCanonicalNextWasm,
   isCanonicalWasmStale,
-  parseBuildNextWasmArgs
+  parseBuildNextWasmArgs,
+  readAsarArchiveIndex
 } from './build-next-wasm.mjs'
+import { resolveBuildAppWasmPlan } from './build-app.mjs'
+import { prepareAndVerifyPackagedNextWasm } from './eb-after-pack.mjs'
+import { createLocalNextPackagingPlan } from './package-next-local.mjs'
 
 function makeTempDir(prefix) {
   return mkdtempSync(path.join(tmpdir(), prefix))
@@ -350,4 +355,277 @@ void test('start-cloud-next-selftest.sh defaults to release and supports explici
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+/** Writes a minimal valid Electron ASAR file containing `out/renderer/assets/<name>`. */
+function writeSyntheticAppAsar(asarPath, assetBuffers) {
+  const entries = {}
+  const chunks = []
+  let offset = 0
+  for (const [name, data] of Object.entries(assetBuffers)) {
+    const buf = Buffer.isBuffer(data) ? data : Buffer.from(data, 'utf8')
+    entries[name] = { size: buf.length, offset: String(offset) }
+    chunks.push(buf)
+    offset += buf.length
+  }
+  const headerJson = JSON.stringify({
+    files: {
+      out: {
+        files: {
+          renderer: {
+            files: {
+              assets: { files: entries }
+            }
+          }
+        }
+      }
+    }
+  })
+  const jsonBuf = Buffer.from(headerJson, 'utf8')
+  const paddedLen = Math.ceil(jsonBuf.length / 4) * 4
+  const headerPayloadSize = 4 + paddedLen
+  const headerPickleSize = 4 + headerPayloadSize
+  const headerBuf = Buffer.alloc(16 + paddedLen)
+  headerBuf.writeUInt32LE(4, 0)
+  headerBuf.writeUInt32LE(headerPickleSize, 4)
+  headerBuf.writeUInt32LE(headerPayloadSize, 8)
+  headerBuf.writeUInt32LE(jsonBuf.length, 12)
+  jsonBuf.copy(headerBuf, 16)
+  mkdirSync(path.dirname(asarPath), { recursive: true })
+  writeFileSync(asarPath, Buffer.concat([headerBuf, ...chunks]))
+}
+
+const VALID_WASM_BYTES = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
+
+void test('resolveBuildAppWasmPlan enables release canonical Wasm for cloud nightly and leaves local/stable/staging untouched', () => {
+  assert.deepEqual(resolveBuildAppWasmPlan({}), {
+    platform: 'local',
+    channel: null,
+    shouldBuild: false,
+    required: false,
+    release: false
+  })
+  assert.deepEqual(
+    resolveBuildAppWasmPlan({ VITE_LODY_PLATFORM: 'cloud', LODY_ENV: 'production' }),
+    {
+      platform: 'cloud',
+      channel: null,
+      shouldBuild: false,
+      required: false,
+      release: false
+    }
+  )
+  assert.deepEqual(resolveBuildAppWasmPlan({ VITE_LODY_PLATFORM: 'cloud', LODY_ENV: 'staging' }), {
+    platform: 'cloud',
+    channel: null,
+    shouldBuild: false,
+    required: false,
+    release: false
+  })
+  assert.deepEqual(
+    resolveBuildAppWasmPlan({
+      VITE_LODY_PLATFORM: 'cloud',
+      LODY_ENV: 'production',
+      LODY_RELEASE_CHANNEL: 'nightly'
+    }),
+    {
+      platform: 'cloud',
+      channel: 'nightly',
+      shouldBuild: true,
+      required: true,
+      release: true
+    }
+  )
+  assert.deepEqual(resolveBuildAppWasmPlan({ LODY_BUILD_CANONICAL_WASM: '1' }), {
+    platform: 'local',
+    channel: null,
+    shouldBuild: true,
+    required: false,
+    release: false
+  })
+})
+
+void test('assertPackagedCanonicalNextWasm inspects app.asar, rejects missing/duplicate/corrupt Wasm, and keeps non-Next builds passing', () => {
+  const root = makeTempDir('lody-next-asar-check-')
+  try {
+    const resourcesDir = path.join(root, 'Resources')
+    const asarPath = path.join(resourcesDir, 'app.asar')
+
+    // Non-Next build without Wasm passes cleanly; Nightly fails loudly.
+    writeSyntheticAppAsar(asarPath, {
+      'index-aaa.js': 'console.log("stable")'
+    })
+    assert.equal(
+      readAsarArchiveIndex(asarPath).header.files.out.files.renderer.files.assets.files[
+        'index-aaa.js'
+      ].size,
+      21
+    )
+    assert.deepEqual(
+      assertPackagedCanonicalNextWasm({ resourcesDir, channel: 'stable', env: {} }),
+      {
+        present: false,
+        required: false,
+        jsFileName: null,
+        wasmFileName: null,
+        bgUrlJsFileName: null,
+        wasmByteLength: 0
+      }
+    )
+    assert.throws(
+      () => assertPackagedCanonicalNextWasm({ resourcesDir, channel: 'nightly', env: {} }),
+      /\[next-wasm\] missing packaged lody-next-wasm bundle/u
+    )
+
+    // Valid single-copy Wasm bundle in app.asar passes and records exact file names.
+    writeSyntheticAppAsar(asarPath, {
+      'index-aaa.js': 'import("./lody_next_wasm-111.js");import("./lody_next_wasm_bg-222.js");',
+      'lody_next_wasm-111.js':
+        'export default function init(){ return new URL("lody_next_wasm_bg-222.wasm", import.meta.url); }',
+      'lody_next_wasm_bg-222.js':
+        'export default ""+new URL("lody_next_wasm_bg-222.wasm", import.meta.url).href+"";',
+      'lody_next_wasm_bg-222.wasm': VALID_WASM_BYTES
+    })
+    const ok = assertPackagedCanonicalNextWasm({ resourcesDir, channel: 'nightly', env: {} })
+    assert.deepEqual(ok, {
+      present: true,
+      required: true,
+      jsFileName: 'lody_next_wasm-111.js',
+      wasmFileName: 'lody_next_wasm_bg-222.wasm',
+      bgUrlJsFileName: 'lody_next_wasm_bg-222.js',
+      wasmByteLength: VALID_WASM_BYTES.length
+    })
+
+    // Duplicate base64-inlined Wasm in lody_next_wasm_bg-*.js is rejected even when optional.
+    writeSyntheticAppAsar(asarPath, {
+      'index-aaa.js': 'import("./lody_next_wasm-111.js");',
+      'lody_next_wasm-111.js':
+        'export default function init(){ return new URL("lody_next_wasm_bg-222.wasm", import.meta.url); }',
+      'lody_next_wasm_bg-222.js': 'export default "data:application/wasm;base64,AGFzbQEAAA==";',
+      'lody_next_wasm_bg-222.wasm': VALID_WASM_BYTES
+    })
+    assert.throws(
+      () => assertPackagedCanonicalNextWasm({ resourcesDir, channel: 'stable', env: {} }),
+      /duplicate base64-inlined WASM detected/u
+    )
+
+    // Two .wasm binaries are rejected.
+    writeSyntheticAppAsar(asarPath, {
+      'index-aaa.js': 'import("./lody_next_wasm-111.js");',
+      'lody_next_wasm-111.js':
+        'export default function init(){ return new URL("lody_next_wasm_bg-222.wasm", import.meta.url); }',
+      'lody_next_wasm_bg-222.wasm': VALID_WASM_BYTES,
+      'lody_next_wasm_bg-333.wasm': VALID_WASM_BYTES
+    })
+    assert.throws(
+      () => assertPackagedCanonicalNextWasm({ resourcesDir, channel: 'nightly', env: {} }),
+      /expected exactly 1 lody_next_wasm_bg WASM binary/u
+    )
+
+    // Invalid WASM magic bytes are rejected.
+    writeSyntheticAppAsar(asarPath, {
+      'index-aaa.js': 'import("./lody_next_wasm-111.js");',
+      'lody_next_wasm-111.js':
+        'export default function init(){ return new URL("lody_next_wasm_bg-222.wasm", import.meta.url); }',
+      'lody_next_wasm_bg-222.wasm': Buffer.from('not-a-wasm-binary', 'utf8')
+    })
+    assert.throws(
+      () => assertPackagedCanonicalNextWasm({ resourcesDir, channel: 'nightly', env: {} }),
+      /invalid or empty WASM binary/u
+    )
+
+    // Unreferenced lody_next_wasm JS (empty import.meta.glob) is rejected.
+    writeSyntheticAppAsar(asarPath, {
+      'index-aaa.js': 'console.log("glob empty")',
+      'lody_next_wasm-111.js':
+        'export default function init(){ return new URL("lody_next_wasm_bg-222.wasm", import.meta.url); }',
+      'lody_next_wasm_bg-222.wasm': VALID_WASM_BYTES
+    })
+    assert.throws(
+      () => assertPackagedCanonicalNextWasm({ resourcesDir, channel: 'nightly', env: {} }),
+      /no renderer bundle chunk.*references lody_next_wasm-111\.js/u
+    )
+
+    // prepareAndVerifyPackagedNextWasm invokes runtime probe on matching host and skips on cross-host.
+    writeSyntheticAppAsar(asarPath, {
+      'index-aaa.js': 'import("./lody_next_wasm-111.js");import("./lody_next_wasm_bg-222.js");',
+      'lody_next_wasm-111.js':
+        'export default function init(){ return new URL("lody_next_wasm_bg-222.wasm", import.meta.url); }',
+      'lody_next_wasm_bg-222.js':
+        'export default ""+new URL("lody_next_wasm_bg-222.wasm", import.meta.url).href+"";',
+      'lody_next_wasm_bg-222.wasm': VALID_WASM_BYTES
+    })
+    const probeCalls = []
+    const probed = prepareAndVerifyPackagedNextWasm({
+      resourcesDir,
+      cliRuntimePath: '/fake/Lody Helper',
+      platform: 'darwin',
+      archName: 'arm64',
+      hostPlatform: 'darwin',
+      hostArch: 'arm64',
+      channel: 'nightly',
+      env: {},
+      spawn: (cmd, args, opts) => {
+        probeCalls.push({ cmd, args, env: opts.env })
+        return { status: 0, stdout: 'next-wasm-ok:8\n', stderr: '' }
+      }
+    })
+    assert.equal(probed.probed, true)
+    assert.equal(probeCalls.length, 1)
+    assert.equal(probeCalls[0].cmd, '/fake/Lody Helper')
+    assert.equal(probeCalls[0].env.ELECTRON_RUN_AS_NODE, '1')
+
+    const crossHost = prepareAndVerifyPackagedNextWasm({
+      resourcesDir,
+      cliRuntimePath: '/fake/Lody Helper',
+      platform: 'linux',
+      archName: 'x64',
+      hostPlatform: 'darwin',
+      hostArch: 'arm64',
+      channel: 'nightly',
+      env: {},
+      spawn: () => {
+        throw new Error('must not run runtime probe on cross-host build')
+      }
+    })
+    assert.equal(crossHost.present, true)
+    assert.equal(crossHost.probed, false)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+void test('createLocalNextPackagingPlan requires explicit cloud endpoints and configures fail-closed Next packaging', () => {
+  assert.throws(
+    () => createLocalNextPackagingPlan({ env: {}, platform: 'darwin', arch: 'arm64' }),
+    /requires explicit VITE_CONVEX_DEPLOY_URL/u
+  )
+  const plan = createLocalNextPackagingPlan({
+    argv: ['--dir'],
+    platform: 'darwin',
+    arch: 'arm64',
+    gitHeadSha: 'b'.repeat(40),
+    now: new Date('2027-01-02T00:00:00.000Z'),
+    env: {
+      VITE_CONVEX_DEPLOY_URL: 'http://127.0.0.1:18443',
+      VITE_CONVEX_SITE_URL: 'http://127.0.0.1:18443',
+      VITE_SERVER_URL: 'http://127.0.0.1:18443',
+      VITE_SITE_URL: 'http://127.0.0.1:18443'
+    }
+  })
+  assert.equal(plan.target, 'mac-arm64')
+  assert.deepEqual(plan.packageArgs, [
+    '--production',
+    '--mac',
+    '--arm64',
+    '--publish',
+    'never',
+    '--dir'
+  ])
+  assert.equal(plan.env.LODY_RELEASE_CHANNEL, 'nightly')
+  assert.equal(plan.env.LODY_REQUIRE_CANONICAL_WASM, '1')
+  assert.equal(plan.env.LODY_RELEASE_WASM, '1')
+  assert.equal(plan.env.LODY_NEXT_PACKAGE, '1')
+  assert.equal(plan.env.CSC_IDENTITY_AUTO_DISCOVERY, 'false')
+  assert.equal(plan.profile.channel, 'nightly')
 })

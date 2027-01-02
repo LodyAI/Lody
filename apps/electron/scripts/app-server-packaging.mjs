@@ -59,6 +59,15 @@ export function isAppServerPackaged({ channel, platform }) {
 }
 
 /**
+ * Nightly/Canary macOS and Linux builds require `lody-app-server` for Lody Next;
+ * missing binaries fail packaging loudly instead of shipping a degraded package.
+ * Stable, Staging, Local OSS, and Windows builds never require or carry it.
+ */
+export function isAppServerPackagingRequired({ channel, platform }) {
+  return isAppServerPackaged({ channel, platform })
+}
+
+/**
  * The release channel electron-builder was configured with. Only Nightly profiles
  * write `extraMetadata.lodyBuild`; every other build reads as `stable`, which never
  * packages the app-server. A build that declares `LODY_RELEASE_CHANNEL=nightly` but
@@ -101,6 +110,7 @@ export function stageAppServerBinaryForTarget({
   repoRoot = defaultRepoRoot,
   hostPlatform = process.platform,
   hostArch = process.arch,
+  required,
   fsImpl = fs
 }) {
   const normalized = normalizeTargetPlatform(platform)
@@ -117,6 +127,7 @@ export function stageAppServerBinaryForTarget({
     return { staged: false, binaryName: binName, sourcePath: null, destPath: null }
   }
 
+  const isRequired = required ?? isAppServerPackagingRequired({ channel, platform: normalized })
   const resolution = resolveAppServerBinarySource({
     platform: normalized,
     arch,
@@ -126,8 +137,15 @@ export function stageAppServerBinaryForTarget({
     hostArch,
     fsImpl
   })
-  // A Nightly whose Rust build failed still ships, without the binary and without the switch.
   if (!resolution.found) {
+    if (isRequired) {
+      throw new Error(
+        `[app-server] Missing required lody-app-server binary (${binName}) for ${channel} ${normalized}-${arch}` +
+          `${resolution.triple ? ` (${resolution.triple})` : ''}. Searched: ${resolution.searched.join(', ')}. ` +
+          'Build and stage it via: node apps/electron/scripts/app-server-packaging.mjs build-stage ' +
+          '--target <target> --stage-dir <dir>'
+      )
+    }
     return { staged: false, missing: true, binaryName: binName, sourcePath: null, destPath: null }
   }
 
@@ -151,16 +169,17 @@ export function stageAppServerBinaryForTarget({
  * Verifies the unpacked `lody-app-server` in `app.asar.unpacked/resources/cli`.
  * Channels and platforms that do not ship it must not contain it at all.
  */
-export function assertPackagedAppServerBinary({ platform, channel, ...options }) {
+export function assertPackagedAppServerBinary({ platform, channel, required, ...options }) {
   const normalized = normalizeTargetPlatform(platform)
   const shipped = isAppServerPackaged({ channel, platform: normalized })
+  const isRequired = required ?? isAppServerPackagingRequired({ channel, platform: normalized })
   return assertPackagedRustBinary({
     ...options,
     baseName: 'lody-app-server',
     label: 'lody-app-server',
     logPrefix: 'app-server',
     platform: normalized,
-    required: false,
+    required: isRequired,
     shipped,
     extraForbiddenNames: [APP_SERVER_VERSION_FILE],
     unexpectedMessage: (wrongPath) =>

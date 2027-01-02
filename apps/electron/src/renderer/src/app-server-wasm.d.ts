@@ -44,7 +44,7 @@ declare module '*/generated/lody-next-wasm/lody_next_wasm.js' {
   }
 }
 
-declare module '*/generated/lody-next-wasm/lody_next_wasm_bg.wasm?url&inline' {
+declare module '*/generated/lody-next-wasm/lody_next_wasm_bg.wasm?url' {
   const url: string
   export default url
 }

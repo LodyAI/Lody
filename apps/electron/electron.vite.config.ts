@@ -90,10 +90,13 @@ export default defineConfig((context) => {
     __LODY_NEXT_BUILD__: JSON.stringify(false),
     __LODY_NEXT_CLOUD_BUILD__: JSON.stringify(false)
   }
+  const releaseChannel = process.env.LODY_RELEASE_CHANNEL?.trim().toLowerCase() ?? ''
+  const requireCanonicalWasm =
+    isTruthyFlag(process.env.LODY_REQUIRE_CANONICAL_WASM) ||
+    isTruthyFlag(process.env.LODY_NEXT_PACKAGE) ||
+    (platform === 'cloud' && (releaseChannel === 'nightly' || releaseChannel === 'canary'))
   const requireCanonicalWasmDefine = {
-    __LODY_REQUIRE_CANONICAL_WASM__: JSON.stringify(
-      isTruthyFlag(process.env.LODY_REQUIRE_CANONICAL_WASM)
-    )
+    __LODY_REQUIRE_CANONICAL_WASM__: JSON.stringify(requireCanonicalWasm)
   }
   if (!['local', 'cloud'].includes(platform))
     throw new Error(`Unsupported VITE_LODY_PLATFORM: ${platform}`)

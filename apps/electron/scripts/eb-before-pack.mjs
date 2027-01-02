@@ -15,6 +15,7 @@ import {
   resolveBuilderReleaseChannel,
   stageAppServerBinaryForTarget
 } from './app-server-packaging.mjs'
+import { assertPackagedCanonicalNextWasm } from './build-next-wasm.mjs'
 import { stageRustCliBinaryForTarget } from './rust-cli-packaging.mjs'
 import { validateIcns } from './validate-mac-icon.mjs'
 
@@ -82,10 +83,11 @@ export default async function beforePack(context) {
       )
     }
   }
+  const releaseChannel = resolveBuilderReleaseChannel(context.packager.config)
   const appServerStage = stageAppServerBinaryForTarget({
     platform,
     arch: archName,
-    channel: resolveBuilderReleaseChannel(context.packager.config),
+    channel: releaseChannel,
     version:
       context.packager.config?.extraMetadata?.lodyBuild?.version ??
       context.packager.appInfo?.version
@@ -93,8 +95,18 @@ export default async function beforePack(context) {
   if (appServerStage.staged) {
     console.log(`[app-server] staged ${appServerStage.binaryName} (${platform}-${archName})`)
   } else if (appServerStage.missing) {
+    throw new Error(
+      `[app-server] lody-app-server was not built for ${releaseChannel} ${platform}-${archName}; refusing to package without it`
+    )
+  }
+  const builtRendererAssetsDir = fileURLToPath(new URL('../out/renderer/assets', import.meta.url))
+  const nextWasmPreCheck = assertPackagedCanonicalNextWasm({
+    assetsDir: builtRendererAssetsDir,
+    channel: releaseChannel
+  })
+  if (nextWasmPreCheck.present) {
     console.log(
-      `::warning::lody-app-server was not built for ${platform}-${archName}; packaging without it`
+      `[next-wasm] pre-pack verified ${nextWasmPreCheck.jsFileName} + ${nextWasmPreCheck.wasmFileName} (${nextWasmPreCheck.wasmByteLength} bytes)`
     )
   }
 }
