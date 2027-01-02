@@ -35,10 +35,27 @@ const RUST_LOG_FILTER =
 const ROUNDS_PER_FORMAT = Math.max(1, Number(process.env.LODY_QUEUE_DRAIN_ROUNDS || '10'))
 const PAUSED_CHECK_ROUNDS_PER_FORMAT = 2
 
-test.setTimeout(900000)
+test.setTimeout(600000)
 
 type SessionFormat = 'roost' | 'loro'
-type MsgState = 'executed' | 'queued-paused-visible' | 'queued-visible' | 'lost'
+type MsgState =
+  | 'executed'
+  | 'queued-paused-visible'
+  | 'queued-visible'
+  | 'queued-pending-visible'
+  | 'duplicate-rows'
+  | 'still-queued-after-exec'
+  | 'duplicate-exec'
+  | 'lost'
+
+interface QueueRowMatch {
+  source: 'queue-row' | 'pending-queue-row'
+  id: string
+  inputId: string
+  paused: boolean
+  rowState: string
+  text: string
+}
 
 interface AcpEvent {
   pid: number
@@ -60,7 +77,17 @@ interface DrainRoundResult {
   round: number
   sessionId: string
   stopApplied?: boolean
-  messages: Record<string, { marker: string; state: MsgState; acpStarts: number; detail?: string }>
+  leftoverRows?: QueueRowMatch[]
+  messages: Record<
+    string,
+    {
+      marker: string
+      state: MsgState
+      acpStarts: number
+      rows?: QueueRowMatch[]
+      detail?: string
+    }
+  >
 }
 
 async function countCompletedInputSubmits(dataDir: string): Promise<number> {
@@ -187,29 +214,74 @@ async function readQueuePanelInfo(page: Page): Promise<{
   })
 }
 
+async function readQueueRows(page: Page): Promise<QueueRowMatch[]> {
+  return page.evaluate(() => {
+    const out: Array<{
+      source: 'queue-row' | 'pending-queue-row'
+      id: string
+      inputId: string
+      paused: boolean
+      rowState: string
+      text: string
+    }> = []
+    for (const el of document.querySelectorAll<HTMLElement>('[data-queue-row]')) {
+      out.push({
+        source: 'queue-row',
+        id: el.getAttribute('data-queue-row-id') ?? 'unknown',
+        inputId: el.getAttribute('data-queue-input-id') ?? 'unknown',
+        paused: el.querySelector('[data-queue-paused-tag]') !== null,
+        rowState: el.getAttribute('data-queue-row-state') ?? 'unknown',
+        text: el.innerText.replace(/\s+/g, ' ').trim().slice(0, 240)
+      })
+    }
+    for (const el of document.querySelectorAll<HTMLElement>('[data-pending-queue-row]')) {
+      out.push({
+        source: 'pending-queue-row',
+        id: el.getAttribute('data-pending-queue-row') ?? 'unknown',
+        inputId: el.getAttribute('data-pending-queue-row') ?? 'unknown',
+        paused: el.querySelector('[data-queue-paused-tag]') !== null,
+        rowState: el.getAttribute('data-pending-queue-state') ?? 'unknown',
+        text: el.innerText.replace(/\s+/g, ' ').trim().slice(0, 240)
+      })
+    }
+    return out
+  })
+}
+
 async function classifyMessage(
   page: Page,
   eventLogPath: string,
   marker: string
-): Promise<{ state: MsgState; acpStarts: number; detail?: string }> {
+): Promise<{ state: MsgState; acpStarts: number; rows: QueueRowMatch[]; detail?: string }> {
   const evs = await readAcpEvents(eventLogPath)
   const starts = countMarkerStarts(evs, marker)
-  if (starts > 0) {
-    return { state: 'executed', acpStarts: starts }
+  const rows = (await readQueueRows(page)).filter((row) => row.text.includes(`[MARK:${marker}]`))
+  const detail = rows.length > 0 ? JSON.stringify(rows) : undefined
+
+  if (starts > 1) {
+    return { state: 'duplicate-exec', acpStarts: starts, rows, detail }
   }
-  const q = await readQueuePanelInfo(page)
-  const inDom = await page
-    .getByText(`[MARK:${marker}]`, { exact: false })
-    .first()
-    .isVisible()
-    .catch(() => false)
-  if (inDom || q.text.includes(marker)) {
-    if (q.pausedTagCount > 0 || /paused/i.test(q.text)) {
-      return { state: 'queued-paused-visible', acpStarts: 0, detail: q.text.slice(0, 200) }
+  if (starts === 1) {
+    if (rows.length > 0) {
+      return { state: 'still-queued-after-exec', acpStarts: starts, rows, detail }
     }
-    return { state: 'queued-visible', acpStarts: 0, detail: q.text.slice(0, 200) }
+    return { state: 'executed', acpStarts: starts, rows }
   }
-  return { state: 'lost', acpStarts: 0, detail: q.text.slice(0, 200) }
+  if (rows.length === 0) {
+    const q = await readQueuePanelInfo(page)
+    return { state: 'lost', acpStarts: 0, rows, detail: q.text.slice(0, 200) }
+  }
+  if (rows.length > 1) {
+    return { state: 'duplicate-rows', acpStarts: 0, rows, detail }
+  }
+  const only = rows[0]!
+  if (only.source === 'pending-queue-row') {
+    return { state: 'queued-pending-visible', acpStarts: 0, rows, detail }
+  }
+  if (only.paused) {
+    return { state: 'queued-paused-visible', acpStarts: 0, rows, detail }
+  }
+  return { state: 'queued-visible', acpStarts: 0, rows, detail }
 }
 
 async function createHarness() {
@@ -505,7 +577,7 @@ async function createHarness() {
   return h
 }
 
-test('main desktop cloud queue drain: 20+ rounds of stop-then-queue and paused queue UI/resume across roost & loro', async () => {
+async function runQueueDrainForFormat(format: SessionFormat): Promise<void> {
   const h = await createHarness()
   let failed = false
   const results: DrainRoundResult[] = []
@@ -518,353 +590,351 @@ test('main desktop cloud queue drain: 20+ rounds of stop-then-queue and paused q
     const stopBtn = p.getByTestId('composer-stop').first()
     const viewport = p.locator('[data-conversation-scroll-engine]').first()
 
-    for (const format of ['roost', 'loro'] as const) {
-      await h.setRoostEnabled(format === 'roost')
-      const sids = [
-        await h.createSession(format, projectName),
-        await h.createSession(format, projectName)
-      ]
+    await h.setRoostEnabled(format === 'roost')
+    const sids = [
+      await h.createSession(format, projectName),
+      await h.createSession(format, projectName)
+    ]
 
-      // Pattern A: Exact soak Op 3 (stop_stream) -> Op 4 (queue_drain) on same session.
-      for (let round = 1; round <= ROUNDS_PER_FORMAT; round += 1) {
-        const sid = sids[round % sids.length]!
-        const stopTok = `qd-stop-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
-        const q1Tok = `qd-q1-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
-        const q2Tok = `qd-q2-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
-        const q3Tok = `qd-q3-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
-        const stopHold = join(h.tmpRoot, `qd-stop-hold-${getCaseRng(test.info()).uuid()}`)
-        const q1Hold = join(h.tmpRoot, `qd-q1-hold-${getCaseRng(test.info()).uuid()}`)
-        const rel = `qdrel-${getCaseRng(test.info()).uuid().slice(0, 6)}`
+    // Pattern A: Exact soak Op 3 (stop_stream) -> Op 4 (queue_drain) on same session.
+    for (let round = 1; round <= ROUNDS_PER_FORMAT; round += 1) {
+      const sid = sids[round % sids.length]!
+      const stopTok = `qd-stop-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
+      const q1Tok = `qd-q1-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
+      const q2Tok = `qd-q2-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
+      const q3Tok = `qd-q3-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
+      const stopHold = join(h.tmpRoot, `qd-stop-hold-${getCaseRng(test.info()).uuid()}`)
+      const q1Hold = join(h.tmpRoot, `qd-q1-hold-${getCaseRng(test.info()).uuid()}`)
+      const rel = `qdrel-${getCaseRng(test.info()).uuid().slice(0, 6)}`
 
-        await h.navigateToSession(sid)
+      await h.navigateToSession(sid)
 
-        // Step 1: Send held message & click Stop (empty queue).
-        await composer.fill(`[MARK:${stopTok}] [SCRIPTED:HOLD:${stopHold}]`)
-        await expect(sendBtn).toBeEnabled({ timeout: 20000 })
-        await sendBtn.click()
-        await expect
-          .poll(() => existsSync(join(stopHold, 'entered')), { timeout: 30000 })
-          .toBe(true)
-        await expect(stopBtn).toBeVisible({ timeout: 15000 })
-        await stopBtn.click()
-        await expect(stopBtn).toBeHidden({ timeout: 30000 })
-        await writeAtomic(join(stopHold, 'release'), 'after-stop').catch(() => undefined)
+      // Step 1: Send held message & click Stop (empty queue).
+      await composer.fill(`[MARK:${stopTok}] [SCRIPTED:HOLD:${stopHold}]`)
+      await expect(sendBtn).toBeEnabled({ timeout: 20000 })
+      await sendBtn.click()
+      await expect.poll(() => existsSync(join(stopHold, 'entered')), { timeout: 30000 }).toBe(true)
+      await expect(stopBtn).toBeVisible({ timeout: 15000 })
+      await stopBtn.click()
+      await expect(stopBtn).toBeHidden({ timeout: 30000 })
+      await writeAtomic(join(stopHold, 'release'), 'after-stop').catch(() => undefined)
 
-        // Step 2: Send q1 (held) while idle, then queue q2 & q3 while q1 holds, then release q1.
-        await composer.fill(`[MARK:${q1Tok}] [SCRIPTED:HOLD:${q1Hold}]`)
-        await expect(sendBtn).toBeEnabled({ timeout: 20000 })
-        await sendBtn.click()
-        await expect.poll(() => existsSync(join(q1Hold, 'entered')), { timeout: 30000 }).toBe(true)
+      // Step 2: Send q1 (held) while idle, then queue q2 & q3 while q1 holds, then release q1.
+      await composer.fill(`[MARK:${q1Tok}] [SCRIPTED:HOLD:${q1Hold}]`)
+      await expect(sendBtn).toBeEnabled({ timeout: 20000 })
+      await sendBtn.click()
+      await expect.poll(() => existsSync(join(q1Hold, 'entered')), { timeout: 30000 }).toBe(true)
 
-        await composer.fill(`[MARK:${q2Tok}]`)
-        await expect(sendBtn).toBeEnabled({ timeout: 15000 })
-        await sendBtn.click()
+      await composer.fill(`[MARK:${q2Tok}]`)
+      await expect(sendBtn).toBeEnabled({ timeout: 15000 })
+      await sendBtn.click()
 
-        await composer.fill(`[MARK:${q3Tok}]`)
-        await expect(sendBtn).toBeEnabled({ timeout: 15000 })
-        await sendBtn.click()
+      await composer.fill(`[MARK:${q3Tok}]`)
+      await expect(sendBtn).toBeEnabled({ timeout: 15000 })
+      await sendBtn.click()
 
-        await pageWaitForQueueText(p, q2Tok, q3Tok)
-        await writeAtomic(join(q1Hold, 'release'), rel)
-        await expect(
-          viewport.getByText(`Hold released: ${rel}`, { exact: false }).first()
-        ).toBeVisible({
-          timeout: 45000
-        })
+      await pageWaitForQueueText(p, q2Tok, q3Tok)
+      await writeAtomic(join(q1Hold, 'release'), rel)
+      await expect(
+        viewport.getByText(`Hold released: ${rel}`, { exact: false }).first()
+      ).toBeVisible({
+        timeout: 45000
+      })
 
-        // Wait up to 25s for q2 and q3 to drain automatically.
-        await expect
-          .poll(
-            async () => {
-              const evs = await readAcpEvents(h.server.acpEventLogPath)
-              return countMarkerStarts(evs, q2Tok) >= 1 && countMarkerStarts(evs, q3Tok) >= 1
-            },
-            { timeout: 25000, intervals: [250, 500] }
-          )
-          .toBe(true)
-          .catch(() => undefined)
-        await expect(stopBtn)
-          .toBeHidden({ timeout: 20000 })
-          .catch(() => undefined)
-
-        results.push({
-          format,
-          pattern: 'stop_then_queue_drain',
-          round,
-          sessionId: sid,
-          stopApplied: true,
-          messages: {
-            q1: { marker: q1Tok, ...(await classifyMessage(p, h.server.acpEventLogPath, q1Tok)) },
-            q2: { marker: q2Tok, ...(await classifyMessage(p, h.server.acpEventLogPath, q2Tok)) },
-            q3: { marker: q3Tok, ...(await classifyMessage(p, h.server.acpEventLogPath, q3Tok)) }
-          }
-        })
-      }
-
-      // Pattern B1: Queue 2 while running -> wait until both input/submit RPCs succeed -> Stop ->
-      // verify Paused UI & no auto-drain -> manual resume of 1st (2nd stays paused).
-      for (let round = 1; round <= PAUSED_CHECK_ROUNDS_PER_FORMAT; round += 1) {
-        const sid = sids[0]!
-        const p0Tok = `qp-p0-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
-        const p1Tok = `qp-p1-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
-        const p2Tok = `qp-p2-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
-        const hold = join(h.tmpRoot, `qp-hold-${getCaseRng(test.info()).uuid()}`)
-
-        await h.navigateToSession(sid)
-        await composer.fill(`[MARK:${p0Tok}] [SCRIPTED:HOLD:${hold}]`)
-        await expect(sendBtn).toBeEnabled({ timeout: 20000 })
-        await sendBtn.click()
-        await expect.poll(() => existsSync(join(hold, 'entered')), { timeout: 30000 }).toBe(true)
-
-        const submitsBeforeQueue =
-          format === 'roost' ? await countCompletedInputSubmits(h.dataDir) : 0
-
-        await composer.fill(`[MARK:${p1Tok}]`)
-        await expect(sendBtn).toBeEnabled({ timeout: 15000 })
-        await sendBtn.click()
-
-        await composer.fill(`[MARK:${p2Tok}]`)
-        await expect(sendBtn).toBeEnabled({ timeout: 15000 })
-        await sendBtn.click()
-
-        // Only canonical roost sessions send queued prompts via input/submit; legacy loro
-        // sessions queue locally via addSessionHistory without emitting input/submit RPCs.
-        if (format === 'roost') {
-          await expect
-            .poll(() => countCompletedInputSubmits(h.dataDir), {
-              timeout: 30000,
-              intervals: [100, 250]
-            })
-            .toBeGreaterThanOrEqual(submitsBeforeQueue + 2)
-        }
-        await pageWaitForQueueText(p, p1Tok, p2Tok)
-        await expect(stopBtn).toBeVisible({ timeout: 15000 })
-        await stopBtn.click()
-        await expect(stopBtn).toBeHidden({ timeout: 30000 })
-        await writeAtomic(join(hold, 'release'), 'after-paused-stop').catch(() => undefined)
-
-        // Expand queue if collapsed and verify Paused drafts / Paused tag is visible.
-        const expandBtn = p.getByRole('button', { name: /paused drafts|up next/i }).first()
-        if (await expandBtn.isVisible({ timeout: 5000 }).catch(() => false)) {
-          const ariaExpanded = await expandBtn.getAttribute('aria-expanded')
-          if (ariaExpanded === 'false') {
-            await expandBtn.click()
-          }
-        }
-        await expect(p.getByText(/paused/i).first()).toBeVisible({ timeout: 15000 })
-        await p.waitForTimeout(1500)
-
-        const preResumeEvs = await readAcpEvents(h.server.acpEventLogPath)
-        const p1Auto = countMarkerStarts(preResumeEvs, p1Tok)
-        const p2Auto = countMarkerStarts(preResumeEvs, p2Tok)
-
-        // Manually resume/send the first paused draft via its Send button (or More -> Send).
-        const p1Row = p.locator('li, [data-sortable-id], div').filter({ hasText: p1Tok }).last()
-        const sendRowBtn = p.getByRole('button', { name: /^Send$/i }).first()
-        if (await sendRowBtn.isVisible({ timeout: 3000 }).catch(() => false)) {
-          await sendRowBtn.click()
-        } else {
-          await p1Row.locator('button[aria-haspopup="menu"]').first().click()
-          await p
-            .getByRole('menuitem', { name: /^Send$/i })
-            .first()
-            .click()
-        }
-
-        await expect
-          .poll(
-            async () => countMarkerStarts(await readAcpEvents(h.server.acpEventLogPath), p1Tok),
-            { timeout: 30000, intervals: [250, 500] }
-          )
-          .toBe(1)
-        await expect(stopBtn)
-          .toBeHidden({ timeout: 20000 })
-          .catch(() => undefined)
-        await p.waitForTimeout(1000)
-
-        const p1Res = await classifyMessage(p, h.server.acpEventLogPath, p1Tok)
-        const p2Res = await classifyMessage(p, h.server.acpEventLogPath, p2Tok)
-        results.push({
-          format,
-          pattern: 'queue_two_stop_resume',
-          round,
-          sessionId: sid,
-          stopApplied: p1Auto === 0 && p2Auto === 0,
-          messages: {
-            p1: {
-              ...p1Res,
-              marker: p1Tok,
-              detail: `autoStartsBeforeResume=${p1Auto}`
-            },
-            p2: {
-              ...p2Res,
-              marker: p2Tok,
-              detail: `autoStartsBeforeResume=${p2Auto}; ${p2Res.detail ?? ''}`
-            }
-          }
-        })
-
-        // Clean up p2 by removing it from the queue so next round starts clean.
-        await cleanupPausedQueueRows(p)
-      }
-
-      // Pattern B2: Queue 2 while running -> click Stop immediately on optimistic DOM while
-      // input/submit may still be in flight -> each message must settle as either Paused(0) or
-      // Executed(1), never stuck in unpaused Up next, never lost, never duplicated.
-      for (let round = 1; round <= PAUSED_CHECK_ROUNDS_PER_FORMAT; round += 1) {
-        const sid = sids[0]!
-        const p0Tok = `qpr-p0-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
-        const p1Tok = `qpr-p1-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
-        const p2Tok = `qpr-p2-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
-        const hold = join(h.tmpRoot, `qpr-hold-${getCaseRng(test.info()).uuid()}`)
-
-        await h.navigateToSession(sid)
-        await composer.fill(`[MARK:${p0Tok}] [SCRIPTED:HOLD:${hold}]`)
-        await expect(sendBtn).toBeEnabled({ timeout: 20000 })
-        await sendBtn.click()
-        await expect.poll(() => existsSync(join(hold, 'entered')), { timeout: 30000 }).toBe(true)
-
-        await composer.fill(`[MARK:${p1Tok}]`)
-        await expect(sendBtn).toBeEnabled({ timeout: 15000 })
-        await sendBtn.click()
-
-        await composer.fill(`[MARK:${p2Tok}]`)
-        await expect(sendBtn).toBeEnabled({ timeout: 15000 })
-        await sendBtn.click()
-
-        await pageWaitForQueueText(p, p1Tok, p2Tok)
-        await expect(stopBtn).toBeVisible({ timeout: 15000 })
-        await stopBtn.click()
-        await expect(stopBtn).toBeHidden({ timeout: 30000 })
-        await writeAtomic(join(hold, 'release'), 'after-racing-stop').catch(() => undefined)
-
-        // Expand queue if collapsed so paused tags are observable.
-        const expandQueueIfCollapsed = async () => {
-          const expandBtn = p.getByRole('button', { name: /paused drafts|up next/i }).first()
-          if (await expandBtn.isVisible({ timeout: 1000 }).catch(() => false)) {
-            const ariaExpanded = await expandBtn.getAttribute('aria-expanded')
-            if (ariaExpanded === 'false') {
-              await expandBtn.click().catch(() => undefined)
-            }
-          }
-        }
-
-        const settledState = (s: MsgState) => s === 'executed' || s === 'queued-paused-visible'
-        await expect
-          .poll(
-            async () => {
-              await expandQueueIfCollapsed()
-              const r1 = await classifyMessage(p, h.server.acpEventLogPath, p1Tok)
-              const r2 = await classifyMessage(p, h.server.acpEventLogPath, p2Tok)
-              return settledState(r1.state) && settledState(r2.state)
-            },
-            { timeout: 30000, intervals: [250, 500] }
-          )
-          .toBe(true)
-          .catch(() => undefined)
-        await expect(stopBtn)
-          .toBeHidden({ timeout: 20000 })
-          .catch(() => undefined)
-        await expandQueueIfCollapsed()
-
-        const p1Res = await classifyMessage(p, h.server.acpEventLogPath, p1Tok)
-        const p2Res = await classifyMessage(p, h.server.acpEventLogPath, p2Tok)
-        console.log(
-          '[queue-drain-pattern-b2]',
-          JSON.stringify({ format, round, p1: p1Res, p2: p2Res })
+      // Wait up to 25s for q2 and q3 to drain automatically.
+      await expect
+        .poll(
+          async () => {
+            const evs = await readAcpEvents(h.server.acpEventLogPath)
+            return countMarkerStarts(evs, q2Tok) >= 1 && countMarkerStarts(evs, q3Tok) >= 1
+          },
+          { timeout: 25000, intervals: [250, 500] }
         )
-        results.push({
-          format,
-          pattern: 'queue_two_stop_racing_submit',
-          round,
-          sessionId: sid,
-          stopApplied: true,
-          messages: {
-            p1: { ...p1Res, marker: p1Tok },
-            p2: { ...p2Res, marker: p2Tok }
-          }
-        })
+        .toBe(true)
+        .catch(() => undefined)
+      await expect(stopBtn)
+        .toBeHidden({ timeout: 20000 })
+        .catch(() => undefined)
 
-        await cleanupPausedQueueRows(p)
-      }
-
-      // Pattern C: Exact soak Op 3 (Stop) -> switch away & back -> Op 4 (send q1, queue q2, wait 400ms, release q1).
-      for (let round = 1; round <= ROUNDS_PER_FORMAT; round += 1) {
-        const sid = sids[round % sids.length]!
-        const otherSid = sids[(round + 1) % sids.length]!
-        const stopTok = `sc-stop-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
-        const q1Tok = `sc-q1-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
-        const q2Tok = `sc-q2-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
-        const stopHold = join(h.tmpRoot, `sc-stop-hold-${getCaseRng(test.info()).uuid()}`)
-        const q1Hold = join(h.tmpRoot, `sc-q1-hold-${getCaseRng(test.info()).uuid()}`)
-        const rel = `screl-${getCaseRng(test.info()).uuid().slice(0, 6)}`
-
-        await h.navigateToSession(sid)
-        await composer.fill(`[MARK:${stopTok}] [SCRIPTED:HOLD:${stopHold}]`)
-        await expect(sendBtn).toBeEnabled({ timeout: 20000 })
-        await sendBtn.click()
-        await expect
-          .poll(() => existsSync(join(stopHold, 'entered')), { timeout: 30000 })
-          .toBe(true)
-        await expect(stopBtn).toBeVisible({ timeout: 15000 })
-        await stopBtn.click()
-        await expect(stopBtn).toBeHidden({ timeout: 30000 })
-        await writeAtomic(join(stopHold, 'release'), 'after-stop').catch(() => undefined)
-
-        // Switch away to another session and back (like soak rounds between Op 3 and Op 4).
-        await h.navigateToSession(otherSid)
-        await h.navigateToSession(sid)
-
-        await composer.fill(`[MARK:${q1Tok}] [SCRIPTED:HOLD:${q1Hold}]`)
-        await expect(sendBtn).toBeEnabled({ timeout: 20000 })
-        await sendBtn.click()
-        await expect.poll(() => existsSync(join(q1Hold, 'entered')), { timeout: 30000 }).toBe(true)
-
-        await composer.fill(`[MARK:${q2Tok}]`)
-        await expect(sendBtn).toBeEnabled({ timeout: 15000 })
-        await sendBtn.click()
-        // Exact soak timing: wait only 400ms before releasing q1 (do NOT wait for queue row DOM first).
-        await p.waitForTimeout(400)
-        await writeAtomic(join(q1Hold, 'release'), rel)
-        await expect(
-          viewport.getByText(`Hold released: ${rel}`, { exact: false }).first()
-        ).toBeVisible({
-          timeout: 45000
-        })
-
-        await expect
-          .poll(
-            async () => countMarkerStarts(await readAcpEvents(h.server.acpEventLogPath), q2Tok),
-            { timeout: 25000, intervals: [250, 500] }
-          )
-          .toBeGreaterThanOrEqual(1)
-          .catch(() => undefined)
-        await expect(stopBtn)
-          .toBeHidden({ timeout: 20000 })
-          .catch(() => undefined)
-
-        results.push({
-          format,
-          pattern: 'soak_exact_400ms_race',
-          round,
-          sessionId: sid,
-          stopApplied: true,
-          messages: {
-            q1: { marker: q1Tok, ...(await classifyMessage(p, h.server.acpEventLogPath, q1Tok)) },
-            q2: { marker: q2Tok, ...(await classifyMessage(p, h.server.acpEventLogPath, q2Tok)) }
-          }
-        })
-      }
+      results.push({
+        format,
+        pattern: 'stop_then_queue_drain',
+        round,
+        sessionId: sid,
+        stopApplied: true,
+        messages: {
+          q1: { marker: q1Tok, ...(await classifyMessage(p, h.server.acpEventLogPath, q1Tok)) },
+          q2: { marker: q2Tok, ...(await classifyMessage(p, h.server.acpEventLogPath, q2Tok)) },
+          q3: { marker: q3Tok, ...(await classifyMessage(p, h.server.acpEventLogPath, q3Tok)) }
+        }
+      })
     }
 
-    console.log('[queue-drain-summary]', JSON.stringify(results, null, 2))
+    // Pattern B1: Queue 2 while running -> wait until both input/submit RPCs succeed -> Stop ->
+    // verify Paused UI & no auto-drain -> manual resume of 1st (2nd stays paused).
+    for (let round = 1; round <= PAUSED_CHECK_ROUNDS_PER_FORMAT; round += 1) {
+      const sid = sids[0]!
+      const p0Tok = `qp-p0-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
+      const p1Tok = `qp-p1-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
+      const p2Tok = `qp-p2-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
+      const hold = join(h.tmpRoot, `qp-hold-${getCaseRng(test.info()).uuid()}`)
+
+      await h.navigateToSession(sid)
+      await composer.fill(`[MARK:${p0Tok}] [SCRIPTED:HOLD:${hold}]`)
+      await expect(sendBtn).toBeEnabled({ timeout: 20000 })
+      await sendBtn.click()
+      await expect.poll(() => existsSync(join(hold, 'entered')), { timeout: 30000 }).toBe(true)
+
+      const submitsBeforeQueue =
+        format === 'roost' ? await countCompletedInputSubmits(h.dataDir) : 0
+
+      await composer.fill(`[MARK:${p1Tok}]`)
+      await expect(sendBtn).toBeEnabled({ timeout: 15000 })
+      await sendBtn.click()
+
+      await composer.fill(`[MARK:${p2Tok}]`)
+      await expect(sendBtn).toBeEnabled({ timeout: 15000 })
+      await sendBtn.click()
+
+      // Only canonical roost sessions send queued prompts via input/submit; legacy loro
+      // sessions queue locally via addSessionHistory without emitting input/submit RPCs.
+      if (format === 'roost') {
+        await expect
+          .poll(() => countCompletedInputSubmits(h.dataDir), {
+            timeout: 30000,
+            intervals: [100, 250]
+          })
+          .toBeGreaterThanOrEqual(submitsBeforeQueue + 2)
+      }
+      await pageWaitForQueueText(p, p1Tok, p2Tok)
+      await expect(stopBtn).toBeVisible({ timeout: 15000 })
+      await stopBtn.click()
+      await expect(stopBtn).toBeHidden({ timeout: 30000 })
+      await writeAtomic(join(hold, 'release'), 'after-paused-stop').catch(() => undefined)
+
+      // Expand queue if collapsed and verify Paused drafts / Paused tag is visible.
+      const expandBtn = p.getByRole('button', { name: /paused drafts|up next/i }).first()
+      if (await expandBtn.isVisible({ timeout: 5000 }).catch(() => false)) {
+        const ariaExpanded = await expandBtn.getAttribute('aria-expanded')
+        if (ariaExpanded === 'false') {
+          await expandBtn.click()
+        }
+      }
+      await expect(p.getByText(/paused/i).first()).toBeVisible({ timeout: 15000 })
+      await p.waitForTimeout(1500)
+
+      const preResumeEvs = await readAcpEvents(h.server.acpEventLogPath)
+      const p1Auto = countMarkerStarts(preResumeEvs, p1Tok)
+      const p2Auto = countMarkerStarts(preResumeEvs, p2Tok)
+
+      // Manually resume/send the first paused draft via its Send button (or More -> Send).
+      const p1Row = p.locator('li, [data-sortable-id], div').filter({ hasText: p1Tok }).last()
+      const sendRowBtn = p.getByRole('button', { name: /^Send$/i }).first()
+      if (await sendRowBtn.isVisible({ timeout: 3000 }).catch(() => false)) {
+        await sendRowBtn.click()
+      } else {
+        await p1Row.locator('button[aria-haspopup="menu"]').first().click()
+        await p
+          .getByRole('menuitem', { name: /^Send$/i })
+          .first()
+          .click()
+      }
+
+      await expect
+        .poll(async () => countMarkerStarts(await readAcpEvents(h.server.acpEventLogPath), p1Tok), {
+          timeout: 30000,
+          intervals: [250, 500]
+        })
+        .toBe(1)
+      await expect(stopBtn)
+        .toBeHidden({ timeout: 20000 })
+        .catch(() => undefined)
+      await p.waitForTimeout(1000)
+
+      const p1Res = await classifyMessage(p, h.server.acpEventLogPath, p1Tok)
+      const p2Res = await classifyMessage(p, h.server.acpEventLogPath, p2Tok)
+      results.push({
+        format,
+        pattern: 'queue_two_stop_resume',
+        round,
+        sessionId: sid,
+        stopApplied: p1Auto === 0 && p2Auto === 0,
+        messages: {
+          p1: {
+            ...p1Res,
+            marker: p1Tok,
+            detail: `autoStartsBeforeResume=${p1Auto}`
+          },
+          p2: {
+            ...p2Res,
+            marker: p2Tok,
+            detail: `autoStartsBeforeResume=${p2Auto}; ${p2Res.detail ?? ''}`
+          }
+        }
+      })
+
+      // Clean up p2 by removing it from the queue so next round starts clean.
+      await cleanupPausedQueueRows(p)
+    }
+
+    // Pattern B2: Queue 2 while running -> click Stop immediately on optimistic DOM while
+    // input/submit may still be in flight -> each message must settle as either Paused(0) or
+    // Executed(1), never stuck in unpaused Up next, never lost, never duplicated.
+    for (let round = 1; round <= PAUSED_CHECK_ROUNDS_PER_FORMAT; round += 1) {
+      const sid = sids[0]!
+      const p0Tok = `qpr-p0-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
+      const p1Tok = `qpr-p1-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
+      const p2Tok = `qpr-p2-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
+      const hold = join(h.tmpRoot, `qpr-hold-${getCaseRng(test.info()).uuid()}`)
+
+      await h.navigateToSession(sid)
+      await composer.fill(`[MARK:${p0Tok}] [SCRIPTED:HOLD:${hold}]`)
+      await expect(sendBtn).toBeEnabled({ timeout: 20000 })
+      await sendBtn.click()
+      await expect.poll(() => existsSync(join(hold, 'entered')), { timeout: 30000 }).toBe(true)
+
+      await composer.fill(`[MARK:${p1Tok}]`)
+      await expect(sendBtn).toBeEnabled({ timeout: 15000 })
+      await sendBtn.click()
+
+      await composer.fill(`[MARK:${p2Tok}]`)
+      await expect(sendBtn).toBeEnabled({ timeout: 15000 })
+      await sendBtn.click()
+
+      await pageWaitForQueueText(p, p1Tok, p2Tok)
+      await expect(stopBtn).toBeVisible({ timeout: 15000 })
+      await stopBtn.click()
+      await expect(stopBtn).toBeHidden({ timeout: 30000 })
+      await writeAtomic(join(hold, 'release'), 'after-racing-stop').catch(() => undefined)
+
+      // Expand queue if collapsed so paused tags are observable.
+      const expandQueueIfCollapsed = async () => {
+        const expandBtn = p.getByRole('button', { name: /paused drafts|up next/i }).first()
+        if (await expandBtn.isVisible({ timeout: 1000 }).catch(() => false)) {
+          const ariaExpanded = await expandBtn.getAttribute('aria-expanded')
+          if (ariaExpanded === 'false') {
+            await expandBtn.click().catch(() => undefined)
+          }
+        }
+      }
+
+      const settledState = (s: MsgState) => s === 'executed' || s === 'queued-paused-visible'
+      await expect
+        .poll(
+          async () => {
+            await expandQueueIfCollapsed()
+            const r1 = await classifyMessage(p, h.server.acpEventLogPath, p1Tok)
+            const r2 = await classifyMessage(p, h.server.acpEventLogPath, p2Tok)
+            return settledState(r1.state) && settledState(r2.state)
+          },
+          { timeout: 30000, intervals: [250, 500] }
+        )
+        .toBe(true)
+        .catch(() => undefined)
+      await expect(stopBtn)
+        .toBeHidden({ timeout: 20000 })
+        .catch(() => undefined)
+      await expandQueueIfCollapsed()
+
+      const p1Res = await classifyMessage(p, h.server.acpEventLogPath, p1Tok)
+      const p2Res = await classifyMessage(p, h.server.acpEventLogPath, p2Tok)
+      const allRows = await readQueueRows(p)
+      const leftoverRows = allRows.filter(
+        (row) => !row.text.includes(`[MARK:${p1Tok}]`) && !row.text.includes(`[MARK:${p2Tok}]`)
+      )
+      console.log(
+        '[queue-drain-pattern-b2]',
+        JSON.stringify({ format, round, p1: p1Res, p2: p2Res, leftoverRows })
+      )
+      results.push({
+        format,
+        pattern: 'queue_two_stop_racing_submit',
+        round,
+        sessionId: sid,
+        stopApplied: true,
+        leftoverRows,
+        messages: {
+          p1: { ...p1Res, marker: p1Tok },
+          p2: { ...p2Res, marker: p2Tok }
+        }
+      })
+
+      await cleanupPausedQueueRows(p)
+    }
+
+    // Pattern C: Exact soak Op 3 (Stop) -> switch away & back -> Op 4 (send q1, queue q2, wait 400ms, release q1).
+    for (let round = 1; round <= ROUNDS_PER_FORMAT; round += 1) {
+      const sid = sids[round % sids.length]!
+      const otherSid = sids[(round + 1) % sids.length]!
+      const stopTok = `sc-stop-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
+      const q1Tok = `sc-q1-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
+      const q2Tok = `sc-q2-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
+      const stopHold = join(h.tmpRoot, `sc-stop-hold-${getCaseRng(test.info()).uuid()}`)
+      const q1Hold = join(h.tmpRoot, `sc-q1-hold-${getCaseRng(test.info()).uuid()}`)
+      const rel = `screl-${getCaseRng(test.info()).uuid().slice(0, 6)}`
+
+      await h.navigateToSession(sid)
+      await composer.fill(`[MARK:${stopTok}] [SCRIPTED:HOLD:${stopHold}]`)
+      await expect(sendBtn).toBeEnabled({ timeout: 20000 })
+      await sendBtn.click()
+      await expect.poll(() => existsSync(join(stopHold, 'entered')), { timeout: 30000 }).toBe(true)
+      await expect(stopBtn).toBeVisible({ timeout: 15000 })
+      await stopBtn.click()
+      await expect(stopBtn).toBeHidden({ timeout: 30000 })
+      await writeAtomic(join(stopHold, 'release'), 'after-stop').catch(() => undefined)
+
+      // Switch away to another session and back (like soak rounds between Op 3 and Op 4).
+      await h.navigateToSession(otherSid)
+      await h.navigateToSession(sid)
+
+      await composer.fill(`[MARK:${q1Tok}] [SCRIPTED:HOLD:${q1Hold}]`)
+      await expect(sendBtn).toBeEnabled({ timeout: 20000 })
+      await sendBtn.click()
+      await expect.poll(() => existsSync(join(q1Hold, 'entered')), { timeout: 30000 }).toBe(true)
+
+      await composer.fill(`[MARK:${q2Tok}]`)
+      await expect(sendBtn).toBeEnabled({ timeout: 15000 })
+      await sendBtn.click()
+      // Exact soak timing: wait only 400ms before releasing q1 (do NOT wait for queue row DOM first).
+      await p.waitForTimeout(400)
+      await writeAtomic(join(q1Hold, 'release'), rel)
+      await expect(
+        viewport.getByText(`Hold released: ${rel}`, { exact: false }).first()
+      ).toBeVisible({
+        timeout: 45000
+      })
+
+      await expect
+        .poll(async () => countMarkerStarts(await readAcpEvents(h.server.acpEventLogPath), q2Tok), {
+          timeout: 25000,
+          intervals: [250, 500]
+        })
+        .toBeGreaterThanOrEqual(1)
+        .catch(() => undefined)
+      await expect(stopBtn)
+        .toBeHidden({ timeout: 20000 })
+        .catch(() => undefined)
+
+      results.push({
+        format,
+        pattern: 'soak_exact_400ms_race',
+        round,
+        sessionId: sid,
+        stopApplied: true,
+        messages: {
+          q1: { marker: q1Tok, ...(await classifyMessage(p, h.server.acpEventLogPath, q1Tok)) },
+          q2: { marker: q2Tok, ...(await classifyMessage(p, h.server.acpEventLogPath, q2Tok)) }
+        }
+      })
+    }
+    console.log(`[queue-drain-summary-${format}]`, JSON.stringify(results, null, 2))
     await writeFile(
-      test.info().outputPath('queue-drain-summary.json'),
+      test.info().outputPath(`queue-drain-summary-${format}.json`),
       JSON.stringify(results, null, 2),
       'utf8'
     ).catch(() => undefined)
 
-    // Assert every Pattern A and Pattern C message executed exactly once.
+    // Assert every Pattern A and Pattern C message executed once and left zero queue rows.
     const patternAFailures = results
       .filter((r) => r.pattern === 'stop_then_queue_drain' || r.pattern === 'soak_exact_400ms_race')
       .flatMap((r) =>
@@ -883,12 +953,12 @@ test('main desktop cloud queue drain: 20+ rounds of stop-then-queue and paused q
           errs.push(`${r.format} r${r.round}: paused draft auto-executed before manual resume`)
         if (r.messages.p1!.state !== 'executed' || r.messages.p1!.acpStarts !== 1) {
           errs.push(
-            `${r.format} r${r.round} p1: expected executed(1), got ${r.messages.p1!.state}(${r.messages.p1!.acpStarts})`
+            `${r.format} r${r.round} p1: expected executed(1,0 rows), got ${r.messages.p1!.state}(starts=${r.messages.p1!.acpStarts}) ${r.messages.p1!.detail ?? ''}`
           )
         }
-        if (r.messages.p2!.state !== 'queued-paused-visible') {
+        if (r.messages.p2!.state !== 'queued-paused-visible' || r.messages.p2!.acpStarts !== 0) {
           errs.push(
-            `${r.format} r${r.round} p2: expected queued-paused-visible, got ${r.messages.p2!.state} ${r.messages.p2!.detail ?? ''}`
+            `${r.format} r${r.round} p2: expected queued-paused-visible(0,1 paused row), got ${r.messages.p2!.state}(starts=${r.messages.p2!.acpStarts}) ${r.messages.p2!.detail ?? ''}`
           )
         }
         return errs
@@ -896,8 +966,8 @@ test('main desktop cloud queue drain: 20+ rounds of stop-then-queue and paused q
 
     const patternB2Failures = results
       .filter((r) => r.pattern === 'queue_two_stop_racing_submit')
-      .flatMap((r) =>
-        Object.entries(r.messages)
+      .flatMap((r) => {
+        const errs = Object.entries(r.messages)
           .filter(
             ([, m]) =>
               !(
@@ -907,28 +977,45 @@ test('main desktop cloud queue drain: 20+ rounds of stop-then-queue and paused q
           )
           .map(
             ([key, m]) =>
-              `${r.format} r${r.round} ${key}: expected executed(1) or queued-paused-visible(0), got ${m.state}(starts=${m.acpStarts}) ${m.detail ?? ''}`
+              `${r.format} r${r.round} ${key}: expected executed(1,0 rows) or queued-paused-visible(0,1 paused row), got ${m.state}(starts=${m.acpStarts}) ${m.detail ?? ''}`
           )
-      )
+        if (r.leftoverRows && r.leftoverRows.length > 0) {
+          errs.push(
+            `${r.format} r${r.round}: leftover rows from prior rounds: ${JSON.stringify(r.leftoverRows)}`
+          )
+        }
+        return errs
+      })
 
-    expect(patternAFailures, 'Pattern A (stop -> send q1 -> queue q2,q3 -> drain)').toEqual([])
+    expect(
+      patternAFailures,
+      `${format} Pattern A (stop -> send q1 -> queue q2,q3 -> drain)`
+    ).toEqual([])
     expect(
       patternBFailures,
-      'Pattern B1 (committed queue 2 -> stop -> paused UI -> manual resume 1st)'
+      `${format} Pattern B1 (committed queue 2 -> stop -> paused UI -> manual resume 1st)`
     ).toEqual([])
     expect(
       patternB2Failures,
-      'Pattern B2 (in-flight queue 2 -> stop -> each paused(0) or executed(1))'
+      `${format} Pattern B2 (in-flight queue 2 -> stop -> each paused(0,1 row) or executed(1,0 rows))`
     ).toEqual([])
     expect(h.pageErrors).toEqual([])
     expect(h.reactErrors).toEqual([])
   } catch (err) {
     failed = true
-    await h.saveArtifacts('failure-queue-drain')
+    await h.saveArtifacts(`failure-queue-drain-${format}`)
     throw err
   } finally {
     await h.dispose(failed)
   }
+}
+
+test('main desktop cloud queue drain (roost): stop-then-queue and paused queue UI/resume', async () => {
+  await runQueueDrainForFormat('roost')
+})
+
+test('main desktop cloud queue drain (loro): stop-then-queue and paused queue UI/resume', async () => {
+  await runQueueDrainForFormat('loro')
 })
 
 async function pageWaitForQueueText(page: Page, tokA: string, tokB: string): Promise<void> {
