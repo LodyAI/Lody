@@ -858,7 +858,7 @@ export interface MessageHandlerConfig {
       signal?: AbortSignal
     ) => Promise<void>;
     listModels: (
-      configId: AgentConfigId,
+      configId: AgentConfigId | undefined,
       providerId?: string,
       signal?: AbortSignal
     ) => Promise<
@@ -10733,23 +10733,13 @@ export class MessageHandler {
             this.mirrorSorbetStoreAfterWrite();
             return { type: 'sorbet/providers-delete' };
           }
-          if (request.method === 'sorbet/providers-refresh') {
-            await this.sorbetCredentials.refreshProviders(
-              configId,
-              request.params.providerId,
-              signal
-            );
-            this.mirrorSorbetStoreAfterWrite();
-            return { type: 'sorbet/providers-refresh' };
-          }
-          return SorbetProvidersResultSchema.parse({
-            type: 'sorbet/models-list',
-            models: await this.sorbetCredentials.listModels(
-              configId,
-              request.params.providerId,
-              signal
-            ),
-          });
+          await this.sorbetCredentials.refreshProviders(
+            configId,
+            request.params.providerId,
+            signal
+          );
+          this.mirrorSorbetStoreAfterWrite();
+          return { type: 'sorbet/providers-refresh' };
         } catch {
           throw new Error('Sorbet provider operation failed');
         }

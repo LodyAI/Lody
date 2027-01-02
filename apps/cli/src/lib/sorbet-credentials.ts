@@ -41,8 +41,9 @@ export async function bindMagpieSorbetProviderToken(
       providerId,
       type: 'api_key',
       interaction: {
+        ...(signal ? { signal } : {}),
         prompt: async () => MAGPIE_TOKEN,
-        onEvent: () => {},
+        notify: () => {},
       },
       signal,
     });

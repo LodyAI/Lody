@@ -1011,10 +1011,9 @@ const agentConfigImportMagpieCommand = new Command('import-magpie')
                         SorbetProvidersResultSchema.parse(
                           await localMachineRpc(
                             {
+                              ...sorbetRequest,
                               workspaceId: workspace.id,
                               machineId: machine.id,
-                              method: sorbetRequest.method,
-                              params: sorbetRequest.params,
                               timeoutMs: 30_000,
                             },
                             { timeoutMs: 30_000 }

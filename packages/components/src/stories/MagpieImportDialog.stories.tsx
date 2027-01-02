@@ -7,6 +7,7 @@ import {
 } from '@/components/settings/magpie-import-dialog';
 
 const NAMES: Record<MagpieTarget, string> = {
+  sorbet: 'Lody Agent',
   claude: 'Claude-magpie',
   codex: 'Codex-magpie',
   pi: 'Pi-magpie',
@@ -21,6 +22,7 @@ function option(id: MagpieTarget, disabledReason?: string): MagpieImportOption {
 }
 
 const allOptions: MagpieImportOption[] = [
+  option('sorbet'),
   option('claude'),
   option('codex'),
   option('pi'),

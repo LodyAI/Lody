@@ -4,6 +4,7 @@ import type {
   OwnerAgentConfigView,
 } from './agent-config-control';
 import type { AgentConfigId, MachineId } from './ids';
+import type { SorbetProvidersResult } from './local-machine-rpc';
 import {
   magpieProviderSettings,
   normalizeMagpieGateway,
@@ -40,6 +41,7 @@ export type MagpieSorbetProviderControl = (
         params: { configId: AgentConfigId; providerId: string };
       }
 ) => Promise<
+  | SorbetProvidersResult
   | { type: 'sorbet/providers-list'; providers: Array<{ id: string; baseUrl: string }> }
   | { type: 'sorbet/providers-create'; provider: { id: string } }
   | { type: 'sorbet/providers-refresh' }
