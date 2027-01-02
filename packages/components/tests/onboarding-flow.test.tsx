@@ -452,6 +452,7 @@ describe('desktop onboarding flow', () => {
       expect(store.get(desktopOnboardingPhaseAtom)).toBe('workspace');
       expect(container.textContent).toContain('Create a workspace');
     } finally {
+      vi.runOnlyPendingTimers();
       vi.useRealTimers();
     }
   });
@@ -487,6 +488,7 @@ describe('desktop onboarding flow', () => {
       expect(findButton(container, 'Next').disabled).toBe(false);
       expect(findButton(container, 'Back').disabled).toBe(false);
     } finally {
+      vi.runOnlyPendingTimers();
       vi.useRealTimers();
     }
   });
@@ -1128,46 +1130,64 @@ describe('desktop onboarding flow', () => {
     });
     const onCompleted = vi.fn().mockResolvedValue(true);
 
-    await act(async () => {
-      root?.render(
-        <TestCloudPlatformProvider>
-          <Provider store={store}>
-            <OnboardingOverlay onCompleted={onCompleted} />
-          </Provider>
-        </TestCloudPlatformProvider>
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes('prefers-reduced-motion'),
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    })) as typeof window.matchMedia;
+    try {
+      await act(async () => {
+        root?.render(
+          <TestCloudPlatformProvider>
+            <Provider store={store}>
+              <OnboardingOverlay onCompleted={onCompleted} />
+            </Provider>
+          </TestCloudPlatformProvider>
+        );
+      });
+
+      // Even with Claude Code already detected, Set up Lody Agent CTA stays visible!
+      await act(async () => {
+        findButton(container, 'Set up Lody Agent').click();
+      });
+
+      // Project selection is NOT skipped when no project was selected yet!
+      expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
+      expect(store.get(lodyAgentSpotlightSeenAtom)).toBe(true);
+      expect(store.get(desktopOnboardingPhaseAtom)).toBe('projects');
+      expect(onCompleted).not.toHaveBeenCalled();
+
+      let projectsForm: HTMLElement | null = null;
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        projectsForm = container.querySelector<HTMLElement>('[data-onboarding-form="projects"]');
+        if (projectsForm) break;
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        });
+      }
+      expect(projectsForm).not.toBeNull();
+
+      // Skipping or completing project selection then finishes onboarding and opens Settings -> Lody Agent.
+      await act(async () => {
+        findButton(projectsForm!, 'Skip for now').click();
+      });
+
+      expect(onCompleted).toHaveBeenCalledWith(
+        expect.objectContaining({
+          entryPoint: 'lody_agent_setup',
+          sourceStep: 'projects',
+          openSettings: { tab: 'lody-agent', machineId },
+        })
       );
-    });
-
-    // Even with Claude Code already detected, Set up Lody Agent CTA stays visible!
-    await act(async () => {
-      findButton(container, 'Set up Lody Agent').click();
-    });
-
-    // Project selection is NOT skipped when no project was selected yet!
-    expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
-    expect(store.get(lodyAgentSpotlightSeenAtom)).toBe(true);
-    expect(store.get(desktopOnboardingPhaseAtom)).toBe('projects');
-    expect(onCompleted).not.toHaveBeenCalled();
-
-    // Let AnimatePresence mode="wait" finish transitioning onto ProjectsScreen.
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 400));
-    });
-    const projectsForm = container.querySelector<HTMLElement>('[data-onboarding-form="projects"]');
-    expect(projectsForm).not.toBeNull();
-
-    // Skipping or completing project selection then finishes onboarding and opens Settings -> Lody Agent.
-    await act(async () => {
-      findButton(projectsForm!, 'Skip for now').click();
-    });
-
-    expect(onCompleted).toHaveBeenCalledWith(
-      expect.objectContaining({
-        entryPoint: 'lody_agent_setup',
-        sourceStep: 'projects',
-        openSettings: { tab: 'lody-agent', machineId },
-      })
-    );
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
   });
 
   it('completes the onboarding route after ProjectsScreen and opens Settings -> Lody Agent for the local machine', async () => {
@@ -1221,38 +1241,57 @@ describe('desktop onboarding flow', () => {
       ]),
     });
 
-    await act(async () => {
-      await router.load();
-      root?.render(
-        <TestCloudPlatformProvider>
-          <Provider store={store}>
-            <RouterProvider router={router} />
-          </Provider>
-        </TestCloudPlatformProvider>
-      );
-    });
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes('prefers-reduced-motion'),
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    })) as typeof window.matchMedia;
+    try {
+      await act(async () => {
+        await router.load();
+        root?.render(
+          <TestCloudPlatformProvider>
+            <Provider store={store}>
+              <RouterProvider router={router} />
+            </Provider>
+          </TestCloudPlatformProvider>
+        );
+      });
 
-    await act(async () => {
-      findButton(container, 'Set up Lody Agent').click();
-    });
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 400));
-    });
-    const projectsForm = container.querySelector<HTMLElement>('[data-onboarding-form="projects"]');
-    expect(projectsForm).not.toBeNull();
+      await act(async () => {
+        findButton(container, 'Set up Lody Agent').click();
+      });
+      let projectsForm: HTMLElement | null = null;
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        projectsForm = container.querySelector<HTMLElement>('[data-onboarding-form="projects"]');
+        if (projectsForm) break;
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        });
+      }
+      expect(projectsForm).not.toBeNull();
 
-    await act(async () => {
-      findButton(projectsForm!, 'Skip for now').click();
-      await Promise.resolve();
-    });
+      await act(async () => {
+        findButton(projectsForm!, 'Skip for now').click();
+        await Promise.resolve();
+      });
 
-    expect(router.state.location.pathname).toBe('/workspace-1/chat');
-    expect(container.textContent).toContain('Workspace chat');
-    expect(store.get(settingsDialogOpenAtom)).toBe(true);
-    expect(store.get(settingsActiveTabAtom)).toBe('lody-agent');
-    expect(store.get(settingsSelectedMachineIdAtom)).toBe(machineId);
-    expect(store.get(lodyAgentSpotlightSeenAtom)).toBe(true);
-    expect(completeOnboarding).toHaveBeenCalledOnce();
+      expect(router.state.location.pathname).toBe('/workspace-1/chat');
+      expect(container.textContent).toContain('Workspace chat');
+      expect(store.get(settingsDialogOpenAtom)).toBe(true);
+      expect(store.get(settingsActiveTabAtom)).toBe('lody-agent');
+      expect(store.get(settingsSelectedMachineIdAtom)).toBe(machineId);
+      expect(store.get(lodyAgentSpotlightSeenAtom)).toBe(true);
+      expect(completeOnboarding).toHaveBeenCalledOnce();
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
   });
 
   it('marks Lody Agent spotlight seen on onboarding completion by default', async () => {
