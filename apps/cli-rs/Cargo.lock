@@ -2559,6 +2559,7 @@ dependencies = [
  "clap",
  "fd-lock",
  "flock-rs",
+ "futures-util",
  "hex",
  "lody",
  "lody-agent",

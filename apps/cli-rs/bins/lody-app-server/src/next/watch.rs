@@ -288,22 +288,53 @@ impl Host {
                 source,
                 commands: rx,
             };
-            let outcome = tokio::select! {
-                biased;
-                () = cancel.cancelled() => return,
-                result = task.run(revision, events, start_rx) => result,
-            };
-            // A dropped source belongs to this view, not the entire connection.
-            if let Err(e) = outcome
-                && !cancel.is_cancelled()
-            {
-                lody_telemetry::tracing::warn!(reason = ?e, watch = id.0, "Desktop Next observation ended");
-                if let Ok(closed) = task.observation.terminate() {
-                    host.notify_canonical(Notice::Changed(closed));
-                }
-            }
+            let outcome =
+                futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(async {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => None,
+                        result = task.run(revision, events, start_rx) => Some(result),
+                    }
+                }))
+                .await;
+            handle_watch_outcome(id, &cancel, &mut task.observation, outcome, |obs| {
+                host.notify_canonical(obs);
+            });
         }));
         Ok((reply.result, start_tx))
+    }
+}
+
+fn handle_watch_outcome(
+    id: WatchId,
+    cancel: &CancellationToken,
+    observation: &mut Observation<Source>,
+    outcome: Result<Option<Result<(), Error>>, Box<dyn std::any::Any + Send>>,
+    notify: impl FnOnce(Notice),
+) {
+    let abnormal = match outcome {
+        Ok(None) | Ok(Some(Ok(()))) => return,
+        Ok(Some(Err(e))) => {
+            if !cancel.is_cancelled() {
+                lody_telemetry::tracing::warn!(reason = ?e, watch = id.0, "Desktop Next observation ended");
+            }
+            true
+        }
+        Err(payload) => {
+            let reason = crate::router::panic_payload_message(&*payload);
+            lody_telemetry::tracing::error!(
+                reason,
+                watch = id.0,
+                "Desktop Next observation panicked"
+            );
+            true
+        }
+    };
+    if abnormal
+        && !cancel.is_cancelled()
+        && let Ok(closed) = observation.terminate()
+    {
+        notify(Notice::Changed(closed));
     }
 }
 
@@ -975,5 +1006,52 @@ mod tests {
             Ok(())
         );
         assert_eq!(watches.len(), 64);
+    }
+
+    #[tokio::test]
+    async fn watch_task_panic_emits_closed_notice_for_client_reconnect() {
+        struct AllowAllAuth;
+        impl Authority for AllowAllAuth {
+            fn check(&self, q: &Query) -> Access {
+                match q {
+                    Query::Badge { workspace_id } if workspace_id.0 == "ws-1" => {
+                        Access::Allowed(ScopeId(7))
+                    }
+                    _ => Access::Denied,
+                }
+            }
+        }
+        let auth = AllowAllAuth;
+        let source = crate::next::source::badge_source_for_test(1, 0, 0);
+        let watch = Watch {
+            query: Query::Badge {
+                workspace_id: WorkspaceId("ws-1".to_owned()),
+            },
+            window: Window::tail(1, MESSAGE_BYTES),
+            push: Some(Push {
+                frames: 1,
+                bytes: MESSAGE_BYTES,
+                replace: true,
+            }),
+            replace: None,
+        };
+        let (mut obs, _) =
+            lody_app_service::open(&auth, &source, CAPS, WatchId(42), watch).expect("open badge");
+        let cancel = CancellationToken::new();
+        let mut notices = Vec::new();
+        let outcome = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(async {
+            panic!("injected watch loop panic");
+        }))
+        .await;
+        handle_watch_outcome(WatchId(42), &cancel, &mut obs, outcome, |n| notices.push(n));
+        assert_eq!(notices.len(), 1);
+        assert!(matches!(
+            &notices[0],
+            Notice::Changed(Changed {
+                watch_id: WatchId(42),
+                change: Change::Closed,
+                ..
+            })
+        ));
     }
 }

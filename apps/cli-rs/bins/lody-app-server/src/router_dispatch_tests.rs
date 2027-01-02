@@ -809,3 +809,104 @@ fn canonical_ui_control_lane_and_arrival_registry_prevent_overtake() {
         "reset_arrivals must clear closed tombstones before a newly attached scope reuses watch IDs"
     );
 }
+
+#[tokio::test]
+async fn request_task_panic_returns_internal_for_reads_and_unconfirmed_for_writes() {
+    use crate::queue::{OutboundQueueConfig, QueuedOutboundAction};
+    use crate::router::{ConnectionSession, ServerPhase};
+    use crate::router_dispatch::PendingRequestWork;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let clock: Arc<dyn lody_ports::ClockPort> =
+        Arc::new(lody_ports::VirtualClock::new(1_760_000_000_000));
+    let ids: Arc<dyn lody_ports::IdGeneratorPort> =
+        Arc::new(lody_ports::SequentialIdGenerator::new(1));
+    let client_port: Arc<dyn lody_client::LodyClientPort> =
+        Arc::new(crate::ports::StubLodyClientPort::new(Arc::clone(&clock)));
+    let ports = Arc::new(crate::ports::AppServerPorts {
+        host_control: Arc::new(crate::ports::DefaultHostControlPort::new(
+            dir.path().to_path_buf(),
+            Arc::clone(&client_port),
+        )),
+        agent_port: Arc::new(crate::ports::StubAgentRunnerPort::new(
+            dir.path().to_path_buf(),
+        )),
+        client_port,
+        clock,
+        ids,
+    });
+    let server = crate::build_server_state_with_data_dir_and_ports(
+        dir.path().to_path_buf(),
+        "test-secret".to_owned(),
+        None,
+        ports,
+        Duration::from_secs(5),
+    )
+    .expect("server state");
+    assert_eq!(server.shutdown.phase(), ServerPhase::Serving);
+
+    let outbound = Arc::new(OutboundQueue::new(OutboundQueueConfig::default()));
+    let session = ConnectionSession::new(
+        Arc::clone(&server),
+        "conn-panic-test".to_owned(),
+        false,
+        Arc::clone(&outbound),
+    );
+    let ctx = Arc::new(make_ui_session(&server, "conn-panic-test"));
+
+    // Read-only method panic -> INTERNAL_ERROR, code="internal", retryable=false, arrival slot cleared.
+    #[cfg(feature = "desktop-next")]
+    let read_tok = ctx.subscriptions.register_read(7);
+    let read_work = PendingRequestWork::TestPanic {
+        ctx: Arc::clone(&ctx),
+        lane: DispatchLane::Business,
+        id: RequestId::Number(7),
+        req_id_str: "7".to_owned(),
+        method: METHOD_VIEW_READ.to_owned(),
+        workspace_id: Some("ws-1".to_owned()),
+        req_start_ms: 0,
+        #[cfg(feature = "desktop-next")]
+        next_cancel: Some(read_tok),
+        message: "injected read panic",
+    };
+    session.spawn_bounded_work_for_test(read_work);
+    let Some((QueuedOutboundAction::Wire(read_frame), _, _)) =
+        tokio::time::timeout(Duration::from_secs(2), ctx.outbound.next_action())
+            .await
+            .expect("read panic reply must arrive immediately")
+    else {
+        panic!("expected wire frame for read panic");
+    };
+    let read_json: Value = serde_json::from_slice(&read_frame.payload).expect("valid json");
+    assert_eq!(read_json["error"]["code"], error_codes::INTERNAL_ERROR);
+    assert_eq!(read_json["error"]["data"]["code"], "internal");
+    assert_eq!(read_json["error"]["data"]["retryable"], false);
+    #[cfg(feature = "desktop-next")]
+    assert!(!ctx.subscriptions.mark_read_cancelled(7));
+
+    // Write method panic -> UNAVAILABLE, code="unconfirmed", retryable=false.
+    let write_work = PendingRequestWork::TestPanic {
+        ctx: Arc::clone(&ctx),
+        lane: DispatchLane::Business,
+        id: RequestId::Number(8),
+        req_id_str: "8".to_owned(),
+        method: lody_app_protocol::METHOD_INPUT_SUBMIT.to_owned(),
+        workspace_id: Some("ws-1".to_owned()),
+        req_start_ms: 0,
+        #[cfg(feature = "desktop-next")]
+        next_cancel: None,
+        message: "injected write panic",
+    };
+    session.spawn_bounded_work_for_test(write_work);
+    let Some((QueuedOutboundAction::Wire(write_frame), _, _)) =
+        tokio::time::timeout(Duration::from_secs(2), ctx.outbound.next_action())
+            .await
+            .expect("write panic reply must arrive immediately")
+    else {
+        panic!("expected wire frame for write panic");
+    };
+    let write_json: Value = serde_json::from_slice(&write_frame.payload).expect("valid json");
+    assert_eq!(write_json["error"]["code"], error_codes::UNAVAILABLE);
+    assert_eq!(write_json["error"]["data"]["code"], "unconfirmed");
+    assert_eq!(write_json["error"]["data"]["retryable"], false);
+}

@@ -376,7 +376,24 @@ impl LoroSessionRunner {
         }
         let runner = self.clone();
         let ws = ws.clone();
+        struct PendingHandoffGuard {
+            pending: std::sync::Arc<
+                parking_lot::Mutex<std::collections::BTreeSet<(String, String, String)>>,
+            >,
+            key: (String, String, String),
+        }
+        impl Drop for PendingHandoffGuard {
+            fn drop(&mut self) {
+                self.pending.lock().remove(&self.key);
+            }
+        }
+        let guard_key = key.clone();
+        let _pending_ref = std::sync::Arc::clone(&self.pending_handoffs);
         self.spawn_tracked_task(&tokio::runtime::Handle::current(), async move {
+            let _handoff_guard = PendingHandoffGuard {
+                pending: _pending_ref,
+                key: guard_key,
+            };
             let (_, sid, user) = &key;
             let lock = runner.steer_lock_for(&ws, sid);
             loop {

@@ -27,6 +27,7 @@ base64.workspace = true
 chrono = { workspace = true, optional = true }
 clap.workspace = true
 fd-lock.workspace = true
+futures-util.workspace = true
 hex.workspace = true
 lody = { path = "../lody", optional = true }
 lody-agent.workspace = true

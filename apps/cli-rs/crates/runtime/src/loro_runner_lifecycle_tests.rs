@@ -1727,3 +1727,42 @@ async fn targeted_terminate_concurrent_race_stops_once_and_preserves_rescan() {
     );
     runner.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drain_session_loop_panic_releases_busy_state_and_allows_next_drain() {
+    use std::sync::atomic::Ordering;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("create data_dir");
+    let mid_a = MachineId("m_panic".to_string());
+    let sid = "s_drain_panic";
+    let (_hub, runner, _acp_state, _prompt_rx, _term_rx, _push_sink, _meta_rx, ws) =
+        setup_handoff_runner(&data_dir, &mid_a, sid);
+
+    let slot = runner.slot_for(&ws, sid);
+    runner.inject_drain_panic.store(true, Ordering::SeqCst);
+    runner.schedule_session_drain(ws.clone(), sid.to_string());
+
+    // Wait for the panicked drain task to release drain_active via catch_unwind + Drop guard.
+    let mut drain_rx = slot.lock().drain_active_tx.subscribe();
+    tokio::time::timeout(Duration::from_secs(2), drain_rx.wait_for(|&active| !active))
+        .await
+        .expect("drain_active must clear after panic")
+        .expect("drain_active watch");
+
+    assert!(!slot.lock().drain_active);
+    assert!(slot.lock().in_flight_turn_id.is_none());
+    assert!(!slot.lock().state.is_busy());
+    assert!(!runner.is_workspace_busy(&ws));
+
+    // A subsequent schedule_session_drain must still run cleanly (not stuck behind stale busy flags).
+    runner.schedule_session_drain(ws.clone(), sid.to_string());
+    tokio::time::timeout(Duration::from_secs(2), drain_rx.wait_for(|&active| !active))
+        .await
+        .expect("follow-up drain must complete")
+        .expect("follow-up drain watch");
+    assert!(!runner.is_workspace_busy(&ws));
+
+    runner.shutdown().await;
+}

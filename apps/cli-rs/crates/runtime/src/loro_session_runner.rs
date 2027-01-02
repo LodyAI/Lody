@@ -180,6 +180,8 @@ pub(crate) struct LoroSessionRunner {
     pub(crate) git_cred_brokers: Arc<crate::git_credential_broker::WorkspaceBrokerRegistry>,
     pub(crate) worktree_archive: Arc<crate::worktree_archive::WorktreeArchiveState>,
     pub(crate) shutdown_token: CancellationToken,
+    #[cfg(test)]
+    pub(crate) inject_drain_panic: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl LoroSessionRunner {
@@ -291,6 +293,8 @@ impl LoroSessionRunner {
             ),
             worktree_archive: Arc::new(crate::worktree_archive::WorktreeArchiveState::default()),
             shutdown_token,
+            #[cfg(test)]
+            inject_drain_panic: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -660,9 +664,55 @@ impl LoroSessionRunner {
         let runner = self.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             self.spawn_tracked_task(&handle, async move {
-                runner
-                    .drain_session_loop(workspace_id, session_id, slot)
-                    .await;
+                let slot_on_panic = Arc::clone(&slot);
+                let ws_log = workspace_id.0.clone();
+                let sid_log = session_id.clone();
+                if let Err(payload) =
+                    futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
+                        runner.drain_session_loop(workspace_id, session_id, slot),
+                    ))
+                    .await
+                {
+                    let reason = payload
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("non-string panic payload");
+                    lody_telemetry::tracing::error!(
+                        workspace_id = %ws_log,
+                        session_id = %sid_log,
+                        reason,
+                        "session drain loop panicked; releasing busy state"
+                    );
+                    let warm = {
+                        let mut guard = slot_on_panic.lock();
+                        if guard.state.is_busy() {
+                            let _actions = runner.step_locked(
+                                &mut guard,
+                                &sid_log,
+                                KernelEvent::ShutdownRequested,
+                                "drain_loop_panic",
+                            );
+                        }
+                        guard.set_drain_active(false);
+                        guard.in_flight_turn_id = None;
+                        guard.in_flight_turn_settled = false;
+                        guard.in_flight_human_requester = None;
+                        guard.input_owner = None;
+                        guard.turn_cancel.cancel();
+                        guard.resolve_cancel_waiters();
+                        guard.sync_work_hold(&sid_log);
+                        guard.warm.take()
+                    };
+                    if let Some(w) = warm {
+                        w.active_generation.store(0, Ordering::SeqCst);
+                        let port = Arc::clone(&w.port);
+                        drop(tokio::task::spawn_blocking(move || {
+                            port.terminate()
+                                .log_debug_if_err("loro_runner.drain_panic_terminate");
+                        }));
+                    }
+                }
             });
         }
     }
@@ -743,6 +793,10 @@ impl LoroSessionRunner {
             slot: Arc::clone(&slot),
             armed: true,
         };
+        #[cfg(test)]
+        if self.inject_drain_panic.swap(false, Ordering::SeqCst) {
+            panic!("injected drain session loop panic");
+        }
         let mut skip_auto_promote = false;
         'drain: loop {
             {

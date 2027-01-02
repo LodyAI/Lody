@@ -435,6 +435,92 @@ pub(crate) enum PendingRequestWork {
         ctx: Arc<ReadySessionContext>,
         msg: ReassembledWireMessage,
     },
+    #[cfg(test)]
+    TestPanic {
+        ctx: Arc<ReadySessionContext>,
+        lane: DispatchLane,
+        id: RequestId,
+        req_id_str: String,
+        method: String,
+        workspace_id: Option<String>,
+        req_start_ms: i64,
+        #[cfg(feature = "desktop-next")]
+        next_cancel: Option<CancellationToken>,
+        message: &'static str,
+    },
+}
+
+pub(crate) struct RequestPanicFallback {
+    ctx: Arc<ReadySessionContext>,
+    id: RequestId,
+    req_id_str: String,
+    method: String,
+    workspace_id: Option<String>,
+    req_start_ms: i64,
+    is_write: bool,
+    #[cfg(feature = "desktop-next")]
+    arrival_id: Option<u32>,
+}
+
+impl RequestPanicFallback {
+    pub(crate) fn send(self, reason: &str) {
+        #[cfg(feature = "desktop-next")]
+        if let Some(num) = self.arrival_id {
+            if self.method == METHOD_VIEW_READ {
+                self.ctx.subscriptions.finish_read(num);
+            } else if self.method == METHOD_VIEW_WATCH {
+                self.ctx.subscriptions.finish_open(num);
+            }
+        }
+        let (rpc_code, wire_code, message) = if self.is_write {
+            (
+                error_codes::UNAVAILABLE,
+                "unconfirmed",
+                "request panicked before confirmation",
+            )
+        } else {
+            (error_codes::INTERNAL_ERROR, "internal", "internal error")
+        };
+        lody_telemetry::tracing::error!(
+            conn_id = %self.ctx.connection_id,
+            req_id = %self.req_id_str,
+            method = %self.method,
+            workspace_id = ?self.workspace_id,
+            is_write = self.is_write,
+            reason,
+            "request task panicked; returning fallback error"
+        );
+        self.ctx.record_rpc_error(
+            Some(self.ctx.role),
+            &self.req_id_str,
+            &self.method,
+            self.workspace_id.as_deref(),
+            self.req_start_ms,
+            rpc_code,
+            reason,
+        );
+        self.ctx.server.diagnostics.record_event(
+            self.ctx.server.ports.clock.now_epoch_ms().as_i64(),
+            "dispatch",
+            "request_task_panicked",
+            self.workspace_id.as_deref(),
+            Some(&self.ctx.connection_id),
+            Some(ErrorClass::Invariant),
+            Some(rpc_code),
+            reason,
+        );
+        self.ctx
+            .outbound
+            .enqueue_emergency_p0_json_response(&JsonRpcResponse::err(
+                self.id,
+                rpc_code,
+                message,
+                Some(json!({
+                    "code": wire_code,
+                    "retryable": false,
+                })),
+            ));
+    }
 }
 
 impl PendingRequestWork {
@@ -442,12 +528,96 @@ impl PendingRequestWork {
         match self {
             Self::Rpc { lane, .. } => *lane,
             Self::Binary { .. } => DispatchLane::Business,
+            #[cfg(test)]
+            Self::TestPanic { lane, .. } => *lane,
         }
     }
 
     pub(crate) fn context(&self) -> &Arc<ReadySessionContext> {
         match self {
             Self::Rpc { ctx, .. } | Self::Binary { ctx, .. } => ctx,
+            #[cfg(test)]
+            Self::TestPanic { ctx, .. } => ctx,
+        }
+    }
+
+    pub(crate) fn panic_fallback(&self) -> Option<RequestPanicFallback> {
+        match self {
+            Self::Rpc {
+                ctx,
+                id,
+                req_id_str,
+                method,
+                workspace_id,
+                req_start_ms,
+                #[cfg(feature = "desktop-next")]
+                next_cancel,
+                ..
+            } => {
+                #[cfg(feature = "desktop-next")]
+                let arrival_id = match (next_cancel, id) {
+                    (Some(_), RequestId::Number(n)) => u32::try_from(*n).ok(),
+                    _ => None,
+                };
+                Some(RequestPanicFallback {
+                    ctx: Arc::clone(ctx),
+                    id: id.clone(),
+                    req_id_str: req_id_str.clone(),
+                    method: method.clone(),
+                    workspace_id: workspace_id.clone(),
+                    req_start_ms: *req_start_ms,
+                    is_write: !crate::router::is_read_only_method(method),
+                    #[cfg(feature = "desktop-next")]
+                    arrival_id,
+                })
+            }
+            Self::Binary { ctx, msg } => {
+                let header = msg.header.as_ref()?;
+                let correlation_id = header.correlation_id.as_ref()?;
+                if correlation_id.is_empty() {
+                    return None;
+                }
+                Some(RequestPanicFallback {
+                    ctx: Arc::clone(ctx),
+                    id: RequestId::String(correlation_id.clone()),
+                    req_id_str: correlation_id.clone(),
+                    method: format!("binary:{:?}", msg.kind),
+                    workspace_id: header.workspace_id.clone(),
+                    req_start_ms: ctx.server.ports.clock.now_epoch_ms().as_i64(),
+                    is_write: true,
+                    #[cfg(feature = "desktop-next")]
+                    arrival_id: None,
+                })
+            }
+            #[cfg(test)]
+            Self::TestPanic {
+                ctx,
+                id,
+                req_id_str,
+                method,
+                workspace_id,
+                req_start_ms,
+                #[cfg(feature = "desktop-next")]
+                next_cancel,
+                ..
+            } => {
+                #[cfg(feature = "desktop-next")]
+                let arrival_id = match (next_cancel, id) {
+                    (Some(_), RequestId::Number(n)) => u32::try_from(*n).ok(),
+                    _ => None,
+                };
+                Some(RequestPanicFallback {
+                    ctx: Arc::clone(ctx),
+                    id: id.clone(),
+                    req_id_str: req_id_str.clone(),
+                    method: method.clone(),
+                    workspace_id: workspace_id.clone(),
+                    req_start_ms: *req_start_ms,
+                    is_write: !crate::router::is_read_only_method(method),
+                    #[cfg(feature = "desktop-next")]
+                    arrival_id,
+                })
+            }
         }
     }
 
@@ -539,6 +709,8 @@ impl PendingRequestWork {
                         ));
                 }
             }
+            #[cfg(test)]
+            Self::TestPanic { .. } => {}
         }
     }
 
@@ -609,6 +781,10 @@ impl PendingRequestWork {
             }
             Self::Binary { ctx, msg } => {
                 ctx.handle_hybrid_binary(msg).await;
+            }
+            #[cfg(test)]
+            Self::TestPanic { message, .. } => {
+                panic!("{message}");
             }
         }
     }

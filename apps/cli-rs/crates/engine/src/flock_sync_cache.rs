@@ -631,6 +631,22 @@ async fn run_watcher_connection(
     inner: Arc<CacheInner>,
     mut cmd_rx: mpsc::UnboundedReceiver<WatcherCmd>,
 ) {
+    struct WatcherResetGuard {
+        inner: Arc<CacheInner>,
+    }
+    impl Drop for WatcherResetGuard {
+        fn drop(&mut self) {
+            let mut rooms = self.inner.rooms.lock();
+            for entry in rooms.values_mut() {
+                entry.sub_id = None;
+                entry.sub_starting = false;
+            }
+            self.inner.notify.notify_all();
+        }
+    }
+    let _reset_guard = WatcherResetGuard {
+        inner: Arc::clone(&inner),
+    };
     let (client_stream, server_stream) = tokio::io::duplex(IN_PROCESS_DUPLEX_BUF_BYTES);
     let server_task = tokio::spawn(async move {
         lody_telemetry::ResultObserveExt::log_debug_if_err(
@@ -791,21 +807,17 @@ async fn run_watcher_connection(
         }
     }
 
-    // Connection closed: clear subscription flags so callers fall back cleanly and can re-attach.
-    {
-        let mut rooms = inner.rooms.lock();
-        for entry in rooms.values_mut() {
-            entry.sub_id = None;
-            entry.sub_starting = false;
-        }
-        inner.notify.notify_all();
-    }
+    // Connection closed or panicked: clear subscription flags so callers fall back cleanly and can re-attach.
+    drop(_reset_guard);
 
     drop(read);
     drop(write);
     // Let serve_stream handle EOF and release its reader, writer and subscriptions.
-    lody_telemetry::ResultObserveExt::log_debug_if_err(
-        server_task.await,
-        "engine.flock_sync_watcher_join",
-    );
+    if let Err(err) = server_task.await {
+        if err.is_panic() {
+            lody_telemetry::tracing::error!(error = %err, "flock sync watcher server task panicked");
+        } else {
+            lody_telemetry::tracing::debug!(error = %err, "flock sync watcher server task ended");
+        }
+    }
 }
