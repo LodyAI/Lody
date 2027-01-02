@@ -11267,7 +11267,6 @@
   "bot.triggers.preflight.invalid": "請先完善前置檢查腳本再儲存。",
   "bot.triggers.schedule.sweepPresetTitle": "Sweep / Heartbeat",
   "bot.triggers.schedule.sweepPresetChip": "Sweep / Heartbeat（每 4 小時）",
-  "inbox.bot.attachmentsCount": "附件 ({{count}})",
   "inbox.bot.openExternal": "開啟連結",
   "inbox.bot.webPreview": "Web 預覽",
   "inbox.bot.iosSimulator": "iOS 模擬器",

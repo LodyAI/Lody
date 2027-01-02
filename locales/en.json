@@ -11267,7 +11267,6 @@
   "bot.triggers.preflight.invalid": "Fix the preflight check before saving.",
   "bot.triggers.schedule.sweepPresetTitle": "Sweep / Heartbeat",
   "bot.triggers.schedule.sweepPresetChip": "Sweep / Heartbeat (4h)",
-  "inbox.bot.attachmentsCount": "Attachments ({{count}})",
   "inbox.bot.openExternal": "Open link",
   "inbox.bot.webPreview": "Web Preview",
   "inbox.bot.iosSimulator": "iOS Simulator",

@@ -544,28 +544,6 @@ const styles = stylex.create({
     fontWeight: 500,
     cursor: 'pointer',
   },
-  dl: {
-    margin: 0,
-    display: 'grid',
-    gridTemplateColumns: '84px minmax(0, 1fr)',
-    rowGap: 6,
-    columnGap: 12,
-    alignItems: 'center',
-    fontSize: text.captionSize,
-    lineHeight: text.captionLeading,
-  },
-  dlRow: {
-    display: 'contents',
-  },
-  dt: {
-    color: colors.secondaryLabel,
-  },
-  dd: {
-    margin: 0,
-    minWidth: 0,
-    color: colors.label,
-    overflowWrap: 'anywhere',
-  },
   subjectCard: {
     display: 'flex',
     flexDirection: 'column',
@@ -1896,6 +1874,13 @@ export function BotNeedsYouDeck({
                     </h2>
                     <div {...stylex.props(styles.metaLine)}>
                       <KindMeta kind={item.kind} />
+                      {item.tickets?.length
+                        ? item.tickets.map((ticket) => (
+                            <span key={ticket} {...stylex.props(styles.effortBadge)}>
+                              {ticket}
+                            </span>
+                          ))
+                        : null}
                       <span>
                         {formatRelative(
                           item.engagedAt || item.updatedAt || item.createdAt,
@@ -1928,30 +1913,10 @@ export function BotNeedsYouDeck({
                       attachments={item.attachments}
                       sessionId={item.sourceSessionId as SessionId}
                       showPreviews
-                      collapsible
                       resolvedMediaUrls={resolvedAttachmentUrls}
                       onOpenAttachment={onOpenAttachment}
                       resolvableRefs={resolvableAttachmentRefs}
                     />
-                  ) : null}
-
-                  {item.tickets?.length || item.connections?.length ? (
-                    <dl {...stylex.props(styles.dl)}>
-                      {item.tickets?.length ? (
-                        <div {...stylex.props(styles.dlRow)}>
-                          <dt {...stylex.props(styles.dt)}>{t('inbox.bot.tickets', 'Tickets')}</dt>
-                          <dd {...stylex.props(styles.dd)}>{item.tickets.join(', ')}</dd>
-                        </div>
-                      ) : null}
-                      {item.connections?.length ? (
-                        <div {...stylex.props(styles.dlRow)}>
-                          <dt {...stylex.props(styles.dt)}>
-                            {t('inbox.bot.connections', 'Connections')}
-                          </dt>
-                          <dd {...stylex.props(styles.dd)}>{item.connections.join(', ')}</dd>
-                        </div>
-                      ) : null}
-                    </dl>
                   ) : null}
 
                   {prUrl ? (

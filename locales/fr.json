@@ -11270,7 +11270,6 @@
   "bot.triggers.preflight.invalid": "Corrigez la vérification préalable avant d’enregistrer.",
   "bot.triggers.schedule.sweepPresetTitle": "Sweep / Heartbeat",
   "bot.triggers.schedule.sweepPresetChip": "Sweep / Heartbeat (4h)",
-  "inbox.bot.attachmentsCount": "Pièces jointes ({{count}})",
   "inbox.bot.openExternal": "Ouvrir le lien",
   "inbox.bot.webPreview": "Aperçu web",
   "inbox.bot.iosSimulator": "Simulateur iOS",

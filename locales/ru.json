@@ -11438,7 +11438,6 @@
   "bot.triggers.preflight.invalid": "Исправьте предварительную проверку перед сохранением.",
   "bot.triggers.schedule.sweepPresetTitle": "Sweep / Heartbeat",
   "bot.triggers.schedule.sweepPresetChip": "Sweep / Heartbeat (4ч)",
-  "inbox.bot.attachmentsCount": "Вложения ({{count}})",
   "inbox.bot.openExternal": "Открыть ссылку",
   "inbox.bot.webPreview": "Веб-превью",
   "inbox.bot.iosSimulator": "Симулятор iOS",

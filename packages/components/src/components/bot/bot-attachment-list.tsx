@@ -3,16 +3,7 @@ import type { BotInboxAttachment, SessionId } from '@lody/shared';
 import { Dialog } from '@lody/ui/dialog';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
-import {
-  ChevronDown,
-  ExternalLink,
-  Film,
-  FileText,
-  Image as ImageIcon,
-  Link2,
-  Paperclip,
-  Play,
-} from 'lucide-react';
+import { ExternalLink, Film, FileText, Image as ImageIcon, Link2, Play } from 'lucide-react';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { openExternalUrl } from '@/lib/native-browser';
@@ -27,57 +18,22 @@ const styles = stylex.create({
     gap: space[2],
     minWidth: 0,
   },
-  trayToggle: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    alignSelf: 'flex-start',
-    gap: space[1.5],
-    minHeight: 26,
-    paddingBlock: 2,
-    paddingInline: space[2],
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    borderRadius: radius.medium,
-    cornerShape: corner.shape,
-    backgroundColor: {
-      default: colors.secondaryBackground,
-      ':hover': colors.hoverFill,
-    },
-    color: colors.secondaryLabel,
-    fontSize: text.captionSize,
-    lineHeight: text.captionLeading,
-    fontWeight: 500,
-    cursor: 'pointer',
-    fontFamily: 'inherit',
-  },
-  trayChevron: {
-    flexShrink: 0,
-    transitionProperty: 'transform',
-    transitionDuration: '140ms',
-    transform: 'rotate(-90deg)',
-  },
-  trayChevronOpen: {
-    transform: 'rotate(0deg)',
-  },
-  list: {
+  /** DevinBot `Z2`/`KM` horizontal media strip (no collapse button). */
+  mediaStrip: {
     display: 'flex',
-    flexWrap: 'wrap',
-    gap: space[1.5],
-    alignItems: 'center',
-    minWidth: 0,
-  },
-  previewGrid: {
-    display: 'grid',
-    gridTemplateColumns: 'repeat(auto-fill, minmax(136px, 1fr))',
+    flexDirection: 'row',
     gap: space[2],
+    overflowX: 'auto',
+    paddingBottom: 2,
     width: '100%',
     minWidth: 0,
   },
-  previewCard: {
-    position: 'relative',
+  /** DevinBot `jY` compact 220px card: header (`icon + label`) above 4:3 frame. */
+  mediaCard: {
     display: 'flex',
     flexDirection: 'column',
+    flexShrink: 0,
+    width: 212,
     overflow: 'hidden',
     padding: 0,
     borderWidth: 1,
@@ -93,18 +49,34 @@ const styles = stylex.create({
     textAlign: 'start',
     fontFamily: 'inherit',
   },
-  previewMediaBox: {
+  mediaCardHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 6,
+    paddingBlock: 6,
+    paddingInline: 8,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontWeight: 500,
+    color: colors.label,
+    minWidth: 0,
+  },
+  mediaFrame: {
     position: 'relative',
     width: '100%',
     aspectRatio: '4 / 3',
     overflow: 'hidden',
+    borderTopWidth: 1,
+    borderTopStyle: 'solid',
+    borderTopColor: colors.separator,
     backgroundColor: colors.wellBackground,
   },
-  previewMedia: {
+  mediaAsset: {
     display: 'block',
     width: '100%',
     height: '100%',
     objectFit: 'cover',
+    objectPosition: 'top',
   },
   playOverlay: {
     position: 'absolute',
@@ -112,28 +84,68 @@ const styles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: 'rgba(0, 0, 0, 0.24)',
     pointerEvents: 'none',
   },
   playBadge: {
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
-    width: 32,
-    height: 32,
+    width: 36,
+    height: 36,
     borderRadius: '9999px',
-    backgroundColor: 'rgba(0, 0, 0, 0.68)',
+    backgroundColor: 'rgba(20, 20, 22, 0.72)',
+    backdropFilter: 'blur(8px)',
     color: '#ffffff',
   },
-  previewCaption: {
+  /** DevinBot `cY`/`fY` 2-column compact file/link grid. */
+  fileGrid: {
+    display: 'grid',
+    gridTemplateColumns: 'repeat(auto-fill, minmax(190px, 1fr))',
+    gap: space[1.5],
+    width: '100%',
+    minWidth: 0,
+  },
+  fileCard: {
     display: 'flex',
     alignItems: 'center',
-    gap: 5,
-    paddingBlock: 5,
-    paddingInline: 7,
+    gap: space[2],
+    minWidth: 0,
+    padding: 6,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    borderRadius: radius.medium,
+    cornerShape: corner.shape,
+    backgroundColor: colors.secondaryBackground,
+    color: colors.label,
     fontSize: text.captionSize,
     lineHeight: text.captionLeading,
+    textAlign: 'start',
+    fontFamily: 'inherit',
+  },
+  fileCardIconBox: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: 32,
+    height: 32,
+    flexShrink: 0,
+    borderRadius: radius.small,
+    backgroundColor: colors.wellBackground,
     color: colors.secondaryLabel,
+    overflow: 'hidden',
+  },
+  fileCardThumb: {
+    width: '100%',
+    height: '100%',
+    objectFit: 'cover',
+  },
+  /** Compact inline chip list used inside chat action cards / questions. */
+  list: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    gap: space[1.5],
+    alignItems: 'center',
     minWidth: 0,
   },
   item: {
@@ -141,7 +153,7 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: space[1.5],
     maxWidth: '100%',
-    minHeight: 28,
+    minHeight: 26,
     paddingBlock: 2,
     paddingInline: space[2],
     borderWidth: 1,
@@ -155,14 +167,6 @@ const styles = stylex.create({
     lineHeight: text.captionLeading,
     textAlign: 'start',
     fontFamily: 'inherit',
-  },
-  chipThumb: {
-    width: 20,
-    height: 20,
-    borderRadius: 4,
-    objectFit: 'cover',
-    flexShrink: 0,
-    backgroundColor: colors.wellBackground,
   },
   clickable: {
     cursor: 'pointer',
@@ -260,20 +264,26 @@ const resolveMediaUrl = (
   return resolvedMediaUrls?.get(attachment.ref) ?? null;
 };
 
-function AttachmentIcon({ attachment }: { attachment: BotInboxAttachment }) {
+function AttachmentIcon({
+  attachment,
+  size = 14,
+}: {
+  attachment: BotInboxAttachment;
+  size?: number;
+}) {
   if (isRecordingAttachment(attachment)) {
-    return <Film size={13} aria-hidden="true" {...stylex.props(styles.icon)} />;
+    return <Film size={size} aria-hidden="true" {...stylex.props(styles.icon)} />;
   }
   if (isImageAttachment(attachment)) {
-    return <ImageIcon size={13} aria-hidden="true" {...stylex.props(styles.icon)} />;
+    return <ImageIcon size={size} aria-hidden="true" {...stylex.props(styles.icon)} />;
   }
   if (isSafeHttpUrl(attachment.ref)) {
-    return <Link2 size={13} aria-hidden="true" {...stylex.props(styles.icon)} />;
+    return <Link2 size={size} aria-hidden="true" {...stylex.props(styles.icon)} />;
   }
-  return <FileText size={13} aria-hidden="true" {...stylex.props(styles.icon)} />;
+  return <FileText size={size} aria-hidden="true" {...stylex.props(styles.icon)} />;
 }
 
-function MediaPreviewTile({
+function MediaPreviewCard({
   attachment,
   mediaUrl,
   mediaKind,
@@ -294,9 +304,17 @@ function MediaPreviewTile({
       data-bot-attachment-media={mediaKind}
       title={attachment.label}
       onClick={onOpen}
-      {...stylex.props(styles.previewCard)}
+      {...stylex.props(styles.mediaCard)}
     >
-      <div {...stylex.props(styles.previewMediaBox)}>
+      <span {...stylex.props(styles.mediaCardHeader)}>
+        {mediaKind === 'recording' ? (
+          <Film size={14} aria-hidden="true" {...stylex.props(styles.icon)} />
+        ) : (
+          <ImageIcon size={14} aria-hidden="true" {...stylex.props(styles.icon)} />
+        )}
+        <span {...stylex.props(styles.label)}>{attachment.label}</span>
+      </span>
+      <div {...stylex.props(styles.mediaFrame)}>
         {mediaKind === 'recording' ? (
           <>
             <video
@@ -305,11 +323,11 @@ function MediaPreviewTile({
               preload="metadata"
               playsInline
               onError={onError}
-              {...stylex.props(styles.previewMedia)}
+              {...stylex.props(styles.mediaAsset)}
             />
             <span {...stylex.props(styles.playOverlay)} aria-hidden="true">
               <span {...stylex.props(styles.playBadge)}>
-                <Play size={14} fill="currentColor" />
+                <Play size={16} fill="currentColor" />
               </span>
             </span>
           </>
@@ -320,18 +338,10 @@ function MediaPreviewTile({
             loading="lazy"
             referrerPolicy="no-referrer"
             onError={onError}
-            {...stylex.props(styles.previewMedia)}
+            {...stylex.props(styles.mediaAsset)}
           />
         )}
       </div>
-      <span {...stylex.props(styles.previewCaption)}>
-        {mediaKind === 'recording' ? (
-          <Film size={11} aria-hidden="true" {...stylex.props(styles.icon)} />
-        ) : (
-          <ImageIcon size={11} aria-hidden="true" {...stylex.props(styles.icon)} />
-        )}
-        <span {...stylex.props(styles.label)}>{attachment.label}</span>
-      </span>
     </button>
   );
 }
@@ -343,11 +353,11 @@ type LightboxState = {
 };
 
 /**
- * Shared renderer for Bot card, question, and Needs-you Inbox attachments.
- * - Resolves both safe http(s) URLs and session `image:`/`file:` refs (via `resolvedMediaUrls`).
- * - When `showPreviews` is enabled, renders visual images and 4:3 recording tiles with a
- *   built-in Lightbox / `<video>` modal, falling back cleanly to chips on load error.
- * - When `collapsible` is enabled (Needs-you Deck), wraps items in a compact `[📎 N]` tray.
+ * Shared renderer for Bot card, question, and Needs-you Deck attachments.
+ * - In `showPreviews` mode (Needs-you Deck), renders visual images/recordings in a
+ *   horizontal 4:3 media strip (click to open built-in Lightbox / `<video>` modal) and
+ *   non-visual files/links in a compact 2-column card grid — matching DevinBot's NeedsYouCard.
+ * - In compact mode (chat action cards / inline questions), renders safe inline chips.
  */
 export function BotAttachmentList({
   attachments,
@@ -357,8 +367,6 @@ export function BotAttachmentList({
   resolvableRefs,
   resolvedMediaUrls,
   showPreviews = false,
-  collapsible = false,
-  defaultOpen,
   xstyle,
 }: {
   attachments: readonly BotInboxAttachment[];
@@ -368,13 +376,13 @@ export function BotAttachmentList({
   resolvableRefs?: ReadonlySet<string>;
   resolvedMediaUrls?: ReadonlyMap<string, string>;
   showPreviews?: boolean;
-  collapsible?: boolean;
-  defaultOpen?: boolean;
   xstyle?: stylex.StyleXStyles;
 }) {
   const { t } = useTranslation();
   const [failedRefs, setFailedRefs] = useState<ReadonlySet<string>>(() => new Set());
   const [lightbox, setLightbox] = useState<LightboxState | null>(null);
+
+  if (attachments.length === 0) return null;
 
   const previewTiles: LightboxState[] = showPreviews
     ? attachments.flatMap<LightboxState>((attachment) => {
@@ -391,15 +399,8 @@ export function BotAttachmentList({
       })
     : [];
 
-  const [trayOpen, setTrayOpen] = useState<boolean>(
-    () => defaultOpen ?? (!collapsible || previewTiles.length > 0)
-  );
-
-  if (attachments.length === 0) return null;
-
   const previewRefs = new Set(previewTiles.map((entry) => entry.attachment.ref));
-  const chips = attachments.filter((att) => !previewRefs.has(att.ref));
-  const contentVisible = !collapsible || trayOpen;
+  const remaining = attachments.filter((att) => !previewRefs.has(att.ref));
 
   const markFailed = (ref: string) =>
     setFailedRefs((prev) => {
@@ -414,123 +415,91 @@ export function BotAttachmentList({
       data-bot-attachment-session={sessionId}
       {...stylex.props(styles.wrapper, xstyle)}
     >
-      {collapsible ? (
-        <button
-          type="button"
-          data-bot-attachment-tray-toggle=""
-          aria-expanded={trayOpen}
-          onClick={() => setTrayOpen((open) => !open)}
-          {...stylex.props(styles.trayToggle)}
-        >
-          <Paperclip size={12} aria-hidden="true" {...stylex.props(styles.icon)} />
-          <span>
-            {t('inbox.bot.attachmentsCount', 'Attachments ({{count}})', {
-              count: attachments.length,
-            })}
-          </span>
-          <ChevronDown
-            size={12}
-            aria-hidden="true"
-            {...stylex.props(styles.trayChevron, trayOpen && styles.trayChevronOpen)}
-          />
-        </button>
+      {previewTiles.length > 0 ? (
+        <div data-bot-attachment-media-strip="" {...stylex.props(styles.mediaStrip)}>
+          {previewTiles.map(({ attachment, mediaUrl, mediaKind }) => (
+            <MediaPreviewCard
+              key={attachment.ref}
+              attachment={attachment}
+              mediaUrl={mediaUrl}
+              mediaKind={mediaKind}
+              onOpen={() => setLightbox({ attachment, mediaUrl, mediaKind })}
+              onError={() => markFailed(attachment.ref)}
+            />
+          ))}
+        </div>
       ) : null}
 
-      {contentVisible ? (
-        <>
-          {previewTiles.length > 0 ? (
-            <div data-bot-attachment-media-grid="" {...stylex.props(styles.previewGrid)}>
-              {previewTiles.map(({ attachment, mediaUrl, mediaKind }) => (
-                <MediaPreviewTile
+      {remaining.length > 0 ? (
+        <div {...stylex.props(showPreviews ? styles.fileGrid : styles.list)}>
+          {remaining.map((attachment) => {
+            const href = isSafeHttpUrl(attachment.ref) ? attachment.ref : null;
+            const mediaUrl = resolveMediaUrl(attachment, resolvedMediaUrls);
+            const canOpenLightbox =
+              !href &&
+              Boolean(mediaUrl) &&
+              (isImageAttachment(attachment) || isRecordingAttachment(attachment)) &&
+              !failedRefs.has(attachment.ref);
+            const canOpenRef =
+              !href &&
+              Boolean(onOpenAttachment) &&
+              (!resolvableRefs || resolvableRefs.has(attachment.ref));
+            const content = showPreviews ? (
+              <>
+                <span {...stylex.props(styles.fileCardIconBox)}>
+                  <AttachmentIcon attachment={attachment} size={16} />
+                </span>
+                <span {...stylex.props(styles.label)}>{attachment.label}</span>
+              </>
+            ) : (
+              <>
+                <AttachmentIcon attachment={attachment} size={13} />
+                <span {...stylex.props(styles.label)}>{attachment.label}</span>
+              </>
+            );
+            const baseStyle = showPreviews ? styles.fileCard : styles.item;
+            if (!href && !canOpenRef && !canOpenLightbox) {
+              return (
+                <span
                   key={attachment.ref}
-                  attachment={attachment}
-                  mediaUrl={mediaUrl}
-                  mediaKind={mediaKind}
-                  onOpen={() => setLightbox({ attachment, mediaUrl, mediaKind })}
-                  onError={() => markFailed(attachment.ref)}
-                />
-              ))}
-            </div>
-          ) : null}
-
-          {chips.length > 0 ? (
-            <div {...stylex.props(styles.list)}>
-              {chips.map((attachment) => {
-                const href = isSafeHttpUrl(attachment.ref) ? attachment.ref : null;
-                const mediaUrl = resolveMediaUrl(attachment, resolvedMediaUrls);
-                const canOpenLightbox =
-                  !href &&
-                  Boolean(mediaUrl) &&
-                  (isImageAttachment(attachment) || isRecordingAttachment(attachment)) &&
-                  !failedRefs.has(attachment.ref);
-                const canOpenRef =
-                  !href &&
-                  Boolean(onOpenAttachment) &&
-                  (!resolvableRefs || resolvableRefs.has(attachment.ref));
-                const showThumb =
-                  Boolean(mediaUrl) &&
-                  isImageAttachment(attachment) &&
-                  !failedRefs.has(attachment.ref);
-                const content = (
-                  <>
-                    {showThumb ? (
-                      <img
-                        src={mediaUrl!}
-                        alt=""
-                        aria-hidden="true"
-                        onError={() => markFailed(attachment.ref)}
-                        {...stylex.props(styles.chipThumb)}
-                      />
-                    ) : (
-                      <AttachmentIcon attachment={attachment} />
-                    )}
-                    <span {...stylex.props(styles.label)}>{attachment.label}</span>
-                  </>
-                );
-                if (!href && !canOpenRef && !canOpenLightbox) {
-                  return (
-                    <span
-                      key={attachment.ref}
-                      data-bot-attachment=""
-                      data-bot-attachment-ref={attachment.ref}
-                      {...stylex.props(styles.item)}
-                    >
-                      {content}
-                    </span>
-                  );
-                }
-                return (
-                  <button
-                    key={attachment.ref}
-                    type="button"
-                    data-bot-attachment=""
-                    data-bot-attachment-ref={href ?? attachment.ref}
-                    title={attachment.label}
-                    onClick={() => {
-                      if (canOpenLightbox && mediaUrl) {
-                        setLightbox({
-                          attachment,
-                          mediaUrl,
-                          mediaKind: isRecordingAttachment(attachment) ? 'recording' : 'image',
-                        });
-                        return;
-                      }
-                      if (href) {
-                        if (onOpenLink?.(href, attachment.label)) return;
-                        void openExternalUrl(href);
-                        return;
-                      }
-                      onOpenAttachment?.(attachment);
-                    }}
-                    {...stylex.props(styles.item, styles.clickable)}
-                  >
-                    {content}
-                  </button>
-                );
-              })}
-            </div>
-          ) : null}
-        </>
+                  data-bot-attachment=""
+                  data-bot-attachment-ref={attachment.ref}
+                  {...stylex.props(baseStyle)}
+                >
+                  {content}
+                </span>
+              );
+            }
+            return (
+              <button
+                key={attachment.ref}
+                type="button"
+                data-bot-attachment=""
+                data-bot-attachment-ref={href ?? attachment.ref}
+                title={attachment.label}
+                onClick={() => {
+                  if (canOpenLightbox && mediaUrl) {
+                    setLightbox({
+                      attachment,
+                      mediaUrl,
+                      mediaKind: isRecordingAttachment(attachment) ? 'recording' : 'image',
+                    });
+                    return;
+                  }
+                  if (href) {
+                    if (onOpenLink?.(href, attachment.label)) return;
+                    void openExternalUrl(href);
+                    return;
+                  }
+                  onOpenAttachment?.(attachment);
+                }}
+                {...stylex.props(baseStyle, styles.clickable)}
+              >
+                {content}
+              </button>
+            );
+          })}
+        </div>
       ) : null}
 
       {lightbox ? (

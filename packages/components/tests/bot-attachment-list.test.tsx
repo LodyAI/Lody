@@ -94,7 +94,7 @@ describe('BotAttachmentList', () => {
     expect(container!.querySelector('[data-bot-attachment-list]')).toBeNull();
   });
 
-  it('renders collapsible media tray with resolved image/recording tiles and opens Lightbox & video modals', async () => {
+  it('renders horizontal 4:3 media strip for resolved images/recordings and 2-col file cards with Lightbox modal', async () => {
     const attachments: BotInboxAttachment[] = [
       { label: 'After screenshot', ref: 'image:img-1', kind: 'image' },
       { label: 'Test recording', ref: 'file:rec-1', kind: 'recording' },
@@ -111,18 +111,12 @@ describe('BotAttachmentList', () => {
           attachments={attachments}
           sessionId={sessionId}
           showPreviews
-          collapsible
           resolvedMediaUrls={resolvedMediaUrls}
         />
       );
     });
 
-    const toggle = container!.querySelector(
-      '[data-bot-attachment-tray-toggle]'
-    ) as HTMLButtonElement | null;
-    expect(toggle).not.toBeNull();
-    expect(toggle?.getAttribute('aria-expanded')).toBe('true');
-
+    expect(container!.querySelector('[data-bot-attachment-media-strip]')).not.toBeNull();
     const imgTile = container!.querySelector(
       '[data-bot-attachment-media="image"]'
     ) as HTMLButtonElement | null;
@@ -136,19 +130,12 @@ describe('BotAttachmentList', () => {
       'blob:https://lody.local/rec-1'
     );
 
-    // Clicking the recording tile opens the built-in video Lightbox modal.
+    // Clicking the recording card opens the built-in video Lightbox modal.
     await act(async () => {
       videoTile!.click();
     });
     const videoModal = document.body.querySelector('[data-bot-attachment-lightbox="recording"]');
     expect(videoModal).not.toBeNull();
     expect(videoModal?.querySelector('video')?.hasAttribute('controls')).toBe(true);
-
-    // Collapsing the tray hides media tiles while keeping the toggle pill visible.
-    await act(async () => {
-      toggle!.click();
-    });
-    expect(toggle?.getAttribute('aria-expanded')).toBe('false');
-    expect(container!.querySelector('[data-bot-attachment-media-grid]')).toBeNull();
   });
 });
