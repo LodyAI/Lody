@@ -8,8 +8,6 @@ import {
   resolveActiveAssistantTurnId,
   resolveSessionConversationConfig,
   toBotProfile,
-  type BotCollabRequestKind,
-  type BotId,
   type BotInboxCardDoc,
   type BotReplyRef,
   type GenuiConnectorSetupRequest,
