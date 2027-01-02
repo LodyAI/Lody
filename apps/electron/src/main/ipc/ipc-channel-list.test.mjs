@@ -1176,6 +1176,20 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
       false
     )
     assert.deepEqual(
+      await handlers.get('nativeWorkspaceMeta.roostApplyHistoryAction')(primary, {
+        ...scope,
+        sessionId: 'roost-1',
+        action: {
+          kind: 'bot-action-resolved',
+          turnId: 'missing-turn',
+          bubbleId: 'b-1',
+          actionId: 'a-1',
+          resolution: { status: 'executed', summary: 'ok', resolvedAt: 1 }
+        }
+      }),
+      { matched: false }
+    )
+    assert.deepEqual(
       await handlers.get('nativeWorkspaceMeta.roostSyncState')(auxiliary, {
         ...scope,
         sessionId: 'roost-1'
@@ -2986,6 +3000,20 @@ void test('cloud and encrypted NativeWorkspaceMetaIpc enforces write guards, adm
         sessionId: 'roost-cloud',
         requestId: 'req-1',
         outcome: { outcome: 'cancelled' }
+      }),
+      { message: 'native_doc_write_denied' }
+    )
+    await assert.rejects(
+      handlers.get('nativeWorkspaceMeta.roostApplyHistoryAction')(win1, {
+        workspaceId: cloudWs,
+        sessionId: 'roost-cloud',
+        action: {
+          kind: 'bot-action-resolved',
+          turnId: 'a-1',
+          bubbleId: 'b-1',
+          actionId: 'act-1',
+          resolution: { status: 'executed', summary: 'ok', resolvedAt: 1 }
+        }
       }),
       { message: 'native_doc_write_denied' }
     )

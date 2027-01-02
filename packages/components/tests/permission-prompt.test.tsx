@@ -777,9 +777,9 @@ describe('FloatingPermissionRequest draft hold, recovery, and async questions', 
       'textarea[placeholder="Type a custom answer..."], input[placeholder="Type a custom answer..."]',
       'Draft answer'
     );
-    const noteEl = [...container.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('input, textarea')].find(
-      (el) => el.getAttribute('placeholder') !== 'Type a custom answer...'
-    )!;
+    const noteEl = [
+      ...container.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('input, textarea'),
+    ].find((el) => el.getAttribute('placeholder') !== 'Type a custom answer...')!;
     const noteSetter = Object.getOwnPropertyDescriptor(
       noteEl instanceof HTMLTextAreaElement
         ? HTMLTextAreaElement.prototype
@@ -915,9 +915,9 @@ describe('FloatingPermissionRequest draft hold, recovery, and async questions', 
       'textarea[placeholder="Type a custom answer..."], input[placeholder="Type a custom answer..."]',
       'super-secret-token'
     );
-    const noteEl = [...container.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('input, textarea')].find(
-      (el) => el.getAttribute('placeholder') !== 'Type a custom answer...'
-    )!;
+    const noteEl = [
+      ...container.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('input, textarea'),
+    ].find((el) => el.getAttribute('placeholder') !== 'Type a custom answer...')!;
     const noteSetter = Object.getOwnPropertyDescriptor(
       noteEl instanceof HTMLTextAreaElement
         ? HTMLTextAreaElement.prototype
@@ -1056,13 +1056,7 @@ describe('FloatingPermissionRequest draft hold, recovery, and async questions', 
       ],
     }));
     const observed: number[] = [];
-    function Harness({
-      runtime,
-      userId,
-    }: {
-      runtime: WorkspaceRuntime;
-      userId: string;
-    }) {
+    function Harness({ runtime, userId }: { runtime: WorkspaceRuntime; userId: string }) {
       const q = usePendingInteractions({
         runtime,
         machineId: 'm-1' as MachineId,
@@ -1096,7 +1090,9 @@ describe('FloatingPermissionRequest draft hold, recovery, and async questions', 
           runtime={
             {
               requestSessionInteractions: (...args: unknown[]) =>
-                requestSessionInteractions(...(args as Parameters<typeof requestSessionInteractions>)),
+                requestSessionInteractions(
+                  ...(args as Parameters<typeof requestSessionInteractions>)
+                ),
             } as unknown as WorkspaceRuntime
           }
           userId="u-2"
@@ -1106,5 +1102,109 @@ describe('FloatingPermissionRequest draft hold, recovery, and async questions', 
     expect(container.querySelector('[data-count]')?.getAttribute('data-count')).toBe('1');
     expect(observed.every((count) => count === 1)).toBe(true);
     expect(requestSessionInteractions.mock.calls.length).toBe(callsAfterMount);
+  });
+
+  it('keeps canonical async question visible and answerable after idle and preserves/recovers drafts across bindingToken rotation', async () => {
+    const sessionId = 'session-canonical-5664' as SessionId;
+    const base = makeQuestionEntry({
+      requestId: 'req-canon-async',
+      asyncDelivery: true,
+      interactionId: 'bt_canon_v1',
+    });
+    const entryV1: PendingPermission = {
+      ...base.entry,
+      interactionId: 'bt_canon_v1',
+      bindingToken: 'bt_canon_v1',
+    };
+    const entryV2: PendingPermission = {
+      ...base.entry,
+      interactionId: 'bt_canon_v2',
+      bindingToken: 'bt_canon_v2',
+    };
+    const hold = vi.fn();
+    const respond = vi.fn(async () => {});
+    const onRecoveredDraft = vi.fn();
+
+    // 1. Even when sessionStatus is idle (turn finished), canonical async question renders.
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={sessionId}
+          sessionStatus={{ type: 'idle' }}
+          sessionHistory={[] as unknown as SessionDoc['history']}
+          interactions={makeQueue({ pending: [entryV1], hold, respond })}
+          onRecoveredDraft={onRecoveredDraft}
+        />
+      )
+    );
+    expect(container.textContent).toContain('Why this option?');
+
+    // 2. Typing triggers hold and stores draft.
+    const inputBefore = container.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+      'textarea[placeholder="Type a custom answer..."], input[placeholder="Type a custom answer..."]'
+    )!;
+    typeInto(
+      'textarea[placeholder="Type a custom answer..."], input[placeholder="Type a custom answer..."]',
+      'Canonical async draft'
+    );
+    expect(hold).toHaveBeenCalledWith(entryV1);
+
+    // 3. Watch reconnect rotates bindingToken for the same requestId: input DOM node must stay mounted!
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={sessionId}
+          sessionStatus={{ type: 'idle' }}
+          sessionHistory={[] as unknown as SessionDoc['history']}
+          interactions={makeQueue({ pending: [entryV2], hold, respond })}
+          onRecoveredDraft={onRecoveredDraft}
+        />
+      )
+    );
+    const inputAfter = container.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+      'textarea[placeholder="Type a custom answer..."], input[placeholder="Type a custom answer..."]'
+    )!;
+    expect(inputAfter).toBe(inputBefore);
+    expect(inputAfter.value).toBe('Canonical async draft');
+
+    // 4. Unexpected disappearance recovers the non-secret draft to composer.
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={sessionId}
+          sessionStatus={{ type: 'idle' }}
+          sessionHistory={[] as unknown as SessionDoc['history']}
+          interactions={makeQueue({ pending: [], hold, respond })}
+          onRecoveredDraft={onRecoveredDraft}
+        />
+      )
+    );
+    expect(onRecoveredDraft).toHaveBeenCalledTimes(1);
+    expect(onRecoveredDraft).toHaveBeenCalledWith('Canonical async draft');
+
+    // 5. Reappearing canonical async question while idle is answerable via interactions.respond.
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={sessionId}
+          sessionStatus={{ type: 'idle' }}
+          sessionHistory={[] as unknown as SessionDoc['history']}
+          interactions={makeQueue({ pending: [entryV2], hold, respond })}
+          onRecoveredDraft={onRecoveredDraft}
+        />
+      )
+    );
+    typeInto(
+      'textarea[placeholder="Type a custom answer..."], input[placeholder="Type a custom answer..."]',
+      'Final async answer'
+    );
+    const submitBtn = [...container.querySelectorAll('button')].find(
+      (btn) => btn.textContent?.trim() === 'Submit'
+    )!;
+    await act(async () => {
+      submitBtn.click();
+    });
+    expect(respond).toHaveBeenCalledTimes(1);
+    expect(respond.mock.calls[0]?.[0]).toEqual(entryV2);
   });
 });

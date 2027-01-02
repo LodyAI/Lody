@@ -7,6 +7,7 @@ import type {
   CanonicalInputAbandonResult,
   CanonicalInputRetryResult,
   CanonicalInteractionAnswer,
+  CanonicalInteractionHoldResult,
   CanonicalInteractionRespondResult,
   CanonicalQueueEditAction,
   CanonicalQueueEditResult,
@@ -251,6 +252,12 @@ export interface CanonicalInteractionRespondRequest {
   readonly meta?: Readonly<Record<string, unknown>>
 }
 
+export interface CanonicalInteractionHoldRequest {
+  readonly target: CanonicalTarget
+  readonly requestId: string
+  readonly bindingToken: string
+}
+
 export interface CanonicalDraftSaveRequest {
   readonly target: CanonicalTarget
   readonly draftId: string
@@ -462,6 +469,14 @@ export interface CanonicalInputTransport {
     },
     signal?: AbortSignal
   ): Promise<CanonicalInteractionRespondResult>
+  holdInteraction(
+    params: {
+      readonly sessionId: string
+      readonly requestId: string
+      readonly bindingToken: string
+    },
+    signal?: AbortSignal
+  ): Promise<CanonicalInteractionHoldResult>
   saveDraft(
     params: {
       readonly sessionId: string
@@ -564,6 +579,10 @@ export interface CanonicalWorkspaceClient {
     request: CanonicalInteractionRespondRequest,
     options?: CanonicalCallOptions
   ): Promise<CanonicalInteractionRespondResult>
+  holdInteraction(
+    request: CanonicalInteractionHoldRequest,
+    options?: CanonicalCallOptions
+  ): Promise<CanonicalInteractionHoldResult>
   saveDraft(
     request: CanonicalDraftSaveRequest,
     options?: CanonicalCallOptions

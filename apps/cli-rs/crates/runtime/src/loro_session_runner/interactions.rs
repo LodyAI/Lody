@@ -35,7 +35,7 @@ fn strip_auto_resolve_fields(obj: &mut serde_json::Map<String, Value>) {
     obj.remove("autoResolveAfterSeconds");
 }
 
-fn strip_auto_resolve_meta(tool_call: &mut Value) {
+pub(super) fn strip_auto_resolve_meta(tool_call: &mut Value) {
     let Some(meta) = tool_call
         .get_mut("permissionRequest")
         .and_then(|pr| pr.get_mut("_meta"))

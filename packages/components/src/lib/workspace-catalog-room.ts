@@ -457,11 +457,26 @@ function startRoom(runtime: WorkspaceRuntime, room: SharedCatalogRoom): void {
         for (const key of keys) entriesByKey.delete(key);
       };
 
+      let watchHandle: { close(): void | Promise<void> } | null = null;
+      let watchStopped = false;
+      const teardownWatch = () => {
+        if (watchStopped) return;
+        watchStopped = true;
+        room.teardown.delete(teardownWatch);
+        const toClose = watchHandle;
+        watchHandle = null;
+        if (toClose) void toClose.close();
+      };
+      const isUnauthorizedReason = (reason?: string) =>
+        typeof reason === 'string' &&
+        /\bunauthorized\b|\bforbidden\b|\boutside the window scope\b|\brevoked\b/i.test(reason);
+
       const handle = await dataTransport.watchWorkspaceCatalog((event) => {
-        if (room.cancelled) return;
+        if (room.cancelled || watchStopped) return;
         switch (event.kind) {
           case 'snapshot':
           case 'replace':
+            room.retryDelay = 1_000;
             entriesByKey.clear();
             keysById.clear();
             for (const item of event.items) putEntry(item);
@@ -475,21 +490,34 @@ function startRoom(runtime: WorkspaceRuntime, room: SharedCatalogRoom): void {
             for (const id of event.ids) removeById(id);
             publishCanonical(room, entriesByKey.values(), room.snapshot.synced);
             break;
-          case 'closed':
+          case 'closed': {
+            teardownWatch();
+            if (isUnauthorizedReason(event.reason)) {
+              if (!room.snapshot.loaded) {
+                emit(room, { ...room.snapshot, failed: true });
+              }
+              break;
+            }
+            const delay = event.reason === 'scope_rebound' ? 250 : room.retryDelay;
+            room.retryDelay = Math.min(room.retryDelay * 2, 30_000);
+            clearTimeout(room.retryTimer);
+            room.retryTimer = setTimeout(() => startRoom(runtime, room), delay);
+            break;
+          }
           case 'invalidated':
+            teardownWatch();
             if (!room.snapshot.loaded) {
               emit(room, { ...room.snapshot, failed: true });
             }
             break;
         }
       });
-      if (room.cancelled) {
+      if (room.cancelled || watchStopped) {
         void handle.close();
         return;
       }
-      room.teardown.add(() => {
-        void handle.close();
-      });
+      watchHandle = handle;
+      room.teardown.add(teardownWatch);
     } catch (error) {
       if (room.cancelled) return;
       if (isCanonicalUnsupportedError(error)) {
@@ -497,10 +525,16 @@ function startRoom(runtime: WorkspaceRuntime, room: SharedCatalogRoom): void {
         return;
       }
       console.error('Failed to sync canonical workspace catalog', error);
+      const code =
+        error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
+      const unauthorized =
+        code === 'unauthorized' || code === 'forbidden' || code === -32006 || code === -32002;
       if (!room.snapshot.loaded) {
         emit(room, { ...room.snapshot, failed: true });
-        room.retryTimer = setTimeout(() => startRoom(runtime, room), room.retryDelay);
-        room.retryDelay = Math.min(room.retryDelay * 2, 30_000);
+        if (!unauthorized) {
+          room.retryTimer = setTimeout(() => startRoom(runtime, room), room.retryDelay);
+          room.retryDelay = Math.min(room.retryDelay * 2, 30_000);
+        }
       }
     } finally {
       room.inFlight = false;

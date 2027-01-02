@@ -23,7 +23,7 @@ import {
   type NativeRoostSessionHandle
 } from '@lody/shared/node/native-roost-session'
 import type { PermissionOutcome, SessionId, WorkspaceId } from '@lody/shared'
-import type { SessionTurn } from '@lody/shared/session-data'
+import type { HistoryAction, SessionTurn } from '@lody/shared/session-data'
 import {
   finishPendingNativeWipes,
   nativeLocalIdentities,
@@ -101,6 +101,7 @@ import {
   NATIVE_ROOST_CHANNEL,
   NativeFileIndexObserveSchema,
   NativeRoostAcceptUserTurnSchema,
+  NativeRoostApplyHistoryActionSchema,
   NativeRoostCompareTurnOrderSchema,
   NativeRoostLookupUserTurnSchema,
   NativeRoostObserveSchema,
@@ -1553,6 +1554,14 @@ export class NativeWorkspaceMetaIpc extends ProductWindowIpcService {
         outcome as PermissionOutcome,
         turnId ? { turnId } : undefined
       )
+    )
+  }
+
+  @IpcMethod()
+  async roostApplyHistoryAction(input: unknown) {
+    const { workspaceId, sessionId, action } = NativeRoostApplyHistoryActionSchema.parse(input)
+    return withRoostSession(workspaceId, sessionId, 'write', (session) =>
+      session.applyHistoryAction(action as HistoryAction)
     )
   }
 

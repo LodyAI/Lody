@@ -39,7 +39,8 @@ pub use cloud_canonical::{
 };
 pub use cloud_canonical_create::{PlaintextCloudCreateSource, PlaintextCloudCreateSubmitInput};
 pub use cloud_canonical_interactions::{
-    PlaintextCloudInteractionDisposition, PlaintextCloudInteractionReply,
+    PlaintextCloudInteractionDisposition, PlaintextCloudInteractionHold,
+    PlaintextCloudInteractionHoldDisposition, PlaintextCloudInteractionReply,
     PlaintextCloudInteractionsPage,
 };
 pub use cloud_next::{NextCloudHistory, NextCloudPage, NextCloudReader};

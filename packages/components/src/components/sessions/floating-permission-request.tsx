@@ -749,7 +749,10 @@ export interface FloatingPermissionRequestProps {
   autoFocus?: boolean;
 }
 
-const requestKey = (entry: PendingPermission) => entry.interactionId ?? entry.permission.requestId;
+const requestKey = (entry: PendingPermission) =>
+  entry.bindingToken
+    ? entry.permission.requestId
+    : (entry.interactionId ?? entry.permission.requestId);
 type Sending = { requestId: string; optionId: string } | null;
 type SendError = { requestId: string; message: string } | null;
 
@@ -858,10 +861,7 @@ export function FloatingPermissionRequest({
 
   useKeyboardAwareScrollIntoView(askQuestionScrollRef);
 
-  const { current, position } = usePendingRequestQueue(
-    pendingList,
-    (entry) => entry.interactionId ?? entry.permission.requestId
-  );
+  const { current, position } = usePendingRequestQueue(pendingList, requestKey);
 
   const respond = useCallback(
     async (
@@ -1001,7 +1001,7 @@ export function FloatingPermissionRequest({
               const isCurrent = requestKey(entry) === requestId;
               return (
                 <div
-                  key={`${sessionId}:${entry.interactionId ?? entry.permission.requestId}`}
+                  key={`${sessionId}:${requestKey(entry)}`}
                   hidden={!isCurrent}
                   inert={!isCurrent}
                 >

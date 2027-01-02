@@ -2558,4 +2558,146 @@ describe('createNativeRemoteSessionStore (canonical history transport)', () => {
       localStore.dispose();
     }
   });
+
+  it('routes bot-action-resolved applyHistoryAction through Roost port on plaintext cloud canonical and non-canonical stores while keeping plain upsert-turn canonical', async () => {
+    const botAction = {
+      kind: 'bot-action-resolved' as const,
+      turnId: 'a-bot-1',
+      bubbleId: 'bubble-1',
+      actionId: 'approve-pr',
+      resolution: {
+        status: 'executed' as const,
+        summary: 'Merged PR #42',
+        resolvedAt: 1_700_000_000_000,
+      },
+    };
+
+    // 1. createRendererNativeRoostPort forwards applyHistoryAction over nativeWorkspaceMeta.roostApplyHistoryAction.
+    const seenIpc: Array<{ channel: string; payload: unknown }> = [];
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      ipc: {
+        nativeWorkspaceMeta: true,
+        invoke: async (channel: string, payload: unknown) => {
+          seenIpc.push({ channel, payload });
+          if (channel === 'nativeWorkspaceMeta.roostApplyHistoryAction') {
+            return { matched: true };
+          }
+          return null;
+        },
+        on: () => () => {},
+        send: () => {},
+      },
+    };
+    try {
+      const ipcPort = createRendererNativeRoostPort('jx7plaincloud', 'sess-bot-ipc' as SessionId);
+      expect(typeof ipcPort.applyHistoryAction).toBe('function');
+      const ipcRes = await ipcPort.applyHistoryAction!(botAction);
+      expect(ipcRes).toEqual({ matched: true });
+      expect(seenIpc).toEqual([
+        {
+          channel: 'nativeWorkspaceMeta.roostApplyHistoryAction',
+          payload: {
+            workspaceId: 'jx7plaincloud',
+            sessionId: 'sess-bot-ipc',
+            action: botAction,
+          },
+        },
+      ]);
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
+
+    // 2. Cloud canonical store: plain upsert-turn uses canonicalHistoryTransport.upsertTurn;
+    //    bot-action-resolved delegates to fallback Roost port.
+    const canonical = createFakeCanonicalHistoryTransport({ rows: [] });
+    const upsertTurnSpy = vi.fn(async () => ({
+      sessionId: 'sess-cloud-bot',
+      turnId: 'sys-card-1',
+      matched: true,
+      created: true,
+    }));
+    canonical.transport.upsertTurn = upsertTurnSpy;
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => canonical.transport,
+    });
+
+    const roost = createFakeRoostPort([]);
+    const applyHistoryActionSpy = vi.fn(async () => ({ matched: true }));
+    roost.port.applyHistoryAction = applyHistoryActionSpy;
+
+    const cloudStore = await createNativeRemoteSessionStore({
+      sessionId: 'sess-cloud-bot' as SessionId,
+      roomId: 'session-sess-cloud-bot',
+      workspaceId: 'jx7plaincloud',
+      historyBackend: 'roost',
+      controlPort: createFakeControlPort(),
+      roostPort: roost.port,
+    });
+    try {
+      await cloudStore.history.ready;
+      const upsertRes = await cloudStore.sessionData.commands.applyHistoryAction({
+        kind: 'upsert-turn',
+        turn: {
+          id: 'sys-card-1',
+          role: 'system',
+          timestamp: '2026-12-09T00:00:01.000Z',
+          items: [],
+          fileDiff: [],
+        } as SessionEntry,
+      });
+      expect(upsertRes).toEqual({ matched: true });
+      expect(upsertTurnSpy).toHaveBeenCalledTimes(1);
+      expect(applyHistoryActionSpy).not.toHaveBeenCalled();
+
+      const resolvedRes = await cloudStore.sessionData.commands.applyHistoryAction(botAction);
+      expect(resolvedRes).toEqual({ matched: true });
+      expect(applyHistoryActionSpy).toHaveBeenCalledTimes(1);
+      expect(applyHistoryActionSpy).toHaveBeenCalledWith(botAction);
+    } finally {
+      cloudStore.dispose();
+    }
+
+    // 3. Non-canonical native Roost store also delegates applyHistoryAction to roost.applyHistoryAction.
+    const nonCanonicalStore = await createNativeRemoteSessionStore({
+      sessionId: 'sess-native-bot' as SessionId,
+      roomId: 'session-sess-native-bot',
+      workspaceId: 'jx7plaincloud',
+      historyBackend: 'roost',
+      disableCanonicalHistory: true,
+      controlPort: createFakeControlPort(),
+      roostPort: roost.port,
+    });
+    try {
+      await nonCanonicalStore.history.ready;
+      const nativeRes = await nonCanonicalStore.sessionData.commands.applyHistoryAction(botAction);
+      expect(nativeRes).toEqual({ matched: true });
+      expect(applyHistoryActionSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      nonCanonicalStore.dispose();
+    }
+
+    // 4. Local canonical store keeps zero roost fallback for non-upsert-turn actions.
+    const localStore = await createNativeRemoteSessionStore({
+      sessionId: 'sess-local-bot' as SessionId,
+      roomId: 'session-sess-local-bot',
+      workspaceId: 'lw_local_bot',
+      historyBackend: 'roost',
+      controlPort: createFakeControlPort(),
+      roostPort: roost.port,
+    });
+    try {
+      await localStore.history.ready;
+      await expect(localStore.sessionData.commands.applyHistoryAction(botAction)).rejects.toThrow(
+        'remote_session_command_unsupported:applyHistoryAction'
+      );
+      expect(applyHistoryActionSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      localStore.dispose();
+    }
+  });
 });

@@ -402,5 +402,70 @@ describe('tour-repo', () => {
       expect(openFlockDoc).toHaveBeenCalledTimes(1);
       lease.release();
     });
+
+    it('reopens canonical watchWorkspaceCatalog on recoverable closed(scope_rebound) and stops on invalidated', async () => {
+      vi.useFakeTimers();
+      try {
+        const callbacks: Array<(event: any) => void> = [];
+        const watchWorkspaceCatalog = vi.fn(async (onEvent: (event: any) => void) => {
+          callbacks.push(onEvent);
+          const idx = callbacks.length;
+          onEvent({
+            kind: 'snapshot',
+            revision: idx,
+            consistency: 'live',
+            items: [
+              {
+                kind: 'pinSection',
+                id: `ps-${idx}`,
+                label: `Pinned ${idx}`,
+                orderKey: '0A',
+                collapsedByDefault: false,
+                revision: idx,
+              },
+            ],
+          });
+          return { close: vi.fn() };
+        });
+
+        setCanonicalWorkspaceTransportProvider({
+          createHistoryTransport: () => null,
+          createWorkspaceDataTransport: () => ({
+            readRuntimeState: async () => null,
+            watchWorkspaceCatalog,
+            watchMachineFlock: async () => ({ close: vi.fn() }),
+            watchSchedules: async () => ({ close: vi.fn() }),
+            watchBots: async () => ({ close: vi.fn() }),
+            watchInteractions: async () => ({ close: vi.fn() }),
+            readSessionMeta: async () => null,
+          }),
+        });
+
+        const runtime = {
+          workspaceId: 'ws-canonical-cat-rebind',
+          repo: { openFlockDoc: vi.fn() },
+        } as unknown as WorkspaceRuntime;
+        const snapshots: WorkspaceCatalogSnapshot[] = [];
+        const lease = acquireWorkspaceCatalog(runtime, (snap) => snapshots.push(snap));
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(watchWorkspaceCatalog).toHaveBeenCalledTimes(1);
+        expect((snapshots.at(-1) ?? lease.snapshot).pinSections[0]?.id).toBe('ps-1');
+
+        // Recoverable close(scope_rebound) reopens watch and publishes updated catalog rows.
+        callbacks[0]!({ kind: 'closed', reason: 'scope_rebound' });
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(watchWorkspaceCatalog).toHaveBeenCalledTimes(2);
+        expect(snapshots.at(-1)?.pinSections[0]?.id).toBe('ps-2');
+
+        // Confirmed invalidated stops retrying permanently.
+        callbacks[1]!({ kind: 'invalidated', scopeId: 11, reason: 'unauthorized' });
+        await vi.advanceTimersByTimeAsync(35_000);
+        expect(watchWorkspaceCatalog).toHaveBeenCalledTimes(2);
+        lease.release();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 });

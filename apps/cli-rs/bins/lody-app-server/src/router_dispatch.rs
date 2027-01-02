@@ -20,7 +20,7 @@ use crate::router_helpers::{
 };
 #[cfg(feature = "desktop-next")]
 use lody_app_protocol::commands::{
-    DraftClearParams, DraftSaveParams, InputAbandonParams, InputRetryParams,
+    DraftClearParams, DraftSaveParams, InputAbandonParams, InputRetryParams, InteractionHoldParams,
     InteractionRespondParams, QueueEditParams, QueueMoveParams, QueuePromoteParams,
     QueueWithdrawParams,
 };
@@ -51,8 +51,8 @@ use lody_app_protocol::{
     METHOD_AUTOMATION_CANCEL, METHOD_AUTOMATION_CONFIGURE, METHOD_CALL_CANCEL,
     METHOD_CATALOG_CREATE, METHOD_CATALOG_DELETE, METHOD_CATALOG_UPDATE, METHOD_DOC_CLOSE,
     METHOD_DOC_EDIT, METHOD_DOC_OPEN, METHOD_DOC_READ, METHOD_DRAFT_CLEAR, METHOD_DRAFT_SAVE,
-    METHOD_INPUT_ABANDON, METHOD_INPUT_RETRY, METHOD_INPUT_SUBMIT, METHOD_INTERACTION_RESPOND,
-    METHOD_LEDGER_AUDIT, METHOD_LEDGER_COMPARE, METHOD_MACHINE_PING,
+    METHOD_INPUT_ABANDON, METHOD_INPUT_RETRY, METHOD_INPUT_SUBMIT, METHOD_INTERACTION_HOLD,
+    METHOD_INTERACTION_RESPOND, METHOD_LEDGER_AUDIT, METHOD_LEDGER_COMPARE, METHOD_MACHINE_PING,
     METHOD_MACHINE_RESOLVE_CONFLICTS, METHOD_MACHINE_RESTART, METHOD_MACHINE_SAMPLE,
     METHOD_MACHINE_UPGRADE, METHOD_NAVIGATION_MOVE_SECTION, METHOD_NAVIGATION_MOVE_SESSION,
     METHOD_PAIRING_START, METHOD_PLUGIN_INVOKE, METHOD_PROJECT_ADD, METHOD_PROJECT_ARCHIVE,
@@ -1516,6 +1516,22 @@ impl ReadySessionContext {
                     .subscriptions
                     .next
                     .interaction_respond_canonical(parsed)
+                    .await
+                {
+                    Ok(res) => self.send_next_ok(&call, WirePriority::P1, &res),
+                    Err(err) => self.send_next_err(&call, err, None, WirePriority::P1),
+                }
+                return;
+            }
+            METHOD_INTERACTION_HOLD => {
+                let Ok(parsed) = self.parse_rpc_params::<InteractionHoldParams>(&call, params)
+                else {
+                    return;
+                };
+                match self
+                    .subscriptions
+                    .next
+                    .interaction_hold_canonical(parsed)
                     .await
                 {
                     Ok(res) => self.send_next_ok(&call, WirePriority::P1, &res),

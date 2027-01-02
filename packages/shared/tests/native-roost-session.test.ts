@@ -1540,4 +1540,90 @@ describe('native-roost-session (real loro-repo-rs host)', () => {
     );
     expect((await handle.readSnapshot()).map((entry) => entry.id)).toEqual(['r-after-reset']);
   }, 30_000);
+
+  it('applyHistoryAction persists bot-action-resolved on sealed assistant bot_message turns and is idempotent', async () => {
+    const { dir, client } = await openHost('bot-action');
+    const workspaceId = 'ws-roost-bot-action' as WorkspaceId;
+    const sessionId = 'sess-roost-bot-action' as SessionId;
+    const owner = await loadOrCreateNativeRoostDesktopOwner(dir);
+    const botOwner = await loadOrCreateNativeRoostDesktopOwner(dir, 'bot-peer');
+
+    const desktopAdapter = new RepoRoostNativeClient(client, workspaceId, owner);
+    cleanups.push(async () => desktopAdapter.closeAsync());
+    const handle = createNativeRoostSessionHandle(desktopAdapter, workspaceId, sessionId);
+    cleanups.push(async () => handle.close());
+
+    // Seed a sealed foreign assistant turn containing a bot_message card.
+    const botAdapter = new RepoRoostNativeClient(client, workspaceId, botOwner);
+    cleanups.push(async () => botAdapter.closeAsync());
+    const botHistory = new NodeLodyHistory(
+      botAdapter.stream(
+        getLoroSessionHistoryStreamId(workspaceId, sessionId)
+      ) as unknown as LodyNodeHost,
+      botAdapter.owner
+    );
+    await botHistory.accept(
+      {
+        kind: 'message',
+        businessId: 'bot-turn-1',
+        segmentId: 'primary',
+        parents: [],
+        content: fromApplicationJson({
+          id: 'bot-turn-1',
+          role: 'assistant',
+          timestamp: '2026-12-09T00:00:01.000Z',
+          items: [
+            {
+              type: 'bot_message',
+              id: 'bubble-1',
+              body: 'Ready to merge PR #42?',
+              actions: [{ id: 'act-merge', label: 'Merge', kind: 'execute' }],
+            },
+          ],
+        }),
+      },
+      { seal: true }
+    );
+
+    const missing = await handle.applyHistoryAction({
+      kind: 'bot-action-resolved',
+      turnId: 'no-such-turn',
+      bubbleId: 'bubble-1',
+      actionId: 'act-merge',
+      resolution: { status: 'executed', summary: 'Merged', resolvedAt: 100 },
+    });
+    expect(missing).toEqual({ matched: false });
+
+    const first = await handle.applyHistoryAction({
+      kind: 'bot-action-resolved',
+      turnId: 'bot-turn-1',
+      bubbleId: 'bubble-1',
+      actionId: 'act-merge',
+      resolution: { status: 'executed', summary: 'Merged PR #42', resolvedAt: 100 },
+    });
+    expect(first).toEqual({ matched: true });
+
+    const [afterFirst] = await handle.readTurns(['bot-turn-1']);
+    expect(afterFirst?.state).toBe('ready');
+    if (afterFirst?.state === 'ready') {
+      const bubble = afterFirst.turn.items?.[0] as
+        | { actionResolutions?: Record<string, unknown> }
+        | undefined;
+      expect(bubble?.actionResolutions?.['act-merge']).toEqual({
+        status: 'executed',
+        summary: 'Merged PR #42',
+        resolvedAt: 100,
+      });
+    }
+
+    // Re-applying identical resolution is idempotent and stays matched.
+    const second = await handle.applyHistoryAction({
+      kind: 'bot-action-resolved',
+      turnId: 'bot-turn-1',
+      bubbleId: 'bubble-1',
+      actionId: 'act-merge',
+      resolution: { status: 'executed', summary: 'Merged PR #42', resolvedAt: 100 },
+    });
+    expect(second).toEqual({ matched: true });
+  }, 30_000);
 });

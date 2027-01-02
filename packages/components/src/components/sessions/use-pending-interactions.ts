@@ -237,7 +237,18 @@ export function usePendingInteractions({
             }
             return { scopeKey: sourceKey, pending: [...byReq.values()], failed: false };
           });
-        } else if (event.kind === 'closed' || event.kind === 'invalidated') {
+        } else if (
+          event.kind === 'invalidated' ||
+          (event.kind === 'closed' &&
+            typeof event.reason === 'string' &&
+            /\bunauthorized\b|\bforbidden\b|\boutside the window scope\b|\brevoked\b/i.test(
+              event.reason
+            ))
+        ) {
+          closeHandle();
+          setSnapshot({ scopeKey: sourceKey, pending: [], failed: false });
+        } else if (event.kind === 'closed') {
+          closeHandle();
           setSnapshot((prev) => ({
             scopeKey: sourceKey,
             pending: prev?.scopeKey === sourceKey ? prev.pending : [],
@@ -362,8 +373,27 @@ export function usePendingInteractions({
         next.add(key);
         return { scopeKey, keys: next };
       });
+      if (!holdSupported) return;
+      if (canonicalTarget && entry.bindingToken && canonicalTarget.inputTransport.holdInteraction) {
+        const sent = holdSentRef.current;
+        if (sent.ids.has(key)) return;
+        sent.ids.add(key);
+        void canonicalTarget.inputTransport
+          .holdInteraction({
+            sessionId: canonicalTarget.sessionId,
+            requestId: entry.permission.requestId,
+            bindingToken: entry.bindingToken,
+          })
+          .catch((error: unknown) => {
+            if (isCanonicalUnsupportedError(error)) return;
+            if (holdSentRef.current.scopeKey === scopeKey) {
+              holdSentRef.current.ids.delete(key);
+            }
+          });
+        return;
+      }
       const requestSend = sendRef.current;
-      if (!holdSupported || !legacyTarget || !requestSend || !entry.interactionId) return;
+      if (!legacyTarget || !requestSend || !entry.interactionId) return;
       const interactionId = entry.interactionId;
       const sent = holdSentRef.current;
       if (sent.ids.has(interactionId)) return;
@@ -381,7 +411,7 @@ export function usePendingInteractions({
         }
       });
     },
-    [holdSupported, scopeKey, legacyTarget]
+    [canonicalTarget, holdSupported, scopeKey, legacyTarget]
   );
 
   const isHeld = useCallback(

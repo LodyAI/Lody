@@ -30,6 +30,7 @@ const SEND_ONCE = new Set([
   'roostAcceptUserTurn',
   'roostReplaceTurn',
   'roostRespondPermission',
+  'roostApplyHistoryAction',
   'sendEncryptedDispatch',
   'sendEncryptedFeatureRpc',
   'appendPlaintextRpcRequest'
