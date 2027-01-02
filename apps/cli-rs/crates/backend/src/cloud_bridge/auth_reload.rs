@@ -1,5 +1,7 @@
 use super::CloudCoordinator;
-use crate::cloud_config::{CloudCredentials, CloudEnvConfig, CloudSessionConfig};
+use crate::cloud_config::{
+    CloudCredentials, CloudEnvConfig, CloudSessionConfig, ExplicitCredentialRevocation,
+};
 use crate::cloud_link::StreamBackoff;
 use crate::convex_client::{
     ConvexAsyncClient, LoroStreamsAuthToken, RegistrationCompatibility,
@@ -13,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) type RemoteRestartHook = Arc<dyn Fn() + Send + Sync>;
-pub type AuthRevokedHook = Arc<dyn Fn(String) + Send + Sync>;
+pub type AuthRevokedHook = Arc<dyn Fn(ExplicitCredentialRevocation) + Send + Sync>;
 pub type PrepareManagedUpgradeHook =
     Arc<dyn Fn(super::daemon_upgrade::PreparedManagedUpgrade) -> Result<(), String> + Send + Sync>;
 pub type ReadDaemonUpdateStatusHook =
@@ -80,11 +82,10 @@ pub(super) struct CloudSessionRuntime {
 }
 
 impl CloudSessionRuntime {
-    pub(super) fn notify_auth_revoked(&self) {
+    pub(super) fn notify_auth_revoked(&self, revocation: ExplicitCredentialRevocation) {
         let hook = self.remote_lifecycle.read().on_auth_revoked.clone();
         if let Some(cb) = hook {
-            let rejected_token = self.cfg.read().credentials.token.clone();
-            cb(rejected_token);
+            cb(revocation);
         }
     }
 
@@ -320,7 +321,18 @@ pub(super) enum CredentialReloadOutcome {
 pub(super) enum CatalogRefreshStep {
     Ok,
     Retry { retry_after_ms: Option<u64> },
-    StopRevoked,
+    StopRevoked(ExplicitCredentialRevocation),
+}
+
+const PLAIN_401_RETRY_BASE_MS: u64 = 5_000;
+const PLAIN_401_RETRY_MAX_MS: u64 = 60_000;
+
+fn plain_401_retry_delay_ms(consecutive_unauthorized: u32) -> u64 {
+    let exp = consecutive_unauthorized.saturating_sub(1).min(8);
+    let factor = 1u64.checked_shl(exp).unwrap_or(u64::MAX);
+    PLAIN_401_RETRY_BASE_MS
+        .saturating_mul(factor)
+        .min(PLAIN_401_RETRY_MAX_MS)
 }
 
 impl CloudCoordinator {
@@ -450,20 +462,11 @@ impl CloudCoordinator {
                     .await
                 {
                     CredentialReloadOutcome::Updated(_, new_convex) => {
-                        match new_convex
+                        new_convex
                             .fetch_loro_streams_token(workspace_id, &self.ctx.machine_id)
                             .await
-                        {
-                            Ok(tok) => Ok(tok),
-                            Err(retry_err) if retry_err.kind == PortErrorKind::Unauthorized => {
-                                Err(PortError::auth_revoked(retry_err.message))
-                            }
-                            Err(retry_err) => Err(retry_err),
-                        }
                     }
-                    CredentialReloadOutcome::Rejected(binding_err) => Err(PortError::auth_revoked(
-                        format!("reloaded credentials rejected: {}", binding_err.message),
-                    )),
+                    CredentialReloadOutcome::Rejected(binding_err) => Err(binding_err),
                     CredentialReloadOutcome::Unchanged => Err(err),
                 }
             }
@@ -488,20 +491,11 @@ impl CloudCoordinator {
                     .await
                 {
                     CredentialReloadOutcome::Updated(_, new_convex) => {
-                        match new_convex
+                        new_convex
                             .can_use_machine(workspace_id, &self.ctx.machine_id, &requester_user_id)
                             .await
-                        {
-                            Ok(decision) => Ok(decision),
-                            Err(retry_err) if retry_err.kind == PortErrorKind::Unauthorized => {
-                                Err(PortError::auth_revoked(retry_err.message))
-                            }
-                            Err(retry_err) => Err(retry_err),
-                        }
                     }
-                    CredentialReloadOutcome::Rejected(binding_err) => Err(PortError::auth_revoked(
-                        format!("reloaded credentials rejected: {}", binding_err.message),
-                    )),
+                    CredentialReloadOutcome::Rejected(binding_err) => Err(binding_err),
                     CredentialReloadOutcome::Unchanged => Err(err),
                 }
             }
@@ -592,23 +586,10 @@ impl CloudCoordinator {
                     .await
                 {
                     CredentialReloadOutcome::Updated(_, new_convex) => {
-                        match self
-                            .register_machine_with_context(&new_convex, workspace_id)
+                        self.register_machine_with_context(&new_convex, workspace_id)
                             .await
-                        {
-                            Ok(()) => Ok(()),
-                            Err(retry_err) if retry_err.kind == PortErrorKind::Unauthorized => {
-                                Err(PortError::auth_revoked(retry_err.message))
-                            }
-                            Err(retry_err) => Err(retry_err),
-                        }
                     }
-                    CredentialReloadOutcome::Rejected(binding_err) if is_unauth => {
-                        Err(PortError::auth_revoked(format!(
-                            "reloaded credentials rejected: {}",
-                            binding_err.message
-                        )))
-                    }
+                    CredentialReloadOutcome::Rejected(binding_err) if is_unauth => Err(binding_err),
                     CredentialReloadOutcome::Rejected(_) | CredentialReloadOutcome::Unchanged => {
                         Err(err)
                     }
@@ -661,6 +642,7 @@ impl CloudCoordinator {
                 }
             };
 
+        let active_token = active_cfg.credentials.token.clone();
         match self.query_catalog_once(active_cfg).await {
             Ok(Ok(bootstrap)) => {
                 self.record_catalog_refresh_ok();
@@ -690,7 +672,6 @@ impl CloudCoordinator {
                 }
             }
             Ok(Err(err)) if err.kind == PortErrorKind::Unauthorized => {
-                let is_explicit_revocation = err.disposition.is_auth_revoked();
                 let reload_outcome = if reloaded_before_query {
                     CredentialReloadOutcome::Unchanged
                 } else {
@@ -698,6 +679,7 @@ impl CloudCoordinator {
                 };
                 match reload_outcome {
                     CredentialReloadOutcome::Updated(reloaded_cfg, _) => {
+                        let reloaded_token = reloaded_cfg.credentials.token.clone();
                         match self.query_catalog_once(reloaded_cfg).await {
                             Ok(Ok(bootstrap)) => {
                                 self.record_catalog_refresh_ok();
@@ -713,14 +695,37 @@ impl CloudCoordinator {
                             }
                             Ok(Err(retry_err)) if retry_err.kind == PortErrorKind::Unauthorized => {
                                 self.record_catalog_refresh_err(&retry_err);
-                                self.auth_revoked.store(true, Ordering::SeqCst);
-                                lody_telemetry::tracing::warn!(
-                                    error_code = retry_err.code.as_str(),
-                                    error = %retry_err,
-                                    "cloud catalog refresh refused; stopping catalog discovery"
-                                );
-                                self.session.notify_auth_revoked();
-                                CatalogRefreshStep::StopRevoked
+                                if let Some(proof) = ExplicitCredentialRevocation::from_port_error(
+                                    reloaded_token,
+                                    &retry_err,
+                                ) {
+                                    self.auth_revoked.store(true, Ordering::SeqCst);
+                                    lody_telemetry::tracing::warn!(
+                                        error_code = retry_err.code.as_str(),
+                                        reason = %proof.reason(),
+                                        error = %retry_err,
+                                        "cloud catalog refresh explicitly revoked after reload; stopping catalog discovery"
+                                    );
+                                    self.session.notify_auth_revoked(proof.clone());
+                                    CatalogRefreshStep::StopRevoked(proof)
+                                } else {
+                                    *consecutive_unauthorized =
+                                        consecutive_unauthorized.saturating_add(1);
+                                    let delay_ms =
+                                        retry_err.retry_after_ms().unwrap_or_else(|| {
+                                            plain_401_retry_delay_ms(*consecutive_unauthorized)
+                                        });
+                                    lody_telemetry::tracing::warn!(
+                                        error_code = retry_err.code.as_str(),
+                                        consecutive_unauthorized = *consecutive_unauthorized,
+                                        retry_after_ms = delay_ms,
+                                        error = %retry_err,
+                                        "cloud catalog refresh hit plain 401 after reload; retrying slowly without revoking"
+                                    );
+                                    CatalogRefreshStep::Retry {
+                                        retry_after_ms: Some(delay_ms),
+                                    }
+                                }
                             }
                             Ok(Err(retry_err)) if retry_err.kind == PortErrorKind::Forbidden => {
                                 self.record_catalog_refresh_err(&retry_err);
@@ -756,27 +761,32 @@ impl CloudCoordinator {
                     }
                     CredentialReloadOutcome::Rejected(_) | CredentialReloadOutcome::Unchanged => {
                         self.record_catalog_refresh_err(&err);
-                        *consecutive_unauthorized = consecutive_unauthorized.saturating_add(1);
-                        if is_explicit_revocation
-                            || reloaded_before_query
-                            || *consecutive_unauthorized >= 2
+                        if let Some(proof) =
+                            ExplicitCredentialRevocation::from_port_error(active_token, &err)
                         {
                             self.auth_revoked.store(true, Ordering::SeqCst);
                             lody_telemetry::tracing::warn!(
                                 error_code = err.code.as_str(),
+                                reason = %proof.reason(),
                                 error = %err,
-                                "cloud catalog refresh refused; stopping catalog discovery"
+                                "cloud catalog refresh explicitly revoked; stopping catalog discovery"
                             );
-                            self.session.notify_auth_revoked();
-                            CatalogRefreshStep::StopRevoked
+                            self.session.notify_auth_revoked(proof.clone());
+                            CatalogRefreshStep::StopRevoked(proof)
                         } else {
+                            *consecutive_unauthorized = consecutive_unauthorized.saturating_add(1);
+                            let delay_ms = err.retry_after_ms().unwrap_or_else(|| {
+                                plain_401_retry_delay_ms(*consecutive_unauthorized)
+                            });
                             lody_telemetry::tracing::warn!(
                                 error_code = err.code.as_str(),
+                                consecutive_unauthorized = *consecutive_unauthorized,
+                                retry_after_ms = delay_ms,
                                 error = %err,
-                                "cloud catalog refresh hit transient 401 expiry; scheduling controlled retry with credential reload"
+                                "cloud catalog refresh hit plain 401 expiry; retrying slowly with capped backoff"
                             );
                             CatalogRefreshStep::Retry {
-                                retry_after_ms: None,
+                                retry_after_ms: Some(delay_ms),
                             }
                         }
                     }
@@ -807,7 +817,7 @@ impl CloudCoordinator {
         }
     }
 
-    pub(super) fn handle_auth_revoked(&self) {
+    pub(super) fn handle_auth_revoked(&self, _revocation: &ExplicitCredentialRevocation) {
         let active_workspace_ids: Vec<String> = {
             let mut ids: std::collections::BTreeSet<String> =
                 self.workspace_links.lock().keys().cloned().collect();
@@ -833,6 +843,7 @@ impl CloudCoordinator {
         );
         let mut catalog_rx = self.catalog_wakeup_tx.subscribe();
         let mut needs_initial_catchup = self.ctx.bootstrap.workspaces.is_empty();
+        let mut probe_immediately = false;
         if needs_initial_catchup {
             tokio::select! {
                 _ = self.root_cancel.cancelled() => return,
@@ -845,7 +856,7 @@ impl CloudCoordinator {
             }
         }
         loop {
-            if !needs_initial_catchup {
+            if !needs_initial_catchup && !probe_immediately {
                 tokio::select! {
                     _ = self.root_cancel.cancelled() => return,
                     _ = ticker.tick() => {}
@@ -856,36 +867,40 @@ impl CloudCoordinator {
                     }
                 }
             }
+            probe_immediately = false;
             match self
                 .refresh_catalog_once(&mut consecutive_unauthorized)
                 .await
             {
                 CatalogRefreshStep::Ok => {
                     needs_initial_catchup = false;
+                    let was_revoked = self.auth_revoked.swap(false, Ordering::SeqCst);
+                    if was_revoked {
+                        self.spawn_missing_workspace_bootstraps();
+                    }
                     outage_tracker.on_catalog_ok(self.ctx.clock.now_monotonic_ms().as_u64());
                     backoff = StreamBackoff::new(StreamBackoff::seed_for(
                         0x4341_5441_4C4F_4752,
                         &[&self.ctx.machine_id],
                     ));
                 }
-                CatalogRefreshStep::StopRevoked => {
-                    self.handle_auth_revoked();
-                    loop {
-                        tokio::select! {
-                            _ = self.root_cancel.cancelled() => return,
-                            changed = catalog_rx.changed() => {
-                                if changed.is_err() {
-                                    return;
-                                }
-                                if !self.auth_revoked.load(Ordering::SeqCst) {
-                                    consecutive_unauthorized = 0;
-                                    backoff = StreamBackoff::new(StreamBackoff::seed_for(
-                                        0x4341_5441_4C4F_4752,
-                                        &[&self.ctx.machine_id],
-                                    ));
-                                    break;
-                                }
+                CatalogRefreshStep::StopRevoked(ref revocation) => {
+                    self.handle_auth_revoked(revocation);
+                    tokio::select! {
+                        _ = self.root_cancel.cancelled() => return,
+                        changed = catalog_rx.changed() => {
+                            if changed.is_err() {
+                                return;
                             }
+                            // Always probe once on manual recheck / wakeup, even when
+                            // auth_revoked is still set (e.g. in-memory sessions or
+                            // backend recovery without disk credential rotation).
+                            consecutive_unauthorized = 0;
+                            backoff = StreamBackoff::new(StreamBackoff::seed_for(
+                                0x4341_5441_4C4F_4752,
+                                &[&self.ctx.machine_id],
+                            ));
+                            probe_immediately = true;
                         }
                     }
                 }

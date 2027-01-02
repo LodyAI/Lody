@@ -149,7 +149,13 @@ fn classify_structured_convex_code(
 ) -> Option<PortError> {
     match code.to_ascii_uppercase().as_str() {
         "AUTH_EXPIRED" | "TOKEN_EXPIRED" => Some(PortError::auth_expired(msg)),
-        "UNAUTHORIZED" | "INVALID_TOKEN" | "AUTH_REVOKED" => Some(PortError::auth_revoked(msg)),
+        "UNAUTHORIZED" | "INVALID_TOKEN" | "AUTH_REVOKED" => {
+            Some(PortError::auth_revoked(msg).with_source(
+                crate::cloud_config::ExplicitRevocationReason::ServerCode(
+                    code.to_ascii_uppercase(),
+                ),
+            ))
+        }
         "FORBIDDEN" | "NOT_A_MEMBER" | "NOT_AUTHORIZED" => {
             Some(PortError::with_code(ErrorCode::Forbidden, msg))
         }
@@ -185,7 +191,9 @@ fn classify_e2ee_structured_code(
         | "e2ee_not_authenticated"
         | "e2ee_invalid_credential"
         | "e2ee_pairing_key_revoked"
-        | "e2ee_pairing_mac_invalid" => Some(PortError::auth_revoked(msg)),
+        | "e2ee_pairing_mac_invalid" => Some(PortError::auth_revoked(msg).with_source(
+            crate::cloud_config::ExplicitRevocationReason::ServerCode(code.to_string()),
+        )),
         "e2ee_pairing_forbidden" | "e2ee_pairing_unavailable" => {
             Some(PortError::with_code(ErrorCode::Forbidden, msg))
         }
@@ -351,7 +359,7 @@ pub(crate) fn classify_convex_envelope_error(
         || lower.contains("invalid token")
         || lower.contains("token is not valid")
     {
-        return PortError::auth_revoked(msg);
+        return PortError::with_code(ErrorCode::Unauthorized, msg);
     }
     if lower.contains("forbidden")
         || lower.contains("not_a_member")
@@ -873,7 +881,8 @@ pub fn discover_cloud_catalog_with_e2ee_blocking(
             PortError::from_source(PortErrorKind::Internal, format!("workspace list: {e}"), e)
         })?;
     if !parsed.valid {
-        return Err(PortError::auth_revoked("cloud cli token is not valid"));
+        return Err(PortError::auth_revoked("cloud cli token is not valid")
+            .with_source(crate::cloud_config::ExplicitRevocationReason::TokenInvalid));
     }
     let user_id = parsed
         .user_id

@@ -465,7 +465,7 @@ async fn single_401_recovers_via_bound_reload_and_explicit_revocation_isolates_d
     )
     .unwrap();
     let step3 = coord.refresh_catalog_once(&mut consecutive_401).await;
-    assert_eq!(step3, CatalogRefreshStep::StopRevoked);
+    assert!(matches!(step3, CatalogRefreshStep::StopRevoked(_)));
     assert!(coord.auth_revoked.load(Ordering::SeqCst));
 
     root_cancel.cancel();
@@ -1035,9 +1035,12 @@ async fn stop_revoked_closes_active_links_and_cancels_turns_while_network_errors
     let step = coord
         .refresh_catalog_once(&mut consecutive_unauthorized)
         .await;
-    assert!(matches!(step, CatalogRefreshStep::StopRevoked));
+    let revocation = match step {
+        CatalogRefreshStep::StopRevoked(proof) => proof,
+        other => panic!("expected StopRevoked, got {other:?}"),
+    };
     assert!(coord.auth_revoked.load(Ordering::SeqCst));
-    coord.handle_auth_revoked();
+    coord.handle_auth_revoked(&revocation);
     assert!(
         link.cancel.is_cancelled(),
         "StopRevoked must close active workspace links"
@@ -1067,8 +1070,10 @@ async fn auth_revoked_hook_fires_only_on_stop_revoked_and_preserves_creds_on_403
         build_coordinator(&base_url, dir.path(), "cli_tok_1", "u_test", &[]);
     let revoked_tokens: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let revoked_capture = Arc::clone(&revoked_tokens);
-    coord.session.remote_lifecycle.write().on_auth_revoked = Some(Arc::new(move |tok| {
-        revoked_capture.lock().push(tok);
+    coord.session.remote_lifecycle.write().on_auth_revoked = Some(Arc::new(move |proof| {
+        revoked_capture
+            .lock()
+            .push(proof.rejected_token().to_string());
     }));
 
     // 1. 403 Forbidden must NOT fire the revocation hook or clear credentials.json.
@@ -1083,15 +1088,16 @@ async fn auth_revoked_hook_fires_only_on_stop_revoked_and_preserves_creds_on_403
     //    compare-and-clear removes credentials.json when it still holds that token.
     *state.catalog_status_override.lock() = None;
     let step_1 = coord.refresh_catalog_once(&mut consecutive_401).await;
-    let step_revoked = if matches!(step_1, CatalogRefreshStep::StopRevoked) {
-        step_1
-    } else {
-        coord.refresh_catalog_once(&mut consecutive_401).await
+    let revocation = match step_1 {
+        CatalogRefreshStep::StopRevoked(proof) => proof,
+        _ => match coord.refresh_catalog_once(&mut consecutive_401).await {
+            CatalogRefreshStep::StopRevoked(proof) => proof,
+            other => panic!("expected StopRevoked, got {other:?}"),
+        },
     };
-    assert_eq!(step_revoked, CatalogRefreshStep::StopRevoked);
     assert_eq!(revoked_tokens.lock().as_slice(), &["cli_tok_1".to_string()]);
     assert_eq!(
-        clear_rejected_cloud_credentials(dir.path(), "cli_tok_1"),
+        clear_rejected_cloud_credentials(dir.path(), &revocation),
         RejectedCredentialCleanupResult::Cleared
     );
     assert!(!creds_path.exists());
@@ -1107,8 +1113,10 @@ async fn auth_revoked_hook_fires_only_on_stop_revoked_and_preserves_creds_on_403
         .session
         .remote_lifecycle
         .write()
-        .on_auth_revoked = Some(Arc::new(move |tok| {
-        revoked_offline.lock().push(tok);
+        .on_auth_revoked = Some(Arc::new(move |proof| {
+        revoked_offline
+            .lock()
+            .push(proof.rejected_token().to_string());
     }));
     let mut offline_401 = 0u32;
     let step_offline = coord_offline.refresh_catalog_once(&mut offline_401).await;
@@ -1118,6 +1126,314 @@ async fn auth_revoked_hook_fires_only_on_stop_revoked_and_preserves_creds_on_403
 
     cancel_offline.cancel();
     root_cancel.cancel();
+}
+
+#[tokio::test]
+async fn plain_401_retries_without_revoking_disconnecting_or_clearing_creds_and_recovers() {
+    let state = Arc::new(MockAuthServerState::default());
+    *state.catalog_user_id.lock() = "user_a".to_string();
+    *state.catalog_workspaces.lock() = vec!["ws_alpha".to_string()];
+    state
+        .valid_cli_tokens
+        .lock()
+        .insert("cli_tok_1".to_string());
+    state
+        .valid_cli_tokens
+        .lock()
+        .insert("cli_tok_2".to_string());
+    *state.catalog_status_override.lock() = Some(StatusCode::UNAUTHORIZED);
+    let (origin, server) = spawn_mock_server(Arc::clone(&state)).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let creds_path = dir.path().join("credentials.json");
+    std::fs::write(
+        &creds_path,
+        json!({ "token": "cli_tok_1", "user": { "id": "user_a" }, "serverOrigin": origin })
+            .to_string(),
+    )
+    .unwrap();
+
+    let revoked_workspaces: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let revoked_ws_capture = Arc::clone(&revoked_workspaces);
+    let hook_fired = Arc::new(AtomicU32::new(0));
+    let hook_capture = Arc::clone(&hook_fired);
+    let (mut coord_arc, root_cancel, clock) =
+        build_coordinator(&origin, dir.path(), "cli_tok_1", "user_a", &["ws_alpha"]);
+    let coord = Arc::get_mut(&mut coord_arc).expect("unique coord");
+    coord.ctx.on_workspace_access_revoked = Some(Arc::new(move |ws: &WorkspaceId| {
+        revoked_ws_capture.lock().push(ws.0.clone());
+    }));
+    coord.session.remote_lifecycle.write().on_auth_revoked = Some(Arc::new(move |_proof| {
+        hook_capture.fetch_add(1, Ordering::SeqCst);
+    }));
+    let coord = coord_arc;
+
+    let link = coord.get_or_create_workspace_link(
+        "ws_alpha",
+        TokenSnapshot {
+            token: SecretString::new("stream-tok"),
+            gateway_base_url: origin.clone(),
+            generation: 1,
+            exp_ms: clock.now_epoch_ms().as_u64() + 300_000,
+        },
+    );
+
+    // 5 consecutive plain HTTP 401s (no revocation code) must all Retry slowly without revoking.
+    let mut consecutive_401 = 0u32;
+    let mut delays = Vec::new();
+    for _ in 0..5 {
+        let step = coord.refresh_catalog_once(&mut consecutive_401).await;
+        match step {
+            CatalogRefreshStep::Retry { retry_after_ms } => delays.push(retry_after_ms),
+            other => panic!("plain 401 must retry, got {other:?}"),
+        }
+        assert!(!coord.auth_revoked.load(Ordering::SeqCst));
+        assert!(!link.cancel.is_cancelled());
+        assert!(!link.auth.is_revoked());
+        assert!(revoked_workspaces.lock().is_empty());
+        assert_eq!(hook_fired.load(Ordering::SeqCst), 0);
+        assert!(creds_path.exists());
+    }
+    assert!(
+        delays
+            .iter()
+            .flatten()
+            .all(|&ms| (5_000..=60_000).contains(&ms)),
+        "plain 401 retries must be slow and capped: {delays:?}"
+    );
+
+    // Rotating to a new credential that also gets a plain HTTP 401 must still Retry (not revoke).
+    std::fs::write(
+        &creds_path,
+        json!({ "token": "cli_tok_2", "user": { "id": "user_a" }, "serverOrigin": origin })
+            .to_string(),
+    )
+    .unwrap();
+    let step_after_rotate = coord.refresh_catalog_once(&mut consecutive_401).await;
+    assert!(
+        matches!(step_after_rotate, CatalogRefreshStep::Retry { .. }),
+        "plain 401 after reload must still retry, got {step_after_rotate:?}"
+    );
+    assert!(!coord.auth_revoked.load(Ordering::SeqCst));
+    assert!(!link.cancel.is_cancelled());
+    assert_eq!(hook_fired.load(Ordering::SeqCst), 0);
+    assert!(creds_path.exists());
+
+    // Service recovers without re-login -> catalog refresh succeeds and resets counter.
+    *state.catalog_status_override.lock() = None;
+    let recovered = coord.refresh_catalog_once(&mut consecutive_401).await;
+    assert_eq!(recovered, CatalogRefreshStep::Ok);
+    assert_eq!(consecutive_401, 0);
+    assert!(!coord.auth_revoked.load(Ordering::SeqCst));
+    assert!(!link.cancel.is_cancelled());
+
+    root_cancel.cancel();
+    server.abort();
+}
+
+#[tokio::test]
+async fn manual_recheck_probes_once_even_when_auth_revoked_is_set() {
+    let state = Arc::new(MockAuthServerState::default());
+    *state.catalog_user_id.lock() = "user_a".to_string();
+    *state.catalog_workspaces.lock() = vec!["ws_alpha".to_string()];
+    // Initially token is invalid -> explicit AUTH_REVOKED parks refresh_catalog_loop.
+    let (origin, server) = spawn_mock_server(Arc::clone(&state)).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("credentials.json"),
+        json!({ "token": "cli_tok_1", "user": { "id": "user_a" }, "serverOrigin": origin })
+            .to_string(),
+    )
+    .unwrap();
+
+    let (coord, root_cancel, _clock) =
+        build_coordinator(&origin, dir.path(), "cli_tok_1", "user_a", &["ws_alpha"]);
+    let loop_coord = Arc::clone(&coord);
+    let loop_task = tokio::spawn(async move {
+        loop_coord.refresh_catalog_loop().await;
+    });
+
+    // Wake until the loop subscribes, hits AUTH_REVOKED, and parks in StopRevoked.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !coord.auth_revoked.load(Ordering::SeqCst) {
+            assert!(coord.trigger_cloud_recheck_internal());
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected loop to enter auth_revoked");
+
+    // Server accepts the SAME token again; credentials.json is NOT changed.
+    state
+        .valid_cli_tokens
+        .lock()
+        .insert("cli_tok_1".to_string());
+    let calls_before = state.catalog_calls.load(Ordering::SeqCst);
+    assert!(coord.trigger_cloud_recheck_internal());
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while coord.auth_revoked.load(Ordering::SeqCst)
+            || state.catalog_calls.load(Ordering::SeqCst) <= calls_before
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("manual recheck must probe once and recover when server accepts");
+    assert!(state.catalog_calls.load(Ordering::SeqCst) > calls_before);
+
+    root_cancel.cancel();
+    drop(loop_task.await);
+    server.abort();
+}
+
+#[tokio::test]
+async fn explicit_valid_false_revocation_stops_disconnects_and_clears_creds() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/api/query",
+        post(|| async {
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "status": "success",
+                    "value": { "valid": false, "userId": null, "workspaces": [] }
+                })),
+            )
+        }),
+    );
+    let server = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let creds_path = dir.path().join("credentials.json");
+    std::fs::write(
+        &creds_path,
+        json!({ "token": "cli_tok_revoked", "user": { "id": "user_a" }, "serverOrigin": origin })
+            .to_string(),
+    )
+    .unwrap();
+
+    let revoked_workspaces: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let ws_cap = Arc::clone(&revoked_workspaces);
+    let hook_proofs = Arc::new(Mutex::new(Vec::new()));
+    let hook_cap = Arc::clone(&hook_proofs);
+
+    let (mut coord_arc, root_cancel, clock) = build_coordinator(
+        &origin,
+        dir.path(),
+        "cli_tok_revoked",
+        "user_a",
+        &["ws_alpha"],
+    );
+    let coord = Arc::get_mut(&mut coord_arc).expect("unique coord");
+    coord.ctx.on_workspace_access_revoked = Some(Arc::new(move |ws: &WorkspaceId| {
+        ws_cap.lock().push(ws.0.clone());
+    }));
+    coord.session.remote_lifecycle.write().on_auth_revoked = Some(Arc::new(move |proof| {
+        hook_cap.lock().push(proof);
+    }));
+    let coord = coord_arc;
+    let link = coord.get_or_create_workspace_link(
+        "ws_alpha",
+        TokenSnapshot {
+            token: SecretString::new("stream-tok"),
+            gateway_base_url: origin.clone(),
+            generation: 1,
+            exp_ms: clock.now_epoch_ms().as_u64() + 300_000,
+        },
+    );
+
+    let mut consecutive_401 = 0u32;
+    let step = coord.refresh_catalog_once(&mut consecutive_401).await;
+    let revocation = match step {
+        CatalogRefreshStep::StopRevoked(proof) => proof,
+        other => panic!("expected StopRevoked, got {other:?}"),
+    };
+    assert_eq!(
+        revocation.reason(),
+        &crate::cloud_config::ExplicitRevocationReason::TokenInvalid
+    );
+    assert!(coord.auth_revoked.load(Ordering::SeqCst));
+    coord.handle_auth_revoked(&revocation);
+    assert!(link.cancel.is_cancelled());
+    assert_eq!(
+        revoked_workspaces.lock().as_slice(),
+        &["ws_alpha".to_string()]
+    );
+    assert_eq!(hook_proofs.lock().len(), 1);
+    assert_eq!(
+        crate::cloud_config::clear_rejected_cloud_credentials(dir.path(), &revocation),
+        crate::cloud_config::RejectedCredentialCleanupResult::Cleared
+    );
+    assert!(!creds_path.exists());
+
+    // Plain 401 cannot construct ExplicitCredentialRevocation.
+    assert!(
+        crate::cloud_config::ExplicitCredentialRevocation::from_port_error(
+            "cli_tok_revoked",
+            &PortError::with_code(lody_ports::ErrorCode::Unauthorized, "plain 401"),
+        )
+        .is_none()
+    );
+
+    root_cancel.cancel();
+    server.abort();
+}
+
+#[tokio::test]
+async fn account_switch_on_reload_is_rejected_without_deleting_new_account_creds() {
+    let state = Arc::new(MockAuthServerState::default());
+    *state.catalog_user_id.lock() = "user_a".to_string();
+    *state.catalog_workspaces.lock() = vec!["ws_alpha".to_string()];
+    *state.catalog_status_override.lock() = Some(StatusCode::UNAUTHORIZED);
+    let (origin, server) = spawn_mock_server(Arc::clone(&state)).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let creds_path = dir.path().join("credentials.json");
+    // Credentials file now belongs to a different account (user_b).
+    std::fs::write(
+        &creds_path,
+        json!({ "token": "cli_tok_bob", "user": { "id": "user_b" }, "serverOrigin": origin })
+            .to_string(),
+    )
+    .unwrap();
+
+    let (coord, root_cancel, _clock) = build_coordinator(
+        &origin,
+        dir.path(),
+        "cli_tok_alice",
+        "user_a",
+        &["ws_alpha"],
+    );
+    let mut consecutive_401 = 0u32;
+    let step = coord.refresh_catalog_once(&mut consecutive_401).await;
+    assert!(
+        matches!(step, CatalogRefreshStep::Retry { .. }),
+        "plain 401 with mismatched reload must not fabricate revocation: {step:?}"
+    );
+    assert!(
+        creds_path.exists(),
+        "must never delete another account's credentials.json"
+    );
+    assert_eq!(
+        coord.current_convex().config().credentials.token,
+        "cli_tok_alice"
+    );
+
+    // Explicit account-mismatch cleanup targeting alice's old token also preserves bob's file.
+    let proof =
+        crate::cloud_config::ExplicitCredentialRevocation::account_mismatch("cli_tok_alice");
+    assert_eq!(
+        crate::cloud_config::clear_rejected_cloud_credentials(dir.path(), &proof),
+        crate::cloud_config::RejectedCredentialCleanupResult::NotCurrent
+    );
+    assert!(creds_path.exists());
+
+    root_cancel.cancel();
+    server.abort();
 }
 
 struct DeletedSessionSyncPort(&'static str);

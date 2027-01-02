@@ -786,7 +786,7 @@ impl CloudCoordinator {
         err: &PortError,
     ) {
         self.record_registration_failure(workspace_id, err, true);
-        if err.disposition.is_auth_revoked() || err.kind == PortErrorKind::Unauthorized {
+        if err.disposition.is_auth_revoked() {
             link.auth.revoke("machine registration credentials revoked");
         }
         self.remove_workspace(workspace_id);

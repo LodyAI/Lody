@@ -244,8 +244,12 @@ mod tests {
                 .default_disposition()
                 .is_auth_revoked()
         );
+        assert_eq!(
+            ErrorCode::Unauthorized.default_disposition(),
+            ErrorDisposition::AuthExpired
+        );
         assert!(
-            ErrorCode::Unauthorized
+            !ErrorCode::Unauthorized
                 .default_disposition()
                 .is_auth_revoked()
         );

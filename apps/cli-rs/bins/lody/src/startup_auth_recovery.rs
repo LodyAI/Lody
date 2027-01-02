@@ -1,6 +1,6 @@
 use lody_backend::{
-    CLI_EXIT_CODE_AUTH_FAILURE, CLI_EXIT_CODE_RETRYABLE_STARTUP, RejectedCredentialCleanupResult,
-    clear_rejected_cloud_credentials,
+    CLI_EXIT_CODE_AUTH_FAILURE, CLI_EXIT_CODE_RETRYABLE_STARTUP, ExplicitCredentialRevocation,
+    RejectedCredentialCleanupResult, clear_rejected_cloud_credentials,
 };
 use lody_env::HostEnv;
 use std::path::Path;
@@ -76,7 +76,7 @@ pub(crate) fn resolve_rejected_credential_recovery(
 
 pub(crate) fn recover_rejected_startup_credential(
     data_dir: &Path,
-    rejected_token: &str,
+    revocation: &ExplicitCredentialRevocation,
     paired_workspace: bool,
     electron_managed: bool,
     auth_failure_exit_code: u8,
@@ -87,14 +87,20 @@ pub(crate) fn recover_rejected_startup_credential(
             reason: "Machine access revoked; pair again",
         };
     }
-    let cleanup = clear_rejected_cloud_credentials(data_dir, rejected_token);
+    let cleanup = clear_rejected_cloud_credentials(data_dir, revocation);
     resolve_rejected_credential_recovery(cleanup, electron_managed, auth_failure_exit_code)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lody_ports::PortError;
     use std::fs;
+
+    fn revoked_proof(token: &str) -> ExplicitCredentialRevocation {
+        ExplicitCredentialRevocation::from_port_error(token, &PortError::auth_revoked("revoked"))
+            .expect("explicit revocation proof")
+    }
 
     #[test]
     fn compare_and_clear_removes_only_matching_rejected_credential() {
@@ -103,13 +109,24 @@ mod tests {
         fs::write(&creds_path, r#"{"token":"tok_old"}"#).expect("write old creds");
 
         // Mismatched token (credential already rotated) -> preserve file and exit 44.
-        let rotated = recover_rejected_startup_credential(dir.path(), "tok_stale", false, false, 2);
+        let rotated = recover_rejected_startup_credential(
+            dir.path(),
+            &revoked_proof("tok_stale"),
+            false,
+            false,
+            2,
+        );
         assert_eq!(rotated.exit_code, CLI_EXIT_CODE_RETRYABLE_STARTUP as u8);
         assert!(creds_path.exists());
 
         // Matching token in electron-managed mode -> clear file and exit 44.
-        let cleared_electron =
-            recover_rejected_startup_credential(dir.path(), "tok_old", false, true, 2);
+        let cleared_electron = recover_rejected_startup_credential(
+            dir.path(),
+            &revoked_proof("tok_old"),
+            false,
+            true,
+            2,
+        );
         assert_eq!(
             cleared_electron.exit_code,
             CLI_EXIT_CODE_RETRYABLE_STARTUP as u8
@@ -118,8 +135,13 @@ mod tests {
 
         // Matching token in standalone daemon mode -> clear file and exit auth_failure_exit_code.
         fs::write(&creds_path, r#"{"token":"tok_bad"}"#).expect("write bad creds");
-        let cleared_daemon =
-            recover_rejected_startup_credential(dir.path(), "tok_bad", false, false, 2);
+        let cleared_daemon = recover_rejected_startup_credential(
+            dir.path(),
+            &revoked_proof("tok_bad"),
+            false,
+            false,
+            2,
+        );
         assert_eq!(cleared_daemon.exit_code, 2);
         assert!(!creds_path.exists());
     }
@@ -130,7 +152,13 @@ mod tests {
         let creds_path = dir.path().join("credentials.json");
         fs::write(&creds_path, r#"{"token":"tok_keep"}"#).expect("write creds");
 
-        let paired = recover_rejected_startup_credential(dir.path(), "tok_keep", true, true, 2);
+        let paired = recover_rejected_startup_credential(
+            dir.path(),
+            &revoked_proof("tok_keep"),
+            true,
+            true,
+            2,
+        );
         assert_eq!(paired.exit_code, 2);
         assert!(creds_path.exists());
 

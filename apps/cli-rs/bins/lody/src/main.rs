@@ -1640,16 +1640,20 @@ fn main() -> ExitCode {
                             startup_auth_recovery::is_electron_managed_host(&host_env);
                         let auth_failure_exit_code =
                             startup_auth_recovery::auth_failure_exit_code_for_host(&host_env);
-                        bridge.set_auth_revoked_hook(Some(Arc::new(move |rejected_token| {
+                        bridge.set_auth_revoked_hook(Some(Arc::new(move |revocation| {
                             let recovery =
                                 startup_auth_recovery::recover_rejected_startup_credential(
                                     &creds_dir,
-                                    &rejected_token,
+                                    &revocation,
                                     false,
                                     electron_managed,
                                     auth_failure_exit_code,
                                 );
-                            eprintln!("CLI credential revoked: {}", recovery.reason);
+                            eprintln!(
+                                "CLI credential revoked ({}): {}",
+                                revocation.reason(),
+                                recovery.reason
+                            );
                             exit_code_slot
                                 .store(recovery.exit_code, std::sync::atomic::Ordering::SeqCst);
                             cancel.cancel();

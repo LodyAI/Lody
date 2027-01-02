@@ -142,7 +142,7 @@ impl ErrorCode {
             | Self::SessionAmbiguous
             | Self::Forbidden
             | Self::EntitlementReadOnly => ErrorDisposition::ClientInvalid,
-            Self::Unauthorized => ErrorDisposition::AuthRevoked,
+            Self::Unauthorized => ErrorDisposition::AuthExpired,
             Self::AuthExpired => ErrorDisposition::AuthExpired,
             Self::MachineIdMismatch
             | Self::Conflict
@@ -268,12 +268,18 @@ impl PortError {
         self.code
     }
 
-    /// Returns the disposition derived from `self.code` (preserving `retry_after_ms` override).
+    /// Returns the disposition derived from `self.code` (preserving `retry_after_ms` override
+    /// and explicit `AuthRevoked` constructed via [`PortError::auth_revoked`]).
     pub fn disposition(&self) -> ErrorDisposition {
         match self.code.default_disposition() {
             ErrorDisposition::Retryable { .. } => ErrorDisposition::Retryable {
                 retry_after_ms: self.retry_after_ms,
             },
+            _ if self.code == ErrorCode::Unauthorized
+                && self.disposition == ErrorDisposition::AuthRevoked =>
+            {
+                ErrorDisposition::AuthRevoked
+            }
             other => other,
         }
     }
@@ -360,8 +366,9 @@ impl PortError {
     }
 
     pub fn auth_revoked(message: impl Into<String>) -> Self {
-        Self::with_code(ErrorCode::Unauthorized, message)
-            .with_disposition(ErrorDisposition::AuthRevoked)
+        let mut err = Self::with_code(ErrorCode::Unauthorized, message);
+        err.disposition = ErrorDisposition::AuthRevoked;
+        err
     }
 
     pub fn machine_id_mismatch() -> Self {
@@ -434,11 +441,24 @@ mod tests {
 
     #[test]
     fn error_code_and_disposition_constructors_map_consistently() {
-        let auth = PortError::auth_revoked("token expired");
+        let auth = PortError::auth_revoked("token revoked");
         assert_eq!(auth.code, ErrorCode::Unauthorized);
         assert_eq!(auth.code.as_str(), "unauthorized");
         assert!(auth.disposition.is_auth_revoked());
+        assert!(auth.disposition().is_auth_revoked());
         assert!(!auth.disposition.is_retryable());
+
+        let plain_401 = PortError::with_code(ErrorCode::Unauthorized, "plain 401");
+        assert_eq!(plain_401.code(), ErrorCode::Unauthorized);
+        assert_eq!(plain_401.kind(), PortErrorKind::Unauthorized);
+        assert_eq!(plain_401.disposition(), ErrorDisposition::AuthExpired);
+        assert!(plain_401.disposition().is_auth_expired());
+        assert!(!plain_401.disposition().is_auth_revoked());
+
+        let forged = PortError::with_code(ErrorCode::Unauthorized, "plain 401")
+            .with_disposition(ErrorDisposition::AuthRevoked);
+        assert_eq!(forged.disposition(), ErrorDisposition::AuthExpired);
+        assert!(!forged.disposition().is_auth_revoked());
 
         let retry = PortError::retryable("gateway busy", Some(2500));
         assert_eq!(retry.code, ErrorCode::UpstreamUnavailable);

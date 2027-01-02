@@ -254,17 +254,88 @@ pub enum RejectedCredentialCleanupResult {
     Failed,
 }
 
-/// Removes `data_dir/credentials.json` only if it still holds `rejected_token`,
+/// Reason a credential was explicitly revoked by the server (never a plain HTTP 401).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExplicitRevocationReason {
+    /// `deviceAuth:listMyWorkspacesForCliToken` returned `{ valid: false }`.
+    TokenInvalid,
+    /// Structured server revocation error code (`AUTH_REVOKED`, `INVALID_TOKEN`, etc.).
+    ServerCode(String),
+    /// Account mismatch detected when reloading credentials or refreshing the catalog.
+    AccountMismatch,
+}
+
+impl std::fmt::Display for ExplicitRevocationReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TokenInvalid => f.write_str("token_invalid"),
+            Self::ServerCode(code) => write!(f, "server_code:{code}"),
+            Self::AccountMismatch => f.write_str("account_mismatch"),
+        }
+    }
+}
+
+impl std::error::Error for ExplicitRevocationReason {}
+
+/// Compile-time proof that a credential was explicitly revoked by the server
+/// (or bound to a different account). Plain HTTP 401 / `AuthExpired` errors cannot
+/// construct this type, so callers cannot clear credentials or broadcast revocation
+/// without explicit evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplicitCredentialRevocation {
+    rejected_token: String,
+    reason: ExplicitRevocationReason,
+}
+
+impl ExplicitCredentialRevocation {
+    /// Constructs proof ONLY when `err` carries an explicit `AuthRevoked` disposition.
+    /// Returns `None` for plain HTTP 401 / `AuthExpired` and all other errors.
+    pub fn from_port_error(rejected_token: impl Into<String>, err: &PortError) -> Option<Self> {
+        if !err.disposition().is_auth_revoked() {
+            return None;
+        }
+        let reason = err
+            .source
+            .as_deref()
+            .and_then(|src| src.downcast_ref::<ExplicitRevocationReason>())
+            .cloned()
+            .unwrap_or_else(|| {
+                ExplicitRevocationReason::ServerCode(err.code().as_str().to_string())
+            });
+        Some(Self {
+            rejected_token: rejected_token.into(),
+            reason,
+        })
+    }
+
+    /// Constructs proof for an explicit account switch / mismatch.
+    pub fn account_mismatch(rejected_token: impl Into<String>) -> Self {
+        Self {
+            rejected_token: rejected_token.into(),
+            reason: ExplicitRevocationReason::AccountMismatch,
+        }
+    }
+
+    pub fn rejected_token(&self) -> &str {
+        &self.rejected_token
+    }
+
+    pub fn reason(&self) -> &ExplicitRevocationReason {
+        &self.reason
+    }
+}
+
+/// Removes `data_dir/credentials.json` only if it still holds the explicitly revoked token,
 /// matching TS `clearRejectedToken` in `start-auth-recovery.ts`.
 pub fn clear_rejected_cloud_credentials(
     data_dir: &Path,
-    rejected_token: &str,
+    revocation: &ExplicitCredentialRevocation,
 ) -> RejectedCredentialCleanupResult {
     let creds_path = data_dir.join("credentials.json");
     let Some(current) = read_cloud_credentials(data_dir) else {
         return RejectedCredentialCleanupResult::NotCurrent;
     };
-    if current.token != rejected_token {
+    if current.token != revocation.rejected_token() {
         return RejectedCredentialCleanupResult::NotCurrent;
     }
     match fs::remove_file(&creds_path) {
