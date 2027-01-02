@@ -1,7 +1,5 @@
 import {
   MAX_INLINE_PLUGIN_TOOL_OUTPUT_BYTES,
-  MAX_PACKED_CLIENT_BUNDLE_BYTES,
-  MAX_PLUGIN_RPC_REQUEST_BYTES,
   defineMutation,
   defineQuery,
   lodyCommands,
@@ -58,8 +56,6 @@ defineQuery('workspace', 'invalid.workspaceQuery', {
 });
 
 export const inlineBudgetCheck: 16384 = MAX_INLINE_PLUGIN_TOOL_OUTPUT_BYTES;
-export const rpcRequestBudgetCheck: 262144 = MAX_PLUGIN_RPC_REQUEST_BYTES;
-export const packedClientBundleBudgetCheck: 4194304 = MAX_PACKED_CLIENT_BUNDLE_BYTES;
 
 export const validManifest: PluginManifest = {
   id: 'test-report',
@@ -519,9 +515,6 @@ export function verifyHostCommandContracts(workspace: WorkspaceRef, session: Ses
   void pinMutation.mutate({ pinned: true });
   void lody.execute(session, lodyCommands.sessionUpdateTitle, {
     title: 'Refined Title',
-  });
-  void lody.execute(workspace, lodyCommands.pinSectionCreate, {
-    name: 'Urgent Reviews',
   });
   // @ts-expect-error Session-scoped host commands reject WorkspaceRef targets at compile time.
   void lody.execute(workspace, lodyCommands.sessionSettle);

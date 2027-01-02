@@ -3,8 +3,6 @@ import {
   MAX_PLUGIN_ANNOTATION_BYTES,
   MAX_UNSTABLE_SNAPSHOT_BYTES,
   MAX_INLINE_PLUGIN_TOOL_OUTPUT_BYTES,
-  MAX_PACKED_CLIENT_BUNDLE_BYTES,
-  MAX_PLUGIN_RPC_REQUEST_BYTES,
   lodyCommands,
   lodyQueries,
   type AttachmentItem,
@@ -42,8 +40,6 @@ export {
   MAX_PLUGIN_ANNOTATION_BYTES,
   MAX_UNSTABLE_SNAPSHOT_BYTES,
   MAX_INLINE_PLUGIN_TOOL_OUTPUT_BYTES,
-  MAX_PACKED_CLIENT_BUNDLE_BYTES,
-  MAX_PLUGIN_RPC_REQUEST_BYTES,
   lodyCommands,
   lodyQueries,
   type CreateSessionRequest,
@@ -109,10 +105,7 @@ export interface MachineBaseContext {
   readonly config: Readonly<Record<string, ReadonlyJsonPrimitive | undefined>>;
   readonly signal: AbortSignal;
   readonly lody: MachineHostPort;
-  invalidate<QS extends MachinePluginScope>(
-    descriptor: QueryDescriptor<QS, z.ZodType, z.ZodType>,
-    target?: ScopeTarget<QS>
-  ): void;
+  invalidate(descriptor?: QueryDescriptor): void;
 }
 
 export interface MachineContext<

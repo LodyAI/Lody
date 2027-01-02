@@ -94,7 +94,7 @@ export default defineMachinePlugin((machine) => {
     const key = pinKey(ctx.target.projectId, input.issueId);
     if (input.pinned) await ctx.storage.set(key, true);
     else await ctx.storage.delete(key);
-    ctx.invalidate(listIssuesQuery, ctx.target);
+    ctx.invalidate(listIssuesQuery);
     return { ok: true as const };
   });
 

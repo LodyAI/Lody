@@ -24,14 +24,12 @@ export interface ClientInstallation extends InstallationKey {
   /** Machine-side nonce bumped by `ctx.invalidate`; a change refreshes this plugin's queries. */
   invalidations?: number | string;
   machineId?: string;
-  primary?: boolean;
   admissionKey?: string;
   configurationKey?: string;
   registry: (
     files: StaticAssetFiles,
     signal: AbortSignal,
-    queries: PluginQueryRegistry,
-    primary?: boolean
+    queries: PluginQueryRegistry
   ) => ClientPluginRegistry;
 }
 interface Slot {
@@ -127,14 +125,8 @@ export class ClientPluginHost {
         return;
       }
       const definition = install.definition;
-      signal.throwIfAborted();
-      if (pluginSafeMode()) {
-        endShellGeneration(signal);
-        slot.controller.abort();
-        return;
-      }
       const queries = new PluginQueryRegistry(signal);
-      const registry = install.registry(files, signal, queries, install.primary);
+      const registry = install.registry(files, signal, queries);
       slot.queries = queries;
       slot.cleanup = definition?.register(registry) || undefined;
       finishShellGeneration(signal);

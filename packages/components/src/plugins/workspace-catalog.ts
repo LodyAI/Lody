@@ -187,19 +187,6 @@ export async function readPluginCatalog(
               if (reply.type !== 'plugin/control' || !('inspection' in reply))
                 throw Error('Unexpected secret response');
             },
-            inspect: async () => {
-              const result = await request(
-                target,
-                {
-                  method: 'plugin/control',
-                  params: { pluginId, clientDigest: row.clientDigest, action: 'inspect' },
-                },
-                { requireLocal: response.transport === 'local' }
-              );
-              if (result.type !== 'plugin/control' || !('inspection' in result))
-                throw Error('Unexpected inspection response');
-              return result.inspection;
-            },
             control: async (action, changes, projectId) => {
               const result = await request(
                 target,

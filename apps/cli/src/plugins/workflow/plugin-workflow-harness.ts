@@ -1,74 +1,27 @@
-import { readFile, realpath, mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
-import { join, sep } from 'node:path';
+import { join } from 'node:path';
 import { Cause, Deferred, Effect, Exit, Scope } from 'effect';
 import { spawnProcess, ProcessReleaseFailed } from '@lody/shared/node/process';
 import type { PluginManifest } from '@lody/shared/plugins/manifest-schema';
 
-export async function readWorkflowContributions(directory: string, manifest: PluginManifest) {
-  const root =
-    manifest.skills?.length ||
-    manifest.agentRoles?.length ||
-    manifest.acpProviders?.length ||
-    manifest.mcpServers?.length
-      ? await realpath(directory)
-      : directory;
-  const qualify = (id: string) => `plugin:${manifest.id}:${id}`;
-  const file = async (p: string) => {
-    const candidate = await realpath(join(root, p));
-    if (!candidate.startsWith(root + sep)) throw Error('Workflow file escapes plugin generation');
-    return candidate;
-  };
-  async function indexed<T extends { id: string }>(entries: Promise<T>[]) {
-    const result = new Map<string, T>();
-    for (const entry of await Promise.all(entries)) {
-      if (result.has(entry.id)) throw Error(`Duplicate workflow contribution: ${entry.id}`);
-      result.set(entry.id, entry);
+export interface WorkflowContributions {
+  root: string;
+  pluginId: string;
+  roles: Map<
+    string,
+    Omit<NonNullable<PluginManifest['agentRoles']>[number], 'skills' | 'mcpServers'> & {
+      skills: string[];
+      mcpServers: string[];
+      prompt: string;
     }
-    return result;
-  }
-  const skills = await indexed(
-    (manifest.skills ?? []).map(async (name) => ({
-      id: qualify(name),
-      name,
-      markdown: await readFile(await file(`skills/${name}/SKILL.md`), 'utf8'),
-    }))
-  );
-  const mcpServers = await indexed(
-    (manifest.mcpServers ?? []).map(async (server) => ({
-      ...server,
-      id: qualify(server.id),
-      entry: await file(server.entry),
-    }))
-  );
-  const acpProviders = await indexed(
-    (manifest.acpProviders ?? []).map(async (provider) => ({
-      ...provider,
-      id: qualify(provider.id),
-    }))
-  );
-  const roles = await indexed(
-    (manifest.agentRoles ?? []).map(async (role) => {
-      const skillIds = (role.skills ?? []).map(qualify),
-        serverIds = (role.mcpServers ?? []).map(qualify);
-      if (
-        skillIds.some((id) => !skills.has(id)) ||
-        serverIds.some((id) => !mcpServers.has(id)) ||
-        (role.defaultProvider?.startsWith('plugin:') && !acpProviders.has(role.defaultProvider))
-      )
-        throw Error(`Unknown workflow binding: ${role.id}`);
-      return {
-        ...role,
-        id: qualify(role.id),
-        skills: skillIds,
-        mcpServers: serverIds,
-        prompt: await readFile(await file(role.promptPath), 'utf8'),
-      };
-    })
-  );
-  return { root, pluginId: manifest.id, roles, skills, mcpServers, acpProviders };
+  >;
+  skills: Map<string, { id: string; name: string; markdown: string }>;
+  mcpServers: Map<string, NonNullable<PluginManifest['mcpServers']>[number]>;
+  acpProviders: Map<string, NonNullable<PluginManifest['acpProviders']>[number]>;
 }
+
 /** Contribution identity: a client-only edit must not age the workflow generation. */
 const contributionsSignature = (
   rows: WorkflowContributions,
@@ -89,7 +42,6 @@ const contributionsSignature = (
     )
     .digest('hex');
 };
-export type WorkflowContributions = Awaited<ReturnType<typeof readWorkflowContributions>>;
 export const makePluginWorkflowHarness = Effect.fnUntraced(function* () {
   const generations = new Map<
     string,

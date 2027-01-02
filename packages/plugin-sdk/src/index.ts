@@ -7,19 +7,6 @@ import type { z } from 'zod';
  */
 export const MAX_INLINE_PLUGIN_TOOL_OUTPUT_BYTES = 16_384;
 
-/**
- * Maximum UTF-8 byte length of a single `plugin/query` or `plugin/mutate` request payload.
- * Sized so encrypted E2EE RPC envelopes fit within a single 1 MiB `purpose 8` frame on the
- * direct Client-to-Machine Iroh P2P fast path without spilling into multi-frame Streams fallback.
- */
-export const MAX_PLUGIN_RPC_REQUEST_BYTES = 262_144;
-
-/**
- * Maximum total byte size of a packed plugin's browser-pure `client.js` + `assets/` archive,
- * staying well within the 16 MiB E2EE paged read response ceiling (`purpose 9` 256 KiB chunks).
- */
-export const MAX_PACKED_CLIENT_BUNDLE_BYTES = 4_194_304;
-
 declare const workspaceRefBrand: unique symbol;
 declare const machineRefBrand: unique symbol;
 declare const projectRefBrand: unique symbol;
@@ -310,10 +297,15 @@ export interface RespondInteractionRequest {
   readonly originTurn?: SignedTurnOrigin;
 }
 
-export interface LodyQueryDescriptor<S extends PluginScope, TInput, TOutput> {
+export interface LodyQueryDescriptor<
+  S extends PluginScope,
+  TInput,
+  TOutput,
+  TId extends string = string,
+> {
   readonly kind: 'lody-query';
   readonly scope: S;
-  readonly id: string;
+  readonly id: TId;
   readonly __types?: { readonly input: TInput; readonly output: TOutput };
 }
 
@@ -687,37 +679,44 @@ export const lodyQueries: {
   readonly machines: LodyQueryDescriptor<
     'workspace',
     { readonly limit?: number } | void,
-    { readonly items: readonly MachineSummary[] }
+    { readonly items: readonly MachineSummary[] },
+    'machines'
   >;
   readonly projects: LodyQueryDescriptor<
     'workspace',
     { readonly limit?: number; readonly cursor?: string } | void,
-    { readonly items: readonly ProjectSummary[]; readonly nextCursor?: string }
+    { readonly items: readonly ProjectSummary[]; readonly nextCursor?: string },
+    'projects'
   >;
   readonly agentRoles: LodyQueryDescriptor<
     'workspace',
     void,
-    { readonly items: readonly AgentRoleSummary[]; readonly synced: boolean }
+    { readonly items: readonly AgentRoleSummary[]; readonly synced: boolean },
+    'agentRoles'
   >;
   readonly agentConfigs: LodyQueryDescriptor<
     'workspace',
     void,
-    { readonly items: readonly AgentProviderSummary[] }
+    { readonly items: readonly AgentProviderSummary[] },
+    'agentConfigs'
   >;
   readonly plugins: LodyQueryDescriptor<
     'workspace',
     void,
-    { readonly items: readonly InstalledPluginSummary[] }
+    { readonly items: readonly InstalledPluginSummary[] },
+    'plugins'
   >;
   readonly members: LodyQueryDescriptor<
     'workspace',
     void,
-    { readonly items: readonly WorkspaceMemberSummary[] }
+    { readonly items: readonly WorkspaceMemberSummary[] },
+    'members'
   >;
   readonly schedules: LodyQueryDescriptor<
     'workspace' | 'machine' | 'project',
     { readonly enabledOnly?: boolean } | void,
-    { readonly items: readonly ScheduleSummary[] }
+    { readonly items: readonly ScheduleSummary[] },
+    'schedules'
   >;
   readonly sessions: LodyQueryDescriptor<
     'workspace' | 'machine' | 'project',
@@ -737,12 +736,14 @@ export const lodyQueries: {
       readonly limit?: number;
       readonly cursor?: string;
     } | void,
-    { readonly items: readonly SessionSummary[]; readonly nextCursor?: string }
+    { readonly items: readonly SessionSummary[]; readonly nextCursor?: string },
+    'sessions'
   >;
   readonly sessionDetail: LodyQueryDescriptor<
     'session',
     { readonly recentTurnLimit?: number } | void,
-    SessionDetail
+    SessionDetail,
+    'sessionDetail'
   >;
   readonly sessionTurns: LodyQueryDescriptor<
     'session',
@@ -750,43 +751,56 @@ export const lodyQueries: {
     {
       readonly items: readonly SessionTurnRecord[];
       readonly nextCursor?: string;
-    }
+    },
+    'sessionTurns'
   >;
   readonly subagentRun: LodyQueryDescriptor<
     'session',
     { readonly runId: string },
-    SubagentRunDetail | null
+    SubagentRunDetail | null,
+    'subagentRun'
   >;
   readonly automations: LodyQueryDescriptor<
     'session',
     void,
-    { readonly items: readonly SessionAutomationSummary[] }
+    { readonly items: readonly SessionAutomationSummary[] },
+    'automations'
   >;
-  readonly gitState: LodyQueryDescriptor<'project' | 'session', void, RepositoryGitState>;
+  readonly gitState: LodyQueryDescriptor<
+    'project' | 'session',
+    void,
+    RepositoryGitState,
+    'gitState'
+  >;
   readonly worktrees: LodyQueryDescriptor<
     'project',
     { readonly limit?: number; readonly cursor?: string } | void,
-    { readonly items: readonly WorktreeEntry[]; readonly nextCursor?: string }
+    { readonly items: readonly WorktreeEntry[]; readonly nextCursor?: string },
+    'worktrees'
   >;
   readonly sessionDiff: LodyQueryDescriptor<
     'session',
     { readonly turnId?: string } | void,
-    SessionDiffSummary
+    SessionDiffSummary,
+    'sessionDiff'
   >;
   readonly filePreview: LodyQueryDescriptor<
     'project' | 'session',
     { readonly path: string; readonly maxBytes?: number },
-    FilePreviewEntry
+    FilePreviewEntry,
+    'filePreview'
   >;
   readonly pullRequests: LodyQueryDescriptor<
     'project',
     { readonly number: number } | { readonly url: string },
-    PullRequestSummary | null
+    PullRequestSummary | null,
+    'pullRequests'
   >;
   readonly skills: LodyQueryDescriptor<
     'machine' | 'project',
     void,
-    { readonly items: readonly SkillSummary[] }
+    { readonly items: readonly SkillSummary[] },
+    'skills'
   >;
 } = {
   machines: { kind: 'lody-query', id: 'machines', scope: 'workspace' },
@@ -883,30 +897,6 @@ export const lodyCommands: {
     },
     void
   >;
-  /** @experimental Reserved for hosts with workspace pin-section support; unavailable in the current host. */
-  readonly pinSectionCreate: LodyCommandDescriptor<
-    'workspace',
-    { readonly sectionId?: string; readonly name: string },
-    { readonly sectionId: string }
-  >;
-  /** @experimental Reserved for hosts with workspace pin-section support; unavailable in the current host. */
-  readonly pinSectionRename: LodyCommandDescriptor<
-    'workspace',
-    { readonly sectionId: string; readonly name: string },
-    void
-  >;
-  /** @experimental Reserved for hosts with workspace pin-section support; unavailable in the current host. */
-  readonly pinSectionMove: LodyCommandDescriptor<
-    'workspace',
-    { readonly sectionId: string; readonly beforeSectionId: string | null },
-    void
-  >;
-  /** @experimental Reserved for hosts with workspace pin-section support; unavailable in the current host. */
-  readonly pinSectionDelete: LodyCommandDescriptor<
-    'workspace',
-    { readonly sectionId: string },
-    void
-  >;
   readonly scheduleSetEnabled: LodyCommandDescriptor<
     'workspace' | 'machine' | 'project',
     { readonly scheduleId: string; readonly enabled: boolean },
@@ -939,10 +929,6 @@ export const lodyCommands: {
   sessionSettle: { kind: 'lody-command', id: 'sessionSettle', scope: 'session' },
   sessionMoveToFocus: { kind: 'lody-command', id: 'sessionMoveToFocus', scope: 'session' },
   sessionMoveOrder: { kind: 'lody-command', id: 'sessionMoveOrder', scope: 'session' },
-  pinSectionCreate: { kind: 'lody-command', id: 'pinSectionCreate', scope: 'workspace' },
-  pinSectionRename: { kind: 'lody-command', id: 'pinSectionRename', scope: 'workspace' },
-  pinSectionMove: { kind: 'lody-command', id: 'pinSectionMove', scope: 'workspace' },
-  pinSectionDelete: { kind: 'lody-command', id: 'pinSectionDelete', scope: 'workspace' },
   scheduleSetEnabled: { kind: 'lody-command', id: 'scheduleSetEnabled', scope: 'workspace' },
   scheduleRunNow: { kind: 'lody-command', id: 'scheduleRunNow', scope: 'workspace' },
 };

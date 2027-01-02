@@ -3,10 +3,8 @@ import { defineMachinePlugin } from '@lody/plugin-sdk/machine';
 import { defineQuery } from '@lody/plugin-sdk';
 import { z } from 'zod';
 import { onTestFinished } from 'vitest';
-import { describe, expect, it } from '@effect/vitest';
-import { Deferred, Effect, Exit, Fiber, Option, Scope } from 'effect';
-import { TestClock } from 'effect/testing';
-import { makePluginInvocations } from './plugin-invocations';
+import { expect, it } from '@effect/vitest';
+import { Effect, Exit, Option, Scope } from 'effect';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -14,46 +12,6 @@ import { processLayer } from '@lody/shared/node/process';
 import { PluginHost, makePluginHostLayer } from './plugin-host';
 import { makePluginWorkflowHarness, type WorkflowContributions } from './plugin-workflow-harness';
 import { PluginStateStore } from '../plugin-state-store';
-
-describe('machine invocation ownership', () => {
-  it.effect('settles a dispatched mutation as uncertain when its generation exits', () =>
-    Effect.gen(function* () {
-      const owner = makePluginInvocations();
-      const sent = yield* Deferred.make<string>();
-      const call = yield* owner
-        .invoke(
-          'mutation',
-          (id) => Deferred.succeed(sent, id).pipe(Effect.asVoid),
-          () => Effect.void
-        )
-        .pipe(Effect.flip, Effect.forkChild);
-      const id = yield* Deferred.await(sent);
-      yield* owner.close();
-      yield* owner.settle(id, { ok: true, data: 'late' });
-      expect((yield* Fiber.join(call)).code).toBe('outcome_unknown');
-    })
-  );
-  it.effect('a tool keeps the longer deadline, then cancels the exact call without replay', () =>
-    Effect.gen(function* () {
-      const owner = makePluginInvocations();
-      const sent = yield* Deferred.make<string>();
-      const cancelled = yield* Deferred.make<string>();
-      const call = yield* owner
-        .invoke(
-          'tool',
-          (id) => Deferred.succeed(sent, id).pipe(Effect.asVoid),
-          (id) => Deferred.succeed(cancelled, id).pipe(Effect.asVoid)
-        )
-        .pipe(Effect.flip, Effect.forkChild);
-      const id = yield* Deferred.await(sent);
-      yield* TestClock.adjust(599999);
-      expect(yield* Deferred.isDone(cancelled)).toBe(false);
-      yield* TestClock.adjust(1);
-      expect(yield* Deferred.await(cancelled)).toBe(id);
-      expect((yield* Fiber.join(call)).code).toBe('outcome_unknown');
-    })
-  );
-});
 
 it('keeps workflow children alive across an identical install and replaces them on change', async () => {
   const root = await mkdtemp(join(tmpdir(), 'lody-workflow-generation-'));

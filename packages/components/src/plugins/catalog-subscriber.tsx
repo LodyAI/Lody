@@ -82,16 +82,7 @@ export function PluginCatalogSubscriber() {
           agentType: p.managedAgent,
         }))
       ),
-      servers: entries.flatMap((i) =>
-        (i.dev.manifest.mcpServers ?? []).map((s) => ({
-          id: `plugin:${i.pluginId}:${s.id}` as import('@lody/shared').McpServerId,
-          name: s.title,
-          description: s.description,
-          transport: s.transport,
-          createdAt: 0,
-          updatedAt: 0,
-        }))
-      ),
+      servers: [],
     });
   }, [owner, runtime, revision, publishWorkflowCatalog]);
   useEffect(() => () => publishWorkflowCatalog(null), [owner, publishWorkflowCatalog]);

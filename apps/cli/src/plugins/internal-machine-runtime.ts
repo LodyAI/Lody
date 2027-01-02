@@ -181,7 +181,7 @@ export function makeInternalMachineRuntime(
           requestArchive: (t: unknown) => call('lody.execute', t, undefined, 'sessionArchive'),
         },
       },
-      invalidate(d: Descriptor, target: unknown) {
+      invalidate(_descriptor?: Descriptor) {
         invalidate();
       },
     };
