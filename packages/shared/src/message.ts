@@ -1072,7 +1072,8 @@ export type LocalSessionControlRequest =
   | SessionPreviewStatusRequest
   | SessionBotDiagnosticsRequest
   | SessionBotTriggersRequest
-  | SessionBotInboxRequest;
+  | SessionBotInboxRequest
+  | SessionBotQuestionRequest;
 
 export type SessionBotRequestsResponse = {
   type: 'session/bot-requests_response';
@@ -1104,6 +1105,23 @@ export type SessionBotInboxResponse = {
   error?: string;
   cardId?: string;
   card?: import('./bot-inbox').BotInboxCardDoc;
+};
+
+export type SessionBotQuestionRequest = {
+  type: 'session/bot-question';
+  machineId: MachineId;
+  workspaceId: WorkspaceId;
+  sessionId: SessionId;
+  action: import('./bot-question').BotQuestionHumanAction;
+};
+
+export type SessionBotQuestionResponse = {
+  type: 'session/bot-question_response';
+  sessionId: SessionId;
+  ok: boolean;
+  error?: string;
+  questionId?: string;
+  question?: import('./bot-question').BotQuestionDoc;
 };
 
 type SessionBotTriggersRequest = {
@@ -1239,7 +1257,8 @@ export type LocalSessionControlResponse =
   | SessionPreviewStatusResponse
   | SessionBotDiagnosticsResponse
   | SessionBotTriggersResponse
-  | SessionBotInboxResponse;
+  | SessionBotInboxResponse
+  | SessionBotQuestionResponse;
 
 export type LocalProjectFileListResult = {
   paths: string[];

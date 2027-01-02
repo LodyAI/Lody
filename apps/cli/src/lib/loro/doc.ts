@@ -37,7 +37,11 @@ import {
   SESSION_LIST_REFRESH_LIMIT,
   type SessionListRead,
 } from '@/session/session-execution';
-import { getLoroSessionHistoryStreamId } from '@lody/shared';
+import {
+  getLoroSessionHistoryStreamId,
+  normalizeBotQuestionDoc,
+  type BotQuestionDoc,
+} from '@lody/shared';
 import {
   nativeNamespaceRemote,
   pullNativeRooms,
@@ -6213,7 +6217,26 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       externalHistoryCursor: state.externalHistoryCursor as SessionDocMeta['externalHistoryCursor'],
       acpRuntimeConfig: state.acpRuntimeConfig as SessionDocMeta['acpRuntimeConfig'],
       workItems: state.workItems as SessionDocMeta['workItems'],
+      botQuestion: state.botQuestion as SessionDocMeta['botQuestion'],
     };
+  }
+
+  readBotQuestion(): BotQuestionDoc | undefined {
+    if (!this.mirror) throw new Error('SessionDocument not initialized');
+    const state = this.mirror.getState() as { botQuestion?: unknown };
+    return normalizeBotQuestionDoc(state.botQuestion);
+  }
+
+  setBotQuestion(question: BotQuestionDoc | undefined): BotQuestionDoc | undefined {
+    if (!this.mirror) throw new Error('SessionDocument not initialized');
+    const normalized = question ? normalizeBotQuestionDoc(question, question.id) : undefined;
+    if (question && !normalized) throw new Error('Invalid Bot question');
+    this.mirror.setState((draft) => {
+      const state = draft as { botQuestion?: unknown };
+      if (normalized) state.botQuestion = normalized;
+      else delete state.botQuestion;
+    });
+    return normalized ?? undefined;
   }
 
   upsertBotWorkItem(

@@ -23,6 +23,7 @@ import {
   BotInboxAttachmentSchema,
   BotInboxOptionSchema,
   BotInboxSubjectSchema,
+  BotQuestionItemSchema,
   BotChannelSettingsPatchSchema,
   BotCollaborationModeSchema,
   BotExternalRefSchema,
@@ -97,10 +98,12 @@ import {
   writeBotCollabRequestInRepo,
 } from '@/bot/bot-catalog';
 import { resolveBotOutboundReplyRef } from '@/bot/bot-reply-context';
+import { BotQuestionService } from '@/bot/bot-question-service';
 import { BotInboxService, type BotInboxManageRequest } from '@/bot/bot-inbox-service';
 import {
   BOT_CONNECTOR_TOOL_NAME,
   BOT_INBOX_TOOL_NAME,
+  BOT_QUESTION_TOOL_NAME,
   BOT_REACT_TOOL_NAME,
   BOT_REQUEST_TOOL_NAME,
   BOT_SEND_MESSAGE_TOOL_NAME,
@@ -486,6 +489,57 @@ const BotInboxManageInputSchema = z
       .max(500)
       .optional()
       .describe('required one-line withdrawal reason for close'),
+  })
+  .strict();
+
+const BotQuestionToolInputSchema = z
+  .object({
+    action: z
+      .enum(['ask', 'cancel'])
+      .describe('ask presents a question; cancel withdraws the open question'),
+    questions: z
+      .array(
+        z
+          .object({
+            id: z
+              .string()
+              .trim()
+              .min(1)
+              .max(128)
+              .optional()
+              .describe('optional stable question id'),
+            header: z
+              .string()
+              .trim()
+              .min(1)
+              .max(60)
+              .describe('short header shown in the question card'),
+            question: z
+              .string()
+              .trim()
+              .min(1)
+              .max(2000)
+              .describe('concise question prompt shown in the composer eyebrow'),
+            options: z
+              .array(z.string().trim().min(1).max(120))
+              .max(8)
+              .optional()
+              .describe('0 options for freeform reply, or 2..8 clickable choices'),
+            allowMultiple: z
+              .boolean()
+              .optional()
+              .describe('true enables multi-select checkboxes instead of single-click selection'),
+            optional: z.boolean().optional().describe('true allows skipping this sub-question'),
+          })
+          .strict()
+      )
+      .min(1)
+      .max(6)
+      .optional()
+      .describe('1 to 6 sub-questions presented in the inline question wizard'),
+    body: z.string().trim().max(MAX_BOT_MESSAGE_CHARS).optional(),
+    attachments: z.array(BotInboxAttachmentSchema).max(6).optional(),
+    questionId: z.string().trim().min(1).max(128).optional(),
   })
   .strict();
 
@@ -1748,6 +1802,77 @@ export function registerBotTools(deps: BotToolsDeps): void {
                 : {}),
             });
             return jsonTextResult({ ok: true, ...result });
+          } catch (error) {
+            return mcpErrorResult(error);
+          }
+        }
+      );
+    }
+
+    if (isToolAllowed(BOT_QUESTION_TOOL_NAME)) {
+      registerSessionTool(
+        BOT_QUESTION_TOOL_NAME,
+        {
+          summary: 'Ask a persistent inline clickable-option question',
+          title: 'Ask inline question',
+          description:
+            'Ask an inline interactive clickable-option question directly in the conversation composer (single-select or multi-select, with optional freeform text reply). At most one inline question may be open per session at a time; use cancel_question if you resolve it autonomously.',
+          inputSchema: BotQuestionToolInputSchema,
+          exemptFromHelp: true,
+        },
+        async (args) => {
+          try {
+            const context = await resolveBotToolContext({
+              toolName: BOT_QUESTION_TOOL_NAME,
+              requireBotSession: true,
+            });
+            if (context.callerUserId && context.callerUserId !== context.daemon.userId) {
+              throw new Error(
+                'lody_bot_question is only available on the Bot owner daemon in this version'
+              );
+            }
+            const service = new BotQuestionService({
+              workspaceId: context.daemon.workspaceId,
+              machineId: context.daemon.machineId,
+              userId: context.daemon.userId,
+              manager: context.daemon.manager,
+              logger: getLogger('bot-question'),
+            });
+            if (args.action === 'cancel') {
+              const question = await service.cancel({
+                sessionId: context.sessionId,
+                meta: context.meta,
+                ...(args.questionId ? { questionId: args.questionId } : {}),
+              });
+              return jsonTextResult({ ok: true, questionId: question.id, question });
+            }
+            if (!args.questions?.length) {
+              throw new Error('questions is required for action ask');
+            }
+            const questions = args.questions.map((item, index) => {
+              const parsed = BotQuestionItemSchema.safeParse({
+                id: item.id ?? `q${index + 1}`,
+                header: item.header,
+                question: item.question,
+                options: (item.options ?? []).map((label) => ({ label })),
+                multiSelect: item.allowMultiple === true,
+                allowCustomAnswer: true,
+                ...(item.optional === true ? { optional: true } : {}),
+              });
+              if (!parsed.success) throw new Error('Invalid inline question item');
+              return parsed.data;
+            });
+            const question = await service.ask({
+              sessionId: context.sessionId,
+              meta: context.meta,
+              questions,
+              ...(args.body ? { body: args.body } : {}),
+              ...(args.attachments ? { attachments: args.attachments } : {}),
+              ...(context.daemon.readActiveAssistantTurnId?.(context.sessionId)
+                ? { turnId: context.daemon.readActiveAssistantTurnId(context.sessionId) }
+                : {}),
+            });
+            return jsonTextResult({ ok: true, questionId: question.id, question });
           } catch (error) {
             return mcpErrorResult(error);
           }

@@ -23,6 +23,8 @@ Talking to the user
   `session_dispatch` for a child, `bot_prompt` for this chat or `client_command` for UI actions.
 - Use `lody_bot_inbox` to manage Needs-you cards (decision/approval/freeform/fyi); the
   card is the user's actionable Inbox entry, not a chat bubble.
+- Use `lody_bot_question` for a blocking inline question with clickable options and
+  optional freeform reply; at most one question may be open per session.
 
 Delegating work
 

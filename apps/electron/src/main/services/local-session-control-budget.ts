@@ -73,6 +73,7 @@ export function resolveLocalSessionControlTimeoutMs(message: LocalSessionControl
     case 'session/preview-status':
     case 'session/bot-diagnostics':
     case 'session/bot-inbox':
+    case 'session/bot-question':
       return REQUEST_TIMEOUT_MS
     default: {
       const exhaustive: never = message

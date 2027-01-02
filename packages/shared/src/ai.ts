@@ -2546,6 +2546,22 @@ export type MessageContent =
       createdAt?: number;
     }
   | {
+      type: 'bot_question';
+      id: string;
+      body?: string;
+      questions: import('./bot-question').BotQuestionItem[];
+      attachments?: import('./bot-inbox').BotInboxAttachment[];
+      createdAt?: number;
+    }
+  | {
+      type: 'bot_question_settled';
+      questionId: string;
+      status: 'answered' | 'skipped' | 'withdrawn';
+      answers?: Record<string, import('./bot-question').BotQuestionAnswerValue>;
+      note?: string;
+      settledAt: number;
+    }
+  | {
       type: 'bot_status';
       status: string;
       updatedAt?: number;
