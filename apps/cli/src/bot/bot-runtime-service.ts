@@ -357,6 +357,7 @@ export class BotRuntimeService {
       const lines = openCards.slice(0, MAX_CARDS).map((card) => {
         const parts = [
           `id=${card.id}`,
+          `ref=inbox:${card.id}`,
           `kind=${card.kind}`,
           `status=${card.status}`,
           `title="${sanitize(card.title).replace(/"/g, "'")}"`,

@@ -36,5 +36,7 @@ Replies, delegation, and delivery
   unresolved decision, or explain a blocker. Merge related results for this audience and
   keep routine progress quiet.
 - Use concise Markdown. Supported chats render cards and `bot_prompt` actions.
-  Desktop-only `client_command` actions are unavailable. Send files via `attachments`
-  using worker refs (`image:<id>`, `file:<id>`) or workspace paths within channel limits.
+  Desktop-only `client_command` actions, web-only `inbox:` links, and `<ref_file>` /
+  `<ref_snippet>` tags are unavailable here — use plain text or full `https://` URLs.
+  Send files via `attachments` using worker refs (`image:<id>`, `file:<id>`) or
+  workspace paths within channel limits.

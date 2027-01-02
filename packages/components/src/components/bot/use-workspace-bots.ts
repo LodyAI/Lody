@@ -19,6 +19,8 @@ import {
   useWorkspaceBotsCatalog,
 } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
+import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
+import { useVisibleLocalProjectsFromMachineIndex } from '@/hooks/use-visible-local-projects';
 import type { SessionSendState } from '@/lib/session-send-status';
 import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
 import {
@@ -27,6 +29,7 @@ import {
   collectBotNeedsYouTaskSessionIds,
   EMPTY_BOT_UNREAD_TRACKER,
   resolveBotSidebarBadgeCount,
+  resolveBotTaskOrigin,
   type BotUnreadTrackerMap,
 } from './bot-task-board-model';
 import type { BotNavigationItem } from './bot-navigation-list';
@@ -107,6 +110,27 @@ export function useWorkspaceBots({
     avatarsByBotId,
   } = useWorkspaceBotsCatalog();
   const { members } = useWorkspaceMembers();
+  const visibleMachineIndex = useVisibleMachineMetas({ includeMachineFlock: false });
+  const { projects: visibleLocalProjects } =
+    useVisibleLocalProjectsFromMachineIndex(visibleMachineIndex);
+
+  const machineNamesById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const [machineId, meta] of visibleMachineIndex.machines) {
+      const name = meta.name?.trim();
+      if (name) map.set(machineId, name);
+    }
+    return map;
+  }, [visibleMachineIndex.machines]);
+
+  const localProjectNamesByKey = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const [key, entry] of visibleLocalProjects) {
+      const name = entry.project.name?.trim();
+      if (name) map.set(key, name);
+    }
+    return map;
+  }, [visibleLocalProjects]);
 
   const memberNameByUserId = useMemo(() => {
     const map = new Map<string, string>();
@@ -330,17 +354,32 @@ export function useWorkspaceBots({
         sessionScope: resolveBotChildSessionScopeForUser(botsById.get(botId), currentUserId),
         liveSessionStatuses,
         sendStates,
+        machineNamesById,
+        localProjectNamesByKey,
       });
       byBot.set(
         botId,
         (['needsYou', 'working', 'accepted'] as const).flatMap((bucket) =>
           board[bucket].flatMap((row) =>
-            row.members.map(({ session, latestMessageAt }) => ({
-              id: session.id,
-              title: session.title?.trim() || untitledSession,
-              bucket,
-              latestMessageAt,
-            }))
+            row.members.map(({ session, latestMessageAt }) => {
+              const origin =
+                resolveBotTaskOrigin(session, { machineNamesById, localProjectNamesByKey }) ??
+                row.origin ??
+                null;
+              return {
+                id: session.id,
+                title: session.title?.trim() || untitledSession,
+                bucket,
+                latestMessageAt,
+                ...(origin
+                  ? {
+                      groupKey: `${origin.kind}:${origin.label}`,
+                      groupLabel: origin.label,
+                      groupKind: origin.kind,
+                    }
+                  : {}),
+              };
+            })
           )
         )
       );
@@ -354,6 +393,8 @@ export function useWorkspaceBots({
     enabled,
     hostedSessions,
     liveSessionStatuses,
+    localProjectNamesByKey,
+    machineNamesById,
     sendStates,
     untitledSession,
   ]);

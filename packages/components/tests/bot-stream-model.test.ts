@@ -18,7 +18,6 @@ import {
   buildRefDisplayLabels,
   parseBotMessageRefSegments,
 } from '../src/components/bot/bot-message-refs';
-import { toggleBotReadGroupExpanded } from '../src/components/bot/bot-read-bubbles';
 import {
   buildBotUserReactionsByTurnId,
   buildBotVirtualRows,
@@ -119,13 +118,10 @@ const makeCompletion = (
 const summarizeRows = (rows: readonly BotVirtualRow[], includeStart = true) =>
   rows.map((row) => {
     if (row.type !== 'assistant') return row.type;
-    if (row.content.kind === 'bot_read_group_header') {
-      return `group:${row.content.count}:${row.content.expanded ? 'open' : 'closed'}`;
-    }
     if (row.content.kind === 'bot_bubble') {
       return includeStart
-        ? `bubble:${row.content.entry.id}:start=${row.content.isRunStart}:read=${Boolean(row.content.isRead)}`
-        : `bubble:${row.content.entry.id}:read=${Boolean(row.content.isRead)}`;
+        ? `bubble:${row.content.entry.id}:start=${row.content.isRunStart}`
+        : `bubble:${row.content.entry.id}`;
     }
     return row.content.kind;
   });
@@ -439,96 +435,9 @@ describe('bot-stream-model', () => {
     ];
 
     expect(summarizeRows(buildBotVirtualRows({ items }))).toEqual([
-      'bubble:msg-2:start=true:read=false',
-      'bubble:msg-3:start=true:read=false',
+      'bubble:msg-2:start=true',
+      'bubble:msg-3:start=true',
     ]);
-  });
-
-  it('folds consecutive read bubbles across turns, splits on user/unread boundaries, and expands on toggle or active search', () => {
-    const items = [
-      wrap(
-        makeMessage('bot-turn-1', 'assistant', [
-          makeBubble('b1', 'First synced update', {
-            card: { kind: 'decision', title: 'Old card', summary: 'Folds with b1' },
-          }),
-          makeBubble('b2', 'Second synced update'),
-        ])
-      ),
-      wrap(
-        makeMessage('bot-turn-2', 'assistant', [
-          makeBubble('b3', 'Third read update'),
-          makeBubble('b4', 'Still unread update'),
-        ])
-      ),
-      wrap(makeMessage('user-turn-3', 'user', [text('Ack')])),
-      wrap(makeMessage('bot-turn-4', 'assistant', [makeBubble('b5', 'Read after reply')])),
-    ];
-    const [k1, k2, k3, k5] = [
-      formatBotBubbleKey('bot-turn-1', 'b1'),
-      formatBotBubbleKey('bot-turn-1', 'b2'),
-      formatBotBubbleKey('bot-turn-2', 'b3'),
-      formatBotBubbleKey('bot-turn-4', 'b5'),
-    ] as const;
-    const readKeys = new Set([k1, k2, k3, k5]);
-
-    expect(
-      summarizeRows(buildBotVirtualRows({ items, readCoordinatorBubbleKeys: readKeys }))
-    ).toEqual(['group:3:closed', 'bubble:b4:start=true:read=false', 'message', 'group:1:closed']);
-
-    expect(
-      summarizeRows(
-        buildBotVirtualRows({
-          items,
-          readCoordinatorBubbleKeys: readKeys,
-          expandedReadCoordinatorBubbleKeys: toggleBotReadGroupExpanded(
-            new Set(),
-            [k1, k2, k3],
-            true
-          ),
-        })
-      )
-    ).toEqual([
-      'group:3:open',
-      'bubble:b1:start=true:read=true',
-      'bot_card',
-      'bubble:b2:start=false:read=true',
-      'bubble:b3:start=true:read=true',
-      'bubble:b4:start=true:read=false',
-      'message',
-      'group:1:closed',
-    ]);
-
-    expect(
-      summarizeRows(
-        buildBotVirtualRows({
-          items,
-          readCoordinatorBubbleKeys: new Set([k1, k3, k5]),
-          expandedReadCoordinatorBubbleKeys: new Set([k1, k3]),
-        }),
-        false
-      )
-    ).toEqual([
-      'group:1:open',
-      'bubble:b1:read=true',
-      'bot_card',
-      'bubble:b2:read=false',
-      'group:1:open',
-      'bubble:b3:read=true',
-      'bubble:b4:read=false',
-      'message',
-      'group:1:closed',
-    ]);
-
-    const openedBySearch = buildBotVirtualRows({
-      items,
-      readCoordinatorBubbleKeys: readKeys,
-      activeSearchBlockId: getBotMessageSearchBlockId('bot-turn-1', 1),
-    });
-    expect(
-      openedBySearch[0]?.type === 'assistant' &&
-        openedBySearch[0].content.kind === 'bot_read_group_header' &&
-        openedBySearch[0].content.expanded
-    ).toBe(true);
   });
 
   it('indexes thread reply counts, slices colon-prefixed roots and mixed completion batches, and collects linked sessions', () => {

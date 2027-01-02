@@ -46,7 +46,6 @@ import type { SessionNavigationTarget } from '@/lib/session-navigation';
 import { useResolvedTheme } from '@/theme-provider';
 import type { ComposerInputElement } from '@/ui/mention/composer-input';
 import { BotConversationPreviewProvider, type BotConversationValue } from './bot-conversation';
-import { useBotReadBubbles } from './bot-read-bubbles';
 import { BotComposerReplyBanner } from './bot-reply-ui';
 import {
   collectThreadLinkedSessionIds,
@@ -703,7 +702,6 @@ export function BotThreadPanel({
   const botProfile = useBotProfileForSession(coordinatorMeta, coordinatorSessionId);
   const botName = botProfile?.name ?? DEFAULT_BOT_NAME;
   const botAvatarUrl = botProfile?.avatarUrl ?? null;
-  const { readBubbleKeys, toggleBubbleRead } = useBotReadBubbles(coordinatorSessionId);
 
   const nestedConversationValue = useMemo<BotConversationValue>(
     () => ({
@@ -718,8 +716,6 @@ export function BotThreadPanel({
       supportedActionCommands,
       onExecuteBubbleAction,
       onDismissBubbleCard,
-      readBubbleKeys,
-      onToggleBubbleRead: toggleBubbleRead,
     }),
     [
       botAvatarUrl,
@@ -732,10 +728,8 @@ export function BotThreadPanel({
       onOpenTask,
       onSendReply,
       preferredMergeMethod,
-      readBubbleKeys,
       supportedActionCommands,
       tasks,
-      toggleBubbleRead,
     ]
   );
 

@@ -26,6 +26,9 @@ export type BotNavigationConversation = {
   readonly title: string;
   readonly bucket: BotTaskBoardBucket;
   readonly latestMessageAt?: number;
+  readonly groupKey?: string;
+  readonly groupLabel?: string;
+  readonly groupKind?: 'local' | 'github' | 'machine';
 };
 
 export type BotNavigationItem = {

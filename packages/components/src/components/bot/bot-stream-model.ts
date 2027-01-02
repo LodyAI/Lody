@@ -22,9 +22,6 @@ import type {
   PlaceholderSessionItem,
   SessionMessageItem,
 } from '@/components/ai-gui/view';
-import { getBotMessageSearchBlockId } from '@/lib/session-chat-search';
-import { formatBotBubbleKey } from './bot-action-engine';
-import { isBotReadGroupExpanded } from './bot-read-bubbles';
 import { resolveAssistantCausalTurnId } from './bot-thread-model';
 
 export const getTextContentFromMessageItems = (items: readonly MessageContent[]): string =>
@@ -188,14 +185,6 @@ export type BotAssistantRowContent =
       entry: Extract<MessageContent, { type: 'bot_message' }>;
       itemIndex: number;
       isRunStart: boolean;
-      isRead?: boolean;
-    }
-  | {
-      kind: 'bot_read_group_header';
-      groupKey: string;
-      bubbleKeys: readonly string[];
-      count: number;
-      expanded: boolean;
     }
   | {
       kind: 'bot_card';
@@ -246,145 +235,6 @@ export type BotVirtualRow =
     }
   | BotAssistantVirtualRow;
 
-function getReadCoordinatorBubbleKeyForRow(
-  row: BotVirtualRow | undefined,
-  readKeys: ReadonlySet<string>
-): string | null {
-  if (!row || row.type !== 'assistant') return null;
-  if (row.content.kind !== 'bot_bubble' && row.content.kind !== 'bot_card') {
-    return null;
-  }
-  const key = formatBotBubbleKey(row.item.message.id, row.content.entry.id);
-  return readKeys.has(key) ? key : null;
-}
-
-function resolveCoordinatorBubbleRunStart(
-  row: BotVirtualRow,
-  prevEmittedRow: BotVirtualRow | undefined,
-  readKeys: ReadonlySet<string>
-): BotVirtualRow {
-  if (row.type !== 'assistant' || row.content.kind !== 'bot_bubble') {
-    return row;
-  }
-  const isRead = row.content.isRead === true;
-  let prevMatchesRun = false;
-  if (
-    prevEmittedRow?.type === 'assistant' &&
-    prevEmittedRow.item.message.id === row.item.message.id
-  ) {
-    if (prevEmittedRow.content.kind === 'bot_bubble') {
-      prevMatchesRun = (prevEmittedRow.content.isRead === true) === isRead;
-    } else if (prevEmittedRow.content.kind === 'bot_card') {
-      prevMatchesRun =
-        readKeys.has(
-          formatBotBubbleKey(prevEmittedRow.item.message.id, prevEmittedRow.content.entry.id)
-        ) === isRead;
-    }
-  }
-  const nextIsRunStart = !prevMatchesRun;
-  if (row.content.isRunStart === nextIsRunStart) {
-    return row;
-  }
-  return {
-    ...row,
-    content: {
-      ...row.content,
-      isRunStart: nextIsRunStart,
-    },
-  };
-}
-
-export function foldReadCoordinatorRows(
-  rows: readonly BotVirtualRow[],
-  readKeys: ReadonlySet<string>,
-  expandedKeys: ReadonlySet<string> | undefined,
-  activeSearchBlockId: string | null | undefined
-): BotVirtualRow[] {
-  const out: BotVirtualRow[] = [];
-  let index = 0;
-
-  while (index < rows.length) {
-    const row = rows[index]!;
-    if (!getReadCoordinatorBubbleKeyForRow(row, readKeys)) {
-      out.push(resolveCoordinatorBubbleRunStart(row, out[out.length - 1], readKeys));
-      index += 1;
-      continue;
-    }
-
-    const runRows: BotAssistantVirtualRow[] = [];
-    const bubbleKeys: string[] = [];
-    const seenBubbleKeys = new Set<string>();
-    while (index < rows.length) {
-      const candidate = rows[index]!;
-      const bubbleKey = getReadCoordinatorBubbleKeyForRow(candidate, readKeys);
-      if (!bubbleKey || candidate.type !== 'assistant') break;
-      runRows.push(candidate);
-      if (candidate.content.kind === 'bot_bubble' && !seenBubbleKeys.has(bubbleKey)) {
-        seenBubbleKeys.add(bubbleKey);
-        bubbleKeys.push(bubbleKey);
-      }
-      index += 1;
-    }
-
-    if (bubbleKeys.length === 0) {
-      for (const runRow of runRows) {
-        out.push(runRow);
-      }
-      continue;
-    }
-
-    const firstRow = runRows[0]!;
-    const lastRow = runRows[runRows.length - 1]!;
-    const groupKey = bubbleKeys[0]!;
-    const matchesActiveSearch = Boolean(
-      activeSearchBlockId &&
-      runRows.some(
-        (runRow) =>
-          runRow.content.kind === 'bot_bubble' &&
-          getBotMessageSearchBlockId(runRow.item.message.id, runRow.content.itemIndex) ===
-            activeSearchBlockId
-      )
-    );
-    const expanded = matchesActiveSearch || isBotReadGroupExpanded(bubbleKeys, expandedKeys);
-
-    out.push({
-      type: 'assistant',
-      key: `coordinator-read-group:${groupKey}`,
-      messageIndex: firstRow.messageIndex,
-      item: firstRow.item,
-      content: {
-        kind: 'bot_read_group_header',
-        groupKey,
-        bubbleKeys,
-        count: bubbleKeys.length,
-        expanded,
-      },
-      isFirstRowForMessage: firstRow.isFirstRowForMessage,
-      isLastRowForMessage: !expanded && lastRow.isLastRowForMessage,
-      endsRound: !expanded && lastRow.endsRound,
-    });
-
-    if (expanded) {
-      for (const runRow of runRows) {
-        if (runRow.content.kind === 'bot_bubble') {
-          const readRow: BotAssistantVirtualRow = {
-            ...runRow,
-            content: {
-              ...runRow.content,
-              isRead: true,
-            },
-          };
-          out.push(resolveCoordinatorBubbleRunStart(readRow, out[out.length - 1], readKeys));
-        } else {
-          out.push(runRow);
-        }
-      }
-    }
-  }
-
-  return out;
-}
-
 /**
  * Pure virtual row builder exclusively for Bot conversations.
  * Plain assistant text, thoughts, tool calls, plans, diffs, watchdog wakes,
@@ -395,14 +245,9 @@ export function foldReadCoordinatorRows(
  */
 export function buildBotVirtualRows({
   items,
-  activeSearchBlockId,
-  readCoordinatorBubbleKeys,
-  expandedReadCoordinatorBubbleKeys,
 }: {
   items: readonly ChatStreamItem[];
   activeSearchBlockId?: string | null;
-  readCoordinatorBubbleKeys?: ReadonlySet<string>;
-  expandedReadCoordinatorBubbleKeys?: ReadonlySet<string>;
 }): BotVirtualRow[] {
   const replacedMessageIds = new Set<string>();
   for (const item of items) {
@@ -547,14 +392,6 @@ export function buildBotVirtualRows({
     }
   }
 
-  if (readCoordinatorBubbleKeys && readCoordinatorBubbleKeys.size > 0) {
-    return foldReadCoordinatorRows(
-      rows,
-      readCoordinatorBubbleKeys,
-      expandedReadCoordinatorBubbleKeys,
-      activeSearchBlockId
-    );
-  }
   return rows;
 }
 

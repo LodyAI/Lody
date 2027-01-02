@@ -10,7 +10,18 @@ import {
   type WorkspaceBot,
 } from '@lody/shared';
 import { useAtom, useAtomValue, useSetAtom } from 'jotai';
-import { ChevronDown, ChevronRight, Flag, Hash, MoreHorizontal, Plus, Rows3 } from 'lucide-react';
+import {
+  ChevronDown,
+  ChevronRight,
+  Flag,
+  Folder,
+  GitBranch,
+  Hash,
+  Laptop,
+  MoreHorizontal,
+  Plus,
+  Rows3,
+} from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { v4 as uuid } from 'uuid';
@@ -293,6 +304,9 @@ function BotSidebarContextSections({
   const [needsYouOpen, setNeedsYouOpen] = useState(true);
   const [sessionsOpen, setSessionsOpen] = useState(true);
   const [doneOpen, setDoneOpen] = useState(false);
+  const [collapsedSessionGroups, setCollapsedSessionGroups] = useState<
+    Readonly<Record<string, boolean>>
+  >({});
 
   const inboxBuckets = useMemo(() => {
     const mine = Object.values(cards).filter((c) => c.botId === botId);
@@ -320,6 +334,81 @@ function BotSidebarContextSections({
   const doneConversations = useMemo(
     () => conversations.filter((c) => c.bucket === 'accepted'),
     [conversations]
+  );
+  const activeSessionGroups = useMemo(() => {
+    const hasAnyGroup = activeConversations.some((c) => Boolean(c.groupLabel));
+    if (!hasAnyGroup) return null;
+    const NO_FOLDER_KEY = '__no_folder__';
+    const byKey = new Map<
+      string,
+      {
+        readonly key: string;
+        readonly label: string;
+        readonly kind: 'local' | 'github' | 'machine' | 'none';
+        readonly items: BotNavigationConversation[];
+        latestAt: number;
+      }
+    >();
+    for (const conv of activeConversations) {
+      const key = conv.groupKey ?? NO_FOLDER_KEY;
+      const label = conv.groupLabel ?? t('bot.sidebar.noFolder', 'No folder');
+      const kind = conv.groupKind ?? 'none';
+      const existing = byKey.get(key);
+      const ts = conv.latestMessageAt ?? 0;
+      if (existing) {
+        existing.items.push(conv);
+        if (ts > existing.latestAt) existing.latestAt = ts;
+      } else {
+        byKey.set(key, { key, label, kind, items: [conv], latestAt: ts });
+      }
+    }
+    return Array.from(byKey.values()).sort((a, b) => {
+      if (a.key === NO_FOLDER_KEY && b.key !== NO_FOLDER_KEY) return 1;
+      if (b.key === NO_FOLDER_KEY && a.key !== NO_FOLDER_KEY) return -1;
+      return b.latestAt - a.latestAt || a.label.localeCompare(b.label);
+    });
+  }, [activeConversations, t]);
+
+  const toggleSessionGroup = (groupKey: string) => {
+    setCollapsedSessionGroups((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));
+  };
+
+  const renderSessionRow = (conv: BotNavigationConversation, isDone = false) => (
+    <button
+      key={conv.id}
+      type="button"
+      draggable
+      data-bot-sidebar-session={conv.id}
+      onDragStart={(event) =>
+        startSessionMentionDrag(event, {
+          sessionId: conv.id,
+          title: conv.title,
+          placeable: false,
+        })
+      }
+      onClick={() => onOpenConversation(botId, conv.id)}
+      {...stylex.props(
+        styles.contextRow,
+        selectedSessionId === conv.id && styles.contextRowSelected
+      )}
+    >
+      <span
+        aria-hidden="true"
+        {...stylex.props(
+          styles.dot,
+          !isDone && conv.bucket === 'needsYou' && styles.dotBlocking,
+          !isDone && conv.bucket === 'working' && styles.dotWorking
+        )}
+      />
+      <span {...stylex.props(styles.contextRowTitle)} title={conv.title}>
+        {conv.title}
+      </span>
+      {conv.latestMessageAt ? (
+        <span {...stylex.props(styles.contextRowTime)}>
+          {formatCompactAge(conv.latestMessageAt, nowMs)}
+        </span>
+      ) : null}
+    </button>
   );
 
   const openDeckBucket = (bucket: 'active' | 'held' | 'snoozed' | 'resolved', cardId: string) => {
@@ -455,43 +544,44 @@ function BotSidebarContextSections({
               </div>
             ) : null}
 
-            {activeConversations.map((conv) => (
-              <button
-                key={conv.id}
-                type="button"
-                draggable
-                data-bot-sidebar-session={conv.id}
-                onDragStart={(event) =>
-                  startSessionMentionDrag(event, {
-                    sessionId: conv.id,
-                    title: conv.title,
-                    placeable: false,
-                  })
-                }
-                onClick={() => onOpenConversation(botId, conv.id)}
-                {...stylex.props(
-                  styles.contextRow,
-                  selectedSessionId === conv.id && styles.contextRowSelected
-                )}
-              >
-                <span
-                  aria-hidden="true"
-                  {...stylex.props(
-                    styles.dot,
-                    conv.bucket === 'needsYou' && styles.dotBlocking,
-                    conv.bucket === 'working' && styles.dotWorking
-                  )}
-                />
-                <span {...stylex.props(styles.contextRowTitle)} title={conv.title}>
-                  {conv.title}
-                </span>
-                {conv.latestMessageAt ? (
-                  <span {...stylex.props(styles.contextRowTime)}>
-                    {formatCompactAge(conv.latestMessageAt, nowMs)}
-                  </span>
-                ) : null}
-              </button>
-            ))}
+            {activeSessionGroups
+              ? activeSessionGroups.map((group) => {
+                  const isCollapsed = collapsedSessionGroups[group.key] === true;
+                  const GroupIcon =
+                    group.kind === 'github'
+                      ? GitBranch
+                      : group.kind === 'machine'
+                        ? Laptop
+                        : Folder;
+                  return (
+                    <div key={group.key} data-bot-sidebar-session-group={group.key}>
+                      <button
+                        type="button"
+                        aria-expanded={!isCollapsed}
+                        data-bot-sidebar-session-group-toggle={group.key}
+                        onClick={() => toggleSessionGroup(group.key)}
+                        {...stylex.props(styles.contextRow, styles.contextRowMuted)}
+                      >
+                        {isCollapsed ? (
+                          <ChevronRight size={12} aria-hidden="true" />
+                        ) : (
+                          <ChevronDown size={12} aria-hidden="true" />
+                        )}
+                        <GroupIcon size={12} aria-hidden="true" />
+                        <span {...stylex.props(styles.contextRowTitle)} title={group.label}>
+                          {group.label}
+                        </span>
+                        <span {...stylex.props(styles.sectionCount)}>{group.items.length}</span>
+                      </button>
+                      {!isCollapsed ? (
+                        <div {...stylex.props(styles.subGroupList)}>
+                          {group.items.map((conv) => renderSessionRow(conv))}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })
+              : activeConversations.map((conv) => renderSessionRow(conv))}
 
             {doneConversations.length > 0 ? (
               <>
@@ -515,36 +605,7 @@ function BotSidebarContextSections({
                 </button>
                 {doneOpen ? (
                   <div {...stylex.props(styles.subGroupList)}>
-                    {doneConversations.map((conv) => (
-                      <button
-                        key={conv.id}
-                        type="button"
-                        draggable
-                        data-bot-sidebar-session={conv.id}
-                        onDragStart={(event) =>
-                          startSessionMentionDrag(event, {
-                            sessionId: conv.id,
-                            title: conv.title,
-                            placeable: false,
-                          })
-                        }
-                        onClick={() => onOpenConversation(botId, conv.id)}
-                        {...stylex.props(
-                          styles.contextRow,
-                          selectedSessionId === conv.id && styles.contextRowSelected
-                        )}
-                      >
-                        <span aria-hidden="true" {...stylex.props(styles.dot)} />
-                        <span {...stylex.props(styles.contextRowTitle)} title={conv.title}>
-                          {conv.title}
-                        </span>
-                        {conv.latestMessageAt ? (
-                          <span {...stylex.props(styles.contextRowTime)}>
-                            {formatCompactAge(conv.latestMessageAt, nowMs)}
-                          </span>
-                        ) : null}
-                      </button>
-                    ))}
+                    {doneConversations.map((conv) => renderSessionRow(conv, true))}
                   </div>
                 ) : null}
               </>

@@ -22,16 +22,7 @@ import { ScrollToLatestButton } from '../shared/scroll-to-latest-button';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text as textScale } from '@lody/ui/tokens/scales.stylex';
 import { useAtomValue } from 'jotai';
-import {
-  Check,
-  CheckCheck,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  Circle,
-  Copy,
-  Inbox,
-} from 'lucide-react';
+import { Check, CheckCircle2, Circle, Copy, Inbox } from 'lucide-react';
 import {
   createContext,
   forwardRef,
@@ -141,7 +132,6 @@ import { BotBubbleAvatar } from './bot-bubble-avatar';
 import { BotQuestionCard } from './bot-question-card';
 import { useBotConversation } from './bot-conversation';
 import { BotMessageBody } from './bot-message-body';
-import { toggleBotReadGroupExpanded } from './bot-read-bubbles';
 import { BotBubbleSideActions, BotInlineQuoteChip, BotThreadReplyCountPill } from './bot-reply-ui';
 import {
   buildBotUserReactionsByTurnId,
@@ -890,51 +880,6 @@ export function BotTriggerWakeBanner({
   );
 }
 
-function CoordinatorReadGroupRow({
-  groupKey,
-  count,
-  expanded,
-  onToggleExpanded,
-}: {
-  groupKey: string;
-  count: number;
-  expanded: boolean;
-  onToggleExpanded: () => void;
-}) {
-  const { t } = useTranslation();
-  const label =
-    count === 1
-      ? t('bot.reply.readGroupCountOne', {
-          count,
-          defaultValue: '{{count}} read message',
-        })
-      : t('bot.reply.readGroupCountMany', {
-          count,
-          defaultValue: '{{count}} read messages',
-        });
-
-  return (
-    <div {...stylex.props(styles.readGroupRail)}>
-      <button
-        type="button"
-        aria-expanded={expanded}
-        onClick={onToggleExpanded}
-        data-coordinator-read-group-header={groupKey}
-        data-coordinator-read-group-count={String(count)}
-        {...stylex.props(styles.readGroupButton)}
-      >
-        <CheckCheck size={13} aria-hidden="true" />
-        <span>{label}</span>
-        {expanded ? (
-          <ChevronDown size={13} aria-hidden="true" />
-        ) : (
-          <ChevronRight size={13} aria-hidden="true" />
-        )}
-      </button>
-    </div>
-  );
-}
-
 export function collectBubbleLinkedInboxIds(
   entry: Extract<MessageContent, { type: 'bot_message' }>,
   messageId: string,
@@ -979,8 +924,6 @@ function BotReplyBubble({
   entry,
   itemIndex,
   isRunStart,
-  isRead = false,
-  onToggleRead,
   fallbackTimestamp,
   sessionId,
   onFilePathClick,
@@ -990,8 +933,6 @@ function BotReplyBubble({
   entry: Extract<MessageContent, { type: 'bot_message' }>;
   itemIndex: number;
   isRunStart: boolean;
-  isRead?: boolean;
-  onToggleRead?: (bubbleKey: string) => void;
   fallbackTimestamp?: string;
   sessionId: SessionId;
   onFilePathClick?: (filePath: string) => void;
@@ -1108,12 +1049,10 @@ function BotReplyBubble({
               ref={bubbleRef}
               onPointerEnter={handleInteractiveEnter}
               onPointerLeave={handleInteractiveLeave}
-              data-coordinator-bubble-read={isRead ? '' : undefined}
               {...stylex.props(
                 conversationSurface.bubble,
                 styles.bubble,
                 !isMobile && styles.desktopBubble,
-                isRead && styles.bubbleRead,
                 isMobile && isRunStart && styles.bubbleRunStart,
                 hasCardPayload && styles.bubbleWithOptions
               )}
@@ -1190,8 +1129,6 @@ function BotReplyBubble({
                 copyText={entry.body}
                 isHovered={isBubbleHovered}
                 alwaysRevealActions={isMobile && mobileActionsRevealed}
-                isRead={isRead}
-                onToggleRead={onToggleRead ? () => onToggleRead(bubbleKey) : undefined}
                 onReply={
                   coordinator?.onReplyToBubble
                     ? () =>
@@ -1874,12 +1811,6 @@ const botEngineRowOf = (row: BotVirtualRow): EngineRow => {
             firstItemIndex: content.itemIndex,
             estimate: 72,
           };
-        case 'bot_read_group_header':
-          return {
-            ...base,
-            turnId,
-            estimate: 36,
-          };
         case 'bot_card':
           return {
             ...base,
@@ -2065,39 +1996,10 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
       );
     }, [avatarScopeKey, initialWindowReady, items]);
 
-    const [expandedReadKeys, setExpandedReadKeys] = useState<ReadonlySet<string>>(() => new Set());
-    const [expandedScopeId, setExpandedScopeId] = useState(scrollerSessionId);
-    if (expandedScopeId !== scrollerSessionId) {
-      setExpandedScopeId(scrollerSessionId);
-      if (expandedReadKeys.size > 0) setExpandedReadKeys(new Set());
-    }
-
-    const handleReadGroupToggle = useCallback(
-      (bubbleKeys: readonly string[], nextExpanded: boolean) => {
-        setExpandedReadKeys((prev) => toggleBotReadGroupExpanded(prev, bubbleKeys, nextExpanded));
-      },
-      []
-    );
-    const coordinatorToggleRead = coordinator?.onToggleBubbleRead;
-    const handleBubbleToggleRead = useCallback(
-      (bubbleKey: string) => {
-        setExpandedReadKeys((prev) => {
-          if (!prev.has(bubbleKey)) return prev;
-          const next = new Set(prev);
-          next.delete(bubbleKey);
-          return next;
-        });
-        coordinatorToggleRead?.(bubbleKey);
-      },
-      [coordinatorToggleRead]
-    );
-
     const virtualRows = useMemo(() => {
       const rows = buildBotVirtualRows({
         items,
         activeSearchBlockId,
-        readCoordinatorBubbleKeys: coordinator?.readBubbleKeys,
-        expandedReadCoordinatorBubbleKeys: expandedReadKeys,
       });
       if (!localUserMessages?.length) return rows;
       const local = new Map(localUserMessages.map((m) => [m.id, m]));
@@ -2124,13 +2026,7 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
         });
       }
       return merged;
-    }, [
-      activeSearchBlockId,
-      coordinator?.readBubbleKeys,
-      expandedReadKeys,
-      items,
-      localUserMessages,
-    ]);
+    }, [activeSearchBlockId, items, localUserMessages]);
 
     const defaultWorkingLabel = t('bot.coordinator.defaultStatus', 'Looking into it…');
     const fallbackBackgroundWorkingLabel = t(
@@ -2548,15 +2444,13 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
 
         const { content } = row;
         const gapStyle =
-          content.kind === 'bot_read_group_header'
-            ? styles.readGroupGap
-            : content.kind === 'bot_card'
-              ? styles.cardGap
-              : row.isFirstRowForMessage
-                ? styles.firstRow
-                : !isMobile && content.kind === 'bot_bubble' && !content.isRunStart
-                  ? styles.consecutiveBubbleGap
-                  : styles.siblingGap;
+          content.kind === 'bot_card'
+            ? styles.cardGap
+            : row.isFirstRowForMessage
+              ? styles.firstRow
+              : !isMobile && content.kind === 'bot_bubble' && !content.isRunStart
+                ? styles.consecutiveBubbleGap
+                : styles.siblingGap;
         const endStyle =
           isMobile && row.endsRound
             ? styles.mobileRoundLastRow
@@ -2572,21 +2466,10 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
                 entry={content.entry}
                 itemIndex={content.itemIndex}
                 isRunStart={content.isRunStart}
-                isRead={content.isRead === true}
-                onToggleRead={handleBubbleToggleRead}
                 fallbackTimestamp={row.item.message.timestamp}
                 sessionId={sessionId}
                 onFilePathClick={onFilePathClick}
                 conversationFontSize={conversationFontSize}
-              />
-            ) : content.kind === 'bot_read_group_header' ? (
-              <CoordinatorReadGroupRow
-                groupKey={content.groupKey}
-                count={content.count}
-                expanded={content.expanded}
-                onToggleExpanded={() =>
-                  handleReadGroupToggle(content.bubbleKeys, !content.expanded)
-                }
               />
             ) : content.kind === 'bot_card' ? (
               <BotProactiveCardRow

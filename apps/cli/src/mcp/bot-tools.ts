@@ -1794,7 +1794,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
           'Send a visible Bot message to the user, or from a child session send an update to the parent Bot.',
         title: 'Send message to user or parent Bot',
         description:
-          'Send Markdown to the current chat or configured trigger destinations. Plain assistant text stays hidden and cannot end a turn. Set blockOnUser=true when handing the floor back, blockOnUser=false for a non-blocking acknowledgment or progress update while work continues (then call lody_bot_stop when nothing remains), or sleep=true to sleep after delivery. When called from a Bot-started child session, delivers a direct update message back to the parent Bot (accepts markdown and optional attachments only). Attach images, videos or documents via "image:<id>", "file:<id>" or workspace paths. Ready to call without lody_help.',
+          'Send Markdown to the current chat or configured trigger destinations. Plain assistant text stays hidden and cannot end a turn. Set blockOnUser=true when handing the floor back, blockOnUser=false for a non-blocking acknowledgment or progress update while work continues (then call lody_bot_stop when nothing remains), or sleep=true to sleep after delivery. In Lody Bot chat, link Needs-you cards inline as [short action phrase](inbox:<cardId>) and pass inboxItems=[<cardId>], cite files with <ref_file path="..." lines="..." /> or <ref_snippet path="..." lines="...">...</ref_snippet>, use full PR URLs for PR chips, and lody://session/<id> for session chips. When called from a Bot-started child session, delivers a direct update message back to the parent Bot (accepts markdown and optional attachments only). Attach images, videos or documents via "image:<id>", "file:<id>" or workspace paths. Ready to call without lody_help.',
         inputSchema: BotSendMessageInputSchema,
         exemptFromHelp: true,
       },
@@ -2402,7 +2402,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
           description:
             'Manage Needs-you inbox cards across the full lifecycle (actions: list, create, update, adjust, snooze, close). ' +
             'A child session started by a Bot acts on its owning Bot’s Inbox, and its writes are echoed to the parent Bot. ' +
-            'Supports approval (single confirm button), decision (2 to 4 options with 1 recommended), freeform (0 to 3 quick-reply buttons), and fyi cards, typed pr/doc/change/preview subjects, auto-uploaded workspace attachments, and automatic effort escalation. File a PR card only when the human must act (lowest open PR for a stack); update an existing card rather than filing another. engagedAt may be backdated on create/adjust for auto cards; human engagement is sticky and read-only.',
+            'Supports approval (single confirm button), decision (2 to 4 options with 1 recommended), freeform (0 to 3 quick-reply buttons), and fyi cards, typed pr/doc/change/preview subjects, auto-uploaded workspace attachments, and automatic effort escalation. File a PR card only when the human must act (lowest open PR for a stack); update an existing card rather than filing another. When mentioning a card in Lody Bot chat, reference it inline with [short action phrase](inbox:<cardId>) and pass inboxItems=[<cardId>] on lody_bot_send_message. engagedAt may be backdated on create/adjust for auto cards; human engagement is sticky and read-only.',
           inputSchema: BotInboxManageInputSchema,
           exemptFromHelp: true,
         },
@@ -2477,7 +2477,15 @@ export function registerBotTools(deps: BotToolsDeps): void {
                 ? { turnId: context.daemon.readActiveAssistantTurnId(context.sessionId) }
                 : {}),
             });
-            return jsonTextResult({ ok: true, ...result });
+            const inlineLink =
+              'item' in result && result.item
+                ? `[${result.item.title.replace(/[\[\]]/g, '')}](inbox:${result.item.id})`
+                : undefined;
+            return jsonTextResult({
+              ok: true,
+              ...result,
+              ...(inlineLink ? { inlineLink } : {}),
+            });
           } catch (error) {
             return mcpErrorResult(error);
           }

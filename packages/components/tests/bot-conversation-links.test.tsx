@@ -7,7 +7,10 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { sessionMetaCacheAtom } from '../src/atoms/session-meta-cache';
 import { currentWorkspaceIdAtom } from '../src/atoms/workspace-context';
 import { MarkdownRenderer } from '../src/components/ai-gui/markdown-renderer';
-import { SessionLinkProvider } from '../src/components/ai-gui/session-link-context';
+import {
+  BotInboxLinkProvider,
+  SessionLinkProvider,
+} from '../src/components/ai-gui/session-link-context';
 import { BotConversationLinks } from '../src/components/bot/bot-conversation-links';
 import { SESSION_DEEP_LINK_EVENT } from '../src/lib/session-deep-link';
 import { toastManager } from '../src/lib/toast';
@@ -90,4 +93,43 @@ it('leaves the Bot for a conversation in another workspace', async () => {
   await clickLink('lody://session/child?workspace=ws_2');
   expect(opened).toEqual([]);
   expect(left).toEqual(['lody://session/child?workspace=ws_2']);
+});
+
+it('renders inline inbox: links as clickable chips and marks handled items', async () => {
+  const store = createStore();
+  store.set(currentWorkspaceIdAtom, 'ws_1' as WorkspaceId);
+  const openedInbox: string[] = [];
+
+  await act(async () =>
+    root.render(
+      withTestI18n(
+        <Provider store={store}>
+          <BotInboxLinkProvider
+            bridge={{
+              openInboxCard: (cardId) => openedInbox.push(cardId),
+              isHandled: (cardId) => cardId === 'card-done',
+            }}
+          >
+            <MarkdownRenderer text="Please [approve rollout](inbox:card-open) after [shipped check](inbox:card-done)." />
+          </BotInboxLinkProvider>
+        </Provider>,
+        testI18n
+      )
+    )
+  );
+
+  const openChip = container.querySelector<HTMLButtonElement>(
+    'button[data-inbox-link="card-open"]'
+  );
+  const doneChip = container.querySelector<HTMLButtonElement>(
+    'button[data-inbox-link="card-done"]'
+  );
+  expect(openChip).not.toBeNull();
+  expect(doneChip).not.toBeNull();
+  expect(openChip?.getAttribute('data-inbox-handled')).toBe('false');
+  expect(doneChip?.getAttribute('data-inbox-handled')).toBe('true');
+
+  await act(async () => openChip!.click());
+  await act(async () => doneChip!.click());
+  expect(openedInbox).toEqual(['card-open', 'card-done']);
 });

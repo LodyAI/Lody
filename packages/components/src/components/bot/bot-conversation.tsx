@@ -13,7 +13,11 @@ import { useBotInboxCards } from '@/hooks/use-bot-inbox-cards';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { createContext, useCallback, useContext, useMemo, type ReactNode } from 'react';
 import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
-import { ExternalLinkHandlerProvider } from '@/components/ai-gui/session-link-context';
+import {
+  BotInboxLinkProvider,
+  ExternalLinkHandlerProvider,
+  type BotInboxLinkBridge,
+} from '@/components/ai-gui/session-link-context';
 import { botNeedsYouDeckSelectionAtom, resolveBotInboxCardBucket } from './bot-needs-you-deck';
 import { useAcceptBotTasks, useBotTasksData } from './bot-task-board';
 import type { BotTaskBoardRow } from './bot-task-board-model';
@@ -24,7 +28,6 @@ import {
   type BotCardFeedbackRequest,
 } from './use-bot-action-executor';
 import type { BotPreviewChildAttentionItem } from './bot-child-attention-cards';
-import { useBotReadBubbles } from './bot-read-bubbles';
 
 /**
  * Project mode: the coordinator's conversation shows people what changed, not
@@ -54,8 +57,6 @@ type BotConversationValue = {
   onExecuteBubbleAction?: (req: BotBubbleActionExecutionRequest) => Promise<void> | void;
   onSubmitCardFeedback?: (req: BotCardFeedbackRequest) => Promise<boolean> | boolean;
   onDismissBubbleCard?: (req: BotCardDismissRequest) => Promise<void> | void;
-  readBubbleKeys?: ReadonlySet<string>;
-  onToggleBubbleRead?: (bubbleKey: string) => void;
   previewChildAttention?: readonly BotPreviewChildAttentionItem[];
 };
 
@@ -123,7 +124,13 @@ export function BotConversationProvider({
     [inboxCards, setDeckSelection]
   );
   const acceptTasks = useAcceptBotTasks();
-  const { readBubbleKeys, toggleBubbleRead } = useBotReadBubbles(coordinatorSessionId);
+  const inboxLinkBridge = useMemo<BotInboxLinkBridge>(
+    () => ({
+      openInboxCard,
+      isHandled: (cardId) => Boolean(inboxCards[cardId] && inboxCards[cardId]!.status !== 'active'),
+    }),
+    [inboxCards, openInboxCard]
+  );
   const {
     executeBubbleAction,
     submitCardFeedback,
@@ -160,8 +167,6 @@ export function BotConversationProvider({
       onExecuteBubbleAction: executeBubbleAction,
       onSubmitCardFeedback: submitCardFeedback,
       onDismissBubbleCard: dismissCard,
-      readBubbleKeys,
-      onToggleBubbleRead: toggleBubbleRead,
     }),
     [
       acceptTasks,
@@ -178,19 +183,19 @@ export function BotConversationProvider({
       onOpenThread,
       onReplyToBubble,
       preferredMergeMethod,
-      readBubbleKeys,
       replyCountByRootId,
       submitCardFeedback,
       supportedCommands,
       tasks,
-      toggleBubbleRead,
     ]
   );
   return (
     <CoordinatorConversationContext.Provider value={value}>
-      <ExternalLinkHandlerProvider handler={onOpenExternalLink}>
-        {children}
-      </ExternalLinkHandlerProvider>
+      <BotInboxLinkProvider bridge={inboxLinkBridge}>
+        <ExternalLinkHandlerProvider handler={onOpenExternalLink}>
+          {children}
+        </ExternalLinkHandlerProvider>
+      </BotInboxLinkProvider>
     </CoordinatorConversationContext.Provider>
   );
 }
