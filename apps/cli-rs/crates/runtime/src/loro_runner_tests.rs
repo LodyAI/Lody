@@ -1560,6 +1560,7 @@ struct GatedForeignMetaDp {
     override_consumed_count: std::sync::atomic::AtomicUsize,
     override_consumed_tx: tokio::sync::watch::Sender<usize>,
     pending_exit_gate: Mutex<Option<PendingExitGate>>,
+    fail_meta_on_agent_config_read: Mutex<Option<PortError>>,
 }
 
 impl GatedForeignMetaDp {
@@ -1584,6 +1585,7 @@ impl GatedForeignMetaDp {
             override_consumed_count: std::sync::atomic::AtomicUsize::new(0),
             override_consumed_tx: override_tx,
             pending_exit_gate: Mutex::new(None),
+            fail_meta_on_agent_config_read: Mutex::new(None),
         });
         (dp, rx, override_rx)
     }
@@ -1649,6 +1651,9 @@ impl DataPlaneSyncPort for GatedForeignMetaDp {
         mid: &str,
         config_id: &str,
     ) -> PortResult<Option<Value>> {
+        if let Some(err) = self.fail_meta_on_agent_config_read.lock().take() {
+            self.push_meta_override(Err(err));
+        }
         self.inner.read_agent_config(ws, mid, config_id)
     }
 
@@ -2215,8 +2220,8 @@ async fn drain_pending_check_releases_slot_lock_and_honors_stop() -> PortResult<
 mod lifecycle;
 
 #[cfg(test)]
-#[path = "loro_runner_memory_pressure_tests.rs"]
-mod memory_pressure;
+#[path = "loro_runner_dispatch_tests.rs"]
+mod dispatch;
 
 #[cfg(test)]
 #[path = "loro_runner_interaction_tests.rs"]

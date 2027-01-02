@@ -117,6 +117,37 @@ async fn memory_pressure_refusal_emits_diagnostic_and_finishes_without_spawning_
     let mut active = slot.lock().drain_active_tx.subscribe();
     let events = Arc::new(Mutex::new(Vec::new()));
     let subscriber = CaptureSteps(Arc::clone(&events));
+    struct NoopSub;
+    impl Subscriber for NoopSub {
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+            false
+        }
+        fn new_span(
+            &self,
+            _span: &lody_telemetry::tracing::span::Attributes<'_>,
+        ) -> lody_telemetry::tracing::span::Id {
+            lody_telemetry::tracing::span::Id::from_u64(1)
+        }
+        fn record(
+            &self,
+            _span: &lody_telemetry::tracing::span::Id,
+            _values: &lody_telemetry::tracing::span::Record<'_>,
+        ) {
+        }
+        fn record_follows_from(
+            &self,
+            _span: &lody_telemetry::tracing::span::Id,
+            _follows: &lody_telemetry::tracing::span::Id,
+        ) {
+        }
+        fn event(&self, _event: &Event<'_>) {}
+        fn enter(&self, _span: &lody_telemetry::tracing::span::Id) {}
+        fn exit(&self, _span: &lody_telemetry::tracing::span::Id) {}
+    }
+
+    // Keep two dispatchers registered so tracing-core does not take the JustOne fast path
+    // and let a parallel test thread without a subscriber poison shared callsite interest.
+    let _keep_multi = lody_telemetry::tracing::Dispatch::new(NoopSub);
     let _guard = lody_telemetry::tracing::subscriber::set_default(subscriber);
 
     runner.schedule_session_drain(ws.clone(), sid.to_owned());
@@ -167,6 +198,115 @@ async fn memory_pressure_refusal_emits_diagnostic_and_finishes_without_spawning_
             .collect::<Vec<_>>()
     );
     drop(captured);
+    tokio::time::timeout(bound, runner.shutdown())
+        .await
+        .expect("runner shut down");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transient_fresh_meta_error_retains_rpc_offer_and_dispatches_once() -> PortResult<()> {
+    use std::sync::atomic::Ordering;
+
+    let sid = "s_transient_fresh_meta";
+    let tid = "t_transient_fresh_meta_1";
+    let temp = tempfile::tempdir().unwrap();
+    let mid_a = MachineId("owner".into());
+    let mut gated_holder: Option<Arc<GatedForeignMetaDp>> = None;
+    let mut override_rx_holder: Option<tokio::sync::watch::Receiver<usize>> = None;
+    let (_hub, runner, acp, mut prompt_rx, _term, _sync, _meta, ws) =
+        setup_handoff_runner_with_dp(temp.path(), &mid_a, sid, |hub| {
+            let (dp, _foreign_rx, override_rx) =
+                GatedForeignMetaDp::new(Arc::clone(hub), "foreign".into());
+            gated_holder = Some(Arc::clone(&dp));
+            override_rx_holder = Some(override_rx);
+            dp as Arc<dyn DataPlaneSyncPort>
+        });
+    let gated = gated_holder.unwrap();
+    let mut override_rx = override_rx_holder.unwrap();
+
+    // `read_agent_config` runs inside `prepare_loro_turn_start` right before `execute_turn_body`'s
+    // second `dp_read_session_meta_entry` (after `take_next_rpc_pending_turn` has already popped
+    // the offer).
+    *gated.fail_meta_on_agent_config_read.lock() = Some(PortError::new(
+        PortErrorKind::Unavailable,
+        "transient meta read error",
+    ));
+
+    let disposition = runner.offer_rpc_turn(&ws, sid, make_rpc_turn(tid, "hello-once"))?;
+    assert_eq!(disposition, "accepted");
+
+    let bound = Duration::from_secs(5);
+    tokio::time::timeout(bound, override_rx.wait_for(|&c| c >= 1))
+        .await
+        .expect("execute_turn_body consumed transient meta read error")
+        .expect("override watch");
+
+    // The transient read error must retain the popped offer and retry until it dispatches once.
+    tokio::time::timeout(bound, prompt_rx.wait_for(|&c| c >= 1))
+        .await
+        .expect("offered turn must retry and dispatch once after transient meta read error")
+        .expect("prompt watch");
+    assert_eq!(acp.launch_count.load(Ordering::SeqCst), 1);
+    assert_eq!(*acp.prompts.lock(), vec!["hello-once".to_string()]);
+
+    tokio::time::timeout(bound, runner.shutdown())
+        .await
+        .expect("runner shut down");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rpc_offer_before_meta_becomes_visible_dispatches_once_after_meta_scan() -> PortResult<()> {
+    use std::sync::atomic::Ordering;
+
+    let sid = "s_offer_before_meta";
+    let tid = "t_offer_before_meta_1";
+    let temp = tempfile::tempdir().unwrap();
+    let mid_a = MachineId("owner".into());
+    let mut gated_holder: Option<Arc<GatedForeignMetaDp>> = None;
+    let mut override_rx_holder: Option<tokio::sync::watch::Receiver<usize>> = None;
+    let (_hub, runner, acp, mut prompt_rx, _term, _sync, _meta, ws) =
+        setup_handoff_runner_with_dp(temp.path(), &mid_a, sid, |hub| {
+            let (dp, _foreign_rx, override_rx) =
+                GatedForeignMetaDp::new(Arc::clone(hub), "foreign".into());
+            gated_holder = Some(Arc::clone(&dp));
+            override_rx_holder = Some(override_rx);
+            dp as Arc<dyn DataPlaneSyncPort>
+        });
+    let gated = gated_holder.unwrap();
+    let mut override_rx = override_rx_holder.unwrap();
+
+    // #1 consumed by `offer_rpc_turn_with_verification`, #2 consumed by `drain_session_loop`.
+    gated.push_meta_override(Ok(None));
+    gated.push_meta_override(Ok(None));
+
+    let disposition = runner.offer_rpc_turn(&ws, sid, make_rpc_turn(tid, "after-meta"))?;
+    assert_eq!(disposition, "accepted");
+
+    let bound = Duration::from_secs(5);
+    tokio::time::timeout(bound, override_rx.wait_for(|&c| c >= 2))
+        .await
+        .expect("offer and initial drain saw missing meta")
+        .expect("override watch");
+
+    let slot = runner.slot_for(&ws, sid);
+    let mut active = slot.lock().drain_active_tx.subscribe();
+    tokio::time::timeout(bound, active.wait_for(|running| !*running))
+        .await
+        .expect("initial drain exited while meta was absent")
+        .expect("drain watch");
+    assert_eq!(acp.launch_count.load(Ordering::SeqCst), 0);
+
+    // Once Meta becomes visible and notifies the runner, the retained offer runs exactly once.
+    runner.notify_room_changed(&ws, &lody_ports::DataPlaneRoom::Meta);
+    tokio::time::timeout(bound, prompt_rx.wait_for(|&c| c >= 1))
+        .await
+        .expect("retained offer dispatched after Meta scan")
+        .expect("prompt watch");
+    assert_eq!(acp.launch_count.load(Ordering::SeqCst), 1);
+    assert_eq!(*acp.prompts.lock(), vec!["after-meta".to_string()]);
+
     tokio::time::timeout(bound, runner.shutdown())
         .await
         .expect("runner shut down");

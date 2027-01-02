@@ -3219,7 +3219,7 @@ async fn cloud_canonical_interactions_and_create_session_first_message_over_uds(
         quotes: Vec::new(),
         run_config: Some(TurnRunConfig {
             agent_config_id: Some("cfg_claude".to_owned()),
-            agent_role_id: Some("role_dev".to_owned()),
+            agent_role_id: Some(Some("role_dev".to_owned())),
             agent_role_revision: Some(2),
             mode_id: Some("plan".to_owned()),
             model_id: Some("claude-opus-4-6".to_owned()),
