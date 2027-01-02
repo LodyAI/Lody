@@ -614,7 +614,7 @@ function SessionFileContentViewImpl({
   endLine,
   focusRequestSeq,
   htmlPreviewRequestSeq,
-  defaultHtmlPreview = false,
+  defaultHtmlPreview = true,
   defaultReadOnly = false,
   saveRequestSeq,
   copyMarkdownRequestSeq,
@@ -788,9 +788,9 @@ function SessionFileContentViewImpl({
   const [markdownRenderMode, setMarkdownRenderMode] = useState<'rendered' | 'code'>('rendered');
   const [csvRenderMode, setCsvRenderMode] = useState<'rendered' | 'code'>('rendered');
   const [htmlRenderMode, setHtmlRenderMode] = useState<'rendered' | 'code'>(
-    defaultHtmlPreview ? 'rendered' : 'code'
+    defaultHtmlPreview || htmlPreviewRequestSeq !== undefined ? 'rendered' : 'code'
   );
-  const handledHtmlPreviewRequestSeqRef = useRef<number | undefined>(undefined);
+  const handledHtmlPreviewRequestSeqRef = useRef<number | undefined>(htmlPreviewRequestSeq);
   const [htmlAnnotationEnabled, setHtmlAnnotationEnabled] = useState(false);
   const [htmlAnnotationAvailable, setHtmlAnnotationAvailable] = useState(false);
   const [htmlPreviewLoading, setHtmlPreviewLoading] = useState(false);

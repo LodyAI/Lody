@@ -10,7 +10,7 @@ test(
   async ({ desktop }) => {
     const fixture = await ProjectReopenFixture.create();
     try {
-      const page = new ProjectReopenPage(desktop.page, fixture);
+      const page = new ProjectReopenPage(desktop.page, fixture, desktop.harness);
       await page.addFirstProject();
       await page.addSecondProjectAfterReopeningPicker();
       await page.switchToSecondProjectAndReopenFirstFromPicker();

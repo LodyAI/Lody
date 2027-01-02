@@ -35,10 +35,10 @@ const SESSION_FILE_SEND_LOCAL_MAX_SIZE_BYTES = 100 * 1024 * 1024
 
 type LocalAttachmentSource = { path: string } | { bytes: ArrayBuffer }
 
-function openProjectDirectory(owner: BrowserWindow | null, add = false) {
+function openProjectDirectory(owner: BrowserWindow | null, add = false, defaultPath?: string) {
   const options: OpenDialogOptions = {
-    defaultPath: app.getPath('home'),
-    properties: ['openDirectory'],
+    defaultPath: defaultPath || app.getPath('home'),
+    properties: ['openDirectory', 'createDirectory'],
     ...(add
       ? {
           title: translateAppText('onboarding.projects.addLocalTitle'),
@@ -380,10 +380,12 @@ export class LocalProjectsIpc extends ProductWindowIpcService {
   }
 
   @IpcMethod()
-  async selectDirectory() {
+  async selectDirectory(optionsArg?: { defaultPath?: string }) {
     const mainWindow = BrowserWindow.fromWebContents(getIpcContext().event.sender)
     const result = await openProjectDirectory(
-      mainWindow && !mainWindow.isDestroyed() ? mainWindow : null
+      mainWindow && !mainWindow.isDestroyed() ? mainWindow : null,
+      false,
+      optionsArg?.defaultPath
     )
     if (result.canceled) return null
     const selectedPath = result.filePaths[0]

@@ -47,6 +47,7 @@ import {
   AddLocalProjectDialog,
   type RemoteDirectoryOps,
 } from '../local-projects/add-local-project-dialog';
+import { useSystemFolderPicker } from '@/components/local-projects/use-system-folder-picker';
 import {
   canAddProjectsToPickerMachine,
   getBrowseParentPath,
@@ -239,14 +240,13 @@ export function ProjectGroupEditorDialog({
   // picked folder cannot bind the project to a different machine.
   const [browseMachineId, setBrowseMachineId] = useState<MachineId | null>(null);
   const browseMachines = folderMachines.filter((machine) => machine.id === browseMachineId);
-  const browseInitialPath = useMemo(() => {
-    if (!browseMachineId) return null;
+  const initialPathOn = (machineId: MachineId): string | null => {
     for (const member of value.members) {
-      if (member.directory?.machineId === browseMachineId) {
+      if (member.directory?.machineId === machineId) {
         return getBrowseParentPath(member.directory.rootPath);
       }
       const source = member.source;
-      if (source.kind !== 'local' || source.machineId !== browseMachineId) continue;
+      if (source.kind !== 'local' || source.machineId !== machineId) continue;
       for (const option of options) {
         const copy = option.copies.find(
           (candidate) =>
@@ -257,7 +257,20 @@ export function ProjectGroupEditorDialog({
       }
     }
     return null;
-  }, [browseMachineId, options, value.members]);
+  };
+  // This computer's folders come from the operating system's own dialog.
+  const systemPicker = useSystemFolderPicker({
+    addProject: async (machineId, args) => {
+      folderSelection.current = true;
+      folderSelectionGeneration.current += 1;
+      try {
+        return await folderController.ops.addProject(machineId, args);
+      } finally {
+        folderSelection.current = false;
+      }
+    },
+    onAdded: () => undefined,
+  });
   const wizardMachines = useMemo(
     () =>
       folderController.machines.map((machine) => ({
@@ -528,6 +541,10 @@ export function ProjectGroupEditorDialog({
                 folderMachines.some((machine) => machine.id === machineId && machine.online)
               }
               onBrowseFolders={(machineId) => {
+                if (systemPicker?.machineId === machineId) {
+                  systemPicker.open(initialPathOn(machineId));
+                  return;
+                }
                 setBrowseMachineId(machineId);
                 setSelectingFolder(true);
               }}
@@ -562,7 +579,7 @@ export function ProjectGroupEditorDialog({
         onOpenChange={setSelectingFolder}
         machines={browseMachines}
         initialMachineId={browseMachineId}
-        initialPath={browseInitialPath}
+        initialPath={browseMachineId ? initialPathOn(browseMachineId) : null}
         ops={folderController.ops}
         onAdded={() => undefined}
       />

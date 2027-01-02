@@ -8,8 +8,9 @@ Translation: current
 ## Scenario and behavior
 
 When a desktop user selects a local project, the directory picker starts at the
-user's home directory. This explicit starting point avoids inheriting a changing
-Electron default while leaving the user free to navigate elsewhere.
+user's home directory, or beside a folder the project being edited already has.
+This explicit starting point avoids inheriting a changing Electron default while
+leaving the user free to navigate elsewhere.
 
 When the application sends a native session-completion notification, IPC reports
 success only after Electron emits `show`. If Electron emits `failed`, the result

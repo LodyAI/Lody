@@ -392,4 +392,145 @@ describe('useRemoteDirectoryPicker directory navigation', () => {
     expect(controller!.entryQuery).toBe('');
     expect(names()).toEqual(['Documents', 'lody-app', 'loro-repo-rs']);
   });
+
+  const folder = (path: string) => ({
+    name: path.split('/').pop()!,
+    absolutePath: path,
+    isSymlink: false,
+    hidden: false,
+  });
+
+  it('adds the selected subfolder, and the open folder once nothing is selected', async () => {
+    const h = setup({
+      browseDir: async (_id, args) => ({
+        ok: true,
+        value: {
+          path: args.absolutePath!,
+          parentPath: '/home',
+          entries: args.absolutePath === '/home/user/code' ? [folder('/home/user/code/app')] : [],
+          truncated: false,
+        },
+      }),
+    });
+    await h.render();
+    await act(async () => controller!.navigate('/home/user/code'));
+    await act(async () => controller!.selectEntry(controller!.visibleEntries[0]!));
+    expect(controller!.current?.path).toBe('/home/user/code');
+    expect(controller!.targetPath).toBe('/home/user/code/app');
+    await act(async () => controller!.addCurrentFolder());
+
+    await act(async () => controller!.navigate('/home/user/code/app'));
+    await act(async () => controller!.navigate('/home/user/code'));
+    expect(controller!.selectedEntry).toBeNull();
+    await act(async () => controller!.addCurrentFolder());
+    expect(h.added).toEqual(['/home/user/code/app', '/home/user/code']);
+  });
+
+  it('asks before adding the home folder when it is the selected one', async () => {
+    const h = setup({
+      browseDir: async (_id, args) => ({
+        ok: true,
+        value: {
+          path: args.absolutePath!,
+          parentPath: '/',
+          entries: [folder('/home/user')],
+          truncated: false,
+        },
+      }),
+    });
+    await h.render();
+    await act(async () => controller!.navigate('/home'));
+    await act(async () => controller!.selectEntry(controller!.visibleEntries[0]!));
+    await act(async () => controller!.addCurrentFolder());
+    expect(h.added).toEqual([]);
+    expect(controller!.homeFolderConfirmPending).toBe(true);
+  });
+
+  it('walks back and forward, and drops the forward folders after a new turn', async () => {
+    const h = setup();
+    await h.render();
+    expect(controller!.canGoBack).toBe(false);
+    await act(async () => controller!.navigate('/a'));
+    await act(async () => controller!.navigate('/a/b'));
+    await act(async () => controller!.goBack());
+    await act(async () => controller!.goBack());
+    expect(controller!.current?.path).toBe('/home/user');
+    expect(controller!.canGoBack).toBe(false);
+    await act(async () => controller!.goForward());
+    expect(controller!.current?.path).toBe('/a');
+    await act(async () => controller!.navigate('/c'));
+    expect(controller!.canGoForward).toBe(false);
+    await act(async () => controller!.goBack());
+    expect(controller!.current?.path).toBe('/a');
+  });
+
+  it('goes back to the last open folder after one fails, and retries the one that failed', async () => {
+    let readable = false;
+    const h = setup();
+    const browse = h.ops.browseDir;
+    h.ops.browseDir = async (id, args) =>
+      args.absolutePath === '/locked' && !readable
+        ? { ok: false, errorCode: 'path_invalid', message: 'Not found' }
+        : browse(id, args);
+    await h.render();
+    await act(async () => controller!.navigate('/a'));
+    await act(async () => controller!.navigate('/locked'));
+    expect(controller!.status).toBe('error');
+    await act(async () => controller!.goBack());
+    expect(controller!.status).toBe('ready');
+    expect(controller!.current?.path).toBe('/a');
+
+    await act(async () => controller!.navigate('/locked'));
+    readable = true;
+    await act(async () => controller!.retry());
+    expect(controller!.current?.path).toBe('/locked');
+  });
+
+  it('lists the common home folders that exist, even when browsing starts elsewhere', async () => {
+    const h = setup(
+      {
+        browseDir: async (_id, args) => ({
+          ok: true,
+          value: {
+            path: args.absolutePath!,
+            parentPath: '/home',
+            entries:
+              args.absolutePath === '/home/user'
+                ? [folder('/home/user/Downloads'), folder('/home/user/Desktop')]
+                : [],
+            truncated: false,
+          },
+        }),
+      },
+      '/srv/work'
+    );
+    await h.render();
+    expect(controller!.current?.path).toBe('/srv/work');
+    expect(controller!.homePlaces.map((place) => place.path)).toEqual([
+      '/home/user/Desktop',
+      '/home/user/Downloads',
+    ]);
+  });
+
+  it('keeps favorites per machine across openings', async () => {
+    localStorage.removeItem('lody-folder-favorites');
+    const other: RemoteDirectoryPickerMachine = {
+      ...ownMachine,
+      id: 'machine-2' as MachineId,
+      name: 'Other',
+    };
+    const h = setup();
+    await h.render([ownMachine, other]);
+    await act(async () => controller!.toggleFavorite('/srv/work'));
+    expect(controller!.isFavorite('/srv/work/')).toBe(true);
+    await act(async () => controller!.selectMachine(other.id));
+    expect(controller!.favorites).toEqual([]);
+
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await h.render([ownMachine, other]);
+    expect(controller!.favorites).toEqual(['/srv/work']);
+    await act(async () => controller!.toggleFavorite('/srv/work/'));
+    expect(controller!.favorites).toEqual([]);
+  });
 });

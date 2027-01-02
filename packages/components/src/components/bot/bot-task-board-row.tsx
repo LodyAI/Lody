@@ -3,17 +3,21 @@ import { Button } from '@lody/ui/button';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, ease, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { Popover } from '@lody/ui/popover';
-import { ChevronDown, ChevronRight, TextSearch, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, Info, MessagesSquare, TextSearch, X } from 'lucide-react';
 import { Fragment, useState, type ComponentPropsWithoutRef, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { startSessionMentionDrag } from '@/lib/session-mention-drag';
 import { Tooltip } from '@/ui/armed-overlays';
 import { botSurface } from './bot-surface';
 
-const LEAD_WIDTH = 24;
 const NARROW_BOARD = '@container board (max-width: 440px)';
-/** One step of the tree: a sub-task's title sits this far right of its parent's. */
+const CAN_HOVER = '@media (hover: hover)';
+/** One step of the tree: a sub-task sits this far right of its parent. */
 const TREE_INDENT = 16;
+/** The disclosure column. Its glyph and the title beside it share the section heading's edges. */
+const LEAD_INSET = 8;
+const LEAD_WIDTH = 24;
+const TITLE_INSET = LEAD_INSET + LEAD_WIDTH + 2;
 
 const styles = stylex.create({
   list: {
@@ -40,15 +44,7 @@ const styles = stylex.create({
   },
   // A full-width band, so its rows end on the same edge as their parent's.
   subtasks: { minWidth: 0, paddingBlock: space[1] },
-  // One line, plus a second only for what the title and status cannot say.
-  nestedRow: (titleInset: number) => ({
-    gridTemplateColumns: 'minmax(0, 1fr) auto auto',
-    columnGap: space[2],
-    rowGap: 0,
-    paddingBlock: space[1],
-    paddingInlineStart: titleInset,
-  }),
-  // Guides live in the indent, just inside the parent's title edge.
+  // Guides hang from the middle of the parent's disclosure.
   guide: (inset: number) => ({
     position: 'absolute',
     insetInlineStart: inset,
@@ -61,21 +57,17 @@ const styles = stylex.create({
   // Reaches the middle of the title line, wherever the row ends.
   guideElbow: {
     insetBlockEnd: 'auto',
-    width: 8,
     height: 16,
     borderBlockEndWidth: 1,
     borderBlockEndStyle: 'solid',
     borderBlockEndColor: `color-mix(in oklab, ${colors.label} 16%, transparent)`,
     borderEndStartRadius: 5,
   },
+  guideElbowWidth: (width: number) => ({ width }),
   // Below the elbow's curve, so the two never draw over each other.
   guideRest: { insetBlockStart: 11 },
-  nestedTitleLine: { gridColumn: 1, height: 24 },
+  nestedTitleLine: { height: 24 },
   nestedTitle: { fontSize: text.footnoteSize, lineHeight: text.footnoteLeading, fontWeight: 500 },
-  // Holds the mark's column while empty, so what sits before it stays put.
-  nestedStatus: { gridColumn: 2, minWidth: 48, justifyContent: 'flex-end' },
-  nestedControls: { gridColumn: 3, minWidth: 60, justifyContent: 'flex-end' },
-  nestedSubLine: { gridColumn: '1 / -1', gridRow: 2, height: 20 },
   // Every row is these two fixed lines; anything longer waits in the details.
   row: {
     position: 'relative',
@@ -92,37 +84,51 @@ const styles = stylex.create({
     transitionDuration: duration.fast,
     transitionTimingFunction: ease.standard,
   },
-  withLocate: {
-    gridTemplateColumns: `${LEAD_WIDTH}px minmax(0, 1fr) auto`,
-    paddingInlineStart: space[2],
-  },
-  lead: {
-    position: 'relative',
+  // Kept empty without sub-tasks, so every title of a list starts on one edge.
+  treeRow: (depth: number) => ({ paddingInlineStart: TITLE_INSET + depth * TREE_INDENT }),
+  nestedRow: { paddingBlock: space[1], rowGap: 0 },
+  lead: (depth: number) => ({
+    position: 'absolute',
     zIndex: 1,
-    alignSelf: 'flex-start',
+    insetBlockStart: depth > 0 ? 4 : 8,
+    insetInlineStart: LEAD_INSET + depth * TREE_INDENT,
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
     width: LEAD_WIDTH,
-    height: text.bodyLeading,
-    flexShrink: 0,
-  },
+    height: depth > 0 ? 24 : text.bodyLeading,
+  }),
   titleLine: {
-    gridColumn: '-3 / -1',
+    gridColumn: '1 / -1',
     display: 'flex',
     alignItems: 'center',
     gap: space[1],
     minWidth: 0,
     height: text.bodyLeading,
   },
-  more: {
+  tools: {
     position: 'relative',
     zIndex: 1,
     display: 'inline-flex',
+    alignItems: 'center',
     flexShrink: 0,
   },
+  // Side trips, not the next step: they wait for the pointer or the keyboard.
+  quietTools: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    opacity: {
+      default: 1,
+      [CAN_HOVER]: {
+        default: 0,
+        ':focus-within': 1,
+        [stylex.when.ancestor(':hover')]: 1,
+      },
+    },
+  },
+  shown: { opacity: 1 },
   subLine: {
-    gridColumn: '-3',
+    gridColumn: 1,
     display: 'flex',
     alignItems: 'center',
     gap: space[2],
@@ -189,7 +195,7 @@ const styles = stylex.create({
     marginInlineStart: 'auto',
   },
   controls: {
-    gridColumn: '-2',
+    gridColumn: 2,
     position: 'relative',
     zIndex: 1,
     display: 'inline-flex',
@@ -230,8 +236,6 @@ export function BotTaskSubtasks({ children }: { children: ReactNode }) {
 /** Where a row sits in its tree, and the control that folds what it opened. */
 export type BotTaskTreePlace = {
   readonly depth: number;
-  /** Whether the top-level row's title is pushed right by its source shortcut. */
-  readonly rootHasLocate: boolean;
   /** For each level from the first down to this row's own: does a sibling follow below? */
   readonly continues: readonly boolean[];
   readonly childCount: number;
@@ -239,20 +243,21 @@ export type BotTaskTreePlace = {
   readonly onToggle: () => void;
 };
 
-/** Where a top-level title starts: the row inset, or the source shortcut beside it. */
-const ROOT_TITLE_INSET = 12;
-const LOCATED_TITLE_INSET = 8 + LEAD_WIDTH + 6;
-const nestedTitleInset = ({ depth, rootHasLocate }: BotTaskTreePlace) =>
-  (rootHasLocate ? LOCATED_TITLE_INSET : ROOT_TITLE_INSET) + depth * TREE_INDENT;
+const disclosureCenter = (depth: number) => LEAD_INSET + LEAD_WIDTH / 2 + depth * TREE_INDENT;
 
 function TreeGuides({ tree }: { tree: BotTaskTreePlace }) {
   return tree.continues.map((continues, index) => {
-    const inset = nestedTitleInset({ ...tree, depth: index }) + 4;
+    const inset = disclosureCenter(index);
     const own = index === tree.depth - 1;
+    // The elbow reaches the row's disclosure, or its title when it has none.
+    const reach = tree.childCount > 0 ? 8 : TITLE_INSET + tree.depth * TREE_INDENT - inset - 6;
     return (
       <Fragment key={index}>
         {own ? (
-          <span aria-hidden {...stylex.props(styles.guide(inset), styles.guideElbow)} />
+          <span
+            aria-hidden
+            {...stylex.props(styles.guide(inset), styles.guideElbow, styles.guideElbowWidth(reach))}
+          />
         ) : null}
         {continues ? (
           <span aria-hidden {...stylex.props(styles.guide(inset), own && styles.guideRest)} />
@@ -274,6 +279,7 @@ function TreeDisclosure({ childCount, expanded, onToggle }: BotTaskTreePlace) {
   const Chevron = expanded ? ChevronDown : ChevronRight;
   return (
     <Button
+      icon
       size="mini"
       variant="ghost"
       labelColor={colors.secondaryLabel}
@@ -283,14 +289,13 @@ function TreeDisclosure({ childCount, expanded, onToggle }: BotTaskTreePlace) {
       data-bot-task-tree-toggle=""
       onClick={onToggle}
     >
-      {childCount}
-      <Chevron size={12} aria-hidden="true" />
+      <Chevron size={14} aria-hidden="true" />
     </Button>
   );
 }
 
-// Give the title its own line. The time and actions stay at opposite ends
-// of the second line, with secondary context only where it fits.
+// Every row, at any depth and with or without sub-tasks, is the same two lines:
+// the title, then its time and context with the actions at the far end.
 export function BotTaskBoardListRow({
   title,
   titleTooltip,
@@ -308,7 +313,7 @@ export function BotTaskBoardListRow({
   actions,
   more,
   details,
-  detailsLabel,
+  linked,
   tree,
   ...rest
 }: {
@@ -330,14 +335,17 @@ export function BotTaskBoardListRow({
   subEnd?: ReactNode;
   actions?: ReactNode;
   more?: ReactNode;
+  /** Only what opening the row does not already show. */
   details?: ReactNode;
-  detailsLabel?: string;
+  /** How many conversations the details list, when the row stands for several. */
+  linked?: { count: number; label: string };
   tree?: BotTaskTreePlace;
 } & Omit<ComponentPropsWithoutRef<'article'>, 'title' | 'className' | 'style'>) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const locateLabel = t('bot.needsYouIsland.jumpToMessage', 'Jump to message');
-  const showDetails = !onOpen && details ? () => setOpen(true) : undefined;
+  const detailsLabel = linked?.label ?? t('bot.board.details', 'Details');
+  const activate = onOpen ?? (details ? () => setOpen(true) : undefined);
   const nested = tree !== undefined && tree.depth > 0;
   const locate = onLocate ? (
     <Tooltip.Root>
@@ -360,14 +368,59 @@ export function BotTaskBoardListRow({
       <Tooltip.Content side="top">{locateLabel}</Tooltip.Content>
     </Tooltip.Root>
   ) : null;
-  const statusMark = status ? (
-    <span {...stylex.props(styles.status, nested && styles.nestedStatus)}>{status}</span>
+  const detailsPopover = details ? (
+    <Popover.Root open={open} onOpenChange={setOpen}>
+      <Popover.Trigger
+        render={
+          <Button
+            icon={!linked}
+            size="mini"
+            variant="ghost"
+            labelColor={colors.secondaryLabel}
+            aria-label={detailsLabel}
+            title={detailsLabel}
+            data-bot-task-board-details=""
+          />
+        }
+      >
+        {linked ? (
+          <>
+            <MessagesSquare size={14} aria-hidden="true" />
+            {linked.count}
+          </>
+        ) : (
+          <Info size={14} aria-hidden="true" />
+        )}
+      </Popover.Trigger>
+      <Popover.Content
+        side="bottom"
+        align="end"
+        width={360}
+        maxWidth="calc(100vw - 24px)"
+        maxHeight="min(70vh, 480px)"
+      >
+        <div {...stylex.props(styles.detailHeading)}>
+          <Popover.Title>{title}</Popover.Title>
+          <Popover.Close
+            render={
+              <Button size="mini" icon variant="ghost" aria-label={t('common.close', 'Close')} />
+            }
+          >
+            <X size={14} aria-hidden="true" />
+          </Popover.Close>
+        </div>
+        {badge}
+        {details}
+      </Popover.Content>
+    </Popover.Root>
   ) : null;
+  const quietDetails = linked ? null : detailsPopover;
   const titleStyles = [
     styles.title,
     nested && styles.nestedTitle,
     quiet && styles.titleQuiet,
   ] as const;
+  const hideWhenNarrow = Boolean(details || subEnd);
 
   return (
     <article
@@ -377,21 +430,26 @@ export function BotTaskBoardListRow({
     >
       <div
         {...stylex.props(
+          stylex.defaultMarker(),
           styles.row,
-          onLocate && !nested && styles.withLocate,
-          nested && styles.nestedRow(nestedTitleInset(tree)),
-          (onOpen || showDetails) && botSurface.subtleHover
+          tree && styles.treeRow(tree.depth),
+          nested && styles.nestedRow,
+          activate && botSurface.subtleHover
         )}
       >
         {nested ? <TreeGuides tree={tree} /> : null}
-        {locate && !nested ? <span {...stylex.props(styles.lead)}>{locate}</span> : null}
+        {tree?.childCount ? (
+          <span {...stylex.props(styles.lead(tree.depth))}>
+            <TreeDisclosure {...tree} />
+          </span>
+        ) : null}
 
         <div {...stylex.props(styles.titleLine, nested && styles.nestedTitleLine)}>
-          {onOpen || showDetails ? (
+          {activate ? (
             <button
               type="button"
               title={titleTooltip}
-              onClick={onOpen ?? showDetails}
+              onClick={activate}
               draggable={mention ? true : undefined}
               onDragStart={
                 mention
@@ -407,88 +465,45 @@ export function BotTaskBoardListRow({
               {title}
             </span>
           )}
-          {tree?.childCount || more || (nested && locate) ? (
-            <span {...stylex.props(styles.more)}>
-              {nested ? locate : null}
-              {tree?.childCount ? <TreeDisclosure {...tree} /> : null}
+          {locate || detailsPopover || more ? (
+            <span {...stylex.props(styles.tools)}>
+              {locate || quietDetails ? (
+                <span {...stylex.props(styles.quietTools, open && styles.shown)}>
+                  {locate}
+                  {quietDetails}
+                </span>
+              ) : null}
+              {linked ? detailsPopover : null}
               {more}
             </span>
           ) : null}
         </div>
-        {nested ? statusMark : null}
-        {nested && !(badge || context || update || subEnd) ? null : (
-          <div {...stylex.props(styles.subLine, nested && styles.nestedSubLine)}>
-            {nested ? null : statusMark}
-            {badge ? (
-              <span {...stylex.props(!nested && Boolean(details) && styles.hiddenWhenNarrow)}>
-                {badge}
-              </span>
-            ) : null}
-            {context ? (
-              <span
-                {...stylex.props(
-                  styles.context,
-                  !nested && Boolean(details) && styles.hiddenWhenNarrow
-                )}
-              >
-                {context}
-              </span>
-            ) : null}
-            {update ? (
-              <span
-                data-bot-task-board-status=""
-                {...stylex.props(
-                  styles.update,
-                  updateTone === 'strong' && styles.updateStrong,
-                  updateTone === 'error' && styles.updateError,
-                  !nested && Boolean(details) && styles.updateHiddenWhenNarrow
-                )}
-              >
-                {update}
-              </span>
-            ) : null}
-            {subEnd ? <span {...stylex.props(styles.subEnd)}>{subEnd}</span> : null}
-          </div>
-        )}
-        {actions || details ? (
-          <div {...stylex.props(styles.controls, nested && styles.nestedControls)}>
-            {actions}
-            {details ? (
-              <Popover.Root open={open} onOpenChange={setOpen}>
-                <Popover.Trigger
-                  render={<Button size="mini" variant="ghost" data-bot-task-board-details="" />}
-                >
-                  {detailsLabel ?? t('bot.board.details', 'Details')}
-                </Popover.Trigger>
-                <Popover.Content
-                  side="bottom"
-                  align="end"
-                  width={360}
-                  maxWidth="calc(100vw - 24px)"
-                  maxHeight="min(70vh, 480px)"
-                >
-                  <div {...stylex.props(styles.detailHeading)}>
-                    <Popover.Title>{title}</Popover.Title>
-                    <Popover.Close
-                      render={
-                        <Button
-                          size="mini"
-                          icon
-                          variant="ghost"
-                          aria-label={t('common.close', 'Close')}
-                        />
-                      }
-                    >
-                      <X size={14} aria-hidden="true" />
-                    </Popover.Close>
-                  </div>
-                  {badge}
-                  {details}
-                </Popover.Content>
-              </Popover.Root>
-            ) : null}
-          </div>
-        ) : null}
+        <div {...stylex.props(styles.subLine)}>
+          {status ? <span {...stylex.props(styles.status)}>{status}</span> : null}
+          {badge ? (
+            <span {...stylex.props(hideWhenNarrow && styles.hiddenWhenNarrow)}>{badge}</span>
+          ) : null}
+          {context ? (
+            <span {...stylex.props(styles.context, hideWhenNarrow && styles.hiddenWhenNarrow)}>
+              {context}
+            </span>
+          ) : null}
+          {update ? (
+            <span
+              data-bot-task-board-status=""
+              {...stylex.props(
+                styles.update,
+                updateTone === 'strong' && styles.updateStrong,
+                updateTone === 'error' && styles.updateError,
+                hideWhenNarrow && styles.updateHiddenWhenNarrow
+              )}
+            >
+              {update}
+            </span>
+          ) : null}
+          {subEnd ? <span {...stylex.props(styles.subEnd)}>{subEnd}</span> : null}
+        </div>
+        {actions ? <div {...stylex.props(styles.controls)}>{actions}</div> : null}
       </div>
     </article>
   );

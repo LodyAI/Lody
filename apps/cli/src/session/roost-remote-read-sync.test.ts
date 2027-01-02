@@ -1046,6 +1046,19 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
             idleUnsubscribeMs: 1_000,
           });
 
+          const count = async (h: RoostRemoteReadRoomHandle) =>
+            (await h.history.readVisiblePrimaries()).length;
+          // Rooms settle and close through real I/O, which the test clock does not
+          // wait for, so advance it in steps. Each list read comes before the idle
+          // deadline: one that renewed it would keep the room resident for good.
+          const expectIdleRoomsReleased = Effect.fnUntraced(function* (sessionId: SessionId) {
+            for (let step = 0; step < 100 && sync.activeRoomCount() > 0; step += 1) {
+              yield* TestClock.adjust(Duration.millis(800));
+              yield* sync.withRoom(sessionId, count, { list: 'replica' });
+            }
+            expect(sync.activeRoomCount()).toBe(0);
+          });
+
           const unsub1 = yield* sync.subscribe(s1, () => {});
           yield* sync.withRoom(s1, async (h) => h.history.countVisiblePrimaries(10));
           yield* TestClock.adjust(Duration.millis(200));
@@ -1060,13 +1073,10 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
           expect(sync.activeRoomCount()).toBe(1);
 
           unsub1();
-          yield* TestClock.adjust(Duration.millis(1_600));
-          expect(sync.activeRoomCount()).toBe(0);
+          yield* expectIdleRoomsReleased(s1);
 
           const headGate = Promise.withResolvers<void>();
           server.setHeadGate(headGate.promise);
-          const count = async (h: RoostRemoteReadRoomHandle) =>
-            (await h.history.readVisiblePrimaries()).length;
           const fromReplica = server.requests.length;
           expect(yield* sync.withRoom(s1, count, { list: 'replica' })).toBe(1);
           expect(sync.activeRoomCount()).toBe(0);
@@ -1091,10 +1101,7 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
           expect(nonBlockingCount).toBe(0);
           headGate.resolve();
           yield* sync.withRoom(s3, count);
-          yield* TestClock.adjust(Duration.millis(800));
-          yield* sync.withRoom(s3, count, { list: 'replica' });
-          yield* TestClock.adjust(Duration.millis(800));
-          expect(sync.activeRoomCount()).toBe(0);
+          yield* expectIdleRoomsReleased(s3);
 
           yield* sync.close;
         })
@@ -1164,9 +1171,13 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
 
         const hangGate = Promise.withResolvers<void>();
         server.setHeadGate(hangGate.promise);
-        await expect(
-          sync.withRoom(sessionId, async () => 'unreachable', { timeoutMs: 120 })
-        ).rejects.toBeInstanceOf(RoostCloudHistoryTransportError);
+        // A late health event from the refused reconnect can fail the first
+        // waiter with 503 before the hung reconnect's timeout settles.
+        await vi.waitFor(async () => {
+          await expect(
+            sync.withRoom(sessionId, async () => 'unreachable', { timeoutMs: 120 })
+          ).rejects.toBeInstanceOf(RoostCloudHistoryTransportError);
+        });
         server.setHeadGate(null);
         hangGate.resolve();
 

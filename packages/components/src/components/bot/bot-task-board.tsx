@@ -1124,7 +1124,6 @@ function BotTaskTreeRows({
   const renderNode = (
     node: BotTaskTreeNode,
     depth: number,
-    rootHasLocate: boolean,
     continues: readonly boolean[],
     parent?: BotTaskBoardRow
   ): ReactNode[] => {
@@ -1133,13 +1132,7 @@ function BotTaskTreeRows({
     const expanded = collapsedIds[foldId] !== true;
     const subtasks = expanded
       ? node.children.flatMap((child, index) =>
-          renderNode(
-            child,
-            depth + 1,
-            rootHasLocate,
-            [...continues, index < node.children.length - 1],
-            row
-          )
+          renderNode(child, depth + 1, [...continues, index < node.children.length - 1], row)
         )
       : [];
     return [
@@ -1149,7 +1142,6 @@ function BotTaskTreeRows({
         row={row}
         tree={{
           depth,
-          rootHasLocate,
           continues,
           childCount: node.children.length,
           expanded,
@@ -1164,17 +1156,7 @@ function BotTaskTreeRows({
         : subtasks),
     ];
   };
-  return nodes.flatMap((node) =>
-    renderNode(
-      node,
-      0,
-      Boolean(
-        actions.onJumpToMessage &&
-        resolveBotTaskConversationContext(node.item, taskContextByKey)?.turnId
-      ),
-      []
-    )
-  );
+  return nodes.flatMap((node) => renderNode(node, 0, []));
 }
 
 /** Pure presentation of the Task Card board — also mounted by Storybook. */
@@ -1273,6 +1255,17 @@ export function BotTaskBoardView({
         const collapsed = collapsible && collapsedByBucket[bucket];
         // A tree also brings calmer tasks along; the count leaves them out.
         const ownRows = rows.filter((row) => row.bucket === bucket);
+        const acceptable = bucket === 'review' ? ownRows : [];
+        const acceptableSessionIds = onAcceptTasks
+          ? acceptable.flatMap((row) => row.members.map((member) => member.session.id))
+          : [];
+        const completable = onCompleteStandalone
+          ? acceptable.filter((row) => row.members.length === 0 && row.isStandalone)
+          : [];
+        const acceptAll = () => {
+          if (acceptableSessionIds.length > 0) onAcceptTasks?.(acceptableSessionIds);
+          for (const row of completable) onCompleteStandalone?.(row.workItemId);
+        };
         const headingContent = (
           <>
             {collapsible ? (
@@ -1306,6 +1299,18 @@ export function BotTaskBoardView({
                   headingContent
                 )}
               </h3>
+              {acceptable.length > 1 && acceptableSessionIds.length + completable.length > 0 ? (
+                <Button
+                  size="mini"
+                  variant="ghost"
+                  title={t('bot.board.acceptAndArchive', 'Accept & archive chats')}
+                  data-bot-task-board-accept-all=""
+                  onClick={acceptAll}
+                >
+                  <CheckCheck size={12} aria-hidden="true" />
+                  {t('bot.board.acceptAll', 'Accept all')}
+                </Button>
+              ) : null}
             </div>
             {collapsed ? null : (
               <BotTaskBoardList>
