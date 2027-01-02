@@ -9,6 +9,7 @@ import {
   enableBotMode,
   expectBotHeaderName,
   openBotRoute,
+  openBotSidePanel,
   openNeedsYouDeck,
 } from '../support/pages/bot-page.js';
 
@@ -308,6 +309,7 @@ test(
     ).toBe(false);
 
     // Inspect Kanban board UI in Tasks tab.
+    await openBotSidePanel(desktop.page);
     await desktop.page.getByRole('tab', { name: 'Tasks', exact: true }).click();
     const board = botKanbanBoard(desktop.page, boardId ?? undefined);
     await expect(board).toBeVisible({ timeout: 15_000 });

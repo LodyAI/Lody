@@ -4,9 +4,11 @@ import type { AcpPromptAction } from '../harness/scripted-acp-server.js';
 import {
   botUrlPattern,
   enableBotMode,
+  expandBotTaskBoardDone,
   expectBotHeaderName,
   navigationSection,
   openBotRoute,
+  openBotSidePanel,
 } from '../support/pages/bot-page.js';
 
 const CHILD_TASK_TITLE = 'Child placement task';
@@ -69,12 +71,21 @@ test(
     await expectBotHeaderName(desktop.page, 'Atlas Bot');
     await desktop.sendPrompt('[BOT-PLACE-1] Start the audit.');
 
+    await openBotSidePanel(desktop.page);
     const childCard = desktop.page
       .getByTestId('bot-task-board')
       .locator('[data-project-task-card]')
       .filter({ hasText: CHILD_TASK_TITLE })
       .first();
-    await expect(childCard).toBeVisible({ timeout: 30_000 });
+    await expect
+      .poll(
+        async () => {
+          await expandBotTaskBoardDone(desktop.page);
+          return childCard.isVisible().catch(() => false);
+        },
+        { timeout: 30_000, intervals: [200, 500] }
+      )
+      .toBe(true);
     // What the child opened in turn stands under it, and folds away with it.
     const nestedCard = desktop.page
       .getByTestId('bot-task-board')
@@ -82,20 +93,22 @@ test(
       .filter({ hasText: NESTED_TASK_TITLE });
     await expect(nestedCard).toHaveAttribute('data-bot-task-tree-depth', '1', { timeout: 30_000 });
     await expect(childCard).toHaveAttribute('data-bot-task-tree-depth', '0');
+    const childSessionId = await childCard.getAttribute('data-bot-task-board-session-id');
+    if (!childSessionId) throw new Error('Expected the child card to name its Session');
     const treeToggle = childCard.locator('[data-bot-task-tree-toggle]');
     await treeToggle.click();
     await expect(nestedCard).toHaveCount(0);
     await treeToggle.click();
     await nestedCard.getByRole('button', { name: NESTED_TASK_TITLE, exact: true }).click();
-    await expect(
-      desktop.page.getByRole('tab', { name: NESTED_TASK_TITLE, exact: true })
-    ).toHaveAttribute('aria-selected', 'true');
 
-    const childTab = desktop.page.getByRole('tab', { name: CHILD_TASK_TITLE, exact: true });
+    // Opening a hosted child session opens full-width directly while keeping the Bot in view.
+    const crumb = desktop.page.locator(`[data-bot-host-crumb="${bot.id}"]`);
+    await expect(crumb).toBeVisible({ timeout: 15_000 });
+    await expect(navigationSection(desktop.page, 'bot')).toHaveAttribute('aria-current', 'page');
+    await crumb.click();
+    await expect(desktop.page).toHaveURL(botUrlPattern(bot.id), { timeout: 15_000 });
 
-    // It lives with the Bot: absent from the Session list, and every link leads to its tab.
-    const childSessionId = await childCard.getAttribute('data-bot-task-board-session-id');
-    if (!childSessionId) throw new Error('Expected the child card to name its Session');
+    // It lives with the Bot: absent from the Session list, and opening its URL keeps the Bot crumb.
     await navigationSection(desktop.page, 'session').click();
     await expect(desktop.page.locator('[data-rail-list="session"]')).toBeVisible();
     await expect(desktop.page.locator(`[data-sidebar-session-id="${childSessionId}"]`)).toHaveCount(
@@ -104,22 +117,13 @@ test(
     const sessionRoute = '/$workspaceName/sessions/$sessionId';
     const sessionParams = { workspaceName: 'local', sessionId: childSessionId };
     await desktop.navigate(sessionRoute, sessionParams);
-    await expect(desktop.page).toHaveURL(botUrlPattern(bot.id), { timeout: 15_000 });
-    await expect(childTab).toHaveAttribute('aria-selected', 'true');
-
-    // The full conversation keeps the Bot in view and leads back to it.
-    await desktop.page
-      .getByRole('button', { name: 'Open as a full conversation', exact: true })
-      .click();
-    const crumb = desktop.page.locator(`[data-bot-host-crumb="${bot.id}"]`);
     await expect(crumb).toBeVisible({ timeout: 15_000 });
     await expect(navigationSection(desktop.page, 'bot')).toHaveAttribute('aria-current', 'page');
     await crumb.click();
     await expect(desktop.page).toHaveURL(botUrlPattern(bot.id), { timeout: 15_000 });
 
-    // Only beside Today the Bot lists its conversations, so they can be dragged into the notes.
+    // The Bot's sidebar Sessions list supports dragging child conversations directly into Today.
     const botEntry = desktop.page.locator(`[data-bot-navigation-row="${bot.id}"]`);
-    const childEntry = botEntry.locator(`[data-bot-navigation-conversation="${childSessionId}"]`);
     await desktop.page.locator('[data-navigation-rail-item="prs"]').click();
     await expect(desktop.page.locator('[data-navigation-rail-item="prs"]')).toHaveAttribute(
       'aria-current',
@@ -132,13 +136,22 @@ test(
     await expect(pin).toHaveAttribute('aria-pressed', 'true');
     await navigationSection(desktop.page, 'bot').click();
     await expect(botEntry).toBeVisible();
-    await childEntry.dragTo(desktop.page.locator('[data-today-scroller]').first());
+    const doneSessionsToggle = desktop.page.locator('[data-bot-sidebar-sessions-done-toggle]');
+    if (await doneSessionsToggle.isVisible().catch(() => false)) {
+      if ((await doneSessionsToggle.getAttribute('aria-expanded')) !== 'true') {
+        await doneSessionsToggle.click();
+      }
+    }
+    const childSidebarEntry = desktop.page.locator(
+      `[data-bot-sidebar-session="${childSessionId}"]`
+    );
+    await expect(childSidebarEntry).toBeVisible({ timeout: 10_000 });
+    await childSidebarEntry.dragTo(desktop.page.locator('[data-today-scroller]').first());
     await expect(
       desktop.page.locator('[data-today-scroller]').getByText(CHILD_TASK_TITLE).first()
     ).toBeVisible({ timeout: 10_000 });
 
     await pin.click();
-    await expect(childEntry).toHaveCount(0);
 
     // Choosing a list leaves Today for where that list was left.
     await desktop.page.locator('[data-navigation-rail-item="today"]').click();
@@ -242,7 +255,9 @@ test(
     ).toBeVisible({ timeout: 15_000 });
 
     // Tasks tab shows the handed-over WorkItem marked "Created by you".
+    await openBotSidePanel(desktop.page);
     await desktop.page.getByRole('tab', { name: 'Tasks', exact: true }).click();
+    await expandBotTaskBoardDone(desktop.page);
     const card = desktop.page
       .getByTestId('bot-task-board')
       .locator(`[data-bot-task-board-session-id="${ownSessionId}"]`);

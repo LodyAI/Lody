@@ -3,7 +3,12 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test } from '../harness/fixtures.js';
 import type { AcpPromptAction } from '../harness/scripted-acp-server.js';
-import { enableBotMode, expectBotHeaderName, openBotRoute } from '../support/pages/bot-page.js';
+import {
+  enableBotMode,
+  expectBotHeaderName,
+  openBotRoute,
+  openBotSidePanel,
+} from '../support/pages/bot-page.js';
 
 const PRIMARY_BOT_NAME = 'Atlas Bot';
 const SPECIALIST_BOT_NAME = 'Release Bot';
@@ -131,6 +136,7 @@ test(
     await openBotRoute(desktop, primaryBot.id);
     await expectBotHeaderName(desktop.page, PRIMARY_BOT_NAME);
 
+    await openBotSidePanel(desktop.page);
     await desktop.page.getByRole('tab', { name: 'Memory', exact: true }).click();
     const memoryPanel = desktop.page.getByTestId('bot-memory-panel');
     await expect(memoryPanel.locator('[data-memory-browser]')).toBeVisible({ timeout: 15_000 });

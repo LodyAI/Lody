@@ -49,6 +49,8 @@ type BotRowActions = {
   readonly selectedBotId: string | null;
   /** Beside Today each Bot lists its conversations, so they can be dragged into the notes. */
   readonly showConversations: boolean;
+  /** Suppresses inline conversations under the selected Bot when the sidebar Sessions section already lists them. */
+  readonly excludeSelectedBotConversations?: boolean;
   readonly onSelectBot: (botId: string) => void;
   readonly onEditBot: (botId: string) => void;
   readonly onOpenConversation: (botId: string, sessionId: string) => void;
@@ -257,6 +259,7 @@ function BotRow({
   item,
   selectedBotId,
   showConversations,
+  excludeSelectedBotConversations,
   onSelectBot,
   onEditBot,
   onOpenConversation,
@@ -346,7 +349,9 @@ function BotRow({
           </button>
         ) : null}
       </div>
-      {showConversations && item.conversations.length > 0 ? (
+      {showConversations &&
+      !(excludeSelectedBotConversations && active) &&
+      item.conversations.length > 0 ? (
         <ul
           aria-label={t('bot.navigation.conversations', 'Conversations of {{name}}', {
             name: item.name,

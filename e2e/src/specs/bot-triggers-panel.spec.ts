@@ -2,7 +2,12 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test } from '../harness/fixtures.js';
 import { BotLlmSimulator } from '../harness/bot-llm-simulator.js';
-import { enableBotMode, expectBotHeaderName, openBotRoute } from '../support/pages/bot-page.js';
+import {
+  enableBotMode,
+  expectBotHeaderName,
+  openBotRoute,
+  openBotSidePanel,
+} from '../support/pages/bot-page.js';
 
 const TRIGGER_NAME = 'Daily Check';
 const TRIGGER_MARKER = '[BOT-TRIGGER-003]';
@@ -100,6 +105,7 @@ test(
     await openBotRoute(desktop, bot.id);
     await expectBotHeaderName(desktop.page, 'Atlas Bot');
 
+    await openBotSidePanel(desktop.page);
     await desktop.page.getByRole('tab', { name: 'Connectors', exact: true }).click();
     const panel = desktop.page.getByTestId('coordinator-connectors-panel');
     await expect(panel).toBeVisible({ timeout: 10_000 });

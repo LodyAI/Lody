@@ -10,6 +10,7 @@ import {
   globalInboxAlertTrigger,
   navigationSection,
   openBotRoute,
+  openBotSidePanel,
   openNeedsYouDeck,
 } from '../support/pages/bot-page.js';
 
@@ -78,6 +79,7 @@ test(
     await expect(desktop.page.locator('[data-keyboard-nav="composer"]')).toBeEditable({
       timeout: 15_000,
     });
+    await openBotSidePanel(desktop.page);
     await expect(desktop.page.getByRole('tab', { name: 'Tasks', exact: true })).toBeVisible();
     await expect(desktop.page.getByRole('tab', { name: 'Connectors', exact: true })).toHaveCount(0);
 
@@ -142,6 +144,7 @@ test(
       status: 'pending',
     });
 
+    await openBotSidePanel(desktop.page);
     const collabSection = desktop.page.locator('[data-bot-task-board-collab]');
     const outgoingCard = collabSection.locator(
       `[data-bot-task-board-collab-id="${OUTGOING_REQUEST_ID}"]`

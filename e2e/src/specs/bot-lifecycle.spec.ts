@@ -7,9 +7,11 @@ import {
   botNavigationRow,
   botUrlPattern,
   enableBotMode,
+  expandBotTaskBoardDone,
   expectBotHeaderName,
   navigationSection,
   openBotRoute,
+  openBotSidePanel,
 } from '../support/pages/bot-page.js';
 
 const CUSTOM_AGENT_NAME = 'Custom Scripted ACP Agent';
@@ -201,6 +203,8 @@ test(
     await openBotRoute(desktop, primaryBot.id);
     const headerIdentity = botHeaderIdentity(desktop.page);
     await expectBotHeaderName(desktop.page, BOT_NAME);
+    await openBotSidePanel(desktop.page);
+    await expandBotTaskBoardDone(desktop.page);
     const workItemCard = desktop.page
       .getByTestId('bot-task-board')
       .locator(`[data-project-task-card="${workItem.id}"]`);
@@ -281,7 +285,7 @@ test(
     await expect(desktop.page).toHaveURL(botUrlPattern(primaryBot.id), { timeout: 15_000 });
     await expect(headerIdentity).toContainText(updatedName, { timeout: 10_000 });
 
-    await expect(botHeaderNewChatButton(desktop.page)).toBeVisible({ timeout: 10_000 });
+    await expect(botHeaderNewChatButton(desktop.page)).toHaveCount(0);
     const resetSettings = await desktop.openSettings('bot');
     await resetSettings.locator('[data-bot-settings-new-chat]').click();
     await expect(resetSettings).toBeHidden();
@@ -302,6 +306,8 @@ test(
     expect(updatedPrimary?.activeSessionId).not.toBe(primaryBot.activeSessionId);
     expect(updatedPrimary?.name).toBe(updatedName);
     await expect(desktop.page).toHaveURL(botUrlPattern(primaryBot.id), { timeout: 10_000 });
+    await openBotSidePanel(desktop.page);
+    await expandBotTaskBoardDone(desktop.page);
     await expect(workItemCard).toBeVisible({ timeout: 15_000 });
 
     await desktop.deleteAgentConfig(seededAgent.id);

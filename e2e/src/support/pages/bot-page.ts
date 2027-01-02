@@ -114,3 +114,24 @@ export async function openNeedsYouDeck(page: Page): Promise<Locator> {
 export function globalInboxAlertTrigger(page: Page): Locator {
   return page.locator('[data-global-inbox-peek-open], [data-global-inbox-capsule="alert"]').first();
 }
+
+/** Expands the Bot's right-side panel (Tasks / Connectors / Memory) when collapsed. */
+export async function openBotSidePanel(page: Page): Promise<void> {
+  const tasksTab = page.getByRole('tab', { name: 'Tasks', exact: true });
+  if (!(await tasksTab.isVisible().catch(() => false))) {
+    const showBtn = page.getByRole('button', { name: 'Show sidebar', exact: true });
+    await expect(showBtn).toBeVisible({ timeout: 15_000 });
+    await showBtn.click();
+  }
+  await expect(tasksTab).toBeVisible({ timeout: 15_000 });
+}
+
+/** Expands the collapsed Done bucket on the Bot task board when present. */
+export async function expandBotTaskBoardDone(page: Page): Promise<void> {
+  const toggle = page.locator('[data-bot-task-board-bucket-toggle="accepted"]');
+  if (await toggle.isVisible().catch(() => false)) {
+    if ((await toggle.getAttribute('aria-expanded')) !== 'true') {
+      await toggle.click();
+    }
+  }
+}

@@ -22,6 +22,7 @@ import { resolveBotAvatarUrl, useWorkspaceBotsCatalog } from '@/hooks/use-worksp
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import { getAppShareUrl } from '@/lib/app-location';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
+import { startSessionMentionDrag } from '@/lib/session-mention-drag';
 import { toast } from '@/lib/toast';
 import { useWindowClipboard } from '@/lib/popup-window-context';
 import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
@@ -446,7 +447,15 @@ function BotSidebarContextSections({
               <button
                 key={conv.id}
                 type="button"
+                draggable
                 data-bot-sidebar-session={conv.id}
+                onDragStart={(event) =>
+                  startSessionMentionDrag(event, {
+                    sessionId: conv.id,
+                    title: conv.title,
+                    placeable: false,
+                  })
+                }
                 onClick={() => onOpenConversation(botId, conv.id)}
                 {...stylex.props(
                   styles.contextRow,
@@ -498,7 +507,15 @@ function BotSidebarContextSections({
                       <button
                         key={conv.id}
                         type="button"
+                        draggable
                         data-bot-sidebar-session={conv.id}
+                        onDragStart={(event) =>
+                          startSessionMentionDrag(event, {
+                            sessionId: conv.id,
+                            title: conv.title,
+                            placeable: false,
+                          })
+                        }
                         onClick={() => onOpenConversation(botId, conv.id)}
                         {...stylex.props(
                           styles.contextRow,
@@ -893,6 +910,7 @@ export function BotChatsHost({
             team={team}
             selectedBotId={selectedBotId}
             showConversations={showConversations}
+            excludeSelectedBotConversations={Boolean(activeNavItem)}
             onSelectBot={onSelectBot}
             onEditBot={onEditBot}
             onOpenConversation={onOpenConversation}

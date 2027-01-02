@@ -395,14 +395,14 @@ describe('bot-stream-model', () => {
         agentActivityLabel: null,
         botTurnState: { turnState: 'blocked', userActionRequired: 'Review PR' },
       })
-    ).toEqual({ label: 'Review PR', tone: 'warning' });
+    ).toBeNull();
     expect(
       resolve([userTurn, directReplyTurn], {
         agentActivityLabel: null,
         botTurnState: { turnState: 'sleeping' },
         sleepingLabel: 'Sleeping',
       })
-    ).toEqual({ label: 'Sleeping', tone: 'primary' });
+    ).toBeNull();
   });
 
   it('hides bot_message bubbles and cards superseded by replaces', () => {

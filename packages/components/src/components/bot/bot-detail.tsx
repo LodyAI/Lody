@@ -1147,7 +1147,6 @@ export function BotDetail({ botId, chatId }: BotDetailProps) {
     </Button>
   );
 
-  const hasContextualSideTabs = openedThreadTabs.length > 0 || viewerTabs.length > 0;
   const mobileTopBar = isMobile ? (
     <BotSessionTopBar
       botName={botName}
@@ -1174,7 +1173,7 @@ export function BotDetail({ botId, chatId }: BotDetailProps) {
       }
       leftSlot={leftSlot}
       rightSlot={
-        (!isPanelOpen || overlayPanel) && hasContextualSideTabs ? (
+        !isPanelOpen || overlayPanel ? (
           <div ref={setToolbarContainer} {...stylex.props(styles.panelToolbarHost)} />
         ) : undefined
       }
@@ -1227,9 +1226,7 @@ export function BotDetail({ botId, chatId }: BotDetailProps) {
             ]
           : undefined
       }
-      headerRightSlot={
-        !isMobile && !isPanelOpen && hasContextualSideTabs ? panelToggleButton : null
-      }
+      headerRightSlot={!isMobile && !isPanelOpen ? panelToggleButton : null}
       headerRightXstyle={
         !isMobile
           ? [

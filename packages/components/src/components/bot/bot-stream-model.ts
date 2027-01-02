@@ -630,18 +630,6 @@ export function resolveActiveBotStatus({
     return { label: agentActivityLabel, tone: 'warning' };
   }
   if (!agentActivityLabel) {
-    if (botTurnState?.turnState === 'blocked') {
-      return {
-        label: botTurnState.userActionRequired || defaultBlockedLabel || 'Waiting for response',
-        tone: 'warning',
-      };
-    }
-    if (botTurnState?.turnState === 'sleeping') {
-      return {
-        label: sleepingLabel || 'Sleeping',
-        tone: 'primary',
-      };
-    }
     return null;
   }
   if (localUserMessagesCount > 0) {

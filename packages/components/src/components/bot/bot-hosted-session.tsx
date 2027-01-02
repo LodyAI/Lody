@@ -98,14 +98,15 @@ export function BotFollowingButton({
   session: Pick<SessionMeta, 'id' | 'openedByBotId'>;
 }) {
   const { t } = useTranslation();
+  const router = useRouter();
+  const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const enabled = useAtomValue(botModeFeatureEnabledAtom);
   const hosted = useBotHostedSessions().has(session.id);
-  const openConversation = useOpenBotConversation();
   const { primaryBot, specialistBots, sharedBots, avatarsByBotId } = useWorkspaceBotsCatalog();
   const bot = [primaryBot, ...specialistBots, ...sharedBots].find(
     (candidate) => candidate && candidate.id === session.openedByBotId
   );
-  if (!enabled || hosted || !bot) return null;
+  if (!enabled || hosted || !bot || !workspaceSlug) return null;
   const label = t('bot.navigation.following', '{{name}} is following', { name: bot.name });
   return (
     <Button
@@ -114,7 +115,12 @@ export function BotFollowingButton({
       variant="ghost"
       title={label}
       data-bot-following={bot.id}
-      onClick={() => openConversation(bot.id, session.id)}
+      onClick={() =>
+        void router.navigate({
+          to: '/$workspaceName/bots/$botId',
+          params: { workspaceName: workspaceSlug, botId: bot.id },
+        })
+      }
     >
       <BotSidebarAvatar avatarUrl={resolveBotAvatarUrl(bot, avatarsByBotId)} active />
       <span {...stylex.props(styles.following)}>{label}</span>
