@@ -43,6 +43,7 @@ import {
   extractLinkedSessionIdsFromText,
   formatConnectorTriggerSummary,
   getServerNow,
+  normalizeSessionTurnInputConfig,
   getSessionRoomId,
   isBotBackgroundContextSession,
   isBotSession,
@@ -1331,9 +1332,36 @@ export function registerBotTools(deps: BotToolsDeps): void {
         }
       }
       const isOwnerCaller = !callerUserId || callerUserId === daemon.userId;
-      const inboxItemIds = output.inboxItems?.length
+      let inboxItemIds = output.inboxItems?.length
         ? Array.from(new Set(output.inboxItems.map((id) => id.trim()).filter(Boolean)))
         : undefined;
+      if (!inboxItemIds?.length && isOwnerCaller && turnId) {
+        const causalUserTurnId = turnId.startsWith('assistant:')
+          ? turnId.slice('assistant:'.length)
+          : undefined;
+        if (causalUserTurnId) {
+          const causalTurn = await Promise.resolve(
+            backend.history.readTurn(causalUserTurnId)
+          ).catch(() => null);
+          const causalConfig =
+            causalTurn?.state === 'ready' && causalTurn.turn.role === 'user'
+              ? normalizeSessionTurnInputConfig(causalTurn.turn.inputConfig)
+              : undefined;
+          if (causalConfig?.replyTo?.target.kind === 'inbox_card') {
+            const inheritedId = causalConfig.replyTo.target.cardId;
+            const cards = await readBotInboxCardsFromRepo(
+              daemon.manager.repo,
+              workspaceId,
+              daemon.userId
+            );
+            const sessionBotId = readSessionBotId(meta);
+            const card = cards[inheritedId];
+            if (card && (!sessionBotId || card.botId === sessionBotId)) {
+              inboxItemIds = [inheritedId];
+            }
+          }
+        }
+      }
       if (inboxItemIds?.length) {
         if (!isOwnerCaller) {
           throw new Error('inboxItems is only available on the Bot owner daemon');

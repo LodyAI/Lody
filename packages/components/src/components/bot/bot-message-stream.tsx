@@ -32,6 +32,7 @@ import {
   ChevronRight,
   Circle,
   Copy,
+  Inbox,
 } from 'lucide-react';
 import {
   createContext,
@@ -132,7 +133,6 @@ import {
 } from './bot-action-engine';
 import { isBotAvatarStreamSeeded, seedBotAvatarStreamSnapshot } from './bot-avatar-mood';
 import { BotBubbleAvatar } from './bot-bubble-avatar';
-import { BotChildAttentionCards } from './bot-child-attention-cards';
 import { BotQuestionCard } from './bot-question-card';
 import { useBotConversation } from './bot-conversation';
 import { BotMessageBody } from './bot-message-body';
@@ -590,6 +590,91 @@ const styles = stylex.create({
   bubbleWithOptions: {
     flex: '1 1 0%',
   },
+  inboxRefPill: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 6,
+    maxWidth: 'min(80%, 28rem)',
+    paddingBlock: 4,
+    paddingInline: 12,
+    borderRadius: 16,
+    borderWidth: 1.5,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    backgroundColor: {
+      default: 'transparent',
+      ':hover': colors.secondaryBackground,
+    },
+    color: colors.secondaryLabel,
+    fontFamily: 'inherit',
+    fontSize: textScale.footnoteSize,
+    lineHeight: textScale.footnoteLeading,
+    textAlign: 'left',
+    cursor: 'pointer',
+  },
+  inboxRefPillText: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  inboxDecisionHeader: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 8,
+  },
+  inboxDecisionStatus: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 6,
+    flexShrink: 0,
+    fontSize: textScale.captionSize,
+    lineHeight: textScale.captionLeading,
+    fontWeight: 500,
+    color: colors.label,
+    whiteSpace: 'nowrap',
+  },
+  inboxDecisionDot: {
+    width: 8,
+    height: 8,
+    borderRadius: radius.full,
+    flexShrink: 0,
+  },
+  inboxDecisionDotHandled: {
+    backgroundColor: colors.success,
+  },
+  inboxDecisionDotActive: {
+    backgroundColor: colors.warning,
+  },
+  inboxDecisionChip: {
+    appearance: 'none',
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+    padding: 0,
+    maxWidth: '100%',
+    color: {
+      default: colors.secondaryLabel,
+      ':hover': colors.label,
+    },
+    fontFamily: 'inherit',
+    fontSize: textScale.captionSize,
+    lineHeight: textScale.captionLeading,
+    textDecoration: {
+      default: 'none',
+      ':hover': 'underline',
+    },
+    cursor: 'pointer',
+  },
+  inboxDecisionChipText: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
   sideActionsSlot: {
     boxSizing: 'border-box',
     display: 'flex',
@@ -815,7 +900,8 @@ export function BotReplyBubble({
   conversationFontSize: ConversationFontSize;
 }) {
   const coordinator = useBotConversation();
-  const { i18n } = useTranslation();
+  const { i18n, t } = useTranslation();
+  const { cards: inboxCards } = useBotInboxCards({ enabled: true });
   const isMobile = useIsMobile();
   const [isBubbleHovered, setIsBubbleHovered] = useState(false);
   const timestampLabel = isRunStart
@@ -863,6 +949,29 @@ export function BotReplyBubble({
     ? `${sessionId}:thread:${coordinator.activeThreadRootId}`
     : `${sessionId}:main`;
   const bubbleKey = formatBotBubbleKey(messageId, entry.id);
+  const linkedInboxIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (entry.inboxItemIds) {
+      for (const id of entry.inboxItemIds) {
+        if (id.trim()) ids.add(id.trim());
+      }
+    }
+    if (entry.inboxCardId?.trim()) {
+      ids.add(entry.inboxCardId.trim());
+    }
+    return Array.from(ids);
+  }, [entry.inboxCardId, entry.inboxItemIds]);
+  const linkedInboxCards = useMemo(
+    () =>
+      linkedInboxIds
+        .map((id) => ({ id, card: inboxCards[id] }))
+        .filter((item) => Boolean(item.card)),
+    [inboxCards, linkedInboxIds]
+  );
+  const hasInboxDecisionHeader = linkedInboxCards.length > 0;
+  const allLinkedInboxHandled =
+    hasInboxDecisionHeader &&
+    linkedInboxCards.every(({ card }) => card && card.status !== 'active');
 
   return (
     <div
@@ -928,16 +1037,56 @@ export function BotReplyBubble({
                 onFilePathClick={onFilePathClick}
                 xstyle={styles.bubbleInnerStack}
                 leading={
-                  showInlineQuote && entry.replyTo ? (
-                    <BotInlineQuoteChip
-                      replyTo={entry.replyTo}
-                      onOpenThread={
-                        coordinator?.activeThreadRootId === entry.replyTo.threadRootId
-                          ? undefined
-                          : coordinator?.onOpenThread
-                      }
-                    />
-                  ) : null
+                  <>
+                    {hasInboxDecisionHeader ? (
+                      <div
+                        data-testid="transcript-inbox-decision"
+                        {...stylex.props(styles.inboxDecisionHeader)}
+                      >
+                        <span {...stylex.props(styles.inboxDecisionStatus)}>
+                          <span
+                            aria-hidden="true"
+                            data-testid="transcript-needs-you-dot"
+                            data-handled={allLinkedInboxHandled ? 'true' : 'false'}
+                            {...stylex.props(
+                              styles.inboxDecisionDot,
+                              allLinkedInboxHandled
+                                ? styles.inboxDecisionDotHandled
+                                : styles.inboxDecisionDotActive
+                            )}
+                          />
+                          <span>
+                            {allLinkedInboxHandled
+                              ? t('inbox.bot.addressed', 'Addressed')
+                              : t('inbox.bot.needsYou', 'Needs you')}
+                          </span>
+                        </span>
+                        {linkedInboxCards.map(({ id, card }) => (
+                          <button
+                            key={id}
+                            type="button"
+                            onClick={() => coordinator?.openInboxCard?.(id)}
+                            {...stylex.props(styles.inboxDecisionChip)}
+                          >
+                            <Inbox size={12} aria-hidden="true" />
+                            <span {...stylex.props(styles.inboxDecisionChipText)}>
+                              {card!.title}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+                    {showInlineQuote && entry.replyTo ? (
+                      <BotInlineQuoteChip
+                        replyTo={entry.replyTo}
+                        onOpenThread={
+                          coordinator?.activeThreadRootId === entry.replyTo.threadRootId
+                            ? undefined
+                            : coordinator?.onOpenThread
+                        }
+                      />
+                    ) : null}
+                  </>
                 }
               />
             </div>
@@ -1335,7 +1484,23 @@ export const BotUserMessageRow = memo(function BotUserMessageRow({
         <div {...stylex.props(styles.userRowEnd)}>
           {!isMobile ? <div {...stylex.props(styles.userCopySlot)}>{copyButton}</div> : null}
           <div {...stylex.props(styles.userBubbleStack)}>
-            {showUserInlineQuote && userReplyTo ? (
+            {userReplyTo?.target.kind === 'inbox_card' ? (
+              <button
+                type="button"
+                data-testid="transcript-inbox-reference"
+                onClick={() => {
+                  if (userReplyTo.target.kind === 'inbox_card') {
+                    coordinator?.openInboxCard?.(userReplyTo.target.cardId);
+                  }
+                }}
+                {...stylex.props(styles.inboxRefPill)}
+              >
+                <Inbox size={14} aria-hidden="true" />
+                <span {...stylex.props(styles.inboxRefPillText)}>
+                  {userReplyTo.previewText || t('inbox.bot.needsYou', 'Needs you')}
+                </span>
+              </button>
+            ) : showUserInlineQuote && userReplyTo ? (
               <BotInlineQuoteChip
                 replyTo={userReplyTo}
                 onOpenThread={
@@ -1707,27 +1872,7 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
     const [hasContentBelow, setHasContentBelow] = useState(false);
     const isAtBottomRef = useRef(true);
 
-    const hasChildAttentionCards = useMemo(() => {
-      if (!coordinator || coordinator.activeThreadRootId) return false;
-      if ((coordinator.previewChildAttention?.length ?? 0) > 0) return true;
-      for (const row of coordinator.tasks.values()) {
-        if (row.bucket === 'needsYou') return true;
-      }
-      return false;
-    }, [coordinator]);
-
-    const effectiveTrailingContent = useMemo(
-      () =>
-        hasChildAttentionCards ? (
-          <>
-            {trailingContent}
-            <BotChildAttentionCards />
-          </>
-        ) : (
-          trailingContent
-        ),
-      [hasChildAttentionCards, trailingContent]
-    );
+    const effectiveTrailingContent = trailingContent;
 
     const supersededCoordinatorCardKeys = useMemo(
       () =>

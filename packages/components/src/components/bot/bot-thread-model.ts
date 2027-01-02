@@ -88,7 +88,7 @@ export function buildBotThreadDirectoryIndex(
       seenTurnIdsByRootId.set(rootId, seen);
       turnIdsByRootId.set(rootId, list);
       const rootAnchor = parseBotAnchorId(rootId);
-      if (rootAnchor) {
+      if (rootAnchor && rootAnchor.kind !== 'inbox_card') {
         if (rootAnchor.kind === 'bot_bubble') {
           const assistantRow = rowById.get(rootAnchor.turnId);
           const causalId = resolveAssistantCausalTurnId(
@@ -140,7 +140,7 @@ export function filterThreadStreamItems(
   threadRootId: string
 ): ChatStreamItem[] {
   const rootAnchor = parseBotAnchorId(threadRootId);
-  if (!rootAnchor) return [];
+  if (!rootAnchor || rootAnchor.kind === 'inbox_card') return [];
   const canonicalRootId = formatBotAnchorId(rootAnchor);
 
   let openingCausalUserTurnId: string | undefined;

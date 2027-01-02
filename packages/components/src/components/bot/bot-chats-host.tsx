@@ -262,11 +262,13 @@ function startOfTodayMs(nowMs: number): number {
 
 function BotSidebarContextSections({
   botId,
+  selectedSessionId = null,
   conversations,
   onSelectBot,
   onOpenConversation,
 }: {
   readonly botId: BotId;
+  readonly selectedSessionId?: string | null;
   readonly conversations: readonly BotNavigationConversation[];
   readonly onSelectBot: (botId: string) => void;
   readonly onOpenConversation: (botId: string, sessionId: string) => void;
@@ -446,7 +448,10 @@ function BotSidebarContextSections({
                 type="button"
                 data-bot-sidebar-session={conv.id}
                 onClick={() => onOpenConversation(botId, conv.id)}
-                {...stylex.props(styles.contextRow)}
+                {...stylex.props(
+                  styles.contextRow,
+                  selectedSessionId === conv.id && styles.contextRowSelected
+                )}
               >
                 <span
                   aria-hidden="true"
@@ -495,7 +500,10 @@ function BotSidebarContextSections({
                         type="button"
                         data-bot-sidebar-session={conv.id}
                         onClick={() => onOpenConversation(botId, conv.id)}
-                        {...stylex.props(styles.contextRow)}
+                        {...stylex.props(
+                          styles.contextRow,
+                          selectedSessionId === conv.id && styles.contextRowSelected
+                        )}
                       >
                         <span aria-hidden="true" {...stylex.props(styles.dot)} />
                         <span {...stylex.props(styles.contextRowTitle)} title={conv.title}>
@@ -533,6 +541,7 @@ export function BotChatsHost({
   team,
   selectedBotId,
   selectedChatId = null,
+  selectedSessionId = null,
   showConversations,
   workspaceSlug,
   onSelectBot,
@@ -547,6 +556,7 @@ export function BotChatsHost({
   team: readonly BotNavigationItem[];
   selectedBotId: string | null;
   selectedChatId?: string | null;
+  selectedSessionId?: string | null;
   showConversations: boolean;
   workspaceSlug?: string | null;
   onSelectBot: (botId: string) => void;
@@ -892,6 +902,7 @@ export function BotChatsHost({
           {activeNavItem ? (
             <BotSidebarContextSections
               botId={activeNavItem.id as BotId}
+              selectedSessionId={selectedSessionId}
               conversations={activeNavItem.conversations}
               onSelectBot={onSelectBot}
               onOpenConversation={onOpenConversation}

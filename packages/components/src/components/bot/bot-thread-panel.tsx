@@ -406,7 +406,7 @@ export function BotThreadPanel({
       seen.add(id);
       list.push(id);
     };
-    if (rootAnchor) {
+    if (rootAnchor && rootAnchor.kind !== 'inbox_card') {
       if (rootAnchor.kind === 'bot_bubble') {
         const causalId =
           scannedRootCausalId ?? resolveAssistantCausalTurnId(rootAnchor.turnId, undefined);
@@ -495,7 +495,7 @@ export function BotThreadPanel({
   );
 
   const defaultRootReplyRef = useMemo<BotReplyRef | null>(() => {
-    if (!rootAnchor) return null;
+    if (!rootAnchor || rootAnchor.kind === 'inbox_card') return null;
     const rootMsg = threadMessages.find((msg) => msg.id === rootAnchor.turnId);
     let previewSource = previewHint ?? '';
     if (rootMsg) {

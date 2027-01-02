@@ -1158,6 +1158,16 @@ function DeckPrSubjectCard({
   );
 }
 
+export type BotNeedsYouDeckBucket = DeckBucket;
+
+export function resolveBotInboxCardBucket(
+  card: Pick<BotInboxCardDoc, 'status' | 'automaticallyHeld'>
+): BotNeedsYouDeckBucket {
+  if (card.status === 'active') return 'active';
+  if (card.status === 'snoozed') return card.automaticallyHeld ? 'held' : 'snoozed';
+  return 'resolved';
+}
+
 export type BotNeedsYouDeckSelection = {
   readonly botId: BotId;
   readonly bucket: DeckBucket;

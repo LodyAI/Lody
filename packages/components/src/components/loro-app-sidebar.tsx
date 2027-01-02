@@ -6154,6 +6154,7 @@ export function LoroAppSidebar({
                         : null)
                     }
                     selectedChatId={selectedBotChatId}
+                    selectedSessionId={selectedSessionId ?? null}
                     showConversations={overlay ? activeNav === 'today' : todayPinned}
                     workspaceSlug={workspaceSlug}
                     onSelectBot={navigateToBot}

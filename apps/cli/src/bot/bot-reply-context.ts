@@ -148,10 +148,12 @@ async function readAnchorSnapshotFromHistory(
   history: SessionHistoryReader,
   anchor: BotAnchorRef
 ): Promise<{ author: 'user' | 'bot'; text: string; linkedSessionIds: SessionId[] } | null> {
+  if (anchor.kind === 'inbox_card') return null;
   const resolvedAnchor =
     anchor.kind === 'bot_bubble' && anchor.bubbleId.includes(':')
       ? (parseBotAnchorId(formatBotAnchorId(anchor)) ?? anchor)
       : anchor;
+  if (resolvedAnchor.kind === 'inbox_card') return null;
   const read = await history.readTurn(resolvedAnchor.turnId);
   if (read.state !== 'ready') return null;
   if (resolvedAnchor.kind === 'user_turn') {
@@ -309,7 +311,8 @@ async function resolveImplicitRelatedCardHeader(args: {
       const earlierMatched = new Set(
         matchUserMessageToOpenBotCards({
           text: extractUserTurnPlainText(turn),
-          replyToTargetTurnId: earlierReply?.target.turnId,
+          replyToTargetTurnId:
+            earlierReply?.target.kind === 'inbox_card' ? undefined : earlierReply?.target.turnId,
           replyToTargetBubbleId:
             earlierReply?.target.kind === 'bot_bubble' ? earlierReply.target.bubbleId : undefined,
           replyToThreadRootId: earlierReply?.threadRootId,
@@ -403,7 +406,7 @@ export async function resolveBotPromptReplyHeader(args: {
     total
   );
   const matchingTurnIds: string[] = [];
-  if (rootAnchor) matchingTurnIds.push(rootAnchor.turnId);
+  if (rootAnchor && rootAnchor.kind !== 'inbox_card') matchingTurnIds.push(rootAnchor.turnId);
   for (let i = directory.length - 1; i >= 0; i -= 1) {
     const row = directory[i];
     const turnId = row?.turnId ?? row?.scalars?.id;
@@ -433,10 +436,17 @@ export async function resolveBotPromptReplyHeader(args: {
   const relatedSessionLinks = [...linkedIds].map(
     (id) => `lody://session/${id}?workspace=${args.workspaceId}`
   );
+  const inboxCardId =
+    replyTo.target.kind === 'inbox_card'
+      ? replyTo.target.cardId
+      : rootAnchor?.kind === 'inbox_card'
+        ? rootAnchor.cardId
+        : undefined;
   return formatBotReplyContextBlock({
     threadRootId: replyTo.threadRootId,
     repliedAuthor: replyTo.author,
     quotedText,
+    ...(inboxCardId ? { inboxCardId } : {}),
     relatedSessionLinks,
   });
 }
@@ -569,7 +579,7 @@ export async function resolveBotOutboundReplyRef(args: {
 
   if (causalRead.turn.role === 'user') {
     const config = normalizeSessionTurnInputConfig(causalRead.turn.inputConfig);
-    if (!config?.replyTo) return undefined;
+    if (!config?.replyTo || config.replyTo.target.kind === 'inbox_card') return undefined;
     const text = extractUserTurnPlainText(causalRead.turn);
     return createBotReplyRef({
       target: { kind: 'user_turn', turnId: causalRead.turn.id },

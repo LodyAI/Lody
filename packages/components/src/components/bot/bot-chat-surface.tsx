@@ -2,6 +2,7 @@ import { usePendingInteractions } from '@/components/sessions/use-pending-intera
 import * as stylex from '@stylexjs/stylex';
 import {
   canManageWorkspaceBot,
+  createBotReplyRef,
   extractPromptPreviewFromInputBlocks,
   findManagedActiveWorkspaceBot,
   normalizeSessionInputBlocks,
@@ -1040,10 +1041,21 @@ export const BotChatSurface = memo(
           }
         }
         const targetCard = inboxReplyCard;
+        const effectiveOptions: SessionSendMessageOptions | undefined =
+          targetCard && !options?.replyTo
+            ? {
+                ...options,
+                replyTo: createBotReplyRef({
+                  target: { kind: 'inbox_card', cardId: targetCard.id },
+                  author: 'bot',
+                  text: targetCard.title,
+                }),
+              }
+            : options;
         const sent = await mcpSelection.send(
           session.id,
-          options,
-          (mcpServerIds) => dispatchInputBlocks(inputBlocks, { ...options, mcpServerIds }),
+          effectiveOptions,
+          (mcpServerIds) => dispatchInputBlocks(inputBlocks, { ...effectiveOptions, mcpServerIds }),
           (failed) => {
             reportMcpDefaultsBlocked(
               t,
@@ -1051,7 +1063,7 @@ export const BotChatSurface = memo(
               mcpSelection.retryDefaults,
               () => {
                 void dispatchInputBlocks(inputBlocks, {
-                  ...options,
+                  ...effectiveOptions,
                   mcpServerIds: [],
                   skipMcpOnce: true,
                 });
@@ -1644,37 +1656,42 @@ export const BotChatSurface = memo(
                 }}
               />
 
-              <SessionInfoBar
-                status={statusStripState}
-                machine={
-                  sessionMachine
-                    ? {
-                        machineId: session.machineId,
-                        name: sessionMachine.name,
-                        ownerName: workspaceMembers.find(
-                          (member) => member.userId === sessionMachine.ownerUserId
-                        )?.name,
-                        isOwn:
-                          Boolean(currentUserId) && sessionMachine.ownerUserId === currentUserId,
-                        isCurrent: localMachineId ? isLocalSession : undefined,
-                        onlineStatus: sessionMachineOnlineStatus,
-                        cloud: sessionCloudDisplay,
-                      }
-                    : null
-                }
-                compactMachineInfo={isMobile}
-                historySync={historySync}
-                syncStatus={
-                  isMobile
-                    ? null
-                    : contentSyncState === 'catching-up'
-                      ? 'updating'
-                      : effectiveTitleSyncing
-                        ? 'syncing'
-                        : null
-                }
-                queue={isMobile ? (queuedMessagesNode ?? undefined) : undefined}
-              />
+              {statusStripState !== null ||
+              sessionMachineOnlineStatus === 'offline' ||
+              contentSyncState === 'catching-up' ||
+              (isMobile && Boolean(queuedMessagesNode)) ? (
+                <SessionInfoBar
+                  status={statusStripState}
+                  machine={
+                    sessionMachine
+                      ? {
+                          machineId: session.machineId,
+                          name: sessionMachine.name,
+                          ownerName: workspaceMembers.find(
+                            (member) => member.userId === sessionMachine.ownerUserId
+                          )?.name,
+                          isOwn:
+                            Boolean(currentUserId) && sessionMachine.ownerUserId === currentUserId,
+                          isCurrent: localMachineId ? isLocalSession : undefined,
+                          onlineStatus: sessionMachineOnlineStatus,
+                          cloud: sessionCloudDisplay,
+                        }
+                      : null
+                  }
+                  compactMachineInfo={isMobile}
+                  historySync={historySync}
+                  syncStatus={
+                    isMobile
+                      ? null
+                      : contentSyncState === 'catching-up'
+                        ? 'updating'
+                        : effectiveTitleSyncing
+                          ? 'syncing'
+                          : null
+                  }
+                  queue={isMobile ? (queuedMessagesNode ?? undefined) : undefined}
+                />
+              ) : null}
 
               {!shouldReplaceComposerWithPermission ? (
                 <SessionChatInputArea

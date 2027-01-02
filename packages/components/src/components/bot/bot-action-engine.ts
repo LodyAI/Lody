@@ -564,7 +564,8 @@ export function buildSupersededBotCardKeys(args: {
       const matched = new Set(
         matchUserMessageToOpenBotCards({
           text: userText,
-          replyToTargetTurnId: replyTo?.target.turnId,
+          replyToTargetTurnId:
+            replyTo?.target.kind === 'inbox_card' ? undefined : replyTo?.target.turnId,
           replyToTargetBubbleId:
             replyTo?.target.kind === 'bot_bubble' ? replyTo.target.bubbleId : undefined,
           replyToThreadRootId: replyTo?.threadRootId,

@@ -49,7 +49,12 @@ import {
 import { PrTabContainer } from '@/components/sessions/pr-tab-container';
 import { SessionBrowserPanel } from '@/components/sessions/session-browser-panel';
 import { SessionIosSimulatorPanel } from '@/components/sessions/ios-simulator/session-ios-simulator-panel';
-import type { BotDeckPreviewTarget } from './bot-needs-you-deck';
+import {
+  botNeedsYouDeckSelectionAtom,
+  resolveBotInboxCardBucket,
+  type BotDeckPreviewTarget,
+} from './bot-needs-you-deck';
+import { useBotInboxCards } from '@/hooks/use-bot-inbox-cards';
 import {
   SessionChatInterface,
   type SessionChatInterfaceHandle,
@@ -107,7 +112,6 @@ import {
   usePanelSessionRealMetaIds,
 } from './bot-side-panel';
 import { useBotPanelSessionActions } from './bot-panel-session-actions';
-import { useResetBotConversation } from './bot-session-lifecycle';
 import {
   BOT_CONNECTORS_PANEL_TAB_ID,
   BOT_MEMORY_PANEL_TAB_ID,
@@ -116,7 +120,6 @@ import {
   botSidePanelsAtom,
   closeBotPanelTab,
   getPanelSessionTabId,
-  openBotPanelSession,
   openBotPanelThread,
   openBotPanelViewer,
   parsePanelSessionTabId,
@@ -129,7 +132,7 @@ import {
 import { getBotThreadPanelTabId, parseBotThreadPanelTabId } from './bot-thread-model';
 import { ConnectedBotThreadPanel } from './bot-thread-panel';
 import { BotConnectorsPanel } from './bot-triggers-panel';
-import { BotNewChatButton, BotSessionTopBar } from './lody-bot-icon';
+import { BotSessionTopBar } from './lody-bot-icon';
 import { SessionFileContentView } from '@/components/sessions/session-file-content-view';
 import { BotTaskBoard } from './bot-task-board';
 import { SpecialistBotDialog } from './specialist-bot-dialog';
@@ -338,7 +341,8 @@ export function BotDetail({ botId, chatId }: BotDetailProps) {
   const toggleMobileSidebar = useSetAtom(toggleMobileDrawerAtom);
   const { openSettings } = useOpenSettings();
   const { restoreSession } = useSessionActions();
-  const { resetBotConversation, creating: creatingFreshBotSession } = useResetBotConversation();
+  const { cards: inboxCards } = useBotInboxCards({ enabled: true });
+  const setDeckSelection = useSetAtom(botNeedsYouDeckSelectionAtom);
   const { members } = useWorkspaceMembers();
   const currentUserId = useWorkspaceLocalAccountId();
 
@@ -570,19 +574,14 @@ export function BotDetail({ botId, chatId }: BotDetailProps) {
   const handleOpenPanelSession = useCallback(
     (targetSessionId: string) => {
       const id = targetSessionId as SessionId;
-      if (isMobile) {
-        if (workspaceSlug) {
-          void router.navigate({
-            to: '/$workspaceName/sessions/$sessionId',
-            params: { workspaceName: workspaceSlug, sessionId: id },
-          });
-        }
-        return;
-      }
-      updatePanel((state) => openBotPanelSession(state, id));
-      revealOverlay();
+      if (!id || !workspaceSlug) return;
+      void router.navigate({
+        to: '/$workspaceName/sessions/$sessionId',
+        params: { workspaceName: workspaceSlug, sessionId: id },
+        search: { full: true },
+      });
     },
-    [isMobile, revealOverlay, router, updatePanel, workspaceSlug]
+    [router, workspaceSlug]
   );
 
   const handleNavigateFullSession = useCallback(
@@ -768,7 +767,31 @@ export function BotDetail({ botId, chatId }: BotDetailProps) {
   const handleOpenExternalLink = useCallback(
     (rawHref: string, linkLabel?: string): boolean => {
       const trimmed = rawHref.trim();
-      if (!trimmed || isMobile) return false;
+      if (!trimmed) return false;
+
+      const directInboxId = trimmed.startsWith('inbox:')
+        ? trimmed.slice('inbox:'.length).trim()
+        : (() => {
+            try {
+              const parsed = new URL(trimmed);
+              return parsed.searchParams.get('inbox')?.trim() ?? '';
+            } catch {
+              return '';
+            }
+          })();
+      if (directInboxId) {
+        const targetCard = inboxCards[directInboxId];
+        if (targetCard) {
+          setDeckSelection({
+            botId: targetCard.botId as BotId,
+            bucket: resolveBotInboxCardBucket(targetCard),
+            cardId: targetCard.id,
+          });
+          return true;
+        }
+      }
+
+      if (isMobile) return false;
 
       if (workspaceSlug) {
         const appSessionMatch =
@@ -814,7 +837,9 @@ export function BotDetail({ botId, chatId }: BotDetailProps) {
       botSessionId,
       handleOpenOwnedPrTab,
       handleOpenPanelSession,
+      inboxCards,
       isMobile,
+      setDeckSelection,
       upsertViewerTab,
       workspaceSlug,
     ]
@@ -934,8 +959,7 @@ export function BotDetail({ botId, chatId }: BotDetailProps) {
   );
 
   const handleClosePanelSessionTab = useCallback(
-    (targetSessionId: SessionId) =>
-      handleCloseSidePanelTab(getPanelSessionTabId(targetSessionId)),
+    (targetSessionId: SessionId) => handleCloseSidePanelTab(getPanelSessionTabId(targetSessionId)),
     [handleCloseSidePanelTab]
   );
 
@@ -1123,25 +1147,7 @@ export function BotDetail({ botId, chatId }: BotDetailProps) {
     </Button>
   );
 
-  const handleNewConversation = isOwner
-    ? () => {
-        void resetBotConversation(bot, { workspaceSlug });
-      }
-    : undefined;
-  const newConversationLabel = t('bot.newConversation', 'New chat');
-  const newConversationTitle = t(
-    'bot.newConversationTooltip',
-    'Start a fresh underlying conversation for this assistant'
-  );
-  const desktopNewChatButton = handleNewConversation ? (
-    <BotNewChatButton
-      onClick={handleNewConversation}
-      label={newConversationLabel}
-      title={newConversationTitle}
-      creating={creatingFreshBotSession}
-    />
-  ) : null;
-
+  const hasContextualSideTabs = openedThreadTabs.length > 0 || viewerTabs.length > 0;
   const mobileTopBar = isMobile ? (
     <BotSessionTopBar
       botName={botName}
@@ -1166,13 +1172,9 @@ export function BotDetail({ botId, chatId }: BotDetailProps) {
             : t('settings.tabs.bot', 'Assistant')
           : undefined
       }
-      onNewConversation={handleNewConversation}
-      newConversationLabel={newConversationLabel}
-      newConversationTitle={newConversationTitle}
-      creatingNewConversation={creatingFreshBotSession}
       leftSlot={leftSlot}
       rightSlot={
-        !isPanelOpen || overlayPanel ? (
+        (!isPanelOpen || overlayPanel) && hasContextualSideTabs ? (
           <div ref={setToolbarContainer} {...stylex.props(styles.panelToolbarHost)} />
         ) : undefined
       }
@@ -1226,12 +1228,7 @@ export function BotDetail({ botId, chatId }: BotDetailProps) {
           : undefined
       }
       headerRightSlot={
-        !isMobile ? (
-          <>
-            {desktopNewChatButton}
-            {!isPanelOpen ? panelToggleButton : null}
-          </>
-        ) : null
+        !isMobile && !isPanelOpen && hasContextualSideTabs ? panelToggleButton : null
       }
       headerRightXstyle={
         !isMobile
@@ -1392,7 +1389,8 @@ export function BotDetail({ botId, chatId }: BotDetailProps) {
                 workspaceSession={panelSession}
                 hideHeader
                 syncEnabled={
-                  (isChildActive && visible) || panelSessionActions.isOptimisticFork(panelSession.id)
+                  (isChildActive && visible) ||
+                  panelSessionActions.isOptimisticFork(panelSession.id)
                 }
                 isVisible={isChildActive && visible}
                 isChildTab
@@ -1481,10 +1479,7 @@ export function BotDetail({ botId, chatId }: BotDetailProps) {
         }
         moreSlot={
           activePanelSession ? (
-            <div
-              data-bot-panel-session-actions=""
-              {...stylex.props(styles.panelSessionActions)}
-            >
+            <div data-bot-panel-session-actions="" {...stylex.props(styles.panelSessionActions)}>
               <div
                 ref={setPanelSessionMenuContainer}
                 data-bot-panel-session-menu-host=""

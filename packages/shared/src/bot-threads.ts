@@ -29,6 +29,12 @@ const BotAnchorRefSchema = z.discriminatedUnion('kind', [
       bubbleId: z.string().trim().min(1).max(200),
     })
     .strict(),
+  z
+    .object({
+      kind: z.literal('inbox_card'),
+      cardId: z.string().trim().min(1).max(200),
+    })
+    .strict(),
 ]);
 
 export type BotAnchorRef = z.infer<typeof BotAnchorRefSchema>;
@@ -51,12 +57,12 @@ export const BotLinkedSessionIdsSchema = z
   .array(botSessionIdSchema)
   .max(BOT_LINKED_SESSIONS_MAX_COUNT);
 
-export type BotAnchorId = `turn:${string}` | `bubble:${string}:${string}`;
+export type BotAnchorId = `turn:${string}` | `bubble:${string}:${string}` | `inbox:${string}`;
 
 export function formatBotAnchorId(anchor: BotAnchorRef): BotAnchorId {
-  return anchor.kind === 'user_turn'
-    ? `turn:${anchor.turnId}`
-    : `bubble:${anchor.turnId}:${anchor.bubbleId}`;
+  if (anchor.kind === 'user_turn') return `turn:${anchor.turnId}`;
+  if (anchor.kind === 'inbox_card') return `inbox:${anchor.cardId}`;
+  return `bubble:${anchor.turnId}:${anchor.bubbleId}`;
 }
 
 export function parseBotAnchorId(raw: string | null | undefined): BotAnchorRef | undefined {
@@ -66,6 +72,10 @@ export function parseBotAnchorId(raw: string | null | undefined): BotAnchorRef |
   if (trimmed.startsWith('turn:')) {
     const turnId = trimmed.slice('turn:'.length).trim();
     return turnId && !turnId.includes('\n') ? { kind: 'user_turn', turnId } : undefined;
+  }
+  if (trimmed.startsWith('inbox:')) {
+    const cardId = trimmed.slice('inbox:'.length).trim();
+    return cardId && !cardId.includes('\n') ? { kind: 'inbox_card', cardId } : undefined;
   }
   if (trimmed.startsWith('bubble:')) {
     const rest = trimmed.slice('bubble:'.length);
@@ -190,11 +200,13 @@ export function formatBotReplyContextBlock(args: {
   threadRootId: string;
   repliedAuthor: BotReplyAuthor;
   quotedText: string;
+  inboxCardId?: string;
   relatedSessionLinks?: readonly string[];
 }): string {
   const attrs = [
     `thread_id="${args.threadRootId.replace(/"/g, '')}"`,
     `replied_author="${args.repliedAuthor}"`,
+    ...(args.inboxCardId ? [`inbox_card_id="${escapeReplyContextAttr(args.inboxCardId)}"`] : []),
     ...(args.relatedSessionLinks?.length
       ? [`related_sessions="${escapeReplyContextAttr(args.relatedSessionLinks.join(','))}"`]
       : []),
@@ -207,5 +219,8 @@ export function formatBotReplyContextBlock(args: {
     .split('\n')
     .map((line) => `> ${line}`)
     .join('\n');
-  return `<reply_context ${attrs}>\nQuoted message being replied to:\n${quotedLines}\n</reply_context>`;
+  const label = args.inboxCardId
+    ? 'Inbox card being replied to:'
+    : 'Quoted message being replied to:';
+  return `<reply_context ${attrs}>\n${label}\n${quotedLines}\n</reply_context>`;
 }
