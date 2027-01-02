@@ -182,6 +182,7 @@ import {
 } from 'react';
 import { useNativeSideRail } from '../mobile/native-side-rail';
 import * as stylex from '@stylexjs/stylex';
+import { themeColors } from '../../style/theme-colors.stylex';
 import { space } from '@lody/ui/tokens/scales.stylex';
 import { useDocumentTitle } from '@/hooks/use-document-title';
 import { useTabStatus, type TabStatus } from '@/hooks/use-tab-status';
@@ -951,7 +952,10 @@ const detailStyles = stylex.create({
     // The isolated shell would otherwise rank below the window drag strip and
     // swallow clicks on its tab bar; match the tab bar's drag-header layer.
     zIndex: 20,
-    backgroundColor: 'hsl(var(--background))',
+    backgroundColor: {
+      default: themeColors.background,
+      ':is([data-workspace-columns] *)': themeColors.sidebar,
+    },
     // Seam hairline: Chromium rounds a 0.5px border up to 1px, so scale a 1px line.
     '::after': {
       content: '""',
@@ -1009,9 +1013,6 @@ const detailStyles = stylex.create({
     minHeight: 0,
     flex: 1,
     overflow: 'hidden',
-  },
-  sideTabBar: {
-    backgroundColor: 'hsl(var(--background))',
   },
   parentActiveScope: {
     boxShadow: {
@@ -9674,12 +9675,7 @@ const SessionDetail = ({
           />
         }
         endSlot={sidebarToggleButton}
-        xstyle={[
-          detailStyles.sideTabBar,
-          headerStyle,
-          detailStyles.parentActiveScope,
-          windowsCaptionPadStyle,
-        ]}
+        xstyle={[headerStyle, detailStyles.parentActiveScope, windowsCaptionPadStyle]}
       />
       <div {...stylex.props(detailStyles.sidebarBody)}>
         {openedPanelInstances.length > 0 ? (
