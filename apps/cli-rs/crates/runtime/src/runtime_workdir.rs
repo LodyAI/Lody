@@ -95,10 +95,45 @@ impl DaemonRuntime {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) -> Option<PathBuf> {
+        if let Some(dp) = &self.data_plane
+            && let Some(Ok((_, _, cwd))) =
+                loro_workdir::resolve_loro_terminal_target_from_data_plane(
+                    &self.deps,
+                    dp,
+                    self.project_catalog_data_dir.as_deref(),
+                    std::slice::from_ref(workspace_id),
+                    session_id,
+                    |ws| {
+                        self.loro_runner
+                            .as_ref()
+                            .is_some_and(|r| r.is_session_archived(ws, &session_id.0))
+                    },
+                    |ws| {
+                        self.archived_sessions
+                            .read()
+                            .get(&(ws.clone(), session_id.clone()))
+                            == Some(&false)
+                    },
+                )
+                .await
+        {
+            return Some(cwd);
+        }
         if let Some(handle) = self.session_handle(workspace_id, session_id)
             && let Ok(Some(dir)) = handle.inspect_workdir().await
         {
             return Some(dir);
+        }
+        if let Some(Ok(cwd)) = loro_workdir::resolve_engine_terminal_cwd(
+            &self.deps,
+            self.project_catalog_data_dir.as_deref(),
+            std::slice::from_ref(workspace_id),
+            session_id,
+            |ws| self.is_session_archived(ws, session_id),
+        )
+        .await
+        {
+            return Some(cwd);
         }
         if let Ok(Some(meta)) = self.deps.engine.read_session_meta(workspace_id, session_id)
             && let Some(pid) = &meta.local_project_id
@@ -555,5 +590,117 @@ impl DaemonRuntime {
             self,
             self.resolve_session_tool_invocation_context_async(caller, workspace_id, session_id),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DaemonDependencies;
+    use lody_engine::{LoroEngineHub, RepoEngineClient};
+    use lody_ports::{DataPlaneSyncPort, MachineId, WorktreePort as _};
+    use lody_worktree::GitWorktreeManager;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn resolve_automation_session_workdir_uses_worktree_and_github_repo_dirs() {
+        let tmp = TempDir::new().unwrap();
+        let default_cwd = tmp.path().join("default-cwd");
+        let main_repo = tmp.path().join("main-repo");
+        let wt_root = tmp.path().join("wt-root");
+        std::fs::create_dir_all(&default_cwd).unwrap();
+        std::fs::create_dir_all(&main_repo).unwrap();
+        std::fs::create_dir_all(&wt_root).unwrap();
+
+        let ws = WorkspaceId("ws-auto-wt".to_owned());
+        let mid = MachineId("m-auto-wt".to_owned());
+        let hub = LoroEngineHub::open_dir(tmp.path().join("hub"), mid.clone()).unwrap();
+        let wt_mgr = Arc::new(GitWorktreeManager::new(wt_root));
+
+        let wt_sid = SessionId("sess-local-wt".to_owned());
+        let child_sid = SessionId("sess-child-tab".to_owned());
+        let gh_sid = SessionId("sess-github-wt".to_owned());
+        let local_wt_dir = wt_mgr
+            .resolve_session_worktree_path("local-project-1", &wt_sid)
+            .unwrap();
+        std::fs::create_dir_all(&local_wt_dir).unwrap();
+        let gh_wt_dir = wt_mgr
+            .resolve_session_worktree_path("github---acme---web", &gh_sid)
+            .unwrap();
+        std::fs::create_dir_all(&gh_wt_dir).unwrap();
+
+        let mut wt_fields = std::collections::BTreeMap::new();
+        wt_fields.insert("id".to_owned(), json!(wt_sid.0));
+        wt_fields.insert("machineId".to_owned(), json!(mid.0));
+        wt_fields.insert("isWorktree".to_owned(), json!(true));
+        wt_fields.insert("branchName".to_owned(), json!("feat/wt-check"));
+        wt_fields.insert(
+            "project".to_owned(),
+            json!({
+                "kind": "local",
+                "localProjectId": "local-project-1",
+                "path": main_repo.to_string_lossy(),
+                "useWorktree": true
+            }),
+        );
+        hub.create_loro_session_meta(&ws, &wt_sid.0, &wt_fields)
+            .unwrap();
+
+        let mut child_fields = std::collections::BTreeMap::new();
+        child_fields.insert("id".to_owned(), json!(child_sid.0));
+        child_fields.insert("machineId".to_owned(), json!(mid.0));
+        child_fields.insert("parentSessionId".to_owned(), json!(wt_sid.0));
+        hub.create_loro_session_meta(&ws, &child_sid.0, &child_fields)
+            .unwrap();
+
+        let mut gh_fields = std::collections::BTreeMap::new();
+        gh_fields.insert("id".to_owned(), json!(gh_sid.0));
+        gh_fields.insert("machineId".to_owned(), json!(mid.0));
+        gh_fields.insert("repoFullName".to_owned(), json!("acme/web"));
+        gh_fields.insert(
+            "project".to_owned(),
+            json!({
+                "kind": "github",
+                "repoFullName": "acme/web"
+            }),
+        );
+        hub.create_loro_session_meta(&ws, &gh_sid.0, &gh_fields)
+            .unwrap();
+
+        let deps = DaemonDependencies {
+            default_cwd: default_cwd.clone(),
+            engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
+            worktree: wt_mgr,
+            ..crate::test_support::noop_deps(mid)
+        };
+        let rt = DaemonRuntime::new(deps)
+            .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+
+        let resolved_local = rt
+            .resolve_automation_session_workdir(&ws, &wt_sid)
+            .await
+            .expect("local worktree cwd");
+        assert_eq!(
+            resolved_local, local_wt_dir,
+            "automation workdir must use the session worktree, not main repo or default_cwd"
+        );
+
+        let resolved_child = rt
+            .resolve_automation_session_workdir(&ws, &child_sid)
+            .await
+            .expect("child tab cwd");
+        assert_eq!(
+            resolved_child, local_wt_dir,
+            "child tab automation workdir must inherit parent session worktree"
+        );
+
+        let resolved_gh = rt
+            .resolve_automation_session_workdir(&ws, &gh_sid)
+            .await
+            .expect("github worktree cwd");
+        assert_eq!(
+            resolved_gh, gh_wt_dir,
+            "automation workdir must use the GitHub repo worktree, not default_cwd"
+        );
     }
 }
