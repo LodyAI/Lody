@@ -462,25 +462,25 @@ async function runRecoverySuite(mode: 'roost' | 'loro', testInfo: TestInfo) {
     // Scenario 4: Force-close app (SIGKILL) right after clicking Send while offline
     // ------------------------------------------------------------------
     const sigkillToken = d.rng.token(`${mode}-sigkill`)
-    const droppedBeforeS4 = d.proxy.getDroppedOrRejected()
     d.proxy.setOffline(true, 'sigkill-offline')
     await composer.fill(`[MARK:${sigkillToken}]`)
     await expect(sendBtn).toBeEnabled({ timeout: 10000 })
     d.recordUiEvent('ui_send_click', { sessionId, marker: sigkillToken })
     await sendBtn.click()
+    // Wait specifically for the sent message to appear in the viewport (NOT an unrelated
+    // background proxy drop, which can fire immediately when offline).
     await d
       .waitFor(
-        `offline send for marker=${sigkillToken} to enter UI or hit proxy before SIGKILL`,
+        `offline send for marker=${sigkillToken} to enter UI viewport before SIGKILL`,
         async () => {
           const inView = await viewport
             .getByText(sigkillToken, { exact: false })
             .count()
             .catch(() => 0)
-          return inView > 0 || d.proxy.getDroppedOrRejected() > droppedBeforeS4
+          return inView > 0
         },
-        { timeoutMs: 5000 }
+        { timeoutMs: 10000 }
       )
-      .catch(() => undefined)
     await killElectronHard(d.app!)
     d.app = undefined
 

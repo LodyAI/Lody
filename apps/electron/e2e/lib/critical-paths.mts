@@ -6,6 +6,8 @@ export interface ManifestSpecEntry {
   migrated: boolean
   expectedCases: number
   lane: 'core' | 'extended' | 'canonical' | 'scale'
+  /** Defaults to 'cloud' when omitted. */
+  buildMode?: 'cloud' | 'local'
 }
 
 export interface MatrixCell {

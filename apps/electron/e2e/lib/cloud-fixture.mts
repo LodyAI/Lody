@@ -185,17 +185,23 @@ export async function closeDesktopApp(
   quitTimeoutMs = 20000
 ): Promise<void> {
   const child = app.process()
-  const timer = setTimeout(() => {
+  const killTimer = setTimeout(() => {
     try {
       child.kill('SIGKILL')
     } catch {
       // Already exited.
     }
   }, quitTimeoutMs)
+  let hardCapTimer: ReturnType<typeof setTimeout> | undefined
+  const hardCap = new Promise<void>((resolveCap) => {
+    hardCapTimer = setTimeout(resolveCap, quitTimeoutMs + 5000)
+  })
   try {
-    await app.close()
+    // Guard against Playwright app.close() hanging indefinitely when a child holds pipes open.
+    await Promise.race([app.close().catch(() => undefined), hardCap])
   } finally {
-    clearTimeout(timer)
+    clearTimeout(killTimer)
+    if (hardCapTimer) clearTimeout(hardCapTimer)
   }
 }
 
@@ -441,6 +447,7 @@ export async function createCloudAcceptanceFixture(
   const uiEvents: PipelineStageEvent[] = []
   const backendEvents: PipelineStageEvent[] = []
   const channelChecks: MessageChannelCheckResult[] = []
+  let artifactsSaved = false
   const trackedPids = new Map<string, number>()
 
   const trackPid = (label: string, pid: number | null | undefined) => {
@@ -626,7 +633,7 @@ export async function createCloudAcceptanceFixture(
         LODY_DESKTOP_APP_SERVER: '1',
         LODY_CLI_RUNTIME: 'rust-strict',
         LODY_E2E: '1',
-        ...(options.showWindow || process.env.LODY_E2E_SHOW_WINDOW === '1'
+        ...(options.showWindow !== false && process.env.LODY_E2E_SHOW_WINDOW !== '0'
           ? { LODY_E2E_SHOW_WINDOW: '1' }
           : {}),
         ...externalEnv,
@@ -859,6 +866,7 @@ export async function createCloudAcceptanceFixture(
       return result
     },
     async saveFailureArtifacts(prefix: string) {
+      artifactsSaved = true
       await mkdir(artifactDir, { recursive: true })
       const git = readGitInfo(repoRoot)
       const faultEvents = proxy.getFaultLog()
@@ -1027,6 +1035,14 @@ export async function createCloudAcceptanceFixture(
       return artifactDir
     },
     async dispose(failed: boolean) {
+      const testDidNotPass =
+        failed ||
+        (options.testInfo.status !== undefined &&
+          options.testInfo.status !== options.testInfo.expectedStatus)
+      if (testDidNotPass && !artifactsSaved) {
+        // Ensure artifacts are archived even when Playwright hard-times-out and skips catch blocks.
+        await fixture.saveFailureArtifacts('teardown-failure').catch(() => undefined)
+      }
       proxy.setOffline(false, 'dispose')
       if (fixture.app) {
         await closeDesktopApp(fixture.app).catch(() => undefined)

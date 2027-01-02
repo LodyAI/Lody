@@ -13,6 +13,7 @@ import {
 import {
   checkBackendLiveness,
   checkSystemResources,
+  detectElectronBuildMode,
   diffBuildArtifacts,
   snapshotBuildArtifacts
 } from './lib/preflight.mts'
@@ -42,6 +43,8 @@ const { values } = parseArgs({
     commit: { type: 'string' },
     'replay-faults': { type: 'string' },
     'output-dir': { type: 'string' },
+    'build-mode': { type: 'string' },
+    'local-electron-dir': { type: 'string' },
     'show-window': { type: 'boolean', default: false }
   },
   strict: true
@@ -66,6 +69,8 @@ if (values.help) {
   --commit <sha>             Expected git commit SHA
   --replay-faults <path>     Path to fault-sequence.json to replay
   --output-dir <path>        Override round artifact directory
+  --build-mode <cloud|local> Override detected Electron build mode for preflight check
+  --local-electron-dir <path> Optional local-mode Electron app dir for canonical specs
   --show-window              Show Electron windows`)
   process.exit(0)
 }
@@ -375,6 +380,38 @@ const desktopSpecs =
     ? manifest.specs.filter((s) => s.lane !== 'scale').map((s) => s.file)
     : [specPath]
 
+// Preflight 2b: verify Electron build mode matches every selected spec (fail as env_fault, not product failure).
+const explicitBuildMode = values['build-mode']?.trim()
+if (explicitBuildMode && explicitBuildMode !== 'cloud' && explicitBuildMode !== 'local') {
+  throw new Error(`--build-mode must be "cloud" or "local", got "${explicitBuildMode}"`)
+}
+const detectedBuildMode = runDesktop
+  ? ((explicitBuildMode as 'cloud' | 'local' | undefined) ??
+    (await detectElectronBuildMode(electronDir)))
+  : 'unknown'
+const localElectronDir = values['local-electron-dir'] ? resolve(values['local-electron-dir']) : null
+if (runDesktop && detectedBuildMode !== 'unknown') {
+  const modeMismatches = desktopSpecs
+    .map((file) => {
+      const entry = manifest.specs.find((s) => s.file === file)
+      const required = entry?.buildMode ?? 'cloud'
+      return { file, required, actual: required === 'local' && localElectronDir ? 'local' : detectedBuildMode }
+    })
+    .filter((m) => m.required !== m.actual)
+  if (modeMismatches.length > 0) {
+    console.error(
+      '[acceptance] Preflight build-mode check failed (refusing to misreport mode mismatch as product failure):',
+      JSON.stringify(modeMismatches)
+    )
+    writeFileSync(
+      join(roundDir, 'summary.json'),
+      `${JSON.stringify({ schemaVersion: 3, roundId, roundDir, status: 'env_fault', reason: 'preflight_build_mode_mismatch', detectedBuildMode, modeMismatches, git }, null, 2)}\n`,
+      'utf8'
+    )
+    process.exit(2)
+  }
+}
+
 if (runDesktop) {
   outer: for (let i = 1; i <= repeat; i += 1) {
     for (const currentSpec of desktopSpecs) {
@@ -456,15 +493,30 @@ if (runDesktop) {
             artifactDirs: []
           }
           entry.total += 1
+          const specEntry = manifest.specs.find((s) => s.file === currentSpec)
+          const specElectronDir =
+            specEntry?.buildMode === 'local' && localElectronDir ? localElectronDir : electronDir
           const caseDir = join(roundDir, `${caseSlug(spec.title)}-r${i}`)
           const caseEnvFault = existsSync(join(caseDir, 'env-fault.json'))
+          let diagnosisEnvFault: string | null = null
+          const diagnosisJsonPath = join(caseDir, 'diagnosis.json')
+          if (existsSync(diagnosisJsonPath)) {
+            try {
+              const diag = JSON.parse(readFileSync(diagnosisJsonPath, 'utf8')) as {
+                envFaultReason?: string | null
+              }
+              if (diag.envFaultReason) diagnosisEnvFault = diag.envFaultReason
+            } catch {
+              // Ignore unreadable diagnosis.json.
+            }
+          }
           const allOk = spec.results.length > 0 && spec.results.every((r) => r.ok)
-          if (caseEnvFault) {
+          if (caseEnvFault || diagnosisEnvFault) {
             entry.envFault += 1
             entry.artifactDirs.push(caseDir)
             sawCaseEnvFault = true
             proc.status = 'env_fault'
-            envFaultReason ??= `backend_env_fault_in_case:${spec.title}`
+            envFaultReason ??= diagnosisEnvFault ?? `backend_env_fault_in_case:${spec.title}`
           } else if (allOk) {
             entry.passed += 1
           } else {
@@ -479,10 +531,32 @@ if (runDesktop) {
               appServerBin,
               rustCliBin,
               scriptedAcpBin,
-              electronDir,
+              electronDir: specElectronDir,
               commit: git.commit,
-              replayFaultsPath: join(caseDir, 'fault-sequence.json')
+              replayFaultsPath: existsSync(join(caseDir, 'fault-sequence.json'))
+                ? join(caseDir, 'fault-sequence.json')
+                : undefined
             })
+            // Guarantee non-empty failure artifacts even if Playwright killed the worker before catch/finally ran.
+            mkdirSync(caseDir, { recursive: true })
+            if (!existsSync(join(caseDir, 'repro.txt'))) {
+              writeFileSync(join(caseDir, 'repro.txt'), `${entry.rerunCommand}\n`, 'utf8')
+            }
+            if (!existsSync(join(caseDir, 'environment.json'))) {
+              writeFileSync(
+                join(caseDir, 'environment.json'),
+                `${JSON.stringify(collectEnvironmentInfo({ seed, backend, spec: currentSpec, caseTitle: spec.title, git }), null, 2)}\n`,
+                'utf8'
+              )
+            }
+            if (!existsSync(join(caseDir, 'diagnosis.md'))) {
+              const statuses = spec.results.map((r) => r.status).join(', ')
+              writeFileSync(
+                join(caseDir, 'diagnosis.md'),
+                `# Failure Diagnosis (Runner Fallback)\n\n- Case: ${spec.title}\n- Playwright statuses: ${statuses || 'unknown'}\n- Note: Test body did not complete in-process archiving (e.g. hard timeout or worker termination).\n\n## Repro Command\n\n\`\`\`bash\n${entry.rerunCommand}\n\`\`\`\n`,
+                'utf8'
+              )
+            }
           }
           perCase.set(mapKey, entry)
         }

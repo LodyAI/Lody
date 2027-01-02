@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { createReadStream, existsSync, readdirSync, statfsSync, statSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { createConnection } from 'node:net'
 import { freemem } from 'node:os'
 import { join } from 'node:path'
@@ -188,6 +189,27 @@ export async function probeTcpEndpoint(
     sock.once('connect', () => done({ alive: true }))
     sock.once('error', (err) => done({ alive: false, error: err.message }))
   })
+}
+
+export type ElectronBuildMode = 'cloud' | 'local' | 'unknown'
+
+/**
+ * Infers whether the built Electron app under `electronDir` was compiled for cloud
+ * (`VITE_LODY_PLATFORM=cloud`) or local mode by inspecting the renderer CSP header.
+ */
+export async function detectElectronBuildMode(electronDir: string): Promise<ElectronBuildMode> {
+  const indexPath = join(electronDir, 'out/renderer/index.html')
+  if (!existsSync(indexPath)) return 'unknown'
+  const html = await readFile(indexPath, 'utf8').catch(() => '')
+  if (!html) return 'unknown'
+  if (
+    html.includes('streams-api.loro.dev') ||
+    html.includes('tokyo-streams.lody.ai') ||
+    html.includes('streams-api-x.loro.dev')
+  ) {
+    return 'cloud'
+  }
+  return 'local'
 }
 
 export async function checkBackendLiveness(

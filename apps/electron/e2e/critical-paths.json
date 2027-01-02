@@ -90,7 +90,8 @@
       "file": "main-desktop-canonical.spec.ts",
       "migrated": false,
       "expectedCases": 4,
-      "lane": "canonical"
+      "lane": "canonical",
+      "buildMode": "local"
     },
     {
       "file": "main-desktop-cloud-scale.spec.ts",
