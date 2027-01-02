@@ -176,12 +176,28 @@ impl RawRoostTurn {
     }
 }
 
-fn is_sealed_integrity_valid(turn: &RawRoostTurn) -> bool {
-    !turn.sealed || (turn.body_verified && turn.hash_verified)
+fn is_sealed_integrity_valid(turn: &RawRoostTurn, encrypted: bool) -> bool {
+    if !turn.sealed {
+        return true;
+    }
+    if !turn.body_verified {
+        return false;
+    }
+    if encrypted {
+        turn.hash_verified
+    } else {
+        // Under plaintext `Admission::Partial`, a sealed turn whose own body
+        // matched its seal (`body_verified = true`) can honestly have
+        // `hash_verified = false` only when it declares parents whose chain is
+        // missing or unsealed (e.g. historical pre-#3746 unsealed turns). A root
+        // turn (`parents.is_empty()`) has no ancestor dependency, so
+        // `hash_verified = false` on a root sealed turn still fails closed.
+        turn.hash_verified || !turn.parents.is_empty()
+    }
 }
 
-fn is_strictly_sealed_and_verified(turn: &RawRoostTurn) -> bool {
-    turn.sealed && turn.body_verified && turn.hash_verified
+fn is_strictly_sealed_and_verified(turn: &RawRoostTurn, encrypted: bool) -> bool {
+    turn.sealed && is_sealed_integrity_valid(turn, encrypted)
 }
 
 fn is_hex_bytes(s: &str, expected_bytes: usize) -> bool {
@@ -820,13 +836,13 @@ pub fn classify_raw_roost_turn(turn: &RawRoostTurn) -> RoostTurnClassification {
 /// sealed integrity, `__proto__`, envelope, primary-content, and permission-outcome validation
 /// rules as [`reconstruct_roost_entries_detailed_with_options`].
 pub fn inspect_roost_turn_for_index(turn: &RawRoostTurn, encrypted: bool) -> RoostIndexTurnInfo {
-    if !is_sealed_integrity_valid(turn) || has_unsafe_proto_keys(&turn.content) {
+    if !is_sealed_integrity_valid(turn, encrypted) || has_unsafe_proto_keys(&turn.content) {
         return RoostIndexTurnInfo::Invalid;
     }
     if let Some(env) = parse_lody_envelope(turn) {
         return match env {
             ParsedEnvelope::Supersession { supersedes } => {
-                if is_strictly_sealed_and_verified(turn) {
+                if is_strictly_sealed_and_verified(turn, encrypted) {
                     RoostIndexTurnInfo::Supersession { supersedes }
                 } else {
                     RoostIndexTurnInfo::Invalid
@@ -836,7 +852,9 @@ pub fn inspect_roost_turn_for_index(turn: &RawRoostTurn, encrypted: bool) -> Roo
                 request_id,
                 content,
             } => {
-                if !is_strictly_sealed_and_verified(turn) || has_unsafe_proto_keys(&content) {
+                if !is_strictly_sealed_and_verified(turn, encrypted)
+                    || has_unsafe_proto_keys(&content)
+                {
                     return RoostIndexTurnInfo::Invalid;
                 }
                 let assistant_business_id = content.as_object().and_then(|obj| {
@@ -2227,7 +2245,8 @@ pub fn select_authoritative_primary_turn_id(
         {
             continue;
         }
-        if !is_sealed_integrity_valid(turn) || has_unsafe_proto_keys(&turn.content) {
+        if !is_sealed_integrity_valid(turn, opts.encrypted) || has_unsafe_proto_keys(&turn.content)
+        {
             continue;
         }
         if let Some(env) = parse_lody_envelope(turn) {
@@ -2355,14 +2374,16 @@ pub fn reconstruct_roost_entries_detailed_with_options(
         {
             continue;
         }
-        // 2. Fail-closed sealed integrity: reject sealed turns missing verified body or hash.
-        if !is_sealed_integrity_valid(turn) || has_unsafe_proto_keys(&turn.content) {
+        // 2. Fail-closed sealed integrity: reject sealed turns missing verified body (and
+        //    verified chain hash in encrypted mode or on root turns).
+        if !is_sealed_integrity_valid(turn, opts.encrypted) || has_unsafe_proto_keys(&turn.content)
+        {
             continue;
         }
         if let Some(env) = parse_lody_envelope(turn) {
             match env {
                 ParsedEnvelope::Supersession { supersedes } => {
-                    if is_strictly_sealed_and_verified(turn) {
+                    if is_strictly_sealed_and_verified(turn, opts.encrypted) {
                         superseded_turn_ids.extend(supersedes);
                     }
                 }
@@ -2370,7 +2391,9 @@ pub fn reconstruct_roost_entries_detailed_with_options(
                     request_id,
                     content,
                 } => {
-                    if !is_strictly_sealed_and_verified(turn) || has_unsafe_proto_keys(&content) {
+                    if !is_strictly_sealed_and_verified(turn, opts.encrypted)
+                        || has_unsafe_proto_keys(&content)
+                    {
                         continue;
                     }
                     // In encrypted workspaces, never overlay foreign peers' unverified

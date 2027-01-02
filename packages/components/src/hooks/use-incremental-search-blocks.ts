@@ -24,17 +24,19 @@ const EMPTY_BLOCKS: SessionSearchBlock[] = [];
 export function useIncrementalSearchBlocks(
   view: ConversationView | null | undefined,
   isSearchOpen: boolean,
-  options?: { bot?: boolean }
+  options?: { bot?: boolean; disabled?: boolean }
 ): SessionSearchBlock[] {
   const bot = options?.bot === true;
+  const disabled = options?.disabled === true;
   const [blocks, setBlocks] = useState<SessionSearchBlock[]>(EMPTY_BLOCKS);
   useEffect(() => {
-    if (!isSearchOpen || !view) {
+    if (!isSearchOpen || !view || disabled) {
       setBlocks(EMPTY_BLOCKS);
       return undefined;
     }
     let cancelled = false;
-    let range: ReturnType<ConversationView['acquireRange']> | undefined;
+    const ranges: ReturnType<ConversationView['acquireRange']>[] = [];
+    const pinnedIds = new Set<string>();
     const directory = view.acquireDirectory?.();
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -106,29 +108,66 @@ export function useIncrementalSearchBlocks(
     };
     // Hydration and streaming both rebuild at most once per frame.
     const unsubscribe = subscribeOnFrame((listener) => view.subscribe(listener), rebuild);
-    const acquire = () => {
-      if (cancelled) return;
-      if (retryTimer) clearTimeout(retryTimer);
-      retryTimer = undefined;
-      // Pin the new set before releasing the old one, keeping unchanged turns cached.
-      const next = view.acquireRange(loadedStart(view), view.turnCount);
-      range?.release();
-      range = next;
+    const trackRange = (from: number, to: number) => {
+      if (to <= from) return;
+      const capturedIds: string[] = [];
+      for (let i = from; i < to; i += 1) {
+        const id = view.index(i)?.id;
+        if (id) {
+          capturedIds.push(id);
+          pinnedIds.add(id);
+        }
+      }
+      const next = view.acquireRange(from, to);
+      ranges.push(next);
       void next.ready.then(
         () => {
-          if (range === next) rebuild();
+          if (!cancelled) rebuild();
         },
         (error) => {
-          if (cancelled || range !== next) return;
+          if (cancelled) return;
+          const idx = ranges.indexOf(next);
+          if (idx >= 0) ranges.splice(idx, 1);
+          next.release();
+          for (const id of capturedIds) pinnedIds.delete(id);
           console.error('Failed to load conversation search', error);
-          retryTimer = setTimeout(acquire, 500);
+          if (!retryTimer) {
+            retryTimer = setTimeout(() => {
+              retryTimer = undefined;
+              acquireNewRanges();
+            }, 500);
+          }
         }
       );
     };
+    // Acquire only newly uncovered contiguous runs so prepended directory pages
+    // never release or restart in-flight hydration of already-pinned turns.
+    const acquireNewRanges = () => {
+      if (cancelled) return;
+      const start = loadedStart(view);
+      const end = view.turnCount;
+      if (end <= start) return;
+      if (ranges.length === 0) {
+        trackRange(start, end);
+        return;
+      }
+      let runStart = -1;
+      for (let i = start; i < end; i += 1) {
+        const id = view.index(i)?.id;
+        const covered = id !== undefined ? pinnedIds.has(id) : false;
+        if (!covered && runStart < 0) {
+          runStart = i;
+        } else if (covered && runStart >= 0) {
+          trackRange(runStart, i);
+          runStart = -1;
+        }
+      }
+      if (runStart >= 0) trackRange(runStart, end);
+    };
     const unsubscribeStructure = view.subscribe((change) => {
-      if (change.kind === 'structure') acquire();
+      if (change.kind === 'structure') acquireNewRanges();
     });
-    acquire();
+    acquireNewRanges();
 
     return () => {
       cancelled = true;
@@ -136,9 +175,9 @@ export function useIncrementalSearchBlocks(
       unsubscribe();
       unsubscribeStructure();
       directory?.release();
-      range?.release();
+      for (const lease of ranges) lease.release();
     };
-  }, [bot, isSearchOpen, view]);
+  }, [bot, disabled, isSearchOpen, view]);
 
-  return isSearchOpen ? blocks : EMPTY_BLOCKS;
+  return isSearchOpen && !disabled ? blocks : EMPTY_BLOCKS;
 }

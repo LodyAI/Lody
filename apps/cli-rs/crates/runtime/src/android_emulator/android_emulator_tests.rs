@@ -774,6 +774,10 @@ fn find_android_tool_follows_ts_sdk_precedence_and_checks_path_without_spawning(
 
 #[cfg(unix)]
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "bounds a real wait for another process to release the script"
+)]
 async fn run_stdout_timeout_aborts_and_kills_hanging_adb_child() {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -781,11 +785,33 @@ async fn run_stdout_timeout_aborts_and_kills_hanging_adb_child() {
     let pid_file = dir.path().join("adb.pid");
     let fake_adb = dir.path().join("adb");
     let script = format!(
-        "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 60\n",
+        "#!/bin/sh\nif [ \"$1\" = \"--probe\" ]; then exit 0; fi\necho $$ > \"{}\"\nexec sleep 60\n",
         pid_file.display()
     );
     std::fs::write(&fake_adb, script).unwrap();
     std::fs::set_permissions(&fake_adb, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Wait for any sibling test's pre-exec fork to drop its inherited write fd before timing out.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match std::process::Command::new(&fake_adb)
+            .arg("--probe")
+            .status()
+        {
+            Ok(status) => {
+                assert!(status.success(), "fake adb probe failed: {status}");
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "fake adb stayed ExecutableFileBusy past 2s"
+                );
+                std::thread::yield_now();
+            }
+            Err(err) => panic!("fake adb probe spawn failed: {err}"),
+        }
+    }
 
     let err = tokio::time::timeout(
         Duration::from_secs(3),
@@ -794,7 +820,11 @@ async fn run_stdout_timeout_aborts_and_kills_hanging_adb_child() {
     .await
     .expect("timeout returned too slowly")
     .expect_err("hanging fake adb must time out");
-    assert_eq!(err.kind, PortErrorKind::Timeout);
+    assert_eq!(
+        err.kind,
+        PortErrorKind::Timeout,
+        "unexpected error: {err:?}"
+    );
 
     // Confirm the child process was killed (not left running).
     if let Ok(pid_raw) = std::fs::read_to_string(&pid_file)

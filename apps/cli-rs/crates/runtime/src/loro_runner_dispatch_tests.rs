@@ -170,34 +170,35 @@ async fn memory_pressure_refusal_emits_diagnostic_and_finishes_without_spawning_
         refusal_written,
         "assistant refusal message must be persisted: {entries:?}"
     );
-    let captured = events.lock();
-    assert!(
-        captured.iter().any(|(level, v)| {
-            *level == Level::WARN
-                && v.step.as_deref() == Some("memory_pressure_blocked")
-                && v.session_id.as_deref() == Some(sid)
-                && v.turn_id.as_deref() == Some(tid)
-        }),
-        "expected memory_pressure_blocked WARN diagnostic, got steps: {:?}",
-        captured
-            .iter()
-            .map(|(_, v)| v.step.as_deref())
-            .collect::<Vec<_>>()
-    );
-    assert!(
-        captured.iter().any(|(level, v)| {
-            *level == Level::WARN
-                && v.step.as_deref() == Some("finalize_turn_before_start")
-                && v.session_id.as_deref() == Some(sid)
-                && v.turn_id.as_deref() == Some(tid)
-        }),
-        "expected finalize_turn_before_start WARN diagnostic, got steps: {:?}",
-        captured
-            .iter()
-            .map(|(_, v)| v.step.as_deref())
-            .collect::<Vec<_>>()
-    );
-    drop(captured);
+    {
+        let captured = events.lock();
+        assert!(
+            captured.iter().any(|(level, v)| {
+                *level == Level::WARN
+                    && v.step.as_deref() == Some("memory_pressure_blocked")
+                    && v.session_id.as_deref() == Some(sid)
+                    && v.turn_id.as_deref() == Some(tid)
+            }),
+            "expected memory_pressure_blocked WARN diagnostic, got steps: {:?}",
+            captured
+                .iter()
+                .map(|(_, v)| v.step.as_deref())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            captured.iter().any(|(level, v)| {
+                *level == Level::WARN
+                    && v.step.as_deref() == Some("finalize_turn_before_start")
+                    && v.session_id.as_deref() == Some(sid)
+                    && v.turn_id.as_deref() == Some(tid)
+            }),
+            "expected finalize_turn_before_start WARN diagnostic, got steps: {:?}",
+            captured
+                .iter()
+                .map(|(_, v)| v.step.as_deref())
+                .collect::<Vec<_>>()
+        );
+    }
     tokio::time::timeout(bound, runner.shutdown())
         .await
         .expect("runner shut down");

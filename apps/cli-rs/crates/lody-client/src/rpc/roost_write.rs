@@ -1814,7 +1814,7 @@ async fn send_bound_roost_turn_inner(
                 ctx.user_id,
                 ctx.iso,
                 &normalized_cfg,
-                ctx.background_task_id.as_deref(),
+                ctx.background_task_id,
             ),
         )
         .await;
@@ -2008,7 +2008,7 @@ pub(crate) async fn replay_existing_roost_direct_turn(
                 ctx.user_id,
                 ctx.iso,
                 &normalized_cfg,
-                ctx.background_task_id.as_deref(),
+                ctx.background_task_id,
             ),
         )
         .await

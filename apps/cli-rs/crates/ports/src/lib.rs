@@ -18,6 +18,7 @@ pub mod execution;
 pub mod identity;
 pub mod image_sniff;
 pub mod input_queue;
+pub mod local_queue_edit;
 pub mod local_workspaces;
 pub mod machine_monitor;
 pub mod monitor_lease;
