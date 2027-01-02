@@ -85,17 +85,24 @@ export const getACPErrorUserMessage = (error: ParsedACPError): string => {
   return firstDataMessage ?? error.message;
 };
 
+const UPSTREAM_API_ERROR_PREFIX = /^(?:Internal error:\s*)?API Error:\s*(?:500|502|503|504|529)\b/;
+
 export const isUpstreamApiACPError = (error: ParsedACPError): boolean => {
-  const diagnosticText = getACPDiagnosticText(error, error);
-  if (/API Error:\s*(?:500|502|503|504|529)\b/.test(diagnosticText)) {
+  if (
+    [error.message, ...readStructuredErrorDataMessages(error.data)].some((candidate) =>
+      UPSTREAM_API_ERROR_PREFIX.test(candidate.trimStart())
+    )
+  ) {
     return true;
   }
+  if (readStructuredCode(error) !== 'model_error') {
+    return false;
+  }
+  const diagnosticText = getACPDiagnosticText(error, error);
   return (
-    readStructuredCode(error) === 'model_error' &&
-    (/\b(?:500|502|503|504|529)\b[\s\S]{0,60}\b(?:internal server error|bad gateway|service unavailable|gateway timeout|overloaded)\b/i.test(
+    /\b(?:500|502|503|504|529)\b[\s\S]{0,60}\b(?:internal server error|bad gateway|service unavailable|gateway timeout|overloaded)\b/i.test(
       diagnosticText
-    ) ||
-      /\boverloaded_error\b/i.test(diagnosticText))
+    ) || /\boverloaded_error\b/i.test(diagnosticText)
   );
 };
 
