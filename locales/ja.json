@@ -8930,7 +8930,9 @@
   "harness.models.subagentTitle": "サブエージェントモデル",
   "harness.models.effortTitle": "推論レベル",
   "harness.models.mainHint": "新しい会話はこのモデルで開始されます。入力欄からいつでも切り替え可能です。",
+  "harness.models.mainMissingHint": "以前選択されたモデルは現在利用できません。別のモデルを選択するまで、新しい会話は利用可能なモデルにフォールバックします。",
   "harness.models.subagentHint": "検索、要約、並列タスクに使用されます。このマシンに保存されます。",
+  "harness.models.subagentMissingHint": "保存されたサブエージェントモデルは現在利用できません。別のモデルを選択するまでメインモデルにフォールバックします。",
   "harness.models.subagentPlaceholder": "メインモデルと同じ",
   "harness.models.effortHint": "新しい会話の初期推論深度。高いほど深く考えますが、時間とコストが増えます。",
   "harness.models.effortNotAdvertised": "このエージェントでは推論レベルが提供されていません。",
@@ -8973,6 +8975,7 @@
   "harness.permissions.requiresSandbox": "このデバイスでの OS サンドボックスが必要です。",
   "harness.permissions.sandboxUnavailableTitle": "{{name}} でサンドボックスを利用できません",
   "harness.permissions.sandboxUnavailableBody": "{{name}} では OS サンドボックスを利用できないため、セッションはサンドボックスなしで実行され、自動レビューは無効になっています。そのマシンに不足しているシステム前提パッケージをインストールすると再び有効になります。",
+  "harness.permissions.sandboxUnavailableWindowsBody": "Windows ではまだ OS サンドボックスがサポートされていないため、{{name}} のセッションはサンドボックスなしで実行され、自動レビューは無効になっています。",
   "harness.permissions.networkHint": "ツールやシェルからの外部通信を制御します。このマシンに保存されます。",
   "harness.permissions.networkAllowlist": "許可リスト",
   "harness.permissions.networkOpen": "オープン",
@@ -9349,6 +9352,7 @@
   "harness.plugins.alwaysAvailable": "常時有効",
   "harness.permissions.reviewerTitle": "レビュアーモデル",
   "harness.permissions.reviewerHint": "自動レビュー中にツール操作を承認またはエスカレーションします。別のモデルを指定しない場合は現在のセッションモデルが使われます。このマシンに保存されます。",
+  "harness.permissions.reviewerMissingHint": "保存されたレビュアーモデルは現在利用できません。別のモデルを選択するまで現在のセッションモデルにフォールバックします。",
   "harness.permissions.allowedDomains": "許可ドメイン",
   "harness.permissions.allowedDomainsHint": "ネットワークが許可リストに設定されている場合に接続を許可するドメイン。",
   "harness.permissions.removeDomainAria": "{{domain}} を削除",
@@ -11043,5 +11047,7 @@
   "sessions.messageQueue.pausedTitle": "一時停止中の下書き",
   "sessions.messageQueue.pausedCount": "{{count}} 件一時停止中",
   "sessions.messageQueue.pausedTag": "一時停止",
-  "sessions.editPendingSendSavedToDraft": "入力欄の下書きに復元しました。現在のプロンプトを閉じると編集できます。"
+  "sessions.editPendingSendSavedToDraft": "入力欄の下書きに復元しました。現在のプロンプトを閉じると編集できます。",
+  "extensions.feedbackTriage.title": "フィードバックトリアージ",
+  "extensions.feedbackTriage.cardDescription": "Agent が分析した GitHub Issue・PR・ユーザーフィードバックをスワイプで処理するトリアージデッキ。MCP ツール注入とカスタム Agent アクションに対応します。"
 }

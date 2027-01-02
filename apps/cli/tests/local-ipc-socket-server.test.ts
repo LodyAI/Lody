@@ -13,10 +13,15 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { Effect } from 'effect';
+import { acquireLocalCliHostLease } from '@lody/shared/node/local-cli-host-lease';
+import { CliRuntimeStateReporter } from '../src/lib/cli-runtime-state';
 import {
   LOCAL_MACHINE_RPC_PATH,
+  type MachineId,
+  type SessionId,
+  type WorkspaceId,
   type LocalSessionControlRequest,
   type LocalSessionControlResponse,
 } from '@lody/shared';
@@ -29,27 +34,21 @@ import {
   readLocalDaemonRunFile,
 } from '@lody/shared/node/local-ipc';
 import {
+  type LocalIpcSocketServerConfig,
   getLocalIpcSocketServersForTest,
   startLocalIpcSocketServers,
   stopLocalIpcSocketServers,
 } from '../src/lib/local-ipc-socket-server';
 import { MAX_REQUEST_BODY_BYTES } from '../src/lib/local-session-control';
-import type { Logger } from '../src/utils/logger';
+import { createLogger } from '../src/utils/logger';
 
 const tempDirs: string[] = [];
+const machineId = 'machine-1' as MachineId;
+const sessionId = 'session-1' as SessionId;
+const workspaceId = 'workspace-1' as WorkspaceId;
 
-const logger: Logger = {
-  debug: vi.fn(),
-  trace: vi.fn(),
-  error: vi.fn(),
-  warn: vi.fn(),
-  info: vi.fn(),
-  success: vi.fn(),
-  setLevel: vi.fn(),
-  setDebug: vi.fn(),
-  child: vi.fn(() => logger),
-  close: vi.fn(async () => {}),
-};
+const logger = createLogger({ level: 'silent' });
+afterAll(() => logger.close());
 
 function makeTempDir(): string {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-ipc-server-'));
@@ -78,9 +77,9 @@ function makePaths() {
 
 const createSessionRequest = (): LocalSessionControlRequest => ({
   type: 'session/create',
-  machineId: 'machine-1',
-  workspaceId: 'workspace-1',
-  sessionId: 'session-1',
+  machineId,
+  workspaceId,
+  sessionId,
   acpSessionConfig: {
     prompt: 'hello',
     cliType: 'builtin',
@@ -91,36 +90,38 @@ const createSessionRequest = (): LocalSessionControlRequest => ({
   userEmail: 'user@example.com',
 });
 
-function makeServerConfig(paths: ReturnType<typeof makePaths>) {
+function makeServerConfig(paths: ReturnType<typeof makePaths>): LocalIpcSocketServerConfig {
   const dispatchResponse: LocalSessionControlResponse = {
     type: 'session/create_response',
-    sessionId: 'session-1',
+    sessionId,
     success: true,
   };
 
   return {
     probe: {
-      machineId: 'machine-1',
+      machineId,
       cliVersion: '0.0.0-test',
       logger,
       getRuntimeState: () => ({
         schemaVersion: 1 as const,
         phase: 'running' as const,
         startupStage: 'ready' as const,
-        machineId: 'machine-1',
+        machineId,
         pid: process.pid,
         updatedAtMs: 1,
         issues: [],
       }),
     },
     control: {
-      machineId: 'machine-1',
+      machineId,
       logger,
-      dispatchSession: vi.fn(async (_message, options) => {
+      async dispatchSession(_message, options) {
         options?.onResponse?.(dispatchResponse);
         return [dispatchResponse];
-      }),
-      dispatchProject: vi.fn(),
+      },
+      async dispatchProject() {
+        throw new Error('Unexpected project request');
+      },
     },
     version: '0.0.0-test',
     paths,
@@ -240,11 +241,11 @@ describe('local IPC socket server', () => {
     }
   });
   afterEach(async () => {
+    vi.unstubAllEnvs();
     await stopLocalIpcSocketServers();
     for (const tempDir of tempDirs.splice(0)) {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
-    vi.clearAllMocks();
   });
 
   it('refuses missing and incorrect tokens before dispatch, and accepts the published token', async () => {
@@ -317,6 +318,84 @@ describe('local IPC socket server', () => {
     await started;
     request.destroy();
     await aborted;
+  });
+
+  it('reports only the leased daemon worker and recovers after a stalled status probe', async () => {
+    const paths = makePaths();
+    const dataDir = path.dirname(path.dirname(paths.runFilePath));
+    vi.stubEnv('LODY_DATA_DIR', dataDir);
+    vi.stubEnv('LODY_E2E', '1');
+    vi.stubEnv('LODY_E2E_LOCAL_CLI_HOST_PORT', '');
+    vi.stubEnv('LODY_E2E_LOCAL_CLI_HOST_PIPE', `\\\\.\\pipe\\lody-e2e-${process.pid}-status`);
+    const previousExitCode = process.exitCode;
+    const owner = await acquireLocalCliHostLease({ instanceId: 'current', mode: 'daemon' });
+    if (owner.status !== 'acquired') throw new Error('Test Host is occupied');
+    try {
+      const { daemonCommand } = await import('../src/commands/daemon');
+      const supervisor = {
+        instanceId: 'current',
+        pid: owner.lease.record.pid,
+        launchMode: 'daemon' as const,
+      };
+      const reporter = new CliRuntimeStateReporter({
+        supervisor,
+        machineId,
+        pid: supervisor.pid + 1,
+      });
+      const config = makeServerConfig(paths);
+      config.probe.getRuntimeState = () => reporter.snapshot();
+      await startLocalIpcSocketServers(config);
+      const server = getLocalIpcSocketServersForTest()?.probeServer;
+      if (!server) throw new Error('Missing test probe');
+      const status = async () => {
+        const done = new Error('command exit');
+        using log = vi.spyOn(console, 'log').mockImplementation(() => {});
+        using exit = vi.spyOn(process, 'exit').mockImplementation(() => {
+          throw done;
+        });
+        await expect(daemonCommand.parseAsync(['status'], { from: 'user' })).rejects.toBe(done);
+        expect(exit.mock.calls[0]?.[0]).toBe(0);
+        return log.mock.calls.flat().join('\n');
+      };
+
+      expect(await status()).toMatch(/Phase:\s+starting\s+Stage:\s+bootstrap/);
+      reporter.setStartupStage('ready');
+      supervisor.instanceId = 'previous';
+      const mismatch = await status();
+      expect(mismatch).toMatch(/Phase:\s+unknown\s+Probe:\s+instance mismatch/);
+      expect(mismatch).not.toMatch(/Stage:|Machine ID:|Sessions:|Backend Auth:/);
+
+      supervisor.instanceId = 'current';
+      // A peer that resets mid-body must not look like a probe timeout.
+      server.removeAllListeners('request');
+      server.once('request', (_, res) => res.write('{"phase":', () => res.destroy()));
+      expect(await status()).toMatch(/Phase:\s+unknown\s+Probe:\s+disconnected/);
+
+      // Keep the socket active past the status budget. Accepting the late
+      // ready response or leaving the request open would both be misleading.
+      const finished = new Promise<boolean>((resolve) => {
+        server.once('request', (_, res) => {
+          const pulse = setInterval(() => res.write(' '), 100);
+          const late = setTimeout(() => res.end(JSON.stringify(reporter.snapshot())), 1_600);
+          res.once('close', () => {
+            clearInterval(pulse);
+            clearTimeout(late);
+            resolve(res.writableFinished);
+          });
+        });
+      });
+      expect(await status()).toMatch(/Phase:\s+unknown\s+Probe:\s+timeout/);
+      expect(await finished).toBe(false);
+
+      await stopLocalIpcSocketServers();
+      await startLocalIpcSocketServers(config);
+      const ready = await status();
+      expect(ready).toMatch(/Phase:\s+running\s+Stage:\s+ready/);
+      expect(ready).toContain(machineId);
+    } finally {
+      process.exitCode = previousExitCode;
+      await owner.lease.close();
+    }
   });
 
   it('serves probe and control requests over sockets and cleans the run-file', async () => {
@@ -501,25 +580,27 @@ describe('local IPC socket server', () => {
     const paths = makePaths();
     const config = makeServerConfig(paths);
     const bytes = Buffer.alloc(20 * 1024 * 1024, 42);
-    config.control.dispatchSession.mockImplementation(async (message, options) => {
-      expect(message.type).toBe('session/image-prepare-local');
+    config.control.dispatchSession = async (message, options) => {
+      if (message.type !== 'session/image-prepare-local' || !('base64' in message.source)) {
+        throw new Error('Expected an inline image upload');
+      }
       expect(Buffer.from(message.source.base64, 'base64').equals(bytes)).toBe(true);
       const response: LocalSessionControlResponse = {
         type: 'session/image-prepare-local_response',
-        sessionId: 'session-1',
+        sessionId,
         success: true,
       };
       options?.onResponse?.(response);
       return [response];
-    });
+    };
     await startLocalIpcSocketServers(config);
     await expect(
       Effect.runPromise(
         makeLocalControlClientSocket({ runFilePath: paths.runFilePath }).sessionControl({
           type: 'session/image-prepare-local',
-          machineId: 'machine-1',
-          workspaceId: 'workspace-1',
-          sessionId: 'session-1',
+          machineId,
+          workspaceId,
+          sessionId,
           imageId: '11111111-1111-4111-8111-111111111111',
           fileName: 'image.png',
           mimeType: 'image/png',

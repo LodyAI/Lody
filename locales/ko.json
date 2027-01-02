@@ -8930,7 +8930,9 @@
   "harness.models.subagentTitle": "서브에이전트 모델",
   "harness.models.effortTitle": "추론 강도",
   "harness.models.mainHint": "새 대화가 이 모델로 시작됩니다. 입력창에서 언제든 변경할 수 있습니다.",
+  "harness.models.mainMissingHint": "이전에 선택한 모델을 현재 사용할 수 없습니다. 다른 모델을 선택할 때까지 새 대화는 사용 가능한 모델로 대체됩니다.",
   "harness.models.subagentHint": "검색, 요약 및 병렬 작업을 수행합니다. 이 기기에 저장됩니다.",
+  "harness.models.subagentMissingHint": "저장된 서브에이전트 모델을 현재 사용할 수 없습니다. 다른 모델을 선택할 때까지 메인 모델로 대체됩니다.",
   "harness.models.subagentPlaceholder": "메인 모델과 동일",
   "harness.models.effortHint": "새 대화의 기본 추론 깊이입니다. 높을수록 더 깊이 생각하지만 속도와 비용이 증가합니다.",
   "harness.models.effortNotAdvertised": "이 에이전트는 추론 강도 옵션을 제공하지 않습니다.",
@@ -8973,6 +8975,7 @@
   "harness.permissions.requiresSandbox": "이 기기에서 OS 샌드박스가 필요합니다.",
   "harness.permissions.sandboxUnavailableTitle": "{{name}}에서 샌드박스를 사용할 수 없음",
   "harness.permissions.sandboxUnavailableBody": "{{name}}에서 OS 샌드박스를 사용할 수 없어 세션이 샌드박스 없이 실행되며 자동 검토가 비활성화됩니다. 해당 머신에 누락된 시스템 필수 구성 요소를 설치하면 다시 활성화됩니다.",
+  "harness.permissions.sandboxUnavailableWindowsBody": "Windows에서는 아직 OS 샌드박스가 지원되지 않으므로 {{name}}의 세션은 샌드박스 없이 실행되며 자동 검토가 비활성화됩니다.",
   "harness.permissions.networkHint": "도구와 셸의 외부 네트워크 요청을 제어합니다. 이 기기에 저장됩니다.",
   "harness.permissions.networkAllowlist": "허용 목록",
   "harness.permissions.networkOpen": "개방",
@@ -9349,6 +9352,7 @@
   "harness.plugins.alwaysAvailable": "항상 사용 가능",
   "harness.permissions.reviewerTitle": "검토 모델",
   "harness.permissions.reviewerHint": "자동 검토 중 도구 작업을 승인하거나 사용자에게 확인을 요청합니다. 별도의 모델을 선택하지 않으면 현재 세션 모델이 사용됩니다. 이 기기에 저장됩니다.",
+  "harness.permissions.reviewerMissingHint": "저장된 검토 모델을 현재 사용할 수 없습니다. 다른 모델을 선택할 때까지 현재 세션 모델로 대체됩니다.",
   "harness.permissions.allowedDomains": "허용된 도메인",
   "harness.permissions.allowedDomainsHint": "네트워크가 허용 목록일 때 도구와 셸 명령이 접근할 수 있는 도메인입니다.",
   "harness.permissions.removeDomainAria": "{{domain}} 제거",
@@ -11043,5 +11047,7 @@
   "sessions.messageQueue.pausedTitle": "일시 중지된 초안",
   "sessions.messageQueue.pausedCount": "{{count}}개 일시 중지됨",
   "sessions.messageQueue.pausedTag": "일시 중지됨",
-  "sessions.editPendingSendSavedToDraft": "입력창 초안으로 복원했습니다. 현재 프롬프트를 닫으면 표시됩니다."
+  "sessions.editPendingSendSavedToDraft": "입력창 초안으로 복원했습니다. 현재 프롬프트를 닫으면 표시됩니다.",
+  "extensions.feedbackTriage.title": "피드백 트리아지",
+  "extensions.feedbackTriage.cardDescription": "Agent가 분석한 GitHub 이슈, PR, 사용자 피드백을 스와이프로 검토하는 트리아지 덱. MCP 도구 주입과 사용자 지정 Agent 액션을 지원합니다."
 }

@@ -1,3 +1,4 @@
+import { isSessionReplicaBusy } from './session-execution';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -27,6 +28,7 @@ import {
   ROOST_REMOTE_BACKWARD_STATE_TABLE,
   RoostRemoteReadSyncLegacy,
   acquireRoostRemoteReadClient,
+  type RoostRemoteReadRoomHandle,
   makeRoostRemoteReadSync,
   roostRemoteLocalStreamId,
 } from './roost-remote-read-sync';
@@ -1063,6 +1065,24 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
 
           const headGate = Promise.withResolvers<void>();
           server.setHeadGate(headGate.promise);
+          const count = async (h: RoostRemoteReadRoomHandle) =>
+            (await h.history.readVisiblePrimaries()).length;
+          const fromReplica = server.requests.length;
+          expect(yield* sync.withRoom(s1, count, { list: 'replica' })).toBe(1);
+          expect(sync.activeRoomCount()).toBe(0);
+          expect(server.requests).toHaveLength(fromReplica);
+
+          // Overlapping scans reuse pending work. While the network is held,
+          // neither the third session nor repeat reads may displace a room.
+          const counts = yield* Effect.all(
+            [s1, s2, s3, s1, s2, s3].map((id) => sync.withRoom(id, count, { list: 'refresh' })),
+            { concurrency: 'unbounded' }
+          );
+          expect(counts).toEqual([1, 1, 1, 1, 1, 1]);
+          yield* Effect.promise(() => vi.waitFor(() => expect(sync.activeRoomCount()).toBe(2)));
+          expect(
+            new Set(server.requests.slice(fromReplica).map((req) => req.path)).size
+          ).toBeLessThanOrEqual(2);
           const nonBlockingCount = yield* sync.withRoom(
             sSlow,
             async (h) => (await h.history.readVisiblePrimaries()).length,
@@ -1070,6 +1090,11 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
           );
           expect(nonBlockingCount).toBe(0);
           headGate.resolve();
+          yield* sync.withRoom(s3, count);
+          yield* TestClock.adjust(Duration.millis(800));
+          yield* sync.withRoom(s3, count, { list: 'replica' });
+          yield* TestClock.adjust(Duration.millis(800));
+          expect(sync.activeRoomCount()).toBe(0);
 
           yield* sync.close;
         })
@@ -1232,6 +1257,9 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
       const warmed = await backend.history.readLatestDirectoryPage!(20);
       expect(warmed.rows).toHaveLength(20);
       const backwardBeforeZero = server.requests.filter((r) => r.direction === 'backward').length;
+      // The already-open reader would normally backfill all 45 rows. A list
+      // may inspect the existing 40 but must not start the next backward read.
+      expect(await isSessionReplicaBusy(backend, { list: 'replica' })).toBe(false);
       const nonBlockingBackend = await factory(makeFakeSessionDoc(sessionId, 0), {
         historyBackend: 'roost',
       });

@@ -1,5 +1,10 @@
 import type { MachinePluginDefinition } from '@lody/plugin-sdk/machine';
+import {
+  FEEDBACK_TRIAGE_MANIFEST,
+  FEEDBACK_TRIAGE_PLUGIN_ID,
+} from '@lody/shared/plugins/feedback-triage';
 import type { PluginManifest } from '@lody/shared/plugins/manifest-schema';
+import { FEEDBACK_TRIAGE_SKILL_MARKDOWN, feedbackTriageMachine } from './feedback-triage/machine';
 import { instaboxMachine } from './instabox/machine';
 
 export interface InternalExtension {
@@ -85,6 +90,20 @@ export const internalExtensions = new Map<string, InternalExtension>([
               'Runs after a wake that could not preserve the paused programs. Empty starts lody daemon in the background.',
           },
         },
+      },
+    },
+  ],
+  [
+    FEEDBACK_TRIAGE_PLUGIN_ID,
+    {
+      machine: feedbackTriageMachine,
+      skills: {
+        'feedback-triage': FEEDBACK_TRIAGE_SKILL_MARKDOWN,
+      },
+      roles: {},
+      manifest: {
+        ...FEEDBACK_TRIAGE_MANIFEST,
+        machine: 'internal',
       },
     },
   ],

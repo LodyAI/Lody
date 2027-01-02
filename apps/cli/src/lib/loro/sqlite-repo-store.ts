@@ -1,3 +1,4 @@
+import { isLoroSessionBusy } from '@/session/session-execution';
 import type { MetaPeerPool } from '@lody/shared/meta-peer-lease';
 import { lstatSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -16,6 +17,8 @@ import { type JsonObject, type RemoteCursor, type RemoteCursorStore } from '@lor
 import {
   getLoroStreamsRemoteCursorUrlAliases,
   getLoroStreamIdForDocId,
+  getSessionRoomId,
+  type SessionId,
   createLoroStreamUrl,
   LORO_STREAMS_BUCKET_ID,
   type WorkspaceId,
@@ -606,6 +609,62 @@ function readDurableDoc(db: Database.Database, docId: string): LoroDoc {
     doc.free();
     throw error;
   }
+}
+
+/**
+ * For an unowned Loro replica the Repo's snapshot digest is an exact cache
+ * key only in the absence of incremental rows. Read both in one transaction so
+ * concurrent CLI writes cannot put a new digest on an old projection. Never
+ * cache bodies or compare timestamps. Unversioned bases are never cached.
+ */
+export function createStoredSessionListReader(store: CliSqliteRepoStore) {
+  type Entry = { digest: string; busy: boolean | Promise<boolean> };
+  const cache = new Map<SessionId, Entry>();
+  const db = getSqliteRepoDatabase(store);
+  const digest = db.prepare<[string], { digest: string }>(`
+    SELECT snapshot_digest AS digest FROM docs d WHERE doc_id = ? AND snapshot_digest <> ''
+      AND NOT EXISTS (SELECT 1 FROM doc_updates u WHERE u.doc_id = d.doc_id)
+  `);
+  // Read the same transaction's base and pending deltas on a miss. A bare
+  // Repo handle may still point at the state before a different CLI's write.
+  const read = db.transaction((sessionId: SessionId) => {
+    const docId = getSessionRoomId(sessionId);
+    const version = digest.get(docId)?.digest;
+    const cached = cache.get(sessionId);
+    if (version && cached?.digest === version) return cached;
+    return { version, doc: readDurableDoc(db, docId) };
+  });
+  return async (sessionId: SessionId): Promise<boolean | undefined> => {
+    let result: ReturnType<typeof read>;
+    try {
+      result = read.deferred(sessionId);
+    } catch (error) {
+      // The normal Repo reader owns lock retries.
+      if (isSqliteBusyError(error)) return undefined;
+      throw error;
+    }
+    if ('busy' in result) return result.busy;
+    const { version, doc } = result;
+    // Concurrent scans share the work for this exact digest. Once settled,
+    // retain only the boolean, never a request's async context or a failure.
+    const busy = isLoroSessionBusy(sessionId, doc);
+    const entry: Entry | undefined = version ? { digest: version, busy } : undefined;
+    try {
+      if (!entry) return await busy;
+      if (!cache.has(sessionId) && cache.size >= 4096) {
+        const oldest = cache.keys().next();
+        if (!oldest.done) cache.delete(oldest.value);
+      }
+      cache.set(sessionId, entry);
+      entry.busy = await busy;
+      return entry.busy;
+    } catch (error) {
+      if (entry && cache.get(sessionId) === entry) cache.delete(sessionId);
+      throw error;
+    } finally {
+      doc.free();
+    }
+  };
 }
 
 /** Read a sibling CLI's committed operations without moving the live replica's

@@ -1089,3 +1089,70 @@ it('toggles built-in client plugins at the host level while preserving the plugi
     await owner.close();
   }
 });
+
+it('allows bundled internal extensions without a clientDigest to reserve sessions', async () => {
+  const m = 'm-builtin' as import('@lody/shared').MachineId;
+  const requests: unknown[] = [];
+  const request: import('../src/plugins/workspace-catalog').RequestPlugin = async (
+    _machine,
+    req
+  ) => {
+    requests.push(req);
+    if (req.method === 'plugin/catalog') {
+      return {
+        transport: 'local',
+        type: 'plugin/catalog',
+        installations: [
+          {
+            source: { kind: 'builtin' },
+            manifest: {
+              id: 'feedback-triage',
+              version: '0.1.0',
+              title: 'Feedback Triage',
+              permissions: ['sessions.write'],
+              machine: 'internal',
+            },
+            enabled: true,
+          },
+        ],
+      };
+    }
+    if (req.method === 'plugin/session-create') {
+      return {
+        transport: 'local',
+        type: 'plugin/session-create',
+        sessionId: '00000000-0000-4000-8000-000000000001',
+        userId: 'user-1',
+        createdAt: '2026-12-30T00:00:00.000Z',
+        archived: false,
+        cliType: 'builtin',
+        agentType: 'codex',
+      };
+    }
+    throw new Error(`Unexpected method: ${req.method}`);
+  };
+
+  const entries = await readPluginCatalog(
+    'ws-builtin-create',
+    { machineId: m, owner: true },
+    request,
+    () => () => ({}) as never
+  );
+  const entry = entries[0]!;
+  expect(entry.reserveSession).toBeTypeOf('function');
+  const receipt = await entry.reserveSession!(
+    { workspaceId: 'ws-builtin-create', machineId: m } as import('@lody/plugin-sdk').MachineRef,
+    { requestId: 'req-1', prompt: 'Review issue #5565' },
+    new AbortController().signal
+  );
+  expect(receipt.sessionId).toBe('00000000-0000-4000-8000-000000000001');
+  expect(requests[1]).toEqual({
+    method: 'plugin/session-create',
+    params: {
+      pluginId: 'feedback-triage',
+      target: { workspaceId: 'ws-builtin-create', machineId: m },
+      scope: 'machine',
+      input: { requestId: 'req-1', prompt: 'Review issue #5565', skillIds: undefined },
+    },
+  });
+});
