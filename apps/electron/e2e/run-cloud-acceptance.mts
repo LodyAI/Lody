@@ -400,7 +400,8 @@ if (runDesktop && detectedBuildMode !== 'unknown') {
       return {
         file,
         required,
-        actual: required === 'local' && localElectronDir ? detectedLocalBuildMode : detectedBuildMode
+        actual:
+          required === 'local' && localElectronDir ? detectedLocalBuildMode : detectedBuildMode
       }
     })
     .filter((m) => m.required !== m.actual)
@@ -465,7 +466,11 @@ if (runDesktop) {
         LODY_E2E_APP_DIR: specElectronDir,
         PLAYWRIGHT_JSON_OUTPUT_FILE: reportPath,
         ...(replayFaultsPath ? { LODY_ACCEPTANCE_REPLAY_FAULTS: replayFaultsPath } : {}),
-        ...(values['show-window'] ? { LODY_E2E_SHOW_WINDOW: '1' } : {})
+        // Default to showing Electron windows under Xvfb so Chromium does not throttle
+        // hidden-window compositor/wheel frames; allow explicit opt-out via LODY_E2E_SHOW_WINDOW=0.
+        LODY_E2E_SHOW_WINDOW: values['show-window']
+          ? '1'
+          : process.env.LODY_E2E_SHOW_WINDOW?.trim() || '1'
       }
 
       const useXvfb = process.platform === 'linux' && !process.env.DISPLAY
