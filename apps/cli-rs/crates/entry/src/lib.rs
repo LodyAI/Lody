@@ -96,11 +96,12 @@ pub use pair_cli::{
 pub use project_ipc::{ProjectControlHost, execute_encrypted_project_control};
 pub use remote_automation::build_remote_automation_control_hook;
 pub use runner::{
-    PendingUpgradeOp, ReleaseSpec, RunnerLaunchConfig, RunnerStateRecord, SwitchPolicy,
-    UpgradeOutcomeKind, UpgradeOutcomeRecord, clear_stale_waiting_upgrade_outcome,
-    compute_file_sha256_hex, execute_managed_upgrade_step, live_runner_pid, load_runner_state,
-    queue_pending_upgrade, record_upgrade_wait_outcome, run_daemon_runner_foreground,
-    save_runner_state, verify_release_binary,
+    PendingUpgradeOp, ReleaseSpec, ReleaseState, RunnerLaunchConfig, RunnerStateRecord,
+    SwitchPolicy, UpgradeOutcomeKind, UpgradeOutcomeRecord, clear_stale_waiting_upgrade_outcome,
+    compute_file_sha256_hex, effective_release_state, execute_managed_upgrade_step,
+    finalize_proven_release, live_runner_pid, load_runner_state, queue_pending_upgrade,
+    record_upgrade_wait_outcome, run_daemon_runner_foreground, save_runner_state,
+    verify_release_binary,
 };
 use serde_json::{Value, json};
 pub use session_call_tool::{

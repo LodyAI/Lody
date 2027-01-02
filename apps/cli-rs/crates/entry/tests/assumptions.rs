@@ -817,6 +817,7 @@ fn cli_dispatch_and_runner_upgrade_verify_sha256_and_rollback_failing_candidate(
         last_outcome: None,
         supervisor_pid: None,
         paired_workspace: None,
+        release_state: None,
     };
     save_runner_state(&data_dir, &state).unwrap();
 
@@ -1316,6 +1317,7 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
             }),
             supervisor_pid: None,
             paired_workspace: None,
+            release_state: None,
         },
     )
     .unwrap();
