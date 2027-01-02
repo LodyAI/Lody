@@ -2334,14 +2334,18 @@ export function LoroAppSidebar({
   const workspaceDataReady = workspaceDataScope?.status === 'ready';
   const scopedWorkspaceId = workspaceDataReady ? workspaceDataScope.workspaceId : null;
   const workspaceSecurity = useWorkspaceSecurityContext(scopedWorkspaceId ?? workspaceId);
+  const [navUnsupportedWorkspaceId, setNavUnsupportedWorkspaceId] = useState<string | null>(null);
   const navTransport = useMemo(
     () =>
-      scopedWorkspaceId && workspaceSecurity.mode !== 'e2ee' && runtime?.contentMode !== 'e2ee'
+      scopedWorkspaceId &&
+      scopedWorkspaceId !== navUnsupportedWorkspaceId &&
+      workspaceSecurity.mode !== 'e2ee' &&
+      runtime?.contentMode !== 'e2ee'
         ? (getCanonicalWorkspaceTransportProvider()?.createNavigationTransport?.(
             scopedWorkspaceId
           ) ?? null)
         : null,
-    [runtime?.contentMode, scopedWorkspaceId, workspaceSecurity.mode]
+    [navUnsupportedWorkspaceId, runtime?.contentMode, scopedWorkspaceId, workspaceSecurity.mode]
   );
   const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
   const {
@@ -2613,6 +2617,15 @@ export function LoroAppSidebar({
     list: navigationList,
     enabled: Boolean(navTransport) && workspaceDataReady,
   });
+  useEffect(() => {
+    if (
+      scopedWorkspaceId &&
+      navigationView.error &&
+      isCanonicalUnsupportedError(navigationView.error)
+    ) {
+      setNavUnsupportedWorkspaceId(scopedWorkspaceId);
+    }
+  }, [navigationView.error, scopedWorkspaceId]);
   const canonicalProjection = useMemo(
     () =>
       navTransport

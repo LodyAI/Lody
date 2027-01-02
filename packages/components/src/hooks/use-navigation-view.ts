@@ -577,6 +577,15 @@ export function useNavigationView({
   const staleResyncCountRef = useRef(0);
   const resyncedLayoutRef = useRef<number | null>(null);
   const lastQueryKeyRef = useRef<string>('');
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reconnectAttemptRef = useRef(0);
+
+  const clearReconnectTimer = useCallback(() => {
+    if (reconnectTimerRef.current !== null) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+  }, []);
 
   const groupsWatchRef = useRef<ActiveWatchEntry | null>(null);
   const rootsWatchesRef = useRef<Map<string, ActiveWatchEntry>>(new Map());
@@ -613,6 +622,7 @@ export function useNavigationView({
   }, [closeAllChildWatches]);
 
   const handleInvalidated = useCallback(() => {
+    clearReconnectTimer();
     if (invalidatedRef.current) return;
     invalidatedRef.current = true;
     epochRef.current += 1;
@@ -628,7 +638,28 @@ export function useNavigationView({
     setLayoutRevision(null);
     setIsInvalidated(true);
     setIsLoading(false);
-  }, [closeAllWatches]);
+  }, [clearReconnectTimer, closeAllWatches]);
+
+  const handleWatchClosed = useCallback(
+    (reason?: string) => {
+      if (reason === 'unauthorized') {
+        handleInvalidated();
+        return;
+      }
+      if (!mountedRef.current || invalidatedRef.current || reconnectTimerRef.current !== null) {
+        return;
+      }
+      const delays = [250, 750, 2_000, 5_000] as const;
+      const delayMs = delays[Math.min(reconnectAttemptRef.current, delays.length - 1)]!;
+      reconnectAttemptRef.current += 1;
+      reconnectTimerRef.current = setTimeout(() => {
+        reconnectTimerRef.current = null;
+        if (!mountedRef.current || invalidatedRef.current) return;
+        setResyncNonce((n) => n + 1);
+      }, delayMs);
+    },
+    [handleInvalidated]
+  );
 
   const applyLayoutChange = useCallback(
     (nextLayout: number) => {
@@ -704,6 +735,8 @@ export function useNavigationView({
     setError(null);
 
     if (!transport || !enabled) {
+      clearReconnectTimer();
+      reconnectAttemptRef.current = 0;
       setIsLoading(false);
       return;
     }
@@ -734,6 +767,8 @@ export function useNavigationView({
         switch (event.kind) {
           case 'snapshot':
           case 'replace': {
+            clearReconnectTimer();
+            reconnectAttemptRef.current = 0;
             const { page } = event;
             const prevLayout = layoutRevisionRef.current;
             if (prevLayout !== null && prevLayout !== page.layoutRevision) {
@@ -800,6 +835,7 @@ export function useNavigationView({
           case 'closed': {
             entry.closed = true;
             entry.handle = null;
+            handleWatchClosed(event.reason);
             break;
           }
         }
@@ -819,6 +855,7 @@ export function useNavigationView({
 
     return () => {
       entry.closed = true;
+      clearReconnectTimer();
       if (groupsWatchRef.current === entry) {
         groupsWatchRef.current = null;
       }
@@ -834,7 +871,9 @@ export function useNavigationView({
     resyncNonce,
     closeAllWatches,
     closeAllChildWatches,
+    clearReconnectTimer,
     handleInvalidated,
+    handleWatchClosed,
     applyLayoutChange,
   ]);
 
@@ -962,6 +1001,7 @@ export function useNavigationView({
               case 'closed': {
                 entry.closed = true;
                 entry.handle = null;
+                handleWatchClosed(event.reason);
                 break;
               }
             }
@@ -992,6 +1032,7 @@ export function useNavigationView({
     expandedGroups,
     isInvalidated,
     handleInvalidated,
+    handleWatchClosed,
     applyLayoutChange,
     requestStaleLayoutResync,
   ]);
@@ -1145,6 +1186,7 @@ export function useNavigationView({
               case 'closed': {
                 entry.closed = true;
                 entry.handle = null;
+                handleWatchClosed(event.reason);
                 break;
               }
             }
@@ -1175,6 +1217,7 @@ export function useNavigationView({
     parentsWithChildrenKey,
     isInvalidated,
     handleInvalidated,
+    handleWatchClosed,
     applyLayoutChange,
     requestStaleLayoutResync,
   ]);
