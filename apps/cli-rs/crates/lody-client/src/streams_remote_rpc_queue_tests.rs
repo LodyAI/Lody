@@ -1,6 +1,10 @@
 use super::*;
 
 #[tokio::test(start_paused = true)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "asserts exact deadlines on tokio's paused virtual clock"
+)]
 async fn queue_enqueue_waits_for_slow_grant_and_ensure_then_times_out_reply_at_3s() {
     use crate::host_bridge::ClientHostBridge;
     use lody_core::{
@@ -227,11 +231,12 @@ async fn queue_enqueue_waits_for_slow_grant_and_ensure_then_times_out_reply_at_3
         .expect("slow grant + ensure must still persist and succeed");
     assert_eq!(start.elapsed(), Duration::from_secs(9));
     assert_eq!(reply.result["receipt"]["state"], "queued");
-    let frames = http.appended_frames.lock().expect("lock");
-    assert_eq!(frames.len(), 1);
-    let env: Value = serde_json::from_slice(&frames[0]).expect("decode envelope");
-    assert_eq!(env["expiresAt"].as_u64(), Some(now_ms + 30_000));
-    drop(frames);
+    {
+        let frames = http.appended_frames.lock().expect("lock");
+        assert_eq!(frames.len(), 1);
+        let env: Value = serde_json::from_slice(&frames[0]).expect("decode envelope");
+        assert_eq!(env["expiresAt"].as_u64(), Some(now_ms + 30_000));
+    }
 
     // 2. Slow grant (5s) + slow ensure (4s) + reply hangs -> appends at t=9s, times out reply at t=12s (3s after append).
     let (engine, ws, _) = make_engine(Duration::from_secs(5));

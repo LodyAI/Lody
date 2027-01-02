@@ -2647,10 +2647,11 @@ async fn run_background_worker(
             );
         }
 
-        if !has_retry && state.snapshot.lock().is_none() {
-            if try_exit_worker(&state, &data_dir, &workspace_id, worker_id, &cancel).await {
-                return;
-            }
+        if !has_retry
+            && state.snapshot.lock().is_none()
+            && try_exit_worker(&state, &data_dir, &workspace_id, worker_id, &cancel).await
+        {
+            return;
         }
     }
 }

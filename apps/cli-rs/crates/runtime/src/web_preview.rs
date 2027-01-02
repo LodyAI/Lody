@@ -958,7 +958,9 @@ impl Supervisor {
             *stdin_for_reader.lock() = None;
 
             // Stdout can close first. Bounded because a descendant may keep stderr open.
-            drop(stderr_drained.recv_timeout(Duration::from_secs(1)));
+            if let Err(err) = stderr_drained.recv_timeout(Duration::from_secs(1)) {
+                lody_telemetry::tracing::debug!(error = %err, "web preview stderr drain incomplete");
+            }
             let was_idle = idle_for_reader.load(Ordering::SeqCst);
             let exit_msg = {
                 let tail = stderr_for_reader.lock().trim().to_owned();
