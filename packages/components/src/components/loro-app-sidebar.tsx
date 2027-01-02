@@ -367,7 +367,7 @@ import {
   SIDEBAR_HELPER_TEXT_CLASS,
 } from './sidebar-row-shared';
 import { formatCompactRelativeTime } from '@/lib/format-relative-time';
-import { isElectronRenderer, useElectronFullscreen } from '@/lib/electron';
+import { isElectronRenderer, isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
 import { WindowDragStrip } from '@/ui/window-drag-region';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { formatSessionTabSearch } from '@/lib/session-tab-url';
@@ -425,13 +425,7 @@ import { compareSidebarMachineOrder } from './sidebar-machine-order';
 import { useWorkspaceSecurityContext } from '@/hooks/use-machine-access';
 import { resolveMachineAccess } from '@/lib/machine-access';
 import { getLocalProjectVisibilityKey } from '@/lib/visible-local-project-index';
-import {
-  LocalAgentDisabledError,
-  selectAndWriteLocalProject,
-  writeSelectedLocalProject,
-} from '@/lib/local-project-import';
-import { useEnableLocalAgent } from '@/hooks/use-enable-local-agent';
-import { importSidebarLocalProject } from '@/components/sidebar-local-project-import';
+import { AddLocalProjectDialogContainer } from '@/components/local-projects/add-local-project-dialog-container';
 import { sessionLiveStatusesAtom } from '@/atoms/presence';
 import { registerActiveStatusViewStateSource } from '@/atoms/status-view-state';
 import { runArchiveActionWithUndo, runStatusActionWithUndo } from '@/lib/session-action-undo';
@@ -789,13 +783,6 @@ function isArchiveRoute(pathname: string, workspaceSlug: string | null): boolean
 
   return normalizedPath.startsWith('/archive');
 }
-
-const isElectronMacOS =
-  typeof window !== 'undefined' &&
-  window.__LODY_ELECTRON__ === true &&
-  window.__LODY_PLATFORM__?.os === 'darwin';
-
-const isElectron = typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true;
 
 type LocalProjectSessionItemProps = {
   session: SessionMeta;
@@ -2216,6 +2203,8 @@ export function LoroAppSidebar({
   const language = useAtomValue(languageAtom);
   const desktopUpdate = useSidebarDesktopUpdate();
   const isElectronFullscreen = useElectronFullscreen();
+  const isElectron = isElectronRenderer();
+  const isElectronMacOS = isMacOSElectronRenderer();
 
   const defaultSessionTitle = t('sessions.untitled', 'Untitled session');
 
@@ -3097,38 +3086,17 @@ export function LoroAppSidebar({
     [t]
   );
 
-  const { offer: offerLocalAgent } = useEnableLocalAgent();
-  const handleImportLocalProject = useCallback(async () => {
+  const [addLocalProjectOpen, setAddLocalProjectOpen] = useState(false);
+  const handleImportLocalProject = useCallback(() => {
     if (!isElectron || !runtime) return;
-    const selectDirectory = getIpcServices()?.localProjects.selectDirectory.bind(
-      getIpcServices()!.localProjects
-    );
-    if (!selectDirectory) return;
-
-    const timeoutMessage = t('localProjects.add.timeout', 'The machine did not respond in time.');
-    try {
-      await importSidebarLocalProject({
-        importProject: () =>
-          selectAndWriteLocalProject({ runtime, selectDirectory, timeoutMessage }),
-        navigateToProject: handleNavigateToProject,
-      });
-    } catch (error) {
-      if (error instanceof LocalAgentDisabledError) {
-        const { rootPath } = error;
-        offerLocalAgent({
-          title: t('localAgent.disabled.addFolderTitle', "Couldn't add the folder"),
-          retry: (machineId) =>
-            importSidebarLocalProject({
-              importProject: () =>
-                writeSelectedLocalProject({ runtime, machineId, rootPath, timeoutMessage }),
-              navigateToProject: handleNavigateToProject,
-            }),
-        });
-        return;
-      }
-      toast.error(error instanceof Error ? error.message : String(error));
-    }
-  }, [handleNavigateToProject, offerLocalAgent, runtime, t]);
+    setAddLocalProjectOpen(true);
+  }, [runtime]);
+  const handleLocalProjectAdded = useCallback(
+    (info: { machineId: MachineId; localProjectId: LocalProjectId }) => {
+      handleNavigateToProject(info.machineId, info.localProjectId);
+    },
+    [handleNavigateToProject]
+  );
 
   const handleRequestRemoval = useCallback(
     async (pending: LocalProjectRemovalRequest) => {
@@ -6213,6 +6181,13 @@ export function LoroAppSidebar({
           />
         </Suspense>
       ) : null}
+
+      <AddLocalProjectDialogContainer
+        open={addLocalProjectOpen}
+        onOpenChange={setAddLocalProjectOpen}
+        onAdded={handleLocalProjectAdded}
+        onLocated={handleLocalProjectAdded}
+      />
 
       {desktopUpdate.changelogDialog}
     </FocusScope>
