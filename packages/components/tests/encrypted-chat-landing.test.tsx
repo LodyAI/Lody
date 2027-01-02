@@ -598,6 +598,104 @@ it('desktop sidebar renders an expanded local-project section without initializa
   expect(container.textContent).toContain(DEFAULT_TOUR_IDENTITY.projectName);
 });
 
+function installDesktopBridge(selectDirectoryCalls: unknown[]) {
+  window.__LODY_ELECTRON__ = true;
+  window.__LODY_PLATFORM__ = { os: 'darwin', homeDir: '/Users/you' };
+  window.ipc = {
+    invoke: async (channel: string, ...args: unknown[]) => {
+      if (channel === 'localProjects.selectDirectory') {
+        selectDirectoryCalls.push(args[0]);
+        return null;
+      }
+      return undefined;
+    },
+    on: () => () => undefined,
+    send: () => undefined,
+  };
+}
+
+it('sidebar Add folder opens the machine picker when another machine can receive projects', async () => {
+  const previousElectron = window.__LODY_ELECTRON__;
+  const previousPlatform = window.__LODY_PLATFORM__;
+  const previousIpc = window.ipc;
+  const selected: unknown[] = [];
+  const secondMachineId = 'onboarding-tour-second-machine' as MachineId;
+  installDesktopBridge(selected);
+  try {
+    await renderLanding((store) => {
+      store.set(chatScopeAtom, 'team');
+      store.set(localProbeResultAtom, {
+        ok: true,
+        machineId: TOUR_MACHINE_ID,
+        homeDir: '/Users/you',
+      });
+      store.set(machineMetaCacheAtom, {
+        [getMachineRoomId(TOUR_MACHINE_ID)]: {
+          ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+          ownerUserId: TOUR_USER_ID,
+        },
+        [getMachineRoomId(secondMachineId)]: {
+          ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+          id: secondMachineId,
+          name: 'Studio Mac',
+          ownerUserId: TOUR_USER_ID,
+          localProjects: {},
+        },
+      });
+    }, 'sidebar');
+
+    const addButton = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Import local project folder"]'
+    );
+    expect(addButton).not.toBeNull();
+    await act(async () => addButton!.click());
+
+    expect(selected).toEqual([]);
+    expect(document.body.querySelector('[role="dialog"]')?.textContent).toContain('Studio Mac');
+  } finally {
+    window.__LODY_ELECTRON__ = previousElectron;
+    window.__LODY_PLATFORM__ = previousPlatform;
+    window.ipc = previousIpc;
+  }
+});
+
+it('sidebar Add folder opens the system dialog when this computer is the only target', async () => {
+  const previousElectron = window.__LODY_ELECTRON__;
+  const previousPlatform = window.__LODY_PLATFORM__;
+  const previousIpc = window.ipc;
+  const selected: unknown[] = [];
+  installDesktopBridge(selected);
+  try {
+    await renderLanding((store) => {
+      store.set(chatScopeAtom, 'team');
+      store.set(localProbeResultAtom, {
+        ok: true,
+        machineId: TOUR_MACHINE_ID,
+        homeDir: '/Users/you',
+      });
+      store.set(machineMetaCacheAtom, {
+        [getMachineRoomId(TOUR_MACHINE_ID)]: {
+          ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+          ownerUserId: TOUR_USER_ID,
+        },
+      });
+    }, 'sidebar');
+
+    const addButton = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Import local project folder"]'
+    );
+    expect(addButton).not.toBeNull();
+    await act(async () => addButton!.click());
+
+    expect(selected).toEqual([undefined]);
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+  } finally {
+    window.__LODY_ELECTRON__ = previousElectron;
+    window.__LODY_PLATFORM__ = previousPlatform;
+    window.ipc = previousIpc;
+  }
+});
+
 it('desktop sidebar Mark all as read enables and clears unread local-project and open child-tab rows in Status view while leaving woken-snooze and out-of-scope rows untouched', async () => {
   const repo = await LoroRepo.create({});
   const nowMs = getServerNow();
