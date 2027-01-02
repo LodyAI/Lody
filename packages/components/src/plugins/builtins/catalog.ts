@@ -11,6 +11,15 @@ import { builtinDigest } from './manifest-text';
 export const BUILTIN_CLIENT_PLUGINS_ENABLEMENT_STORAGE_KEY =
   'lody:plugin-host:builtin-enablement:v1';
 export const BUILTIN_CLIENT_PLUGINS_DISABLED_STORAGE_KEY = 'lody:plugin-host:disabled-builtins:v1';
+export const BUILTIN_CLIENT_PLUGINS_CONFIG_STORAGE_KEY = 'lody:plugin-host:client-config:v1';
+
+const LEGACY_INLINE_ATTACHMENTS_STORAGE_KEY = 'lody:plugin:inline-attachments:v1';
+const LEGACY_PULSE_STORAGE_KEY = 'lody:plugin:pulse:v1';
+
+type BuiltinManifest = ClientCatalogInstallation['dev']['manifest'];
+type BuiltinConfigField = NonNullable<BuiltinManifest['config']>[string];
+type ClientPreferenceValue = string | number | boolean;
+type ClientPreferenceMap = Record<string, ClientPreferenceValue>;
 
 /**
  * Opt-in built-ins stay disabled (`false`) by default even when the user
@@ -126,6 +135,225 @@ export function subscribeBuiltinClientPluginEnabled(listener: () => void): () =>
   };
 }
 
+let clientConfigByWorkspaceCache: Record<string, Record<string, ClientPreferenceMap>> | null = null;
+const migratedLegacyConfigKeys = new Set<string>();
+const builtinClientConfigListeners = new Set<() => void>();
+
+export function hasBuiltinClientScopedConfig(manifest: BuiltinManifest): boolean {
+  return Object.values(manifest.config ?? {}).some(
+    (f) => f.type !== 'secret' && f.scope !== 'machine' && f.scope !== 'project'
+  );
+}
+
+function coerceStoredClientValue(
+  field: BuiltinConfigField | undefined,
+  rawValue: unknown,
+  allowLegacyNumberSelect: boolean
+): ClientPreferenceValue | undefined {
+  if (!field || field.type === 'secret' || field.scope === 'machine' || field.scope === 'project') {
+    return undefined;
+  }
+  if (field.type === 'boolean') {
+    return typeof rawValue === 'boolean' ? rawValue : undefined;
+  }
+  if (field.type === 'number') {
+    return typeof rawValue === 'number' &&
+      Number.isFinite(rawValue) &&
+      rawValue >= (field.min ?? -Infinity) &&
+      rawValue <= (field.max ?? Infinity)
+      ? rawValue
+      : undefined;
+  }
+  if (field.type === 'select') {
+    const candidate =
+      allowLegacyNumberSelect && typeof rawValue === 'number' ? String(rawValue) : rawValue;
+    return typeof candidate === 'string' && field.options.some((o) => o.value === candidate)
+      ? candidate
+      : undefined;
+  }
+  return typeof rawValue === 'string' && (!field.required || rawValue !== '')
+    ? rawValue
+    : undefined;
+}
+
+function readClientConfigStore(): Record<string, Record<string, ClientPreferenceMap>> {
+  if (clientConfigByWorkspaceCache) return clientConfigByWorkspaceCache;
+  const next: Record<string, Record<string, ClientPreferenceMap>> = {};
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem(BUILTIN_CLIENT_PLUGINS_CONFIG_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          for (const [ws, plugins] of Object.entries(parsed as Record<string, unknown>)) {
+            if (!ws || !plugins || typeof plugins !== 'object' || Array.isArray(plugins)) continue;
+            for (const [pluginId, values] of Object.entries(plugins as Record<string, unknown>)) {
+              if (!pluginId || !values || typeof values !== 'object' || Array.isArray(values))
+                continue;
+              const entryValues: ClientPreferenceMap = {};
+              for (const [k, v] of Object.entries(values as Record<string, unknown>)) {
+                if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+                  entryValues[k] = v;
+                }
+              }
+              (next[ws] ??= {})[pluginId] = entryValues;
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore malformed storage and fall back to defaults.
+  }
+  clientConfigByWorkspaceCache = next;
+  return clientConfigByWorkspaceCache;
+}
+
+function persistClientConfigStore(
+  next: Record<string, Record<string, ClientPreferenceMap>>,
+  notify: boolean
+): void {
+  clientConfigByWorkspaceCache = next;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      if (Object.keys(next).length === 0) {
+        localStorage.removeItem(BUILTIN_CLIENT_PLUGINS_CONFIG_STORAGE_KEY);
+      } else {
+        localStorage.setItem(BUILTIN_CLIENT_PLUGINS_CONFIG_STORAGE_KEY, JSON.stringify(next));
+      }
+    }
+  } catch {
+    // Keep in-memory state when storage is unavailable.
+  }
+  if (notify) {
+    builtinClientConfigListeners.forEach((fn) => fn());
+  }
+}
+
+export function readBuiltinClientPluginConfig(
+  workspaceId: string,
+  manifest: BuiltinManifest
+): Readonly<ClientPreferenceMap> {
+  const store = readClientConfigStore();
+  const hasWorkspaceRecord = Object.hasOwn(store[workspaceId] ?? {}, manifest.id);
+  if (!hasWorkspaceRecord && (manifest.id === 'inline-attachments' || manifest.id === 'pulse')) {
+    const migrationKey = `${workspaceId}:${manifest.id}`;
+    if (!migratedLegacyConfigKeys.has(migrationKey)) {
+      migratedLegacyConfigKeys.add(migrationKey);
+      try {
+        if (typeof localStorage !== 'undefined') {
+          const legacyKey =
+            manifest.id === 'inline-attachments'
+              ? LEGACY_INLINE_ATTACHMENTS_STORAGE_KEY
+              : LEGACY_PULSE_STORAGE_KEY;
+          const legacyRaw = localStorage.getItem(legacyKey);
+          if (legacyRaw) {
+            const parsed = JSON.parse(legacyRaw) as unknown;
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              const record = parsed as Record<string, unknown>;
+              if (
+                manifest.id === 'inline-attachments' &&
+                record.enabled === false &&
+                isBuiltinClientPluginEnabled(workspaceId, 'inline-attachments')
+              ) {
+                setBuiltinClientPluginEnabled(workspaceId, 'inline-attachments', false);
+              }
+              const migrated: ClientPreferenceMap = {};
+              for (const [key, field] of Object.entries(manifest.config ?? {})) {
+                if (!Object.hasOwn(record, key)) continue;
+                const coerced = coerceStoredClientValue(field, record[key], true);
+                if (coerced !== undefined) {
+                  migrated[key] = coerced;
+                }
+              }
+              const nextStore = {
+                ...store,
+                [workspaceId]: {
+                  ...(store[workspaceId] ?? {}),
+                  [manifest.id]: migrated,
+                },
+              };
+              persistClientConfigStore(nextStore, false);
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed legacy storage and fall back to defaults.
+      }
+    }
+  }
+
+  const rawPrefs = readClientConfigStore()[workspaceId]?.[manifest.id] ?? {};
+  const sanitized: ClientPreferenceMap = {};
+  for (const [key, field] of Object.entries(manifest.config ?? {})) {
+    if (!Object.hasOwn(rawPrefs, key)) continue;
+    const coerced = coerceStoredClientValue(field, rawPrefs[key], true);
+    if (coerced !== undefined) {
+      sanitized[key] = coerced;
+    }
+  }
+  return Object.freeze(sanitized);
+}
+
+export function writeBuiltinClientPluginConfig(
+  workspaceId: string,
+  manifest: BuiltinManifest,
+  changes: Readonly<Record<string, ClientPreferenceValue | null>>
+): Readonly<ClientPreferenceMap> {
+  const current: ClientPreferenceMap = { ...readBuiltinClientPluginConfig(workspaceId, manifest) };
+  for (const [key, rawValue] of Object.entries(changes)) {
+    const field = Object.hasOwn(manifest.config ?? {}, key) ? manifest.config?.[key] : undefined;
+    if (
+      !field ||
+      field.type === 'secret' ||
+      field.scope === 'machine' ||
+      field.scope === 'project'
+    ) {
+      throw Error('Invalid client configuration field');
+    }
+    const isOptionalEmptyClear =
+      rawValue === '' &&
+      !field.required &&
+      (field.type === 'string' || field.type === 'number');
+    if (rawValue === null || isOptionalEmptyClear) {
+      const hasDefault = 'default' in field && field.default !== undefined;
+      if (field.required && !hasDefault) {
+        throw Error(`Required configuration cannot be cleared: ${key}`);
+      }
+      delete current[key];
+      continue;
+    }
+    const validated = coerceStoredClientValue(field, rawValue, false);
+    if (validated === undefined) {
+      throw Error('Invalid client configuration field');
+    }
+    current[key] = validated;
+  }
+  const store = readClientConfigStore();
+  const nextStore = {
+    ...store,
+    [workspaceId]: {
+      ...(store[workspaceId] ?? {}),
+      [manifest.id]: { ...current },
+    },
+  };
+  persistClientConfigStore(nextStore, true);
+  return Object.freeze({ ...current });
+}
+
+export function subscribeBuiltinClientPluginConfig(listener: () => void): () => void {
+  builtinClientConfigListeners.add(listener);
+  return () => {
+    builtinClientConfigListeners.delete(listener);
+  };
+}
+
+export function resetBuiltinClientPluginConfigCache(): void {
+  clientConfigByWorkspaceCache = null;
+  migratedLegacyConfigKeys.clear();
+  builtinClientConfigListeners.forEach((fn) => fn());
+}
+
 export function builtinClientCatalog(
   workspaceId: string,
   machineId: string,
@@ -135,14 +363,19 @@ export function builtinClientCatalog(
     manifest: ClientCatalogInstallation['dev']['manifest'],
     contributions: Pick<ClientCatalogInstallation, 'definition' | 'assets'>
   ): ClientCatalogInstallation {
+    const clientPreferences = hasBuiltinClientScopedConfig(manifest)
+      ? readBuiltinClientPluginConfig(workspaceId, manifest)
+      : undefined;
+    const enabled = isBuiltinClientPluginEnabled(workspaceId, manifest.id);
     const entry: ClientCatalogInstallation = {
       ...contributions,
+      ...(clientPreferences ? { clientPreferences } : {}),
       workspaceId,
       machineId,
       sourceKey: 'workspace',
       pluginId: manifest.id,
       digest: builtinDigest(manifest.id),
-      enabled: isBuiltinClientPluginEnabled(workspaceId, manifest.id),
+      enabled,
       dev: { workspaceId, machineId, manifest, owner: false },
       readProject: () => ({}),
       registry: (...args) => registry(entry)(...args),
@@ -236,6 +469,41 @@ export function builtinClientCatalog(
           'Position attached images and files inline inside composer paragraphs and interleave them at those positions for the agent.',
         author: '@wibus',
         stage: 'experimental',
+        config: {
+          autoInsert: {
+            type: 'select',
+            scope: 'client',
+            label: 'Auto-insert at cursor',
+            default: 'all',
+            options: [
+              { value: 'all', label: 'Paste, drop, and + picker' },
+              { value: 'paste-and-drop', label: 'Paste and drop only' },
+              { value: 'non-empty-only', label: 'Only when composer already has text' },
+              { value: 'manual', label: 'Manual only (@ or drag from top)' },
+            ],
+          },
+          chipDetail: {
+            type: 'select',
+            scope: 'client',
+            label: 'Inline chip appearance',
+            default: 'smart',
+            options: [
+              { value: 'smart', label: 'Smart (size only on duplicate names)' },
+              { value: 'full', label: 'Full (always show file size)' },
+              { value: 'minimal', label: 'Minimal (thumbnail and name only)' },
+            ],
+          },
+          atMenuMode: {
+            type: 'select',
+            scope: 'client',
+            label: 'Recall from @ menu',
+            default: 'top-flat',
+            options: [
+              { value: 'top-flat', label: 'Pin draft attachments at top of @' },
+              { value: 'category-only', label: 'Show as Attachments category only' },
+            ],
+          },
+        },
       },
       { definition: inlineAttachments }
     ),
@@ -249,6 +517,43 @@ export function builtinClientCatalog(
         author: { name: 'Lody', official: true },
         stage: 'beta',
         permissions: ['sessions.write'],
+        config: {
+          showSidebarEntry: {
+            type: 'boolean',
+            scope: 'client',
+            label: 'Show Pulse in sidebar',
+            default: true,
+          },
+          showSessionHeaderAction: {
+            type: 'boolean',
+            scope: 'client',
+            label: 'Show Trace button in session header',
+            default: true,
+          },
+          defaultRange: {
+            type: 'select',
+            scope: 'client',
+            label: 'Default recap window',
+            default: '7d',
+            options: [
+              { value: '24h', label: 'Last 24 hours' },
+              { value: '7d', label: 'Last 7 days' },
+              { value: '30d', label: 'Last 30 days' },
+              { value: 'all', label: 'All time' },
+            ],
+          },
+          sampleLimit: {
+            type: 'select',
+            scope: 'client',
+            label: 'Auto-inspected conversations',
+            default: '50',
+            options: [
+              { value: '25', label: '25' },
+              { value: '50', label: '50' },
+              { value: '100', label: '100' },
+            ],
+          },
+        },
       },
       { definition: pulse }
     ),

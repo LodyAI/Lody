@@ -1,13 +1,20 @@
 import { useAtomValue } from 'jotai';
 import { internalExtensionsFeatureEnabledAtom } from '../atoms/settings';
-import { projectPluginValues, type WorkspaceFlockScanRow } from '@lody/shared';
+import { type WorkspaceFlockScanRow } from '@lody/shared';
+import { readStoredProjectPluginValues } from '@lody/shared/plugins/project-config';
 import { PluginSecretEditorProvider } from './settings-fields';
 import { clientDiagnostics } from './client-diagnostics';
 import { commands } from '../lib/commands/registry';
 import { clientPluginEvents } from './client-events';
 import type { WorkspaceRef } from '@lody/plugin-sdk';
 import { PluginCatalogSubscriber } from './catalog-subscriber';
-import { setBuiltinClientPluginEnabled } from './builtins/catalog';
+import {
+  hasBuiltinClientScopedConfig,
+  readBuiltinClientPluginConfig,
+  setBuiltinClientPluginEnabled,
+  writeBuiltinClientPluginConfig,
+} from './builtins/catalog';
+import { isBuiltinClientDigest } from './builtins/manifest-text';
 import { createContext, useContext, useLayoutEffect, useState, type ReactNode } from 'react';
 import { ClientPluginHost, type ClientInstallation } from './client-host';
 import { PluginFileIcons } from './shell-surfaces';
@@ -27,14 +34,15 @@ export interface ClientCatalogInstallation extends ClientInstallation {
     project: string
   ) => Record<string, string | number | boolean> | undefined;
   projectValues?: PluginInspection['projectValues'];
+  clientPreferences?: Readonly<Record<string, string | number | boolean>>;
   invalidations?: number;
   machinePort?: import('./query-bindings').PluginCallPort;
   configureProject?: (
     machineId: string,
     projectId: string,
-    changes: Record<string, string | number | boolean>
+    changes: Record<string, string | number | boolean | null>
   ) => Promise<void>;
-  configureClient?: (changes: Record<string, string | number | boolean>) => Promise<void>;
+  configureClient?: (changes: Record<string, string | number | boolean | null>) => Promise<void>;
   workflowPrompts?: Readonly<Record<string, string>>;
   declaredGrant?: Omit<
     import('@lody/shared/plugins/machine-rpc').DeclaredWorkflowGrant,
@@ -51,10 +59,13 @@ export interface ClientCatalogInstallation extends ClientInstallation {
   dev: InternalExtensionTarget;
   enabled: boolean;
   inspection?: Omit<PluginInspection, 'manifest' | 'clientDigest'>;
-  setSecret?: (fieldKey: string, value: string) => Promise<void>;
+  setSecret?: (
+    fieldKey: string,
+    value: string
+  ) => Promise<NonNullable<ClientCatalogInstallation['inspection']> | void>;
   control?: (
     action: InspectorAction,
-    changes?: Record<string, string | number | boolean>,
+    changes?: Record<string, string | number | boolean | null>,
     projectId?: string
   ) => Promise<NonNullable<ClientCatalogInstallation['inspection']>>;
 }
@@ -74,7 +85,7 @@ export class WorkspaceClientPlugins {
     entry: ClientCatalogInstallation,
     machine: string,
     project: string,
-    changes: Record<string, string | number | boolean>
+    changes: Record<string, string | number | boolean | null>
   ) => Promise<void>;
   snapshot = () => this.revision;
   subscribe = (listener: () => void) => {
@@ -116,10 +127,58 @@ export class WorkspaceClientPlugins {
     );
   }
   private projectRows: WorkspaceFlockScanRow[] = [];
+  private hasProjectRows = false;
+  private computeConfigurationKey(entry: ClientCatalogInstallation): string {
+    if (entry.sourceKey === 'workspace') {
+      const hasProjectFields = Object.values(entry.dev.manifest.config ?? {}).some(
+        (f) => f.scope === 'project'
+      );
+      const workspaceProjectRows = hasProjectFields
+        ? this.projectRows
+            .filter(
+              (row) =>
+                row.key[2] === entry.pluginId &&
+                typeof row.key[1] === 'string' &&
+                typeof row.key[3] === 'string'
+            )
+            .map(
+              (row) =>
+                [
+                  String(row.key[1]),
+                  String(row.key[3]),
+                  readStoredProjectPluginValues(entry.dev.manifest, row.value),
+                ] as const
+            )
+            .sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]))
+        : undefined;
+      return JSON.stringify([entry.dev.manifest, entry.clientPreferences, workspaceProjectRows]);
+    }
+    return JSON.stringify([
+      entry.dev.manifest,
+      entry.inspection?.preferences,
+      entry.projectValues,
+    ]);
+  }
   setProjectRows(rows: WorkspaceFlockScanRow[]) {
+    this.hasProjectRows = true;
     this.projectRows = rows;
-    this.publish();
-    return Promise.resolve();
+    return this.update(this.catalog);
+  }
+  applyMachineInspection(
+    sourceKey: string,
+    pluginId: string,
+    inspection: NonNullable<ClientCatalogInstallation['inspection']>
+  ) {
+    if (this.disposed) return;
+    let updated = false;
+    for (const entry of this.catalog) {
+      if (entry.sourceKey === sourceKey && entry.pluginId === pluginId) {
+        entry.inspection = inspection;
+        entry.configurationKey = this.computeConfigurationKey(entry);
+        updated = true;
+      }
+    }
+    if (updated) this.publish();
   }
   setOnlineMachines(ids: readonly string[]) {
     this.online = new Set(ids);
@@ -189,16 +248,32 @@ export class WorkspaceClientPlugins {
     if (this.disposed) return;
     const next = entries.filter((entry) => entry.workspaceId === this.workspaceId);
     for (const entry of next) {
-      entry.readProject = (machine, project) =>
-        projectPluginValues(
-          entry.dev.manifest,
-          this.projectRows.find(
-            (row) =>
-              row.key[1] === machine && row.key[2] === entry.pluginId && row.key[3] === project
-          )?.value
+      if (this.hasProjectRows || this.projectRows.length > 0) {
+        entry.projectValues = Object.fromEntries(
+          this.projectRows.flatMap((row) =>
+            row.key[1] === entry.dev.machineId &&
+            row.key[2] === entry.pluginId &&
+            typeof row.key[3] === 'string'
+              ? [[row.key[3], readStoredProjectPluginValues(entry.dev.manifest, row.value)]]
+              : []
+          )
         );
-    }
-    for (const entry of next) {
+      }
+      entry.readProject = (machine, project) => {
+        const row = this.projectRows.find(
+          (candidate) =>
+            candidate.key[1] === machine &&
+            candidate.key[2] === entry.pluginId &&
+            candidate.key[3] === project
+        );
+        if (row !== undefined) {
+          return readStoredProjectPluginValues(entry.dev.manifest, row.value);
+        }
+        if (!this.hasProjectRows && machine === entry.dev.machineId && entry.projectValues) {
+          return readStoredProjectPluginValues(entry.dev.manifest, entry.projectValues[project]);
+        }
+        return readStoredProjectPluginValues(entry.dev.manifest, undefined);
+      };
       entry.configureProject = async (machine, project, changes) => {
         if (
           this.disposed ||
@@ -209,6 +284,34 @@ export class WorkspaceClientPlugins {
           throw Error('Project configuration unavailable');
         await this.projectWriter(entry, machine, project, changes);
       };
+      if (
+        entry.sourceKey === 'workspace' &&
+        isBuiltinClientDigest(entry.digest) &&
+        hasBuiltinClientScopedConfig(entry.dev.manifest)
+      ) {
+        entry.clientPreferences ??= readBuiltinClientPluginConfig(
+          this.workspaceId,
+          entry.dev.manifest
+        );
+        entry.configureClient = async (changes) => {
+          if (
+            this.disposed ||
+            pluginSafeMode() ||
+            !this.hasActiveInstallation(entry.sourceKey, entry.pluginId, entry.digest)
+          )
+            throw Error('Extension configuration unavailable');
+          const nextPrefs = writeBuiltinClientPluginConfig(
+            this.workspaceId,
+            entry.dev.manifest,
+            changes
+          );
+          entry.clientPreferences = nextPrefs;
+          entry.configurationKey = this.computeConfigurationKey(entry);
+          this.publish();
+          await this.update(this.catalog);
+        };
+      }
+      entry.configurationKey = this.computeConfigurationKey(entry);
     }
     const previous = this.catalog;
     this.catalog = next;

@@ -5,10 +5,14 @@ import { descriptorIdSchema, pluginIdSchema, pluginManifestSchema } from './mani
 
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const configValues = z.record(z.string(), z.union([z.string(), z.number(), z.boolean()]));
+const configChanges = z.record(
+  z.string(),
+  z.union([z.string(), z.number(), z.boolean(), z.null()])
+);
 const lifecycleControlParams = z.strictObject({
   pluginId: pluginIdSchema,
   action: z.enum(['inspect', 'configure-many', 'enable', 'disable', 'reload']),
-  changes: configValues.optional(),
+  changes: configChanges.optional(),
   projectId: z.string().min(1).max(256).optional(),
   clientDigest: digest.optional(),
 });

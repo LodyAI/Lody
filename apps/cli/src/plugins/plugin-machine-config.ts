@@ -12,6 +12,7 @@ export class MissingPluginConfiguration extends Error {}
 export interface MachineConfigVault {
   read(key: string): Promise<string | undefined>;
   write(key: string, value: string): Promise<void>;
+  remove?(key: string): Promise<boolean>;
 }
 
 export function createFileMachineConfigVault(
@@ -36,13 +37,23 @@ export function valueFor(field: Field, value: unknown): Value {
     case 'number':
       return z
         .number()
+        .refine((n) => Number.isFinite(n), 'Expected finite number')
         .min(field.min ?? -Infinity)
         .max(field.max ?? Infinity)
         .parse(value);
     case 'select':
       if (!field.options.some((o) => o.value === value)) throw new Error('Invalid selection');
+      return z.string().parse(value);
+    case 'secret': {
+      const parsed = z.string().parse(value);
+      if (parsed === '') throw new Error('Secret configuration value cannot be empty');
+      return parsed;
+    }
   }
-  return z.string().parse(value);
+  const parsed = z.string().parse(value);
+  if (field.required && parsed === '')
+    throw new Error('Required configuration value cannot be empty');
+  return parsed;
 }
 export function resolveProjectConfig(
   manifest: PluginManifest,
@@ -67,7 +78,7 @@ export function machineConfig(
   const key = (name: string) => JSON.stringify([workspaceId, machineId, manifest.id, name]);
   const privateField = (field: Field) => field.type === 'secret' || field.scope === 'machine';
   return {
-    async configured(preferences: Readonly<Record<string, unknown>>) {
+    async configured(preferences: Readonly<Record<string, unknown>> = {}) {
       const names: string[] = [];
       for (const [name, field] of Object.entries(manifest.config ?? {})) {
         if (field.scope === 'project') continue;
@@ -85,6 +96,32 @@ export function machineConfig(
       const field = Object.entries(manifest.config ?? {}).find(([k]) => k === name)?.[1];
       if (!field || !privateField(field)) throw new Error('Not a machine configuration field');
       await vault.write(key(name), JSON.stringify(valueFor(field, value)));
+    },
+    async remove(name: string, options?: { enabled?: boolean }) {
+      const field = Object.entries(manifest.config ?? {}).find(([k]) => k === name)?.[1];
+      if (!field || !privateField(field)) throw new Error('Not a machine configuration field');
+      const hasDefault = 'default' in field && field.default !== undefined;
+      if (options?.enabled && field.required && !hasDefault) {
+        throw new Error(`Cannot clear required configuration: ${name}`);
+      }
+      if (!vault.remove) {
+        throw new Error('Machine configuration vault does not support removal');
+      }
+      return vault.remove(key(name));
+    },
+    async readNonSecretMachineValues() {
+      const result: Record<string, Value> = Object.create(null);
+      for (const [name, field] of Object.entries(manifest.config ?? {})) {
+        if (field.type === 'secret' || field.scope !== 'machine') continue;
+        const stored = await vault.read(key(name));
+        if (stored === undefined) continue;
+        try {
+          result[name] = valueFor(field, JSON.parse(stored));
+        } catch {
+          // Ignore malformed or narrowed historical value during inspection readback.
+        }
+      }
+      return result;
     },
     async resolve(preferences: Readonly<Record<string, unknown>> = {}) {
       const result: Record<string, Value> = Object.create(null);

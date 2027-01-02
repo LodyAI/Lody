@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
 import { ArrowRight } from 'lucide-react';
@@ -6,6 +6,7 @@ import {
   lodyQueries,
   useLody,
   useLodyQuery,
+  usePluginConfig,
   type ScreenProps,
   type SessionSummary,
 } from '@lody/plugin-sdk/client';
@@ -30,7 +31,7 @@ import {
   resolveRangeStartMs,
   type ActiveFleetNode,
 } from './model';
-import { readPulsePreferences, subscribePulsePreferences, type PulseRange } from './preferences';
+import { resolvePulsePreferences, type PulseRange } from './preferences';
 import { TraceInspector } from './trace-inspector';
 import { usePulseTurnSampler } from './use-pulse-sampler';
 
@@ -573,11 +574,9 @@ function FleetNodeRows({
 export function PulseScreen({ workspace, activeSession, params }: ScreenProps) {
   const { i18n } = useTranslation();
   const lody = useLody();
-  const prefs = useSyncExternalStore(
-    subscribePulsePreferences,
-    readPulsePreferences,
-    readPulsePreferences
-  );
+  const { values } = usePluginConfig();
+  const prefs = resolvePulsePreferences(values);
+  const sampleLimit = Number(values.sampleLimit) || 50;
   const locale = toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language);
   const copy = useMemo(
     () => getPulseCopy(i18n.resolvedLanguage ?? i18n.language),
@@ -666,7 +665,7 @@ export function PulseScreen({ workspace, activeSession, params }: ScreenProps) {
     workspaceId: workspace.workspaceId,
     lody,
     candidateSessions: candidateRangeSessions,
-    initialLimit: prefs.sampleLimit,
+    initialLimit: sampleLimit,
     enabled: true,
   });
 

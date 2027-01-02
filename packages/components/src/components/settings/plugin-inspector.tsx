@@ -69,6 +69,7 @@ import { settingsType as type } from './type.stylex';
 import { WorkflowSharingSetting } from './workflow-sharing-setting';
 
 type Value = string | number | boolean;
+type ConfigChangeValue = Value | null;
 /** One declared field of a plugin manifest, as the setup dialog renders it. */
 type SetupField = NonNullable<PluginManifest['config']>[string];
 
@@ -728,7 +729,7 @@ export function PluginInspector({
   machineVisible?: boolean;
   perform: (
     action: InspectorAction,
-    changes?: Record<string, Value>,
+    changes?: Record<string, ConfigChangeValue>,
     projectId?: string
   ) => Promise<void>;
 }) {
@@ -798,7 +799,7 @@ function Inspection({
       (f.required && !configured.includes(k))
   );
 
-  async function run(action: InspectorAction, changes?: Record<string, Value>) {
+  async function run(action: InspectorAction, changes?: Record<string, ConfigChangeValue>) {
     setBusy(true);
     setError('');
     try {
@@ -820,7 +821,7 @@ function Inspection({
     setError('');
   };
 
-  function submitForm(changes: Record<string, Value>, draft: SetupDraft) {
+  function submitForm(changes: Record<string, ConfigChangeValue>, draft: SetupDraft) {
     if (!form) return;
     const submitted = { form, projectId };
     setForm(undefined);
@@ -1273,14 +1274,17 @@ function PluginSetupForm({
   error: string;
   /** What was typed in a submission that failed after this form had closed. */
   initialDraft?: SetupDraft;
-  onSubmit: (changes: Record<string, Value>, draft: SetupDraft) => void;
+  onSubmit: (changes: Record<string, ConfigChangeValue>, draft: SetupDraft) => void;
   onCancel: () => void;
 }) {
   const { t } = useTranslation();
   const [draft, setDraft] = useState<SetupDraft>(initialDraft ?? {});
+  const [validationError, setValidationError] = useState('');
   const locked = busy || disabled;
-  const edit = (key: string, value: string | boolean) =>
+  const edit = (key: string, value: string | boolean) => {
+    setValidationError('');
     setDraft((current) => ({ ...current, [key]: value }));
+  };
   const projectItems = [
     { value: '', label: projectFallbackLabel },
     ...(projects ?? []).map((project) => ({ value: project.id, label: project.name })),
@@ -1288,15 +1292,47 @@ function PluginSetupForm({
 
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const changes: Record<string, Value> = {};
+    const changes: Record<string, ConfigChangeValue> = {};
     for (const [key, field] of shown) {
       const edited = draft[key];
       if (configured.includes(key) && edited === undefined) continue;
+      if (edited === '') {
+        if (field.type === 'secret' && configured.includes(key) && field.required) continue;
+        if (field.required) {
+          setValidationError(
+            t('settings.plugins.blocker.missingConfiguration', { fields: field.label })
+          );
+          return;
+        }
+        changes[key] = null;
+        continue;
+      }
       const value = edited ?? preferences[key] ?? ('default' in field ? field.default : undefined);
-      if (field.type === 'boolean') changes[key] = value === true;
-      else if (value !== undefined && value !== null && value !== '')
-        changes[key] = field.type === 'number' ? Number(value) : String(value);
+      if (field.type === 'boolean') {
+        changes[key] = value === true;
+      } else if (value === undefined || value === null || value === '') {
+        if (field.required) {
+          setValidationError(
+            t('settings.plugins.blocker.missingConfiguration', { fields: field.label })
+          );
+          return;
+        }
+      } else if (field.type === 'number') {
+        const num = Number(value);
+        if (
+          !Number.isFinite(num) ||
+          (field.min !== undefined && num < field.min) ||
+          (field.max !== undefined && num > field.max)
+        ) {
+          setValidationError(t('settings.plugins.recovery.configure'));
+          return;
+        }
+        changes[key] = num;
+      } else {
+        changes[key] = String(value);
+      }
     }
+    setValidationError('');
     onSubmit(changes, draft);
   };
 
@@ -1376,7 +1412,9 @@ function PluginSetupForm({
           </Field>
         );
       })}
-      {error ? <FormMessage tone="error">{error}</FormMessage> : null}
+      {validationError || error ? (
+        <FormMessage tone="error">{validationError || error}</FormMessage>
+      ) : null}
       <div {...stylex.props(styles.dialogActions)}>
         <Button variant="secondary" type="submit" disabled={busy}>
           {submitLabel}
@@ -1851,7 +1889,7 @@ type ResolvedPluginRow = {
   machineVisible: boolean;
   performMachine: (
     action: InspectorAction,
-    changes?: Record<string, Value>,
+    changes?: Record<string, ConfigChangeValue>,
     projectId?: string
   ) => Promise<void>;
 };
@@ -1897,7 +1935,7 @@ function PluginCatalogCard({
   const hasSettingsAffordance =
     hasCustomSettings ||
     Boolean(manifest.themes?.length) ||
-    Boolean(activeInspection) ||
+    (!isWorkspaceClient && Boolean(activeInspection)) ||
     Boolean(entry.workflowApproval);
 
   return (
@@ -2171,7 +2209,7 @@ function PluginDetailBody({
         <WorkflowApproval entry={entry} machineName={row.machineName} />
       ) : null}
 
-      {activeInspection ? (
+      {!isWorkspaceClient && activeInspection ? (
         <MachinePluginInspectorSection
           activeInspection={activeInspection}
           machineId={entry.dev.machineId}

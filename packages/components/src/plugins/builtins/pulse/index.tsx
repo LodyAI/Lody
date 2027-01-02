@@ -1,13 +1,15 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
 import { Activity } from 'lucide-react';
 import {
+  PluginConfigForm,
   SidebarRow,
   defineClientPlugin,
   lodyQueries,
   useLody,
   useLodyQuery,
+  type MachineSettingsProps,
   type SessionRef,
   type SidebarItemProps,
   type WorkspaceRef,
@@ -16,20 +18,11 @@ import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Drawer } from '@lody/ui/drawer';
 import { ScrollArea } from '@lody/ui/scroll-area';
-import { Select } from '@lody/ui/select';
-import { Switch } from '@lody/ui/switch';
 import { Tooltip } from '@lody/ui/tooltip';
 import { space } from '@lody/ui/tokens/scales.stylex';
-import { CompactRow, CompactSection } from '../../../components/settings/compact-layout';
 import { toIntlLocaleOrEn } from '../../../lib/intl-locale';
 import { getPulseCopy } from './copy';
-import {
-  readPulsePreferences,
-  subscribePulsePreferences,
-  writePulsePreferences,
-  type PulseRange,
-  type PulseSampleLimit,
-} from './preferences';
+import { usePulsePreferences } from './preferences';
 import { PulseScreen } from './pulse-screen';
 import { TraceInspector } from './trace-inspector';
 
@@ -60,11 +53,7 @@ const styles = stylex.create({
 
 function PulseSidebarEntry({ workspace }: SidebarItemProps) {
   const lody = useLody();
-  const prefs = useSyncExternalStore(
-    subscribePulsePreferences,
-    readPulsePreferences,
-    readPulsePreferences
-  );
+  const prefs = usePulsePreferences();
   const sessionsQuery = useLodyQuery(workspace, lodyQueries.sessions, {
     archived: false,
     limit: 120,
@@ -100,11 +89,7 @@ function PulseSidebarEntry({ workspace }: SidebarItemProps) {
 function SessionTraceHeaderAction({ session }: { session: SessionRef }) {
   const { i18n } = useTranslation();
   const lody = useLody();
-  const prefs = useSyncExternalStore(
-    subscribePulsePreferences,
-    readPulsePreferences,
-    readPulsePreferences
-  );
+  const prefs = usePulsePreferences();
   const [open, setOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const locale = toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language);
@@ -192,104 +177,8 @@ function SessionTraceHeaderAction({ session }: { session: SessionRef }) {
   );
 }
 
-function PulseSettingsPanel() {
-  const { t } = useTranslation();
-  const prefs = useSyncExternalStore(
-    subscribePulsePreferences,
-    readPulsePreferences,
-    readPulsePreferences
-  );
-
-  const rangeItems: Array<{ value: PulseRange; label: string }> = [
-    { value: '24h', label: t('extensions.pulse.range.24h', 'Last 24 hours') },
-    { value: '7d', label: t('extensions.pulse.range.7d', 'Last 7 days') },
-    { value: '30d', label: t('extensions.pulse.range.30d', 'Last 30 days') },
-    { value: 'all', label: t('extensions.pulse.range.all', 'All time') },
-  ];
-
-  const sampleItems: Array<{ value: string; label: string }> = [
-    { value: '25', label: '25' },
-    { value: '50', label: '50' },
-    { value: '100', label: '100' },
-  ];
-
-  return (
-    <CompactSection boxed title={t('settings.plugins.preferencesHeading', 'Preferences')}>
-      <CompactRow label={t('extensions.pulse.sidebarEntry', 'Show Pulse in sidebar')}>
-        <Switch
-          checked={prefs.showSidebarEntry}
-          onCheckedChange={(showSidebarEntry) => {
-            writePulsePreferences({ showSidebarEntry });
-          }}
-          aria-label={t('extensions.pulse.sidebarEntry', 'Show Pulse in sidebar')}
-        />
-      </CompactRow>
-
-      <CompactRow
-        label={t('extensions.pulse.sessionHeaderAction', 'Show Trace button in session header')}
-      >
-        <Switch
-          checked={prefs.showSessionHeaderAction}
-          onCheckedChange={(showSessionHeaderAction) => {
-            writePulsePreferences({ showSessionHeaderAction });
-          }}
-          aria-label={t(
-            'extensions.pulse.sessionHeaderAction',
-            'Show Trace button in session header'
-          )}
-        />
-      </CompactRow>
-
-      <CompactRow label={t('extensions.pulse.defaultRange', 'Default recap window')}>
-        <Select.Root
-          items={rangeItems}
-          value={prefs.defaultRange}
-          onValueChange={(next) => {
-            if (next === '24h' || next === '7d' || next === '30d' || next === 'all') {
-              writePulsePreferences({ defaultRange: next });
-            }
-          }}
-        >
-          <Select.Trigger aria-label={t('extensions.pulse.defaultRange', 'Default recap window')}>
-            <Select.Value />
-          </Select.Trigger>
-          <Select.Content>
-            {rangeItems.map((item) => (
-              <Select.Item key={item.value} value={item.value}>
-                {item.label}
-              </Select.Item>
-            ))}
-          </Select.Content>
-        </Select.Root>
-      </CompactRow>
-
-      <CompactRow label={t('extensions.pulse.sampleLimit', 'Auto-inspected conversations')}>
-        <Select.Root
-          items={sampleItems}
-          value={String(prefs.sampleLimit)}
-          onValueChange={(next) => {
-            const num = Number(next);
-            if (num === 25 || num === 50 || num === 100) {
-              writePulsePreferences({ sampleLimit: num as PulseSampleLimit });
-            }
-          }}
-        >
-          <Select.Trigger
-            aria-label={t('extensions.pulse.sampleLimit', 'Auto-inspected conversations')}
-          >
-            <Select.Value />
-          </Select.Trigger>
-          <Select.Content>
-            {sampleItems.map((item) => (
-              <Select.Item key={item.value} value={item.value}>
-                {item.label}
-              </Select.Item>
-            ))}
-          </Select.Content>
-        </Select.Root>
-      </CompactRow>
-    </CompactSection>
-  );
+function PulseSettingsPanel({ workspace }: Omit<MachineSettingsProps, 'machine'>) {
+  return <PluginConfigForm scope="workspace" target={workspace} />;
 }
 
 export default defineClientPlugin((lody) => {

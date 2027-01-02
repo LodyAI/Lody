@@ -610,3 +610,322 @@ it('redacts secret values, summarizes changes keys, rejects oversized or bidi pr
   );
   expect(prompts).toHaveLength(0);
 });
+
+it('returns non-secret machine preferences in owner inspection while keeping secrets out of preferences and supporting optional clearing', async () => {
+  const { onTestFinished } = await import('vitest');
+  const { defineMachinePlugin } = await import('@lody/plugin-sdk/machine');
+  const { internalExtensions } = await import('./internal');
+
+  let activeResolvedConfig: Readonly<Record<string, unknown>> | null = null;
+  const previous = internalExtensions.get('machine-cfg-extension');
+  onTestFinished(() => {
+    if (previous) internalExtensions.set('machine-cfg-extension', previous);
+    else internalExtensions.delete('machine-cfg-extension');
+  });
+
+  internalExtensions.set('machine-cfg-extension', {
+    manifest: {
+      id: 'machine-cfg-extension',
+      title: 'Machine Config Extension',
+      version: '1.0.0',
+      machine: 'internal',
+      config: {
+        apiKey: {
+          type: 'secret',
+          label: 'API Key',
+          required: true,
+        },
+        registrationToken: {
+          type: 'secret',
+          label: 'Optional Pairing Token',
+        },
+        templateId: {
+          type: 'string',
+          scope: 'machine',
+          label: 'Template',
+          default: 'agent-browser',
+        },
+        autoSuspendSeconds: {
+          type: 'number',
+          scope: 'machine',
+          label: 'Suspend when idle',
+          default: 1800,
+          min: 300,
+          max: 1800,
+        },
+        bootstrapCommand: {
+          type: 'string',
+          scope: 'machine',
+          label: 'Bootstrap command',
+        },
+      },
+    },
+    roles: {},
+    skills: {},
+    machine: defineMachinePlugin((machine) => {
+      machine.onStart(async (ctx) => {
+        activeResolvedConfig = { ...ctx.config };
+      });
+    }),
+  });
+
+  const secrets = new Map<string, string>();
+  const vault = {
+    read: async (k: string) => secrets.get(k),
+    write: async (k: string, v: string) => {
+      secrets.set(k, v);
+    },
+    remove: async (k: string) => secrets.delete(k),
+  };
+
+  const root = await mkdtemp(join(tmpdir(), 'machine-cfg-registry-'));
+  const runtime = makePluginRuntime(root, 'workspace', 'machine', () => {}, vault);
+  const runRpc = (
+    request: import('@lody/shared/plugins/machine-rpc').PluginMachineRequest,
+    machineOwner: boolean
+  ) =>
+    runtime.runPromise(
+      Effect.flatMap(Registry, (r) =>
+        r.machineRpc(request, {
+          userId: machineOwner ? 'owner-1' : 'member-2',
+          machineOwner,
+        })
+      )
+    );
+
+  try {
+    await runRpc(
+      {
+        workspaceId: 'workspace',
+        machineId: 'machine',
+        method: 'plugin/control',
+        params: {
+          action: 'set-secret',
+          pluginId: 'machine-cfg-extension',
+          fieldKey: 'apiKey',
+          value: 'ibk_top_secret',
+        },
+      },
+      true
+    );
+    await runRpc(
+      {
+        workspaceId: 'workspace',
+        machineId: 'machine',
+        method: 'plugin/control',
+        params: {
+          action: 'set-secret',
+          pluginId: 'machine-cfg-extension',
+          fieldKey: 'registrationToken',
+          value: 'pair_optional_secret',
+        },
+      },
+      true
+    );
+
+    const enabled = await runRpc(
+      {
+        workspaceId: 'workspace',
+        machineId: 'machine',
+        method: 'plugin/control',
+        params: {
+          action: 'enable',
+          pluginId: 'machine-cfg-extension',
+          changes: {
+            templateId: 'custom-box',
+            autoSuspendSeconds: 600,
+            bootstrapCommand: 'echo hello',
+          },
+        },
+      },
+      true
+    );
+    expect(enabled).toMatchObject({
+      type: 'plugin/control',
+      inspection: {
+        lifecycle: 'Running',
+        preferences: {
+          templateId: 'custom-box',
+          autoSuspendSeconds: 600,
+          bootstrapCommand: 'echo hello',
+        },
+        configured: expect.arrayContaining([
+          'apiKey',
+          'registrationToken',
+          'templateId',
+          'autoSuspendSeconds',
+          'bootstrapCommand',
+        ]),
+      },
+    });
+    expect(JSON.stringify(enabled)).not.toContain('ibk_top_secret');
+    expect(JSON.stringify(enabled)).not.toContain('pair_optional_secret');
+    expect(activeResolvedConfig).toEqual({
+      apiKey: 'ibk_top_secret',
+      registrationToken: 'pair_optional_secret',
+      templateId: 'custom-box',
+      autoSuspendSeconds: 600,
+      bootstrapCommand: 'echo hello',
+    });
+
+    // Non-owner catalog reads never receive inspection or machine preferences.
+    const memberCatalog = await runRpc(
+      {
+        workspaceId: 'workspace',
+        machineId: 'machine',
+        method: 'plugin/catalog',
+        params: {},
+      },
+      false
+    );
+    if (memberCatalog.type !== 'plugin/catalog') throw new Error('Expected catalog');
+    const memberEntry = memberCatalog.installations.find(
+      (i) => i.manifest.id === 'machine-cfg-extension'
+    );
+    expect(memberEntry?.inspection).toBeUndefined();
+
+    // Clearing optional machine string via null removes it from preferences, configured, and runtime ctx.config.
+    const afterClearString = await runRpc(
+      {
+        workspaceId: 'workspace',
+        machineId: 'machine',
+        method: 'plugin/control',
+        params: {
+          action: 'configure-many',
+          pluginId: 'machine-cfg-extension',
+          changes: { bootstrapCommand: null, templateId: null },
+        },
+      },
+      true
+    );
+    if (afterClearString.type !== 'plugin/control' || !('inspection' in afterClearString)) {
+      throw new Error('Expected control inspection');
+    }
+    expect(afterClearString.inspection.preferences).toEqual({
+      autoSuspendSeconds: 600,
+    });
+    expect(afterClearString.inspection.configured).not.toContain('bootstrapCommand');
+    expect(afterClearString.inspection.configured).toContain('templateId');
+    expect(activeResolvedConfig).toEqual({
+      apiKey: 'ibk_top_secret',
+      registrationToken: 'pair_optional_secret',
+      templateId: 'agent-browser',
+      autoSuspendSeconds: 600,
+    });
+
+    // Clearing optional secret via empty string removes it from configured, while required secret rejects empty string.
+    const afterClearOptionalSecret = await runRpc(
+      {
+        workspaceId: 'workspace',
+        machineId: 'machine',
+        method: 'plugin/control',
+        params: {
+          action: 'set-secret',
+          pluginId: 'machine-cfg-extension',
+          fieldKey: 'registrationToken',
+          value: '',
+        },
+      },
+      true
+    );
+    if (
+      afterClearOptionalSecret.type !== 'plugin/control' ||
+      !('inspection' in afterClearOptionalSecret)
+    ) {
+      throw new Error('Expected control inspection');
+    }
+    expect(afterClearOptionalSecret.inspection.configured).not.toContain('registrationToken');
+    expect(afterClearOptionalSecret.inspection.configured).toContain('apiKey');
+
+    await expect(
+      runRpc(
+        {
+          workspaceId: 'workspace',
+          machineId: 'machine',
+          method: 'plugin/control',
+          params: {
+            action: 'set-secret',
+            pluginId: 'machine-cfg-extension',
+            fieldKey: 'apiKey',
+            value: '',
+          },
+        },
+        true
+      )
+    ).rejects.toThrow();
+  } finally {
+    await runtime.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('reads unconfigured projects as empty, prunes obsolete manifest keys, and persists valid updates in projectConfigStore', async () => {
+  const { projectConfigPrefix } = await import('@lody/shared');
+  type WorkspaceId = import('@lody/shared').WorkspaceId;
+  const { projectConfigStore } = await import('./project-config-store');
+
+  const rows = new Map<string, { key: string[]; value: unknown }>();
+  let commits = 0;
+  let flushes = 0;
+  const fakeFlock = {
+    scan({ prefix }: { prefix: string[] }) {
+      return [...rows.values()].filter((row) => prefix.every((part, idx) => row.key[idx] === part));
+    },
+    set(key: string[], value: unknown) {
+      rows.set(JSON.stringify(key), { key, value });
+    },
+    commit() {
+      commits += 1;
+    },
+  };
+  const store = projectConfigStore(
+    () => ({
+      syncFlockDocOrThrow: async () => {},
+      repo: {
+        openFlockDoc: async () => ({ flock: fakeFlock }) as never,
+        flush: async () => {
+          flushes += 1;
+        },
+      },
+    }),
+    'ws-proj' as WorkspaceId,
+    'm-1'
+  );
+
+  const manifest: import('@lody/shared/plugins/manifest-schema').PluginManifest = {
+    id: 'triage-proj',
+    title: 'Triage Project',
+    version: '2.0.0',
+    machine: 'internal',
+    config: {
+      branchPrefix: { type: 'string', scope: 'project', label: 'Branch prefix' },
+      maxRetries: { type: 'number', scope: 'project', label: 'Max retries', min: 1, max: 5 },
+    },
+  };
+
+  // Unconfigured project returns {} without throwing or writing.
+  expect(await store(manifest, 'proj-unconfigured')).toEqual({});
+  expect(commits).toBe(0);
+
+  // Seed legacy Flock row containing a removed v1 key and an out-of-range narrowed number.
+  const key = [...projectConfigPrefix('m-1', 'triage-proj'), 'proj-1'];
+  fakeFlock.set(key, {
+    branchPrefix: 'feat/',
+    obsoleteV1Key: 'legacy-value',
+    maxRetries: 99,
+  });
+
+  // Read prunes obsolete/narrowed entries without throwing.
+  expect(await store(manifest, 'proj-1')).toEqual({ branchPrefix: 'feat/' });
+
+  // Write merges valid updates, prunes obsolete keys in persisted row, and supports null field clearing.
+  const updated = await store(manifest, 'proj-1', { maxRetries: 3 });
+  expect(updated).toEqual({ branchPrefix: 'feat/', maxRetries: 3 });
+  expect(rows.get(JSON.stringify(key))?.value).toEqual({ branchPrefix: 'feat/', maxRetries: 3 });
+  expect(commits).toBe(1);
+  expect(flushes).toBe(1);
+
+  const afterClear = await store(manifest, 'proj-1', { branchPrefix: null });
+  expect(afterClear).toEqual({ maxRetries: 3 });
+  expect(rows.get(JSON.stringify(key))?.value).toEqual({ maxRetries: 3 });
+});
