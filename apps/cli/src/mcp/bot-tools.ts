@@ -129,6 +129,7 @@ import { getDaemonWorkspace, type DaemonWorkspace } from '@/lib/session-command-
 import { createSessionBackend } from '@/session/session-backend';
 import { getLogger } from '@/utils/logger';
 import { formatWorkspaceBotForMcp, registerBotManageTool } from './bot-manage';
+import { registerBotOutcomeAndDiagnosticTools } from './bot-outcome-tools';
 import {
   registerBotWorkflowTools,
   type TicketDispatchChildInput,
@@ -1512,6 +1513,18 @@ export function registerBotTools(deps: BotToolsDeps): void {
         ? Array.from(new Set(output.inboxItems.map((id) => id.trim()).filter(Boolean)))
         : undefined;
       if (!inboxItemIds?.length && isOwnerCaller && turnId) {
+        const cards = await readBotInboxCardsFromRepo(
+          daemon.manager.repo,
+          workspaceId,
+          daemon.userId
+        );
+        const sessionBotId = readSessionBotId(meta);
+        const turnLinkedIds = new Set<string>();
+        for (const card of Object.values(cards)) {
+          if (card.sourceTurnId === turnId && (!sessionBotId || card.botId === sessionBotId)) {
+            turnLinkedIds.add(card.id);
+          }
+        }
         const causalUserTurnId = turnId.startsWith('assistant:')
           ? turnId.slice('assistant:'.length)
           : undefined;
@@ -1525,17 +1538,14 @@ export function registerBotTools(deps: BotToolsDeps): void {
               : undefined;
           if (causalConfig?.replyTo?.target.kind === 'inbox_card') {
             const inheritedId = causalConfig.replyTo.target.cardId;
-            const cards = await readBotInboxCardsFromRepo(
-              daemon.manager.repo,
-              workspaceId,
-              daemon.userId
-            );
-            const sessionBotId = readSessionBotId(meta);
             const card = cards[inheritedId];
             if (card && (!sessionBotId || card.botId === sessionBotId)) {
-              inboxItemIds = [inheritedId];
+              turnLinkedIds.add(inheritedId);
             }
           }
+        }
+        if (turnLinkedIds.size > 0) {
+          inboxItemIds = Array.from(turnLinkedIds);
         }
       }
       if (inboxItemIds?.length) {
@@ -3099,6 +3109,14 @@ export function registerBotTools(deps: BotToolsDeps): void {
     isToolAllowed,
     resolveBotToolContext,
     ...(deps.dispatchChildSession ? { dispatchChildSession: deps.dispatchChildSession } : {}),
+    jsonTextResult,
+    mcpErrorResult,
+  });
+
+  registerBotOutcomeAndDiagnosticTools({
+    registerSessionTool,
+    isToolAllowed,
+    resolveBotToolContext,
     jsonTextResult,
     mcpErrorResult,
   });

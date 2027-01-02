@@ -19,9 +19,11 @@ import {
   readBotChildWatchesFromBotFlock,
   readSessionBotContextKind,
   readSessionBotId,
+  type BotId,
   type MemoryBinding,
   type ScheduleCommand,
 } from '@lody/shared';
+import { checkBotBudgetForDispatch } from '@/bot/bot-budget-guard';
 import { upsertBotChildWatchInRepo, withBotStateFlockWrite } from '@/bot/bot-catalog';
 import {
   COLLAB_REQUEST_ALLOWED_MCP_TOOLS,
@@ -4573,6 +4575,19 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
         ctx.sessionId as SessionId,
         `mcp.session_create:${ctx.sessionId}:operation`
       );
+    const callerBotId = readSessionBotId(currentSession) ?? currentSession.openedByBotId?.trim();
+    if (callerBotId) {
+      const budgetCheck = await checkBotBudgetForDispatch({
+        manager,
+        workspaceId: workspace.id as WorkspaceId,
+        botId: callerBotId as BotId,
+      });
+      if (!budgetCheck.allowed) {
+        throw new Error(
+          `[BOT_BUDGET_EXHAUSTED] ${budgetCheck.reason ?? 'Approved Bot budget cap reached.'} Call lody_bot_metric(action="propose_budget") to request a top-up and wait for approval or the next cycle.`
+        );
+      }
+    }
     const invoking = await resolveInvokingTurnContext(currentSession, manager, 'dispatch');
     const machines = await listAliveDocMetas<MachineMeta>(manager, isMachineDocRoomId)
       .then((rows) => rows.map((r) => r.meta))
@@ -5874,6 +5889,19 @@ const startSessionCreateManyOperation = async (
         ctx.sessionId as SessionId,
         `mcp.session_create_many:${ctx.sessionId}`
       );
+    const batchCallerBotId = readSessionBotId(requester) ?? requester.openedByBotId?.trim();
+    if (batchCallerBotId) {
+      const budgetCheck = await checkBotBudgetForDispatch({
+        manager,
+        workspaceId: workspace.id as WorkspaceId,
+        botId: batchCallerBotId as BotId,
+      });
+      if (!budgetCheck.allowed) {
+        throw new Error(
+          `[BOT_BUDGET_EXHAUSTED] ${budgetCheck.reason ?? 'Approved Bot budget cap reached.'} Call lody_bot_metric(action="propose_budget") to request a top-up and wait for approval or the next cycle.`
+        );
+      }
+    }
     const expanded = args.items.map((item) => ({ ...(args.defaults ?? {}), ...item }));
     const invoking = await resolveInvokingTurnContext(requester, manager, 'dispatch');
     const machines = await listAliveDocMetas<MachineMeta>(manager, isMachineDocRoomId)

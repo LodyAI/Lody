@@ -7,6 +7,26 @@ import { lodySkill } from './lody';
 import { skillEntrySchema } from './catalog';
 
 const bundles = [automationSkill, connectorsSkill, genuiSkill, lodySkill];
+
+export interface BundledLodySkillDescriptor {
+  readonly name: string;
+  readonly description: string;
+  readonly uri: string;
+  readonly markdown: string;
+}
+
+/** Returns immutable bundled Lody skills for two-stage Bot skill search and invocation. */
+export function listBundledLodySkills(): BundledLodySkillDescriptor[] {
+  return bundles.map(({ skill, files }) => {
+    const entry = files.find((file) => file.uri === skill.uri);
+    return {
+      name: skill.frontmatter.name,
+      description: skill.frontmatter.description,
+      uri: skill.uri,
+      markdown: entry?.text ?? '',
+    };
+  });
+}
 const cache = { resultType: 'complete' as const, ttlMs: 300_000, cacheScope: 'public' as const };
 const cacheSchema = z.object({
   resultType: z.literal('complete'),

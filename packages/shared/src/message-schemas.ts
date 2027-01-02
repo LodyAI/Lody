@@ -40,6 +40,12 @@ import {
   BotTriggerDocSchema,
 } from './bot-triggers';
 import {
+  BOT_BLOCKER_CATEGORIES,
+  BOT_BLOCKER_IMPACTS,
+  BOT_BLOCKER_SEVERITIES,
+} from './bot-blockers';
+import { BOT_BUDGET_CYCLES, BOT_METRIC_CADENCES, BOT_METRIC_DIRECTIONS } from './bot-outcomes';
+import {
   BOT_COLLAB_ACTION_ERROR_CODES,
   BOT_COLLAB_FAILURE_CODES,
   BOT_COLLAB_REQUEST_STATUSES,
@@ -4763,6 +4769,102 @@ export const SystemNoticeSchema = z.discriminatedUnion('name', [
         rejectionReason: SharedOptionalStringSchema,
         error: SharedOptionalStringSchema,
         errorCode: z.enum(BOT_COLLAB_FAILURE_CODES).optional(),
+        createdAt: z.number(),
+      })
+      .strict()
+      .optional(),
+  }),
+  z.object({
+    type: z.literal('system_notice'),
+    name: z.literal('bot_metric_card'),
+    meta: z
+      .object({
+        metricId: SharedTrimmedNonEmptyStringSchema,
+        cardId: SharedOptionalStringSchema,
+        metricName: SharedStringSchema,
+        unit: SharedStringSchema,
+        direction: z.enum(BOT_METRIC_DIRECTIONS),
+        target: z.number(),
+        cadence: z.enum(BOT_METRIC_CADENCES),
+        info: SharedOptionalStringSchema,
+        value: z.number().optional(),
+        state: z.enum(['pending', 'tracking', 'dismissed']).optional(),
+        createdAt: z.number(),
+      })
+      .strict()
+      .optional(),
+  }),
+  z.object({
+    type: z.literal('system_notice'),
+    name: z.literal('bot_budget_proposal'),
+    meta: z
+      .object({
+        budgetId: SharedTrimmedNonEmptyStringSchema,
+        cardId: SharedOptionalStringSchema,
+        revision: z.number().int().positive(),
+        budgetUsd: z.number().positive().optional(),
+        budgetTokens: z.number().int().positive().optional(),
+        cycle: z.enum(BOT_BUDGET_CYCLES),
+        reason: SharedStringSchema,
+        state: z.enum(['pending', 'approved', 'declined', 'superseded']).optional(),
+        supersededIds: z.array(SharedTrimmedNonEmptyStringSchema).optional(),
+        createdAt: z.number(),
+      })
+      .strict()
+      .optional(),
+  }),
+  z.object({
+    type: z.literal('system_notice'),
+    name: z.literal('bot_report_blocker'),
+    meta: z
+      .object({
+        blockerId: SharedTrimmedNonEmptyStringSchema,
+        headline: SharedStringSchema,
+        category: z.enum(BOT_BLOCKER_CATEGORIES),
+        impact: z.enum(BOT_BLOCKER_IMPACTS),
+        severity: z.enum(BOT_BLOCKER_SEVERITIES),
+        details: SharedOptionalStringSchema,
+        recommendedAction: SharedOptionalStringSchema,
+        tags: z.array(SharedStringSchema),
+        notifyUser: z.boolean(),
+        vmFailure: z.boolean(),
+        createdAt: z.number(),
+      })
+      .strict()
+      .optional(),
+  }),
+  z.object({
+    type: z.literal('system_notice'),
+    name: z.literal('bot_skill_searched'),
+    meta: z
+      .object({
+        query: SharedStringSchema,
+        resultsCount: z.number().int().nonnegative(),
+        createdAt: z.number(),
+      })
+      .strict()
+      .optional(),
+  }),
+  z.object({
+    type: z.literal('system_notice'),
+    name: z.literal('bot_skills_listed'),
+    meta: z
+      .object({
+        count: z.number().int().nonnegative(),
+        source: SharedStringSchema,
+        createdAt: z.number(),
+      })
+      .strict()
+      .optional(),
+  }),
+  z.object({
+    type: z.literal('system_notice'),
+    name: z.literal('bot_skill_activated'),
+    meta: z
+      .object({
+        skillName: SharedTrimmedNonEmptyStringSchema,
+        source: SharedStringSchema,
+        skillPath: SharedOptionalStringSchema,
         createdAt: z.number(),
       })
       .strict()

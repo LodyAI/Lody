@@ -72,6 +72,7 @@ import {
   type SorbetPluginScanResult,
   type SorbetPluginsConfig,
 } from '@lody/shared/local-machine-rpc';
+import { recordBotBudgetUsageInRepo } from '@/bot/bot-budget-guard';
 import { AndroidEmulatorService } from '@/android-emulator/service';
 import {
   readLatestUserId,
@@ -82,6 +83,7 @@ import {
 import {
   readEncryptedAttachment,
   encryptedAttachmentPath,
+  type BotId,
   type EncryptedAttachment,
 } from '@lody/shared';
 import type { EncryptedAgentExecution } from './e2ee/agent-execution';
@@ -1826,6 +1828,33 @@ export class MessageHandler {
         cliType,
         update,
       });
+
+      const budgetBotId = (readSessionBotId(meta) ?? meta.openedByBotId?.trim()) as
+        | BotId
+        | undefined;
+      if (budgetBotId) {
+        const deltaUsage = turnTokenUsageFromUpdate(update);
+        if (deltaUsage) {
+          const totalTokens =
+            deltaUsage.inputTokens +
+            deltaUsage.outputTokens +
+            deltaUsage.cacheReadInputTokens +
+            deltaUsage.cacheCreationInputTokens +
+            deltaUsage.reasoningOutputTokens;
+          const deltaUsd = deltaUsage.costUSD ?? 0;
+          void recordBotBudgetUsageInRepo({
+            manager: this.workspaceDocument,
+            workspaceId: this.workspaceId,
+            botId: budgetBotId,
+            deltaUsd,
+            deltaTokens: totalTokens,
+          }).catch((error) => {
+            this.logger.debug(
+              `[${sessionId}] Failed to record Bot budget usage: ${formatErrorMessage(error)}`
+            );
+          });
+        }
+      }
     } catch (error) {
       this.logger.debug(
         `[${sessionId}] Failed to resolve usage update context: ${formatErrorMessage(error)}`

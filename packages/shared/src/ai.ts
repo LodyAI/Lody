@@ -1936,6 +1936,12 @@ export type SystemNoticeName =
   | 'bot_trigger_receipt'
   | 'bot_collab_request'
   | 'bot_chat_member_changed'
+  | 'bot_metric_card'
+  | 'bot_budget_proposal'
+  | 'bot_report_blocker'
+  | 'bot_skill_searched'
+  | 'bot_skills_listed'
+  | 'bot_skill_activated'
   | 'session_settled';
 
 /**
@@ -2253,6 +2259,60 @@ export type SystemNoticeMeta = {
   bot_trigger_receipt: BotTriggerReceiptMeta;
   bot_collab_request: BotCollabRequestNoticeMeta;
   bot_chat_member_changed: BotChatMemberChangedMeta;
+  bot_metric_card: {
+    readonly metricId: string;
+    readonly cardId?: string;
+    readonly metricName: string;
+    readonly unit: string;
+    readonly direction: import('./bot-outcomes').BotMetricDirection;
+    readonly target: number;
+    readonly cadence: import('./bot-outcomes').BotMetricCadence;
+    readonly info?: string;
+    readonly value?: number;
+    readonly state?: 'pending' | 'tracking' | 'dismissed';
+    readonly createdAt: number;
+  };
+  bot_budget_proposal: {
+    readonly budgetId: string;
+    readonly cardId?: string;
+    readonly revision: number;
+    readonly budgetUsd?: number;
+    readonly budgetTokens?: number;
+    readonly cycle: import('./bot-outcomes').BotBudgetCycle;
+    readonly reason: string;
+    readonly state?: 'pending' | 'approved' | 'declined' | 'superseded';
+    supersededIds?: string[];
+    readonly createdAt: number;
+  };
+  bot_report_blocker: {
+    readonly blockerId: string;
+    readonly headline: string;
+    readonly category: import('./bot-blockers').BotBlockerCategory;
+    readonly impact: import('./bot-blockers').BotBlockerImpact;
+    readonly severity: import('./bot-blockers').BotBlockerSeverity;
+    readonly details?: string;
+    readonly recommendedAction?: string;
+    tags: string[];
+    readonly notifyUser: boolean;
+    readonly vmFailure: boolean;
+    readonly createdAt: number;
+  };
+  bot_skill_searched: {
+    readonly query: string;
+    readonly resultsCount: number;
+    readonly createdAt: number;
+  };
+  bot_skills_listed: {
+    readonly count: number;
+    readonly source: string;
+    readonly createdAt: number;
+  };
+  bot_skill_activated: {
+    readonly skillName: string;
+    readonly source: string;
+    readonly skillPath?: string;
+    readonly createdAt: number;
+  };
   session_settled: SessionSettledMeta;
 };
 

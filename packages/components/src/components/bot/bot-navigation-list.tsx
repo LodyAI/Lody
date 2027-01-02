@@ -269,13 +269,8 @@ function BotRow({
   const needsYou = item.conversations.filter((row) => row.bucket === 'needsYou').length;
   const working = item.conversations.filter((row) => row.bucket === 'working').length;
   const orbitState =
-    needsYou > 0 || item.turnState === 'blocked'
-      ? 'blocked'
-      : (item.turnState ?? (working > 0 ? 'working' : 'sleeping'));
-  const blockedHint =
-    item.turnState === 'blocked' && item.userActionRequired?.trim()
-      ? item.userActionRequired.trim()
-      : null;
+    needsYou > 0 ? 'blocked' : item.turnState === 'working' || working > 0 ? 'working' : 'sleeping';
+  const blockedHint = null;
 
   return (
     <div data-bot-navigation-row={item.id}>

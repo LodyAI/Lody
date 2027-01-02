@@ -1,13 +1,14 @@
 import {
   DEFAULT_BOT_NAME,
   getSessionRoomId,
+  readSessionBotId,
   type BotId,
   type BotReplyRef,
   type GitHubMergeMethod,
   type SessionId,
   type SessionPullRequestView,
 } from '@lody/shared';
-import { useBotProfileForSession } from '@/hooks/use-workspace-bots-catalog';
+import { useBotProfileForSession, useWorkspaceBotById } from '@/hooks/use-workspace-bots-catalog';
 import { useBotInboxCards } from '@/hooks/use-bot-inbox-cards';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { createContext, useCallback, useContext, useMemo, type ReactNode } from 'react';
@@ -36,6 +37,7 @@ import { useBotReadBubbles } from './bot-read-bubbles';
  */
 type BotConversationValue = {
   tasks: ReadonlyMap<string, BotTaskBoardRow>;
+  botId?: BotId | null;
   botName?: string;
   botAvatarUrl?: string | null;
   openTask: (sessionId: string) => void;
@@ -101,6 +103,8 @@ export function BotConversationProvider({
     sessionMetaAtomFamily(getSessionRoomId(coordinatorSessionId as SessionId))
   );
   const botProfile = useBotProfileForSession(sessionMeta, coordinatorSessionId);
+  const workspaceBot = useWorkspaceBotById(readSessionBotId(sessionMeta) ?? coordinatorSessionId);
+  const resolvedBotId = (workspaceBot?.id ?? readSessionBotId(sessionMeta) ?? null) as BotId | null;
   const botName = botProfile?.name ?? DEFAULT_BOT_NAME;
   const botAvatarUrl = botProfile?.avatarUrl ?? null;
   const tasks = useBotTasksData(coordinatorSessionId);
@@ -139,6 +143,7 @@ export function BotConversationProvider({
   const value = useMemo<BotConversationValue>(
     () => ({
       tasks,
+      botId: resolvedBotId,
       botName,
       botAvatarUrl,
       openTask: onOpenTask,
@@ -162,6 +167,7 @@ export function BotConversationProvider({
       acceptTasks,
       activeThreadRootId,
       botAvatarUrl,
+      resolvedBotId,
       botName,
       dismissCard,
       executeBubbleAction,

@@ -1,4 +1,5 @@
 import {
+  BOT_BLOCKER_RETENTION_LIMIT,
   BOT_CHILD_WATCH_RETENTION_LIMIT,
   BOT_COLLAB_REQUEST_RETENTION_LIMIT,
   BOT_GENERAL_WORK_ITEMS_RETENTION_LIMIT,
@@ -9,10 +10,12 @@ import {
   canAccessBotSessionForUser,
   canManageWorkspaceBot,
   deleteBotAutoMergeFenceFromBotFlock,
+  deleteBotBlockerFromBotFlock,
   deleteBotBoardFromBotFlock,
   deleteBotChatFromFlock,
   deleteBotChildWatchFromBotFlock,
   deleteBotInboxCardFromFlock,
+  deleteBotMetricFromBotFlock,
   deleteBotPromiseFromBotFlock,
   deleteBotRequestFromFlock,
   deleteBotTicketFromBotFlock,
@@ -33,11 +36,14 @@ import {
   normalizeBotWorkItemsMap,
   readAllBotRequestsFromFlock,
   readBotAutoMergeFencesFromBotFlock,
+  readBotBlockersFromBotFlock,
   readBotBoardsFromBotFlock,
+  readBotBudgetsFromBotFlock,
   readBotChatsFromFlock,
   readBotChildWatchesFromBotFlock,
   readBotCollabHistoryFromBotFlock,
   readBotInboxCardsFromFlock,
+  readBotMetricsFromBotFlock,
   readBotPromisesFromBotFlock,
   readBotRequestFromFlock,
   readBotRequestsForBotFromFlock,
@@ -58,6 +64,7 @@ import {
   resolveBotChildSessionScope,
   resolveBotWorkItemsFlockBotId,
   saveBotCollabHistoryToBotFlock,
+  selectPrunableBotBlockerIds,
   selectPrunableBotChildWatchIds,
   selectPrunableBotInboxCardIds,
   selectPrunableBotPromiseIds,
@@ -68,9 +75,12 @@ import {
   toBotProfile,
   verifyWorkspaceBot,
   writeBotAutoMergeFenceToBotFlock,
+  writeBotBlockerToBotFlock,
   writeBotBoardToBotFlock,
+  writeBotBudgetToBotFlock,
   writeBotChildWatchToBotFlock,
   writeBotInboxCardToFlock,
+  writeBotMetricToBotFlock,
   writeBotPromiseToBotFlock,
   writeBotRequestToFlock,
   writeBotTicketToBotFlock,
@@ -78,7 +88,9 @@ import {
   writeBotWorkItemToBotFlock,
   writeWorkspaceBotToFlock,
   type BotAutoMergeFenceDoc,
+  type BotBlockerDoc,
   type BotBoardDoc,
+  type BotBudgetDoc,
   type BotChildSessionScope,
   type BotChildWatchDoc,
   type BotCollabRequestDoc,
@@ -87,13 +99,17 @@ import {
   type BotId,
   type BotInboxCardDoc,
   type BotInboxCardKey,
+  type BotMetricDoc,
   type BotProfile,
   type BotPromiseDoc,
   type BotRequestsFlockKey,
   type BotStateAutoMergeFenceKey,
+  type BotStateBlockerKey,
   type BotStateBoardKey,
+  type BotStateBudgetKey,
   type BotStateChildWatchKey,
   type BotStateCollabKey,
+  type BotStateMetricKey,
   type BotStatePromiseKey,
   type BotStateTicketKey,
   type BotStateWatchedPrKey,
@@ -149,6 +165,9 @@ type BotWritableFlockDoc = BotFlockWritable<BotStateWorkItemKey> &
   BotFlockWritable<BotStateTicketKey> &
   BotFlockWritable<BotStateWatchedPrKey> &
   BotFlockWritable<BotStateAutoMergeFenceKey> &
+  BotFlockWritable<BotStateMetricKey> &
+  BotFlockWritable<BotStateBudgetKey> &
+  BotFlockWritable<BotStateBlockerKey> &
   BotFlockWritable<import('@lody/shared').BotStateTurnDigestKey> &
   BotFlockWritable<import('@lody/shared').BotChatsFlockKey> &
   BotFlockWritable<BotRequestsFlockKey> &
@@ -1387,6 +1406,91 @@ export const deleteBotAutoMergeFenceInRepo = (
     (flock) => deleteBotAutoMergeFenceFromBotFlock(flock, fenceId),
     { fallback: false, catchErrors: true }
   );
+
+export const readBotMetricsFromRepo = (
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  botId: BotId
+): Promise<Record<string, BotMetricDoc>> =>
+  withFlockDocRead(repo, getBotStateFlockDocId(workspaceId, botId), readBotMetricsFromBotFlock, {});
+
+export const upsertBotMetricInRepo = <T extends BotMetricDoc | null>(
+  repo: WorkspaceFlockWritableRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  botId: BotId,
+  metricId: string,
+  updater: (existing: BotMetricDoc | undefined) => T
+): Promise<T> =>
+  withFlockDocWrite(repo, getBotStateFlockDocId(workspaceId, botId), (flock) => {
+    const next = updater(readBotMetricsFromBotFlock(flock)[metricId]);
+    if (!next) return null as T;
+    writeBotMetricToBotFlock(flock, next);
+    return next;
+  });
+
+export const deleteBotMetricInRepo = (
+  repo: WorkspaceFlockWritableRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  botId: BotId,
+  metricId: string
+): Promise<boolean> =>
+  withFlockDocWrite(
+    repo,
+    getBotStateFlockDocId(workspaceId, botId),
+    (flock) => deleteBotMetricFromBotFlock(flock, metricId),
+    { fallback: false, catchErrors: true }
+  );
+
+export const readBotBudgetsFromRepo = (
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  botId: BotId
+): Promise<Record<string, BotBudgetDoc>> =>
+  withFlockDocRead(repo, getBotStateFlockDocId(workspaceId, botId), readBotBudgetsFromBotFlock, {});
+
+export const mutateBotBudgetsInRepo = <T>(
+  repo: WorkspaceFlockWritableRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  botId: BotId,
+  mutator: (
+    existing: Readonly<Record<string, BotBudgetDoc>>,
+    write: (doc: BotBudgetDoc) => void
+  ) => T
+): Promise<T> =>
+  withFlockDocWrite(repo, getBotStateFlockDocId(workspaceId, botId), (flock) => {
+    const existing = readBotBudgetsFromBotFlock(flock);
+    return mutator(existing, (doc) => {
+      writeBotBudgetToBotFlock(flock, doc);
+    });
+  });
+
+export const readBotBlockersFromRepo = (
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  botId: BotId
+): Promise<Record<string, BotBlockerDoc>> =>
+  withFlockDocRead(
+    repo,
+    getBotStateFlockDocId(workspaceId, botId),
+    readBotBlockersFromBotFlock,
+    {}
+  );
+
+export const appendBotBlockerInRepo = (
+  repo: WorkspaceFlockWritableRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  botId: BotId,
+  blocker: BotBlockerDoc
+): Promise<BotBlockerDoc> =>
+  withFlockDocWrite(repo, getBotStateFlockDocId(workspaceId, botId), (flock) => {
+    writeBotBlockerToBotFlock(flock, blocker);
+    const all = readBotBlockersFromBotFlock(flock);
+    const prunable = selectPrunableBotBlockerIds(all, BOT_BLOCKER_RETENTION_LIMIT);
+    for (const id of prunable) {
+      deleteBotBlockerFromBotFlock(flock, id);
+    }
+    return blocker;
+  });
 
 export async function readBotInboxCardsFromRepo(
   repo: WorkspaceFlockRepoLike | null | undefined,

@@ -20,6 +20,8 @@ import {
   normalizeBotInboxCardDoc,
   parseAutoMergeFenceSubjectRef,
   parseGitHubPrCoordinate,
+  parseMetricBudgetSubjectRef,
+  parseMetricProposalSubjectRef,
   parseSecretSubjectRef,
   readBotInboxCardsFromFlock,
   readSessionBotContextKind,
@@ -50,11 +52,13 @@ import { getAliveDocMeta } from '@/lib/loro/repo-existence';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
 import {
+  mutateBotBudgetsInRepo,
   patchSessionBotMarkerFresh,
   readBotInboxCardsFromRepo,
   readVerifiedWorkspaceBotByIdStrict,
   upsertBotAutoMergeFenceInRepo,
   upsertBotInboxCardInRepo,
+  upsertBotMetricInRepo,
   upsertBotWatchedPrInRepo,
   withBotInboxFlockWrite,
 } from './bot-catalog';
@@ -623,7 +627,9 @@ export class BotInboxService {
       card.kind === 'secret' ||
       card.kind === 'pr_gate' ||
       card.kind === 'question' ||
-      parseAutoMergeFenceSubjectRef(card.subjectRef) !== null
+      parseAutoMergeFenceSubjectRef(card.subjectRef) !== null ||
+      parseMetricProposalSubjectRef(card.subjectRef) !== null ||
+      parseMetricBudgetSubjectRef(card.subjectRef) !== null
     ) {
       return;
     }
@@ -1065,6 +1071,127 @@ export class BotInboxService {
     });
   }
 
+  private async maybeSettleMetricProposal(
+    card: BotInboxCardDoc,
+    answer: 'track' | 'dismiss'
+  ): Promise<void> {
+    const metricId = parseMetricProposalSubjectRef(card.subjectRef);
+    if (!metricId) return;
+    const now = this.now();
+    const nextStatus = answer === 'track' ? 'tracking' : 'dismissed';
+    const updated = await upsertBotMetricInRepo(
+      this.deps.manager.repo,
+      this.deps.workspaceId,
+      card.botId as BotId,
+      metricId,
+      (existing) => {
+        if (!existing) return null;
+        return {
+          ...existing,
+          status: nextStatus,
+          updatedAt: now,
+        };
+      }
+    ).catch(() => null);
+    if (!updated) return;
+    await this.wakeSessionForCard(
+      card,
+      [
+        `[Outcome metric proposal ${answer === 'track' ? 'approved for tracking' : 'dismissed'}: ${updated.name} (metricId: ${updated.id}, target: ${updated.target}${updated.unit ? ` ${updated.unit}` : ''})]`,
+      ],
+      `botInboxMetric:${updated.id}:${answer}`
+    ).catch((error) => {
+      this.deps.logger.debug(`[bot-inbox] metric wake skipped: ${formatErrorMessage(error)}`);
+    });
+  }
+
+  private async maybeSettleMetricBudget(
+    card: BotInboxCardDoc,
+    approved: boolean,
+    note?: string
+  ): Promise<void> {
+    const budgetId = parseMetricBudgetSubjectRef(card.subjectRef);
+    if (!budgetId) return;
+    const now = this.now();
+
+    let overrideUsd: number | undefined;
+    let overrideTokens: number | undefined;
+    if (approved && note) {
+      try {
+        const parsed = JSON.parse(note) as Record<string, unknown>;
+        if (
+          typeof parsed.budgetUsd === 'number' &&
+          Number.isFinite(parsed.budgetUsd) &&
+          parsed.budgetUsd > 0
+        ) {
+          overrideUsd = parsed.budgetUsd;
+        }
+        if (
+          typeof parsed.budgetTokens === 'number' &&
+          Number.isFinite(parsed.budgetTokens) &&
+          parsed.budgetTokens > 0
+        ) {
+          overrideTokens = Math.floor(parsed.budgetTokens);
+        }
+      } catch {
+        // Freeform note; keep proposed amounts as-is.
+      }
+    }
+
+    const updated = await mutateBotBudgetsInRepo(
+      this.deps.manager.repo,
+      this.deps.workspaceId,
+      card.botId as BotId,
+      (existing, write) => {
+        const target = existing[budgetId];
+        if (!target || target.status !== 'pending') return null;
+        if (approved) {
+          for (const doc of Object.values(existing)) {
+            if (doc.id !== budgetId && doc.status === 'approved') {
+              write({ ...doc, status: 'superseded', updatedAt: now });
+            }
+          }
+          const next = {
+            ...target,
+            ...(overrideUsd !== undefined ? { budgetUsd: overrideUsd } : {}),
+            ...(overrideTokens !== undefined ? { budgetTokens: overrideTokens } : {}),
+            status: 'approved' as const,
+            cycleStartedAt: now,
+            approvedAt: now,
+            spentUsd: 0,
+            spentTokens: 0,
+            updatedAt: now,
+          };
+          write(next);
+          return next;
+        }
+        const declined = {
+          ...target,
+          status: 'declined' as const,
+          updatedAt: now,
+        };
+        write(declined);
+        return declined;
+      }
+    ).catch(() => null);
+    if (!updated) return;
+
+    const caps: string[] = [];
+    if (updated.budgetUsd !== undefined) caps.push(`$${updated.budgetUsd}`);
+    if (updated.budgetTokens !== undefined) {
+      caps.push(`${updated.budgetTokens.toLocaleString()} tokens`);
+    }
+    await this.wakeSessionForCard(
+      card,
+      [
+        `[Bot budget proposal ${approved ? 'approved' : 'declined'}: ${caps.join(' / ')} (${updated.cycle}, budgetId: ${updated.id})]`,
+      ],
+      `botInboxBudget:${updated.id}:${approved ? 'approved' : 'declined'}`
+    ).catch((error) => {
+      this.deps.logger.debug(`[bot-inbox] budget wake skipped: ${formatErrorMessage(error)}`);
+    });
+  }
+
   async handleAction(
     sessionId: SessionId,
     action: BotInboxHumanActionRequest
@@ -1207,6 +1334,22 @@ export class BotInboxService {
       await this.maybeSettleAutoMergeFence(saved, true);
     } else if (action.kind === 'dismiss' && parseAutoMergeFenceSubjectRef(saved.subjectRef)) {
       await this.maybeSettleAutoMergeFence(saved, false);
+    }
+    if (parseMetricProposalSubjectRef(saved.subjectRef)) {
+      if (action.kind === 'resolve') {
+        const answer = saved.resolution?.optionId === 'dismiss' ? 'dismiss' : 'track';
+        await this.maybeSettleMetricProposal(saved, answer);
+      } else if (action.kind === 'dismiss') {
+        await this.maybeSettleMetricProposal(saved, 'dismiss');
+      }
+    }
+    if (parseMetricBudgetSubjectRef(saved.subjectRef)) {
+      if (action.kind === 'resolve') {
+        const approved = saved.resolution?.optionId !== 'decline';
+        await this.maybeSettleMetricBudget(saved, approved, saved.resolution?.note);
+      } else if (action.kind === 'dismiss') {
+        await this.maybeSettleMetricBudget(saved, false);
+      }
     }
     if (action.kind === 'resolve' && action.notifyAgent !== false) {
       try {

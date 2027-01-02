@@ -1,3 +1,4 @@
+import { normalizeBotBlockerDoc, normalizeBotBlockerId, type BotBlockerDoc } from './bot-blockers';
 import {
   normalizeBotBoardDoc,
   normalizeBotBoardEntityId,
@@ -11,6 +12,13 @@ import {
   normalizeBoundedText,
   normalizeNonNegativeTimestamp,
 } from './bot-normalize';
+import {
+  normalizeBotBudgetDoc,
+  normalizeBotMetricDoc,
+  normalizeBotOutcomeEntityId,
+  type BotBudgetDoc,
+  type BotMetricDoc,
+} from './bot-outcomes';
 import {
   normalizeBotAutoMergeFenceDoc,
   normalizeBotAutoMergeFenceId,
@@ -220,6 +228,9 @@ export type BotStateTicketKey = ['ticket', string];
 export type BotStateWatchedPrKey = ['watchedPr', string];
 export type BotStateAutoMergeFenceKey = ['autoMergeFence', string];
 export type BotStateTurnDigestKey = ['turnDigest', string];
+export type BotStateMetricKey = ['metric', string];
+export type BotStateBudgetKey = ['budget', string];
+export type BotStateBlockerKey = ['blocker', string];
 export type BotStateFlockKey =
   | BotStateWorkItemKey
   | BotStateCollabKey
@@ -229,7 +240,10 @@ export type BotStateFlockKey =
   | BotStateTicketKey
   | BotStateWatchedPrKey
   | BotStateAutoMergeFenceKey
-  | BotStateTurnDigestKey;
+  | BotStateTurnDigestKey
+  | BotStateMetricKey
+  | BotStateBudgetKey
+  | BotStateBlockerKey;
 
 export const botStateFlockKeys = {
   workItem: (workItemId: string): BotStateWorkItemKey => ['workItem', workItemId],
@@ -241,6 +255,9 @@ export const botStateFlockKeys = {
   watchedPr: (prKey: string): BotStateWatchedPrKey => ['watchedPr', prKey],
   autoMergeFence: (fenceId: string): BotStateAutoMergeFenceKey => ['autoMergeFence', fenceId],
   turnDigest: (sessionId: string): BotStateTurnDigestKey => ['turnDigest', sessionId],
+  metric: (metricId: string): BotStateMetricKey => ['metric', metricId],
+  budget: (budgetId: string): BotStateBudgetKey => ['budget', budgetId],
+  blocker: (blockerId: string): BotStateBlockerKey => ['blocker', blockerId],
 } as const;
 
 export type BotTurnDigestPointer = {
@@ -739,6 +756,143 @@ export const deleteBotWatchedPrFromBotFlock = (
   flock.commit();
   return true;
 };
+
+export const readBotMetricsFromBotFlock = (
+  flock: BotFlockReadable
+): Record<string, BotMetricDoc> => {
+  const out: Record<string, BotMetricDoc> = {};
+  for (const row of flock.scan({ prefix: ['metric'] })) {
+    if (row.key.length !== 2 || row.key[0] !== 'metric' || typeof row.key[1] !== 'string') {
+      continue;
+    }
+    const doc = normalizeBotMetricDoc(row.value, row.key[1]);
+    if (doc) out[doc.id] = doc;
+  }
+  return out;
+};
+
+export const writeBotMetricToBotFlock = (
+  flock: BotFlockWritable<BotStateMetricKey>,
+  metric: BotMetricDoc
+): boolean => {
+  const normalized = normalizeBotMetricDoc(metric, metric.id);
+  if (!normalized) return false;
+  const key = botStateFlockKeys.metric(normalized.id);
+  const existing = readExactRow(flock, key);
+  const prev = existing ? normalizeBotMetricDoc(existing.value, normalized.id) : undefined;
+  if (prev && jsonEqual(prev, normalized)) return false;
+  flock.set(key, normalized);
+  flock.commit();
+  return true;
+};
+
+export const deleteBotMetricFromBotFlock = (
+  flock: BotFlockWritable<BotStateMetricKey>,
+  metricId: string
+): boolean => {
+  const normalizedId = normalizeBotOutcomeEntityId(metricId);
+  if (!normalizedId) return false;
+  const key = botStateFlockKeys.metric(normalizedId);
+  if (!readExactRow(flock, key)) return false;
+  flock.delete(key);
+  flock.commit();
+  return true;
+};
+
+export const applyBotMetricFlockEvents = (
+  previous: Readonly<Record<string, BotMetricDoc>>,
+  events: readonly BotFlockScanRow[]
+): Readonly<Record<string, BotMetricDoc>> =>
+  applyKeyedRowEvents(previous, events, 'metric', normalizeBotOutcomeEntityId, (row) =>
+    normalizeBotMetricDoc(row.value, typeof row.key[1] === 'string' ? row.key[1] : undefined)
+  );
+
+export const readBotBudgetsFromBotFlock = (
+  flock: BotFlockReadable
+): Record<string, BotBudgetDoc> => {
+  const out: Record<string, BotBudgetDoc> = {};
+  for (const row of flock.scan({ prefix: ['budget'] })) {
+    if (row.key.length !== 2 || row.key[0] !== 'budget' || typeof row.key[1] !== 'string') {
+      continue;
+    }
+    const doc = normalizeBotBudgetDoc(row.value, row.key[1]);
+    if (doc) out[doc.id] = doc;
+  }
+  return out;
+};
+
+export const writeBotBudgetToBotFlock = (
+  flock: BotFlockWritable<BotStateBudgetKey>,
+  budget: BotBudgetDoc
+): boolean => {
+  const normalized = normalizeBotBudgetDoc(budget, budget.id);
+  if (!normalized) return false;
+  const key = botStateFlockKeys.budget(normalized.id);
+  const existing = readExactRow(flock, key);
+  const prev = existing ? normalizeBotBudgetDoc(existing.value, normalized.id) : undefined;
+  if (prev && jsonEqual(prev, normalized)) return false;
+  flock.set(key, normalized);
+  flock.commit();
+  return true;
+};
+
+export const applyBotBudgetFlockEvents = (
+  previous: Readonly<Record<string, BotBudgetDoc>>,
+  events: readonly BotFlockScanRow[]
+): Readonly<Record<string, BotBudgetDoc>> =>
+  applyKeyedRowEvents(previous, events, 'budget', normalizeBotOutcomeEntityId, (row) =>
+    normalizeBotBudgetDoc(row.value, typeof row.key[1] === 'string' ? row.key[1] : undefined)
+  );
+
+export const readBotBlockersFromBotFlock = (
+  flock: BotFlockReadable
+): Record<string, BotBlockerDoc> => {
+  const out: Record<string, BotBlockerDoc> = {};
+  for (const row of flock.scan({ prefix: ['blocker'] })) {
+    if (row.key.length !== 2 || row.key[0] !== 'blocker' || typeof row.key[1] !== 'string') {
+      continue;
+    }
+    const doc = normalizeBotBlockerDoc(row.value, row.key[1]);
+    if (doc) out[doc.id] = doc;
+  }
+  return out;
+};
+
+export const writeBotBlockerToBotFlock = (
+  flock: BotFlockWritable<BotStateBlockerKey>,
+  blocker: BotBlockerDoc
+): boolean => {
+  const normalized = normalizeBotBlockerDoc(blocker, blocker.id);
+  if (!normalized) return false;
+  const key = botStateFlockKeys.blocker(normalized.id);
+  const existing = readExactRow(flock, key);
+  const prev = existing ? normalizeBotBlockerDoc(existing.value, normalized.id) : undefined;
+  if (prev && jsonEqual(prev, normalized)) return false;
+  flock.set(key, normalized);
+  flock.commit();
+  return true;
+};
+
+export const deleteBotBlockerFromBotFlock = (
+  flock: BotFlockWritable<BotStateBlockerKey>,
+  blockerId: string
+): boolean => {
+  const normalizedId = normalizeBotBlockerId(blockerId);
+  if (!normalizedId) return false;
+  const key = botStateFlockKeys.blocker(normalizedId);
+  if (!readExactRow(flock, key)) return false;
+  flock.delete(key);
+  flock.commit();
+  return true;
+};
+
+export const applyBotBlockerFlockEvents = (
+  previous: Readonly<Record<string, BotBlockerDoc>>,
+  events: readonly BotFlockScanRow[]
+): Readonly<Record<string, BotBlockerDoc>> =>
+  applyKeyedRowEvents(previous, events, 'blocker', normalizeBotBlockerId, (row) =>
+    normalizeBotBlockerDoc(row.value, typeof row.key[1] === 'string' ? row.key[1] : undefined)
+  );
 
 export interface BotWorkflowRebindCounts {
   readonly promises: number;

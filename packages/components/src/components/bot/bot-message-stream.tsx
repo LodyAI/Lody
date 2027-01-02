@@ -8,6 +8,7 @@ import {
   parseBotTriggerWakePrompt,
   type AgentRoleProposalMeta,
   type BotCollabRequestNoticeMeta,
+  type BotInboxCardDoc,
   type BotTriggerReceiptMeta,
   type BotTriggerWakeHeader,
   type MessageContent,
@@ -120,6 +121,14 @@ import {
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeDuration, themeEasing } from '../../style/theme-scale.stylex';
 import { BotProactiveCard } from './bot-action-bar';
+import {
+  BotBudgetProposalCard,
+  BotMetricProposalCard,
+  type BotBudgetProposalNoticeMeta,
+  type BotMetricCardNoticeMeta,
+} from './bot-metric-card';
+import { BotReportBlockerCard, type BotReportBlockerNoticeMeta } from './bot-report-blocker-card';
+import { BotSkillNoticeRow, type BotSkillNoticeMeta } from './bot-skill-notice-row';
 import {
   BOT_CARD_DISMISSED_ACTION_ID,
   BOT_CUSTOM_FEEDBACK_ACTION_ID,
@@ -671,6 +680,38 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
   },
+  unlinkedInboxWrap: {
+    display: 'flex',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 8,
+    paddingBlock: 6,
+    paddingInlineStart: 38,
+    paddingInlineEnd: 12,
+  },
+  unlinkedInboxPill: {
+    appearance: 'none',
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 6,
+    maxWidth: 'min(100%, 28rem)',
+    paddingBlock: 5,
+    paddingInline: 10,
+    borderRadius: radius.medium,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    backgroundColor: {
+      default: colors.secondaryBackground,
+      ':hover': `color-mix(in oklab, ${colors.secondaryBackground}, ${colors.label} 5%)`,
+    },
+    color: colors.label,
+    fontFamily: 'inherit',
+    fontSize: textScale.captionSize,
+    lineHeight: textScale.captionLeading,
+    cursor: 'pointer',
+    textAlign: 'left',
+  },
   sideActionsSlot: {
     boxSizing: 'border-box',
     display: 'flex',
@@ -710,6 +751,15 @@ const styles = stylex.create({
     maxWidth: '88%',
     paddingBlock: 4,
     paddingInline: 2,
+  },
+  statusPillButton: {
+    appearance: 'none',
+    backgroundColor: 'transparent',
+    borderWidth: 0,
+    fontFamily: 'inherit',
+    fontSize: 'inherit',
+    cursor: 'pointer',
+    textAlign: 'left',
   },
   dots: {
     display: 'inline-flex',
@@ -885,7 +935,46 @@ function CoordinatorReadGroupRow({
   );
 }
 
-export function BotReplyBubble({
+export function collectBubbleLinkedInboxIds(
+  entry: Extract<MessageContent, { type: 'bot_message' }>,
+  messageId: string,
+  inboxCards: Readonly<Record<string, BotInboxCardDoc>>
+): string[] {
+  const ids = new Set<string>();
+  if (entry.inboxItemIds) {
+    for (const id of entry.inboxItemIds) {
+      if (id.trim()) ids.add(id.trim());
+    }
+  }
+  if (entry.inboxCardId?.trim()) {
+    ids.add(entry.inboxCardId.trim());
+  }
+  const bodyText = entry.body ?? '';
+  if (bodyText) {
+    for (const match of bodyText.matchAll(/(?:\binbox:|(?:\?|&)inbox=)([A-Za-z0-9_.:-]{2,128})/g)) {
+      const matchedId = match[1]?.trim();
+      if (matchedId) ids.add(matchedId);
+    }
+  }
+  const normalizedBodyLower = bodyText.toLowerCase();
+  for (const card of Object.values(inboxCards)) {
+    if (card.sourceTurnId && card.sourceTurnId === messageId) {
+      ids.add(card.id);
+      continue;
+    }
+    if (
+      normalizedBodyLower &&
+      card.subject?.kind === 'pr' &&
+      card.subject.url &&
+      normalizedBodyLower.includes(card.subject.url.toLowerCase())
+    ) {
+      ids.add(card.id);
+    }
+  }
+  return Array.from(ids);
+}
+
+function BotReplyBubble({
   messageId,
   entry,
   itemIndex,
@@ -958,18 +1047,10 @@ export function BotReplyBubble({
     ? `${sessionId}:thread:${coordinator.activeThreadRootId}`
     : `${sessionId}:main`;
   const bubbleKey = formatBotBubbleKey(messageId, entry.id);
-  const linkedInboxIds = useMemo(() => {
-    const ids = new Set<string>();
-    if (entry.inboxItemIds) {
-      for (const id of entry.inboxItemIds) {
-        if (id.trim()) ids.add(id.trim());
-      }
-    }
-    if (entry.inboxCardId?.trim()) {
-      ids.add(entry.inboxCardId.trim());
-    }
-    return Array.from(ids);
-  }, [entry.inboxCardId, entry.inboxItemIds]);
+  const linkedInboxIds = useMemo(
+    () => collectBubbleLinkedInboxIds(entry, messageId, inboxCards),
+    [entry, inboxCards, messageId]
+  );
   const linkedInboxCards = useMemo(
     () =>
       linkedInboxIds
@@ -1258,12 +1339,43 @@ function CoordinatorWorkingRow({
   label,
   tone = 'primary',
   conversationFontSize = DEFAULT_CONVERSATION_FONT_SIZE,
+  onClick,
 }: {
   label: string;
   tone?: AgentActivityTone;
   conversationFontSize?: ConversationFontSize;
+  onClick?: () => void;
 }) {
   const isWarning = tone === 'warning';
+  const inner = (
+    <>
+      <span {...stylex.props(styles.dots)} aria-hidden="true">
+        <span {...stylex.props(styles.dot, isWarning ? styles.dotWarning : styles.dotPrimary)} />
+        <span
+          {...stylex.props(
+            styles.dot,
+            isWarning ? styles.dotWarning : styles.dotPrimary,
+            styles.dotDelay1
+          )}
+        />
+        <span
+          {...stylex.props(
+            styles.dot,
+            isWarning ? styles.dotWarning : styles.dotPrimary,
+            styles.dotDelay2
+          )}
+        />
+      </span>
+      <span
+        {...withClassName(
+          stylex.props(styles.statusLabel, isWarning && styles.statusWarning),
+          isWarning ? undefined : 'agent-shimmer'
+        )}
+      >
+        {label}
+      </span>
+    </>
+  );
   return (
     <ConversationColumn
       className={stylex.props(styles.workingRow).className}
@@ -1273,40 +1385,27 @@ function CoordinatorWorkingRow({
         style={conversationTextFontSizeStyle(conversationFontSize)}
         {...stylex.props(styles.workingRail)}
       >
-        <div
-          role="status"
-          aria-live="polite"
-          data-coordinator-working-status=""
-          {...stylex.props(styles.statusPill)}
-        >
-          <span {...stylex.props(styles.dots)} aria-hidden="true">
-            <span
-              {...stylex.props(styles.dot, isWarning ? styles.dotWarning : styles.dotPrimary)}
-            />
-            <span
-              {...stylex.props(
-                styles.dot,
-                isWarning ? styles.dotWarning : styles.dotPrimary,
-                styles.dotDelay1
-              )}
-            />
-            <span
-              {...stylex.props(
-                styles.dot,
-                isWarning ? styles.dotWarning : styles.dotPrimary,
-                styles.dotDelay2
-              )}
-            />
-          </span>
-          <span
-            {...withClassName(
-              stylex.props(styles.statusLabel, isWarning && styles.statusWarning),
-              isWarning ? undefined : 'agent-shimmer'
-            )}
+        {onClick ? (
+          <button
+            type="button"
+            role="status"
+            aria-live="polite"
+            data-coordinator-working-status=""
+            onClick={onClick}
+            {...stylex.props(styles.statusPill, styles.statusPillButton)}
           >
-            {label}
-          </span>
-        </div>
+            {inner}
+          </button>
+        ) : (
+          <div
+            role="status"
+            aria-live="polite"
+            data-coordinator-working-status=""
+            {...stylex.props(styles.statusPill)}
+          >
+            {inner}
+          </div>
+        )}
       </div>
     </ConversationColumn>
   );
@@ -1643,6 +1742,34 @@ function renderBotSystemNotice({
     const card = <BotCollabRequestCard meta={notice.meta as BotCollabRequestNoticeMeta} />;
     return inTurn ? <div {...stylex.props(styles.avatarAlignedSlot)}>{card}</div> : card;
   }
+  if (notice.name === 'bot_metric_card' && notice.meta) {
+    const card = (
+      <BotMetricProposalCard meta={notice.meta as BotMetricCardNoticeMeta} sessionId={sessionId} />
+    );
+    return inTurn ? <div {...stylex.props(styles.avatarAlignedSlot)}>{card}</div> : card;
+  }
+  if (notice.name === 'bot_budget_proposal' && notice.meta) {
+    const card = (
+      <BotBudgetProposalCard
+        meta={notice.meta as BotBudgetProposalNoticeMeta}
+        sessionId={sessionId}
+      />
+    );
+    return inTurn ? <div {...stylex.props(styles.avatarAlignedSlot)}>{card}</div> : card;
+  }
+  if (notice.name === 'bot_report_blocker' && notice.meta) {
+    const card = <BotReportBlockerCard meta={notice.meta as BotReportBlockerNoticeMeta} />;
+    return inTurn ? <div {...stylex.props(styles.avatarAlignedSlot)}>{card}</div> : card;
+  }
+  if (
+    (notice.name === 'bot_skill_searched' ||
+      notice.name === 'bot_skills_listed' ||
+      notice.name === 'bot_skill_activated') &&
+    notice.meta
+  ) {
+    const row = <BotSkillNoticeRow kind={notice.name} meta={notice.meta as BotSkillNoticeMeta} />;
+    return inTurn ? <div {...stylex.props(styles.avatarAlignedSlot)}>{row}</div> : row;
+  }
   return inTurn ? (
     <SystemNoticeView notice={notice} entryId={turnId} sessionId={sessionId} inTurn />
   ) : (
@@ -1777,11 +1904,30 @@ const botEngineRowOf = (row: BotVirtualRow): EngineRow => {
             turnId,
             itemIndex: content.itemIndex,
             firstItemIndex: content.itemIndex,
-            estimate: content.notice.name === 'bot_collab_request' ? 116 : 36,
+            estimate:
+              content.notice.name === 'bot_collab_request' ||
+              content.notice.name === 'bot_metric_card' ||
+              content.notice.name === 'bot_budget_proposal'
+                ? 148
+                : content.notice.name === 'bot_report_blocker'
+                  ? 84
+                  : 36,
           };
       }
     }
   }
+};
+
+const UNLINKED_INBOX_ENGINE_ROW: EngineRow = {
+  key: '__bot_unlinked_inbox__',
+  turnId: null,
+  turnIndex: -1,
+  itemIndex: null,
+  itemIdentity: null,
+  firstItemIndex: null,
+  placeholder: false,
+  fixed: 'trailing',
+  estimate: 40,
 };
 
 const WORKING_ENGINE_ROW: EngineRow = {
@@ -1877,6 +2023,7 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
     const { resolvedTheme } = useTheme();
     const isMobile = useIsMobile();
     const coordinator = useBotConversation();
+    const { cards: inboxCards } = useBotInboxCards({ enabled: Boolean(coordinator?.botId) });
     const search = useSessionSearch();
     const activeSearchBlockId = search?.activeBlockId ?? null;
     const scrollerSessionId = streamKey ?? sessionId;
@@ -1986,18 +2133,52 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
     ]);
 
     const defaultWorkingLabel = t('bot.coordinator.defaultStatus', 'Looking into it…');
-    const backgroundWorkingLabel = t(
+    const fallbackBackgroundWorkingLabel = t(
       'bot.coordinator.workingInBackground',
       'Working in the background'
     );
-    const activeChildCount = useMemo(() => {
-      if (coordinator?.activeThreadRootId || !coordinator?.tasks) return 0;
-      let count = 0;
+    const activeWorkingChildren = useMemo(() => {
+      if (coordinator?.activeThreadRootId || !coordinator?.tasks) return [];
+      const active: Array<{ readonly id: string; readonly title: string }> = [];
       for (const task of coordinator.tasks.values()) {
-        if (task.isWorking && !task.isIgnored) count += 1;
+        if (!task.isWorking || task.isIgnored) continue;
+        const targetSessionId = task.session?.id ?? task.contextSessionId ?? null;
+        if (!targetSessionId) continue;
+        const title = (task.workItemTitle ?? task.session?.title ?? '').trim();
+        active.push({ id: targetSessionId, title });
       }
-      return count;
+      return active;
     }, [coordinator?.activeThreadRootId, coordinator?.tasks]);
+    const unlinkedActiveInboxCards = useMemo(() => {
+      const botId = coordinator?.botId;
+      if (!botId || coordinator?.activeThreadRootId) return [];
+      const alreadyLinked = new Set<string>();
+      for (const item of items) {
+        if (item.type !== 'message' || item.message.role !== 'assistant') continue;
+        for (const entry of item.message.items) {
+          if (entry.type !== 'bot_message') continue;
+          for (const id of collectBubbleLinkedInboxIds(entry, item.message.id, inboxCards)) {
+            alreadyLinked.add(id);
+          }
+        }
+      }
+      return Object.values(inboxCards)
+        .filter(
+          (card) => card.botId === botId && card.status === 'active' && !alreadyLinked.has(card.id)
+        )
+        .sort((a, b) => (a.engagedAt ?? a.createdAt) - (b.engagedAt ?? b.createdAt));
+    }, [coordinator?.activeThreadRootId, coordinator?.botId, inboxCards, items]);
+    const activeChildCount = activeWorkingChildren.length;
+    const backgroundWorkingLabel = useMemo(() => {
+      const firstTitle = activeWorkingChildren[0]?.title;
+      if (!firstTitle) return fallbackBackgroundWorkingLabel;
+      if (activeWorkingChildren.length === 1) return firstTitle;
+      return `${firstTitle} · +${activeWorkingChildren.length - 1}`;
+    }, [activeWorkingChildren, fallbackBackgroundWorkingLabel]);
+    const onClickBackgroundWorkingChild =
+      activeWorkingChildren.length > 0 && coordinator?.openTask
+        ? () => coordinator.openTask(activeWorkingChildren[0]!.id)
+        : undefined;
     const activeCoordinatorStatus = useMemo(
       () =>
         resolveActiveBotStatus({
@@ -2250,11 +2431,45 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
               data-window-session-stream-ready={initialWindowReady ? sessionId : undefined}
             >
               {emptyState ?? null}
+              {unlinkedActiveInboxCards.length > 0 ? (
+                <ConversationColumn>
+                  <div
+                    data-testid="transcript-inbox-decision"
+                    {...stylex.props(styles.unlinkedInboxWrap)}
+                  >
+                    <span {...stylex.props(styles.inboxDecisionStatus)}>
+                      <span
+                        aria-hidden="true"
+                        data-testid="transcript-needs-you-dot"
+                        data-handled="false"
+                        {...stylex.props(styles.inboxDecisionDot, styles.inboxDecisionDotActive)}
+                      />
+                      <span>{t('inbox.bot.needsYou', 'Needs you')}</span>
+                    </span>
+                    {unlinkedActiveInboxCards.map((card) => (
+                      <button
+                        key={card.id}
+                        type="button"
+                        onClick={() => coordinator?.openInboxCard?.(card.id)}
+                        {...stylex.props(styles.unlinkedInboxPill)}
+                      >
+                        <Inbox size={12} aria-hidden="true" />
+                        <span {...stylex.props(styles.inboxDecisionChipText)}>{card.title}</span>
+                      </button>
+                    ))}
+                  </div>
+                </ConversationColumn>
+              ) : null}
               {activeCoordinatorStatus ? (
                 <CoordinatorWorkingRow
                   label={activeCoordinatorStatus.label}
                   tone={activeCoordinatorStatus.tone}
                   conversationFontSize={conversationFontSize}
+                  onClick={
+                    activeCoordinatorStatus.label === backgroundWorkingLabel
+                      ? onClickBackgroundWorkingChild
+                      : undefined
+                  }
                 />
               ) : null}
               {effectiveTrailingContent ? (
@@ -2267,6 +2482,10 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
     }
 
     const engineRowMeta: EngineRow[] = virtualRows.map(botEngineRowOf);
+    const unlinkedInboxRowIndex = unlinkedActiveInboxCards.length > 0 ? engineRowMeta.length : -1;
+    if (unlinkedActiveInboxCards.length > 0) {
+      engineRowMeta.push(UNLINKED_INBOX_ENGINE_ROW);
+    }
     const workingRowIndex = activeCoordinatorStatus ? engineRowMeta.length : -1;
     if (activeCoordinatorStatus) {
       engineRowMeta.push(WORKING_ENGINE_ROW);
@@ -2413,6 +2632,38 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
         );
       }
 
+      if (rowIndex === unlinkedInboxRowIndex && unlinkedActiveInboxCards.length > 0) {
+        return (
+          <ConversationColumn key={UNLINKED_INBOX_ENGINE_ROW.key}>
+            <div
+              data-testid="transcript-inbox-decision"
+              {...stylex.props(styles.unlinkedInboxWrap)}
+            >
+              <span {...stylex.props(styles.inboxDecisionStatus)}>
+                <span
+                  aria-hidden="true"
+                  data-testid="transcript-needs-you-dot"
+                  data-handled="false"
+                  {...stylex.props(styles.inboxDecisionDot, styles.inboxDecisionDotActive)}
+                />
+                <span>{t('inbox.bot.needsYou', 'Needs you')}</span>
+              </span>
+              {unlinkedActiveInboxCards.map((card) => (
+                <button
+                  key={card.id}
+                  type="button"
+                  onClick={() => coordinator?.openInboxCard?.(card.id)}
+                  {...stylex.props(styles.unlinkedInboxPill)}
+                >
+                  <Inbox size={12} aria-hidden="true" />
+                  <span {...stylex.props(styles.inboxDecisionChipText)}>{card.title}</span>
+                </button>
+              ))}
+            </div>
+          </ConversationColumn>
+        );
+      }
+
       if (rowIndex === workingRowIndex && activeCoordinatorStatus) {
         return (
           <CoordinatorWorkingRow
@@ -2420,6 +2671,11 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
             label={activeCoordinatorStatus.label}
             tone={activeCoordinatorStatus.tone}
             conversationFontSize={conversationFontSize}
+            onClick={
+              activeCoordinatorStatus.label === backgroundWorkingLabel
+                ? onClickBackgroundWorkingChild
+                : undefined
+            }
           />
         );
       }
