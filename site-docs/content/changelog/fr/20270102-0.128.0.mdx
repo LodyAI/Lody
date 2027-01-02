@@ -1,0 +1,29 @@
+---
+title: '20270102-0.128.0'
+version: 0.128.0
+date: 2027-01-02
+description: Ajoute des outils unifiés de dessin et d'épingles d'annotation sur les aperçus web, PDF, images et vidéos en pause, le sélecteur de dossiers natif avec un gestionnaire de fichiers distant repensé, l'aperçu Markdown des citations, l'aperçu rendu par défaut pour les onglets HTML sur ordinateur, de nouveaux composants GenUI (médias, carrousel, planning) et une invite pour déplacer l'app vers Applications sur macOS ; renforce la fiabilité des envois, de Steer, des questions interactives et de la synchronisation mobile.
+---
+
+Version 0.128.0
+
+### ✨ Nouveautés
+
+- **Dessin visuel et épingles d'annotation unifiés dans les aperçus** : Les aperçus web, PDF, images (intégrées et plein écran) et images vidéo en pause partagent désormais une barre d'annotation unifiée avec épingles de commentaire numérotées, crayon, surligneur, flèche, ligne, rectangle, ellipse, texte manuscrit, masquage de confidentialité et gomme partielle, tout en conservant les ancrages et brouillons lors du zoom, du défilement ou du changement d'aperçu.
+- **Sélecteur natif de dossiers et gestionnaire de fichiers distant repensé** : L'ajout d'un dossier de projet local ouvre désormais le sélecteur natif du système d'exploitation, tandis que la navigation sur les machines distantes s'appuie sur un explorateur repensé avec favoris, historique, barre d'adresse à complétion automatique et navigation clavier.
+- **Aperçu Markdown des citations et aperçu HTML rendu par défaut** : Les blocs cités dans le chat affichent directement le rendu Markdown tout en restant clairement séparés du texte suivant ; sur ordinateur, les onglets de fichiers HTML s'ouvrent désormais en aperçu rendu par défaut avec bascule en un clic vers le code source.
+- **Extension des composants GenUI** : Les composants interactifs dans le chat s'enrichissent de vues multimédias, carrousels, plannings, citations de sources et puces de référence d'objets de l'espace de travail.
+- **Invite de déplacement vers Applications sur macOS** : Lors d'un lancement depuis Téléchargements ou une image disque, Lody Desktop sur macOS propose désormais de se déplacer dans le dossier Applications.
+
+### 🛠️ Améliorations
+
+- **Finitions d'interface et des Paramètres** : Le basculement de la barre latérale sur ordinateur utilise désormais uniquement des transformations CSS pour une animation plus fluide ; les commandes du lecteur vidéo restent épinglées en bas sans défilement ; les Paramètres ajoutent un groupe « Personnel » et un chevron de navigation sur la ligne du compte ; l'ajout d'un fournisseur présélectionne le premier agent non encore ajouté.
+- **Mise à niveau des runtimes d'agents gérés** : Mise à jour du runtime géré Antigravity en `1.6.7` et du runtime Grok en `1.0.122`.
+- **Peaufinage du premier démarrage mobile (iOS & Android)** : Amélioration de la connexion par e-mail et des visuels d'accueil, et correction du retour à l'accueil après déconnexion, de l'état vide des discussions après avoir ignoré l'accueil et d'une pastille de machine superflue sur la première session.
+
+### 🐛 Corrections
+
+- **Fiabilité des envois, de Steer et de la file d'attente (toutes plateformes)** : Renforcement de la récupération des saisies, de la suppression des relectures en double et du règlement final lors des envois, de Steer et des redémarrages, en gardant visibles dans l'historique bureau les saisies CLI en file d'attente ; correction des conversations ouvertes cessant de se mettre à jour après une erreur de lecture et de l'éditeur de planification qui ne chargeait pas les configurations d'agents de la machine à l'ouverture initiale.
+- **Protection des brouillons et délais pour AskUserQuestion** : La saisie dans une carte de question met en pause le compte à rebours automatique, restaure les brouillons non sensibles dans l'éditeur en cas de fermeture inattendue et conserve les questions asynchrones jusqu'à la fermeture de la session.
+- **Stabilité de la CLI et des sessions** : Correction de l'utilisation de la fenêtre de contexte DSH qui ne se mettait plus à jour après la restauration d'une session, limitation des lectures de sessions occupées et signalement explicite des échecs de sonde du démon.
+- **Corrections de synchronisation mobile et navigation GenUI (iOS & Android)** : Alignement de la validation d'espace de travail et des retours d'erreur pour la navigation GenUI `openSession` sur mobile, et correction de la visibilité des messages ainsi que de la récupération des envois et de Steer lors de reconnexions hors ligne, de relectures et de réponses très volumineuses sur iOS et Android.
