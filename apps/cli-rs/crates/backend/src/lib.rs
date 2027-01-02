@@ -72,12 +72,12 @@ pub use e2ee_machine_backend::{
     MachineSharingCommitRequest, MachineSharingReadResult, MachineSharingVersionHint,
 };
 pub use e2ee_machine_controller::{
-    ControllerCustodyMode, E2eeKeyringBridgePort, E2eeMachineControllerConfig,
-    E2eeMachineLifecycleController, E2eePendingWipeRecord, E2eePluginCustodyHook,
-    E2eeRemovedTombstone, E2eeWipeFencePort, LocalFsE2eeWipeFence, NoopE2eeKeyringBridge,
-    PairingConfirmation, PairingEvent, VerifiedWorkspaceLedgerSnapshot, is_loopback_http_url_str,
-    validate_discovered_pairing_profile_transport, validate_offer_endpoints_against_profile,
-    validate_pairing_origin_transport,
+    BadPendingWipeMarker, ControllerCustodyMode, E2eeKeyringBridgePort,
+    E2eeMachineControllerConfig, E2eeMachineLifecycleController, E2eePendingWipeRecord,
+    E2eePluginCustodyHook, E2eeRemovedTombstone, E2eeWipeFencePort, LocalFsE2eeWipeFence,
+    NoopE2eeKeyringBridge, PairingConfirmation, PairingEvent, VerifiedWorkspaceLedgerSnapshot,
+    is_loopback_http_url_str, validate_discovered_pairing_profile_transport,
+    validate_offer_endpoints_against_profile, validate_pairing_origin_transport,
 };
 pub use e2ee_mount_fsm::{
     E2eeMountEffect, E2eeMountEvent, E2eeWorkspaceMountState, transition as transition_e2ee_mount,

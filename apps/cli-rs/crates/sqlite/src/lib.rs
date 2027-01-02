@@ -23,7 +23,9 @@ pub use e2ee_realtime_journal::{
     RealtimeJournalClaimRequest, RealtimeJournalEntry, RealtimeJournalEntryState,
     RealtimeJournalKey, SqliteRealtimeJournalStore,
 };
-pub use e2ee_wipe_fence::{E2eeWipeFenceStore, PendingWipeRecord, RemovedTombstone};
+pub use e2ee_wipe_fence::{
+    BadPendingWipeMarker, E2eeWipeFenceStore, PendingWipeRecord, RemovedTombstone,
+};
 pub use identity::{
     HardwareProbeFn, HardwareProbeResult, LocalMachineIdentityStore, MachineIdentityConfig,
     compute_host_fingerprint_hash, generate_random_uuid_v4, normalize_hardware_id,

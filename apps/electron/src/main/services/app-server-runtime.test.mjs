@@ -5149,7 +5149,7 @@ void test('PR1: spawned server crash respawns, reconfigures bridge with fresh ui
   assert.equal(harness.getSpawnCount(), 3)
   assert.equal(recoveryEvents.length, 0)
 
-  // Crash 3 -> circuit breaker opens, stops auto-retrying, emits onRecoveryRequired, keeps E2EE fence.
+  // Crash 3 -> circuit breaker enters cooldown (no immediate respawn), emits onRecoveryRequired, keeps E2EE fence.
   alivePid = -1
   exitHandlers[2](137, 'SIGKILL')
   await advanceFakeTimers(t, 10)
@@ -5159,6 +5159,11 @@ void test('PR1: spawned server crash respawns, reconfigures bridge with fresh ui
   assert.equal(recoveryEvents[0].fatal, false)
   assert.equal(rt.getStatus().recovery?.crashCount, 3)
   assert.equal(rt.isE2eeCutoverActive(), true)
+
+  // Advancing past the 30s cooldown retries automatically instead of staying permanently stopped.
+  await advanceFakeTimers(t, 30_000, 1000)
+  assert.equal(harness.getSpawnCount(), 4)
+  assert.equal(rt.getStatus().recovery, null)
 
   // Explicit retryBridgeRecovery resets breaker and performs full respawn/reconnect.
   const retryRes = await rt.retryBridgeRecovery()
@@ -5523,12 +5528,14 @@ void test('PR1 round-2 P1-1: transient daemon/start BUSY failure with auto-start
   assert.equal(startDaemonCalls, 3, 'initial (1) + BUSY retry (2) + succeeded retry (3)')
   assert.equal(recoveryEvents.length, 0)
 
-  // If daemon/start keeps failing, retryBridgeRecovery must NOT return { ok: true } prematurely.
+  // If daemon/start keeps failing, banner surfaces after 3 transient failures (without tripping
+  // the process-crash breaker) and retryBridgeRecovery must NOT return { ok: true } prematurely.
   failStartDaemonRemaining = 5
   alivePid = -1
   exitHandlers[1](137, 'SIGKILL')
   await advanceFakeTimers(t, 40, 10)
-  assert.equal(recoveryEvents.length, 1, 'persistent daemon/start failure must trip breaker')
+  assert.ok(recoveryEvents.length >= 1, 'persistent daemon/start failure must surface banner')
+  assert.equal(recoveryEvents[0].fatal, false)
   assert.equal((await rt.retryBridgeRecovery()).ok, false)
 
   failStartDaemonRemaining = 0
@@ -7175,4 +7182,322 @@ void test('reclaims orphaned desktop-spawned lody-app-server after Electron SIGK
       false
     )
   }
+})
+
+void test('item 51: cold-start failure surfaces banner and auto-retries with backoff until ready', async (t) => {
+  let spawnAttempts = 0
+  let bridgeStartAttempts = 0
+  let startDaemonCalls = 0
+  const recoveryStateChanges = []
+
+  const h = await createRuntimeHarness(t, {
+    fakeTimers: true,
+    runtimeOptions: {
+      recoveryBackoffMs: [10, 20, 40],
+      isPidAlive: () => true,
+      probeEndpoint: async () => ({ status: 'listening' }),
+      discoverEndpoint: () => ({ status: 'absent', dataDir: '/tmp/lody-cold-retry' }),
+      spawnAppServer: async () => {
+        spawnAttempts += 1
+        if (spawnAttempts === 1) {
+          throw new Error('spawn_ENOENT')
+        }
+        return {
+          hostSecret: 'secret-cold',
+          pid: 9800 + spawnAttempts,
+          exited: new Promise(() => {}),
+          stop: async () => {}
+        }
+      },
+      waitForServerReady: async (_timeout, expectedPid) => ({
+        status: 'ready',
+        source: 'metadata',
+        endpoint: `unix:///tmp/lody-cold-retry-${expectedPid}.sock`,
+        ipcPath: `/tmp/lody-cold-retry-${expectedPid}.sock`,
+        uiToken: `ui-${expectedPid}`,
+        dataDir: '/tmp/lody-cold-retry',
+        metadata: { version: '0.121.0', pid: expectedPid }
+      }),
+      onRecoveryStateChanged: (event) => {
+        recoveryStateChanges.push(event)
+      }
+    },
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {
+        bridgeStartAttempts += 1
+        if (bridgeStartAttempts === 1) {
+          throw new Error('bridge_boot_transient')
+        }
+      },
+      updateAccessFence: () => {},
+      reissueActiveWindowPorts: async () => 0,
+      shutdown: async () => {}
+    }),
+    createHostControl: (_opts, id) => ({
+      isConnected: true,
+      connect: async () => ({
+        serverInstanceId: `srv-cold-${id}`,
+        connectionEpoch: id,
+        assignedConnectionId: `c-cold-${id}`,
+        serverVersion: '0.121.0'
+      }),
+      startDaemon: async () => {
+        startDaemonCalls += 1
+        if (startDaemonCalls === 1) {
+          throw new Error('BUSY')
+        }
+        return { running: true, state: 'idle', connectionEpoch: id }
+      },
+      agentSubsystem: {
+        status: async () => ({ running: false, state: 'stopped', connectionEpoch: id }),
+        setEnabled: async () => {
+          throw new Error('local agent auto-start is off')
+        }
+      },
+      mintUiToken: async () => ({ uiToken: `tok-cold-${id}` }),
+      close: () => {}
+    })
+  })
+
+  // 1. Spawn fails -> stopped state exposes non-fatal recovery banner.
+  assert.equal(await h.rt.start({ retryOnFailure: true }), false)
+  assert.equal(h.rt.getStatus().active, false)
+  assert.equal(h.rt.getStatus().recovery?.reason, 'app_server_spawn_failed')
+  assert.equal(h.rt.getStatus().recovery?.fatal, false)
+  assert.equal(h.rt.getStatus().recovery?.crashCount, 1)
+
+  // 2. First retry spawns ok, fails bridge start -> attempt count advances to 2 and retries again.
+  await advanceFakeTimers(t, 10)
+  assert.equal(spawnAttempts, 2)
+  assert.equal(bridgeStartAttempts, 1)
+  assert.equal(h.rt.getStatus().recovery?.reason, 'bridge_start_failed')
+  assert.equal(h.rt.getStatus().recovery?.crashCount, 2)
+
+  // 3. Second retry succeeds and pushes null to clear the banner.
+  await advanceFakeTimers(t, 20)
+  assert.equal(h.rt.isActive, true)
+  assert.equal(h.rt.getStatus().recovery, null)
+  assert.equal(
+    recoveryStateChanges.at(-1),
+    null,
+    'must push onRecoveryStateChanged(null) when retry succeeds'
+  )
+
+  // 4. Cold-start daemon/start BUSY failure retries automatically through shared restore path.
+  await h.rt.initializeWorkspaceAndAgent(() => false)
+  assert.equal(startDaemonCalls, 1)
+  await advanceFakeTimers(t, 10)
+  assert.equal(startDaemonCalls, 2)
+  assert.equal(h.rt.getStatus().recovery, null)
+  await h.rt.shutdown('test_done')
+})
+
+void test('startup review 1: non-Next fallback never auto-retries and cancelColdStartRetry stops pending timer', async (t) => {
+  let spawnAttempts = 0
+  const h = await createRuntimeHarness(t, {
+    fakeTimers: true,
+    loaderOptions: { nextBuild: false },
+    runtimeOptions: {
+      recoveryBackoffMs: [10, 20, 40],
+      discoverEndpoint: () => ({ status: 'absent', dataDir: '/tmp/lody-no-dual-backend' }),
+      spawnAppServer: async () => {
+        spawnAttempts += 1
+        throw new Error('spawn_ENOENT')
+      }
+    }
+  })
+
+  // Explicit opt-out for legacy fallback must never schedule a retry behind cliService.autoStart().
+  assert.equal(await h.rt.start({ retryOnFailure: false }), false)
+  await advanceFakeTimers(t, 60_000, 1000)
+  assert.equal(spawnAttempts, 1, 'retryOnFailure=false must not auto-retry')
+
+  // Default start on non-Next build also opts out to prevent dual backends.
+  assert.equal(await h.rt.start(), false)
+  await advanceFakeTimers(t, 60_000, 1000)
+  assert.equal(spawnAttempts, 2, 'default non-Next start must not auto-retry')
+
+  // Explicit cancelColdStartRetry cancels an already-scheduled retry.
+  assert.equal(await h.rt.start({ retryOnFailure: true }), false)
+  assert.equal(spawnAttempts, 3)
+  h.rt.cancelColdStartRetry()
+  await advanceFakeTimers(t, 60_000, 1000)
+  assert.equal(spawnAttempts, 3, 'cancelColdStartRetry must prevent further spawn attempts')
+  await h.rt.shutdown('test_done')
+})
+
+void test('startup review 2: starting state keeps previous failure and emits null on success or shutdown', async (t) => {
+  let spawnAttempts = 0
+  let releaseSecondSpawn = null
+  let resolveSecondSpawnStarted = null
+  const secondSpawnStarted = new Promise((resolve) => {
+    resolveSecondSpawnStarted = resolve
+  })
+  const recoveryStateChanges = []
+
+  const h = await createRuntimeHarness(t, {
+    fakeTimers: true,
+    loaderOptions: { nextBuild: true },
+    runtimeOptions: {
+      recoveryBackoffMs: [10, 20, 40],
+      discoverEndpoint: () => ({ status: 'absent', dataDir: '/tmp/lody-banner-clear' }),
+      spawnAppServer: async () => {
+        spawnAttempts += 1
+        if (spawnAttempts === 1) {
+          throw new Error('first_spawn_failed')
+        }
+        if (spawnAttempts === 2) {
+          resolveSecondSpawnStarted()
+          await new Promise((resolve) => {
+            releaseSecondSpawn = resolve
+          })
+          return {
+            hostSecret: 'sec-2',
+            pid: 9902,
+            exited: new Promise(() => {}),
+            stop: async () => {}
+          }
+        }
+        if (spawnAttempts === 3) {
+          throw new Error('third_spawn_failed')
+        }
+        await new Promise(() => {})
+      },
+      waitForServerReady: async (_timeout, expectedPid) => ({
+        status: 'ready',
+        source: 'metadata',
+        endpoint: `unix:///tmp/lody-banner-clear-${expectedPid}.sock`,
+        ipcPath: `/tmp/lody-banner-clear-${expectedPid}.sock`,
+        uiToken: `ui-${expectedPid}`,
+        dataDir: '/tmp/lody-banner-clear',
+        metadata: { version: '0.121.0', pid: expectedPid }
+      }),
+      onRecoveryStateChanged: (event) => {
+        recoveryStateChanges.push(event)
+      }
+    },
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      updateAccessFence: () => {},
+      reissueActiveWindowPorts: async () => 0,
+      shutdown: async () => {}
+    }),
+    createHostControl: (_opts, id) => ({
+      isConnected: true,
+      isNextHostNegotiated: true,
+      connect: async () => ({
+        serverInstanceId: `srv-b-${id}`,
+        connectionEpoch: id,
+        assignedConnectionId: `c-b-${id}`,
+        serverVersion: '0.121.0'
+      }),
+      agentSubsystem: {
+        status: async () => ({ running: false, state: 'stopped', connectionEpoch: id }),
+        setEnabled: async () => ({ running: false, state: 'stopped', connectionEpoch: id })
+      },
+      mintUiToken: async () => ({ uiToken: `tok-b-${id}` }),
+      close: () => {}
+    })
+  })
+
+  // First start fails -> banner emitted.
+  assert.equal(await h.rt.start({ retryOnFailure: true }), false)
+  assert.equal(recoveryStateChanges.at(-1)?.reason, 'app_server_spawn_failed')
+
+  // Retry enters 'starting'; previous failure stays visible while retry is in flight.
+  const retryPromise = h.rt.start({ retryOnFailure: true })
+  await secondSpawnStarted
+  assert.equal(h.rt.getStatus().recovery?.reason, 'app_server_spawn_failed')
+  assert.ok(releaseSecondSpawn, 'second spawn should be pending')
+  releaseSecondSpawn()
+  assert.equal(await retryPromise, true)
+  assert.equal(h.rt.getStatus().recovery, null)
+  assert.equal(
+    recoveryStateChanges.at(-1),
+    null,
+    'must emit onRecoveryStateChanged(null) after retry succeeds from starting state'
+  )
+
+  // Reset and verify shutdown() while 'starting' after a failure also emits null.
+  await h.rt.shutdown('reset')
+  recoveryStateChanges.length = 0
+  assert.equal(await h.rt.start({ retryOnFailure: true }), false)
+  assert.equal(recoveryStateChanges.at(-1)?.reason, 'app_server_spawn_failed')
+  const pendingShutdownStart = h.rt.start({ retryOnFailure: true })
+  await Promise.resolve()
+  await h.rt.shutdown('app_quit')
+  await pendingShutdownStart.catch(() => false)
+  assert.equal(
+    recoveryStateChanges.at(-1),
+    null,
+    'must emit onRecoveryStateChanged(null) when shutting down during starting retry'
+  )
+})
+
+void test('startup review 3: exponential backoff grows to 30s and same-reason banner pushes once', async (t) => {
+  const { runtime } = await loadRuntimeModules()
+  assert.deepEqual(
+    [1, 2, 3, 4, 5, 6, 7, 8].map((n) => runtime.computeRetryBackoffMs(n, [250, 1000, 3000])),
+    [250, 1000, 3000, 6000, 12000, 24000, 30000, 30000]
+  )
+
+  let spawnAttempts = 0
+  const recoveryRequiredEvents = []
+  const recoveryStateChanges = []
+  const h = await createRuntimeHarness(t, {
+    fakeTimers: true,
+    loaderOptions: { nextBuild: true },
+    runtimeOptions: {
+      recoveryBackoffMs: [250, 1000, 3000],
+      discoverEndpoint: () => ({ status: 'absent', dataDir: '/tmp/lody-exp-backoff' }),
+      spawnAppServer: async () => {
+        spawnAttempts += 1
+        throw new Error('spawn_ENOENT')
+      },
+      onRecoveryRequired: (event) => {
+        recoveryRequiredEvents.push(event)
+      },
+      onRecoveryStateChanged: (event) => {
+        recoveryStateChanges.push(event)
+      }
+    }
+  })
+
+  // Attempt 1 -> schedules +250ms, pushes banner once.
+  assert.equal(await h.rt.start({ retryOnFailure: true }), false)
+  assert.equal(spawnAttempts, 1)
+  assert.equal(recoveryRequiredEvents.length, 1)
+  assert.equal(recoveryStateChanges.length, 1)
+
+  // +250ms -> attempt 2 -> schedules +1000ms.
+  await advanceFakeTimers(t, 250, 250)
+  assert.equal(spawnAttempts, 2)
+  assert.equal(recoveryRequiredEvents.length, 1, 'same reason must only push once')
+  assert.equal(recoveryStateChanges.length, 1, 'same reason must not re-push state change')
+
+  // +1000ms -> attempt 3 -> schedules +3000ms.
+  await advanceFakeTimers(t, 1000, 1000)
+  assert.equal(spawnAttempts, 3)
+
+  // +3000ms -> attempt 4 -> schedules +6000ms (must NOT fire at +3000ms!).
+  await advanceFakeTimers(t, 3000, 3000)
+  assert.equal(spawnAttempts, 4)
+  await advanceFakeTimers(t, 3000, 3000)
+  assert.equal(spawnAttempts, 4, 'backoff must grow past 3000ms to 6000ms')
+  await advanceFakeTimers(t, 3000, 3000)
+  assert.equal(spawnAttempts, 5, 'attempt 5 must run at +6000ms')
+
+  // Verify eventual cap at 30_000ms.
+  await advanceFakeTimers(t, 12_000, 12_000)
+  assert.equal(spawnAttempts, 6)
+  await advanceFakeTimers(t, 24_000, 24_000)
+  assert.equal(spawnAttempts, 7)
+  await advanceFakeTimers(t, 29_000, 29_000)
+  assert.equal(spawnAttempts, 7, 'attempt 8 must wait full 30_000ms cap')
+  await advanceFakeTimers(t, 1_000, 1_000)
+  assert.equal(spawnAttempts, 8)
+  assert.equal(recoveryRequiredEvents.length, 1, 'same reason stays deduped across retries')
+  await h.rt.shutdown('test_done')
 })

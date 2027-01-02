@@ -14,6 +14,15 @@ const PENDING_WIPE_FILE: &str = "pending_wipe.json";
 const REMOVED_FILE: &str = "removed.json";
 const MAX_FENCE_FILE_BYTES: u64 = 64 * 1024;
 
+/// Unreadable, corrupt, mismatched, or symlinked `pending_wipe.json` marker found during scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BadPendingWipeMarker {
+    pub account_hash: Option<String>,
+    pub workspace_id: Option<String>,
+    pub path: PathBuf,
+    pub error: String,
+}
+
 /// Durable marker persisted before draining/erasing a revoked or removed workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -367,6 +376,16 @@ fn parse_pending_wipe_file(
     Ok(Some(record))
 }
 
+fn pending_wipe_sort_key(entry: &Result<PendingWipeRecord, BadPendingWipeMarker>) -> (&str, &str) {
+    match entry {
+        Ok(rec) => (rec.account_hash.as_str(), rec.workspace_id.0.as_str()),
+        Err(bad) => (
+            bad.account_hash.as_deref().unwrap_or(""),
+            bad.workspace_id.as_deref().unwrap_or(""),
+        ),
+    }
+}
+
 fn parse_removed_file(path: &Path) -> PortResult<Option<RemovedTombstone>> {
     let Some(bytes) = read_fence_file_checked(path)? else {
         return Ok(None);
@@ -507,7 +526,13 @@ impl E2eeWipeFenceStore {
     }
 
     /// Scans `<data_dir>/e2ee/*/*/pending_wipe.json` for unfinished wipes on daemon startup.
-    pub fn list_pending_wipes(&self) -> PortResult<Vec<PendingWipeRecord>> {
+    ///
+    /// A symlink at `<data_dir>/e2ee` fails the scan. Any per-account or per-workspace symlink,
+    /// unreadable file, or corrupt/mismatched `pending_wipe.json` is returned as
+    /// `Err(BadPendingWipeMarker)` so callers isolate only the affected scope.
+    pub fn list_pending_wipes(
+        &self,
+    ) -> PortResult<Vec<Result<PendingWipeRecord, BadPendingWipeMarker>>> {
         let e2ee_dir = self.data_dir.join(E2EE_DIR_NAME);
         if !ensure_dir_no_symlink(&e2ee_dir, false)? {
             return Ok(Vec::new());
@@ -515,33 +540,54 @@ impl E2eeWipeFenceStore {
 
         let mut results = Vec::new();
         for account_entry in fs::read_dir(&e2ee_dir).map_err(map_io_err)? {
-            let account_entry = account_entry.map_err(map_io_err)?;
+            let account_entry = match account_entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    results.push(Err(BadPendingWipeMarker {
+                        account_hash: None,
+                        workspace_id: None,
+                        path: e2ee_dir.clone(),
+                        error: format!("read e2ee directory entry failed: {err}"),
+                    }));
+                    continue;
+                }
+            };
             let account_path = account_entry.path();
-            let account_meta = fs::symlink_metadata(&account_path).map_err(map_io_err)?;
+            let account_hash = account_entry.file_name().to_string_lossy().into_owned();
+            let account_meta = match fs::symlink_metadata(&account_path) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    if is_sha256_hex_dir_name(&account_hash) {
+                        results.push(Err(BadPendingWipeMarker {
+                            account_hash: Some(account_hash),
+                            workspace_id: None,
+                            path: account_path,
+                            error: format!("stat account directory failed: {err}"),
+                        }));
+                    }
+                    continue;
+                }
+            };
             if account_meta.file_type().is_symlink() {
-                return Err(PortError::new(
-                    PortErrorKind::Conflict,
-                    format!(
+                let maybe_hash = is_sha256_hex_dir_name(&account_hash).then_some(account_hash);
+                results.push(Err(BadPendingWipeMarker {
+                    account_hash: maybe_hash,
+                    workspace_id: None,
+                    path: account_path.clone(),
+                    error: format!(
                         "e2ee_wipe_fence_symlink_rejected: refusing symlink {}",
                         account_path.display()
                     ),
-                ));
-            }
-            if !account_meta.is_dir() {
+                }));
                 continue;
             }
-            let account_hash = account_entry.file_name().to_string_lossy().into_owned();
-            if !is_sha256_hex_dir_name(&account_hash) {
+            if !account_meta.is_dir() || !is_sha256_hex_dir_name(&account_hash) {
                 continue;
             }
-            self.collect_account_pending_wipes(&account_path, &account_hash, &mut results)?;
+            self.collect_account_pending_wipes(&account_path, &account_hash, &mut results);
         }
 
-        results.sort_by(|a, b| {
-            a.account_hash
-                .cmp(&b.account_hash)
-                .then_with(|| a.workspace_id.0.cmp(&b.workspace_id.0))
-        });
+        results.sort_by(|a, b| pending_wipe_sort_key(a).cmp(&pending_wipe_sort_key(b)));
         Ok(results)
     }
 
@@ -549,7 +595,7 @@ impl E2eeWipeFenceStore {
     pub fn list_pending_wipes_for_account(
         &self,
         account_id: &str,
-    ) -> PortResult<Vec<PendingWipeRecord>> {
+    ) -> PortResult<Vec<Result<PendingWipeRecord, BadPendingWipeMarker>>> {
         let account_hash = validate_account_id(account_id)?;
         let e2ee_dir = self.data_dir.join(E2EE_DIR_NAME);
         if !ensure_dir_no_symlink(&e2ee_dir, false)? {
@@ -561,8 +607,8 @@ impl E2eeWipeFenceStore {
         }
 
         let mut results = Vec::new();
-        self.collect_account_pending_wipes(&account_path, &account_hash, &mut results)?;
-        results.sort_by(|a, b| a.workspace_id.0.cmp(&b.workspace_id.0));
+        self.collect_account_pending_wipes(&account_path, &account_hash, &mut results);
+        results.sort_by(|a, b| pending_wipe_sort_key(a).cmp(&pending_wipe_sort_key(b)));
         Ok(results)
     }
 
@@ -570,35 +616,77 @@ impl E2eeWipeFenceStore {
         &self,
         account_path: &Path,
         account_hash: &str,
-        results: &mut Vec<PendingWipeRecord>,
-    ) -> PortResult<()> {
-        for ws_entry in fs::read_dir(account_path).map_err(map_io_err)? {
-            let ws_entry = ws_entry.map_err(map_io_err)?;
+        results: &mut Vec<Result<PendingWipeRecord, BadPendingWipeMarker>>,
+    ) {
+        let entries = match fs::read_dir(account_path) {
+            Ok(iter) => iter,
+            Err(err) => {
+                results.push(Err(BadPendingWipeMarker {
+                    account_hash: Some(account_hash.to_string()),
+                    workspace_id: None,
+                    path: account_path.to_path_buf(),
+                    error: format!("read account e2ee directory failed: {err}"),
+                }));
+                return;
+            }
+        };
+        for ws_entry in entries {
+            let ws_entry = match ws_entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    results.push(Err(BadPendingWipeMarker {
+                        account_hash: Some(account_hash.to_string()),
+                        workspace_id: None,
+                        path: account_path.to_path_buf(),
+                        error: format!("read workspace e2ee directory entry failed: {err}"),
+                    }));
+                    continue;
+                }
+            };
             let ws_path = ws_entry.path();
-            let ws_meta = fs::symlink_metadata(&ws_path).map_err(map_io_err)?;
+            let ws_raw = ws_entry.file_name().to_string_lossy().into_owned();
+            let valid_ws = validate_workspace_id(&WorkspaceId(ws_raw.clone())).is_ok();
+            let ws_meta = match fs::symlink_metadata(&ws_path) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    if valid_ws {
+                        results.push(Err(BadPendingWipeMarker {
+                            account_hash: Some(account_hash.to_string()),
+                            workspace_id: Some(ws_raw),
+                            path: ws_path,
+                            error: format!("stat workspace directory failed: {err}"),
+                        }));
+                    }
+                    continue;
+                }
+            };
             if ws_meta.file_type().is_symlink() {
-                return Err(PortError::new(
-                    PortErrorKind::Conflict,
-                    format!(
+                results.push(Err(BadPendingWipeMarker {
+                    account_hash: Some(account_hash.to_string()),
+                    workspace_id: valid_ws.then_some(ws_raw),
+                    path: ws_path.clone(),
+                    error: format!(
                         "e2ee_wipe_fence_symlink_rejected: refusing symlink {}",
                         ws_path.display()
                     ),
-                ));
-            }
-            if !ws_meta.is_dir() {
+                }));
                 continue;
             }
-            let ws_raw = ws_entry.file_name().to_string_lossy().into_owned();
-            if validate_workspace_id(&WorkspaceId(ws_raw.clone())).is_err() {
+            if !ws_meta.is_dir() || !valid_ws {
                 continue;
             }
-            if let Some(record) =
-                parse_pending_wipe_file(&ws_path.join(PENDING_WIPE_FILE), account_hash, &ws_raw)?
-            {
-                results.push(record);
+            let marker_path = ws_path.join(PENDING_WIPE_FILE);
+            match parse_pending_wipe_file(&marker_path, account_hash, &ws_raw) {
+                Ok(Some(record)) => results.push(Ok(record)),
+                Ok(None) => {}
+                Err(err) => results.push(Err(BadPendingWipeMarker {
+                    account_hash: Some(account_hash.to_string()),
+                    workspace_id: Some(ws_raw),
+                    path: marker_path,
+                    error: err.message,
+                })),
             }
         }
-        Ok(())
     }
 
     /// Atomically writes `removed.json` and then removes `pending_wipe.json`.

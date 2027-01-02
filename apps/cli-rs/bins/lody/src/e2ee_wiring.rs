@@ -8,11 +8,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use lody_app::{ApplicationService, LocalE2eeControlPort, RemoteE2eeRpcEnvelope};
 use lody_backend::{
-    CloudSyncBridge, ControllerCustodyMode, E2eeKeyringBridgePort, E2eeMachineControllerConfig,
-    E2eeMachineLifecycleController, E2eePendingWipeRecord, E2eePluginCustodyHook,
-    E2eeRemovedTombstone, E2eeRpcEnvelope, E2eeRpcLiveMode, E2eeRpcRequestHandler,
-    E2eeRpcTokenSource, E2eeStreamsRpcTransport, E2eeWipeFencePort, E2eeWorkspaceAccessProvider,
-    LocalFsE2eeWipeFence, ServerProfile, WorkspaceAccessRpcTokenSource, load_server_bearer_token,
+    BadPendingWipeMarker, CloudSyncBridge, ControllerCustodyMode, E2eeKeyringBridgePort,
+    E2eeMachineControllerConfig, E2eeMachineLifecycleController, E2eePendingWipeRecord,
+    E2eePluginCustodyHook, E2eeRemovedTombstone, E2eeRpcEnvelope, E2eeRpcLiveMode,
+    E2eeRpcRequestHandler, E2eeRpcTokenSource, E2eeStreamsRpcTransport, E2eeWipeFencePort,
+    E2eeWorkspaceAccessProvider, LocalFsE2eeWipeFence, ServerProfile,
+    WorkspaceAccessRpcTokenSource, load_server_bearer_token,
     load_server_bearer_token_for_flat_layout, load_server_profile,
 };
 use lody_core::e2ee::ledger_authority::LedgerAuthority;
@@ -44,7 +45,7 @@ use lody_runtime::{
     MemberDerivationQuotaStorePort, RealtimeJournal, RealtimeJournalStorePort,
 };
 use lody_sqlite::{
-    E2eeWipeFenceStore, MemberDerivationQuotaReservation, MemberDerivationScope, PendingWipeRecord,
+    E2eeWipeFenceStore, MemberDerivationQuotaReservation, MemberDerivationScope,
     RealtimeJournalClaimOutcome, RealtimeJournalClaimRequest, RealtimeJournalEntry,
     RealtimeJournalEntryState, RealtimeJournalKey, RemovedTombstone,
     SqliteMemberDerivationQuotaStore, SqliteRealtimeJournalStore,
@@ -319,7 +320,7 @@ impl WiredE2eeBundle {
         runtime: &Arc<DaemonRuntime>,
         engine_hub: Arc<LoroEngineHub>,
         cloud_bridge: Option<&Arc<CloudSyncBridge>>,
-    ) -> PortResult<Vec<String>> {
+    ) -> Vec<String> {
         self.bind_and_restore_selected(runtime, engine_hub, cloud_bridge, None)
             .await
     }
@@ -330,7 +331,7 @@ impl WiredE2eeBundle {
         engine_hub: Arc<LoroEngineHub>,
         cloud_bridge: Option<&Arc<CloudSyncBridge>>,
         selected: Option<(&str, &str)>,
-    ) -> PortResult<Vec<String>> {
+    ) -> Vec<String> {
         let private_keys: Arc<dyn lody_ports::PrivateRoomKeys> = Arc::clone(&self.controller) as _;
         engine_hub.set_private_room_keys(KeyringOwner::Machine, &private_keys);
         self.keyring_bridge.attach_hub(engine_hub);
@@ -386,7 +387,7 @@ impl WiredE2eeBundle {
         runtime: &Arc<DaemonRuntime>,
         engine_hub: Arc<LoroEngineHub>,
         cloud_bridge: Option<&Arc<CloudSyncBridge>>,
-    ) -> PortResult<Vec<String>> {
+    ) -> Vec<String> {
         block_on_controller_fut(self.bind_and_restore(runtime, engine_hub, cloud_bridge))
     }
 
@@ -767,20 +768,35 @@ impl E2eeWipeFencePort for SqliteWipeFenceAdapter {
             .map(|_| ())
     }
 
-    async fn list_pending_wipes(&self) -> PortResult<Vec<E2eePendingWipeRecord>> {
-        let rows: Vec<PendingWipeRecord> = self.store.list_pending_wipes()?;
-        Ok(rows
-            .into_iter()
-            .map(|r| E2eePendingWipeRecord {
-                account_hash: r.account_hash,
-                workspace_id: r.workspace_id.0,
-                reason: r.reason,
-                genesis_hash: r.genesis_hash,
-                signing_public_key: r.signing_public_key,
-                membership_id: r.membership_id,
-                marked_at_ms: r.marked_at_ms,
+    async fn list_pending_wipes(&self) -> Vec<Result<E2eePendingWipeRecord, BadPendingWipeMarker>> {
+        let rows = match self.store.list_pending_wipes() {
+            Ok(rows) => rows,
+            Err(err) => {
+                return vec![Err(BadPendingWipeMarker {
+                    account_hash: None,
+                    workspace_id: None,
+                    error: err.message,
+                })];
+            }
+        };
+        rows.into_iter()
+            .map(|entry| match entry {
+                Ok(r) => Ok(E2eePendingWipeRecord {
+                    account_hash: r.account_hash,
+                    workspace_id: r.workspace_id.0,
+                    reason: r.reason,
+                    genesis_hash: r.genesis_hash,
+                    signing_public_key: r.signing_public_key,
+                    membership_id: r.membership_id,
+                    marked_at_ms: r.marked_at_ms,
+                }),
+                Err(bad) => Err(BadPendingWipeMarker {
+                    account_hash: bad.account_hash,
+                    workspace_id: bad.workspace_id,
+                    error: bad.error,
+                }),
             })
-            .collect())
+            .collect()
     }
 
     async fn finalize_removed_tombstone(

@@ -397,12 +397,7 @@ async fn attach_e2ee_controller_to_bridge(
     bridge.set_e2ee_provider(Some(
         Arc::clone(ctrl) as Arc<dyn E2eeWorkspaceAccessProvider>
     ));
-    if let Err(err) = ctrl.restore_persisted_workspaces().await {
-        lody_telemetry::tracing::warn!(
-            error = %err.message,
-            "embedded daemon failed to restore persisted E2EE workspaces after cloud attach"
-        );
-    }
+    let _restored = ctrl.restore_persisted_workspaces().await;
 }
 
 #[cfg(feature = "connected")]

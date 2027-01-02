@@ -25,6 +25,7 @@ import { productWindows } from '../window-state'
 export const BRIDGE_CRASH_WINDOW_MS = 5 * 60 * 1000
 export const BRIDGE_MAX_CRASHES_IN_WINDOW = 3
 export const BRIDGE_RESTART_BACKOFF_MS = [250, 1000, 3000] as const
+export const BRIDGE_COOLDOWN_RETRY_MS = 30_000
 export const BRIDGE_READY_TIMEOUT_MS = 15_000
 export const BRIDGE_SHUTDOWN_GRACE_MS = 6_000
 export const BRIDGE_ZOMBIE_PROBE_DELAY_MS = 1_000
@@ -49,10 +50,9 @@ const FATAL_GONE_REASONS = new Set(['launch-failed', 'integrity-failure'])
 const FATAL_BRIDGE_CODES = new Set([
   'launch-failed',
   'integrity-failure',
-  'protocol_mismatch',
-  'ENOSPC',
-  'EMFILE'
+  'protocol_mismatch'
 ])
+const COOLDOWN_BRIDGE_CODES = new Set(['ENOSPC', 'EMFILE'])
 
 export type ChildProcessGoneReason =
   | 'clean-exit'
@@ -253,6 +253,7 @@ export function validateBridgeSenderFrame(
 
 export type CrashDecision =
   | { action: 'restart'; delayMs: number; crashCount: number }
+  | { action: 'cooldown'; delayMs: number; reason: string; crashCount: number }
   | { action: 'stop'; reason: string; fatal: boolean; crashCount: number }
 
 export class BridgeCrashTracker {
@@ -260,6 +261,7 @@ export class BridgeCrashTracker {
   private readonly windowMs: number
   private readonly maxCrashes: number
   private readonly backoffMs: readonly number[]
+  private readonly cooldownMs: number
   private readonly now: () => number
   private tripped = false
 
@@ -267,11 +269,13 @@ export class BridgeCrashTracker {
     windowMs?: number
     maxCrashes?: number
     backoffMs?: readonly number[]
+    cooldownMs?: number
     now?: () => number
   }) {
     this.windowMs = options?.windowMs ?? BRIDGE_CRASH_WINDOW_MS
     this.maxCrashes = options?.maxCrashes ?? BRIDGE_MAX_CRASHES_IN_WINDOW
     this.backoffMs = options?.backoffMs ?? BRIDGE_RESTART_BACKOFF_MS
+    this.cooldownMs = options?.cooldownMs ?? BRIDGE_COOLDOWN_RETRY_MS
     this.now = options?.now ?? (() => Date.now())
   }
 
@@ -292,9 +296,14 @@ export class BridgeCrashTracker {
       return { action: 'stop', reason, fatal: true, crashCount }
     }
 
+    if (COOLDOWN_BRIDGE_CODES.has(reason)) {
+      this.tripped = true
+      return { action: 'cooldown', delayMs: this.cooldownMs, reason, crashCount }
+    }
+
     if (crashCount >= this.maxCrashes) {
       this.tripped = true
-      return { action: 'stop', reason, fatal: false, crashCount }
+      return { action: 'cooldown', delayMs: this.cooldownMs, reason, crashCount }
     }
 
     const delayMs = this.backoffMs[Math.min(crashCount - 1, this.backoffMs.length - 1)] ?? 3000
@@ -1468,6 +1477,23 @@ export class AppServerBridgeManager {
         crashCount: decision.crashCount,
         detail: message
       })
+    } else if (decision.action === 'cooldown') {
+      this.onRecoveryRequired?.({
+        reason: decision.reason,
+        fatal: false,
+        crashCount: decision.crashCount,
+        detail: message
+      })
+      if (this.restartTimer !== null) {
+        clearTimeout(this.restartTimer)
+      }
+      this.restartTimer = setTimeout(() => {
+        this.restartTimer = null
+        if (this.shuttingDown || this.disposed) return
+        this.crashTracker.reset()
+        this.spawnBridgeInstance(true)
+      }, decision.delayMs)
+      this.restartTimer.unref?.()
     }
     if (this.activeInstance === instance) {
       terminateUtilityChild(instance.child)
@@ -1502,12 +1528,27 @@ export class AppServerBridgeManager {
       return
     }
 
+    if (decision.action === 'cooldown') {
+      this.rejectReadyWaiters(
+        new Error(`app-server-bridge cooling down after ${decision.crashCount} crashes (${reason})`)
+      )
+      this.onRecoveryRequired?.({
+        reason: decision.reason,
+        fatal: false,
+        crashCount: decision.crashCount,
+        detail
+      })
+    }
+
     if (this.restartTimer !== null) {
       clearTimeout(this.restartTimer)
     }
     this.restartTimer = setTimeout(() => {
       this.restartTimer = null
       if (this.shuttingDown || this.disposed) return
+      if (decision.action === 'cooldown') {
+        this.crashTracker.reset()
+      }
       this.spawnBridgeInstance(true)
     }, decision.delayMs)
     this.restartTimer.unref?.()

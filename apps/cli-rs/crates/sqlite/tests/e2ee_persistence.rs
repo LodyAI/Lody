@@ -701,12 +701,12 @@ fn wipe_fence_lifecycle_recovery_path_traversal_and_symlink_rejection() {
     );
 
     let discovered = restarted.list_pending_wipes().expect("list pending wipes");
-    assert_eq!(discovered, vec![pending.clone()]);
+    assert_eq!(discovered, vec![Ok(pending.clone())]);
     assert_eq!(
         restarted
             .list_pending_wipes_for_account(account)
             .expect("list for account"),
-        vec![pending]
+        vec![Ok(pending)]
     );
     assert!(
         restarted
@@ -822,9 +822,38 @@ fn wipe_fence_lifecycle_recovery_path_traversal_and_symlink_rejection() {
             .is_pending_wipe(account, &ws)
             .expect_err("symlink pending_wipe.json must be rejected");
         assert_eq!(read_err.kind, PortErrorKind::Conflict);
-        let scan_err = file_fence
+        let scan = file_fence
             .list_pending_wipes()
-            .expect_err("scan must fail closed on symlink pending_wipe.json");
-        assert_eq!(scan_err.kind, PortErrorKind::Conflict);
+            .expect("scan must report symlink pending_wipe.json per workspace");
+        assert!(scan.iter().any(|entry| matches!(
+            entry,
+            Err(bad) if bad.workspace_id.as_deref() == Some(ws.0.as_str())
+        )));
+
+        // Corrupt pending_wipe.json is isolated as Err while healthy sibling returns Ok.
+        let corrupt_dir = TempDir::new().expect("corrupt tempdir");
+        let corrupt_fence = E2eeWipeFenceStore::new(corrupt_dir.path());
+        let bad_ws = WorkspaceId("ws-corrupt".to_string());
+        let good_ws = WorkspaceId("ws-healthy".to_string());
+        let bad_ws_dir = corrupt_fence
+            .workspace_dir(account, &bad_ws)
+            .expect("bad ws dir");
+        fs::create_dir_all(&bad_ws_dir).expect("create bad ws dir");
+        fs::write(bad_ws_dir.join("pending_wipe.json"), b"{not valid json")
+            .expect("write corrupt pending_wipe.json");
+        let good_pending = corrupt_fence
+            .mark_pending_wipe(account, &good_ws, "revoked", 200)
+            .expect("mark healthy pending wipe");
+        let mixed_scan = corrupt_fence
+            .list_pending_wipes()
+            .expect("mixed scan succeeds");
+        assert!(mixed_scan.iter().any(|entry| matches!(
+            entry,
+            Err(bad) if bad.workspace_id.as_deref() == Some("ws-corrupt")
+        )));
+        assert!(mixed_scan.iter().any(|entry| matches!(
+            entry,
+            Ok(rec) if rec == &good_pending
+        )));
     }
 }

@@ -195,6 +195,14 @@ pub struct E2eeRemovedTombstone {
     pub removed_at_ms: Option<u64>,
 }
 
+/// Unreadable, corrupt, mismatched, or symlinked `pending_wipe.json` marker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BadPendingWipeMarker {
+    pub account_hash: Option<String>,
+    pub workspace_id: Option<String>,
+    pub error: String,
+}
+
 /// Decouples `lody-backend` from `lody-sqlite::E2eeWipeFenceStore`.
 #[async_trait]
 pub trait E2eeWipeFencePort: Send + Sync {
@@ -210,7 +218,7 @@ pub trait E2eeWipeFencePort: Send + Sync {
         marked_at_ms: u64,
     ) -> PortResult<()>;
 
-    async fn list_pending_wipes(&self) -> PortResult<Vec<E2eePendingWipeRecord>>;
+    async fn list_pending_wipes(&self) -> Vec<Result<E2eePendingWipeRecord, BadPendingWipeMarker>>;
 
     async fn finalize_removed_tombstone(
         &self,
@@ -599,6 +607,14 @@ impl fmt::Debug for E2eeMachineLifecycleController {
             .field("managed_workspaces", &self.workspaces.read().len())
             .finish()
     }
+}
+
+#[derive(Default)]
+pub(super) struct PendingWipeResumeOutcome {
+    pub(super) completed: Vec<String>,
+    pub(super) blocked_workspaces: BTreeSet<String>,
+    pub(super) blocked_account_hashes: BTreeSet<String>,
+    pub(super) blocked_all: bool,
 }
 
 impl E2eeMachineLifecycleController {
@@ -2359,84 +2375,156 @@ impl E2eeMachineLifecycleController {
         Ok(next)
     }
 
-    /// Startup recovery: resumes all durable `pending_wipe.json` markers across restarts,
-    /// completing fail-closed drops and custody erasure to `removed.json`.
-    pub async fn resume_pending_wipes(&self) -> PortResult<Vec<String>> {
-        let pending = self.cfg.wipe_fence.list_pending_wipes().await?;
-        if pending.is_empty() {
-            return Ok(Vec::new());
-        }
+    /// Completes a single durable `pending_wipe.json` marker: fail-closed namespace drop,
+    /// custody erasure, and `removed.json` tombstoning.
+    pub async fn resume_wipe(&self, rec: &E2eePendingWipeRecord) -> PortResult<()> {
         let index = self.read_controller_index();
-        let mut completed = Vec::new();
-        for rec in pending {
-            let ws_id = rec.workspace_id.clone();
-            let ws_lock = self.workspace_lock(&ws_id);
-            let _gate = ws_lock.lock().await;
+        self.resume_wipe_with_index(rec, &index).await
+    }
 
-            // Drop namespace fail-closed first; skip tombstone finalization if drop still fails.
-            self.cfg
-                .keyring_bridge
-                .drop_namespace_fail_closed(&ws_id)
-                .await?;
+    async fn resume_wipe_with_index(
+        &self,
+        rec: &E2eePendingWipeRecord,
+        index: &ControllerIndexDisk,
+    ) -> PortResult<()> {
+        let ws_id = rec.workspace_id.as_str();
+        let ws_lock = self.workspace_lock(ws_id);
+        let _gate = ws_lock.lock().await;
 
-            // Resolve account_id from managed workspace or persisted controller index.
-            let slot_opt = self.workspaces.read().get(&ws_id).cloned();
-            let account_id = if let Some(ref slot) = slot_opt {
-                slot.lock().account_id.clone()
-            } else if let Some(entry) = index.workspaces.get(&ws_id) {
-                entry.account_id.clone()
-            } else if let Some(found_account) =
-                self.read_account_id_from_dir(&rec.account_hash, &ws_id)
-            {
-                found_account
-            } else {
-                // Wipe custody and persist removed.json directly by hash directory.
-                self.wipe_hashed_workspace_dir(&rec.account_hash, &ws_id, &rec)
-                    .await?;
-                completed.push(ws_id);
-                continue;
-            };
-
-            let genesis_hash = rec
-                .genesis_hash
-                .as_deref()
-                .and_then(|h| from_hex(h).ok())
-                .and_then(|v| <[u8; 32]>::try_from(v).ok())
-                .or_else(|| slot_opt.as_ref().map(|s| s.lock().genesis_hash))
-                .unwrap_or([0u8; 32]);
-
-            self.delete_workspace_custody_and_binding(
-                &account_id,
-                &ws_id,
-                genesis_hash,
-                slot_opt.as_ref(),
-            )
+        // Drop namespace fail-closed first; skip tombstone finalization if drop still fails.
+        self.cfg
+            .keyring_bridge
+            .drop_namespace_fail_closed(ws_id)
             .await?;
 
-            let now_ms = self.cfg.clock.now_epoch_ms().as_u64();
-            let tombstone = E2eeRemovedTombstone {
-                genesis_hash: rec.genesis_hash.clone(),
-                signing_public_key: rec.signing_public_key.clone(),
-                membership_id: rec.membership_id.clone(),
-                reason: Some(rec.reason.clone()),
-                removed_at_ms: Some(now_ms),
-            };
-            self.cfg
-                .wipe_fence
-                .finalize_removed_tombstone(&account_id, &ws_id, &tombstone)
+        // Resolve account_id from managed workspace or persisted controller index.
+        let slot_opt = self.workspaces.read().get(ws_id).cloned();
+        let account_id = if let Some(ref slot) = slot_opt {
+            slot.lock().account_id.clone()
+        } else if let Some(entry) = index.workspaces.get(ws_id) {
+            entry.account_id.clone()
+        } else if let Some(found_account) = self.read_account_id_from_dir(&rec.account_hash, ws_id)
+        {
+            found_account
+        } else {
+            // Wipe custody and persist removed.json directly by hash directory.
+            self.wipe_hashed_workspace_dir(&rec.account_hash, ws_id, rec)
                 .await?;
-            if let Some(ref slot) = slot_opt {
-                let final_state = self.finalize_removed_state(slot).await?;
-                lody_telemetry::tracing::debug!(
-                    workspace_id = %ws_id,
-                    final_state = ?final_state,
-                    "resumed pending e2ee wipe to terminal removed state"
-                );
+            return Ok(());
+        };
+
+        let genesis_hash = rec
+            .genesis_hash
+            .as_deref()
+            .and_then(|h| from_hex(h).ok())
+            .and_then(|v| <[u8; 32]>::try_from(v).ok())
+            .or_else(|| slot_opt.as_ref().map(|s| s.lock().genesis_hash))
+            .unwrap_or([0u8; 32]);
+
+        self.delete_workspace_custody_and_binding(
+            &account_id,
+            ws_id,
+            genesis_hash,
+            slot_opt.as_ref(),
+        )
+        .await?;
+
+        let now_ms = self.cfg.clock.now_epoch_ms().as_u64();
+        let tombstone = E2eeRemovedTombstone {
+            genesis_hash: rec.genesis_hash.clone(),
+            signing_public_key: rec.signing_public_key.clone(),
+            membership_id: rec.membership_id.clone(),
+            reason: Some(rec.reason.clone()),
+            removed_at_ms: Some(now_ms),
+        };
+        self.cfg
+            .wipe_fence
+            .finalize_removed_tombstone(&account_id, ws_id, &tombstone)
+            .await?;
+        if let Some(ref slot) = slot_opt {
+            let final_state = self.finalize_removed_state(slot).await?;
+            lody_telemetry::tracing::debug!(
+                workspace_id = %ws_id,
+                final_state = ?final_state,
+                "resumed pending e2ee wipe to terminal removed state"
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) async fn resume_pending_wipes_for_restore(&self) -> PendingWipeResumeOutcome {
+        let pending = self.cfg.wipe_fence.list_pending_wipes().await;
+        if pending.is_empty() {
+            return PendingWipeResumeOutcome::default();
+        }
+        let index = self.read_controller_index();
+        let mut outcome = PendingWipeResumeOutcome::default();
+        for entry in pending {
+            match entry {
+                Ok(rec) => {
+                    let ws_id = rec.workspace_id.clone();
+                    match self.resume_wipe_with_index(&rec, &index).await {
+                        Ok(()) => outcome.completed.push(ws_id),
+                        Err(err) => {
+                            let prefix =
+                                Some(rec.account_hash.chars().take(12).collect::<String>());
+                            lody_telemetry::tracing::warn!(
+                                workspace_id = %ws_id,
+                                error = %err.message,
+                                "failed to resume pending e2ee wipe; isolating workspace"
+                            );
+                            self.record_incompatible_workspace(
+                                &ws_id,
+                                prefix,
+                                "pending_wipe_failed",
+                                format!("pending wipe resume failed: {}", err.message),
+                                false,
+                            )
+                            .await;
+                            outcome.blocked_workspaces.insert(ws_id);
+                        }
+                    }
+                }
+                Err(bad) => {
+                    lody_telemetry::tracing::warn!(
+                        account_hash = ?bad.account_hash,
+                        workspace_id = ?bad.workspace_id,
+                        error = %bad.error,
+                        "unreadable or invalid pending_wipe.json; refusing to mount affected scope"
+                    );
+                    match (bad.account_hash, bad.workspace_id) {
+                        (acc_hash, Some(ws_id)) => {
+                            let prefix = acc_hash
+                                .as_deref()
+                                .map(|h| h.chars().take(12).collect::<String>());
+                            self.record_incompatible_workspace(
+                                &ws_id,
+                                prefix,
+                                "pending_wipe_unreadable",
+                                format!("pending_wipe.json unreadable: {}", bad.error),
+                                false,
+                            )
+                            .await;
+                            outcome.blocked_workspaces.insert(ws_id);
+                        }
+                        (Some(acc_hash), None) => {
+                            outcome.blocked_account_hashes.insert(acc_hash);
+                        }
+                        (None, None) => {
+                            outcome.blocked_all = true;
+                        }
+                    }
+                }
             }
-            completed.push(ws_id);
         }
         self.bump_state_watch();
-        Ok(completed)
+        outcome
+    }
+
+    /// Startup recovery: resumes all durable `pending_wipe.json` markers across restarts,
+    /// isolating unreadable markers or per-workspace failures so healthy workspaces proceed.
+    pub async fn resume_pending_wipes(&self) -> Vec<String> {
+        self.resume_pending_wipes_for_restore().await.completed
     }
 
     async fn wipe_hashed_workspace_dir(

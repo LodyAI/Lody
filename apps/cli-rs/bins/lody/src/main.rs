@@ -1583,7 +1583,7 @@ fn main() -> ExitCode {
                     .transpose()
                     .map_err(|err| format!("failed to select paired workspace: {err}"))?;
                 #[cfg(feature = "connected")]
-                if let Err(err) = e2ee_bundle
+                let _restored_e2ee = e2ee_bundle
                     .bind_and_restore_selected(
                         &runtime,
                         Arc::clone(&engine_hub),
@@ -1592,10 +1592,7 @@ fn main() -> ExitCode {
                             .as_ref()
                             .map(|ws| (ws.account_id.as_str(), ws.workspace_id.as_str())),
                     )
-                    .await
-                {
-                    return Err(format!("failed to initialize e2ee daemon wiring: {err}"));
-                }
+                    .await;
                 #[cfg(feature = "connected")]
                 if let Some(ws) = selected {
                     let bridge = e2ee_bundle
@@ -1975,7 +1972,7 @@ fn main() -> ExitCode {
                 pair_runtime_profile.take(),
             )
             .and_then(|(rt, hub, bundle)| {
-                bundle.bind_and_restore_sync(&rt, hub, None)?;
+                let _restored = bundle.bind_and_restore_sync(&rt, hub, None);
                 Ok(rt)
             });
             #[cfg(not(feature = "connected"))]
@@ -2762,9 +2759,7 @@ AgNIADBFAiEA7Gh+otrKAgykpKDG3AS1t8MXNmgUPAuMu4etkWgV4Z0CIAQL1Ej+
             None,
         )
         .expect("compose_runtime_connected");
-        bundle
-            .bind_and_restore_sync(&runtime, hub, None)
-            .expect("bind_and_restore_sync");
+        let _restored = bundle.bind_and_restore_sync(&runtime, hub, None);
 
         drop(bundle);
         drop(cloud_bridge);
