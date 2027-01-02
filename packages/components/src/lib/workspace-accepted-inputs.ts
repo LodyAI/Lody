@@ -39,6 +39,7 @@ import {
   type SessionSendRuntime,
 } from './session-send-delivery';
 import type { PendingSessionSend } from './session-pending-sends';
+import { compressSessionImage } from './session-image-compression';
 import { throwIfSendAborted } from './session-send-resources';
 import {
   getCanonicalWorkspaceTransportProvider,
@@ -661,11 +662,41 @@ export function createWorkspaceAcceptedInputs(args: {
           if (!source) {
             throw new SessionInputNotSentError(text('sessions.sendError'));
           }
-          const bytes = new Uint8Array(await source.arrayBuffer());
+          let kind: 'image' | 'file' = attachment.kind;
+          let fileName = sanitizeAttachmentFileName(attachment.name);
+          let mimeType = attachment.mimeType?.trim() || 'application/octet-stream';
+          let payloadBlob: Blob = source;
+          if (attachment.kind === 'image') {
+            const sourceFile = new File([source], fileName, {
+              type: attachment.mimeType?.trim() || '',
+              lastModified: attachment.lastModified,
+            });
+            try {
+              const prepared = await compressSessionImage(sourceFile, { signal });
+              throwIfSendAborted(signal);
+              if (prepared.kind === 'fallback-file') {
+                kind = 'file';
+                fileName = sanitizeAttachmentFileName(prepared.file.name);
+                mimeType = prepared.file.type?.trim() || mimeType;
+                payloadBlob = prepared.file;
+              } else {
+                kind = 'image';
+                fileName = sanitizeAttachmentFileName(prepared.file.name);
+                mimeType = prepared.file.type;
+                payloadBlob = prepared.file;
+              }
+            } catch (error) {
+              throwIfSendAborted(signal);
+              throw new SessionInputNotSentError(
+                error instanceof Error ? error.message : text('sessions.sendError')
+              );
+            }
+          }
+          const bytes = new Uint8Array(await payloadBlob.arrayBuffer());
           const descriptor: CanonicalWorkspaceAttachmentDescriptor = {
-            kind: attachment.kind,
-            fileName: sanitizeAttachmentFileName(attachment.name),
-            mimeType: attachment.mimeType?.trim() || 'application/octet-stream',
+            kind,
+            fileName,
+            mimeType,
             sizeBytes: bytes.byteLength,
           };
           descriptors.push(descriptor);

@@ -5752,4 +5752,157 @@ describe('Phase 3C legacy IndexedDB outbox drain & reconciliation', () => {
       })
     ).toBe(false);
   });
+
+  it('runs compressSessionImage before canonical attachment staging so oversized and non-raster images fall back to file instead of violating image limits', async () => {
+    const factory = new IDBFactory();
+    const stagedDescriptors: Array<{ kind: string; fileName: string; mimeType: string }> = [];
+    const submittedDescriptors: Array<{ kind: string; fileName: string; mimeType: string }> = [];
+
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createInputTransport: () => ({
+        cloudDirectOnly: true,
+        submit: vi.fn(async (params) => {
+          for (const item of params.attachments ?? []) {
+            submittedDescriptors.push({
+              kind: item.kind,
+              fileName: item.fileName,
+              mimeType: item.mimeType,
+            });
+          }
+          return 'accepted' as const;
+        }),
+        lookupReceipt: vi.fn(async () => 'accepted' as const),
+        stopTurn: vi.fn(async () => 'applied' as const),
+        stageAttachments: vi.fn(async (params) => {
+          for (const item of params.attachments) {
+            stagedDescriptors.push({
+              kind: item.kind,
+              fileName: item.fileName,
+              mimeType: item.mimeType,
+            });
+          }
+          return {
+            received: params.attachments.map((a) => a.sizeBytes),
+            verified: params.attachments.map((a) => a.sizeBytes),
+            ready: true,
+            submitted: false,
+          };
+        }),
+        cancelAttachmentStaging: vi.fn(async () => true),
+      }),
+    });
+    cleanup.push(() => setCanonicalWorkspaceTransportProvider(null));
+
+    const fakeStore = {
+      getState: () => ({ mq: [] }),
+      commitState: async () => {},
+      history: { indexOf: () => -1, turn: () => undefined },
+      sessionData: {
+        history: { readTurn: async () => ({ state: 'missing' as const }) },
+        inputAcceptance: {
+          targetMachineId: 'target-machine',
+          accept: async () => ({ status: 'accepted' as const, turnId: 'unused', active: true }),
+          acceptAndDispatch: async () => ({
+            status: 'accepted' as const,
+            turnId: 'unused',
+            active: true,
+          }),
+          lookup: async () => ({ status: 'unobserved' as const }),
+        },
+      },
+      dispose: () => {},
+    };
+    const resources = createSessionSendResources({
+      acquire: async () => fakeStore as never,
+      releaseRef: () => {},
+    });
+    const owner = createWorkspaceAcceptedInputs({
+      runtime: {
+        contentMode: 'plaintext',
+        repo: {
+          getDocMeta: async (roomId: string) =>
+            roomId === getSessionRoomId('input-session' as SessionId)
+              ? {
+                  meta: {
+                    id: 'input-session',
+                    machineId: 'target-machine',
+                    historyBackend: 'roost',
+                  },
+                }
+              : roomId ===
+                  getMachineRoomId(
+                    'target-machine' as NonNullable<PendingSessionSend['targetMachineId']>
+                  )
+                ? {
+                    meta: {
+                      id: 'target-machine',
+                      protocolCapabilities: {
+                        ...CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+                      },
+                    },
+                  }
+                : undefined,
+        },
+        sendResources: resources,
+      } as unknown as WorkspaceRuntime,
+      accountId: 'source-user',
+      workspaceId: 'ws-img-compress',
+      idbFactory: factory,
+      visible: async () => false,
+    });
+    cleanup.push(async () => {
+      await owner.dispose();
+      await resources.dispose();
+    });
+
+    const pngHeader = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
+    const oversizedPng = new Uint8Array(5 * 1024 * 1024 + 1024);
+    oversizedPng.set(pngHeader, 0);
+
+    const id = '55555555-5555-4555-8555-555555555555';
+    owner.enqueue({
+      ...send(id, {
+        workspaceId: 'ws-img-compress',
+        attachments: [
+          {
+            id: 'att-small-png',
+            kind: 'image',
+            name: 'small.png',
+            mimeType: 'image/png',
+            lastModified: 1,
+            source: new Blob([pngHeader], { type: 'image/png' }),
+          },
+          {
+            id: 'att-heic',
+            kind: 'image',
+            name: 'photo.heic',
+            mimeType: 'image/heic',
+            lastModified: 1,
+            source: new Blob([new Uint8Array([0x00, 0x00, 0x00, 0x18])], { type: 'image/heic' }),
+          },
+          {
+            id: 'att-big-png',
+            kind: 'image',
+            name: 'huge.png',
+            mimeType: 'image/png',
+            lastModified: 1,
+            source: new Blob([oversizedPng], { type: 'image/png' }),
+          },
+        ],
+      }),
+      historyBackend: 'roost',
+    });
+
+    await vi.waitFor(() => {
+      expect(owner.getSnapshot().find((item) => item.id === id)?.inputState).toBe('confirmed');
+    });
+
+    expect(stagedDescriptors).toEqual([
+      { kind: 'image', fileName: 'small.png', mimeType: 'image/png' },
+      { kind: 'file', fileName: 'photo.heic', mimeType: 'image/heic' },
+      { kind: 'file', fileName: 'huge.png', mimeType: 'image/png' },
+    ]);
+    expect(submittedDescriptors).toEqual(stagedDescriptors);
+  });
 });
