@@ -1469,6 +1469,42 @@ describe('recovery vault settings actions', () => {
     }
   });
 
+  it('keeps This workspace to back up when its backup failed after the password vault was created', async () => {
+    let planState: RecoveryPlan = {
+      hasVault: false,
+      replacing: false,
+      covered: [workspace('a', { kind: 'notSet' })],
+      uncovered: [],
+    };
+    const port = fakeRecoveryPort(planState, {
+      plan: async () => planState,
+      passkeyAvailable: async () => false,
+      createWithPasskey: null,
+      createWithPassword: async () => {
+        planState = {
+          ...planState,
+          hasVault: true,
+          methods: { hasFile: false, hasPassword: true, hasPasskey: false },
+        };
+        return { outcome: 'created', vaultId: 'v'.repeat(32) };
+      },
+      setupWorkspace: async () => ({ outcome: 'Failed', recoverable: false }),
+    });
+    const view = await mount(undefined, {}, port, { workspaceId: 'a' });
+    try {
+      await view.clickId('e2ee-recovery-backup-here');
+      await typeInput('e2ee-recovery-new-password', 'correct-horse-battery-staple');
+      await typeInput('e2ee-recovery-confirm-password', 'correct-horse-battery-staple');
+      await act(async () => dialogButton('e2ee.recovery.createWithPassword')!.click());
+      for (let tick = 0; tick < 20; tick++) await act(async () => {});
+      expect(view.text).not.toContain('e2ee.recovery.replacePending');
+      expect(view.text).not.toContain('e2ee.recovery.setupDone');
+      expect(document.querySelector('[data-testid="e2ee-recovery-backup-here"]')).not.toBeNull();
+    } finally {
+      view.done();
+    }
+  });
+
   it('chains workspace backup when creating a vault from This workspace and avoids a false ready message', async () => {
     let planState: RecoveryPlan = {
       hasVault: false,

@@ -3,6 +3,7 @@ import { REFERRAL_ERROR_KEYS } from '@/lib/referral-attribution';
 import { ConvexError } from 'convex/values';
 import { createFileRoute, Navigate, useNavigate } from '@tanstack/react-router';
 import { useCallback, useState, useEffect, useRef } from 'react';
+import type { PlatformE2eeWorkspaces } from '@lody/platform';
 import { useCloudAction, usePlatform, usePlatformSession } from '@lody/platform/react';
 import { useAtomValue, useSetAtom } from 'jotai';
 import type { E2eeWorkspaceCreateResult } from '@lody/cloud-api';
@@ -11,8 +12,10 @@ import { setWorkspaceContextAtom } from '@/atoms/workspace-context';
 import { cacheWorkspaceInfo } from '@/lib/local-storage-cache';
 import { e2eeWorkspaceCreationFeatureEnabledAtom } from '@/atoms/settings';
 import { E2eeWorkspaceCreationOption } from '@/components/pages/e2ee-workspace-creation-option';
+import { E2eeRecoverySetup } from '@/components/e2ee-recovery-setup';
+import { E2eeStepPage } from '@/components/e2ee/e2ee-step-page';
 import { E2eeSavedCreationRequests } from '@/components/e2ee/e2ee-saved-creation-requests';
-import { isWebAssemblyCryptoAvailable } from '@lody/e2ee-core/protocol';
+import { lacksWasmCrypto } from '@/lib/lacks-wasm-crypto';
 import { isWasmUnavailableError } from '@/lib/e2ee-control-failure';
 import {
   createPreparedE2eeWorkspace,
@@ -191,7 +194,16 @@ function CreateWorkspaceAuthed({
   const creationEnabled =
     useAtomValue(e2eeWorkspaceCreationFeatureEnabledAtom) || moveFrom !== undefined;
   const [encryptedChoice, setEncrypted] = useState<boolean | null>(null);
-  const submitInFlight = useRef(false);
+  const submitInFlight = useRef<false | 'create' | 'delete'>(false);
+  /** One creation can be answered twice: a session check sends it again. */
+  const openedCreated = useRef(false);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const userEditedFormRef = useRef(false);
   const lastSubmittedIntentRef = useRef<PendingE2eeWorkspace | null>(null);
   const [pendingLists, setPendingLists] = useState<PendingE2eeRequestLists>(() =>
@@ -209,7 +221,47 @@ function CreateWorkspaceAuthed({
     loading: organizationsLoading,
     activeOrganization,
   } = useOrganization();
-  const hasExistingWorkspaces = Boolean(organizations && organizations.length > 0);
+  const creationAvailability = useCloudQuery(
+    cloudOperations.billing.getWorkspaceCreationAvailability
+  );
+  const live = {
+    hasExistingWorkspaces: Boolean(organizations && organizations.length > 0),
+    paidRequired: creationAvailability?.canCreateFree === false,
+    requestLists: pendingLists,
+  };
+  const liveRef = useRef(live);
+  liveRef.current = live;
+  /** The page as it was when an encrypted creation started. The server lists and counts the
+   * workspace before its reply is here, which must neither change this page nor open the
+   * workspace ahead of the recovery step. A failure releases it. */
+  const [held, setHeld] = useState<Partial<typeof live> | null>(null);
+  /** The creations still waiting for a reply; a session check can send one again. The first
+   * hold stays in effect until the last of them failed. */
+  const holders = useRef(new Set<object>());
+  const holdPage = useCallback((page: Partial<typeof live>) => {
+    const holder = {};
+    holders.current.add(holder);
+    setHeld((current) => ({ ...page, ...current }));
+    return () => {
+      if (holders.current.delete(holder) && holders.current.size === 0) setHeld(null);
+    };
+  }, []);
+  const releasePage = useCallback(() => {
+    holders.current.clear();
+    setHeld(null);
+  }, []);
+  /** The person took over the form, so the page follows the account again. */
+  const takeOverForm = () => {
+    userEditedFormRef.current = true;
+    lastSubmittedIntentRef.current = null;
+    releasePage();
+  };
+  const { hasExistingWorkspaces, paidRequired, requestLists } = { ...live, ...held };
+  const [lastCreated, setLastCreated] = useState<
+    (E2eeWorkspaceCreateResult & { accountId: string | null }) | null
+  >(null);
+  /** The encrypted workspace this account just created here, while its recovery is open. */
+  const created = lastCreated?.accountId === accountId ? lastCreated : null;
   const willRenderCreateForm = allowExisting === true || !hasExistingWorkspaces;
   /** Stays true: `loading` returns whenever the active workspace changes. */
   const [formReady, setFormReady] = useState(!organizationsLoading && willRenderCreateForm);
@@ -237,9 +289,6 @@ function CreateWorkspaceAuthed({
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [billingInterval, setBillingInterval] = useState<'month' | 'year'>('year');
-  const creationAvailability = useCloudQuery(
-    cloudOperations.billing.getWorkspaceCreationAvailability
-  );
   const [promoRefreshKey, refreshPromoPolicy] = useState(0);
   const newWorkspacePricing = useCloudQuery(
     cloudOperations.billing.getMyNewWorkspacePricing,
@@ -258,7 +307,6 @@ function CreateWorkspaceAuthed({
     isAvailable: slugAvailable,
     error: slugErrorType,
   } = useWorkspaceSlugField(workspaceName);
-  const paidRequired = creationAvailability?.canCreateFree === false;
   // An older server creates encrypted workspaces from free slots only.
   const paidEncryptionUnavailable =
     paidRequired && creationAvailability?.canCreatePaidEncrypted !== true;
@@ -283,6 +331,8 @@ function CreateWorkspaceAuthed({
   );
 
   const setWorkspaceContext = useSetAtom(setWorkspaceContextAtom);
+  /** Runs once the creation is settled and its request cleared, so leaving or reloading from
+   * here can neither lose the workspace nor create it again. */
   const openCreatedWorkspace = useCallback(
     async (
       result:
@@ -290,6 +340,8 @@ function CreateWorkspaceAuthed({
         | { workspaceId: string; slug: string; checkoutPending: true },
       checkoutUrl?: string | null
     ) => {
+      if (openedCreated.current) return;
+      openedCreated.current = true;
       await startMove(result.workspaceId);
       if (accountRef.current !== accountId) return;
       // Desktop opens checkout externally and tracks payment on the billing page.
@@ -307,15 +359,27 @@ function CreateWorkspaceAuthed({
         // its ID to find the saved proof. Neither hint grants access.
         cacheWorkspaceInfo(result.slug, result.workspaceId, result.name);
         writePreferredWorkspaceSlug(result.slug);
+        if (!result.checkoutPending) {
+          // Its recovery comes first; that step opens the workspace.
+          setLastCreated({ ...result, accountId });
+          // Reloading the page of another workspace would ask for one more; open this one.
+          if (allowExisting && mounted.current)
+            void navigateRef.current({
+              to: '/workspace/create',
+              search: { redirect: `/${result.slug}/chat` },
+              replace: true,
+            });
+          return;
+        }
         setWorkspaceContext({ slug: result.slug, workspaceId: result.workspaceId as WorkspaceId });
       }
       await navigateRef.current({
-        to: result.checkoutPending ? '/$workspaceName/settings/billing' : '/$workspaceName/chat',
+        to: '/$workspaceName/settings/billing',
         params: { workspaceName: result.slug },
         replace: true,
       });
     },
-    [accountId, setWorkspaceContext, startMove]
+    [accountId, allowExisting, setWorkspaceContext, startMove]
   );
 
   const refreshPendingLists = useCallback(() => {
@@ -326,6 +390,8 @@ function CreateWorkspaceAuthed({
 
   useEffect(() => {
     setCreating(false);
+    releasePage();
+    openedCreated.current = false;
     setEncrypted(null);
     setResumingRequestId(null);
     setDeletingRequestId(null);
@@ -333,7 +399,7 @@ function CreateWorkspaceAuthed({
     userEditedFormRef.current = false;
     lastSubmittedIntentRef.current = null;
     setPendingLists(readPendingRequestLists(accountId));
-  }, [accountId, platform.e2eeWorkspaces]);
+  }, [accountId, platform.e2eeWorkspaces, releasePage]);
 
   useEffect(() => {
     refreshPendingLists();
@@ -350,7 +416,13 @@ function CreateWorkspaceAuthed({
   // workspace creation, "create another" flows, or requests the user archived/moved past.
   useEffect(() => {
     const port = platform.e2eeWorkspaces;
-    if (!accountId || !accountConfirmed || !isConvexAuthenticated || !port?.prepareCreation)
+    if (
+      created ||
+      !accountId ||
+      !accountConfirmed ||
+      !isConvexAuthenticated ||
+      !port?.prepareCreation
+    )
       return undefined;
     const submitted = lastSubmittedIntentRef.current;
     const activeRequests = readPendingRequestLists(accountId).active;
@@ -376,15 +448,32 @@ function CreateWorkspaceAuthed({
           return null;
         })
       : reconcilePendingE2eeWorkspaces(port, localStorage, accountId, isStillCurrent);
-    void task.then((result) => {
-      refreshPendingLists();
-      if (!result || !isStillCurrent()) return;
+    // The saved requests stay live: they can be archived or deleted meanwhile.
+    const { requestLists: _, ...page } = liveRef.current;
+    const release = holdPage(page);
+    void task.then(async (result) => {
+      // A reply that succeeded cleared the saved request: it counts even when it was sent
+      // again meanwhile, or nothing could resume it.
+      const opens =
+        result &&
+        mounted.current &&
+        accountRef.current === accountId &&
+        submitInFlight.current !== 'delete' &&
+        !userEditedFormRef.current &&
+        // Not when the person submitted or continued another request meanwhile.
+        (!lastSubmittedIntentRef.current || lastSubmittedIntentRef.current.slug === result.slug);
+      if (!opens) {
+        release();
+        refreshPendingLists();
+        return;
+      }
       lastSubmittedIntentRef.current = null;
       setError(null);
       setSavedRequestError(null);
-      void openCreatedWorkspace(result).catch((error: unknown) => {
+      await openCreatedWorkspace(result).catch((error: unknown) => {
         console.error('Failed to open the recovered workspace', error);
       });
+      refreshPendingLists();
     });
     return () => {
       active = false;
@@ -393,16 +482,18 @@ function CreateWorkspaceAuthed({
     accountId,
     accountConfirmed,
     allowExisting,
+    created,
     creationEnabled,
     sessionCheckFailed,
     isConvexAuthenticated,
     platform.e2eeWorkspaces,
     refreshPendingLists,
     openCreatedWorkspace,
+    holdPage,
   ]);
 
   const trimmedWorkspaceName = workspaceName.trim();
-  const hasSavedRequests = pendingLists.active.length > 0 || pendingLists.archived.length > 0;
+  const hasSavedRequests = requestLists.active.length > 0 || requestLists.archived.length > 0;
   const matchingPending =
     [...pendingLists.active, ...pendingLists.archived].find(
       (item) => item.name === trimmedWorkspaceName && item.slug === workspaceSlug
@@ -489,8 +580,17 @@ function CreateWorkspaceAuthed({
       readPreferredWorkspaceSlug()
     );
 
+  /** Workspaces that no saved request is creating: an older request that resumes by itself
+   * does not keep the person from them. */
+  const listsOnlyOther =
+    pendingLists.active.length > 0 &&
+    Boolean(organizations?.length) &&
+    !organizations?.some(({ slug }) => pendingLists.active.some((item) => item.slug === slug));
+
   // 检查用户是否已有组织，如果有则重定向
   useEffect(() => {
+    if (created) return;
+    if (held && (creating || !listsOnlyOther)) return;
     if (!allowExisting && !organizationsLoading && organizations && organizations.length > 0) {
       if (redirect) {
         void followRedirect(redirect);
@@ -513,6 +613,10 @@ function CreateWorkspaceAuthed({
   }, [
     activeOrganization,
     allowExisting,
+    created,
+    creating,
+    listsOnlyOther,
+    held,
     organizations,
     organizationsLoading,
     redirect,
@@ -521,12 +625,36 @@ function CreateWorkspaceAuthed({
     missingSlugMessage,
   ]);
 
+  if (created) {
+    const openWorkspace = () => {
+      // Server create response returns a raw string; brand it for the workspace context atom.
+      setWorkspaceContext({ slug: created.slug, workspaceId: created.workspaceId as WorkspaceId });
+      void navigate({
+        to: '/$workspaceName/chat',
+        params: { workspaceName: created.slug },
+        replace: true,
+      });
+    };
+    return (
+      <E2eeStepPage>
+        <E2eeRecoverySetup
+          workspaceId={created.workspaceId}
+          workspaceName={created.name}
+          accountId={accountId}
+          onDone={openWorkspace}
+          onSkip={openWorkspace}
+        />
+      </E2eeStepPage>
+    );
+  }
+
   if (!formReady || !willRenderCreateForm) {
     return null;
   }
 
-  // Once saved, the new workspace makes its own slug "taken" until navigation.
-  if (creating && organizationsLoading) return null;
+  // Once saved, the new workspace makes its own slug "taken" until navigation. The page of an
+  // encrypted one is held as it was, and stays until its recovery step replaces it.
+  if (creating && organizationsLoading && !held) return null;
 
   const formatE2eeCreateError = (err: unknown) => {
     const refusalReasonKey = e2eeCreateRefusalReasonKey(e2eeCreationErrorCode(err), i18n);
@@ -544,6 +672,13 @@ function CreateWorkspaceAuthed({
               : t('e2ee.create.failed');
   };
 
+  /** Nothing when the same request, sent again, was answered and opened meanwhile. */
+  const createOnce = (port: PlatformE2eeWorkspaces, request: PendingE2eeWorkspace) =>
+    createPreparedE2eeWorkspace(port, localStorage, request).catch((error: unknown) => {
+      if (openedCreated.current) return null;
+      throw error;
+    });
+
   const handleResumePending = async (pending: PendingE2eeWorkspace) => {
     const port = platform.e2eeWorkspaces;
     if (
@@ -554,20 +689,23 @@ function CreateWorkspaceAuthed({
       creating
     )
       return;
-    submitInFlight.current = true;
+    submitInFlight.current = 'create';
+    openedCreated.current = false;
     setCreating(true);
+    const release = holdPage(live);
     setResumingRequestId(pending.requestId);
     setSavedRequestError(null);
     setError(null);
     userEditedFormRef.current = false;
     lastSubmittedIntentRef.current = pending;
     try {
-      const result = await createPreparedE2eeWorkspace(port, localStorage, pending);
-      if (accountRef.current !== accountId) return;
+      const result = await createOnce(port, pending);
+      if (!result || accountRef.current !== accountId) return;
       lastSubmittedIntentRef.current = null;
-      refreshPendingLists();
       await openCreatedWorkspace(result);
+      refreshPendingLists();
     } catch (err) {
+      release();
       refreshPendingLists();
       if (accountRef.current !== accountId) return;
       if (err instanceof Error && err.message === 'e2ee_creation_cancelled') return;
@@ -601,7 +739,7 @@ function CreateWorkspaceAuthed({
       creating
     )
       return;
-    submitInFlight.current = true;
+    submitInFlight.current = 'delete';
     setCreating(true);
     setDeletingRequestId(pending.requestId);
     setSavedRequestError(null);
@@ -638,7 +776,7 @@ function CreateWorkspaceAuthed({
 
   const savedRequestsNode = hasSavedRequests ? (
     <E2eeSavedCreationRequests
-      lists={pendingLists}
+      lists={requestLists}
       busy={creating}
       resumingRequestId={resumingRequestId}
       deletingRequestId={deletingRequestId}
@@ -726,7 +864,8 @@ function CreateWorkspaceAuthed({
       return;
     }
     setCreating(true);
-    submitInFlight.current = true;
+    submitInFlight.current = 'create';
+    openedCreated.current = false;
     setError(null);
     setSavedRequestError(null);
 
@@ -741,8 +880,10 @@ function CreateWorkspaceAuthed({
 
     let submittedIntent: PendingE2eeWorkspace | null = null;
     let isFreshIntent = false;
+    let release: (() => void) | undefined;
     try {
       if (useEncryption) {
+        release = holdPage(live);
         const port = platform.e2eeWorkspaces;
         if (
           !port?.prepareCreation ||
@@ -770,10 +911,9 @@ function CreateWorkspaceAuthed({
           savePendingE2eeWorkspace(localStorage, intent);
           refreshPendingLists();
         }
-        const result = await createPreparedE2eeWorkspace(port, localStorage, intent);
-        if (accountRef.current !== accountId) return;
+        const result = await createOnce(port, intent);
+        if (!result || accountRef.current !== accountId) return;
         lastSubmittedIntentRef.current = null;
-        refreshPendingLists();
         if (result.checkoutPending) {
           // The workspace exists now, so a failed checkout is offered again on its billing page.
           const checkout = await createCheckoutSession({
@@ -790,6 +930,7 @@ function CreateWorkspaceAuthed({
           return;
         }
         await openCreatedWorkspace(result);
+        refreshPendingLists();
         return;
       }
       if (paidRequired) {
@@ -844,6 +985,7 @@ function CreateWorkspaceAuthed({
         }
       }
     } catch (err) {
+      release?.();
       if (
         useEncryption &&
         submittedIntent &&
@@ -902,7 +1044,7 @@ function CreateWorkspaceAuthed({
         (useEncryption &&
           (!platform.e2eeWorkspaces?.prepareCreation ||
             (paidEncryptionUnavailable && !resumableMatchingPending) ||
-            (!isElectronRenderer() && !isWebAssemblyCryptoAvailable())))
+            lacksWasmCrypto()))
       }
       hasExistingWorkspaces={hasExistingWorkspaces}
       movingLocalWorkspace={moveFrom !== undefined}
@@ -919,8 +1061,7 @@ function CreateWorkspaceAuthed({
             paidRequired={paidEncryptionUnavailable && !resumableMatchingPending}
             onChange={(next) => {
               if (!next) {
-                userEditedFormRef.current = true;
-                lastSubmittedIntentRef.current = null;
+                takeOverForm();
               }
               setEncrypted(next);
               setError(null);
@@ -936,14 +1077,12 @@ function CreateWorkspaceAuthed({
       slugErrorType={effectiveSlugErrorType}
       canResetSlug={canResetSlug}
       onWorkspaceNameChange={(value) => {
-        userEditedFormRef.current = true;
-        lastSubmittedIntentRef.current = null;
+        takeOverForm();
         setWorkspaceName(value);
         setError(null);
       }}
       onWorkspaceSlugChange={(value) => {
-        userEditedFormRef.current = true;
-        lastSubmittedIntentRef.current = null;
+        takeOverForm();
         setWorkspaceSlug(value);
         setError(null);
       }}

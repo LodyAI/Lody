@@ -1,6 +1,4 @@
-import { recoveryAvailabilityMessage } from '@/lib/e2ee-actionable-failure';
-import { isElectronRenderer } from '@/lib/electron';
-import { isWebAssemblyCryptoAvailable } from '@lody/e2ee-core/protocol';
+import { lacksWasmCrypto } from '@/lib/lacks-wasm-crypto';
 import { E2eePasswordField } from '../../e2ee/e2ee-password-field';
 import { E2eeWasmUnavailableCard } from '../../e2ee/e2ee-wasm-unavailable-card';
 import { useAtomValue } from 'jotai';
@@ -51,33 +49,15 @@ import {
 } from './recovery-port';
 import { RecoveryNewPasswordFields } from './recovery-new-password-fields';
 import { RecoveryPasskeyField } from './recovery-passkey-field';
-import {
-  RecoverySwitchAddDialog,
-  validRecoveryPasswordInput,
-  type SwitchAddChoice,
-} from './recovery-switch-add-dialog';
-
-/** When this device last opened the account's recovery file successfully. Display only:
- * it proves nothing about other devices and is cleared when the file is replaced. */
-const checkedKey = (accountId: string) => `lody:e2ee:recovery-checked:${accountId}`;
-function readChecked(accountId: string | null | undefined): number | null {
-  if (!accountId) return null;
-  try {
-    const value = Number(localStorage.getItem(checkedKey(accountId)));
-    return Number.isFinite(value) && value > 0 ? value : null;
-  } catch {
-    return null;
-  }
-}
-function writeChecked(accountId: string | null | undefined, at: number | null) {
-  if (!accountId) return;
-  try {
-    if (at === null) localStorage.removeItem(checkedKey(accountId));
-    else localStorage.setItem(checkedKey(accountId), String(at));
-  } catch {
-    // Storage can be unavailable; the date is only a convenience.
-  }
-}
+import { RecoverySwitchAddDialog, type SwitchAddChoice } from './recovery-switch-add-dialog';
+import { validRecoveryPasswordInput } from './recovery-password';
+import { notifyWorkspaceRecoveryChanged, onWorkspaceRecoveryChanged } from './recovery-changes';
+import { isRecoveryWasmUnavailableCode, recoveryErrorKey } from './recovery-error-key';
+import { readRecoveryFileChecked, writeRecoveryFileChecked } from './recovery-file-checked';
+import { createRecoveryVault } from './create-recovery-vault';
+import { planWithVault } from './plan-with-vault';
+import { preferredRecoveryUnlock } from './preferred-recovery-unlock';
+import { recoveryUnlockMethods } from './recovery-unlock-methods';
 
 const flushHeadingTheme = stylex.createTheme(settingsMaterial, {
   headingInset: '0px',
@@ -364,13 +344,6 @@ type Result =
   | { kind: 'opened'; vaultId: string; count: number }
   | { kind: 'error'; code: string; method?: RecoveryUnlockMethod };
 
-const recoveryChangeListeners = new Set<(accountId?: string | null) => void>();
-
-/** Notify mounted `useWorkspaceRecoveryReady` observers that recovery vault state changed. */
-export function notifyWorkspaceRecoveryChanged(accountId?: string | null) {
-  for (const listener of recoveryChangeListeners) listener(accountId);
-}
-
 /** `ready` needs a verified backup. `unknown` covers recovery that is off here or cannot be
  * read; `loading` only the first read of this account and workspace. */
 export type WorkspaceRecoveryReady = 'loading' | 'ready' | 'missing' | 'unknown';
@@ -385,15 +358,11 @@ export function useWorkspaceRecoveryReady(
   const [revision, setRevision] = useState(0);
   const scope = `${accountId ?? ''}:${workspaceId ?? ''}`;
   useEffect(() => {
-    const listener = (changedAccountId?: string | null) => {
+    return onWorkspaceRecoveryChanged((changedAccountId) => {
       if (!changedAccountId || !accountId || changedAccountId === accountId) {
         setRevision((n) => n + 1);
       }
-    };
-    recoveryChangeListeners.add(listener);
-    return () => {
-      recoveryChangeListeners.delete(listener);
-    };
+    });
   }, [accountId]);
   useEffect(() => {
     if (!enabled || !port || !workspaceId) return;
@@ -441,44 +410,6 @@ type WorkspaceBackup = {
   revoked?: boolean;
 };
 
-export function preferredRecoveryUnlock(
-  methods: RecoveryPlan['methods'],
-  passkey: boolean
-): RecoveryUnlockMethod | undefined {
-  if (!methods) return undefined;
-  if (passkey && methods.hasPasskey === true) return 'passkey';
-  if (methods.hasFile) return 'file';
-  if (methods.hasPassword) return 'password';
-  return passkey && methods.hasPasskey !== false ? 'passkey' : undefined;
-}
-
-const isRecoveryWasmUnavailableCode = (code: string) =>
-  code.includes('wasm-unavailable') || code.includes('wasm_unavailable');
-
-const recoveryErrorKey = (code: string, method?: RecoveryUnlockMethod) =>
-  isRecoveryWasmUnavailableCode(code)
-    ? 'e2ee.failure.wasmUnavailable.body'
-    : (recoveryAvailabilityMessage(code) ??
-      (code.includes('e2ee_recovery_disabled')
-        ? 'e2ee.recovery.disabled'
-        : code.includes('e2ee_recovery_mobile-bundle')
-          ? 'e2ee.recovery.mobileBundle'
-          : code.includes('e2ee_recovery_prf-unavailable')
-            ? 'e2ee.recovery.passkeyUnsupported'
-            : code.includes('e2ee_recovery_last-method')
-              ? 'e2ee.recovery.lastMethod'
-              : code.includes('e2ee_recovery_replacing')
-                ? 'e2ee.recovery.replacingElsewhere'
-                : code.includes('e2ee_recovery_exists')
-                  ? 'e2ee.recovery.exists'
-                  : /e2ee_recovery_(?:authentication|invalid-input)/.test(code)
-                    ? method === 'password'
-                      ? 'e2ee.recovery.wrongPassword'
-                      : method === 'passkey'
-                        ? 'e2ee.recovery.wrongPasskey'
-                        : 'e2ee.recovery.wrongFile'
-                    : 'e2ee.recovery.failed'));
-
 /**
  * Account recovery vault controls, enabled by default; desktop main independently honors
  * `LODY_E2EE_RECOVERY_VAULT=off` as an emergency kill switch. The host's recovery port
@@ -495,9 +426,9 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
     onBackToWorkspaces,
   } = useContext(RecoverySectionPlacementContext);
   const { t, i18n } = useTranslation();
-  const [checkedAt, setCheckedAt] = useState(() => readChecked(accountId));
+  const [checkedAt, setCheckedAt] = useState(() => readRecoveryFileChecked(accountId));
   const markChecked = (at: number | null) => {
-    writeChecked(accountId, at);
+    writeRecoveryFileChecked(accountId, at);
     setCheckedAt(at);
   };
   const enabled = useAtomValue(e2eeRecoveryVaultFeatureEnabledAtom);
@@ -951,13 +882,8 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
           : 'e2ee.recovery.replacePending',
     };
   };
-  const unlockMethods: readonly RecoveryUnlockMethod[] = [
-    ...(passkey && hasPasskey !== false ? (['passkey'] as const) : []),
-    ...(hasFile ? (['file'] as const) : []),
-    ...(hasPassword ? (['password'] as const) : []),
-  ];
-  // Without a method list, a passkey may not exist yet; the file always did.
-  const leadUnlock = preferredUnlock ?? (hasFile ? 'file' : unlockMethods[0]);
+  const unlockMethods = recoveryUnlockMethods(methods, passkey);
+  const leadUnlock = unlockMethods[0];
   const backUp = (
     target: string,
     rows: readonly WorkspaceBackup[],
@@ -1445,63 +1371,39 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
     onVaultCreated?: () => void
   ): Promise<Result | undefined> => {
     const ticket = operation.current;
-    const created = await createFn();
-    if (created.outcome !== 'created') return undefined;
-    // Invalidate any earlier in-flight plan read and record the created vault locally so
-    // mode transitions to 'ready' in the same commit without waiting on a slow plan RPC.
-    // Guard only the UI patch so leaving the section never drops markChecked or chained backup.
-    if (operation.current === ticket) {
-      planRequest.current++;
-      setPlan((prev) =>
-        prev
-          ? {
-              ...prev,
-              hasVault: true,
-              replacing: false,
-              methods: {
-                hasFile: method === 'file',
-                hasPassword: method === 'password',
-                hasPasskey: method === 'passkey',
-              },
-            }
-          : prev
-      );
-    }
-    if (method === 'file') markChecked(Date.now());
-    onVaultCreated?.();
-    if (!backupWorkspaceId) return { kind: 'created', vaultId: created.vaultId, method };
-    // The host already backed the workspace up from the vault it created. A backup that
-    // could not even start leaves the vault created with This workspace still to back up.
-    if (created.backup?.outcome === 'Failed')
-      return { kind: 'created', vaultId: created.vaultId, method, pendingBackup: true };
-    if (created.backup)
-      return {
-        kind: 'notice',
-        key:
-          created.backup.outcome === 'Committed' && created.backup.recoverable
-            ? 'e2ee.recovery.setupDone'
-            : 'e2ee.recovery.replacePending',
-      };
+    let vaultCreated = false;
     try {
-      const done = setupOptions
-        ? await port.setupWorkspace(backupWorkspaceId, method, setupOptions)
-        : await port.setupWorkspace(backupWorkspaceId, method);
-      if (done.outcome === 'cancelled') {
-        return { kind: 'created', vaultId: created.vaultId, method, pendingBackup: true };
-      }
+      const created = await createRecoveryVault({
+        create: createFn,
+        onCreated: () => {
+          vaultCreated = true;
+          // Invalidate any earlier in-flight plan read and record the created vault locally so
+          // mode transitions to 'ready' in the same commit without waiting on a slow plan RPC.
+          // Guard only the UI patch so leaving the section never drops markChecked or chained backup.
+          if (operation.current === ticket) {
+            planRequest.current++;
+            setPlan((prev) => prev && planWithVault(prev, method));
+          }
+          if (method === 'file') markChecked(Date.now());
+          onVaultCreated?.();
+        },
+        port,
+        method,
+        workspaceId: backupWorkspaceId,
+        options: setupOptions,
+      });
+      if (!created) return undefined;
+      const { vaultId, backup } = created;
+      if (!backup) return { kind: 'created', vaultId, method };
+      // A backup that did not happen leaves the vault with This workspace still to back up.
+      if (backup === 'cancelled' || backup === 'failed')
+        return { kind: 'created', vaultId, method, pendingBackup: true };
       return {
         kind: 'notice',
-        key:
-          done.outcome === 'Committed' && done.recoverable
-            ? 'e2ee.recovery.setupDone'
-            : 'e2ee.recovery.replacePending',
+        key: backup === 'done' ? 'e2ee.recovery.setupDone' : 'e2ee.recovery.replacePending',
       };
     } catch (error) {
-      const code = error instanceof Error ? error.message : '';
-      if (code.includes('e2ee_recovery_cancelled')) {
-        return { kind: 'created', vaultId: created.vaultId, method, pendingBackup: true };
-      }
-      notifyWorkspaceRecoveryChanged(accountId);
+      if (vaultCreated) notifyWorkspaceRecoveryChanged(accountId);
       throw error;
     }
   };
@@ -1879,7 +1781,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
     </>
   );
 
-  if (!isElectronRenderer() && !isWebAssemblyCryptoAvailable()) {
+  if (lacksWasmCrypto()) {
     return (
       <div {...stylex.props(flushHeadingTheme, styles.stack)} data-testid="e2ee-recovery">
         <E2eeWasmUnavailableCard />

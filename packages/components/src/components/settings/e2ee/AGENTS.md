@@ -51,6 +51,10 @@ Parent settings/component rules apply. Edit `AGENTS.md`, not `CLAUDE.md`.
 - The encrypted chat landing shows one setup prompt at a time: the recovery reminder leads,
   and the next prompt is its child. Nothing shows until the first recovery read answers, so
   a prompt is never replaced while someone uses it.
+- `E2eeRecoverySetup` runs over the same `RecoveryPort` right after `/workspace/create` creates
+  an encrypted workspace, before it opens. It and Settings create vaults through
+  `create-recovery-vault.ts`. Once a vault exists, a retry only backs the workspace up and
+  never creates a second vault. Its one way out, done or Not now, opens the workspace.
 - `RecoveryVaultSection` runs over `RecoveryPort` (`recovery-port.ts`) in Settings, on
   `/recovery` and on the page for a workspace that cannot be opened. The last one passes
   `restoreOnly`: restoring leads in every state, including an unreadable plan, with no backup
