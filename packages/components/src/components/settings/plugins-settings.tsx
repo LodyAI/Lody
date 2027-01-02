@@ -1,7 +1,7 @@
 import { useMemo, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
-import { ArrowLeft, Search, X } from 'lucide-react';
+import { ArrowLeft, ChevronDown, ChevronRight, Search, X } from 'lucide-react';
 import { Alert } from '@lody/ui/alert';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
@@ -20,6 +20,7 @@ import {
   subscribePluginPalette,
 } from '../../plugins/appearance';
 import {
+  isBuiltinClientDigest,
   localizeBuiltinClientManifest,
   resolveLocalizedPluginDescription,
 } from '../../plugins/builtins/manifest-text';
@@ -33,6 +34,7 @@ import { PluginSecretEditorProvider } from '../../plugins/settings-fields';
 import { PluginInstallationSettings } from '../../plugins/shell-surfaces';
 import { CompactRow, CompactSection, SettingsEmptyList } from './compact-layout';
 import {
+  doesPluginMachineRowNeedSetup,
   formatPluginCapabilitySummary,
   isPluginHostSwitchDisabled,
   isPluginRowEnabled,
@@ -43,7 +45,10 @@ import {
   type ResolvedPluginRow,
 } from './plugin-catalog-card';
 import {
+  isPluginFailedPhase,
+  isPluginTransitionPhase,
   MachinePluginInspectorSection,
+  PluginPhaseBadge,
   resolvePluginPhase,
   type PluginInspection,
 } from './plugin-lifecycle-inspector';
@@ -67,6 +72,74 @@ export type PluginsSettingsProps = {
   machineId?: string;
   onBack?: () => void;
 };
+
+export interface GroupedPluginRow {
+  readonly primaryRow: ResolvedPluginRow;
+  readonly machineRows: readonly ResolvedPluginRow[];
+}
+
+/**
+ * Projects workspace catalog rows into unified extension cards when `machineId`
+ * is not scoped (`MachinePluginSettings` stays ungrouped):
+ * 1. Workspace-only built-ins (`0` daemon rows): 1 workspace card + switch.
+ * 2. Two-half built-ins (`isBuiltinClientDigest(entry.digest)` + `>= 1` same-`pluginId`
+ *    daemon rows): 1 unified card whose top-level switch toggles workspace UI only
+ *    (surfacing `"Daemon active on N machine(s)"` when turned off while any daemon has
+ *    `phase !== 'disabled'`, and drilling into unified `Machines` + single-owned-machine
+ *    onboarding when turned on with disabled or `pending_configuration` daemon targets),
+ *    preserving `specs/plugin-system.md` per-machine owner authorization.
+ * 3. Machine-only daemon workflows (`0` compiled workspace rows): 1 card per machine
+ *    with its machine badge.
+ */
+export function groupWorkspacePluginRows(
+  rows: readonly ResolvedPluginRow[]
+): readonly GroupedPluginRow[] {
+  const builtinWorkspacePluginIds = new Set<string>();
+  const machineRowsByPluginId = new Map<string, ResolvedPluginRow[]>();
+
+  for (const row of rows) {
+    if (row.entry.sourceKey === 'workspace' && isBuiltinClientDigest(row.entry.digest)) {
+      builtinWorkspacePluginIds.add(row.entry.pluginId);
+    } else if (row.entry.sourceKey !== 'workspace' && !isBuiltinClientDigest(row.entry.digest)) {
+      const bucket = machineRowsByPluginId.get(row.entry.pluginId);
+      if (bucket) bucket.push(row);
+      else machineRowsByPluginId.set(row.entry.pluginId, [row]);
+    }
+  }
+
+  const claimedWorkspaceIds = new Set<string>();
+  const grouped: GroupedPluginRow[] = [];
+
+  for (const row of rows) {
+    const pluginId = row.entry.pluginId;
+    if (
+      row.entry.sourceKey === 'workspace' &&
+      isBuiltinClientDigest(row.entry.digest) &&
+      !claimedWorkspaceIds.has(pluginId)
+    ) {
+      claimedWorkspaceIds.add(pluginId);
+      grouped.push({
+        primaryRow: row,
+        machineRows: machineRowsByPluginId.get(pluginId) ?? [],
+      });
+      continue;
+    }
+    if (
+      row.entry.sourceKey !== 'workspace' &&
+      !isBuiltinClientDigest(row.entry.digest) &&
+      builtinWorkspacePluginIds.has(pluginId)
+    ) {
+      continue;
+    }
+    grouped.push({ primaryRow: row, machineRows: [] });
+  }
+
+  return grouped;
+}
+
+function isPluginGroupEnabled(group: GroupedPluginRow): boolean {
+  return isPluginRowEnabled(group.primaryRow) || group.machineRows.some(isPluginRowEnabled);
+}
 
 const styles = stylex.create({
   pageStack: {
@@ -268,6 +341,20 @@ const styles = stylex.create({
     lineHeight: text.captionLeading,
     overflowWrap: 'anywhere',
   },
+  machineRowControls: {
+    display: 'inline-flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: space[2],
+  },
+  machineExpandedPanel: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[3],
+    paddingInline: space[4],
+    paddingTop: space[1],
+    paddingBottom: space[4],
+  },
 });
 
 function ExtensionThemeRow({
@@ -315,22 +402,148 @@ function ExtensionThemeRow({
   );
 }
 
+function UnifiedMachineRowItem({
+  machineRow,
+  autoOpenSetup,
+  toggleBusy,
+  onToggleMachine,
+}: {
+  machineRow: ResolvedPluginRow;
+  autoOpenSetup: boolean;
+  toggleBusy: boolean;
+  onToggleMachine?: (machineRow: ResolvedPluginRow, nextChecked: boolean) => void;
+}) {
+  const { t } = useTranslation();
+  const [prevAutoOpen, setPrevAutoOpen] = useState(autoOpenSetup);
+  const [setupNonce, setSetupNonce] = useState(autoOpenSetup ? 1 : 0);
+  const [manualOpen, setManualOpen] = useState<boolean | null>(null);
+
+  if (autoOpenSetup !== prevAutoOpen) {
+    setPrevAutoOpen(autoOpenSetup);
+    if (autoOpenSetup) {
+      setSetupNonce((n) => n + 1);
+      setManualOpen(true);
+    }
+  }
+
+  const defaultExpanded =
+    setupNonce > 0 ||
+    machineRow.phase === 'pending_configuration' ||
+    isPluginFailedPhase(machineRow.phase) ||
+    isPluginTransitionPhase(machineRow.phase) ||
+    Boolean(machineRow.entry.workflowApproval);
+  const expanded = manualOpen ?? defaultExpanded;
+  const hasExpandableBody = Boolean(
+    machineRow.activeInspection || machineRow.entry.workflowApproval
+  );
+  const machineIdKey = machineRow.entry.machineId ?? machineRow.entry.dev.machineId;
+  const machineLabel = machineRow.machineName ?? machineIdKey;
+  const machineEnabled = isPluginRowEnabled(machineRow);
+  const machineSwitchDisabled = isPluginHostSwitchDisabled(machineRow, toggleBusy);
+
+  return (
+    <div data-plugin-machine-row={machineIdKey}>
+      <CompactRow
+        label={machineLabel}
+        disabled={!machineRow.canControlMachine}
+        helper={!machineRow.canControlMachine ? t('settings.plugins.localControl') : undefined}
+      >
+        <div {...stylex.props(styles.machineRowControls)}>
+          {machineRow.phase ? (
+            <PluginPhaseBadge
+              phase={machineRow.phase}
+              pid={machineRow.activeInspection?.pid}
+            />
+          ) : null}
+          {hasExpandableBody ? (
+            <Button
+              type="button"
+              size="small"
+              variant="ghost"
+              aria-expanded={expanded}
+              data-plugin-machine-details={machineIdKey}
+              onClick={() => setManualOpen(!expanded)}
+            >
+              {expanded ? (
+                <ChevronDown size={14} strokeWidth={1.75} absoluteStrokeWidth aria-hidden="true" />
+              ) : (
+                <ChevronRight size={14} strokeWidth={1.75} absoluteStrokeWidth aria-hidden="true" />
+              )}
+              {t('settings.plugins.machineDetailsToggle', 'Details')}
+            </Button>
+          ) : null}
+          <Switch
+            data-plugin-machine-switch={machineIdKey}
+            checked={machineEnabled}
+            disabled={machineSwitchDisabled}
+            aria-label={t(
+              'settings.plugins.togglePluginOnMachine',
+              'Enable {{title}} on {{machine}}',
+              {
+                title: machineRow.manifest.title,
+                machine: machineLabel,
+              }
+            )}
+            onCheckedChange={(nextChecked) => {
+              if (nextChecked && doesPluginMachineRowNeedSetup(machineRow)) {
+                setManualOpen(true);
+                setSetupNonce((n) => n + 1);
+                return;
+              }
+              onToggleMachine?.(machineRow, nextChecked);
+            }}
+          />
+        </div>
+      </CompactRow>
+
+      {expanded && hasExpandableBody ? (
+        <div {...stylex.props(styles.machineExpandedPanel)}>
+          {machineRow.entry.workflowApproval ? (
+            <WorkflowApproval entry={machineRow.entry} machineName={machineRow.machineName} />
+          ) : null}
+          {machineRow.activeInspection ? (
+            <MachinePluginInspectorSection
+              key={`${machineRow.selectionId}:${setupNonce}`}
+              activeInspection={machineRow.activeInspection}
+              machineId={machineRow.entry.dev.machineId}
+              machineName={machineRow.machineName}
+              machineVisible={machineRow.machineVisible}
+              initialForm={setupNonce > 0 ? 'enable' : undefined}
+              canControlMachine={machineRow.canControlMachine}
+              performMachine={machineRow.performMachine}
+              saveSecret={machineRow.saveSecret}
+            />
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function PluginDetailBody({
   row,
+  machineRows = [],
   page,
   workspacePages = true,
   initialForm,
+  initialSetupMachineSelectionId,
   showMachineBadge = false,
   onToggleHost,
   toggleBusy,
+  onToggleMachine,
+  machineBusyIds,
 }: {
   row: ResolvedPluginRow;
+  machineRows?: readonly ResolvedPluginRow[];
   page?: string;
   workspacePages?: boolean;
   initialForm?: 'enable' | 'configure';
+  initialSetupMachineSelectionId?: string;
   showMachineBadge?: boolean;
   onToggleHost: (nextChecked: boolean) => void;
   toggleBusy: boolean;
+  onToggleMachine?: (machineRow: ResolvedPluginRow, nextChecked: boolean) => void;
+  machineBusyIds?: Readonly<Record<string, boolean>>;
 }) {
   const { t } = useTranslation();
   const {
@@ -344,6 +557,7 @@ export function PluginDetailBody({
   const author = normalizePluginAuthor(manifest.author);
   const description = resolveLocalizedPluginDescription(manifest, t);
   const isWorkspaceClient = entry.sourceKey === 'workspace';
+  const hasPairedMachines = isWorkspaceClient && machineRows.length > 0;
   const isEnabled = isPluginRowEnabled(row);
   const switchDisabled = isPluginHostSwitchDisabled(row, toggleBusy);
 
@@ -369,7 +583,7 @@ export function PluginDetailBody({
             <span aria-hidden="true" {...stylex.props(styles.metaDot)}>
               ·
             </span>
-            <span>{formatPluginCapabilitySummary(manifest, t)}</span>
+            <span>{formatPluginCapabilitySummary(manifest, t, hasPairedMachines)}</span>
             {showMachineBadge && !isWorkspaceClient ? (
               <>
                 <span aria-hidden="true" {...stylex.props(styles.metaDot)}>
@@ -427,6 +641,20 @@ export function PluginDetailBody({
             </ul>
           </Alert.Description>
         </Alert.Root>
+      ) : null}
+
+      {hasPairedMachines ? (
+        <CompactSection boxed title={t('settings.plugins.machinesHeading', 'Machines')}>
+          {machineRows.map((machineRow) => (
+            <UnifiedMachineRowItem
+              key={machineRow.selectionId}
+              machineRow={machineRow}
+              autoOpenSetup={initialSetupMachineSelectionId === machineRow.selectionId}
+              toggleBusy={Boolean(machineBusyIds?.[machineRow.selectionId])}
+              onToggleMachine={onToggleMachine}
+            />
+          ))}
+        </CompactSection>
       ) : null}
 
       {isWorkspaceClient && !entry.enabled ? (
@@ -505,6 +733,7 @@ function WorkspacePluginsSettings({
   const [selectedPlugin, setSelectedPlugin] = useState<{
     selectionId: string;
     initialForm?: 'enable' | 'configure';
+    setupMachineSelectionId?: string;
   } | null>(null);
 
   const catalogRevision = useSyncExternalStore(owner.subscribe, owner.snapshot, owner.snapshot);
@@ -615,34 +844,18 @@ function WorkspacePluginsSettings({
       });
   }, [catalogRevision, diagRevision, machineId, machines, overrides, owner, pluginId, t]);
 
+  const displayGroups = useMemo<readonly GroupedPluginRow[]>(
+    () =>
+      machineId
+        ? rows.map((primaryRow) => ({ primaryRow, machineRows: [] }))
+        : groupWorkspacePluginRows(rows),
+    [machineId, rows]
+  );
+
   const showMachineBadge = !machineId;
 
-  const handleHostToggle = (row: ResolvedPluginRow, nextChecked: boolean) => {
-    const { entry, manifest, activeInspection, selectionId, performMachine } = row;
-    if (entry.sourceKey === 'workspace') {
-      setBusyIds((prev) => ({ ...prev, [selectionId]: true }));
-      void runConfirmedAction(
-        t,
-        async () => {
-          await owner.setClientPluginEnabled(entry.pluginId, nextChecked);
-        },
-        {
-          failureTitle: t('common.saveNamedFailed', { name: manifest.title }),
-          offerRetry: false,
-        }
-      ).finally(() => setBusyIds((prev) => ({ ...prev, [selectionId]: false })));
-      return;
-    }
-    if (nextChecked && activeInspection) {
-      const configured = activeInspection.configured;
-      const missingRequired = Object.entries(entry.dev.manifest.config ?? {}).some(
-        ([k, f]) => f.required && !configured.includes(k)
-      );
-      if (entry.dev.manifest.onboarding || missingRequired) {
-        setSelectedPlugin({ selectionId, initialForm: 'enable' });
-        return;
-      }
-    }
+  const handleMachineToggle = (machineRow: ResolvedPluginRow, nextChecked: boolean) => {
+    const { manifest, selectionId, performMachine } = machineRow;
     setBusyIds((prev) => ({ ...prev, [selectionId]: true }));
     void runConfirmedAction(
       t,
@@ -656,12 +869,60 @@ function WorkspacePluginsSettings({
     ).finally(() => setBusyIds((prev) => ({ ...prev, [selectionId]: false })));
   };
 
+  const handleGroupHostToggle = (
+    group: GroupedPluginRow,
+    nextChecked: boolean,
+    options?: { fromDetail?: boolean }
+  ) => {
+    const row = group.primaryRow;
+    const { entry, manifest, selectionId } = row;
+    if (entry.sourceKey === 'workspace') {
+      if (nextChecked && !options?.fromDetail && group.machineRows.length > 0) {
+        const attentionMachines = group.machineRows.filter(
+          (m) => !isPluginRowEnabled(m) || m.phase === 'pending_configuration'
+        );
+        if (attentionMachines.length > 0) {
+          const ownedSetupCandidates = attentionMachines.filter(
+            (m) => m.canControlMachine && doesPluginMachineRowNeedSetup(m)
+          );
+          setSelectedPlugin({
+            selectionId,
+            setupMachineSelectionId:
+              ownedSetupCandidates.length === 1
+                ? ownedSetupCandidates[0]!.selectionId
+                : undefined,
+          });
+        }
+      }
+      setBusyIds((prev) => ({ ...prev, [selectionId]: true }));
+      void runConfirmedAction(
+        t,
+        async () => {
+          await owner.setClientPluginEnabled(entry.pluginId, nextChecked);
+        },
+        {
+          failureTitle: t('common.saveNamedFailed', { name: manifest.title }),
+          offerRetry: false,
+        }
+      ).finally(() => setBusyIds((prev) => ({ ...prev, [selectionId]: false })));
+      return;
+    }
+    if (nextChecked && doesPluginMachineRowNeedSetup(row)) {
+      setSelectedPlugin({ selectionId, initialForm: 'enable' });
+      return;
+    }
+    handleMachineToggle(row, nextChecked);
+  };
+
   if (pluginId) {
     return (
       <div {...stylex.props(!machineId && settingsSurface.container, styles.pageStack)}>
         {onBack ? (
           inSettingsPane && !machineId ? (
-            <SettingsPageBreadcrumb label={rows[0]?.manifest.title ?? pluginId} onBack={onBack} />
+            <SettingsPageBreadcrumb
+              label={displayGroups[0]?.primaryRow.manifest.title ?? pluginId}
+              onBack={onBack}
+            />
           ) : (
             <div {...stylex.props(styles.backRow)}>
               <Button type="button" variant="ghost" size="small" onClick={onBack}>
@@ -670,39 +931,42 @@ function WorkspacePluginsSettings({
             </div>
           )
         ) : null}
-        {rows.map((row) => (
+        {displayGroups.map((group) => (
           <PluginDetailBody
-            key={row.selectionId}
-            row={row}
+            key={group.primaryRow.selectionId}
+            row={group.primaryRow}
+            machineRows={group.machineRows}
             page={page}
             showMachineBadge={showMachineBadge}
             workspacePages={
-              row.entry.sourceKey === 'workspace' ||
+              group.primaryRow.entry.sourceKey === 'workspace' ||
               !rows.some((r) => r.entry.sourceKey === 'workspace' && r.entry.enabled)
             }
-            onToggleHost={(next) => handleHostToggle(row, next)}
-            toggleBusy={Boolean(busyIds[row.selectionId])}
+            onToggleHost={(next) => handleGroupHostToggle(group, next, { fromDetail: true })}
+            toggleBusy={Boolean(busyIds[group.primaryRow.selectionId])}
+            onToggleMachine={handleMachineToggle}
+            machineBusyIds={busyIds}
           />
         ))}
       </div>
     );
   }
 
-  if (rows.length === 0 && machineId) {
+  if (displayGroups.length === 0 && machineId) {
     return null;
   }
 
-  const activeDetailRow = selectedPlugin
-    ? rows.find((row) => row.selectionId === selectedPlugin.selectionId)
+  const activeDetailGroup = selectedPlugin
+    ? displayGroups.find((group) => group.primaryRow.selectionId === selectedPlugin.selectionId)
     : undefined;
   const handleBack = () => setSelectedPlugin(null);
 
-  if (activeDetailRow) {
+  if (activeDetailGroup) {
     return (
       <div {...stylex.props(!machineId && settingsSurface.container, styles.pageStack)}>
         {inSettingsPane && !machineId ? (
           <SettingsPageBreadcrumb
-            label={activeDetailRow.manifest.title}
+            label={activeDetailGroup.primaryRow.manifest.title}
             onBack={handleBack}
           />
         ) : (
@@ -713,24 +977,30 @@ function WorkspacePluginsSettings({
           </div>
         )}
         <PluginDetailBody
-          row={activeDetailRow}
+          row={activeDetailGroup.primaryRow}
+          machineRows={activeDetailGroup.machineRows}
           page={page}
           initialForm={selectedPlugin?.initialForm}
+          initialSetupMachineSelectionId={selectedPlugin?.setupMachineSelectionId}
           showMachineBadge={showMachineBadge}
-          onToggleHost={(next) => handleHostToggle(activeDetailRow, next)}
-          toggleBusy={Boolean(busyIds[activeDetailRow.selectionId])}
+          onToggleHost={(next) =>
+            handleGroupHostToggle(activeDetailGroup, next, { fromDetail: true })
+          }
+          toggleBusy={Boolean(busyIds[activeDetailGroup.primaryRow.selectionId])}
+          onToggleMachine={handleMachineToggle}
+          machineBusyIds={busyIds}
         />
       </div>
     );
   }
 
-  const enabledCount = rows.filter(isPluginRowEnabled).length;
+  const enabledCount = displayGroups.filter(isPluginGroupEnabled).length;
   const hasActiveFilter = filterMode !== 'all' || searchQuery.length > 0;
   const normalizedQuery = searchQuery.trim().toLowerCase();
-  const visibleRows = rows.filter((row) => {
-    if (filterMode === 'enabled' && !isPluginRowEnabled(row)) return false;
+  const visibleGroups = displayGroups.filter((group) => {
+    if (filterMode === 'enabled' && !isPluginGroupEnabled(group)) return false;
     if (!normalizedQuery) return true;
-    const manifest = row.manifest;
+    const manifest = group.primaryRow.manifest;
     const author = normalizePluginAuthor(manifest.author);
     const haystack = [
       manifest.id,
@@ -738,15 +1008,20 @@ function WorkspacePluginsSettings({
       manifest.description ?? '',
       manifest.stage ?? '',
       author?.name ?? '',
-      row.machineName ?? '',
+      group.primaryRow.machineName ?? '',
+      ...group.machineRows.map((m) => m.machineName ?? ''),
     ]
       .join(' ')
       .toLowerCase();
     return haystack.includes(normalizedQuery);
   });
 
-  const clientRows = visibleRows.filter((row) => row.entry.sourceKey === 'workspace');
-  const machineRows = visibleRows.filter((row) => row.entry.sourceKey !== 'workspace');
+  const clientGroups = visibleGroups.filter(
+    (group) => group.primaryRow.entry.sourceKey === 'workspace'
+  );
+  const machineGroups = visibleGroups.filter(
+    (group) => group.primaryRow.entry.sourceKey !== 'workspace'
+  );
 
   return (
     <div {...stylex.props(!machineId && settingsSurface.container, styles.pageStack)}>
@@ -759,7 +1034,7 @@ function WorkspacePluginsSettings({
         </SettingsPageLead>
       ) : null}
 
-      {rows.length > 1 ? (
+      {displayGroups.length > 1 ? (
         <div {...stylex.props(styles.toolbar)}>
           <div
             role="group"
@@ -773,7 +1048,7 @@ function WorkspacePluginsSettings({
               {...stylex.props(styles.filterPill, filterMode === 'all' && styles.filterPillActive)}
             >
               <span>{t('settings.plugins.filterAll', 'All')}</span>
-              <span {...stylex.props(styles.filterCount)}>{rows.length}</span>
+              <span {...stylex.props(styles.filterCount)}>{displayGroups.length}</span>
             </button>
             <button
               type="button"
@@ -820,7 +1095,7 @@ function WorkspacePluginsSettings({
         </div>
       ) : null}
 
-      {visibleRows.length === 0 ? (
+      {visibleGroups.length === 0 ? (
         <SettingsEmptyList
           action={
             hasActiveFilter ? (
@@ -842,49 +1117,59 @@ function WorkspacePluginsSettings({
         </SettingsEmptyList>
       ) : (
         <>
-          {clientRows.length > 0 ? (
+          {clientGroups.length > 0 ? (
             <CompactSection
               boxed
               title={
-                machineRows.length > 0
+                machineGroups.length > 0
                   ? t('settings.plugins.clientSectionTitle', 'Workspace Extensions')
                   : undefined
               }
             >
-              {clientRows.map((row) => (
+              {clientGroups.map((group) => (
                 <PluginCatalogCard
-                  key={row.selectionId}
-                  row={row}
+                  key={group.primaryRow.selectionId}
+                  row={group.primaryRow}
+                  machineRows={group.machineRows}
                   showMachineBadge={showMachineBadge}
-                  toggleBusy={Boolean(busyIds[row.selectionId])}
-                  onOpenDetail={(initialForm) =>
-                    setSelectedPlugin({ selectionId: row.selectionId, initialForm })
+                  toggleBusy={Boolean(busyIds[group.primaryRow.selectionId])}
+                  onOpenDetail={(initialForm, setupMachineSelectionId) =>
+                    setSelectedPlugin({
+                      selectionId: group.primaryRow.selectionId,
+                      initialForm,
+                      setupMachineSelectionId,
+                    })
                   }
-                  onToggleHost={(next) => handleHostToggle(row, next)}
+                  onToggleHost={(next) => handleGroupHostToggle(group, next)}
                 />
               ))}
             </CompactSection>
           ) : null}
 
-          {machineRows.length > 0 ? (
+          {machineGroups.length > 0 ? (
             <CompactSection
               boxed
               title={
-                clientRows.length > 0
+                clientGroups.length > 0
                   ? t('settings.plugins.machineSectionTitle', 'Machine Workflows')
                   : undefined
               }
             >
-              {machineRows.map((row) => (
+              {machineGroups.map((group) => (
                 <PluginCatalogCard
-                  key={row.selectionId}
-                  row={row}
+                  key={group.primaryRow.selectionId}
+                  row={group.primaryRow}
+                  machineRows={group.machineRows}
                   showMachineBadge={showMachineBadge}
-                  toggleBusy={Boolean(busyIds[row.selectionId])}
-                  onOpenDetail={(initialForm) =>
-                    setSelectedPlugin({ selectionId: row.selectionId, initialForm })
+                  toggleBusy={Boolean(busyIds[group.primaryRow.selectionId])}
+                  onOpenDetail={(initialForm, setupMachineSelectionId) =>
+                    setSelectedPlugin({
+                      selectionId: group.primaryRow.selectionId,
+                      initialForm,
+                      setupMachineSelectionId,
+                    })
                   }
-                  onToggleHost={(next) => handleHostToggle(row, next)}
+                  onToggleHost={(next) => handleGroupHostToggle(group, next)}
                 />
               ))}
             </CompactSection>

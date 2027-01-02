@@ -5996,3 +5996,496 @@ it('keeps TranscriptMarkdown blockIds stable across streaming CommonMark fences 
     container.remove();
   }
 });
+
+it('groups two-half extensions into one unified card, drills into inline apiKey onboarding on toggle ON, surfaces active daemon pills when workspace turns OFF, and unifies pluginId deep links', async () => {
+  await import('../src/i18n');
+  const { Provider, createStore } = await import('jotai');
+  const { Toast } = await import('@lody/ui');
+  const { FEEDBACK_TRIAGE_MANIFEST } = await import('@lody/shared/plugins/feedback-triage');
+  const { developerModeEnabledAtom, internalExtensionsBetaEnabledAtom } =
+    await import('../src/atoms/settings');
+  const { MachinePluginSettings, PluginsSettings } =
+    await import('../src/components/settings/plugin-inspector');
+  const { AuthenticatedConvexContext } = await import('../src/hooks/use-authenticated-convex');
+  const { toast, toastManager } = await import('../src/lib/toast');
+  const { builtinClientCatalog, setBuiltinClientPluginEnabled } =
+    await import('../src/plugins/builtins/catalog');
+  const { WorkspaceClientPlugins, WorkspaceClientPluginsContext } =
+    await import('../src/plugins/client-host-provider');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+  const { createWorkspacePluginRegistry } =
+    await import('../src/plugins/workspace-plugin-registry');
+  const { SettingsStoryProviders } = await import('../src/stories/settings-story-shell');
+
+  const workspace = 'ws-unified-single-machine';
+  setBuiltinClientPluginEnabled(workspace, 'instabox', false);
+  setBuiltinClientPluginEnabled(workspace, 'feedback-triage', false);
+  mockedVisibleMachines.machines.set('m-local', { id: 'm-local', name: 'MacBook Pro' });
+
+  const store = createStore();
+  store.set(developerModeEnabledAtom, true);
+  store.set(internalExtensionsBetaEnabledAtom, true);
+
+  const owner = new WorkspaceClientPlugins(workspace, 'unified-single');
+  const reads = new WorkspacePluginReads(workspace);
+  const builtins = builtinClientCatalog(workspace, 'm-local', (entry) =>
+    createWorkspacePluginRegistry(entry, reads, owner)
+  );
+  const instaboxManifest = {
+    ...builtins.find((item) => item.pluginId === 'instabox')!.dev.manifest,
+    machine: 'internal' as const,
+  };
+  const triageDaemonManifest = {
+    ...FEEDBACK_TRIAGE_MANIFEST,
+    machine: 'internal' as const,
+  };
+
+  const recordedOps: string[] = [];
+  let savedApiKey: string | null = null;
+  let instaboxInspection = {
+    lifecycle: 'Disabled',
+    phase: 'disabled' as 'disabled' | 'running',
+    registrations: [] as readonly string[],
+    diagnostics: [] as readonly string[],
+    logs: [] as readonly string[],
+    preferences: {} as Record<string, string | number | boolean>,
+    configured: [] as readonly string[],
+  };
+
+  const makeInstaboxMachineEntry = () => ({
+    workspaceId: workspace,
+    machineId: 'm-local',
+    sourceKey: 'machine:m-local' as const,
+    pluginId: 'instabox',
+    digest: '',
+    enabled: instaboxInspection.phase === 'running',
+    dev: {
+      workspaceId: workspace,
+      machineId: 'm-local',
+      owner: true,
+      manifest: instaboxManifest,
+    },
+    inspection: instaboxInspection,
+    machinePort: {
+      call: async (_method: string, descriptorId: string) =>
+        descriptorId === 'templates'
+          ? { configured: Boolean(savedApiKey), templates: [] }
+          : { configured: Boolean(savedApiKey), sandbox: null },
+    },
+    setSecret: async (fieldKey: string, value: string) => {
+      recordedOps.push(`secret:${fieldKey}:${value}`);
+      if (fieldKey === 'apiKey') savedApiKey = value;
+      instaboxInspection = {
+        ...instaboxInspection,
+        configured: value
+          ? [...new Set([...instaboxInspection.configured, fieldKey])]
+          : instaboxInspection.configured.filter((k) => k !== fieldKey),
+      };
+      return instaboxInspection;
+    },
+    control: async (action: string, changes?: Record<string, unknown>) => {
+      recordedOps.push(`control:${action}`);
+      if (action === 'enable') {
+        if (!savedApiKey) throw new Error('Missing apiKey');
+        instaboxInspection = {
+          ...instaboxInspection,
+          lifecycle: 'Running',
+          phase: 'running',
+          preferences: {
+            ...instaboxInspection.preferences,
+            ...(changes as Record<string, string | number | boolean>),
+          },
+        };
+      } else if (action === 'disable') {
+        instaboxInspection = {
+          ...instaboxInspection,
+          lifecycle: 'Disabled',
+          phase: 'disabled',
+        };
+      }
+      return instaboxInspection;
+    },
+    registry: () => ({}) as never,
+  });
+
+  const triageMachineEntry = {
+    workspaceId: workspace,
+    machineId: 'm-local',
+    sourceKey: 'machine:m-local' as const,
+    pluginId: 'feedback-triage',
+    digest: '',
+    enabled: false,
+    dev: {
+      workspaceId: workspace,
+      machineId: 'm-local',
+      owner: true,
+      manifest: triageDaemonManifest,
+    },
+    inspection: {
+      lifecycle: 'Disabled',
+      phase: 'disabled' as const,
+      registrations: [],
+      diagnostics: [],
+      logs: [],
+      preferences: {},
+      configured: [],
+    },
+    control: async () => ({
+      lifecycle: 'Running',
+      phase: 'running' as const,
+      registrations: [],
+      diagnostics: [],
+      logs: [],
+      preferences: {},
+      configured: [],
+    }),
+    registry: () => ({}) as never,
+  };
+
+  owner.setOnlineMachines(['m-local']);
+  await owner.update([...builtins, makeInstaboxMachineEntry() as never, triageMachineEntry as never]);
+  reads.publish({
+    machines: [
+      {
+        machine: { workspaceId: workspace, machineId: 'm-local' } as never,
+        name: 'MacBook Pro',
+        presence: 'online',
+        agentConfigs: [],
+      },
+    ],
+    plugins: [
+      {
+        pluginId: 'instabox',
+        title: 'InstaBox sandboxes',
+        version: '0.1.2',
+        enabled: false,
+        state: 'disabled',
+        clientDigest: '',
+        machine: { workspaceId: workspace, machineId: 'm-local' } as never,
+      },
+      {
+        pluginId: 'feedback-triage',
+        title: 'Feedback Triage',
+        version: '0.1.0',
+        enabled: false,
+        state: 'disabled',
+        clientDigest: '',
+        machine: { workspaceId: workspace, machineId: 'm-local' } as never,
+      },
+    ],
+  });
+
+  const convexAuth = {
+    authSessionId: 'unified-single-session',
+    isAuthenticated: false,
+    isLoading: false,
+    isRecovering: false,
+    confirmedUnauthenticated: false,
+    claimAutomaticCommand: () => false,
+    requestAuthRecovery: () => {},
+  };
+
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+
+  const renderSettings = (node: import('react').ReactNode) =>
+    root.render(
+      <SettingsStoryProviders>
+        <AuthenticatedConvexContext.Provider value={convexAuth}>
+          <Provider store={store}>
+            <Toast.Provider manager={toastManager}>
+              <WorkspaceClientPluginsContext.Provider value={owner}>
+                {node}
+              </WorkspaceClientPluginsContext.Provider>
+            </Toast.Provider>
+          </Provider>
+        </AuthenticatedConvexContext.Provider>
+      </SettingsStoryProviders>
+    );
+
+  try {
+    await act(async () => renderSettings(<PluginsSettings />));
+
+    // 1. One unified card per two-half extension (no duplicate Machine Workflows cards).
+    expect(container.querySelectorAll('[data-plugin-card="instabox"]')).toHaveLength(1);
+    expect(container.querySelectorAll('[data-plugin-card="feedback-triage"]')).toHaveLength(1);
+    expect(container.textContent).not.toContain('Machine Workflows');
+
+    // 2. Toggling InstaBox ON enables workspace UI immediately, does NOT auto-enable the unconfigured daemon,
+    //    and drills directly into the unified detail pane with the machine's apiKey onboarding form ready.
+    await act(async () => {
+      container.querySelector<HTMLElement>('[data-plugin-host-switch="instabox"]')?.click();
+    });
+
+    expect(owner.findInstallation('workspace', 'instabox')?.enabled).toBe(true);
+    expect(recordedOps).toEqual([]);
+    expect(container.querySelector('[data-plugin-detail-host-switch="instabox"]')).not.toBeNull();
+    expect(container.querySelector('[data-plugin-machine-row="m-local"]')).not.toBeNull();
+    expect(container.textContent).toContain('MacBook Pro');
+    expect(container.textContent).not.toContain('under Machine Workflows');
+
+    const apiKeyInput = container.querySelector<HTMLInputElement>('input[id="plugin-setup-apiKey"]');
+    expect(apiKeyInput).not.toBeNull();
+
+    // Complete onboarding inline: writes apiKey secret first, then enables the daemon on MacBook Pro.
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setValue.call(apiKeyInput, 'ibk_unified_secret');
+      apiKeyInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const setupForm = apiKeyInput!.closest('form')!;
+    await act(async () => {
+      setupForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+
+    expect(recordedOps).toEqual(['secret:apiKey:ibk_unified_secret', 'control:enable']);
+    expect(
+      container
+        .querySelector<HTMLElement>('[data-plugin-machine-switch="m-local"]')
+        ?.getAttribute('aria-checked')
+    ).toBe('true');
+
+    // 3. Return to catalog: card shows "1 machine active"; turning workspace OFF keeps daemon visible via warning pill.
+    const backBtn = [...container.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes('Back')
+    )!;
+    await act(async () => {
+      backBtn.click();
+    });
+
+    const unifiedInstaboxCard = container.querySelector<HTMLElement>('[data-plugin-card="instabox"]')!;
+    expect(
+      unifiedInstaboxCard.querySelector('[data-plugin-machine-status="active"]')?.textContent
+    ).toBe('1 machine active');
+
+    await act(async () => {
+      container.querySelector<HTMLElement>('[data-plugin-host-switch="instabox"]')?.click();
+    });
+    expect(owner.findInstallation('workspace', 'instabox')?.enabled).toBe(false);
+    expect(instaboxInspection.phase).toBe('running');
+    expect(
+      container
+        .querySelector('[data-plugin-card="instabox"] [data-plugin-machine-status="daemon-active"]')
+        ?.textContent
+    ).toBe('Daemon active on 1 machine');
+
+    // 4. Deep-linking <PluginsSettings pluginId="feedback-triage" /> renders ONE unified detail pane.
+    await act(async () => {
+      await owner.setClientPluginEnabled('feedback-triage', true);
+    });
+    await act(async () => renderSettings(<PluginsSettings pluginId="feedback-triage" />));
+
+    expect(
+      container.querySelectorAll('[data-plugin-detail-host-switch="feedback-triage"]')
+    ).toHaveLength(1);
+    expect(container.querySelector('[data-plugin-machine-row="m-local"]')).not.toBeNull();
+    expect(container.textContent).toContain(
+      'Enable Feedback Triage on MacBook Pro above to configure dispatch and swipe actions.'
+    );
+
+    // 5. Per-machine MachinePluginSettings (`machineId` scoped) remains ungrouped and shows daemon rows.
+    await act(async () => renderSettings(<MachinePluginSettings machineId="m-local" />));
+    expect(container.querySelector('[data-plugin-card="instabox"]')).not.toBeNull();
+    expect(container.querySelector('[data-plugin-card="feedback-triage"]')).not.toBeNull();
+  } finally {
+    act(() => toast.dismiss());
+    mockedVisibleMachines.machines.delete('m-local');
+    setBuiltinClientPluginEnabled(workspace, 'instabox', false);
+    setBuiltinClientPluginEnabled(workspace, 'feedback-triage', false);
+    await act(async () => root.unmount());
+    container.remove();
+    await owner.close();
+  }
+});
+
+it('isolates per-machine daemon authorization across owned and shared non-owned machines in the unified detail pane', async () => {
+  await import('../src/i18n');
+  const { Provider, createStore } = await import('jotai');
+  const { Toast } = await import('@lody/ui');
+  const { FEEDBACK_TRIAGE_MANIFEST } = await import('@lody/shared/plugins/feedback-triage');
+  const { developerModeEnabledAtom, internalExtensionsBetaEnabledAtom } =
+    await import('../src/atoms/settings');
+  const { PluginsSettings } = await import('../src/components/settings/plugin-inspector');
+  const { AuthenticatedConvexContext } = await import('../src/hooks/use-authenticated-convex');
+  const { toast, toastManager } = await import('../src/lib/toast');
+  const { builtinClientCatalog, setBuiltinClientPluginEnabled } =
+    await import('../src/plugins/builtins/catalog');
+  const { WorkspaceClientPlugins, WorkspaceClientPluginsContext } =
+    await import('../src/plugins/client-host-provider');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+  const { createWorkspacePluginRegistry } =
+    await import('../src/plugins/workspace-plugin-registry');
+  const { SettingsStoryProviders } = await import('../src/stories/settings-story-shell');
+
+  const workspace = 'ws-unified-mixed-ownership';
+  setBuiltinClientPluginEnabled(workspace, 'feedback-triage', false);
+  mockedVisibleMachines.machines.set('m-owned', { id: 'm-owned', name: 'Owned Mac' });
+  mockedVisibleMachines.machines.set('m-shared', { id: 'm-shared', name: 'Shared Cloud' });
+
+  const store = createStore();
+  store.set(developerModeEnabledAtom, true);
+  store.set(internalExtensionsBetaEnabledAtom, true);
+
+  const owner = new WorkspaceClientPlugins(workspace, 'unified-mixed-auth');
+  const reads = new WorkspacePluginReads(workspace);
+  const builtins = builtinClientCatalog(workspace, 'm-owned', (entry) =>
+    createWorkspacePluginRegistry(entry, reads, owner)
+  );
+  const triageDaemonManifest = {
+    ...FEEDBACK_TRIAGE_MANIFEST,
+    machine: 'internal' as const,
+  };
+
+  const machineActions: Array<{ machineId: string; action: string }> = [];
+  let ownedPhase: 'disabled' | 'running' = 'disabled';
+
+  const ownedMachineEntry = {
+    workspaceId: workspace,
+    machineId: 'm-owned',
+    sourceKey: 'machine:m-owned' as const,
+    pluginId: 'feedback-triage',
+    digest: '',
+    enabled: false,
+    dev: {
+      workspaceId: workspace,
+      machineId: 'm-owned',
+      owner: true,
+      manifest: triageDaemonManifest,
+    },
+    inspection: {
+      lifecycle: 'Disabled',
+      phase: 'disabled' as const,
+      registrations: [],
+      diagnostics: [],
+      logs: [],
+      preferences: {},
+      configured: [],
+    },
+    control: async (action: string) => {
+      machineActions.push({ machineId: 'm-owned', action });
+      ownedPhase = action === 'enable' ? 'running' : 'disabled';
+      return {
+        lifecycle: ownedPhase === 'running' ? 'Running' : 'Disabled',
+        phase: ownedPhase,
+        registrations: [],
+        diagnostics: [],
+        logs: [],
+        preferences: {},
+        configured: [],
+      };
+    },
+    registry: () => ({}) as never,
+  };
+
+  const sharedMachineEntry = {
+    workspaceId: workspace,
+    machineId: 'm-shared',
+    sourceKey: 'machine:m-shared' as const,
+    pluginId: 'feedback-triage',
+    digest: '',
+    enabled: false,
+    dev: {
+      workspaceId: workspace,
+      machineId: 'm-shared',
+      owner: false,
+      manifest: triageDaemonManifest,
+    },
+    inspection: {
+      lifecycle: 'Disabled',
+      phase: 'disabled' as const,
+      registrations: [],
+      diagnostics: [],
+      logs: [],
+      preferences: {},
+      configured: [],
+    },
+    // Even if a transport callback existed, owner: false must gate canControlMachine to false.
+    control: async (action: string) => {
+      machineActions.push({ machineId: 'm-shared', action });
+      throw new Error('Unowned machine must never be controlled');
+    },
+    registry: () => ({}) as never,
+  };
+
+  owner.setOnlineMachines(['m-owned', 'm-shared']);
+  await owner.update([...builtins, ownedMachineEntry as never, sharedMachineEntry as never]);
+
+  const convexAuth = {
+    authSessionId: 'unified-mixed-session',
+    isAuthenticated: false,
+    isLoading: false,
+    isRecovering: false,
+    confirmedUnauthenticated: false,
+    claimAutomaticCommand: () => false,
+    requestAuthRecovery: () => {},
+  };
+
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+
+  try {
+    await act(async () =>
+      root.render(
+        <SettingsStoryProviders>
+          <AuthenticatedConvexContext.Provider value={convexAuth}>
+            <Provider store={store}>
+              <Toast.Provider manager={toastManager}>
+                <WorkspaceClientPluginsContext.Provider value={owner}>
+                  <PluginsSettings />
+                </WorkspaceClientPluginsContext.Provider>
+              </Toast.Provider>
+            </Provider>
+          </AuthenticatedConvexContext.Provider>
+        </SettingsStoryProviders>
+      )
+    );
+
+    // 1. Single unified card for feedback-triage across 2 paired machines.
+    expect(container.querySelectorAll('[data-plugin-card="feedback-triage"]')).toHaveLength(1);
+
+    // 2. Toggling the card ON enables workspace UI and drills into the unified detail view without auto-enabling either machine.
+    await act(async () => {
+      container.querySelector<HTMLElement>('[data-plugin-host-switch="feedback-triage"]')?.click();
+    });
+    expect(owner.findInstallation('workspace', 'feedback-triage')?.enabled).toBe(true);
+    expect(machineActions).toEqual([]);
+
+    const ownedSwitch = container.querySelector<HTMLElement>(
+      '[data-plugin-machine-switch="m-owned"]'
+    )!;
+    const sharedSwitch = container.querySelector<HTMLElement>(
+      '[data-plugin-machine-switch="m-shared"]'
+    )!;
+    expect(ownedSwitch).not.toBeNull();
+    expect(sharedSwitch).not.toBeNull();
+
+    // 3. Shared non-owned machine switch is disabled (`!canControlMachine`), while Owned Mac switch is interactive.
+    const isSharedDisabled =
+      (sharedSwitch as HTMLButtonElement).disabled === true ||
+      sharedSwitch.getAttribute('aria-disabled') === 'true' ||
+      sharedSwitch.hasAttribute('data-disabled');
+    expect(isSharedDisabled).toBe(true);
+
+    await act(async () => {
+      sharedSwitch.click();
+    });
+    expect(machineActions).toEqual([]);
+    expect(sharedSwitch.getAttribute('aria-checked')).toBe('false');
+
+    // 4. Toggling Owned Mac enables only Owned Mac while Shared Cloud remains disabled.
+    await act(async () => {
+      ownedSwitch.click();
+    });
+    expect(machineActions).toEqual([{ machineId: 'm-owned', action: 'enable' }]);
+    expect(ownedSwitch.getAttribute('aria-checked')).toBe('true');
+    expect(sharedSwitch.getAttribute('aria-checked')).toBe('false');
+  } finally {
+    act(() => toast.dismiss());
+    mockedVisibleMachines.machines.delete('m-owned');
+    mockedVisibleMachines.machines.delete('m-shared');
+    setBuiltinClientPluginEnabled(workspace, 'feedback-triage', false);
+    await act(async () => root.unmount());
+    container.remove();
+    await owner.close();
+  }
+});

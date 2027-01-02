@@ -8522,7 +8522,7 @@
   "extensions.instabox.noMachine": "Подключите машину, прежде чем настраивать InstaBox.",
   "extensions.instabox.machineOfflineLabel": "{{name}} (не в сети)",
   "extensions.instabox.machineOffline": "{{name}} не в сети. Подключите её, чтобы настраивать или управлять песочницами InstaBox.",
-  "extensions.instabox.machineDisabled": "Включите InstaBox sandboxes на {{name}} в разделе рабочих процессов машины, чтобы управлять песочницами.",
+  "extensions.instabox.machineDisabled": "Включите InstaBox sandboxes на {{name}} выше, чтобы управлять песочницами.",
   "extensions.instabox.idleMinutes": "Приостановка через {{minutes}} мин простоя",
   "extensions.instabox.adoptHint": "Подключите существующую песочницу по ID (m_…) или имени.",
   "extensions.instabox.adoptAction": "Подключить",
@@ -11286,5 +11286,16 @@
   "extensions.worktrees.detached": "(отсоединена)",
   "extensions.worktrees.lockState.unknown": "неизвестно",
   "extensions.worktrees.lockState.locked": "заблокировано",
-  "extensions.worktrees.lockState.unlocked": "разблокировано"
+  "extensions.worktrees.lockState.unlocked": "разблокировано",
+  "extensions.feedbackTriage.machineDisabledInSettings": "Включите Разбор отзывов на {{name}} выше, чтобы настроить отправку и жесты свайпа.",
+  "settings.plugins.machinesHeading": "Машины",
+  "settings.plugins.daemonActiveOne": "Демон активен на 1 машине",
+  "settings.plugins.daemonActiveCount": "Демон активен на {{count}} машинах",
+  "settings.plugins.machinesActiveOne": "Активна 1 машина",
+  "settings.plugins.machinesActiveCount": "Активно машин: {{count}}",
+  "settings.plugins.pendingSetupOnMachine": "Ожидает настройки на {{machine}}",
+  "settings.plugins.pendingSetupCount": "Ожидает настройки на {{count}} машинах",
+  "settings.plugins.noMachinesActive": "Нет активных машин",
+  "settings.plugins.togglePluginOnMachine": "Включить {{title}} на {{machine}}",
+  "settings.plugins.machineDetailsToggle": "Подробнее"
 }

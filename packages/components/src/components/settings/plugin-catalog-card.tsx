@@ -279,12 +279,28 @@ export function isPluginHostSwitchDisabled(
   );
 }
 
+export function doesPluginMachineRowNeedSetup({
+  entry,
+  phase,
+  activeInspection,
+}: Pick<ResolvedPluginRow, 'entry' | 'phase' | 'activeInspection'>): boolean {
+  if (entry.sourceKey === 'workspace' || !activeInspection) return false;
+  if (phase === 'pending_configuration') return true;
+  const configured = activeInspection.configured;
+  const missingRequired = Object.entries(entry.dev.manifest.config ?? {}).some(
+    ([k, f]) => f.required && !configured.includes(k)
+  );
+  return Boolean(entry.dev.manifest.onboarding || missingRequired);
+}
+
 export function formatPluginCapabilitySummary(
   manifest: PluginManifest,
-  t: ReturnType<typeof useTranslation>['t']
+  t: ReturnType<typeof useTranslation>['t'],
+  hasPairedMachineHalf = false
 ): string {
   if (manifest.themes?.length) return t('settings.plugins.capTheme', 'Theme');
-  const caps = pluginCapabilities(manifest);
+  const rawCaps = pluginCapabilities(manifest);
+  const caps = hasPairedMachineHalf ? [...new Set(['client', 'machine', ...rawCaps])] : rawCaps;
   if (caps.length === 0) return t('settings.plugins.client');
   return caps
     .map((cap) => {
@@ -406,14 +422,16 @@ export function PluginAuthorMeta({
 
 export function PluginCatalogCard({
   row,
+  machineRows = [],
   showMachineBadge = false,
   onOpenDetail,
   onToggleHost,
   toggleBusy,
 }: {
   row: ResolvedPluginRow;
+  machineRows?: readonly ResolvedPluginRow[];
   showMachineBadge?: boolean;
-  onOpenDetail: (initialForm?: 'enable' | 'configure') => void;
+  onOpenDetail: (initialForm?: 'enable' | 'configure', setupMachineSelectionId?: string) => void;
   onToggleHost: (nextChecked: boolean) => void;
   toggleBusy: boolean;
 }) {
@@ -423,16 +441,99 @@ export function PluginCatalogCard({
   const description = resolveLocalizedPluginDescription(manifest, t);
   const hasCustomSettings = useHasPluginInstallationSettings(entry);
   const isWorkspaceClient = entry.sourceKey === 'workspace';
+  const hasPairedMachines = isWorkspaceClient && machineRows.length > 0;
   const isEnabled = isPluginRowEnabled(row);
   const isFailedPhase = isPluginFailedPhase(phase);
   const isTransitionPhase = isPluginTransitionPhase(phase);
   const switchDisabled = isPluginHostSwitchDisabled(row, toggleBusy);
 
-  const capSummary = formatPluginCapabilitySummary(manifest, t);
+  const activeMachineRows = hasPairedMachines ? machineRows.filter(isPluginRowEnabled) : [];
+  const failedMachineRows = hasPairedMachines
+    ? machineRows.filter((m) => isPluginFailedPhase(m.phase))
+    : [];
+  const pendingSetupMachineRows = hasPairedMachines
+    ? machineRows.filter(
+        (m) =>
+          m.phase === 'pending_configuration' ||
+          (!isPluginRowEnabled(m) && m.canControlMachine && doesPluginMachineRowNeedSetup(m))
+      )
+    : [];
+  const runningMachineRows = hasPairedMachines
+    ? machineRows.filter(
+        (m) =>
+          isPluginRowEnabled(m) &&
+          m.phase !== 'pending_configuration' &&
+          !isPluginFailedPhase(m.phase)
+      )
+    : [];
+
+  const unifiedMachineStatusPill = (() => {
+    if (!hasPairedMachines) return null;
+    if (!isEnabled) {
+      if (activeMachineRows.length === 0) return null;
+      return (
+        <Badge role="status" tone="warning" data-plugin-machine-status="daemon-active">
+          {activeMachineRows.length === 1
+            ? t('settings.plugins.daemonActiveOne', 'Daemon active on 1 machine')
+            : t('settings.plugins.daemonActiveCount', 'Daemon active on {{count}} machines', {
+                count: activeMachineRows.length,
+              })}
+        </Badge>
+      );
+    }
+    if (failedMachineRows.length > 0 && failedMachineRows[0]!.phase) {
+      return <PluginPhaseBadge phase={failedMachineRows[0]!.phase} />;
+    }
+    if (runningMachineRows.length === 0 && pendingSetupMachineRows.length > 0) {
+      const targetMachine = pendingSetupMachineRows[0]!;
+      return (
+        <Badge role="status" tone="warning" data-plugin-machine-status="pending-setup">
+          {pendingSetupMachineRows.length === 1
+            ? t('settings.plugins.pendingSetupOnMachine', 'Pending setup on {{machine}}', {
+                machine:
+                  targetMachine.machineName ??
+                  targetMachine.entry.machineId ??
+                  targetMachine.entry.dev.machineId,
+              })
+            : t('settings.plugins.pendingSetupCount', 'Pending setup on {{count}} machines', {
+                count: pendingSetupMachineRows.length,
+              })}
+        </Badge>
+      );
+    }
+    if (runningMachineRows.length > 0) {
+      return (
+        <Badge role="status" tone="success" data-plugin-machine-status="active">
+          {runningMachineRows.length === 1
+            ? t('settings.plugins.machinesActiveOne', '1 machine active')
+            : t('settings.plugins.machinesActiveCount', '{{count}} machines active', {
+                count: runningMachineRows.length,
+              })}
+        </Badge>
+      );
+    }
+    return (
+      <Badge role="status" tone="neutral" data-plugin-machine-status="inactive">
+        {t('settings.plugins.noMachinesActive', 'No machines active')}
+      </Badge>
+    );
+  })();
+
+  const capSummary = formatPluginCapabilitySummary(manifest, t, hasPairedMachines);
+  const singleUnifiedSetupMachine =
+    hasPairedMachines &&
+    isEnabled &&
+    runningMachineRows.length === 0 &&
+    pendingSetupMachineRows.length === 1 &&
+    pendingSetupMachineRows[0]!.canControlMachine
+      ? pendingSetupMachineRows[0]
+      : undefined;
   const showSetupCta =
-    !isWorkspaceClient && phase === 'pending_configuration' && canControlMachine;
+    (!isWorkspaceClient && phase === 'pending_configuration' && canControlMachine) ||
+    Boolean(singleUnifiedSetupMachine);
   const hasSettingsAffordance =
     hasCustomSettings ||
+    hasPairedMachines ||
     Boolean(manifest.themes?.length) ||
     (!isWorkspaceClient && Boolean(activeInspection)) ||
     Boolean(entry.workflowApproval);
@@ -454,6 +555,7 @@ export function PluginCatalogCard({
             {!isWorkspaceClient && (isFailedPhase || isTransitionPhase) && phase ? (
               <PluginPhaseBadge phase={phase} />
             ) : null}
+            {unifiedMachineStatusPill}
           </div>
 
           {description ? <p {...stylex.props(styles.cardDescription)}>{description}</p> : null}
@@ -493,7 +595,7 @@ export function PluginCatalogCard({
             variant="secondary"
             size="small"
             disabled={pluginSafeMode() || toggleBusy}
-            onClick={() => onOpenDetail('enable')}
+            onClick={() => onOpenDetail('enable', singleUnifiedSetupMachine?.selectionId)}
           >
             {t('settings.plugins.setUpAction', 'Set up')}
           </Button>

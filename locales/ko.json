@@ -8377,7 +8377,7 @@
   "extensions.instabox.noMachine": "InstaBox를 구성하기 전에 머신을 연결하세요.",
   "extensions.instabox.machineOfflineLabel": "{{name}} (오프라인)",
   "extensions.instabox.machineOffline": "{{name}}이(가) 오프라인입니다. InstaBox 샌드박스를 구성하거나 관리하려면 연결하세요.",
-  "extensions.instabox.machineDisabled": "샌드박스를 관리하려면 머신 워크플로에서 {{name}}의 InstaBox sandboxes를 활성화하세요.",
+  "extensions.instabox.machineDisabled": "샌드박스를 관리하려면 위에서 {{name}}의 InstaBox sandboxes를 활성화하세요.",
   "extensions.instabox.idleMinutes": "{{minutes}}분 유휴 후 일시 중지",
   "extensions.instabox.adoptHint": "기존 샌드박스의 ID(m_…) 또는 이름을 입력하세요.",
   "extensions.instabox.adoptAction": "연결",
@@ -11116,5 +11116,16 @@
   "extensions.worktrees.detached": "(분리됨)",
   "extensions.worktrees.lockState.unknown": "알 수 없음",
   "extensions.worktrees.lockState.locked": "잠김",
-  "extensions.worktrees.lockState.unlocked": "잠금 해제"
+  "extensions.worktrees.lockState.unlocked": "잠금 해제",
+  "extensions.feedbackTriage.machineDisabledInSettings": "디스패치 및 스와이프 작업을 구성하려면 위에서 {{name}}의 피드백 트리아지를 활성화하세요.",
+  "settings.plugins.machinesHeading": "머신",
+  "settings.plugins.daemonActiveOne": "머신 1대에서 데몬 실행 중",
+  "settings.plugins.daemonActiveCount": "머신 {{count}}대에서 데몬 실행 중",
+  "settings.plugins.machinesActiveOne": "머신 1대 활성",
+  "settings.plugins.machinesActiveCount": "머신 {{count}}대 활성",
+  "settings.plugins.pendingSetupOnMachine": "{{machine}} 설정 대기 중",
+  "settings.plugins.pendingSetupCount": "머신 {{count}}대 설정 대기 중",
+  "settings.plugins.noMachinesActive": "활성 머신 없음",
+  "settings.plugins.togglePluginOnMachine": "{{machine}}에서 {{title}} 활성화",
+  "settings.plugins.machineDetailsToggle": "세부 정보"
 }

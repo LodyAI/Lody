@@ -1,4 +1,5 @@
 import { useId, useMemo, useState, type ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { ChevronRight, Plus, RotateCcw, Trash2 } from 'lucide-react';
 import {
@@ -274,15 +275,18 @@ function ActionPresetRow({
 
 function MachineTriageSettingsForm({
   machine,
+  machineName,
   roles,
   projects,
   copy,
 }: {
   machine: MachineRef;
+  machineName: string;
   roles: readonly AgentRoleSummary[];
   projects: readonly ProjectSummary[];
   copy: FeedbackTriageCopy;
 }) {
+  const { t } = useTranslation();
   const lody = useLody();
   const settingsQuery = useQuery(machine, FEEDBACK_TRIAGE_DESCRIPTORS.getSettings, {});
   const saveSettings = useMutation(machine, FEEDBACK_TRIAGE_DESCRIPTORS.saveSettings);
@@ -338,7 +342,13 @@ function MachineTriageSettingsForm({
   if (settingsQuery.status === 'unavailable') {
     return (
       <Alert.Root tone="warning">
-        <Alert.Description>{copy.status.machineDisabled}</Alert.Description>
+        <Alert.Description>
+          {t(
+            'extensions.feedbackTriage.machineDisabledInSettings',
+            'Enable Feedback Triage on {{name}} above to configure dispatch and swipe actions.',
+            { name: machineName }
+          )}
+        </Alert.Description>
       </Alert.Root>
     );
   }
@@ -694,6 +704,7 @@ export function FeedbackTriageSettingsPage({ workspace }: Omit<MachineSettingsPr
         <MachineTriageSettingsForm
           key={targetRow.machine.machineId}
           machine={targetRow.machine}
+          machineName={targetRow.name}
           roles={roles.status === 'ready' ? roles.data.items : []}
           projects={projects.status === 'ready' ? projects.data.items : []}
           copy={copy}
