@@ -37,8 +37,9 @@ holds intent; `apps/cli/src/lib/loro/AGENTS.md` holds the binding one-paragraph 
 `.agents/docs/cli-lib-loro-presence.md` holds the routed-out detail and the diagnosis
 procedure; and the channel definition itself, `LODY_PRESENCE_CHANNEL`
 (`packages/shared/src/presence.ts`), carries the constraint in its own doc comment,
-because that is what an agent editing that file sees first. A new `.claude/skills/lody-loro-sync-stack/SKILL.md` covers the
-channel topology for work that starts outside any of those files.
+because that is what an agent editing that file sees first. The
+[Loro skill](../../../skills/lody-loro-sync-stack/SKILL.md) routes work starting
+elsewhere to the same contracts and diagnostics. Claude links to this copy.
 
 Routing was required, not stylistic: that `AGENTS.md` sat 123 bytes under the 8 KiB gate,
 so the presence topic's explanation moved to `.agents/docs/` and left a required-read
@@ -199,14 +200,3 @@ annotation forwarding, POST pending observation and barrier-age projection each
 fail behavioral assertions; scripts stay outside product source. These synthetic
 results do not identify a production incident's root cause or prove native cleanup,
 remote service behavior, desktop packaging, or non-Linux platforms.
-
-Final validation at base `3ac76bad10f46720517a2ca6929f03de4ef5bb9b`: 37 focused/adjacent
-tests pass; root typechecks/lint, format/format:check, i18n and code-collab/platform/
-CLI-process/public guards pass. `pnpm check` stops in CLI tests (4031 pass, 15 fail,
-one skip); restoring both changed runtime sources to the base reproduces the same
-five failing suites/15 failures and four unhandled errors (iOS simulator, native Git
-fixture and cloudflared IPC). This establishes a baseline failure in this environment,
-not its exact cause; remaining full CI stages were interrupted. `docs status` ran at
-start; final `docs check --base` has the same six absent Kimi/Pi submodule links on
-base/head, zero added errors and no SHA-protected topics. Only validation subprocesses
-strip inherited `GIT_CONFIG_*`; user global configuration is unchanged.

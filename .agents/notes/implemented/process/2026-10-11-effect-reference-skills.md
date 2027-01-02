@@ -9,26 +9,26 @@ PR: https://github.com/LodyAI/Lody/pull/1410
 ## Abstract
 
 Agents need Effect guidance that matches Lody's dependency rather than a moving
-upstream API. Two official skills are installed locally with overrides preserving
-locked versions and behavioral acceptance. Effect 4.0.2 already ships its guide,
+upstream API. The repository adapts two official skills into one Effect workflow
+and a reference for explicit v3 migrations. Both preserve locked versions and
+behavioral acceptance. Effect 4.0.2 already ships its guide,
 examples and implementation source, so a tracked source subtree is not recommended
 for this purpose. No subtree was added; supplementary upstream tests and migration
 guides can be fetched at an explicit release tag/commit when needed.
 
 ## Evidence and ownership
 
-- `pnpm-workspace.yaml` pins Effect and its test helper to 4.0.2. This worktree
-  has no installed dependencies, so the public npm 4.0.2 tarball was inspected
-  in a temporary directory rather than modifying dependency declarations.
+- `pnpm-workspace.yaml` pins Effect and its test helper to 4.0.2. The original
+  inspection used the public npm tarball in a temporary directory.
 - That release contains `AGENTS.md`, `ai-docs` and `src` (about 20 MiB of source,
   356 KiB of examples on the inspection filesystem). Its guide links services,
   Layers, resources, testing and existing-application integration examples.
-- Skills come from [the official repository at the recorded commit](https://github.com/Effect-TS/skills/tree/155c50c911f9c99c294ef8a4461981c5bbe6453e).
+- Both resources derive from [the official repository at the recorded commit](https://github.com/Effect-TS/skills/tree/155c50c911f9c99c294ef8a4461981c5bbe6453e).
   The upstream setup installs latest and the migration considers tests optional.
   Local overrides preserve the catalog and require relevant behavioral tests.
-- Root instructions require the consuming dependency's guide; canonical skills
-  live in `.agents/skills` with Claude symlinks. Refresh provenance and local
-  adjustments are recorded in [the skill README](../../../skills/README.md).
+- Root instructions require the consuming dependency's guide. Claude links to
+  the same [Effect skill](../../../skills/effect-ts/SKILL.md). The
+  [skill README](../../../skills/README.md) records provenance and local changes.
   Existing [Effect guidance](../../../docs/cli-effect-ts.md) owns Lody semantics.
 
 ## Alternatives and recommendation
@@ -51,9 +51,9 @@ an installation-free reference and has an owner for version synchronization.
 The [charter revision](../../proposed/architecture/2026-09-27-effect-lifecycle-migration-roadmap.md#migration-guidance-and-progress)
 adapts the general effect-ts entry into a contract-first Lody lifecycle workflow,
 replacing conflicting upstream installation steps while retaining provenance and
-MIT licensing. The explicitly scoped v3-to-v4 skill and version-matched reference
-policy remain unchanged. Responsibility splitting is optional for large mixed
-modules; ordinary small migrations do not need a prescribed file layout.
+MIT licensing. Keeping the [v3 migration reference](../../../skills/effect-ts/references/v3-to-v4.md)
+under that entry keeps version upgrades out of routine Promise-to-Effect work.
+Responsibility splitting remains optional for large mixed modules.
 
 The follow-up in [#1452](https://github.com/LodyAI/Lody/pull/1452) selects the task
 mode before migration planning and reads the resolved release guide fully once
@@ -71,16 +71,9 @@ are composition operators, not runtime execution entries.
 
 ## Verification limits
 
-This change affects instructions and skills only; dependencies and runtime code
-are unchanged. Tarball inspection verifies reference availability, not Lody
-shutdown/cancellation/synchronization behavior or agent effectiveness. No Lody behavioral
-suite was run for this documentation-only change. Five temporary deterministic
-probes against the exact 4.0.2 npm reference passed on Node 22.22.0: single-failure
-projection, lazy Promise retry, late mutation after an abort-ignoring Promise's
-wait is interrupted, cooperative abort, and ManagedRuntime sharing/release order.
-They use explicit signals rather than sleeps and establish upstream semantics only,
-not integration behavior in this dependency-free worktree. The probes were rerun
-for the #1452 follow-up; the skill metadata validator also passed. Synthetic prompt
-cases have expected outcomes but have not been independently evaluated.
-Document checks and installation verification are reported separately from runtime
-acceptance.
+Inspection of the 4.0.2 tarball established which references ship with Effect.
+Temporary probes on Node 22.22.0 used explicit signals to exercise single-failure
+projection, lazy Promise retry, late writes after a caller stops waiting,
+cooperative cancellation and ManagedRuntime sharing and release order.
+These probes cover upstream semantics only. Lody integration, lifecycle behavior
+and the effectiveness of the guidance require separate evidence.

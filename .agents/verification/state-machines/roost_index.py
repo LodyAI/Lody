@@ -7,14 +7,14 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from check import ROOT, SKILL, require, run_tlc, tlc_tools
+from check import HERE, ROOT, require, run_tlc, tlc_tools
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
-    mapping = json.loads((SKILL / "roost-index.json").read_text())
+    mapping = json.loads((HERE / "roost-index.json").read_text())
     for path, digest in mapping["sources"].items():
         require(hashlib.sha256((ROOT / path).read_bytes()).hexdigest() == digest,
                 f"Review the Roost mapping for {path} before rerunning.")
@@ -24,8 +24,8 @@ def main():
         out.mkdir(parents=True, exist_ok=False)
     print("Product", mapping["syncCommit"], "artifacts", out, flush=True)
     java, jar = tlc_tools()
-    source = (SKILL / "RoostIndex.tla").read_text().replace("MODULE RoostIndex", "MODULE Model")
-    config = (SKILL / "roost-index.cfg").read_text()
+    source = (HERE / "RoostIndex.tla").read_text().replace("MODULE RoostIndex", "MODULE Model")
+    config = (HERE / "roost-index.cfg").read_text()
     for fault, expected in [
         ("none", None), ("omitHead", "BatchFits"), ("wholeRow", "BatchFits"),
         ("early", "Complete"), ("unguarded", "Complete"), ("stale", "Current"),

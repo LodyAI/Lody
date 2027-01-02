@@ -30,8 +30,8 @@ Translation: current
 `apps/cli/src/lib/loro/AGENTS.md` 承载一段绑定规则；
 `.agents/docs/cli-lib-loro-presence.md` 承载路由出去的细节与排查流程；而通道定义本身
 `LODY_PRESENCE_CHANNEL`（`packages/shared/src/presence.ts`）在自己的文档注释里携带该约束，
-因为那是编辑该文件的 agent 最先看到的东西。新增的 `.claude/skills/lody-loro-sync-stack/SKILL.md`
-覆盖通道拓扑，供不是从上述文件开始的工作使用。
+因为那是编辑该文件的 agent 最先看到的东西。从其他位置开始的工作由
+[Loro 技能](../../../skills/lody-loro-sync-stack/SKILL.md)引导至同一套约束和诊断文档。Claude 通过软链接使用这份技能。
 
 路由是必需的，不是风格选择：该 `AGENTS.md` 距离 8 KiB 硬上限只剩 123 字节，因此 presence
 主题的解释部分移入 `.agents/docs/` 并留下必读触发句，这正是本仓库对超大 `AGENTS.md` 给出的
@@ -155,12 +155,3 @@ POST。`close_returned` 只记录该返回；迟到观测仍携带旧代际编�
 调用次数的通知测试。临时消融 annotation 转发、POST pending 观测和 barrier-age 投影，
 各自均触发行为断言失败；脚本不进入产品源码。合成结果不说明生产事故根因，也不证明
 原生清理、远端服务行为、桌面打包或非 Linux 平台。
-
-最终验证基于 `3ac76bad10f46720517a2ca6929f03de4ef5bb9b`：37 项聚焦/相邻测试通过；
-根类型检查/lint、format/format:check、i18n 和 code-collab/platform/CLI-process/public
-守卫通过。`pnpm check` 在 CLI 测试阶段停止（4031 通过、15 失败、1 跳过）；恢复两份
-本次改动的运行时源码为基线后，同样复现 5 个失败套件/15 项失败及 4 个未处理错误
-（iOS simulator、原生 Git 夹具、cloudflared IPC）。这证明当前环境下基线失败，不说明
-其精确根因；其余全量 CI 阶段被中断。开始执行 docs status；最终 docs check --base
-在 base/head 均有同样 6 个未检出的 Kimi/Pi 子模块链接，零新增错误，无 SHA 保护主题。
-仅验证子进程清除继承的 `GIT_CONFIG_*`；用户全局配置未改动。

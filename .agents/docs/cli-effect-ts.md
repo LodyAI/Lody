@@ -17,8 +17,8 @@ Resolve the dependency from the consuming package, read its `effect/AGENTS.md`
 completely once per resolved version in the current context, then follow task-relevant
 links and search `ai-docs`/`src` as needed. Re-read when the version or context is lost.
 A root `node_modules/effect` path is not guaranteed in this pnpm workspace.
-Use the [migration skill](../skills/effect-v3-to-v4/SKILL.md) for an explicit v3
-migration. Both retain Lody's locked-version and behavioral acceptance rules.
+For an explicit v3 migration, also read the
+[migration reference](../skills/effect-ts/references/v3-to-v4.md).
 The [reference decision](../notes/implemented/process/2026-10-11-effect-reference-skills.md)
 explains why a tracked Effect subtree is not currently recommended.
 
@@ -59,9 +59,8 @@ native migration when a feature or fix touches an effectful module. Prefer it in
 the same PR when it directly improves the requested behavior: for example,
 replacing the Promise queue or timer lifecycle responsible for a cancellation bug.
 Select feature/fix mode in the [Effect skill](../skills/effect-ts/SKILL.md) and follow
-the version-matched reading policy above. Review and diagnosis do not initiate a
-migration; an explicit v3 migration additionally uses the
-[migration skill](../skills/effect-v3-to-v4/SKILL.md).
+the [version-matched reading policy](#version-matched-reference). Review and
+diagnosis do not initiate a migration.
 Use existing Effect primitives for ownership, coordination, retry and local
 observability where they simplify that work. Preserve existing telemetry policy.
 

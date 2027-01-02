@@ -74,7 +74,7 @@ directories and is not the rule source. Archives are history, not current author
 For Effect work, use the [Effect skill](.agents/skills/effect-ts/SKILL.md) to select
 review, debug, feature/fix or migration mode, including its version-matched
 `effect/AGENTS.md` read. Explicit v3 migrations also use the
-[migration skill](.agents/skills/effect-v3-to-v4/SKILL.md).
+[migration reference](.agents/skills/effect-ts/references/v3-to-v4.md).
 
 Lifecycle code is moving to native Effect v4. When a feature or fix touches an
 effectful module, assess a small native migration and prefer it in the same PR

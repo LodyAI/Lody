@@ -1,8 +1,6 @@
 #!/usr/bin/env node
 /**
- * Comment scanner for the delete-comment audit
- * (.agents/skills/delete-comment). It lists and counts prose comments; it
- * enforces nothing.
+ * The manual audit in scripts/scan-comments.md uses these ranges and counts.
  *
  * Counted: lines carrying a `//` line comment or a `/*` block comment.
  * Exempt:
