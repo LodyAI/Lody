@@ -21,6 +21,43 @@ import { ACP_AUTHENTICATION_FORM_MAX_BYTES } from '../src/acp-authentication-lim
 import { parseSessionImageThumbnailOptions } from '../src/session-image';
 import { LodyOperationItemSchema } from '../src/session-orchestration';
 
+describe('bot_message contract additions', () => {
+  it('accepts new inbox/replace fields and keeps legacy card rows valid', () => {
+    expect(
+      MessageContentSchema.safeParse({
+        type: 'bot_message',
+        id: 'm1',
+        body: 'hello',
+        inboxCardId: 'card-1',
+        inboxItemIds: ['item-1'],
+        replaces: ['m0'],
+        edited: true,
+      }).success
+    ).toBe(true);
+    expect(
+      MessageContentSchema.safeParse({
+        type: 'bot_message',
+        id: 'm2',
+        body: '',
+        card: {
+          kind: 'next_step',
+          title: 'Next',
+          actions: [{ label: 'Go', intent: { kind: 'bot_prompt', prompt: 'Go' } }],
+        },
+        actionResolutions: {},
+      }).success
+    ).toBe(true);
+    expect(
+      MessageContentSchema.safeParse({
+        type: 'bot_message',
+        id: 'm3',
+        body: '',
+        replaces: Array.from({ length: 9 }, (_, index) => `m${index}`),
+      }).success
+    ).toBe(false);
+  });
+});
+
 describe('message-schemas machine ACP capabilities refresh', () => {
   it('accepts only a persisted config reference for capability probing', () => {
     const request = {

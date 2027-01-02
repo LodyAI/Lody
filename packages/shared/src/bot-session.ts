@@ -6,10 +6,12 @@ import type {
   AgentConfigMeta,
   SessionBotContextKind,
   SessionBotMarker,
+  SessionBotTurnState,
   SessionMeta,
   SessionToCreate,
 } from './schema';
 const BOT_PENDING_DECISION_TITLE_MAX_CHARS = 80;
+const BOT_USER_ACTION_REQUIRED_MAX_CHARS = 60;
 
 /**
  * Builds the ultra-slim Workspace Meta link (`SessionMeta.bot`) that binds
@@ -21,6 +23,8 @@ export const createSessionBotMarker = (options?: {
   contextKey?: string | null;
   pendingDecisionAt?: number | null;
   pendingDecisionTitle?: string | null;
+  turnState?: SessionBotTurnState | null;
+  userActionRequired?: string | null;
 }): SessionBotMarker => {
   const botId = options?.botId?.trim();
   const contextKind =
@@ -39,6 +43,17 @@ export const createSessionBotMarker = (options?: {
   const pendingDecisionTitle = pendingDecisionAt
     ? normalizeBoundedText(options?.pendingDecisionTitle, BOT_PENDING_DECISION_TITLE_MAX_CHARS)
     : undefined;
+  const turnState =
+    options?.turnState === 'working' ||
+    options?.turnState === 'blocked' ||
+    options?.turnState === 'sleeping'
+      ? options.turnState
+      : undefined;
+  const userActionRequired = normalizeBoundedText(
+    options?.userActionRequired,
+    BOT_USER_ACTION_REQUIRED_MAX_CHARS,
+    { collapseWhitespace: true }
+  );
   return {
     version: 1,
     ...(botId ? { botId: botId as BotId } : {}),
@@ -46,6 +61,8 @@ export const createSessionBotMarker = (options?: {
     ...(contextKey ? { contextKey } : {}),
     ...(pendingDecisionAt ? { pendingDecisionAt } : {}),
     ...(pendingDecisionTitle ? { pendingDecisionTitle } : {}),
+    ...(turnState ? { turnState } : {}),
+    ...(userActionRequired ? { userActionRequired } : {}),
   };
 };
 
@@ -60,6 +77,8 @@ export const patchSessionBotMarker = (
     readonly botId?: BotId;
     readonly pendingDecisionAt?: number | null;
     readonly pendingDecisionTitle?: string | null;
+    readonly turnState?: SessionBotTurnState | null;
+    readonly userActionRequired?: string | null;
   }
 ): SessionBotMarker =>
   createSessionBotMarker({
@@ -72,6 +91,11 @@ export const patchSessionBotMarker = (
       patch.pendingDecisionTitle === undefined
         ? existing?.pendingDecisionTitle
         : patch.pendingDecisionTitle,
+    turnState: patch.turnState === undefined ? existing?.turnState : patch.turnState,
+    userActionRequired:
+      patch.userActionRequired === undefined
+        ? existing?.userActionRequired
+        : patch.userActionRequired,
   });
 
 /** Returns the Bot execution context role (`'chat'`, `'trigger'`, `'collab_request'`, or `'channel'`). */
@@ -105,6 +129,27 @@ export const readSessionBotId = (
   if (readSessionBotKind(meta) !== 'v1') return null;
   const botId = meta?.bot?.botId;
   return typeof botId === 'string' && botId.trim() ? (botId.trim() as BotId) : null;
+};
+
+export const readSessionBotTurnState = (
+  meta: Pick<SessionMeta, 'bot'> | null | undefined
+): { readonly turnState?: SessionBotTurnState; readonly userActionRequired?: string } | null => {
+  if (readSessionBotKind(meta) !== 'v1') return null;
+  const turnState =
+    meta?.bot?.turnState === 'working' ||
+    meta?.bot?.turnState === 'blocked' ||
+    meta?.bot?.turnState === 'sleeping'
+      ? meta.bot.turnState
+      : undefined;
+  const userActionRequired = normalizeBoundedText(
+    meta?.bot?.userActionRequired,
+    BOT_USER_ACTION_REQUIRED_MAX_CHARS,
+    { collapseWhitespace: true }
+  );
+  return {
+    ...(turnState ? { turnState } : {}),
+    ...(userActionRequired ? { userActionRequired } : {}),
+  };
 };
 
 /** Reads the transient pending-decision alert hint from a Bot session's metadata. */

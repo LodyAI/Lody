@@ -11102,5 +11102,7 @@
   "sessions.annotation.tool.cover": "Masquer (caviarder)",
   "sessions.annotation.tool.eraser": "Gomme",
   "sessions.videoPreview.frameLocation": "Image {{time}}",
-  "sessions.videoPreview.annotateFrame": "Annoter l’image en pause"
+  "sessions.videoPreview.annotateFrame": "Annoter l’image en pause",
+  "bot.coordinator.blockedStatus": "En attente de réponse",
+  "bot.coordinator.sleepingStatus": "En veille"
 }

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { patchSessionBotMarker, readSessionBotTurnState } from '../src/bot-session';
 import {
   BOT_INBOX_RETENTION_LIMIT,
   applyAgentInboxMutation,
@@ -31,6 +32,30 @@ const baseInput = (
 
 const createCard = (overrides: Partial<CreateAgentInboxCardInput> = {}): BotInboxCardDoc =>
   createAgentInboxCardDoc(baseInput(overrides));
+
+describe('Bot session turn state marker', () => {
+  it('preserves and clears turn state with null patch semantics', () => {
+    const blocked = patchSessionBotMarker(
+      { version: 1, botId: 'bot:primary:ws:user' },
+      {
+        turnState: 'blocked',
+        userActionRequired: 'Pick a branch',
+      }
+    );
+    expect(readSessionBotTurnState({ bot: blocked })).toEqual({
+      turnState: 'blocked',
+      userActionRequired: 'Pick a branch',
+    });
+    const working = patchSessionBotMarker(blocked, {
+      turnState: 'working',
+      userActionRequired: null,
+    });
+    expect(working).toMatchObject({ turnState: 'working' });
+    expect(working.userActionRequired).toBeUndefined();
+    expect(readSessionBotTurnState({ bot: working })).toEqual({ turnState: 'working' });
+    expect(readSessionBotTurnState(undefined)).toBeNull();
+  });
+});
 
 describe('bot inbox card contract', () => {
   it('normalizes defaults and preserves explicit engagement fields', () => {

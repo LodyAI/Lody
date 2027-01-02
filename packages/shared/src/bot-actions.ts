@@ -7,6 +7,7 @@ import {
   WORK_ITEM_ID_MAX_CHARS,
 } from './bot-work-items';
 import type { SessionId } from './ids';
+import type { BotInboxOption } from './bot-inbox';
 
 export const BOT_ACTIONS_MAX_COUNT = 6;
 export const BOT_ACTION_ID_MAX_CHARS = 128;
@@ -444,4 +445,28 @@ export function matchUserMessageToOpenBotCards(input: BotUserCardMatchInput): st
     return [openCards[0]!.key];
   }
   return [];
+}
+
+/** Maps Bot message card actions into the canonical Inbox option shape. */
+export function botCardActionsToInboxOptions(
+  actions: readonly BotActionSpec[],
+  kind: BotCardKind | undefined
+): BotInboxOption[] {
+  const primaryIndex = actions.findIndex((action) => action.tone === 'primary');
+  const recommendedIndex = kind === 'decision' ? (primaryIndex >= 0 ? primaryIndex : 0) : undefined;
+  return actions.map((action, index) => ({
+    id: action.id,
+    label: action.label,
+    ...(action.description ? { description: action.description } : {}),
+    ...(action.tone ? { tone: action.tone } : {}),
+    ...(recommendedIndex === index ? { recommended: true } : {}),
+    action,
+  }));
+}
+
+/** Extracts executable Bot actions from canonical Inbox options. */
+export function botInboxOptionsToCardActions(
+  options: readonly BotInboxOption[] | undefined
+): BotActionSpec[] {
+  return (options ?? []).flatMap((option) => (option.action ? [option.action] : []));
 }

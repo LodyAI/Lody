@@ -11100,5 +11100,7 @@
   "sessions.annotation.tool.cover": "가리기(민감 정보 가림)",
   "sessions.annotation.tool.eraser": "지우개",
   "sessions.videoPreview.frameLocation": "프레임 {{time}}",
-  "sessions.videoPreview.annotateFrame": "일시 정지된 프레임에 주석 달기"
+  "sessions.videoPreview.annotateFrame": "일시 정지된 프레임에 주석 달기",
+  "bot.coordinator.blockedStatus": "응답 대기 중",
+  "bot.coordinator.sleepingStatus": "대기 중"
 }

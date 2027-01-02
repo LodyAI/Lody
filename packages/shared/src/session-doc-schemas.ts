@@ -254,6 +254,10 @@ const historyMessageItemSchema = schema
               (v.files === undefined || Array.isArray(v.files)) &&
               (v.replyTo === undefined || isRecord(v.replyTo)) &&
               (v.linkedSessionIds === undefined || Array.isArray(v.linkedSessionIds)) &&
+              (v.inboxCardId === undefined || typeof v.inboxCardId === 'string') &&
+              (v.inboxItemIds === undefined || Array.isArray(v.inboxItemIds)) &&
+              (v.replaces === undefined || Array.isArray(v.replaces)) &&
+              (v.edited === undefined || typeof v.edited === 'boolean') &&
               (v.card === undefined || isRecord(v.card)) &&
               (v.actionResolutions === undefined || isRecord(v.actionResolutions)) &&
               (v.createdAt === undefined || typeof v.createdAt === 'number')

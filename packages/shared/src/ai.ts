@@ -2537,6 +2537,10 @@ export type MessageContent =
       files?: SessionFilePayload[];
       replyTo?: BotReplyRef;
       linkedSessionIds?: SessionId[];
+      inboxCardId?: string;
+      inboxItemIds?: string[];
+      replaces?: string[];
+      edited?: boolean;
       card?: BotProactiveCardSpec;
       actionResolutions?: Record<string, BotActionResolution>;
       createdAt?: number;

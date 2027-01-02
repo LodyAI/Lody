@@ -4518,6 +4518,10 @@ export const NonSystemNoticeMessageContentSchema = z.discriminatedUnion('type', 
       files: z.array(SessionFileBlockSchema).min(1).max(SESSION_FILE_MAX_COUNT).optional(),
       replyTo: BotReplyRefSchema.optional(),
       linkedSessionIds: BotLinkedSessionIdsSchema.optional(),
+      inboxCardId: SharedTrimmedNonEmptyStringSchema.max(128).optional(),
+      inboxItemIds: z.array(SharedTrimmedNonEmptyStringSchema.max(128)).max(16).optional(),
+      replaces: z.array(SharedTrimmedNonEmptyStringSchema.max(128)).max(8).optional(),
+      edited: z.boolean().optional(),
       card: z
         .unknown()
         .transform((raw) => normalizeBotProactiveCard(raw))

@@ -75,6 +75,84 @@ const makeOperation = (overrides: Partial<StoredLodyOperation> = {}): StoredLody
   ...overrides,
 });
 
+describe('bot_message output additions', () => {
+  it('writes inbox/replace fields and rejects invalid replacement targets', async () => {
+    const data = openSessionData();
+    await data.commands.applyHistoryAction({
+      kind: 'upsert-turn',
+      turn: {
+        id: 'assistant:bot-msg-1',
+        role: 'assistant',
+        timestamp: '2026-01-01T00:00:00Z',
+        items: [],
+        fileDiff: [],
+      },
+    });
+    await data.commands.applyHistoryAction({
+      kind: 'bot-output',
+      turnId: 'assistant:bot-msg-1',
+      output: {
+        kind: 'message',
+        id: 'm0',
+        body: 'first',
+        createdAt: 100,
+      },
+    });
+    await data.commands.applyHistoryAction({
+      kind: 'bot-output',
+      turnId: 'assistant:bot-msg-1',
+      output: {
+        kind: 'message',
+        id: 'm1',
+        body: 'second',
+        inboxCardId: 'card-1',
+        inboxItemIds: ['item-1'],
+        replaces: ['m0'],
+        edited: true,
+        createdAt: 200,
+      },
+    });
+    const read = await data.history.readTurn('assistant:bot-msg-1');
+    expect(read.state).toBe('ready');
+    if (read.state === 'ready') {
+      expect(read.turn.items?.[1]).toMatchObject({
+        type: 'bot_message',
+        id: 'm1',
+        inboxCardId: 'card-1',
+        inboxItemIds: ['item-1'],
+        replaces: ['m0'],
+        edited: true,
+      });
+    }
+    await expect(
+      data.commands.applyHistoryAction({
+        kind: 'bot-output',
+        turnId: 'assistant:bot-msg-1',
+        output: {
+          kind: 'message',
+          id: 'm2',
+          body: 'third',
+          replaces: ['missing'],
+          createdAt: 300,
+        },
+      })
+    ).rejects.toThrow(/unknown replaced message/);
+    await expect(
+      data.commands.applyHistoryAction({
+        kind: 'bot-output',
+        turnId: 'assistant:bot-msg-1',
+        output: {
+          kind: 'message',
+          id: 'm3',
+          body: 'fourth',
+          replaces: ['m0'],
+          createdAt: 400,
+        },
+      })
+    ).rejects.toThrow(/already replaced/);
+  });
+});
+
 describe('operation progress local history writes', () => {
   const operation = () => makeOperation();
   const action = (op = operation()) => ({
