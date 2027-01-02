@@ -10970,5 +10970,5 @@
   "sessions.messageQueue.pausedTag": "一時停止",
   "sessions.editPendingSendSavedToDraft": "入力欄の下書きに復元しました。現在のプロンプトを閉じると編集できます。",
   "extensions.feedbackTriage.title": "フィードバックトリアージ",
-  "extensions.feedbackTriage.cardDescription": "Agent が分析した GitHub Issue・PR・Lody MCP フィードバックをスワイプで処理するトリアージデッキ。MCP ツール注入とカスタム Agent アクションに対応します。"
+  "extensions.feedbackTriage.cardDescription": "Agent が分析した GitHub Issue・PR・ユーザーフィードバックをスワイプで処理するトリアージデッキ。MCP ツール注入とカスタム Agent アクションに対応します。"
 }

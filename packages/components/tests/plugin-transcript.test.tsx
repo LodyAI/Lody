@@ -2120,6 +2120,7 @@ it('FeedbackTriageScreen dispatches customizable left/right/reply actions to Age
   const appliedMutations: unknown[] = [];
   const deckQueryInputs: unknown[] = [];
   let failNextSessionCreate = false;
+  let settingsOpened = 0;
 
   const bindings = {
     PluginSecretField: () => null,
@@ -2221,7 +2222,7 @@ it('FeedbackTriageScreen dispatches customizable left/right/reply actions to Age
     }),
     useLody: () =>
       ({
-        settings: { open: () => {} },
+        settings: { open: () => void settingsOpened++ },
         ui: {
           toast: () => {},
           confirm: async () => true,
@@ -2295,6 +2296,15 @@ it('FeedbackTriageScreen dispatches customizable left/right/reply actions to Age
     expect(container.textContent).toContain('Review it');
     // Without a source date the card still says when it was added.
     expect(container.querySelector('time')?.textContent).toMatch(/^Added \d+ years ago$/);
+
+    // With no repository chosen, pulling feedback leads to settings instead of an Agent.
+    await act(async () => {
+      [...container.querySelectorAll('button')]
+        .find((button) => button.textContent === 'Pull new feedback')!
+        .click();
+    });
+    expect(settingsOpened).toBe(1);
+    expect(createdSessions).toHaveLength(0);
 
     // Closing the pull request acts on GitHub at once; a refusal puts the card back.
     await act(async () => {

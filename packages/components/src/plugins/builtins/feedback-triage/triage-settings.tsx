@@ -505,7 +505,7 @@ function MachineTriageSettingsForm({
             <Input
               aria-label={copy.settings.defaultRepo}
               value={current.defaultRepo ?? ''}
-              placeholder="LodyAI/Lody"
+              placeholder="owner/repo"
               onChange={(event) => setDraft({ ...current, defaultRepo: event.currentTarget.value })}
             />
           </div>

@@ -74,7 +74,7 @@ const deleteCardDescriptor = defineMutation('machine', FEEDBACK_TRIAGE_DESCRIPTO
 export const upsertCardToolDescriptor = defineTool(FEEDBACK_TRIAGE_TOOL_IDS.upsertCard, {
   title: 'Create or update a feedback triage card',
   description:
-    'Insert an analyzed triage card into the Feedback Triage deck. Deduplicates by canonical sourceKey derived from (sourceKind, sourceId, repo): github_issue -> github:issue:<repo>#<num>, github_pr -> github:pr:<repo>#<num>, lody_feedback -> lody:feedback:<id>. When overwrite is omitted/false, returns existing card with deduplicated=true.',
+    'Insert an analyzed triage card into the Feedback Triage deck. Deduplicates by canonical sourceKey derived from (sourceKind, sourceId, repo): github_issue -> github:issue:<repo>#<num>, github_pr -> github:pr:<repo>#<num>, lody_feedback (user feedback from any channel) -> lody:feedback:<id>. When overwrite is omitted/false, returns existing card with deduplicated=true.',
   input: TriageUpsertCardInputSchema,
   output: TriageUpsertCardOutputSchema,
 });
@@ -180,7 +180,7 @@ When \`feedback-triage\` is enabled on this machine, the \`lody-plugin-tools\` M
 
 - \`plugin__feedback-triage__list_cards\`: returns \`sourceKeys\` and card summaries currently in the deck.
 - \`plugin__feedback-triage__upsert_card\`: inserts an analyzed card deduplicated by \`(sourceKind, sourceId, repo)\`.
-  - \`sourceKind\`: \`github_issue\` | \`github_pr\` | \`lody_feedback\` | \`custom\`
+  - \`sourceKind\`: \`github_issue\` | \`github_pr\` | \`lody_feedback\` (user feedback from any channel) | \`custom\`
   - \`sourceId\`: issue/PR number (e.g. \`5565\`) or feedback ID
   - \`title\`, \`summary\`, \`background\` (Markdown), \`nextSteps\` (Markdown), plus optional \`repo\`, \`url\`, \`author\`, \`labels\`, \`priority\` (\`p0\`–\`p3\`), \`sourceCreatedAt\` (ISO timestamp), \`suggestedAction\` (\`left\` | \`right\` | \`skip\`), \`suggestedReason\`, \`rawExcerpt\`.
 - \`plugin__feedback-triage__update_card\`: updates \`status\`, \`assigneeUserId\`, \`note\`, or analysis fields by \`sourceKey\`.

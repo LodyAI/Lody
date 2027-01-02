@@ -84,6 +84,7 @@ export interface FeedbackTriageCopy {
     readonly prAlreadyMerged: (number: number) => string;
     readonly prCloseFailed: (number: number, error: string) => string;
     readonly prReopenFailed: (number: number, error: string) => string;
+    readonly intakeNeedsRepo: string;
     readonly intakeStarted: string;
     readonly intakeFailed: (error: string) => string;
     readonly deduplicated: string;
@@ -139,7 +140,7 @@ const EN_COPY: FeedbackTriageCopy = {
     all: 'All',
     issue: 'Issue',
     pr: 'PR',
-    mcp: 'MCP Feedback',
+    mcp: 'User feedback',
     custom: 'Custom',
   },
   filter: {
@@ -209,6 +210,7 @@ const EN_COPY: FeedbackTriageCopy = {
     prAlreadyMerged: (number) => `PR #${number} was already merged`,
     prCloseFailed: (number, error) => `Failed to close PR #${number}: ${error}`,
     prReopenFailed: (number, error) => `Failed to reopen PR #${number}: ${error}`,
+    intakeNeedsRepo: 'Choose a GitHub repo or project to pull feedback from first.',
     intakeStarted: 'Agent is analyzing new items…',
     intakeFailed: (error) => `Failed to start intake Agent: ${error}`,
     deduplicated: 'Already in deck',
@@ -267,7 +269,7 @@ const ZH_COPY: FeedbackTriageCopy = {
     all: '全部',
     issue: 'Issue',
     pr: 'PR',
-    mcp: 'MCP 反馈',
+    mcp: '用户反馈',
     custom: '其他',
   },
   filter: {
@@ -337,6 +339,7 @@ const ZH_COPY: FeedbackTriageCopy = {
     prAlreadyMerged: (number) => `PR #${number} 此前已合并`,
     prCloseFailed: (number, error) => `关闭 PR #${number} 失败：${error}`,
     prReopenFailed: (number, error) => `重新打开 PR #${number} 失败：${error}`,
+    intakeNeedsRepo: '请先在设置里选择要拉取反馈的 GitHub 仓库或项目。',
     intakeStarted: '已启动 Agent 分析新反馈…',
     intakeFailed: (error) => `启动采集 Agent 失败：${error}`,
     deduplicated: '卡片已存在',

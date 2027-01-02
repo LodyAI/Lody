@@ -127,7 +127,6 @@ export const TriageSettingsSchema = z.object({
 export type TriageSettings = z.infer<typeof TriageSettingsSchema>;
 
 export const DEFAULT_TRIAGE_SETTINGS: TriageSettings = {
-  defaultRepo: 'LodyAI/Lody',
   defaultSortBy: 'priority',
   leftAction: {
     id: 'not-planned',
@@ -172,7 +171,7 @@ export const DEFAULT_TRIAGE_SETTINGS: TriageSettings = {
   defaultRightActionId: 'review-it',
   customReplyTemplate: ['{{reply}}', '', '---', 'Context:', '{{card}}'].join('\n'),
   intakePromptTemplate: [
-    'Pull recent open GitHub issues, pull requests (repo: {{repo}}), and Lody MCP user feedback.',
+    'Pull recent open GitHub issues and pull requests from {{repo}}.',
     'Call `plugin__feedback-triage__list_cards` first to skip items that already have cards.',
     'For each new item, inspect relevant code and context, then call `plugin__feedback-triage__upsert_card` with a crisp summary, full problem background, and concrete next steps.',
   ].join('\n'),
@@ -180,7 +179,7 @@ export const DEFAULT_TRIAGE_SETTINGS: TriageSettings = {
 
 /**
  * Produces a deterministic deduplication key across the workspace/machine for an
- * issue, PR, Lody MCP feedback item, or custom source.
+ * issue, PR, user feedback item, or custom source.
  */
 export function buildTriageSourceKey(input: {
   sourceKind: TriageSourceKind;
@@ -188,7 +187,11 @@ export function buildTriageSourceKey(input: {
   repo?: string;
 }): string {
   const rawId = input.sourceId.trim();
-  const normalizedRepo = input.repo?.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\/+$/, '').toLowerCase();
+  const normalizedRepo = input.repo
+    ?.trim()
+    .replace(/^https?:\/\/github\.com\//i, '')
+    .replace(/\/+$/, '')
+    .toLowerCase();
 
   if (input.sourceKind === 'github_issue' || input.sourceKind === 'github_pr') {
     const numberOnly = rawId.replace(/^#/, '');
@@ -209,7 +212,7 @@ export function formatTriageCardContext(card: TriageCard): string {
       : card.sourceKind === 'github_pr'
         ? 'GitHub PR'
         : card.sourceKind === 'lody_feedback'
-          ? 'Lody MCP Feedback'
+          ? 'User Feedback'
           : 'Custom';
   const metaLines = [
     `- Source: ${sourceLabel} (${card.sourceKey})`,
@@ -265,9 +268,21 @@ export function renderTriagePrompt(
   return rendered.trim();
 }
 
+/**
+ * Whether intake has nowhere to look: its prompt asks for a repository, and
+ * neither a repository nor a project that could imply one is chosen.
+ */
+export function triageIntakeNeedsRepo(settings: TriageSettings): boolean {
+  return (
+    settings.intakePromptTemplate.includes('{{repo}}') &&
+    !settings.defaultRepo?.trim() &&
+    !settings.targetProjectId
+  );
+}
+
 export function renderIntakePrompt(settings: TriageSettings): string {
-  const repo = settings.defaultRepo?.trim() || 'LodyAI/Lody';
-  return settings.intakePromptTemplate.replace(/\{\{repo\}\}/g, repo).trim();
+  const repo = settings.defaultRepo?.trim() || "the current project's GitHub repository";
+  return settings.intakePromptTemplate.replace(/\{\{repo\}\}/g, () => repo).trim();
 }
 
 export const TriageUpsertCardInputSchema = z.object({

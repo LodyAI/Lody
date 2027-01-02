@@ -10972,5 +10972,5 @@
   "sessions.messageQueue.pausedTag": "En pause",
   "sessions.editPendingSendSavedToDraft": "Restauré dans le brouillon. Il apparaîtra une fois la boîte de dialogue fermée.",
   "extensions.feedbackTriage.title": "Triage des retours",
-  "extensions.feedbackTriage.cardDescription": "Pile de cartes glissables pour examiner les issues GitHub, PRs et retours MCP Lody analysés par un agent, avec outils MCP injectés et actions personnalisables."
+  "extensions.feedbackTriage.cardDescription": "Pile de cartes glissables pour examiner les issues GitHub, PRs et retours utilisateurs analysés par un agent, avec outils MCP injectés et actions personnalisables."
 }

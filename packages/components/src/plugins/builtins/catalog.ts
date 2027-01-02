@@ -253,10 +253,10 @@ export function builtinClientCatalog(
     builtin(
       {
         id: 'feedback-triage',
-        version: '0.1.0',
+        version: '0.1.1',
         title: 'Feedback Triage',
         description:
-          'Swipeable triage deck for Agent-analyzed GitHub issues, pull requests, and Lody MCP feedback, with injected MCP card tools and customizable Agent actions.',
+          'Swipeable triage deck for Agent-analyzed GitHub issues, pull requests, and user feedback, with injected MCP card tools and customizable Agent actions.',
         author: { name: 'Lody', official: true },
         stage: 'internal',
         permissions: ['sessions.write'],

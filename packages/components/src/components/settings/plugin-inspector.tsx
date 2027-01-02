@@ -1804,7 +1804,7 @@ function useLocalizedPluginDescription(manifest: PluginManifest): string | undef
     return t(
       'extensions.feedbackTriage.cardDescription',
       manifest.description ??
-        'Swipeable triage deck for Agent-analyzed GitHub issues, pull requests, and Lody MCP feedback, with injected MCP card tools and customizable Agent actions.'
+        'Swipeable triage deck for Agent-analyzed GitHub issues, pull requests, and user feedback, with injected MCP card tools and customizable Agent actions.'
     );
   }
   return manifest.description;

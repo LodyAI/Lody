@@ -9,7 +9,9 @@ import {
   DEFAULT_TRIAGE_SETTINGS,
   FEEDBACK_TRIAGE_DESCRIPTOR_IDS,
   FEEDBACK_TRIAGE_PLUGIN_ID,
+  renderIntakePrompt,
   renderTriagePrompt,
+  triageIntakeNeedsRepo,
   type TriageGetDeckOutput,
   type TriageSettings,
 } from '@lody/shared/plugins/feedback-triage';
@@ -44,7 +46,21 @@ function makeMemorySessionBackend(sessionId: string, turnId: string): SessionBac
 }
 
 describe('feedback-triage machine plugin and store', () => {
-  it('deduplicates canonical source keys across GitHub issues, PRs, and Lody MCP feedback', async () => {
+  it('pulls only from a repository or project the user chose', () => {
+    expect(triageIntakeNeedsRepo(DEFAULT_TRIAGE_SETTINGS)).toBe(true);
+    const repo = { ...DEFAULT_TRIAGE_SETTINGS, defaultRepo: 'acme/studio' };
+    expect(triageIntakeNeedsRepo(repo)).toBe(false);
+    expect(renderIntakePrompt(repo)).toContain('pull requests from acme/studio.');
+    const project = { ...DEFAULT_TRIAGE_SETTINGS, targetProjectId: 'project-1' };
+    expect(triageIntakeNeedsRepo(project)).toBe(false);
+    expect(renderIntakePrompt(project)).toContain("the current project's GitHub repository");
+    // A prompt that names its own source needs neither.
+    expect(
+      triageIntakeNeedsRepo({ ...DEFAULT_TRIAGE_SETTINGS, intakePromptTemplate: 'Read the inbox.' })
+    ).toBe(false);
+  });
+
+  it('deduplicates canonical source keys across GitHub issues, PRs, and user feedback', async () => {
     await withTempDir(async (dir) => {
       const store = new FeedbackTriageStore(dir);
       try {

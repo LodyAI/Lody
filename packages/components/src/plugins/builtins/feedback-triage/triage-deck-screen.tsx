@@ -28,6 +28,7 @@ import { space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   renderIntakePrompt,
   renderTriagePrompt,
+  triageIntakeNeedsRepo,
   type TriageActionPreset,
   type TriageCard,
   type TriageSettings,
@@ -479,6 +480,11 @@ function ActiveDeckBody({
 
   const handleStartIntake = useCallback(async () => {
     if (!settings || intakePending) return;
+    if (triageIntakeNeedsRepo(settings)) {
+      lody.ui.toast(copy.status.intakeNeedsRepo);
+      lody.settings.open();
+      return;
+    }
     setErrorBanner(null);
     setIntakePending(true);
     try {

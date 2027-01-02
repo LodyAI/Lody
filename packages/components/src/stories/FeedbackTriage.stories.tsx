@@ -29,11 +29,11 @@ const PRIORITY_RANK: Readonly<Record<string, number>> = { p0: 0, p1: 1, p2: 2, p
 
 const INITIAL_CARDS: TriageCard[] = [
   {
-    sourceKey: 'github:issue:lodyai/lody#5612',
+    sourceKey: 'github:issue:acme/studio#5612',
     sourceKind: 'github_issue',
     sourceId: '#5612',
-    repo: 'LodyAI/Lody',
-    url: 'https://github.com/LodyAI/Lody/issues/5612',
+    repo: 'acme/studio',
+    url: 'https://github.com/acme/studio/issues/5612',
     author: 'alex-chen',
     labels: ['bug', 'session-sync', 'desktop'],
     priority: 'p0',
@@ -64,11 +64,11 @@ const INITIAL_CARDS: TriageCard[] = [
     updatedAt: Date.parse('2026-12-31T09:00:00Z'),
   },
   {
-    sourceKey: 'github:pr:lodyai/lody#5598',
+    sourceKey: 'github:pr:acme/studio#5598',
     sourceKind: 'github_pr',
     sourceId: '#5598',
-    repo: 'LodyAI/Lody',
-    url: 'https://github.com/LodyAI/Lody/pull/5598',
+    repo: 'acme/studio',
+    url: 'https://github.com/acme/studio/pull/5598',
     author: 'maya-dev',
     labels: ['performance', 'composer'],
     priority: 'p1',
@@ -100,7 +100,7 @@ const INITIAL_CARDS: TriageCard[] = [
     summary:
       'Teams with 12+ shared Agent Roles want 2–3 pinned defaults at the top of the Role picker instead of scrolling alphabetically.',
     background:
-      'Reported via `lody_feedback` MCP tool. Current Role picker sorts strictly by display name with no local pin preference.',
+      'Reported by a user in the app. Current Role picker sorts strictly by display name with no local pin preference.',
     nextSteps:
       '- Check whether Role pinning belongs in workspace preferences or local client storage.\n- Draft a minimal pin icon interaction on Role rows.',
     suggestedAction: 'skip',
@@ -111,11 +111,11 @@ const INITIAL_CARDS: TriageCard[] = [
     updatedAt: Date.parse('2026-12-29T12:00:00Z'),
   },
   {
-    sourceKey: 'github:issue:lodyai/lody#5540',
+    sourceKey: 'github:issue:acme/studio#5540',
     sourceKind: 'github_issue',
     sourceId: '#5540',
-    repo: 'LodyAI/Lody',
-    url: 'https://github.com/LodyAI/Lody/issues/5540',
+    repo: 'acme/studio',
+    url: 'https://github.com/acme/studio/issues/5540',
     author: 'lin-wu',
     labels: ['plugins'],
     priority: 'p1',

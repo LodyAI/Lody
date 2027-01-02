@@ -99,12 +99,12 @@ export const internalExtensions = new Map<string, InternalExtension>([
       roles: {},
       manifest: {
         id: 'feedback-triage',
-        version: '0.1.0',
+        version: '0.1.1',
         title: 'Feedback Triage',
         author: { name: 'Lody', official: true },
         stage: 'internal',
         description:
-          'Swipeable triage deck for Agent-analyzed GitHub issues, pull requests, and Lody MCP feedback, with injected MCP card tools and customizable Agent actions.',
+          'Swipeable triage deck for Agent-analyzed GitHub issues, pull requests, and user feedback, with injected MCP card tools and customizable Agent actions.',
         permissions: ['sessions.write'],
         machine: 'internal',
         skills: ['feedback-triage'],
