@@ -15,6 +15,11 @@ import {
   useTurnRange,
 } from '../src/hooks/use-conversation-view';
 import { useIncrementalSearchBlocks } from '../src/hooks/use-incremental-search-blocks';
+import { useRoostInSessionSearch } from '../src/hooks/use-roost-in-session-search';
+import {
+  getElectronIpcBridgeOverride,
+  setElectronIpcBridgeOverride,
+} from '../src/lib/electron-ipc-client';
 import {
   createConversationSession,
   createConversationViewFromReader,
@@ -605,6 +610,342 @@ describe('conversation view React readers', () => {
     expect(acquired).toEqual([[loadedFrom, view.turnCount]]);
     expect(blocks.every((block) => block.messageIndex >= loadedFrom)).toBe(true);
     await act(async () => root.render(null));
+  });
+
+  it('acquires only newly prepended ranges on structure updates without releasing existing leases', async () => {
+    const makeTurn = (id: string, text: string): SessionHistory => ({
+      id,
+      role: 'user',
+      timestamp: '2026-12-10T00:00:00.000Z',
+      items: [{ type: 'text', text }],
+    });
+    const initialTurns = [makeTurn('t-3', 'newest message'), makeTurn('t-4', 'tail reply')];
+    const allTurns = [
+      makeTurn('t-1', 'older match'),
+      makeTurn('t-2', 'older reply'),
+      ...initialTurns,
+    ];
+    let currentTurns = initialTurns;
+    let listeners = new Set<(change: { kind: 'structure'; from: number; to: number }) => void>();
+    const acquired: Array<{ ids: string[]; released: boolean }> = [];
+    const mockView: ConversationView = {
+      sessionId: 'sess-no-churn' as never,
+      get turnCount() {
+        return currentTurns.length;
+      },
+      version: 1,
+      structureVersion: 1,
+      lastUpdateAt: null,
+      ready: Promise.resolve(),
+      index: (i) => {
+        const t = currentTurns[i];
+        return t ? { id: t.id, role: t.role, itemCount: 1 } : undefined;
+      },
+      indexOf: (id) => currentTurns.findIndex((t) => t.id === id),
+      readAll: async () => currentTurns,
+      readMetadata: async () => [],
+      turn: (i) => currentTurns[i],
+      isHydrated: () => true,
+      acquireDirectory: () => ({ ready: Promise.resolve(), release: () => undefined }),
+      acquireRange: (from, to) => {
+        const record = {
+          ids: currentTurns.slice(from, to).map((t) => t.id),
+          released: false,
+        };
+        acquired.push(record);
+        return {
+          ready: Promise.resolve(),
+          release: () => {
+            record.released = true;
+          },
+        };
+      },
+      subscribe: (listener) => {
+        listeners.add(listener as never);
+        return () => listeners.delete(listener as never);
+      },
+      dispose: () => undefined,
+    };
+
+    function Probe() {
+      useIncrementalSearchBlocks(mockView, true);
+      return null;
+    }
+    await act(async () => root.render(<Probe />));
+    await flush();
+    expect(acquired).toEqual([{ ids: ['t-3', 't-4'], released: false }]);
+
+    // Prepend two older turns: only ['t-1', 't-2'] is acquired and the first lease stays alive.
+    currentTurns = allTurns;
+    await act(async () => {
+      for (const listener of listeners) listener({ kind: 'structure', from: 0, to: 4 });
+    });
+    await flush();
+    expect(acquired).toEqual([
+      { ids: ['t-3', 't-4'], released: false },
+      { ids: ['t-1', 't-2'], released: false },
+    ]);
+
+    // Unmount releases both leases.
+    await act(async () => root.render(null));
+    expect(acquired.every((entry) => entry.released)).toBe(true);
+  });
+});
+
+describe('useRoostInSessionSearch', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.useRealTimers();
+  });
+
+  it('stays searching while indexing, then returns exact chronological verified matches with tail merge', async () => {
+    vi.useFakeTimers();
+    const prev = getElectronIpcBridgeOverride();
+    let callCount = 0;
+    setElectronIpcBridgeOverride({
+      nativeWorkspaceMeta: true,
+      invoke: async (channel) => {
+        if (channel !== 'nativeWorkspaceMeta.searchSessionMessages') return null;
+        callCount += 1;
+        if (callCount === 1) {
+          return { status: 'indexing', matches: [], truncated: false };
+        }
+        return {
+          status: 'ready',
+          matches: [
+            { messageId: 'm-1', timeMs: 1_000 },
+            // False positive from NFKC/fast2s folding — UI exact matcher must exclude it.
+            { messageId: 'm-false-pos', timeMs: 2_000 },
+            { messageId: 'm-3', timeMs: 3_000 },
+          ],
+          truncated: false,
+        };
+      },
+    });
+
+    const makeAssistantTurn = (id: string, text: string): SessionHistory => ({
+      id,
+      role: 'assistant',
+      timestamp: '2026-12-10T00:00:00.000Z',
+      items: [{ type: 'text', text }],
+    });
+    const tailTurn = makeAssistantTurn('m-tail', 'Tail unsynced NEEDLE 中文');
+    const fetchedMap = new Map<string, SessionHistory>([
+      ['m-1', makeAssistantTurn('m-1', 'Earliest needle 中文')],
+      ['m-false-pos', makeAssistantTurn('m-false-pos', '繁體字 only no needle here')],
+      ['m-3', makeAssistantTurn('m-3', 'Middle **needle** 中文')],
+    ]);
+    const readTurnsById = vi.fn(async (ids: readonly string[]) => {
+      const out = new Map<string, SessionHistory>();
+      for (const id of ids) {
+        const hit = fetchedMap.get(id);
+        if (hit) out.set(id, hit);
+      }
+      return out;
+    });
+    const mockView: ConversationView = {
+      sessionId: 's-roost' as never,
+      turnCount: 1,
+      version: 1,
+      structureVersion: 1,
+      lastUpdateAt: null,
+      ready: Promise.resolve(),
+      index: (i) => (i === 0 ? { id: tailTurn.id, role: tailTurn.role, itemCount: 1 } : undefined),
+      indexOf: (id) => (id === tailTurn.id ? 0 : -1),
+      readAll: async () => [tailTurn],
+      readMetadata: async () => [],
+      turn: (i) => (i === 0 ? tailTurn : undefined),
+      isHydrated: () => true,
+      readTurnsById,
+      acquireRange: () => ({ ready: Promise.resolve(), release: () => undefined }),
+      subscribe: () => () => undefined,
+      dispose: () => undefined,
+    };
+
+    let latest: ReturnType<typeof useRoostInSessionSearch> | undefined;
+    function Harness() {
+      latest = useRoostInSessionSearch({
+        enabled: true,
+        isSearchOpen: true,
+        workspaceId: 'ws-1',
+        sessionId: 's-roost',
+        view: mockView,
+        normalizedQuery: 'needle',
+      });
+      return null;
+    }
+
+    try {
+      await act(async () => root.render(<Harness />));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(latest?.isSearching).toBe(true);
+      expect(latest?.fallbackToFullScan).toBe(false);
+
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(latest?.isSearching).toBe(false);
+      expect(latest?.fallbackToFullScan).toBe(false);
+      expect(readTurnsById).toHaveBeenCalledWith(['m-1', 'm-false-pos', 'm-3']);
+      expect(latest?.blocks.map((b) => b.messageId)).toEqual([
+        'm-1',
+        'm-false-pos',
+        'm-3',
+        'm-tail',
+      ]);
+      // Exact UI markdown stripping turned "**needle**" into "needle" for m-3.
+      expect(latest?.blocks.find((b) => b.messageId === 'm-3')?.text).toBe('Middle needle 中文');
+    } finally {
+      setElectronIpcBridgeOverride(prev);
+    }
+  });
+
+  it('retries transient busy errors from readTurnsById instead of falling back to full scan', async () => {
+    vi.useFakeTimers();
+    const prev = getElectronIpcBridgeOverride();
+    setElectronIpcBridgeOverride({
+      nativeWorkspaceMeta: true,
+      invoke: async (channel) => {
+        if (channel !== 'nativeWorkspaceMeta.searchSessionMessages') return null;
+        return {
+          status: 'ready',
+          matches: [{ messageId: 'm-1', timeMs: 1_000 }],
+          truncated: false,
+        };
+      },
+    });
+    const turn: SessionHistory = {
+      id: 'm-1',
+      role: 'user',
+      timestamp: '2026-12-10T00:00:00.000Z',
+      items: [{ type: 'text', text: 'Earliest needle' }],
+    };
+    let readAttempts = 0;
+    const readTurnsById = vi.fn(async () => {
+      readAttempts += 1;
+      if (readAttempts === 1) {
+        throw Object.assign(new Error('busy'), { code: -32001 });
+      }
+      return new Map<string, SessionHistory>([['m-1', turn]]);
+    });
+    const mockView: ConversationView = {
+      sessionId: 's-roost' as never,
+      turnCount: 0,
+      version: 1,
+      structureVersion: 1,
+      lastUpdateAt: null,
+      ready: Promise.resolve(),
+      index: () => undefined,
+      indexOf: () => -1,
+      readAll: async () => [],
+      readMetadata: async () => [],
+      turn: () => undefined,
+      isHydrated: () => false,
+      readTurnsById,
+      acquireRange: () => ({ ready: Promise.resolve(), release: () => undefined }),
+      subscribe: () => () => undefined,
+      dispose: () => undefined,
+    };
+
+    let latest: ReturnType<typeof useRoostInSessionSearch> | undefined;
+    function Harness() {
+      latest = useRoostInSessionSearch({
+        enabled: true,
+        isSearchOpen: true,
+        workspaceId: 'ws-1',
+        sessionId: 's-roost',
+        view: mockView,
+        normalizedQuery: 'needle',
+      });
+      return null;
+    }
+
+    try {
+      await act(async () => root.render(<Harness />));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(readAttempts).toBe(1);
+      expect(latest?.isSearching).toBe(true);
+      expect(latest?.fallbackToFullScan).toBe(false);
+
+      await act(async () => {
+        vi.advanceTimersByTime(150);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(readAttempts).toBe(2);
+      expect(latest?.isSearching).toBe(false);
+      expect(latest?.fallbackToFullScan).toBe(false);
+      expect(latest?.blocks.map((b) => b.messageId)).toEqual(['m-1']);
+    } finally {
+      setElectronIpcBridgeOverride(prev);
+    }
+  });
+
+  it('falls back to incremental scan when backend reports disabled', async () => {
+    const prev = getElectronIpcBridgeOverride();
+    setElectronIpcBridgeOverride({
+      nativeWorkspaceMeta: true,
+      invoke: async () => ({ status: 'disabled', matches: [], truncated: false }),
+    });
+    const mockView: ConversationView = {
+      sessionId: 's-roost' as never,
+      turnCount: 0,
+      version: 1,
+      structureVersion: 1,
+      lastUpdateAt: null,
+      ready: Promise.resolve(),
+      index: () => undefined,
+      indexOf: () => -1,
+      readAll: async () => [],
+      readMetadata: async () => [],
+      turn: () => undefined,
+      isHydrated: () => false,
+      readTurnsById: async () => new Map(),
+      acquireRange: () => ({ ready: Promise.resolve(), release: () => undefined }),
+      subscribe: () => () => undefined,
+      dispose: () => undefined,
+    };
+    let latest: ReturnType<typeof useRoostInSessionSearch> | undefined;
+    function Harness() {
+      latest = useRoostInSessionSearch({
+        enabled: true,
+        isSearchOpen: true,
+        workspaceId: 'ws-1',
+        sessionId: 's-roost',
+        view: mockView,
+        normalizedQuery: 'needle',
+      });
+      return null;
+    }
+    try {
+      await act(async () => root.render(<Harness />));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(latest?.fallbackToFullScan).toBe(true);
+      expect(latest?.isSearching).toBe(false);
+    } finally {
+      setElectronIpcBridgeOverride(prev);
+    }
   });
 });
 

@@ -603,7 +603,9 @@ import {
   type SessionSearchResult,
 } from '@/lib/session-chat-search';
 import { useIncrementalSearchBlocks } from '@/hooks/use-incremental-search-blocks';
+import { useRoostInSessionSearch } from '@/hooks/use-roost-in-session-search';
 import { useConversationSearchJump } from '@/hooks/use-conversation-search-jump';
+import { getElectronIpcBridgeOverride } from '@/lib/electron-ipc-client';
 import {
   useConversationTail,
   useConversationVersion,
@@ -2561,6 +2563,7 @@ export function SessionSearchBar({
   query,
   currentIndex,
   totalCount,
+  isSearching = false,
   inputRef,
   onQueryChange,
   onPrevious,
@@ -2571,6 +2574,7 @@ export function SessionSearchBar({
   query: string;
   currentIndex: number;
   totalCount: number;
+  isSearching?: boolean;
   inputRef: { current: HTMLInputElement | null };
   onQueryChange: (value: string) => void;
   onPrevious: () => void;
@@ -2580,7 +2584,7 @@ export function SessionSearchBar({
 }) {
   const hasQuery = query.length > 0;
   const hasResults = totalCount > 0;
-  const noResults = hasQuery && !hasResults;
+  const noResults = hasQuery && !hasResults && !isSearching;
 
   const countLabel = hasResults
     ? t('sessions.searchResultPosition', '{{current}} / {{total}}', {
@@ -2588,7 +2592,9 @@ export function SessionSearchBar({
         total: totalCount,
       })
     : hasQuery
-      ? t('sessions.searchNoResults', 'No results')
+      ? isSearching
+        ? t('commands.palette.conversationSearch.searching', 'Searching...')
+        : t('sessions.searchNoResults', 'No results')
       : '';
 
   const renderNavButton = (
@@ -4899,11 +4905,31 @@ export const SessionChatInterface = memo(
         t,
       ]
     );
-    const searchBlocks = useIncrementalSearchBlocks(conversationView, isSearchOpen);
     const normalizedSearchQuery = useMemo(
       () => normalizeSessionSearchQuery(deferredSearchQuery),
       [deferredSearchQuery]
     );
+    const useRoostIndexSearch =
+      session.historyBackend === 'roost' &&
+      runtime?.contentMode !== 'e2ee' &&
+      Boolean(getElectronIpcBridgeOverride());
+    const roostSearch = useRoostInSessionSearch({
+      enabled: useRoostIndexSearch,
+      isSearchOpen,
+      workspaceId,
+      sessionId: session.id,
+      view: conversationView,
+      normalizedQuery: normalizedSearchQuery,
+    });
+    const useFullScanSearch = !useRoostIndexSearch || roostSearch.fallbackToFullScan;
+    const incrementalSearchBlocks = useIncrementalSearchBlocks(conversationView, isSearchOpen, {
+      disabled: !useFullScanSearch,
+    });
+    const searchBlocks = useFullScanSearch ? incrementalSearchBlocks : roostSearch.blocks;
+    const isSessionSearching =
+      !useFullScanSearch &&
+      (roostSearch.isSearching ||
+        (searchQuery.trim().length > 0 && deferredSearchQuery !== searchQuery));
     const searchResults = useMemo<SessionSearchResult[]>(
       () => buildSessionSearchResults(searchBlocks, normalizedSearchQuery),
       [normalizedSearchQuery, searchBlocks]
@@ -5138,11 +5164,15 @@ export const SessionChatInterface = memo(
       // Disable smooth scrolling and sticky auto-scroll during search navigation
       // to prevent virtua animation from fighting scrollIntoView and causing freezes.
       suppressStickyAutoScrollRef.current = true;
-      chatStreamRef.current?.scrollToIndex(activeSearchResult.messageIndex, false);
 
       let cancelled = false;
       let attempts = 0;
-      const maxAttempts = 12;
+      const maxAttempts = 24;
+      let directoryLease:
+        | ReturnType<NonNullable<NonNullable<typeof conversationView>['acquireDirectory']>>
+        | undefined;
+      let rangeLease: ReturnType<NonNullable<typeof conversationView>['acquireRange']> | undefined;
+      let revealTimer: number | undefined;
 
       const tryReveal = () => {
         if (cancelled) {
@@ -5174,23 +5204,64 @@ export const SessionChatInterface = memo(
           suppressStickyAutoScrollRef.current = false;
           return;
         }
+        const latestIdx = conversationView
+          ? conversationView.indexOf(activeSearchResult.messageId)
+          : activeSearchResult.messageIndex;
+        if (latestIdx >= 0) {
+          chatStreamRef.current?.scrollToIndex(latestIdx, false);
+        }
         attempts += 1;
-        setTimeout(() => {
+        revealTimer = window.setTimeout(() => {
           requestAnimationFrame(tryReveal);
         }, 50);
       };
 
-      // Give the instant scroll + virtual-list render a short buffer before revealing.
-      const timeoutId = window.setTimeout(() => {
-        requestAnimationFrame(tryReveal);
-      }, 100);
+      const navigateToResult = async () => {
+        if (!conversationView) {
+          if (activeSearchResult.messageIndex >= 0) {
+            chatStreamRef.current?.scrollToIndex(activeSearchResult.messageIndex, false);
+          }
+          revealTimer = window.setTimeout(() => {
+            requestAnimationFrame(tryReveal);
+          }, 100);
+          return;
+        }
+        const liveIndex = conversationView.indexOf(activeSearchResult.messageId);
+        let resolvedIndex = liveIndex >= 0 ? liveIndex : activeSearchResult.messageIndex;
+        if (resolvedIndex < 0 && conversationView.acquireDirectory) {
+          directoryLease = conversationView.acquireDirectory(activeSearchResult.messageId);
+          await directoryLease.ready;
+          if (cancelled) return;
+          resolvedIndex = conversationView.indexOf(activeSearchResult.messageId);
+        }
+        if (resolvedIndex < 0) {
+          suppressStickyAutoScrollRef.current = false;
+          return;
+        }
+        const from = Math.max(0, resolvedIndex - 20);
+        const to = Math.min(conversationView.turnCount, resolvedIndex + 21);
+        rangeLease = conversationView.acquireRange(from, to);
+        await rangeLease.ready;
+        if (cancelled) return;
+        chatStreamRef.current?.scrollToIndex(resolvedIndex, false);
+        // Give the instant scroll + virtual-list render a short buffer before revealing.
+        revealTimer = window.setTimeout(() => {
+          requestAnimationFrame(tryReveal);
+        }, 60);
+      };
+
+      void navigateToResult().catch(() => {
+        if (!cancelled) suppressStickyAutoScrollRef.current = false;
+      });
 
       return () => {
         cancelled = true;
-        window.clearTimeout(timeoutId);
+        if (revealTimer !== undefined) window.clearTimeout(revealTimer);
+        directoryLease?.release();
+        rangeLease?.release();
         suppressStickyAutoScrollRef.current = false;
       };
-    }, [activeSearchResult, isSearchOpen]);
+    }, [activeSearchResult, conversationView, isSearchOpen]);
 
     const navigateToQuoteSource = useCallback<QuoteSourceNavigator>(
       (request) => chatStreamRef.current?.navigateToQuoteSource(request) ?? false,
@@ -9545,6 +9616,7 @@ export const SessionChatInterface = memo(
                           query={searchQuery}
                           currentIndex={activeSearchResultIndex}
                           totalCount={searchResults.length}
+                          isSearching={isSessionSearching}
                           inputRef={searchInputRef}
                           onQueryChange={handleSearchQueryChange}
                           onPrevious={() => moveToSearchResult('previous')}

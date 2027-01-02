@@ -347,6 +347,7 @@ impl DesktopWindow {
             | "appendPlaintextRpcRequest"
             | "observePlaintextRpcResponse" => rpc::execute(self, action, payload).await,
             "searchConversations"
+            | "searchSessionMessages"
             | "cancelConversationSearch"
             | "conversationSearchStatus"
             | "getConversationSearchEnabled"

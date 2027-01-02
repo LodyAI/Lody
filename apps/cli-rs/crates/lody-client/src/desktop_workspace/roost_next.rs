@@ -207,7 +207,7 @@ where
     outcome
 }
 
-async fn catch_up_local_bounded(
+pub(super) async fn catch_up_local_bounded(
     window: &Arc<DesktopWindow>,
     open: &OpenRoost<'_>,
     ws: &WorkspaceId,

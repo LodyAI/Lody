@@ -4,12 +4,13 @@ use super::access::{SessionAccess, SplitSearchSessions, WorkspaceAccessMode};
 use super::docs::is_native_session_doc_id;
 use super::roost_search_index::{
     self, RoostSearchCancelRegistry, RoostSearchGroup, RoostSearchOrder, RoostSearchStatus,
+    RoostSessionSearchState,
 };
 use super::{DesktopWindow, params, unsupported};
 use crate::error::map_client_err;
 use crate::rooms::SESSION_DOC_PREFIX;
 use crate::util::random_uuid_v4;
-use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId};
+use lody_ports::{PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
 use loro_repo_client::loro_repo_types::{
     FiniteF64, RepoError, RoomKind, TextIndexDefinition, TextIndexEntryRule, TextIndexFieldRule,
     TextIndexGroup, TextIndexGroupBy, TextIndexHit, TextIndexOrder, TextIndexRoomsRule,
@@ -37,6 +38,7 @@ const DEFAULT_LIMIT: u32 = 30;
 const MAX_SNIPPETS_PER_SESSION: u32 = 10;
 const DEFAULT_SNIPPETS_PER_SESSION: u32 = 2;
 const SNIPPET_MAX_CHARS: u32 = 160;
+const MAX_SESSION_SEARCH_MATCHES: usize = 2_000;
 
 pub(super) async fn execute(
     window: &Arc<DesktopWindow>,
@@ -45,6 +47,7 @@ pub(super) async fn execute(
 ) -> PortResult<Value> {
     match action {
         "searchConversations" => search_conversations(window, params(payload)?).await,
+        "searchSessionMessages" => search_session_messages(window, params(payload)?).await,
         "cancelConversationSearch" => cancel_conversation_search(window, params(payload)?).await,
         "conversationSearchStatus" => conversation_search_status(window, params(payload)?).await,
         "getConversationSearchEnabled" => get_conversation_search_enabled(window),
@@ -146,6 +149,14 @@ pub(super) fn conversation_search_index_definition() -> TextIndexDefinition {
 // ---------------------------------------------------------------------------
 // Request and response shapes
 // ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SearchSessionMessagesParams {
+    workspace_id: String,
+    session_id: String,
+    query: String,
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -719,6 +730,93 @@ fn validate_workspace_id(id: &str) -> PortResult<WorkspaceId> {
 // ---------------------------------------------------------------------------
 // Method implementations
 // ---------------------------------------------------------------------------
+
+async fn search_session_messages(
+    window: &Arc<DesktopWindow>,
+    input: SearchSessionMessagesParams,
+) -> PortResult<Value> {
+    let ws = validate_workspace_id(&input.workspace_id)?;
+    let sid_trimmed = input.session_id.trim();
+    if sid_trimmed.is_empty()
+        || sid_trimmed.len() > MAX_ID_LEN
+        || sid_trimmed.chars().any(char::is_control)
+    {
+        return Err(invalid_input("invalid sessionId"));
+    }
+    let sid = SessionId(sid_trimmed.to_owned());
+    if input.query.len() > MAX_QUERY_LEN {
+        return Err(invalid_input("query exceeds maximum length"));
+    }
+    window.require_attached(&ws)?;
+    let _authorized = window
+        .authorize_roost_session(ws.clone(), sid.clone(), SessionAccess::Read)
+        .await?;
+    let Some(mode) = resolve_roost_search_mode(window, &ws).await else {
+        return Ok(json!({ "status": "unsupported", "matches": [], "truncated": false }));
+    };
+    if mode.encrypted {
+        return Ok(json!({ "status": "unsupported", "matches": [], "truncated": false }));
+    }
+    let Some(data_dir) = native_repo_data_dir(window) else {
+        return Ok(json!({ "status": "unsupported", "matches": [], "truncated": false }));
+    };
+    roost_search_index::sweep_pending_roost_drops(&data_dir);
+    if !read_enabled_from_dir(&data_dir) {
+        return Ok(json!({ "status": "disabled", "matches": [], "truncated": false }));
+    }
+    // Query the local SQLite index first so steady-state in-session search never
+    // pays for a full workspace meta/room scan (`readable_sessions_split`).
+    let result = roost_search_index::query_roost_session_messages(
+        &data_dir,
+        &ws.0,
+        &sid.0,
+        input.query.trim(),
+        MAX_SESSION_SEARCH_MATCHES,
+    )
+    .await?;
+    if result.state == RoostSessionSearchState::Indexing {
+        let ns = window.runtime().open_namespace(&ws).await?;
+        let split = readable_sessions_split(window, &ns, &ws).await?;
+        if !split.roost.contains(&sid.0) {
+            return Ok(json!({ "status": "unsupported", "matches": [], "truncated": false }));
+        }
+        let now_ms = window.runtime().clock().now_epoch_ms().as_u64();
+        let _ = roost_search_index::kick_background_sync_and_read_status(
+            window.runtime().repo_client(),
+            &ns,
+            &data_dir,
+            &ws.0,
+            &split.roost,
+            &split.roost_times,
+            now_ms,
+            false,
+            mode.local_owner_hex.clone(),
+        )
+        .await?;
+    }
+    let status = match result.state {
+        RoostSessionSearchState::Indexing => "indexing",
+        RoostSessionSearchState::Ready => "ready",
+    };
+    lody_telemetry::tracing::debug!(
+        workspace_id = %ws.0,
+        session_id = %sid.0,
+        status,
+        match_count = result.matches.len(),
+        truncated = result.truncated,
+        "roost in-session search completed"
+    );
+    let matches: Vec<Value> = result
+        .matches
+        .into_iter()
+        .map(|hit| json!({ "messageId": hit.message_id, "timeMs": hit.time_ms }))
+        .collect();
+    Ok(json!({
+        "status": status,
+        "matches": matches,
+        "truncated": result.truncated,
+    }))
+}
 
 async fn search_conversations(
     window: &Arc<DesktopWindow>,

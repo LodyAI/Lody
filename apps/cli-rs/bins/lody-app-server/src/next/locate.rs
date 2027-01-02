@@ -3,8 +3,8 @@
 //! `"assistant:<id>"`) via `DesktopWindow::next_roost_anchor` and loads a bounded reverse
 //! slice ending at that row with zero tail/full-stream fallback and zero extra locate cursor.
 
-use super::source::{Frame, anchored_history_frame, inclusive};
-use super::{Host, port};
+use super::Host;
+use super::source::{Frame, anchored_history_frame, history_page_error, inclusive};
 use lody_app_protocol::next::*;
 use lody_ports::PortErrorKind;
 
@@ -27,7 +27,7 @@ impl Host {
                 if err.kind == PortErrorKind::NotFound {
                     Error::Stale
                 } else {
-                    port(err)
+                    history_page_error(true, err)
                 }
             })?;
         let boundary = inclusive(&anchor_key, true)?;
@@ -35,7 +35,7 @@ impl Host {
             .window
             .next_roost_page(workspace_id, session_id, true, Some(&boundary), limit)
             .await
-            .map_err(port)?;
+            .map_err(|err| history_page_error(true, err))?;
         lody_telemetry::tracing::debug!(
             scanned = raw.scanned,
             read = raw.entries.len(),

@@ -2925,4 +2925,145 @@ mod suite {
         srv.abort();
         drop(std::fs::remove_dir_all(&dir));
     }
+
+    #[test]
+    fn query_session_sync_returns_chronological_matches_and_indexing_state() {
+        let dir = temp_dir("session-search");
+        let ws = "ws-session-search";
+        let state = workspace_state(&dir, ws);
+
+        // Unindexed workspace returns Indexing rather than empty Ready ("No results").
+        let before = sqlite_impl::query_session_sync(&state, &dir, ws, "s-1", "needle", 100)
+            .expect("query before index");
+        assert_eq!(before.state, RoostSessionSearchState::Indexing);
+        assert!(before.matches.is_empty());
+
+        let entries_s1 = vec![
+            SearchableEntry {
+                message_id: "m-early".to_owned(),
+                source: "user",
+                time_ms: 1_000,
+                raw_text: "Early Needle 中文定位".to_owned(),
+                folded_text: fold_for_search("Early Needle 中文定位"),
+            },
+            SearchableEntry {
+                message_id: "m-mid".to_owned(),
+                source: "assistant",
+                time_ms: 2_000,
+                raw_text: "Middle needle here".to_owned(),
+                folded_text: fold_for_search("Middle needle here"),
+            },
+            SearchableEntry {
+                message_id: "m-late".to_owned(),
+                source: "user",
+                time_ms: 3_000,
+                raw_text: "Late NEEDLE plus 短词".to_owned(),
+                folded_text: fold_for_search("Late NEEDLE plus 短词"),
+            },
+        ];
+        sqlite_impl::replace_session_guarded(
+            &state,
+            &dir,
+            ws,
+            "s-1",
+            3,
+            3_000,
+            4_000,
+            &entries_s1,
+            &[],
+            0,
+            1,
+        )
+        .expect("index s-1");
+
+        let entries_s2 = vec![SearchableEntry {
+            message_id: "m-other".to_owned(),
+            source: "user",
+            time_ms: 1_500,
+            raw_text: "Other session needle".to_owned(),
+            folded_text: fold_for_search("Other session needle"),
+        }];
+        sqlite_impl::replace_session_guarded(
+            &state,
+            &dir,
+            ws,
+            "s-2",
+            1,
+            1_500,
+            4_000,
+            &entries_s2,
+            &[],
+            0,
+            1,
+        )
+        .expect("index s-2");
+
+        // Unindexed sibling session still reports Indexing.
+        let unindexed = sqlite_impl::query_session_sync(&state, &dir, ws, "s-3", "needle", 100)
+            .expect("query unindexed session");
+        assert_eq!(unindexed.state, RoostSessionSearchState::Indexing);
+
+        // Matches are chronological (oldest -> newest) and strictly scoped to s-1.
+        let res = sqlite_impl::query_session_sync(&state, &dir, ws, "s-1", "needle", 100)
+            .expect("query s-1");
+        assert_eq!(res.state, RoostSessionSearchState::Ready);
+        assert!(!res.truncated);
+        assert_eq!(
+            res.matches
+                .iter()
+                .map(|h| h.message_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m-early", "m-mid", "m-late"]
+        );
+
+        // Chinese 4-char (FTS5 trigram) and 2-char (instr) substring matches work.
+        let cjk = sqlite_impl::query_session_sync(&state, &dir, ws, "s-1", "中文定位", 100)
+            .expect("cjk query");
+        assert_eq!(cjk.matches.len(), 1);
+        assert_eq!(cjk.matches[0].message_id, "m-early");
+
+        let short_cjk = sqlite_impl::query_session_sync(&state, &dir, ws, "s-1", "短词", 100)
+            .expect("short cjk query");
+        assert_eq!(short_cjk.matches.len(), 1);
+        assert_eq!(short_cjk.matches[0].message_id, "m-late");
+
+        // Truncation cap is enforced accurately.
+        let capped = sqlite_impl::query_session_sync(&state, &dir, ws, "s-1", "needle", 2)
+            .expect("capped query");
+        assert!(capped.truncated);
+        assert_eq!(
+            capped
+                .matches
+                .iter()
+                .map(|h| h.message_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m-early", "m-mid"]
+        );
+
+        // Ensure SQLite drives the join from FTS5 rather than scanning roost_fts per row.
+        let conn = rusqlite::Connection::open_with_flags(
+            db_path(&dir, ws),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open ro");
+        let (sql, bind_values) =
+            sqlite_impl::build_session_query_sql(&["\"needle\"".to_owned()], &[], "s-1", 100);
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("prepare explain")
+            .query_map(rusqlite::params_from_iter(bind_values), |row| row.get(3))
+            .expect("query explain")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect explain");
+        assert!(
+            plan.first().is_some_and(|step| step.contains("roost_fts")),
+            "expected roost_fts as outer loop, got plan: {plan:?}"
+        );
+        assert!(
+            plan.iter().all(|step| !step.contains("0:=M")),
+            "unexpected per-row FTS5 virtual table lookup in plan: {plan:?}"
+        );
+
+        drop(std::fs::remove_dir_all(&dir));
+    }
 }

@@ -88,6 +88,25 @@ pub(super) struct RoostSearchGroup {
     pub hits: Vec<RoostSearchHit>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RoostSessionSearchState {
+    Indexing,
+    Ready,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RoostSessionSearchHit {
+    pub message_id: String,
+    pub time_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RoostSessionSearchResult {
+    pub state: RoostSessionSearchState,
+    pub matches: Vec<RoostSessionSearchHit>,
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct RoostSearchStatus {
     pub indexed_sessions: u64,
@@ -825,6 +844,21 @@ mod sqlite_impl {
         PortError::new(PortErrorKind::Internal, err.to_string())
     }
 
+    fn open_db_existing_read_only(
+        data_dir: &Path,
+        workspace_id: &str,
+    ) -> PortResult<Option<Connection>> {
+        let path = db_path(data_dir, workspace_id);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&path, flags).map_err(internal)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(internal)?;
+        Ok(Some(conn))
+    }
+
     fn open_db_existing(data_dir: &Path, workspace_id: &str) -> PortResult<Option<Connection>> {
         let path = db_path(data_dir, workspace_id);
         if !path.exists() {
@@ -1364,7 +1398,7 @@ mod sqlite_impl {
         ensure_pending_drop_applied(state, data_dir, workspace_id);
         let live = state.progress.lock().clone();
         let total_readable = allowed.len() as u64;
-        let Some(conn) = open_db_existing(data_dir, workspace_id)? else {
+        let Some(conn) = open_db_existing_read_only(data_dir, workspace_id)? else {
             return Ok(RoostSearchStatus {
                 indexed_sessions: 0,
                 total_local_sessions: total_readable.saturating_sub(live.unsynced_sessions),
@@ -1431,7 +1465,7 @@ mod sqlite_impl {
         if terms.is_empty() || allowed.is_empty() {
             return Ok((Vec::new(), false));
         }
-        let Some(conn) = open_db_existing(data_dir, workspace_id)? else {
+        let Some(conn) = open_db_existing_read_only(data_dir, workspace_id)? else {
             return Ok((Vec::new(), false));
         };
 
@@ -1452,10 +1486,13 @@ mod sqlite_impl {
 
         if !fts_terms.is_empty() {
             bind_values.push(rusqlite::types::Value::Text(fts_terms.join(" ")));
+            // CROSS JOIN forces SQLite to drive the join from the FTS5 MATCH
+            // index instead of scanning `e` by `session_id` and re-running the
+            // virtual table lookup once per row.
             sql.push_str(
                 "SELECT e.id, e.session_id, e.message_id, e.source, e.time_ms, -bm25(roost_fts)
                  FROM roost_fts
-                 JOIN roost_entries e ON e.id = roost_fts.rowid
+                 CROSS JOIN roost_entries e ON e.id = roost_fts.rowid
                  WHERE roost_fts MATCH ?1",
             );
         } else {
@@ -1604,6 +1641,128 @@ mod sqlite_impl {
             }
         }
         Ok((groups, false))
+    }
+
+    pub(super) fn build_session_query_sql(
+        fts_terms: &[String],
+        short_terms: &[String],
+        session_id: &str,
+        max_matches: usize,
+    ) -> (String, Vec<rusqlite::types::Value>) {
+        let mut sql = String::new();
+        let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
+        if !fts_terms.is_empty() {
+            bind_values.push(rusqlite::types::Value::Text(fts_terms.join(" ")));
+            // CROSS JOIN forces SQLite to drive the join from the FTS5 MATCH
+            // index instead of scanning `e` by `session_id` and re-running the
+            // virtual table lookup once per row.
+            sql.push_str(
+                "SELECT e.message_id, MIN(e.time_ms) AS first_time_ms
+                 FROM roost_fts
+                 CROSS JOIN roost_entries e ON e.id = roost_fts.rowid
+                 WHERE roost_fts MATCH ?1",
+            );
+        } else {
+            sql.push_str(
+                "SELECT e.message_id, MIN(e.time_ms) AS first_time_ms
+                 FROM roost_entries e
+                 WHERE 1=1",
+            );
+        }
+        for term in short_terms {
+            bind_values.push(rusqlite::types::Value::Text(term.clone()));
+            let idx = bind_values.len();
+            sql.push_str(&format!(" AND instr(e.folded_text, ?{idx}) > 0"));
+        }
+        bind_values.push(rusqlite::types::Value::Text(session_id.to_owned()));
+        let sid_idx = bind_values.len();
+        bind_values.push(rusqlite::types::Value::Integer(
+            max_matches.saturating_add(1) as i64,
+        ));
+        let limit_idx = bind_values.len();
+        sql.push_str(&format!(
+            " AND e.session_id = ?{sid_idx}
+              GROUP BY e.message_id
+              ORDER BY first_time_ms ASC, e.message_id ASC
+              LIMIT ?{limit_idx}"
+        ));
+        (sql, bind_values)
+    }
+
+    pub(super) fn query_session_sync(
+        state: &WorkspaceIndexState,
+        data_dir: &Path,
+        workspace_id: &str,
+        session_id: &str,
+        query: &str,
+        max_matches: usize,
+    ) -> PortResult<RoostSessionSearchResult> {
+        ensure_pending_drop_applied(state, data_dir, workspace_id);
+        let terms = split_query_terms(query);
+        if terms.is_empty() || session_id.trim().is_empty() {
+            return Ok(RoostSessionSearchResult {
+                state: RoostSessionSearchState::Ready,
+                matches: Vec::new(),
+                truncated: false,
+            });
+        }
+        let Some(conn) = open_db_existing_read_only(data_dir, workspace_id)? else {
+            return Ok(RoostSessionSearchResult {
+                state: RoostSessionSearchState::Indexing,
+                matches: Vec::new(),
+                truncated: false,
+            });
+        };
+        let indexed: bool = conn
+            .query_row(
+                "SELECT 1 FROM roost_sessions WHERE session_id = ?1 LIMIT 1",
+                params![session_id],
+                |_| Ok(true),
+            )
+            .unwrap_or(false);
+        if !indexed {
+            return Ok(RoostSessionSearchResult {
+                state: RoostSessionSearchState::Indexing,
+                matches: Vec::new(),
+                truncated: false,
+            });
+        }
+
+        let mut fts_terms = Vec::new();
+        let mut short_terms = Vec::new();
+        for term in &terms {
+            if term.chars().count() >= 3 {
+                fts_terms.push(fts_phrase_quote(term));
+            } else {
+                short_terms.push(term.clone());
+            }
+        }
+
+        let (sql, bind_values) =
+            build_session_query_sql(&fts_terms, &short_terms, session_id, max_matches);
+
+        let mut stmt = conn.prepare(&sql).map_err(internal)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(bind_values), |row| {
+                Ok(RoostSessionSearchHit {
+                    message_id: row.get(0)?,
+                    time_ms: row.get::<_, i64>(1)? as u64,
+                })
+            })
+            .map_err(internal)?;
+        let mut matches = Vec::new();
+        for row in rows {
+            matches.push(row.map_err(internal)?);
+        }
+        let truncated = matches.len() > max_matches;
+        if truncated {
+            matches.truncate(max_matches);
+        }
+        Ok(RoostSessionSearchResult {
+            state: RoostSessionSearchState::Ready,
+            matches,
+            truncated,
+        })
     }
 }
 
@@ -2760,6 +2919,26 @@ pub(super) async fn query_roost_search(
     .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?
 }
 
+#[cfg(feature = "sqlite-store")]
+pub(super) async fn query_roost_session_messages(
+    data_dir: &Path,
+    workspace_id: &str,
+    session_id: &str,
+    query: &str,
+    max_matches: usize,
+) -> PortResult<RoostSessionSearchResult> {
+    let state = workspace_state(data_dir, workspace_id);
+    let dir = data_dir.to_owned();
+    let ws = workspace_id.to_owned();
+    let sid = session_id.to_owned();
+    let q = query.to_owned();
+    tokio::task::spawn_blocking(move || {
+        sqlite_impl::query_session_sync(&state, &dir, &ws, &sid, &q, max_matches)
+    })
+    .await
+    .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?
+}
+
 /// Cancels any background indexing worker for `workspace_id` without deleting its DB
 /// (used on ordinary workspace detach so cold restart preserves the index).
 pub(crate) fn stop_workspace_worker(data_dir: &Path, workspace_id: &str) {
@@ -2895,6 +3074,21 @@ pub(super) async fn query_roost_search(
     _cancel: Option<CancellationToken>,
 ) -> PortResult<(Vec<RoostSearchGroup>, bool)> {
     Ok((Vec::new(), false))
+}
+
+#[cfg(not(feature = "sqlite-store"))]
+pub(super) async fn query_roost_session_messages(
+    _data_dir: &Path,
+    _workspace_id: &str,
+    _session_id: &str,
+    _query: &str,
+    _max_matches: usize,
+) -> PortResult<RoostSessionSearchResult> {
+    Ok(RoostSessionSearchResult {
+        state: RoostSessionSearchState::Indexing,
+        matches: Vec::new(),
+        truncated: false,
+    })
 }
 
 #[cfg(not(feature = "sqlite-store"))]

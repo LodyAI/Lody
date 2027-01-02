@@ -12,11 +12,13 @@ use lody_ports::{PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
 use loro_repo_client::{ReadMode, RoostHandle};
 use serde_json::Value;
 
-use super::next::{authorize_local_plaintext_check, authorize_local_session};
-use super::{
-    DesktopWindow, invalid_input, map_read_err, validate_roost_session_id, validate_workspace_id,
+use super::next::{
+    authorize_local_plaintext_check, authorize_local_session, catch_up_local_bounded,
 };
-use crate::rooms::session_roost_id;
+use super::{
+    DesktopWindow, invalid_input, map_read_err, open_roost, validate_roost_session_id,
+    validate_workspace_id,
+};
 use crate::roost_index_client::{
     CorruptIndex, McBizIndex, advance_next_index, next_suppressed, read_biz_entries_batch,
     read_roost_event_cursor,
@@ -195,7 +197,8 @@ async fn resolve_anchor_point_lookup(roost: &RoostHandle, id: &str) -> PortResul
 impl DesktopWindow {
     /// Resolves a message `businessId` (or local legacy synthetic `"assistant:<id>"`) to its
     /// verified 32-char lowercase hex physical `TurnId` using a bounded `lody_mc_biz_v1` point
-    /// lookup. Never scans from the tail page or triggers a full-stream catch-up/replay.
+    /// lookup. Never scans from the tail page; if the derived index is uninitialized or behind,
+    /// advances it via the same bounded `catch_up_local_bounded` step as non-tail paging.
     pub async fn next_roost_anchor(
         self: &Arc<Self>,
         ws: &WorkspaceId,
@@ -203,16 +206,17 @@ impl DesktopWindow {
         id: &str,
     ) -> PortResult<String> {
         validate_anchor_args(ws, sid, id)?;
-        let _session = authorize_local_session(self, ws, sid).await?;
-        let ns = self.runtime().open_namespace(ws).await?;
-        let roost = ns.roost(session_roost_id(ws, sid));
+        let session = authorize_local_session(self, ws, sid).await?;
+        let open = open_roost(self, &session).await?;
+        let mut attempted_repair = false;
 
         for _attempt in 0..ANCHOR_MAX_ATTEMPTS {
-            let rev_before = read_roost_event_cursor(&roost)
+            let rev_before = read_roost_event_cursor(&open.roost)
                 .await
                 .map_err(map_read_err)?;
-            let ready = match advance_next_index(&roost, rev_before).await {
+            let ready = match advance_next_index(&open.roost, rev_before).await {
                 Ok(ready) => ready,
+                Err(err) if is_corrupt_index(&err) && !attempted_repair => false,
                 Err(err) if is_corrupt_index(&err) => {
                     return Err(PortError::new(
                         PortErrorKind::Unavailable,
@@ -222,15 +226,14 @@ impl DesktopWindow {
                 Err(err) => return Err(map_read_err(err)),
             };
             if !ready {
-                return Err(PortError::new(
-                    PortErrorKind::Unavailable,
-                    "next_roost_index_not_ready",
-                ));
+                catch_up_local_bounded(self, &open, ws, sid, rev_before, &mut attempted_repair)
+                    .await
+                    .map_err(map_read_err)?;
             }
 
-            let anchor = resolve_anchor_point_lookup(&roost, id).await?;
+            let anchor = resolve_anchor_point_lookup(&open.roost, id).await?;
             authorize_local_plaintext_check(self, ws, sid).await?;
-            let rev_after = read_roost_event_cursor(&roost)
+            let rev_after = read_roost_event_cursor(&open.roost)
                 .await
                 .map_err(map_read_err)?;
             if rev_after == rev_before {

@@ -1245,7 +1245,7 @@ where
     }
 }
 
-fn history_page_error(has_boundary: bool, e: PortError) -> Error {
+pub(super) fn history_page_error(has_boundary: bool, e: PortError) -> Error {
     if has_boundary && e.kind == PortErrorKind::Unavailable && e.message == "next_roost_catching_up"
     {
         Error::CatchingUp
