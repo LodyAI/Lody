@@ -1,7 +1,7 @@
 import { appendUnmountedSessionDraft } from '../lib/session-composer-drafts';
-import type { MachineId, SessionId } from '@lody/shared';
+import type { SessionId } from '@lody/shared';
 import { pluginLandingDraftAtom } from './workspace-drafts';
-import type { LodyClient } from '@lody/plugin-sdk/client';
+import type { LodyClient, DraftItem } from '@lody/plugin-sdk/client';
 import { useRouter } from '@tanstack/react-router';
 import { useStore } from 'jotai';
 import type { SessionRef } from '@lody/plugin-sdk';
@@ -14,13 +14,13 @@ import {
 } from '../atoms/settings';
 import { preloadSettings } from '../components/settings/settings-code';
 import { useIsMobile } from '../hooks/use-mobile';
-import {
-  useVisibleArchivedSessionMetas,
-  useVisibleSessionMetas,
-} from '../hooks/use-visible-session-metas';
 import type { InstallationKey } from './client-host';
-import { useLayoutEffect, useRef } from 'react';
-import type { DraftItem } from '@lody/plugin-sdk/client';
+import { useContext } from 'react';
+import {
+  getActiveWorkspaceClientPlugins,
+  WorkspaceClientPluginsContext,
+  type WorkspaceClientPlugins,
+} from './client-host-provider';
 
 export class DraftComposerRegistry {
   private readonly composers = new Map<string, (item: DraftItem) => void>();
@@ -113,39 +113,61 @@ export function registerPluginDraftComposer(
   });
 }
 
+export function appendPluginSessionDraft(
+  workspaceId: string,
+  signal: AbortSignal,
+  owner: WorkspaceClientPlugins | null | undefined,
+  ref: SessionRef,
+  item: DraftItem
+): void {
+  signal.throwIfAborted();
+  if (ref.workspaceId !== workspaceId) {
+    throw Error('Session target unavailable');
+  }
+  const resolvedOwner = owner ?? getActiveWorkspaceClientPlugins(workspaceId);
+  if (resolvedOwner?.hasVisibleNavigationScope()) {
+    const visible = resolvedOwner.getVisibleSession(ref.sessionId);
+    if (!visible || visible.machineId !== ref.machineId) {
+      throw Error('Session target unavailable');
+    }
+  }
+  const append = peekWorkspaceDraftComposerRegistry(workspaceId)?.get(ref.sessionId);
+  if (append) append(item);
+  else appendUnmountedSessionDraft(workspaceId, ref.sessionId as SessionId, item);
+}
+
 export function useWorkspaceNavigation(
   workspaceId: string,
   machineId: string,
   signal: AbortSignal,
-  sourceKey?: InstallationKey['sourceKey']
+  sourceKey?: InstallationKey['sourceKey'],
+  explicitOwner?: WorkspaceClientPlugins | null
 ) {
   const router = useRouter(),
     store = useStore(),
-    isMobile = useIsMobile();
-  const { allActiveSessions: sessions, visibleMachineIds } = useVisibleSessionMetas();
-  const { archivedSessions } = useVisibleArchivedSessionMetas();
-  const visible = useRef<readonly { id: string; machineId: string; parentSessionId?: string }[]>([
-    ...sessions,
-    ...archivedSessions,
-  ]);
-  const machines = useRef(visibleMachineIds);
-  useLayoutEffect(() => {
-    visible.current = [...sessions, ...archivedSessions];
-    machines.current = visibleMachineIds;
-    return () => {
-      visible.current = [];
-      machines.current = new Set();
-    };
-  }, [archivedSessions, sessions, visibleMachineIds]);
+    isMobile = useIsMobile(),
+    contextOwner = useContext(WorkspaceClientPluginsContext);
+
+  function resolveOwner(): WorkspaceClientPlugins | undefined {
+    if (explicitOwner && explicitOwner.workspaceId === workspaceId) return explicitOwner;
+    if (contextOwner && contextOwner.workspaceId === workspaceId) return contextOwner;
+    return getActiveWorkspaceClientPlugins(workspaceId);
+  }
+
   function check(ref: SessionRef) {
     signal.throwIfAborted();
+    const owner = resolveOwner();
+    const visibleSession = owner?.getVisibleSession(ref.sessionId);
     if (
       workspaceId !== ref.workspaceId ||
       store.get(currentWorkspaceIdAtom) !== workspaceId ||
-      !visible.current.some((s) => s.id === ref.sessionId && s.machineId === ref.machineId)
+      !visibleSession ||
+      visibleSession.machineId !== ref.machineId
     )
       throw Error('Session target unavailable');
+    return visibleSession;
   }
+
   return {
     openSettings(pluginId: string, page?: string) {
       signal.throwIfAborted();
@@ -172,10 +194,10 @@ export function useWorkspaceNavigation(
       });
     },
     openSession(ref: SessionRef) {
-      check(ref);
+      const visibleSession = check(ref);
       const slug = store.get(currentWorkspaceSlugAtom);
       if (!slug) throw Error('Workspace route unavailable');
-      const parent = visible.current.find((s) => s.id === ref.sessionId)?.parentSessionId;
+      const parent = visibleSession.parentSessionId;
       void router.navigate({
         to: '/$workspaceName/sessions/$sessionId',
         params: { workspaceName: slug, sessionId: parent ?? ref.sessionId },
@@ -185,9 +207,10 @@ export function useWorkspaceNavigation(
     openDraft(...[target, draft]: Parameters<LodyClient['drafts']['open']>) {
       signal.throwIfAborted();
       const slug = store.get(currentWorkspaceSlugAtom);
+      const owner = resolveOwner();
       const machineAllowed =
         sourceKey === 'workspace'
-          ? machines.current.has(target.machineId as MachineId)
+          ? Boolean(owner?.hasVisibleMachine(target.machineId))
           : target.machineId === machineId;
       if (
         !slug ||
@@ -201,9 +224,7 @@ export function useWorkspaceNavigation(
     },
     appendDraft(ref: SessionRef, item: DraftItem) {
       check(ref);
-      const append = peekWorkspaceDraftComposerRegistry(workspaceId)?.get(ref.sessionId);
-      if (append) append(item);
-      else appendUnmountedSessionDraft(workspaceId, ref.sessionId as SessionId, item);
+      appendPluginSessionDraft(workspaceId, signal, resolveOwner(), ref, item);
     },
   };
 }

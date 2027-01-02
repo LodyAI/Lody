@@ -2,10 +2,15 @@
 import { act, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { it, expect, vi } from 'vitest';
+const mockedVisibleMachines = vi.hoisted(() => ({
+  machines: new Map<string, unknown>(),
+  accessByMachineId: new Map<string, unknown>(),
+}));
 vi.mock('../src/hooks/use-visible-machine-metas', () => ({
   useVisibleMachineMetas: () => ({
-    machines: new Map(),
-    accessByMachineId: new Map(),
+    machines: mockedVisibleMachines.machines,
+    accessByMachineId: mockedVisibleMachines.accessByMachineId,
+    isLoading: false,
   }),
 }));
 import {
@@ -3606,6 +3611,816 @@ it('shares a single snapshot lease across equivalent targets with different prop
     expect(releaseCalls).toBe(1);
   } finally {
     scope.abort();
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
+it('completes slow (>2s) async useLodyQuery without self-aborting across catalog refreshes, preserves SWR ready data, and memoizes sync slices', async () => {
+  const { lodyQueries } = await import('@lody/plugin-sdk');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+
+  const workspaceId = 'ws-tla-query-liveness';
+  const project = {
+    workspaceId,
+    machineId: 'm-1',
+    projectId: 'proj-1',
+  } as import('@lody/plugin-sdk').ProjectRef;
+  const rootSession = {
+    workspaceId,
+    machineId: 'm-1',
+    sessionId: 's-root',
+    projectId: 'proj-1',
+  } as import('@lody/plugin-sdk').SessionRef;
+  const otherSession = {
+    workspaceId,
+    machineId: 'm-1',
+    sessionId: 's-other',
+    projectId: 'proj-1',
+  } as import('@lody/plugin-sdk').SessionRef;
+
+  const reads = new WorkspacePluginReads(workspaceId);
+  const scope = new AbortController();
+  const bindings = reads.bindings(scope.signal, 'worktrees');
+
+  let gitCalls = 0;
+  let gitAborts = 0;
+  let currentBranch = 'feat/tla-liveness';
+  let gitDelayMs = 5_000;
+  let turnVersion = 1;
+  let turnCalls = 0;
+
+  const makeSummary = (
+    ref: import('@lody/plugin-sdk').SessionRef,
+    updatedAt: number
+  ): import('@lody/plugin-sdk').SessionSummary => ({
+    session: ref,
+    project,
+    title: ref.sessionId,
+    status: 'busy',
+    machinePresence: 'online',
+    isMine: true,
+    userId: 'u-1',
+    archived: false,
+    createdAt: 1_000,
+    updatedAt,
+    pullRequests: [],
+  });
+
+  const publishWorkspaceTick = (opts: {
+    rootUpdatedAt: number;
+    otherUpdatedAt: number;
+    pluginTick: number;
+  }) => {
+    reads.publish({
+      projects: [{ project, name: 'Lody' }],
+      machines: [
+        {
+          machine: { workspaceId, machineId: 'm-1' } as never,
+          name: 'Dev Box',
+          presence: 'online',
+          agentConfigs: [],
+        },
+      ],
+      worktrees: [
+        {
+          path: '/repo/.worktrees/w1',
+          branch: 'feat/w1',
+          locked: false,
+          rootSession,
+        },
+      ],
+      schedules: [
+        {
+          scheduleId: 'sched-1',
+          title: `Hourly #${opts.pluginTick}`,
+          enabled: true,
+          machine: { workspaceId, machineId: 'm-1' } as never,
+        },
+      ],
+      plugins: [
+        {
+          pluginId: 'worktrees',
+          title: 'Worktrees',
+          version: `0.1.${opts.pluginTick}`,
+          enabled: true,
+          state: 'running',
+          clientDigest: `d-${opts.pluginTick}`,
+          machine: { workspaceId, machineId: 'm-1' } as never,
+        },
+      ],
+      sessions: [
+        makeSummary(rootSession, opts.rootUpdatedAt),
+        makeSummary(otherSession, opts.otherUpdatedAt),
+      ],
+      git: async () => {
+        gitCalls += 1;
+        const delay = gitDelayMs;
+        const branchAtCall = currentBranch;
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, delay);
+        });
+        return {
+          hasRepository: true,
+          branch: branchAtCall,
+          baseBranch: 'main',
+          dirty: true,
+        };
+      },
+      history: async (_s, id, _input, reqSignal) => {
+        reqSignal.addEventListener('abort', () => {
+          gitAborts += 1;
+        });
+        if (id === 'sessionTurns') {
+          turnCalls += 1;
+          const v = turnVersion;
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 100);
+          });
+          return {
+            items: [
+              {
+                turnId: `turn-v${v}`,
+                role: 'assistant',
+                createdAt: 1_000,
+                finished: true,
+                previewText: `Turn v${v}`,
+                proseMarkdown: `Turn v${v}`,
+                toolCalls: [],
+                subagentRuns: [],
+              },
+            ],
+          };
+        }
+        return null;
+      },
+    });
+  };
+
+  const seenGitStatuses: string[] = [];
+  const seenTurnStatuses: string[] = [];
+  const worktreeDataRefs: unknown[] = [];
+  let triggerLocalRerender: (() => void) | null = null;
+  let triggerGitRefresh: (() => void) | null = null;
+  let setWorktreeLimit: ((limit: number) => void) | null = null;
+
+  function QueryProbe() {
+    const [, setTick] = useState(0);
+    const [limit, setLimit] = useState(50);
+    triggerLocalRerender = () => setTick((n) => n + 1);
+    setWorktreeLimit = setLimit;
+
+    const git = bindings.useLodyQuery(project, lodyQueries.gitState);
+    const turns = bindings.useLodyQuery(rootSession, lodyQueries.sessionTurns, { limit: 10 });
+    const worktrees = bindings.useLodyQuery(project, lodyQueries.worktrees, { limit });
+
+    seenGitStatuses.push(git.status);
+    seenTurnStatuses.push(turns.status);
+    if (worktrees.status === 'ready') {
+      worktreeDataRefs.push(worktrees.data);
+      triggerGitRefresh = git.status === 'ready' ? git.refresh : null;
+    }
+
+    return (
+      <div>
+        <span data-testid="git-status">
+          {git.status === 'ready' ? `ready:${git.data.branch}` : git.status}
+        </span>
+        <span data-testid="turns-status">
+          {turns.status === 'ready' ? `ready:${turns.data.items[0]?.turnId}` : turns.status}
+        </span>
+        <span data-testid="worktrees-status">
+          {worktrees.status === 'ready'
+            ? `ready:${worktrees.data.items.length}`
+            : `${worktrees.status}:${worktrees.status === 'error' ? worktrees.message : ''}`}
+        </span>
+      </div>
+    );
+  }
+
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  vi.useFakeTimers();
+
+  try {
+    publishWorkspaceTick({ rootUpdatedAt: 10, otherUpdatedAt: 10, pluginTick: 1 });
+
+    await act(async () => {
+      root.render(<QueryProbe />);
+    });
+    expect(container.querySelector('[data-testid="git-status"]')?.textContent).toBe('loading');
+    expect(gitCalls).toBe(1);
+
+    // Advance 100ms so initial sessionTurns settles, while 5000ms gitState stays in flight.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(150);
+    });
+    expect(container.querySelector('[data-testid="turns-status"]')?.textContent).toBe(
+      'ready:turn-v1'
+    );
+    expect(container.querySelector('[data-testid="git-status"]')?.textContent).toBe('loading');
+
+    // Simulate two 2-second catalog refreshes + unrelated session/schedule updates at t=2s and t=4s.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+      publishWorkspaceTick({ rootUpdatedAt: 10, otherUpdatedAt: 20, pluginTick: 2 });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+      publishWorkspaceTick({ rootUpdatedAt: 10, otherUpdatedAt: 30, pluginTick: 3 });
+    });
+
+    // Neither gitState nor sessionTurns restarted or flashed back to loading on unrelated updates.
+    expect(gitCalls).toBe(1);
+    expect(turnCalls).toBe(1);
+    expect(gitAborts).toBe(0);
+    expect(container.querySelector('[data-testid="turns-status"]')?.textContent).toBe(
+      'ready:turn-v1'
+    );
+
+    // Finish the 5000ms slow gitState RPC: settles cleanly to ready!
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(container.querySelector('[data-testid="git-status"]')?.textContent).toBe(
+      'ready:feat/tla-liveness'
+    );
+
+    // Target session updates -> sessionTurns revalidates in background WITHOUT flashing loading (SWR).
+    seenTurnStatuses.length = 0;
+    turnVersion = 2;
+    await act(async () => {
+      publishWorkspaceTick({ rootUpdatedAt: 99, otherUpdatedAt: 30, pluginTick: 3 });
+    });
+    expect(container.querySelector('[data-testid="turns-status"]')?.textContent).toBe(
+      'ready:turn-v1'
+    );
+    expect(seenTurnStatuses).not.toContain('loading');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(150);
+    });
+    expect(container.querySelector('[data-testid="turns-status"]')?.textContent).toBe(
+      'ready:turn-v2'
+    );
+    expect(seenTurnStatuses).not.toContain('loading');
+
+    // Manual refresh() on gitState revalidates in background while retaining ready data.
+    gitDelayMs = 80;
+    currentBranch = 'feat/tla-refreshed';
+    seenGitStatuses.length = 0;
+    await act(async () => {
+      triggerGitRefresh!();
+    });
+    expect(container.querySelector('[data-testid="git-status"]')?.textContent).toBe(
+      'ready:feat/tla-liveness'
+    );
+    expect(seenGitStatuses).not.toContain('loading');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(container.querySelector('[data-testid="git-status"]')?.textContent).toBe(
+      'ready:feat/tla-refreshed'
+    );
+
+    // Local component re-render reuses memoized sync useLodyQuery result without re-cloning.
+    const countBeforeLocalRerender = worktreeDataRefs.length;
+    await act(async () => {
+      triggerLocalRerender!();
+    });
+    expect(worktreeDataRefs.at(-1)).toBe(worktreeDataRefs[countBeforeLocalRerender - 1]);
+
+    // Invalid sync pagination input returns status: 'error' instead of throwing during render.
+    await act(async () => {
+      setWorktreeLimit!(0);
+    });
+    expect(container.querySelector('[data-testid="worktrees-status"]')?.textContent).toContain(
+      'error:'
+    );
+  } finally {
+    vi.useRealTimers();
+    scope.abort();
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
+it('makes forward progress on useUnstableLodySnapshot during continuous token streaming and converges on the final token', async () => {
+  const { snapshotBindings } = await import('../src/plugins/raw-snapshots');
+
+  const scope = new AbortController();
+  let triggerInvalidate = () => {};
+  let streamedToken = 1;
+  let readCalls = 0;
+
+  const sessionRef = {
+    workspaceId: 'ws-stream-liveness',
+    machineId: 'm-1',
+    sessionId: 's-stream',
+  } as import('@lody/plugin-sdk').SessionRef;
+
+  const source = {
+    identity: () => ['ws-stream-liveness', 's-stream'],
+    async open(_target: unknown, notify: () => void) {
+      triggerInvalidate = notify;
+      return {
+        identity: ['ws-stream-liveness', 's-stream'],
+        async read() {
+          readCalls += 1;
+          const capturedToken = streamedToken;
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 40);
+          });
+          return {
+            turns: [
+              {
+                id: 'turn-1',
+                role: 'assistant',
+                timestamp: '2027-01-01T00:00:00.000Z',
+                proseMarkdown: `token-${capturedToken}`,
+              },
+            ],
+          };
+        },
+      };
+    },
+  };
+
+  const bindings = snapshotBindings(
+    'ws-stream-liveness',
+    'probe',
+    scope.signal,
+    () => source,
+    () => () => {}
+  );
+
+  const target = {
+    kind: 'session-transcript' as const,
+    session: sessionRef,
+    limit: 10,
+  };
+
+  const observedValues: string[] = [];
+
+  function StreamConsumer() {
+    const snap = bindings.useUnstableLodySnapshot(target, (s) => {
+      const turns = (s.doc as { turns?: Array<{ proseMarkdown?: string }> }).turns;
+      return turns?.[0]?.proseMarkdown ?? 'empty';
+    });
+    const rendered = snap.status === 'ready' ? `ready:${snap.data}` : snap.status;
+    observedValues.push(rendered);
+    return <span data-testid="stream-snap">{rendered}</span>;
+  }
+
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  vi.useFakeTimers();
+
+  try {
+    await act(async () => {
+      root.render(<StreamConsumer />);
+    });
+    expect(container.querySelector('[data-testid="stream-snap"]')?.textContent).toBe('loading');
+    expect(readCalls).toBe(1);
+
+    // Fire continuous streaming invalidations at t=15ms and t=30ms WHILE the 40ms read #1 is in flight!
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15);
+      streamedToken = 2;
+      triggerInvalidate();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15);
+      streamedToken = 3;
+      triggerInvalidate();
+    });
+
+    // At t=45ms, read #1 finishes and MUST commit ready:token-1 (fixing TLA-ts Violation 6 starvation)
+    // AND kick off a trailing read for the latest streamed token!
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15);
+    });
+    expect(container.querySelector('[data-testid="stream-snap"]')?.textContent).toBe(
+      'ready:token-1'
+    );
+    expect(readCalls).toBe(2);
+
+    // Stream two more tokens (4 and 5) while read #2 is in flight, then stop streaming.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+      streamedToken = 4;
+      triggerInvalidate();
+      streamedToken = 5;
+      triggerInvalidate();
+    });
+
+    // Let read #2 (commits token-3) and trailing read #3 (commits final token-5) settle.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(container.querySelector('[data-testid="stream-snap"]')?.textContent).toBe(
+      'ready:token-5'
+    );
+    const settledReads = readCalls;
+
+    // Once streaming stops, zero further background reads occur.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    expect(readCalls).toBe(settledReads);
+    expect(observedValues).toContain('ready:token-1');
+    expect(observedValues.at(-1)).toBe('ready:token-5');
+  } finally {
+    vi.useRealTimers();
+    scope.abort();
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
+it('keeps idle ClientPluginHostProvider quiet with zero 2s catalog polls, polls conditionally when Settings -> Plugins opens, and refreshes immediately on plugin__* MCP tool completion', async () => {
+  const { Provider, createStore } = await import('jotai');
+  const { getMachineRoomId, getSessionRoomId } = await import('@lody/shared');
+  const { DEFAULT_TRIAGE_SETTINGS, FEEDBACK_TRIAGE_MANIFEST } =
+    await import('@lody/shared/plugins/feedback-triage');
+  const {
+    developerModeEnabledAtom,
+    internalExtensionsBetaEnabledAtom,
+    settingsActiveTabAtom,
+    settingsDialogOpenAtom,
+  } = await import('../src/atoms/settings');
+  const { localProbeResultAtom } = await import('../src/atoms/local-probe');
+  const { runtimeAtom } = await import('../src/atoms/runtime');
+  const { userAtom } = await import('../src/atoms');
+  const { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } =
+    await import('../src/atoms/workspace-context');
+  const { docMetaCacheReadyAtom, sessionMetaCacheAtom } = await import('../src/atoms/doc-meta');
+  const { AuthenticatedConvexContext } = await import('../src/hooks/use-authenticated-convex');
+  const { SettingsStoryProviders } = await import('../src/stories/settings-story-shell');
+  const {
+    resetBuiltinClientPluginConfigCache,
+    setBuiltinClientPluginEnabled,
+  } = await import('../src/plugins/builtins/catalog');
+  const { ClientPluginHostProvider } = await import('../src/plugins/client-host-provider');
+  const { NativePluginRow, PluginSidebar } = await import('../src/plugins/shell-surfaces');
+  const { PluginTurnTransitions } = await import('../src/plugins/session-events');
+  const { registerPluginDraftComposer } = await import('../src/plugins/workspace-navigation');
+  const { createTestI18n, withTestI18n } = await import('./test-i18n');
+
+  const workspaceId = 'settings-story-workspace';
+  const machineId = 'm-tanstack-1' as import('@lody/shared').MachineId;
+  const userId = 'settings-story-user';
+  resetBuiltinClientPluginConfigCache();
+  setBuiltinClientPluginEnabled(workspaceId, 'feedback-triage', false);
+  setBuiltinClientPluginEnabled(workspaceId, 'instabox', false);
+
+  mockedVisibleMachines.machines = new Map([
+    [
+      machineId,
+      {
+        id: machineId,
+        name: 'Primary Mac',
+        ownerUserId: userId,
+        cliVersion: '0.128.0',
+        os: 'darwin',
+        sessions: [],
+      },
+    ],
+  ]);
+  mockedVisibleMachines.accessByMachineId = new Map([[machineId, { ownerUserId: userId }]]);
+
+  let catalogCalls = 0;
+  let deckCalls = 0;
+  let pendingCardsCount = 1;
+  let triageDaemonEnabled = false;
+
+  const runtime = {
+    accountId: userId,
+    workspaceId: workspaceId as import('@lody/shared').WorkspaceId,
+    workspaceSlug: 'lody',
+    contentMode: 'plaintext',
+    repo: {
+      openFlockDoc: async () => ({
+        flock: {
+          scan: () => [],
+          subscribe: () => () => {},
+        },
+      }),
+    },
+    requestPlugin: async (_m: string, req: { method: string; params?: Record<string, unknown> }) => {
+      if (req.method === 'plugin/catalog') {
+        catalogCalls += 1;
+        return {
+          transport: 'local' as const,
+          type: 'plugin/catalog' as const,
+          installations: [
+            {
+              source: { kind: 'builtin' as const },
+              manifest: FEEDBACK_TRIAGE_MANIFEST,
+              enabled: triageDaemonEnabled,
+              invalidations: 0,
+            },
+          ],
+        };
+      }
+      if (req.method === 'plugin/query') {
+        deckCalls += 1;
+        return {
+          transport: 'local' as const,
+          type: 'plugin/query' as const,
+          data: {
+            cards: [],
+            counts: {
+              pending: pendingCardsCount,
+              skipped: 0,
+              dispatched: 0,
+              archived: 0,
+              github_issue: pendingCardsCount,
+              github_pr: 0,
+              lody_feedback: 0,
+              custom: 0,
+            },
+            settings: DEFAULT_TRIAGE_SETTINGS,
+          },
+        };
+      }
+      throw new Error(`Unexpected RPC method: ${req.method}`);
+    },
+  } as unknown as import('../src/atoms/runtime').WorkspaceRuntime;
+
+  const store = createStore();
+  store.set(developerModeEnabledAtom, true);
+  store.set(internalExtensionsBetaEnabledAtom, true);
+  store.set(userAtom, { id: userId, name: 'Zixuan Chen', email: 'zixuan@example.com' } as never);
+  store.set(currentWorkspaceIdAtom, workspaceId as never);
+  store.set(currentWorkspaceSlugAtom, 'lody');
+  store.set(localProbeResultAtom, { status: 'connected', machineId } as never);
+  store.set(runtimeAtom, runtime);
+  store.set(docMetaCacheReadyAtom, true);
+  store.set(sessionMetaCacheAtom, {
+    [getSessionRoomId('s-active' as never)]: {
+      id: 's-active',
+      machineId,
+      userId,
+      title: 'Active thread',
+      createdAt: '2027-01-01T00:00:00.000Z',
+      isArchived: false,
+      status: { type: 'idle' },
+    } as never,
+    [getMachineRoomId(machineId)]: {
+      id: machineId,
+      ownerUserId: userId,
+    } as never,
+  });
+
+  const admission = new AbortController();
+  const i18n = createTestI18n();
+
+  let toolCardRenders = 0;
+  let blockRenders = 0;
+  const appendedItems: unknown[] = [];
+  const unregisterDraft = registerPluginDraftComposer(workspaceId, 's-active', (item) => {
+    appendedItems.push(item);
+  });
+
+  const scope = new AbortController();
+  const customTranscript = createTranscriptSurfaces(
+    {
+      workspaceId,
+      sourceKey: 'workspace',
+      dev: { machineId },
+      pluginId: 'render-isolation-probe',
+      digest: 'v1',
+    } as Parameters<typeof createTranscriptSurfaces>[0],
+    scope.signal,
+    {
+      appendToDraft: (_session, item) => appendedItems.push(item),
+      useLody: () => {
+        throw new Error('BlockContent/ToolContent must not invoke useLody() when appendToDraft is bound');
+      },
+    } as never
+  );
+  customTranscript.messages.renderBlock({
+    id: 'iso-block',
+    languages: ['iso'],
+    Component: ({ code, appendToDraft }) => {
+      blockRenders += 1;
+      return (
+        <button
+          type="button"
+          data-testid="iso-block-btn"
+          onClick={() => appendToDraft({ kind: 'text', text: code.trim() })}
+        >
+          {code.trim()}
+        </button>
+      );
+    },
+  });
+  customTranscript.tools.matchRender({
+    id: 'iso-tool',
+    match: { toolNames: ['iso_tool'] },
+    Component: ({ call, appendToDraft }) => {
+      toolCardRenders += 1;
+      return (
+        <button
+          type="button"
+          data-testid="iso-tool-btn"
+          onClick={() => appendToDraft({ kind: 'text', text: call.title })}
+        >
+          {call.title}
+        </button>
+      );
+    },
+  });
+
+  const activeSessionRef = {
+    workspaceId,
+    machineId,
+    sessionId: 's-active',
+  } as import('@lody/plugin-sdk').SessionRef;
+
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  vi.useFakeTimers();
+
+  try {
+    // Note: SettingsStoryProviders intentionally has NO QueryClientProvider; EnsureQueryClientProvider
+    // inside ClientPluginHostProvider provides the QueryClient automatically.
+    await act(async () => {
+      root.render(
+        <SettingsStoryProviders>
+          <AuthenticatedConvexContext.Provider
+            value={{
+              authSessionId: 'tq-plugin-auth',
+              isAuthenticated: true,
+              isLoading: false,
+              isRecovering: false,
+              confirmedUnauthenticated: false,
+              claimAutomaticCommand: () => false,
+              requestAuthRecovery: () => {},
+            }}
+          >
+            <Provider store={store}>
+              {withTestI18n(
+                <ClientPluginHostProvider
+                  admission={{
+                    workspaceId,
+                    storageNamespace: 'tq-ns',
+                    signal: admission.signal,
+                  }}
+                >
+                  <PluginSidebar workspaceId={workspaceId} activeSessionId="s-active">
+                    <NativePluginRow sessionId="s-active" active kind="trailing" />
+                  </PluginSidebar>
+                  <TranscriptMarkdown
+                    target={{ session: activeSessionRef }}
+                    turnId="t-iso"
+                    ordinal={0}
+                    streaming={false}
+                    text={'```iso\nhello-draft\n```'}
+                    render={(t) => t}
+                  />
+                  <TranscriptTool
+                    target={{ session: activeSessionRef }}
+                    call={{
+                      toolCallId: 'tc-iso',
+                      toolName: 'iso_tool',
+                      acpKind: 'other',
+                      title: 'tool-draft',
+                      status: 'completed',
+                      locations: [],
+                    }}
+                    raw={<span>raw</span>}
+                  />
+                </ClientPluginHostProvider>,
+                i18n
+              )}
+            </Provider>
+          </AuthenticatedConvexContext.Provider>
+        </SettingsStoryProviders>
+      );
+    });
+    for (let i = 0; i < 4; i += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+
+    // 1. Initial plugin/catalog ran once; advancing 10s while idle with closed Settings issues ZERO 2s polls!
+    expect(catalogCalls).toBe(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(catalogCalls).toBe(1);
+
+    // 2. Background SessionMeta ticks on other sessions cause ZERO re-renders of BlockContent / ToolContent,
+    // and lightweight appendToDraft works without calling useLody() / usePluginCommandBindings.
+    const baselineBlockRenders = blockRenders;
+    const baselineToolRenders = toolCardRenders;
+    for (let tick = 1; tick <= 5; tick += 1) {
+      await act(async () => {
+        store.set(sessionMetaCacheAtom, (prev) => ({
+          ...prev,
+          [getSessionRoomId(`s-bg-${tick}` as never)]: {
+            id: `s-bg-${tick}`,
+            machineId,
+            userId,
+            title: `Background ${tick}`,
+            createdAt: '2027-01-01T00:01:00.000Z',
+            isArchived: false,
+            status: { type: 'running' },
+          } as never,
+        }));
+      });
+    }
+    expect(blockRenders).toBe(baselineBlockRenders);
+    expect(toolCardRenders).toBe(baselineToolRenders);
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="iso-block-btn"]')!.click();
+      container.querySelector<HTMLButtonElement>('[data-testid="iso-tool-btn"]')!.click();
+    });
+    expect(appendedItems).toEqual([
+      { kind: 'text', text: 'hello-draft' },
+      { kind: 'text', text: 'tool-draft' },
+    ]);
+
+    // 3. Opening Settings -> Plugins turns on conditional 2s polling; closing it stops polling immediately.
+    triageDaemonEnabled = true;
+    await act(async () => {
+      store.set(settingsActiveTabAtom, 'plugins');
+      store.set(settingsDialogOpenAtom, true);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_100);
+    });
+    expect(catalogCalls).toBe(2);
+
+    await act(async () => {
+      store.set(settingsDialogOpenAtom, false);
+    });
+    const callsAfterClosingSettings = catalogCalls;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6_000);
+    });
+    expect(catalogCalls).toBe(callsAfterClosingSettings);
+
+    // 4. Enable feedback-triage in workspace so SidebarPendingBadge mounts useQuery(getDeck),
+    // then complete a `plugin__feedback-triage__upsert_card` MCP tool while Settings is closed:
+    // event-driven invalidation immediately refreshes both getDeck and plugin/catalog!
+    await act(async () => {
+      setBuiltinClientPluginEnabled(workspaceId, 'feedback-triage', true);
+    });
+    for (let i = 0; i < 4; i += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+    expect(deckCalls).toBe(1);
+    expect(container.textContent).toContain('1');
+
+    pendingCardsCount = 4;
+    const transitions = new PluginTurnTransitions();
+    const turnSession = { id: 's-active' as never, machineId, project: undefined };
+    transitions.observe(workspaceId, turnSession, []);
+    await act(async () => {
+      transitions.observe(workspaceId, turnSession, [
+        {
+          id: 't-mcp-1',
+          role: 'assistant',
+          timestamp: '2027-01-01T00:02:00.000Z',
+          finished: false,
+          fileDiff: [],
+          items: [
+            {
+              type: 'tool_call',
+              toolCallId: 'tc-upsert-1',
+              title: 'plugin__feedback-triage__upsert_card',
+              rawInput: {},
+              rawOutput: { ok: true },
+              status: 'completed',
+              _meta: {
+                toolName: 'plugin__feedback-triage__upsert_card',
+              },
+            } as never,
+          ],
+        },
+      ]);
+      for (let i = 0; i < 4; i += 1) {
+        await Promise.resolve();
+      }
+    });
+
+    expect(deckCalls).toBeGreaterThanOrEqual(2);
+    expect(container.textContent).toContain('4');
+  } finally {
+    vi.useRealTimers();
+    unregisterDraft();
+    scope.abort();
+    admission.abort();
+    mockedVisibleMachines.machines = new Map();
+    mockedVisibleMachines.accessByMachineId = new Map();
+    setBuiltinClientPluginEnabled(workspaceId, 'feedback-triage', false);
+    resetBuiltinClientPluginConfigCache();
     await act(async () => root.unmount());
     container.remove();
   }

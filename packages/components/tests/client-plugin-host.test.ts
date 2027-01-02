@@ -1697,3 +1697,58 @@ describe('plugin configuration scopes and E2EE project sharing', () => {
     }
   });
 });
+
+it('evicts oldest unsubscribed idle entries in PluginQueryRegistry while retaining active subscribers and cleaning up on abort', async () => {
+  const owner = new AbortController();
+  const registry = new PluginQueryRegistry(owner.signal, 2);
+  const resolvedValues = new Map<string, number>();
+
+  const makeHandle = (target: string, initialValue: number) => {
+    resolvedValues.set(target, initialValue);
+    return registry.query('status', 'machine', target, {}, async () => {
+      return resolvedValues.get(target) ?? 0;
+    });
+  };
+
+  const waitReady = async (handle: ReturnType<typeof makeHandle>) => {
+    if (handle.getSnapshot().status === 'ready') return;
+    const ready = Promise.withResolvers<void>();
+    const unsub = handle.subscribe(() => {
+      if (handle.getSnapshot().status === 'ready') ready.resolve();
+    });
+    try {
+      await ready.promise;
+    } finally {
+      unsub();
+    }
+  };
+
+  // Keep hPinned actively subscribed while cycling 3 unsubscribed keys through maxIdleEntries=2.
+  const hPinned = makeHandle('m-pinned', 100);
+  const unsubPinned = hPinned.subscribe(() => {});
+  await waitReady(hPinned);
+  expect(hPinned.getSnapshot()).toMatchObject({ status: 'ready', data: 100 });
+
+  const h1 = makeHandle('m-1', 1);
+  await waitReady(h1);
+  expect(h1.getSnapshot()).toMatchObject({ status: 'ready', data: 1 });
+
+  const h2 = makeHandle('m-2', 2);
+  await waitReady(h2);
+  expect(h2.getSnapshot()).toMatchObject({ status: 'ready', data: 2 });
+
+  // Adding a 3rd idle entry evicts oldest idle ('m-1') while keeping 'm-2' and active 'm-pinned'.
+  const h3 = makeHandle('m-3', 3);
+  await waitReady(h3);
+
+  // Re-querying 'm-2' hits the retained idle entry (still ready: 2), whereas evicted 'm-1' starts fresh in loading.
+  expect(makeHandle('m-2', 22)).toBe(h2);
+  expect(h2.getSnapshot()).toMatchObject({ status: 'ready', data: 2 });
+  const h1Fresh = makeHandle('m-1', 11);
+  expect(h1Fresh).not.toBe(h1);
+  expect(h1Fresh.getSnapshot().status).toBe('loading');
+  expect(hPinned.getSnapshot()).toMatchObject({ status: 'ready', data: 100 });
+
+  unsubPinned();
+  owner.abort();
+});
