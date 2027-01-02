@@ -1,9 +1,7 @@
-import { randomUUID } from 'node:crypto'
 import { channel } from 'node:diagnostics_channel'
 import { existsSync } from 'node:fs'
 import { appendFile, cp, mkdir, rm, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { createServer } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import {
   test,
@@ -12,6 +10,8 @@ import {
   type ElectronApplication,
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
+import { getCaseRng, resolveLocalCliHostEnv } from './lib/host-endpoint.mts'
+import { closeDesktopApp as closeSharedDesktopApp } from './lib/cloud-fixture.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -30,49 +30,12 @@ const scriptedAcpBin =
 
 const COMPOSER_SELECTOR = '#chat-prompt, [data-keyboard-nav="composer"]'
 const RUST_LOG_FILTER =
-  'warn,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug'
+  'warn,lody_diagnostics::pipeline=debug,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug'
 
 test.setTimeout(240000)
 
-function getFreePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const server = createServer()
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address()
-      if (!addr || typeof addr === 'string') {
-        server.close(() => reject(new Error('Failed to bind ephemeral port')))
-        return
-      }
-      server.close(() => resolvePort(addr.port))
-    })
-    server.on('error', reject)
-  })
-}
-
-async function closeDesktopApp(app: ElectronApplication, quitTimeoutMs = 20000): Promise<void> {
-  const child = app.process()
-  let timedOut = false
-  const timer = setTimeout(() => {
-    timedOut = true
-    if (process.platform !== 'win32' && child.pid) {
-      try {
-        process.kill(-child.pid, 'SIGKILL')
-        return
-      } catch {
-        // Fall through to killing the direct child pid.
-      }
-    }
-    child.kill('SIGKILL')
-  }, quitTimeoutMs)
-  try {
-    await app.close()
-  } finally {
-    clearTimeout(timer)
-  }
-  expect(timedOut, `Desktop did not quit within ${quitTimeoutMs}ms`).toBe(false)
-  expect(child.signalCode).toBeNull()
-  expect(child.exitCode).toBe(0)
-}
+const closeDesktopApp = (app: ElectronApplication, quitTimeoutMs = 20000): Promise<void> =>
+  closeSharedDesktopApp(app, quitTimeoutMs, { assertCleanExit: true })
 
 async function waitForRuntimeReady(page: Page): Promise<void> {
   await page.waitForFunction(
@@ -185,7 +148,7 @@ async function startSharedSelfhost(): Promise<SelfhostContext> {
     populate: (flock: FlockLike) => void
   ): Promise<void> => {
     await ensureStream(streamId)
-    const flock = new Flock(`parity-seed-${randomUUID().slice(0, 8)}`)
+    const flock = new Flock(`parity-seed-${getCaseRng(test.info()).uuid().slice(0, 8)}`)
     const crdt = new streamsFlock.StreamsCrdt({
       streamUrl: `${server.internalHttpOrigin}/ds/lody/${encodeURIComponent(streamId)}`,
       adapter: streamsFlock.createFlockAdapter(flock),
@@ -343,7 +306,6 @@ async function createDesktopClient(ctx: SelfhostContext, label: string): Promise
     reactErrors: [],
     label,
     async launch() {
-      const localHostPort = await getFreePort()
       const env = box.env({
         HOME: homeDir,
         XDG_STATE_HOME: xdgStateDir,
@@ -352,7 +314,7 @@ async function createDesktopClient(ctx: SelfhostContext, label: string): Promise
         LODY_CLI_RUNTIME: 'rust-strict',
         LODY_E2E: '1',
         LODY_E2E_SHOW_WINDOW: '1',
-        LODY_E2E_LOCAL_CLI_HOST_PORT: String(localHostPort),
+        ...resolveLocalCliHostEnv(),
         LODY_E2E_SELFHOST_URL: ctx.url,
         LODY_E2EE_DEV_CUSTODY: '1',
         LODY_APP_SERVER_BIN: appServerBin,
@@ -554,8 +516,8 @@ test.describe('main desktop cloud parity features (#5628, sidebar, catalog)', ()
 
       const ownerPrimaryBotId = `bot:primary:${ctx.workspaceId}:${ctx.userId}`
       const colleaguePrimaryBotId = `bot:primary:${ctx.workspaceId}:${colleagueAcct.userId}`
-      const ownerBotSessionId = `session-bot-owner-${randomUUID().slice(0, 8)}`
-      const colleagueBotSessionId = `session-bot-colleague-${randomUUID().slice(0, 8)}`
+      const ownerBotSessionId = `session-bot-owner-${getCaseRng(test.info()).uuid().slice(0, 8)}`
+      const colleagueBotSessionId = `session-bot-colleague-${getCaseRng(test.info()).uuid().slice(0, 8)}`
       const now = Date.now()
       const nowIso = new Date(now).toISOString()
       const ownerMachineId = 'machine-bot-owner'
@@ -652,7 +614,7 @@ test.describe('main desktop cloud parity features (#5628, sidebar, catalog)', ()
       const colleagueComposer = colleagueChat.locator('[data-keyboard-nav="composer"]')
       await expect(colleagueComposer).toBeEditable({ timeout: 20000 })
 
-      const msgText = `Release check ${randomUUID().slice(0, 8)}?`
+      const msgText = `Release check ${getCaseRng(test.info()).uuid().slice(0, 8)}?`
       await colleagueComposer.fill(msgText)
       await colleagueChat.getByRole('button', { name: 'Send', exact: true }).click()
 
@@ -724,14 +686,14 @@ test.describe('main desktop cloud parity features (#5628, sidebar, catalog)', ()
 
       const offlineMachineId = 'machine-offline-parity'
       const offlineMachineName = 'Offline Studio'
-      const offlineSessionId = `session-offline-${randomUUID().slice(0, 8)}`
-      const sharedSessionId = `session-shared-${randomUUID().slice(0, 8)}`
-      const mcpServerId = `mcp-parity-${randomUUID().slice(0, 8)}`
+      const offlineSessionId = `session-offline-${getCaseRng(test.info()).uuid().slice(0, 8)}`
+      const sharedSessionId = `session-shared-${getCaseRng(test.info()).uuid().slice(0, 8)}`
+      const mcpServerId = `mcp-parity-${getCaseRng(test.info()).uuid().slice(0, 8)}`
       const mcpServerName = 'E2E Default MCP'
       const memoryRepoId = 'mem-parity-bot'
       const memoryRepoName = 'E2E Bot Memory'
       const ownerPrimaryBotId = `bot:primary:${ctx.workspaceId}:${ctx.userId}`
-      const ownerBotSessionId = `session-bot-parity-${randomUUID().slice(0, 8)}`
+      const ownerBotSessionId = `session-bot-parity-${getCaseRng(test.info()).uuid().slice(0, 8)}`
       const now = Date.now()
       const nowIso = new Date(now).toISOString()
       const projectMcpKey = JSON.stringify([
