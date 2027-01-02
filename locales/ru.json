@@ -7929,7 +7929,6 @@
   "e2ee.recovery.passwordLabel": "Пароль восстановления",
   "e2ee.recovery.passwordPlaceholder": "Не менее 12 символов",
   "e2ee.recovery.passwordConfirmLabel": "Подтвердите пароль восстановления",
-  "e2ee.recovery.passwordConfirmPlaceholder": "Введите пароль восстановления ещё раз",
   "e2ee.recovery.passwordLengthHint": "От 12 символов. Храните в менеджере паролей.",
   "e2ee.recoverySetup.password.requirement": "Не менее 12 символов. Не используйте пароль для входа в аккаунт.",
   "e2ee.recoverySetup.password.note": "Храните его в менеджере паролей. Lody не может его сбросить.",

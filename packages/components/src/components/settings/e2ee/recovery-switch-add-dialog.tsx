@@ -6,12 +6,12 @@ import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Field } from '@lody/ui/field';
 import { Input } from '@lody/ui/input';
-import { PasswordInput } from '@lody/ui/password-input';
 import { Radio, RadioGroup } from '@lody/ui/radio';
 import { Spinner } from '@lody/ui/spinner';
 import { AlertDialog } from '@/ui/dialog';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space, text } from '@lody/ui/tokens/scales.stylex';
+import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { RecoveryNewPasswordFields } from './recovery-new-password-fields';
 import type { RecoveryUnlockMethod } from './recovery-port';
 
 export type SwitchAddChoice = 'replace' | 'add';
@@ -22,67 +22,57 @@ export const validRecoveryPasswordInput = (value: string) =>
   new TextEncoder().encode(value.normalize('NFC')).byteLength <= 1024;
 
 const styles = stylex.create({
-  body: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: space[3],
-  },
-  radioCard: {
+  form: { display: 'flex', flexDirection: 'column', gap: space[4] },
+  option: {
     display: 'flex',
     alignItems: 'flex-start',
     gap: space[3],
     padding: space[3],
-    borderRadius: '10px',
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    backgroundColor: colors.secondaryBackground,
+    borderRadius: radius.medium,
     cursor: 'pointer',
   },
-  radioCardSelected: {
-    borderColor: colors.label,
-  },
-  radioControl: {
-    marginTop: '2px',
-    flexShrink: 0,
-  },
-  radioText: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: '2px',
-    minWidth: 0,
-    flex: '1 1 0%',
-  },
-  radioTitleRow: {
+  selected: { backgroundColor: colors.selectedFill },
+  // The radio sits on the first line of its text.
+  radio: { display: 'flex', alignItems: 'center', height: text.bodyLeading },
+  optionText: { display: 'grid', gap: space[1], minWidth: 0 },
+  name: {
     display: 'flex',
     alignItems: 'center',
     flexWrap: 'wrap',
     gap: space[1.5],
-  },
-  radioTitle: {
     fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
     fontWeight: 500,
-    lineHeight: 1.35,
     color: colors.label,
   },
-  radioDescription: {
-    fontSize: text.footnoteSize,
-    lineHeight: 1.4,
+  detail: {
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
     color: colors.secondaryLabel,
+    textWrap: 'pretty',
+    overflowWrap: 'anywhere',
   },
-  fields: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: space[3],
+  // The two choices already say this to everyone who sees them.
+  screenReaderOnly: {
+    position: 'absolute',
+    width: '1px',
+    height: '1px',
+    overflow: 'hidden',
+    clipPath: 'inset(50%)',
+    whiteSpace: 'nowrap',
   },
-  block: {
-    display: 'block',
+  // What belongs to one choice shares a cell with what belongs to the others, so the
+  // tallest sets the height and choosing moves nothing.
+  stack: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)' },
+  layer: { gridArea: '1 / 1', display: 'grid', alignContent: 'start', gap: space[3] },
+  hidden: { visibility: 'hidden' },
+  // The longer of the two labels sizes the button, so Cancel beside it stays in place.
+  submit: {
+    display: 'grid',
+    justifyItems: 'center',
+    '::after': { content: 'attr(data-other)', gridArea: '1 / 1', visibility: 'hidden' },
   },
-  workspaceList: {
-    margin: 0,
-    marginTop: space[1.5],
-    paddingLeft: space[4],
-  },
+  submitNow: { gridArea: '1 / 1' },
 });
 
 export interface RecoverySwitchAddDialogProps {
@@ -157,11 +147,6 @@ export function RecoverySwitchAddDialog({
     };
   }, []);
 
-  const passwordLabels = {
-    show: t('e2ee.recovery.passwordShow'),
-    hide: t('e2ee.recovery.passwordHide'),
-  };
-  const passwordMismatch = confirmPassword.length > 0 && password !== confirmPassword;
   const canSubmit =
     !busy &&
     targetMethod !== null &&
@@ -185,12 +170,25 @@ export function RecoverySwitchAddDialog({
       ? t('e2ee.recovery.switchChoiceReplaceDescNoFile')
       : t('e2ee.recovery.switchChoiceReplaceDesc');
 
-  const submitLabel =
-    effectiveChoice === 'replace'
-      ? t('e2ee.recovery.switchReplaceSubmit')
-      : requiresFileToAdd
-        ? t('e2ee.recovery.switchAddContinueFile')
-        : t('e2ee.recovery.switchAddSubmit');
+  const replacing = effectiveChoice === 'replace';
+  const replaceLabel = t('e2ee.recovery.switchReplaceSubmit');
+  const addLabel = t(
+    requiresFileToAdd ? 'e2ee.recovery.switchAddContinueFile' : 'e2ee.recovery.switchAddSubmit'
+  );
+  const methods =
+    replaceOnly && onMethodChange && availableMethods && availableMethods.length > 1
+      ? availableMethods
+      : [];
+  const fieldsFor = methods.length > 0 ? methods : targetMethod ? [targetMethod] : [];
+  const layer = (shown: boolean) => ({
+    'aria-hidden': shown ? undefined : true,
+    ...stylex.props(styles.layer, !shown && styles.hidden),
+  });
+  const consequences = (
+    <span data-testid="e2ee-recovery-replace-old-backup-warning" {...stylex.props(styles.detail)}>
+      {t('e2ee.recovery.replaceOldBackup')}
+    </span>
+  );
 
   const handleClose = () => {
     setPassword('');
@@ -205,11 +203,13 @@ export function RecoverySwitchAddDialog({
         if (!nextOpen) handleClose();
       }}
     >
-      <AlertDialog.Content>
+      <AlertDialog.Content width={440} style={{ overflowY: 'auto' }}>
         <form
+          {...stylex.props(styles.form)}
           onSubmit={(event) => {
             event.preventDefault();
-            if (!canSubmit || !targetMethod) return;
+            // While it closes, the dialog still shows what was asked.
+            if (!open || !canSubmit || !targetMethod) return;
             const chosenPassword = password;
             const chosenLabel = label.trim();
             const result = onSubmit({
@@ -236,176 +236,134 @@ export function RecoverySwitchAddDialog({
         >
           <AlertDialog.Header>
             <AlertDialog.Title>{title}</AlertDialog.Title>
-            <AlertDialog.Description>
+            <AlertDialog.Description xstyle={allowAdd && styles.screenReaderOnly}>
               {allowAdd ? t('e2ee.recovery.switchDescription') : replaceDescription}
             </AlertDialog.Description>
           </AlertDialog.Header>
-          <div {...stylex.props(styles.body)}>
-            {effectiveChoice === 'replace' && (
-              <Alert.Root tone="warning" data-testid="e2ee-recovery-replace-old-backup-warning">
-                <Alert.Description>{t('e2ee.recovery.replaceOldBackup')}</Alert.Description>
-              </Alert.Root>
-            )}
-            {uncoveredWorkspaces.length > 0 && (
-              <Alert.Root tone="warning" data-testid="e2ee-recovery-replace-uncovered-warning">
-                <Alert.Description>
-                  <span {...stylex.props(styles.block)}>
-                    {t('e2ee.recovery.switchUncoveredWarning')}
+          {allowAdd ? (
+            <RadioGroup
+              value={effectiveChoice}
+              onValueChange={(value) => {
+                if (value === 'replace' || value === 'add') setChoice(value);
+              }}
+              disabled={busy}
+              aria-label={title}
+            >
+              <label {...stylex.props(styles.option, replacing && styles.selected)}>
+                <span {...stylex.props(styles.radio)}>
+                  <Radio value="replace" data-testid="e2ee-recovery-choice-replace" />
+                </span>
+                <span {...stylex.props(styles.optionText)}>
+                  <span {...stylex.props(styles.name)}>
+                    {t('e2ee.recovery.switchChoiceReplaceTitle')}
+                    {recommendReplace && (
+                      <Badge tone="neutral">{t('e2ee.recovery.recommended')}</Badge>
+                    )}
                   </span>
-                  <ul {...stylex.props(styles.workspaceList)}>
-                    {uncoveredWorkspaces.map((workspace) => (
-                      <li key={workspace.id}>{workspace.name}</li>
-                    ))}
-                  </ul>
-                </Alert.Description>
-              </Alert.Root>
-            )}
-            {replaceOnly &&
-              availableMethods &&
-              availableMethods.length > 1 &&
-              onMethodChange &&
-              targetMethod !== null && (
-                <RadioGroup
-                  value={targetMethod}
-                  onValueChange={(value) => {
-                    if (value === 'passkey' || value === 'password' || value === 'file') {
-                      onMethodChange(value);
-                    }
-                  }}
-                  disabled={busy}
-                  aria-label={t('e2ee.recovery.ways.title')}
-                >
-                  {availableMethods.map((method) => (
-                    <label
-                      key={method}
-                      {...stylex.props(
-                        styles.radioCard,
-                        targetMethod === method && styles.radioCardSelected
-                      )}
+                  <span {...stylex.props(styles.detail)}>{replaceDescription}</span>
+                  {consequences}
+                </span>
+              </label>
+              <label {...stylex.props(styles.option, !replacing && styles.selected)}>
+                <span {...stylex.props(styles.radio)}>
+                  <Radio value="add" data-testid="e2ee-recovery-choice-add" />
+                </span>
+                <span {...stylex.props(styles.optionText)}>
+                  <span {...stylex.props(styles.name)}>
+                    {t('e2ee.recovery.switchChoiceAddTitle')}
+                  </span>
+                  <span {...stylex.props(styles.detail)}>
+                    {t('e2ee.recovery.switchChoiceAddDesc')}
+                  </span>
+                  {requiresFileToAdd && (
+                    <span
+                      data-testid="e2ee-recovery-file-unlock-notice"
+                      {...stylex.props(styles.detail)}
                     >
-                      <span {...stylex.props(styles.radioControl)}>
-                        <Radio
-                          value={method}
-                          data-testid={`e2ee-recovery-replace-method-${method}`}
-                        />
-                      </span>
-                      <span {...stylex.props(styles.radioText)}>
-                        <span {...stylex.props(styles.radioTitle)}>
-                          {t(`e2ee.recovery.${method}`)}
-                        </span>
-                      </span>
-                    </label>
-                  ))}
-                </RadioGroup>
+                      {t('e2ee.recovery.switchFileUnlockNotice')}
+                    </span>
+                  )}
+                </span>
+              </label>
+            </RadioGroup>
+          ) : (
+            <div {...stylex.props(styles.optionText)}>{consequences}</div>
+          )}
+          {uncoveredWorkspaces.length > 0 && (
+            <Alert.Root tone="warning" data-testid="e2ee-recovery-replace-uncovered-warning">
+              <Alert.Description>
+                {t('e2ee.recovery.switchUncoveredWarning')}{' '}
+                {uncoveredWorkspaces
+                  .map((workspace) => workspace.name)
+                  .join(t('e2ee.recovery.nameSeparator'))}
+              </Alert.Description>
+            </Alert.Root>
+          )}
+          {methods.length > 0 && targetMethod !== null && (
+            <RadioGroup
+              value={targetMethod}
+              onValueChange={(value) => {
+                if (value === 'passkey' || value === 'password' || value === 'file') {
+                  onMethodChange?.(value);
+                }
+              }}
+              disabled={busy}
+              aria-label={t('e2ee.recovery.ways.title')}
+            >
+              {methods.map((method) => (
+                <label
+                  key={method}
+                  {...stylex.props(styles.option, targetMethod === method && styles.selected)}
+                >
+                  <span {...stylex.props(styles.radio)}>
+                    <Radio value={method} data-testid={`e2ee-recovery-replace-method-${method}`} />
+                  </span>
+                  <span {...stylex.props(styles.name)}>{t(`e2ee.recovery.${method}`)}</span>
+                </label>
+              ))}
+            </RadioGroup>
+          )}
+          {(methods.length > 0 || targetMethod !== 'file') && (
+            <div {...stylex.props(styles.stack)}>
+              {fieldsFor.includes('password') && (
+                <div {...layer(targetMethod === 'password')}>
+                  <RecoveryNewPasswordFields
+                    password={password}
+                    confirmPassword={confirmPassword}
+                    setPassword={setPassword}
+                    setConfirmPassword={setConfirmPassword}
+                    busy={busy}
+                  />
+                </div>
               )}
-            {allowAdd && (
-              <RadioGroup
-                value={effectiveChoice}
-                onValueChange={(value) => {
-                  if (value === 'replace' || value === 'add') setChoice(value);
-                }}
-                disabled={busy}
-                aria-label={title}
-              >
-                <label
-                  {...stylex.props(
-                    styles.radioCard,
-                    effectiveChoice === 'replace' && styles.radioCardSelected
-                  )}
-                >
-                  <span {...stylex.props(styles.radioControl)}>
-                    <Radio value="replace" data-testid="e2ee-recovery-choice-replace" />
-                  </span>
-                  <span {...stylex.props(styles.radioText)}>
-                    <span {...stylex.props(styles.radioTitleRow)}>
-                      <span {...stylex.props(styles.radioTitle)}>
-                        {t('e2ee.recovery.switchChoiceReplaceTitle')}
-                      </span>
-                      {recommendReplace && (
-                        <Badge tone="neutral">{t('e2ee.recovery.recommended')}</Badge>
-                      )}
-                    </span>
-                    <span {...stylex.props(styles.radioDescription)}>{replaceDescription}</span>
-                  </span>
-                </label>
-                <label
-                  {...stylex.props(
-                    styles.radioCard,
-                    effectiveChoice === 'add' && styles.radioCardSelected
-                  )}
-                >
-                  <span {...stylex.props(styles.radioControl)}>
-                    <Radio value="add" data-testid="e2ee-recovery-choice-add" />
-                  </span>
-                  <span {...stylex.props(styles.radioText)}>
-                    <span {...stylex.props(styles.radioTitleRow)}>
-                      <span {...stylex.props(styles.radioTitle)}>
-                        {t('e2ee.recovery.switchChoiceAddTitle')}
-                      </span>
-                    </span>
-                    <span {...stylex.props(styles.radioDescription)}>
-                      {t('e2ee.recovery.switchChoiceAddDesc')}
-                    </span>
-                  </span>
-                </label>
-              </RadioGroup>
-            )}
-            {effectiveChoice === 'add' && requiresFileToAdd && (
-              <Alert.Root data-testid="e2ee-recovery-file-unlock-notice">
-                <Alert.Description>{t('e2ee.recovery.switchFileUnlockNotice')}</Alert.Description>
-              </Alert.Root>
-            )}
-            {targetMethod === 'password' && (
-              <div {...stylex.props(styles.fields)}>
-                <Field.Root>
-                  <Field.Label>{t('e2ee.recovery.passwordLabel')}</Field.Label>
-                  <PasswordInput
-                    autoComplete="new-password"
-                    data-testid="e2ee-recovery-new-password"
-                    placeholder={t('e2ee.recovery.passwordPlaceholder')}
-                    labels={passwordLabels}
-                    disabled={busy}
-                    value={password}
-                    onChange={(event) => setPassword(event.target.value)}
-                  />
-                  <Field.Description>{t('e2ee.recovery.passwordLengthHint')}</Field.Description>
-                </Field.Root>
-                <Field.Root invalid={passwordMismatch}>
-                  <Field.Label>{t('e2ee.recovery.passwordConfirmLabel')}</Field.Label>
-                  <PasswordInput
-                    autoComplete="new-password"
-                    data-testid="e2ee-recovery-confirm-password"
-                    placeholder={t('e2ee.recovery.passwordConfirmPlaceholder')}
-                    labels={passwordLabels}
-                    disabled={busy}
-                    value={confirmPassword}
-                    onChange={(event) => setConfirmPassword(event.target.value)}
-                  />
-                  {passwordMismatch && (
-                    <Field.Error>{t('e2ee.recovery.passwordMismatch')}</Field.Error>
-                  )}
-                </Field.Root>
-              </div>
-            )}
-            {targetMethod === 'passkey' && (
-              <Field.Root>
-                <Field.Label>{t('e2ee.recovery.passkeyNameTitle')}</Field.Label>
-                <Input
-                  data-testid="e2ee-recovery-passkey-label"
-                  value={label}
-                  maxLength={64}
-                  disabled={busy}
-                  onChange={(event) => setLabel(event.target.value)}
-                />
-                <Field.Description>{t('e2ee.recovery.passkeyNameHelp')}</Field.Description>
-              </Field.Root>
-            )}
-            {errorKey && (
-              <Alert.Root tone="danger">
-                <Alert.Description>{t(errorKey)}</Alert.Description>
-              </Alert.Root>
-            )}
-          </div>
+              {fieldsFor.includes('passkey') && (
+                <div {...layer(targetMethod === 'passkey')}>
+                  <Field.Root>
+                    <Field.Label>{t('e2ee.recovery.passkeyNameLabel')}</Field.Label>
+                    <Input
+                      size="large"
+                      data-testid="e2ee-recovery-passkey-label"
+                      value={label}
+                      maxLength={64}
+                      disabled={busy}
+                      onChange={(event) => setLabel(event.target.value)}
+                    />
+                    <Field.Description>{t('e2ee.recovery.passkeyNameHelp')}</Field.Description>
+                  </Field.Root>
+                </div>
+              )}
+              {fieldsFor.includes('file') && (
+                <div {...layer(targetMethod === 'file')}>
+                  <span {...stylex.props(styles.detail)}>{t('e2ee.recovery.fileNoneNote')}</span>
+                </div>
+              )}
+            </div>
+          )}
+          {errorKey && (
+            <Alert.Root tone="danger">
+              <Alert.Description>{t(errorKey)}</Alert.Description>
+            </Alert.Root>
+          )}
           <AlertDialog.Footer>
             <AlertDialog.Cancel type="button">{t('common.cancel')}</AlertDialog.Cancel>
             <Button
@@ -418,7 +376,14 @@ export function RecoverySwitchAddDialog({
               disabled={!canSubmit}
             >
               {busy && <Spinner size="small" />}
-              {submitLabel}
+              <span
+                data-other={allowAdd ? (replacing ? addLabel : replaceLabel) : undefined}
+                {...stylex.props(styles.submit)}
+              >
+                <span {...stylex.props(styles.submitNow)}>
+                  {replacing ? replaceLabel : addLabel}
+                </span>
+              </span>
             </Button>
           </AlertDialog.Footer>
         </form>

@@ -8228,7 +8228,6 @@
   "e2ee.recovery.passwordLabel": "復原密碼",
   "e2ee.recovery.passwordPlaceholder": "至少 12 個字元",
   "e2ee.recovery.passwordConfirmLabel": "確認復原密碼",
-  "e2ee.recovery.passwordConfirmPlaceholder": "再次輸入復原密碼",
   "e2ee.recovery.passwordLengthHint": "至少 12 個字元，建議儲存在密碼管理器中。",
   "e2ee.recoverySetup.password.requirement": "至少 12 個字元。不要重複使用登入密碼。",
   "e2ee.recoverySetup.password.note": "請存入密碼管理器。Lody 無法重設這個密碼。",

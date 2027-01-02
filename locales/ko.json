@@ -7941,7 +7941,6 @@
   "e2ee.recovery.passwordLabel": "복구 비밀번호",
   "e2ee.recovery.passwordPlaceholder": "12자 이상 입력",
   "e2ee.recovery.passwordConfirmLabel": "복구 비밀번호 확인",
-  "e2ee.recovery.passwordConfirmPlaceholder": "복구 비밀번호 다시 입력",
   "e2ee.recovery.passwordLengthHint": "12자 이상. 비밀번호 관리자에 저장하는 것을 권장합니다.",
   "e2ee.recoverySetup.password.requirement": "12자 이상. 로그인 비밀번호를 재사용하지 마세요.",
   "e2ee.recoverySetup.password.note": "비밀번호 관리자에 보관하세요. Lody는 재설정할 수 없습니다.",

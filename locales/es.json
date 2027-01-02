@@ -7942,7 +7942,6 @@
   "e2ee.recovery.passwordLabel": "Contraseña de recuperación",
   "e2ee.recovery.passwordPlaceholder": "Al menos 12 caracteres",
   "e2ee.recovery.passwordConfirmLabel": "Confirmar contraseña de recuperación",
-  "e2ee.recovery.passwordConfirmPlaceholder": "Vuelve a ingresar la contraseña de recuperación",
   "e2ee.recovery.passwordLengthHint": "Mínimo 12 caracteres. Guárdala en un gestor de contraseñas.",
   "e2ee.recoverySetup.password.requirement": "Al menos 12 caracteres. No reutilices tu contraseña de inicio de sesión.",
   "e2ee.recoverySetup.password.note": "Guárdala en un gestor de contraseñas. Lody no puede restablecerla.",

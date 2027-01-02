@@ -7942,7 +7942,6 @@
   "e2ee.recovery.passwordLabel": "Mot de passe de récupération",
   "e2ee.recovery.passwordPlaceholder": "Au moins 12 caractères",
   "e2ee.recovery.passwordConfirmLabel": "Confirmer le mot de passe de récupération",
-  "e2ee.recovery.passwordConfirmPlaceholder": "Saisir à nouveau le mot de passe de récupération",
   "e2ee.recovery.passwordLengthHint": "12 caractères minimum. Conservez-le dans un gestionnaire.",
   "e2ee.recoverySetup.password.requirement": "Au moins 12 caractères. Ne réutilisez pas votre mot de passe de connexion.",
   "e2ee.recoverySetup.password.note": "Conservez-le dans un gestionnaire de mots de passe. Lody ne peut pas le réinitialiser.",

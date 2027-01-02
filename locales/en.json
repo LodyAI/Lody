@@ -8233,7 +8233,6 @@
   "e2ee.recovery.passwordLabel": "Recovery password",
   "e2ee.recovery.passwordPlaceholder": "At least 12 characters",
   "e2ee.recovery.passwordConfirmLabel": "Confirm recovery password",
-  "e2ee.recovery.passwordConfirmPlaceholder": "Re-enter recovery password",
   "e2ee.recovery.passwordLengthHint": "At least 12 characters. Store it in a password manager.",
   "e2ee.recoverySetup.password.requirement": "At least 12 characters. Don’t reuse your sign-in password.",
   "e2ee.recoverySetup.password.note": "Keep it in a password manager. Lody can’t reset it.",
