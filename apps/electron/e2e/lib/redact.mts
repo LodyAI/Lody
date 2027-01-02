@@ -9,7 +9,8 @@ const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g
 const BEARER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}\b/gi
 const LODY_CLI_TOKEN_RE = /\blody_cli_[A-Za-z0-9_-]{8,}\b/g
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g
-const AUTH_HDR_RE = /\b((?:proxy-)?authorization)\s*[:=]\s*(?:(?:Bearer|Basic)\s+)?([^\s\r\n;,"]+)/gi
+const AUTH_HDR_RE =
+  /\b((?:proxy-)?authorization)\s*[:=]\s*(?:(?:Bearer|Basic)\s+)?([^\s\r\n;,"]+)/gi
 const COOKIE_HDR_RE = /\b((?:set-)?cookie)\s*[:=]\s*([^\r\n;"]+)/gi
 const QUERY_SECRET_RE =
   /([?&](?:token|access_token|refresh_token|api_key|apikey|password|secret|code|signature|sig)=)([^&#\s]+)/gi

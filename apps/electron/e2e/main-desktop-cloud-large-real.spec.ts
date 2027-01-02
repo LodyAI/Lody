@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -13,6 +13,7 @@ import {
   type ElectronApplication,
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
+import { getCaseRng, resolveLocalCliHostEnv } from './lib/host-endpoint.mts'
 
 const electronDir = resolve(__dirname, '..')
 const mainEntry = join(electronDir, 'out', 'main', 'index.js')
@@ -25,7 +26,7 @@ const scriptedAcpBin =
 
 const COMPOSER_SELECTOR = '#chat-prompt, [data-keyboard-nav="composer"]'
 const RUST_LOG_FILTER =
-  'warn,lody_app_server::router_dispatch=debug,lody_app_server::router_helpers=debug,lody_app_server::next=debug,lody_app_server::diagnostics=debug,lody_client::desktop_workspace=debug,lody_client::roost_index_client=debug,lody_engine::session_loro::roost=debug,loro_repo_engine=debug'
+  'warn,lody_diagnostics::pipeline=debug,lody_app_server::router_dispatch=debug,lody_app_server::router_helpers=debug,lody_app_server::next=debug,lody_app_server::diagnostics=debug,lody_client::desktop_workspace=debug,lody_client::roost_index_client=debug,lody_engine::session_loro::roost=debug,loro_repo_engine=debug'
 const SAMPLES = Number(process.env.LODY_REAL_SCALE_SAMPLES || 5)
 const TOTAL_SESSIONS = Number(process.env.LODY_REAL_SCALE_SESSIONS || 2000)
 const LARGE_MESSAGE_COUNT = Number(process.env.LODY_REAL_SCALE_LARGE_MESSAGES || 10000)
@@ -557,7 +558,7 @@ test('large real workspace benchmark: 2000 content-rich sessions (1000 roost + 1
       LODY_CLI_RUNTIME: 'rust-strict',
       LODY_E2E: '1',
       LODY_E2E_SHOW_WINDOW: '1',
-      LODY_E2E_LOCAL_CLI_HOST_PORT: String(localHostPort),
+      ...resolveLocalCliHostEnv(),
       LODY_E2E_SELFHOST_URL: url,
       LODY_APP_SERVER_BIN: appServerBin,
       LODY_RUST_CLI_BIN: rustCliBin,
@@ -1034,7 +1035,7 @@ test('large real workspace benchmark: 2000 content-rich sessions (1000 roost + 1
       const traceBefore = (await readDaemonTrace(dataDir)).length
       const remoteTraceBefore = (await readDaemonTrace(server.dataDir)).length
       const acpBefore = (await readAcpLines()).length
-      const token = `${tag}-${randomUUID().slice(0, 8)}`
+      const token = `${tag}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
       await composer.fill(`[MARK:${token}]`)
       await expect(sendButton).toBeEnabled({ timeout: 20000 })
       sendTraceEvents.length = 0

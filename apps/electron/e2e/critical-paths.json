@@ -1,0 +1,386 @@
+{
+  "schemaVersion": 1,
+  "description": "Machine-readable critical-path coverage manifest (path x roost/loro x mock/external -> desktop spec & expected case count).",
+  "specs": [
+    {
+      "file": "main-desktop-cloud-recovery.spec.ts",
+      "migrated": true,
+      "expectedCases": 6,
+      "lane": "core"
+    },
+    {
+      "file": "main-desktop-cloud.spec.ts",
+      "migrated": true,
+      "expectedCases": 10,
+      "lane": "core"
+    },
+    {
+      "file": "main-desktop-cloud-session-flows.spec.ts",
+      "migrated": true,
+      "expectedCases": 2,
+      "lane": "core"
+    },
+    {
+      "file": "main-desktop-cloud-session-ops.spec.ts",
+      "migrated": true,
+      "expectedCases": 1,
+      "lane": "core"
+    },
+    {
+      "file": "main-desktop-cloud-multi.spec.ts",
+      "migrated": true,
+      "expectedCases": 7,
+      "lane": "core"
+    },
+    {
+      "file": "main-desktop-cloud-fork-and-errors.spec.ts",
+      "migrated": false,
+      "expectedCases": 2,
+      "lane": "extended"
+    },
+    {
+      "file": "main-desktop-cloud-queue-drain.spec.ts",
+      "migrated": false,
+      "expectedCases": 1,
+      "lane": "extended"
+    },
+    {
+      "file": "main-desktop-cloud-roost-search.spec.ts",
+      "migrated": false,
+      "expectedCases": 1,
+      "lane": "extended"
+    },
+    {
+      "file": "main-desktop-cloud-schedules.spec.ts",
+      "migrated": false,
+      "expectedCases": 1,
+      "lane": "extended"
+    },
+    {
+      "file": "main-desktop-cloud-parity-features.spec.ts",
+      "migrated": false,
+      "expectedCases": 2,
+      "lane": "extended"
+    },
+    {
+      "file": "main-desktop-cloud-bot-request-card.spec.ts",
+      "migrated": false,
+      "expectedCases": 1,
+      "lane": "extended"
+    },
+    {
+      "file": "main-desktop-cloud-genui.spec.ts",
+      "migrated": false,
+      "expectedCases": 1,
+      "lane": "extended"
+    },
+    {
+      "file": "main-desktop-cloud-daily-pages.spec.ts",
+      "migrated": false,
+      "expectedCases": 1,
+      "lane": "extended"
+    },
+    {
+      "file": "main-desktop-cloud-stable-interop.spec.ts",
+      "migrated": false,
+      "expectedCases": 12,
+      "lane": "extended"
+    },
+    {
+      "file": "main-desktop-canonical.spec.ts",
+      "migrated": false,
+      "expectedCases": 4,
+      "lane": "canonical"
+    },
+    {
+      "file": "main-desktop-cloud-scale.spec.ts",
+      "migrated": false,
+      "expectedCases": 1,
+      "lane": "scale"
+    },
+    {
+      "file": "main-desktop-cloud-large-real.spec.ts",
+      "migrated": false,
+      "expectedCases": 1,
+      "lane": "scale"
+    }
+  ],
+  "paths": [
+    {
+      "id": "send_stream_stop_restart",
+      "label": "Login, send, streaming reply, stop, cold restart",
+      "matrix": {
+        "roost": {
+          "mock": {
+            "spec": "main-desktop-cloud.spec.ts",
+            "case": "plaintext workspace Roost login, sidebar, history, send, streaming reply, stop, and cold restart"
+          },
+          "external": {
+            "spec": "main-desktop-cloud.spec.ts",
+            "case": "plaintext workspace Roost login, sidebar, history, send, streaming reply, stop, and cold restart"
+          }
+        },
+        "loro": {
+          "mock": {
+            "spec": "main-desktop-cloud.spec.ts",
+            "case": "legacy historyBackend=loro session coexists with Roost"
+          },
+          "external": {
+            "spec": "main-desktop-cloud.spec.ts",
+            "case": "legacy historyBackend=loro session coexists with Roost"
+          }
+        }
+      }
+    },
+    {
+      "id": "disconnect_recovery",
+      "label": "Mid-stream disconnect, offline send, app-server kill, SIGKILL recovery",
+      "matrix": {
+        "roost": {
+          "mock": {
+            "spec": "main-desktop-cloud-recovery.spec.ts",
+            "case": "cloud disconnect and fault recovery: roost session"
+          },
+          "external": null
+        },
+        "loro": {
+          "mock": {
+            "spec": "main-desktop-cloud-recovery.spec.ts",
+            "case": "cloud disconnect and fault recovery: legacy loro session"
+          },
+          "external": null
+        }
+      }
+    },
+    {
+      "id": "offline_new_conversation",
+      "label": "New conversation started before/during disconnect delivered once",
+      "matrix": {
+        "roost": {
+          "mock": {
+            "spec": "main-desktop-cloud-recovery.spec.ts",
+            "case": "a new conversation started"
+          },
+          "external": null
+        },
+        "loro": {
+          "mock": null,
+          "external": null
+        }
+      }
+    },
+    {
+      "id": "approvals_across_disconnect",
+      "label": "Permission Allow/Reject survives disconnect",
+      "matrix": {
+        "roost": {
+          "mock": {
+            "spec": "main-desktop-cloud-recovery.spec.ts",
+            "case": "approvals in a conversation created this run survive a disconnect"
+          },
+          "external": null
+        },
+        "loro": {
+          "mock": null,
+          "external": null
+        }
+      }
+    },
+    {
+      "id": "queue_steer_interrupt_promote",
+      "label": "Queue edit/reorder/withdraw, interrupt-and-send, promote, steer",
+      "matrix": {
+        "roost": {
+          "mock": { "spec": "main-desktop-cloud.spec.ts", "case": "queue edit, reorder, withdraw" },
+          "external": {
+            "spec": "main-desktop-cloud.spec.ts",
+            "case": "queue edit, reorder, withdraw"
+          }
+        },
+        "loro": {
+          "mock": { "spec": "main-desktop-cloud-queue-drain.spec.ts", "case": "queue drain" },
+          "external": null
+        }
+      }
+    },
+    {
+      "id": "attachments_sha256",
+      "label": "Image & plain file attachments preserve SHA-256 bytes",
+      "matrix": {
+        "roost": {
+          "mock": {
+            "spec": "main-desktop-cloud.spec.ts",
+            "case": "image and plain file attachments"
+          },
+          "external": {
+            "spec": "main-desktop-cloud.spec.ts",
+            "case": "image and plain file attachments"
+          }
+        },
+        "loro": {
+          "mock": { "spec": "main-desktop-cloud-multi.spec.ts", "case": "remote daemon (loro)" },
+          "external": null
+        }
+      }
+    },
+    {
+      "id": "session_flows",
+      "label": "Session flows (lifecycle, follow-ups, transitions)",
+      "matrix": {
+        "roost": {
+          "mock": {
+            "spec": "main-desktop-cloud-session-flows.spec.ts",
+            "case": "cloud session flows: roost session"
+          },
+          "external": null
+        },
+        "loro": {
+          "mock": {
+            "spec": "main-desktop-cloud-session-flows.spec.ts",
+            "case": "cloud session flows: legacy loro session"
+          },
+          "external": null
+        }
+      }
+    },
+    {
+      "id": "session_ops",
+      "label": "Startup health, model switch, draft restart, search, new tab, delete",
+      "matrix": {
+        "roost": {
+          "mock": {
+            "spec": "main-desktop-cloud-session-ops.spec.ts",
+            "case": "main desktop cloud session ops"
+          },
+          "external": null
+        },
+        "loro": {
+          "mock": {
+            "spec": "main-desktop-cloud-session-ops.spec.ts",
+            "case": "main desktop cloud session ops"
+          },
+          "external": null
+        }
+      }
+    },
+    {
+      "id": "multi_window_and_two_desktops",
+      "label": "Multi-window, workspace switch, two desktops, remote daemon",
+      "matrix": {
+        "roost": {
+          "mock": { "spec": "main-desktop-cloud-multi.spec.ts", "case": "two desktops (roost)" },
+          "external": null
+        },
+        "loro": {
+          "mock": { "spec": "main-desktop-cloud-multi.spec.ts", "case": "two desktops (loro)" },
+          "external": null
+        }
+      }
+    },
+    {
+      "id": "fork_and_errors",
+      "label": "Fork, side-chat, send errors",
+      "matrix": {
+        "roost": {
+          "mock": { "spec": "main-desktop-cloud-fork-and-errors.spec.ts", "case": "roost session" },
+          "external": null
+        },
+        "loro": {
+          "mock": {
+            "spec": "main-desktop-cloud-fork-and-errors.spec.ts",
+            "case": "legacy loro session"
+          },
+          "external": null
+        }
+      }
+    },
+    {
+      "id": "content_search",
+      "label": "Roost + legacy loro content search merge",
+      "matrix": {
+        "roost": {
+          "mock": {
+            "spec": "main-desktop-cloud-roost-search.spec.ts",
+            "case": "content search merges"
+          },
+          "external": null
+        },
+        "loro": {
+          "mock": {
+            "spec": "main-desktop-cloud-roost-search.spec.ts",
+            "case": "content search merges"
+          },
+          "external": null
+        }
+      }
+    },
+    {
+      "id": "schedules",
+      "label": "Schedules and scheduled messages across restart",
+      "matrix": {
+        "roost": {
+          "mock": {
+            "spec": "main-desktop-cloud-schedules.spec.ts",
+            "case": "schedules and scheduled messages"
+          },
+          "external": null
+        },
+        "loro": {
+          "mock": {
+            "spec": "main-desktop-cloud-schedules.spec.ts",
+            "case": "schedules and scheduled messages"
+          },
+          "external": null
+        }
+      }
+    },
+    {
+      "id": "daily_pages_and_parity",
+      "label": "Today, Projects, Agents/MCP/Roles, Sharing, Bot request card, GenUI",
+      "matrix": {
+        "roost": {
+          "mock": { "spec": "main-desktop-cloud-daily-pages.spec.ts", "case": "daily pages" },
+          "external": null
+        },
+        "loro": {
+          "mock": null,
+          "external": null
+        }
+      }
+    },
+    {
+      "id": "stable_interop",
+      "label": "Next <-> Stable Node CLI & Desktop interop",
+      "matrix": {
+        "roost": {
+          "mock": { "spec": "main-desktop-cloud-stable-interop.spec.ts", "case": "roost" },
+          "external": null
+        },
+        "loro": {
+          "mock": { "spec": "main-desktop-cloud-stable-interop.spec.ts", "case": "loro" },
+          "external": null
+        }
+      }
+    },
+    {
+      "id": "scale_and_large_real",
+      "label": "2000-session & 10k-message scale / large-real workspace",
+      "matrix": {
+        "roost": {
+          "mock": {
+            "spec": "main-desktop-cloud-scale.spec.ts",
+            "case": "main desktop cloud scale"
+          },
+          "external": null
+        },
+        "loro": {
+          "mock": {
+            "spec": "main-desktop-cloud-large-real.spec.ts",
+            "case": "large real workspace benchmark"
+          },
+          "external": null
+        }
+      }
+    }
+  ]
+}

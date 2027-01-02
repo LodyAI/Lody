@@ -117,7 +117,9 @@ export async function createExternalTunnelProxyGroup(
   const ports = {} as Record<ExternalEndpointKey, number>
   const faultLog: FaultEventRecord[] = []
   const connectionLog: TcpTunnelConnectionRecord[] = []
-  const rules: Array<TcpTunnelRule & { afterCount: number; count: number; matched: number; fired: number }> = []
+  const rules: Array<
+    TcpTunnelRule & { afterCount: number; count: number; matched: number; fired: number }
+  > = []
 
   const recordFault = (entry: Omit<FaultEventRecord, 'seq' | 'tsMs' | 'tsIso'>) => {
     const tsMs = Date.now()
@@ -343,7 +345,9 @@ export async function provisionExternalAccount(
       typeof parsed.password !== 'string' ||
       !parsed.password
     ) {
-      throw new Error('accountCommand output must be a JSON object with non-empty "email" and "password"')
+      throw new Error(
+        'accountCommand output must be a JSON object with non-empty "email" and "password"'
+      )
     }
     return { email: parsed.email.trim(), password: parsed.password, source: 'command' }
   }
@@ -364,7 +368,11 @@ function httpJsonRequest(options: {
   headers?: Record<string, string>
   body?: string
   timeoutMs?: number
-}): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }> {
+}): Promise<{
+  status: number
+  headers: Record<string, string | string[] | undefined>
+  body: string
+}> {
   const parsed = new URL(options.url)
   const isHttps = parsed.protocol === 'https:'
   const reqFn = isHttps ? httpsRequest : httpRequest

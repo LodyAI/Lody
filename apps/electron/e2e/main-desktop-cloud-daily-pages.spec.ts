@@ -1,10 +1,9 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import { channel } from 'node:diagnostics_channel'
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { appendFile, cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { createServer } from 'node:net'
 import { basename, dirname, join, resolve } from 'node:path'
 import { deflateSync } from 'node:zlib'
 import {
@@ -14,6 +13,8 @@ import {
   type ElectronApplication,
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
+import { getCaseRng, resolveLocalCliHostEnv } from './lib/host-endpoint.mts'
+import { createSeededRng, deriveCaseSeed, resolveRoundSeed } from './lib/rng.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -37,20 +38,23 @@ const META_BATCH_SIZE = 250
 const TARGET_SESSION_ID = 'daily-target-roost-1'
 const PROPOSAL_SESSION_ID = 'daily-proposal-roost-1'
 const ARCHIVE_SESSION_ID = 'daily-archive-roost-1'
-const TODAY_MARKER = `TodayDailyEntry-${randomUUID().slice(0, 8)}`
-const SCHEDULE_TITLE = `DailyAudit-${randomUUID().slice(0, 6)}`
+const dailySpecRng = createSeededRng(
+  deriveCaseSeed(resolveRoundSeed(), 'main-desktop-cloud-daily-pages.spec.ts')
+)
+const TODAY_MARKER = `TodayDailyEntry-${dailySpecRng.uuid().slice(0, 8)}`
+const SCHEDULE_TITLE = `DailyAudit-${dailySpecRng.uuid().slice(0, 6)}`
 const SCHEDULE_EDITED_TITLE = `${SCHEDULE_TITLE}-Edited`
-const PROPOSAL_TITLE = `ProposedDaily-${randomUUID().slice(0, 6)}`
-const PROPOSAL_ID = `prop-${randomUUID()}`
-const AGENT_NAME = `DailyTestAgent-${randomUUID().slice(0, 6)}`
+const PROPOSAL_TITLE = `ProposedDaily-${dailySpecRng.uuid().slice(0, 6)}`
+const PROPOSAL_ID = `prop-${dailySpecRng.uuid()}`
+const AGENT_NAME = `DailyTestAgent-${dailySpecRng.uuid().slice(0, 6)}`
 const AGENT_EDITED_NAME = `${AGENT_NAME}-Edited`
-const ROLE_NAME = `DailyTestRole-${randomUUID().slice(0, 6)}`
+const ROLE_NAME = `DailyTestRole-${dailySpecRng.uuid().slice(0, 6)}`
 const ROLE_EDITED_NAME = `${ROLE_NAME}-Edited`
-const MCP_NAME = `daily-test-mcp-${randomUUID().slice(0, 4)}`
+const MCP_NAME = `daily-test-mcp-${dailySpecRng.uuid().slice(0, 4)}`
 const MCP_EDITED_NAME = `${MCP_NAME}-edited`
-const SKILL_NAME = `daily-test-skill-${randomUUID().slice(0, 4)}`
-const NEW_ATT_MARKER = `daily-new-att-${randomUUID().slice(0, 8)}`
-const NEW_PROJ_MARKER = `daily-new-proj-${randomUUID().slice(0, 8)}`
+const SKILL_NAME = `daily-test-skill-${dailySpecRng.uuid().slice(0, 4)}`
+const NEW_ATT_MARKER = `daily-new-att-${dailySpecRng.uuid().slice(0, 8)}`
+const NEW_PROJ_MARKER = `daily-new-proj-${dailySpecRng.uuid().slice(0, 8)}`
 
 function crc32(buf: Buffer): number {
   let c = 0xffffffff
@@ -108,7 +112,7 @@ async function readAcpPromptStarts(logPath: string, marker: string): Promise<num
 }
 
 const RUST_LOG_FILTER =
-  'warn,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_client::rpc=debug'
+  'warn,lody_diagnostics::pipeline=debug,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_client::rpc=debug'
 
 test.setTimeout(600000)
 
@@ -118,21 +122,6 @@ interface CheckResult {
   status: 'ok' | 'fail' | 'skip'
   detail?: unknown
   error?: string
-}
-
-function getFreePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const server = createServer()
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address()
-      if (!addr || typeof addr === 'string') {
-        server.close(() => reject(new Error('Failed to bind ephemeral port')))
-        return
-      }
-      server.close(() => resolvePort(addr.port))
-    })
-    server.on('error', reject)
-  })
 }
 
 async function closeDesktopApp(app: ElectronApplication, quitTimeoutMs = 20000): Promise<void> {
@@ -184,7 +173,6 @@ async function launchDesktop(args: {
   onPageError: (m: string) => void
   onConsoleError: (m: string) => void
 }): Promise<{ app: ElectronApplication; page: Page }> {
-  const localHostPort = await getFreePort()
   const env = args.box.env({
     HOME: args.homeDir,
     XDG_STATE_HOME: args.xdgStateDir,
@@ -193,7 +181,7 @@ async function launchDesktop(args: {
     LODY_CLI_RUNTIME: 'rust-strict',
     LODY_E2E: '1',
     LODY_E2E_SHOW_WINDOW: '1',
-    LODY_E2E_LOCAL_CLI_HOST_PORT: String(localHostPort),
+    ...resolveLocalCliHostEnv(),
     LODY_E2E_SELFHOST_URL: args.url,
     LODY_E2EE_DEV_CUSTODY: '1',
     LODY_APP_SERVER_BIN: appServerBin,
@@ -457,7 +445,7 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
     }
 
     const writeMetaBatch = async (populate: (flock: InstanceType<typeof Flock>) => void) => {
-      const flock = new Flock(`daily-seed-${randomUUID().slice(0, 8)}`)
+      const flock = new Flock(`daily-seed-${getCaseRng(test.info()).uuid().slice(0, 8)}`)
       const crdt = new streamsFlock.StreamsCrdt({
         streamUrl: metaStreamUrl,
         adapter: streamsFlock.createFlockAdapter(flock),

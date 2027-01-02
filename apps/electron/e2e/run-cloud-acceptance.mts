@@ -3,11 +3,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
-import {
-  collectEnvironmentInfo,
-  formatRerunCommand,
-  readGitInfo
-} from './lib/diagnostics.mts'
+import { collectEnvironmentInfo, formatRerunCommand, readGitInfo } from './lib/diagnostics.mts'
+import { evaluateCriticalPathCoverage, loadCriticalPathManifest } from './lib/critical-paths.mts'
 import { loadExternalBackendConfig, type ExternalBackendConfig } from './lib/external-backend.mts'
 import {
   checkBackendLiveness,
@@ -24,10 +21,10 @@ const repoRoot = resolve(electronDirDefault, '../..')
 const { values } = parseArgs({
   options: {
     help: { type: 'boolean', short: 'h', default: false },
+    suite: { type: 'string', default: 'desktop' },
     seed: { type: 'string' },
     repeat: { type: 'string', default: '1' },
     backend: { type: 'string', default: 'mock' },
-    'backend-url': { type: 'string' },
     'external-config': { type: 'string' },
     'min-free-mem-mb': { type: 'string', default: '2048' },
     'min-free-disk-mb': { type: 'string', default: '2048' },
@@ -37,6 +34,7 @@ const { values } = parseArgs({
     'rust-cli-bin': { type: 'string' },
     'scripted-acp-bin': { type: 'string' },
     'electron-dir': { type: 'string' },
+    'cargo-target-dir': { type: 'string' },
     commit: { type: 'string' },
     'replay-faults': { type: 'string' },
     'output-dir': { type: 'string' },
@@ -47,19 +45,20 @@ const { values } = parseArgs({
 
 if (values.help) {
   console.log(`Usage: run-cloud-acceptance.mts [options]
+  --suite <all|desktop|rust|checks>  Which suite(s) to run (default: desktop)
   --seed <value>             Round seed (default: lody-acceptance-v1)
-  --repeat <N>               Run N independent rounds with retries=0 (default: 1)
-  --backend <mock|real|external>  Backend mode (default: mock)
-  --backend-url <url>        Real backend URL (when --backend real)
+  --repeat <N>               Run N independent desktop rounds with retries=0 (default: 1)
+  --backend <mock|external>  Backend mode (default: mock)
   --external-config <path>   External backend JSON config (when --backend external)
   --min-free-mem-mb <N>      Minimum free RAM before starting (default: 2048)
   --min-free-disk-mb <N>     Minimum free disk before starting (default: 2048)
-  --spec <file>              Spec filename under apps/electron/e2e (default: main-desktop-cloud-recovery.spec.ts)
+  --spec <file|all>          Spec filename under apps/electron/e2e or "all" (default: main-desktop-cloud-recovery.spec.ts)
   --grep <pattern>           Playwright --grep pattern
   --app-server-bin <path>    Path to lody-app-server binary
   --rust-cli-bin <path>      Path to lody CLI binary
   --scripted-acp-bin <path>  Path to lody-scripted-acp binary
   --electron-dir <path>      Path to built Electron app directory
+  --cargo-target-dir <path>  Cargo target dir for --suite rust (default: CARGO_TARGET_DIR or apps/cli-rs/target/acceptance)
   --commit <sha>             Expected git commit SHA
   --replay-faults <path>     Path to fault-sequence.json to replay
   --output-dir <path>        Override round artifact directory
@@ -67,14 +66,22 @@ if (values.help) {
   process.exit(0)
 }
 
+const suite = values.suite ?? 'desktop'
+if (!['all', 'desktop', 'rust', 'checks'].includes(suite)) {
+  throw new Error(`--suite must be "all", "desktop", "rust", or "checks", got "${suite}"`)
+}
+const runChecks = suite === 'all' || suite === 'checks'
+const runRust = suite === 'all' || suite === 'rust'
+const runDesktop = suite === 'all' || suite === 'desktop'
+
 const repeat = Number(values.repeat ?? '1')
 if (!Number.isInteger(repeat) || repeat < 1) {
   throw new Error(`--repeat must be a positive integer, got "${values.repeat}"`)
 }
-if (values.backend !== 'mock' && values.backend !== 'real' && values.backend !== 'external') {
-  throw new Error(`--backend must be "mock", "real", or "external", got "${values.backend}"`)
+if (values.backend !== 'mock' && values.backend !== 'external') {
+  throw new Error(`--backend must be "mock" or "external", got "${values.backend}"`)
 }
-const backend: 'mock' | 'real' | 'external' = values.backend
+const backend: 'mock' | 'external' = values.backend
 const minFreeMemMb = Number(values['min-free-mem-mb'] ?? '2048')
 const minFreeDiskMb = Number(values['min-free-disk-mb'] ?? '2048')
 const externalConfigPath = values['external-config']
@@ -85,7 +92,9 @@ const externalConfigPath = values['external-config']
 let externalConfig: ExternalBackendConfig | undefined
 if (backend === 'external') {
   if (!externalConfigPath) {
-    throw new Error('--external-config (or LODY_ACCEPTANCE_EXTERNAL_CONFIG) is required when --backend external')
+    throw new Error(
+      '--external-config (or LODY_ACCEPTANCE_EXTERNAL_CONFIG) is required when --backend external'
+    )
   }
   externalConfig = loadExternalBackendConfig(externalConfigPath)
 }
@@ -94,11 +103,18 @@ const defaultBin = (name: string) =>
   join(repoRoot, 'apps/cli-rs/target/main-desktop-cloud/debug', name)
 const appServerBin = resolve(values['app-server-bin'] ?? defaultBin('lody-app-server'))
 const rustCliBin = resolve(values['rust-cli-bin'] ?? defaultBin('lody'))
-const scriptedAcpBin = resolve(values['scripted-acp-bin'] ?? join(dirname(appServerBin), 'lody-scripted-acp'))
+const scriptedAcpBin = resolve(
+  values['scripted-acp-bin'] ?? join(dirname(appServerBin), 'lody-scripted-acp')
+)
 const seed = resolveRoundSeed(values.seed)
 const git = readGitInfo(repoRoot)
 
-if (values.commit && values.commit !== 'unknown' && git.commit !== 'unknown' && values.commit !== git.commit) {
+if (
+  values.commit &&
+  values.commit !== 'unknown' &&
+  git.commit !== 'unknown' &&
+  values.commit !== git.commit
+) {
   console.warn(
     `[acceptance] Warning: requested --commit ${values.commit} differs from current HEAD ${git.commit}`
   )
@@ -149,6 +165,52 @@ function collectSpecs(
   return out
 }
 
+const manifestPath = join(__dirname, 'critical-paths.json')
+const manifest = loadCriticalPathManifest(manifestPath)
+const cargoTargetDir = resolve(
+  values['cargo-target-dir'] ??
+    process.env.CARGO_TARGET_DIR ??
+    join(repoRoot, 'apps/cli-rs/target/acceptance')
+)
+
+interface StepResult {
+  name: string
+  category: 'checks' | 'rust' | 'desktop'
+  status: 'passed' | 'failed' | 'env_fault'
+  exitCode: number | null
+  durationMs: number
+  command: string
+}
+
+const steps: StepResult[] = []
+
+function runStep(
+  category: StepResult['category'],
+  name: string,
+  command: string,
+  args: string[],
+  opts: { cwd: string; env?: NodeJS.ProcessEnv }
+): StepResult {
+  const started = Date.now()
+  console.log(`\n[acceptance][${category}] === ${name} ===`)
+  const proc = spawnSync(command, args, {
+    cwd: opts.cwd,
+    env: opts.env ?? process.env,
+    stdio: 'inherit'
+  })
+  const result: StepResult = {
+    name,
+    category,
+    status: proc.status === 0 ? 'passed' : 'failed',
+    exitCode: proc.status,
+    durationMs: Date.now() - started,
+    command: [command, ...args].join(' ')
+  }
+  steps.push(result)
+  console.log(`[acceptance][${category}] ${name}: ${result.status} (${result.durationMs}ms)`)
+  return result
+}
+
 // Preflight 1: free memory and disk check.
 const resourceCheck = checkSystemResources({
   diskPath: roundDir,
@@ -160,40 +222,43 @@ if (!resourceCheck.ok) {
   for (const issue of resourceCheck.issues) console.error(`  - ${issue}`)
   writeFileSync(
     join(roundDir, 'summary.json'),
-    `${JSON.stringify({ schemaVersion: 1, roundId, roundDir, status: 'env_fault', reason: 'preflight_resources', resourceCheck, git }, null, 2)}\n`,
+    `${JSON.stringify({ schemaVersion: 3, roundId, roundDir, status: 'env_fault', reason: 'preflight_resources', resourceCheck, git }, null, 2)}\n`,
     'utf8'
   )
   process.exit(2)
 }
 
-// Preflight 2: build artifact presence & SHA-256 baseline.
-const artifactsBefore = await snapshotBuildArtifacts({
-  electronDir,
-  appServerBin,
-  rustCliBin,
-  scriptedAcpBin
-})
+// Preflight 2: build artifact presence & SHA-256 baseline (desktop suite).
+const artifactsBefore = runDesktop
+  ? await snapshotBuildArtifacts({
+      electronDir,
+      appServerBin,
+      rustCliBin,
+      scriptedAcpBin
+    })
+  : []
 const missingBefore = artifactsBefore.filter((a) => !a.exists)
-if (missingBefore.length > 0) {
+if (runDesktop && missingBefore.length > 0) {
   console.error('[acceptance] Preflight artifact check failed (missing or empty):')
   for (const m of missingBefore) console.error(`  - ${m.label}: ${m.path}`)
   writeFileSync(
     join(roundDir, 'summary.json'),
-    `${JSON.stringify({ schemaVersion: 1, roundId, roundDir, status: 'env_fault', reason: 'preflight_missing_artifacts', artifactsBefore, git }, null, 2)}\n`,
+    `${JSON.stringify({ schemaVersion: 3, roundId, roundDir, status: 'env_fault', reason: 'preflight_missing_artifacts', artifactsBefore, git }, null, 2)}\n`,
     'utf8'
   )
   process.exit(2)
 }
 
-// Preflight 3: external backend liveness check before running Playwright.
-const externalEndpoints = externalConfig
-  ? [
-      { name: 'convex', url: externalConfig.convex },
-      { name: 'auth', url: externalConfig.auth },
-      { name: 'streams', url: externalConfig.streams },
-      { name: 'worker', url: externalConfig.worker }
-    ]
-  : []
+// Preflight 3: external backend liveness check before running desktop suite.
+const externalEndpoints =
+  runDesktop && externalConfig
+    ? [
+        { name: 'convex', url: externalConfig.convex },
+        { name: 'auth', url: externalConfig.auth },
+        { name: 'streams', url: externalConfig.streams },
+        { name: 'worker', url: externalConfig.worker }
+      ]
+    : []
 if (externalEndpoints.length > 0) {
   const liveness = await checkBackendLiveness(externalEndpoints)
   if (!liveness.ok) {
@@ -203,16 +268,89 @@ if (externalEndpoints.length > 0) {
     }
     writeFileSync(
       join(roundDir, 'summary.json'),
-      `${JSON.stringify({ schemaVersion: 1, roundId, roundDir, status: 'env_fault', reason: 'preflight_backend_unreachable', liveness, git }, null, 2)}\n`,
+      `${JSON.stringify({ schemaVersion: 3, roundId, roundDir, status: 'env_fault', reason: 'preflight_backend_unreachable', liveness, git }, null, 2)}\n`,
       'utf8'
     )
     process.exit(2)
   }
 }
 
+// Suite 1: checks (typecheck, unit tests, boundary checks) — never stops on first failure.
+if (runChecks) {
+  runStep(
+    'checks',
+    'acceptance-lib-unit-tests',
+    process.execPath,
+    [
+      '--no-use-env-proxy',
+      '--import',
+      './apps/electron/scripts/node-test-ts-resolve.mjs',
+      '--test',
+      './apps/electron/e2e/lib/acceptance-lib.test.mts'
+    ],
+    { cwd: repoRoot }
+  )
+  runStep('checks', 'scripts-tests', 'pnpm', ['test:scripts'], { cwd: repoRoot })
+  runStep('checks', 'boundary-checks', 'pnpm', ['check:boundaries'], { cwd: repoRoot })
+  runStep('checks', 'lint', 'pnpm', ['lint'], { cwd: repoRoot })
+  runStep('checks', 'typecheck', 'pnpm', ['typecheck'], { cwd: repoRoot })
+}
+
+// Suite 2: Rust (arch-check, affected crates, tonbo_hold parallel timing tests) — never stops on first failure.
+if (runRust) {
+  const rustEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    CARGO_TARGET_DIR: cargoTargetDir
+  }
+  const hasFlock = spawnSync('which', ['flock'], { stdio: 'ignore' }).status === 0
+  const cargoLock = process.env.LODY_CARGO_LOCK || '/tmp/lody-next-cargo.lock'
+  const runCargo = (name: string, cargoArgs: string[]) => {
+    if (hasFlock) {
+      return runStep('rust', name, 'flock', [cargoLock, 'cargo', ...cargoArgs], {
+        cwd: join(repoRoot, 'apps/cli-rs'),
+        env: rustEnv
+      })
+    }
+    return runStep('rust', name, 'cargo', cargoArgs, {
+      cwd: join(repoRoot, 'apps/cli-rs'),
+      env: rustEnv
+    })
+  }
+  runCargo('lody-arch-check', ['test', '--locked', '-p', 'lody-arch-check'])
+  runCargo('lody-scripted-acp', ['test', '--locked', '-p', 'lody-scripted-acp'])
+  runCargo('lody-agent-lib', ['test', '--locked', '-p', 'lody-agent', '--lib'])
+  runCargo('lody-client-lib', [
+    'test',
+    '--locked',
+    '-p',
+    'lody-client',
+    '--features',
+    'sqlite-store',
+    '--lib'
+  ])
+  runCargo('lody-runtime-tonbo-hold', [
+    'test',
+    '--locked',
+    '-p',
+    'lody-runtime',
+    '--lib',
+    'tonbo_hold'
+  ])
+  runCargo('lody-app-server-check', [
+    'check',
+    '--locked',
+    '-p',
+    'lody-app-server',
+    '--features',
+    'desktop-next,connected,dev-custody'
+  ])
+}
+
+// Suite 3: Desktop E2E.
 const perCase = new Map<
   string,
   {
+    specFile: string
     title: string
     caseSeed: string
     passed: number
@@ -224,138 +362,207 @@ const perCase = new Map<
   }
 >()
 
-const runResults: Array<{ repeatIndex: number; exitCode: number | null; reportPath: string }> = []
+const runResults: Array<{
+  specFile: string
+  repeatIndex: number
+  exitCode: number | null
+  reportPath: string
+}> = []
 let envFaultReason: string | null = null
 
-for (let i = 1; i <= repeat; i += 1) {
-  const reportPath = join(roundDir, `playwright-repeat-${i}.json`)
-  const args = [
-    'test',
-    join('e2e', specPath),
-    '--workers=1',
-    '--retries=0', // Retries are fixed at 0: flaky failures must surface as failures.
-    '--reporter=line,json',
-    ...(values.grep ? ['--grep', values.grep] : [])
-  ]
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    LODY_ACCEPTANCE_SEED: seed,
-    LODY_ACCEPTANCE_BACKEND: backend,
-    ...(values['backend-url'] ? { LODY_ACCEPTANCE_BACKEND_URL: values['backend-url'] } : {}),
-    ...(externalConfigPath ? { LODY_ACCEPTANCE_EXTERNAL_CONFIG: externalConfigPath } : {}),
-    ...(externalConfig
-      ? {
-          // Playwright process itself must trust the external CA before launch.
-          NODE_EXTRA_CA_CERTS: externalConfig.caFile,
-          SSL_CERT_FILE: externalConfig.caFile,
-          LODY_E2E_CA_CERT: externalConfig.caFile
+const desktopSpecs =
+  specPath === 'all'
+    ? manifest.specs.filter((s) => s.lane !== 'scale').map((s) => s.file)
+    : [specPath]
+
+if (runDesktop) {
+  outer: for (let i = 1; i <= repeat; i += 1) {
+    for (const currentSpec of desktopSpecs) {
+      const reportPath = join(
+        roundDir,
+        `playwright-${currentSpec.replace(/[^a-z0-9]/gi, '_')}-repeat-${i}.json`
+      )
+      const args = [
+        'test',
+        join('e2e', currentSpec),
+        '--workers=1',
+        '--retries=0', // Retries are fixed at 0: flaky failures must surface as failures.
+        '--output',
+        join(roundDir, `pw-results-${currentSpec.replace(/[^a-z0-9]/gi, '_')}-r${i}`),
+        '--reporter=line,json',
+        ...(values.grep ? ['--grep', values.grep] : [])
+      ]
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        LODY_ACCEPTANCE_SEED: seed,
+        LODY_ACCEPTANCE_BACKEND: backend,
+        ...(externalConfigPath ? { LODY_ACCEPTANCE_EXTERNAL_CONFIG: externalConfigPath } : {}),
+        ...(externalConfig
+          ? {
+              // Playwright process itself must trust the external CA before launch.
+              NODE_EXTRA_CA_CERTS: externalConfig.caFile,
+              SSL_CERT_FILE: externalConfig.caFile,
+              LODY_E2E_CA_CERT: externalConfig.caFile
+            }
+          : {}),
+        LODY_ACCEPTANCE_ROUND_DIR: roundDir,
+        LODY_ACCEPTANCE_REPEAT_INDEX: String(i),
+        LODY_APP_SERVER_BIN: appServerBin,
+        LODY_RUST_CLI_BIN: rustCliBin,
+        LODY_PARITY_RUST_BIN: rustCliBin,
+        LODY_SCRIPTED_ACP_BIN: scriptedAcpBin,
+        LODY_E2E_APP_DIR: electronDir,
+        PLAYWRIGHT_JSON_OUTPUT_FILE: reportPath,
+        ...(replayFaultsPath ? { LODY_ACCEPTANCE_REPLAY_FAULTS: replayFaultsPath } : {}),
+        ...(values['show-window'] ? { LODY_E2E_SHOW_WINDOW: '1' } : {})
+      }
+
+      const useXvfb = process.platform === 'linux' && !process.env.DISPLAY
+      const cmd = useXvfb ? 'xvfb-run' : playwrightBin
+      const cmdArgs = useXvfb ? ['-a', playwrightBin, ...args] : args
+
+      console.log(
+        `\n[acceptance][desktop] ${currentSpec} round ${i}/${repeat} (seed=${seed}, backend=${backend}, retries=0)`
+      )
+      const proc = runStep('desktop', `${currentSpec}#r${i}`, cmd, cmdArgs, {
+        cwd: electronDir,
+        env
+      })
+      runResults.push({
+        specFile: currentSpec,
+        repeatIndex: i,
+        exitCode: proc.exitCode,
+        reportPath
+      })
+
+      let sawCaseEnvFault = false
+      try {
+        const report = JSON.parse(readFileSync(reportPath, 'utf8')) as PlaywrightJsonReport
+        for (const spec of collectSpecs(report.suites)) {
+          const mapKey = `${currentSpec}::${spec.title}`
+          const entry = perCase.get(mapKey) ?? {
+            specFile: currentSpec,
+            title: spec.title,
+            caseSeed: deriveCaseSeed(seed, spec.title),
+            passed: 0,
+            failed: 0,
+            envFault: 0,
+            total: 0,
+            artifactDirs: []
+          }
+          entry.total += 1
+          const caseDir = join(roundDir, `${caseSlug(spec.title)}-r${i}`)
+          const caseEnvFault = existsSync(join(caseDir, 'env-fault.json'))
+          const allOk = spec.results.length > 0 && spec.results.every((r) => r.ok)
+          if (caseEnvFault) {
+            entry.envFault += 1
+            entry.artifactDirs.push(caseDir)
+            sawCaseEnvFault = true
+            proc.status = 'env_fault'
+            envFaultReason ??= `backend_env_fault_in_case:${spec.title}`
+          } else if (allOk) {
+            entry.passed += 1
+          } else {
+            entry.failed += 1
+            entry.artifactDirs.push(caseDir)
+            entry.rerunCommand ??= formatRerunCommand({
+              seed,
+              backend,
+              externalConfigPath,
+              spec: currentSpec,
+              grep: spec.title,
+              appServerBin,
+              rustCliBin,
+              scriptedAcpBin,
+              electronDir,
+              commit: git.commit,
+              replayFaultsPath: join(caseDir, 'fault-sequence.json')
+            })
+          }
+          perCase.set(mapKey, entry)
         }
-      : {}),
-    LODY_ACCEPTANCE_ROUND_DIR: roundDir,
-    LODY_ACCEPTANCE_REPEAT_INDEX: String(i),
-    LODY_APP_SERVER_BIN: appServerBin,
-    LODY_RUST_CLI_BIN: rustCliBin,
-    LODY_PARITY_RUST_BIN: rustCliBin,
-    LODY_SCRIPTED_ACP_BIN: scriptedAcpBin,
-    LODY_E2E_APP_DIR: electronDir,
-    PLAYWRIGHT_JSON_OUTPUT_FILE: reportPath,
-    ...(replayFaultsPath ? { LODY_ACCEPTANCE_REPLAY_FAULTS: replayFaultsPath } : {}),
-    ...(values['show-window'] ? { LODY_E2E_SHOW_WINDOW: '1' } : {})
-  }
-
-  const useXvfb = process.platform === 'linux' && !process.env.DISPLAY
-  const cmd = useXvfb ? 'xvfb-run' : playwrightBin
-  const cmdArgs = useXvfb ? ['-a', playwrightBin, ...args] : args
-
-  console.log(`\n[acceptance] Round ${i}/${repeat} (seed=${seed}, backend=${backend}, retries=0)`)
-  const proc = spawnSync(cmd, cmdArgs, {
-    cwd: electronDir,
-    env,
-    stdio: 'inherit'
-  })
-  runResults.push({ repeatIndex: i, exitCode: proc.status, reportPath })
-
-  let sawCaseEnvFault = false
-  try {
-    const report = JSON.parse(readFileSync(reportPath, 'utf8')) as PlaywrightJsonReport
-    for (const spec of collectSpecs(report.suites)) {
-      const entry = perCase.get(spec.title) ?? {
-        title: spec.title,
-        caseSeed: deriveCaseSeed(seed, spec.title),
-        passed: 0,
-        failed: 0,
-        envFault: 0,
-        total: 0,
-        artifactDirs: []
+      } catch {
+        // Report may be missing if Playwright aborted before writing JSON.
       }
-      entry.total += 1
-      const caseDir = join(roundDir, `${caseSlug(spec.title)}-r${i}`)
-      const caseEnvFault = existsSync(join(caseDir, 'env-fault.json'))
-      const allOk = spec.results.length > 0 && spec.results.every((r) => r.ok)
-      if (caseEnvFault) {
-        entry.envFault += 1
-        entry.artifactDirs.push(caseDir)
-        sawCaseEnvFault = true
-        envFaultReason ??= `backend_env_fault_in_case:${spec.title}`
-      } else if (allOk) {
-        entry.passed += 1
-      } else {
-        entry.failed += 1
-        entry.artifactDirs.push(caseDir)
-        entry.rerunCommand ??= formatRerunCommand({
-          seed,
-          backend,
-          backendUrl: values['backend-url'],
-          externalConfigPath,
-          spec: specPath,
-          grep: spec.title,
-          appServerBin,
-          rustCliBin,
-          scriptedAcpBin,
-          electronDir,
-          commit: git.commit,
-          replayFaultsPath: join(caseDir, 'fault-sequence.json')
-        })
-      }
-      perCase.set(spec.title, entry)
-    }
-  } catch {
-    // Report may be missing if Playwright aborted before writing JSON.
-  }
 
-  if (externalEndpoints.length > 0) {
-    const afterLiveness = await checkBackendLiveness(externalEndpoints)
-    if (!afterLiveness.ok) {
-      envFaultReason ??= 'external_backend_died_after_round'
-      console.error('[acceptance] External backend died after round; stopping immediately.')
-      sawCaseEnvFault = true
+      if (externalEndpoints.length > 0) {
+        const afterLiveness = await checkBackendLiveness(externalEndpoints)
+        if (!afterLiveness.ok) {
+          envFaultReason ??= 'external_backend_died_after_spec'
+          console.error('[acceptance] External backend died; stopping desktop suite immediately.')
+          sawCaseEnvFault = true
+        }
+      }
+      if (sawCaseEnvFault) break outer
     }
   }
-  if (sawCaseEnvFault) break
 }
 
 // Post-run build artifact integrity check.
-const artifactsAfter = await snapshotBuildArtifacts({
-  electronDir,
-  appServerBin,
-  rustCliBin,
-  scriptedAcpBin
-})
-const artifactDiff = diffBuildArtifacts(artifactsBefore, artifactsAfter)
+const artifactsAfter = runDesktop
+  ? await snapshotBuildArtifacts({
+      electronDir,
+      appServerBin,
+      rustCliBin,
+      scriptedAcpBin
+    })
+  : []
+const artifactDiff = runDesktop
+  ? diffBuildArtifacts(artifactsBefore, artifactsAfter)
+  : { missingBefore: [], missingAfter: [], changed: [] }
 if (artifactDiff.missingAfter.length > 0 || artifactDiff.changed.length > 0) {
   envFaultReason ??= 'build_artifacts_changed_or_missing_mid_run'
-  console.error('[acceptance] Build artifacts changed or went missing during the run:', JSON.stringify(artifactDiff))
+  console.error(
+    '[acceptance] Build artifacts changed or went missing during the run:',
+    JSON.stringify(artifactDiff)
+  )
 }
 
 const cases = Array.from(perCase.values()).map((c) => ({
   ...c,
-  status: c.envFault > 0 ? 'env_fault' : c.failed === 0 && c.passed === c.total ? 'passed' : 'failed'
+  status: (c.envFault > 0
+    ? 'env_fault'
+    : c.failed === 0 && c.passed === c.total
+      ? 'passed'
+      : 'failed') as 'passed' | 'failed' | 'env_fault'
 }))
-const anyFailed = cases.some((c) => c.status === 'failed') || (!envFaultReason && runResults.some((r) => r.exitCode !== 0))
+
+// Evaluate critical-path coverage and spec case-count integrity (when not filtered by --grep).
+const executedSpecs = new Map<
+  string,
+  Array<{ title: string; status: 'passed' | 'failed' | 'env_fault' }>
+>()
+for (const c of cases) {
+  const list = executedSpecs.get(c.specFile) ?? []
+  list.push({ title: c.title, status: c.status })
+  executedSpecs.set(c.specFile, list)
+}
+const coverage = runDesktop
+  ? evaluateCriticalPathCoverage({
+      manifest,
+      executedSpecs,
+      activeBackend: backend
+    })
+  : null
+const countMismatches = runDesktop && !values.grep ? (coverage?.specCountMismatches ?? []) : []
+if (countMismatches.length > 0) {
+  console.error(
+    '[acceptance] Executed case count mismatch vs critical-paths.json:',
+    JSON.stringify(countMismatches)
+  )
+}
+
+const anyStepFailed = steps.some((s) => s.status === 'failed')
+const anyFailed =
+  cases.some((c) => c.status === 'failed') ||
+  countMismatches.length > 0 ||
+  anyStepFailed ||
+  (!envFaultReason && runResults.some((r) => r.exitCode !== 0))
 const overallStatus = envFaultReason ? 'env_fault' : anyFailed ? 'failed' : 'passed'
 
 const summary = {
-  schemaVersion: 2,
+  schemaVersion: 3,
+  suite,
   roundId,
   roundDir,
   startedAt,
@@ -368,13 +575,17 @@ const summary = {
   grep: values.grep ?? null,
   git,
   binaries: { appServerBin, rustCliBin, scriptedAcpBin, electronDir },
+  cargoTargetDir,
   replayFaultsPath: replayFaultsPath ?? null,
   resourceCheck,
   artifactsBefore,
   artifactsAfter,
   artifactDiff,
   envFaultReason,
-  environment: collectEnvironmentInfo({ seed, backend }),
+  steps,
+  coverage,
+  countMismatches,
+  environment: collectEnvironmentInfo({ seed, backend, suite }),
   status: overallStatus,
   cases,
   runs: runResults
@@ -382,22 +593,36 @@ const summary = {
 
 writeFileSync(join(roundDir, 'summary.json'), `${JSON.stringify(summary, null, 2)}\n`, 'utf8')
 
-console.log('\n[acceptance] Summary:')
+console.log('\n[acceptance] Steps:')
 console.table(
-  cases.map((c) => ({
-    case: c.title,
-    seed: c.caseSeed,
-    passed: `${c.passed}/${c.total}`,
-    envFault: c.envFault,
-    status: c.status
-  }))
+  steps.map((s) => ({ category: s.category, name: s.name, status: s.status, ms: s.durationMs }))
 )
+if (cases.length > 0) {
+  console.log('\n[acceptance] Desktop Cases:')
+  console.table(
+    cases.map((c) => ({
+      spec: c.specFile,
+      case: c.title,
+      seed: c.caseSeed,
+      passed: `${c.passed}/${c.total}`,
+      envFault: c.envFault,
+      status: c.status
+    }))
+  )
+}
+if (coverage) {
+  console.log(
+    `\n[acceptance] Critical-path coverage: ${coverage.coveredCells}/${coverage.totalCells} covered (${coverage.mappedCells} mapped, ${coverage.gaps.length} gaps)`
+  )
+}
 for (const c of cases) {
   if (c.status === 'failed' && c.rerunCommand) {
-    console.error(`[acceptance] FAILED: ${c.title}`)
+    console.error(`[acceptance] FAILED: ${c.specFile} :: ${c.title}`)
     console.error(`[acceptance]   Rerun: ${c.rerunCommand}`)
   } else if (c.status === 'env_fault') {
-    console.error(`[acceptance] ENV_FAULT: ${c.title} (not counted as product failure or pass)`)
+    console.error(
+      `[acceptance] ENV_FAULT: ${c.specFile} :: ${c.title} (not counted as product failure or pass)`
+    )
   }
 }
 if (envFaultReason) {

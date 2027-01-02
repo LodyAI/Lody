@@ -54,7 +54,7 @@ export interface AcpEvent {
   stop_reason?: string
 }
 
-export type AcceptanceBackendMode = 'mock' | 'real' | 'external'
+export type AcceptanceBackendMode = 'mock' | 'external'
 
 export class EnvFaultError extends Error {
   readonly details: Record<string, unknown>
@@ -72,7 +72,6 @@ export interface CloudFixtureOptions {
   repoRoot?: string
   startDaemon?: boolean
   backend?: AcceptanceBackendMode
-  backendUrl?: string
   externalConfigPath?: string
   showWindow?: boolean
 }
@@ -91,18 +90,34 @@ export interface CloudAcceptanceFixture {
   readonly consoleLogPath: string
   readonly workspaceId: string
   readonly workspaceSlug: string
+  readonly userId: string
+  readonly projectDir: string
+  readonly email: string
+  readonly password: string
   readonly proxy: FaultProxy
   readonly ports: Record<string, number>
   readonly pageErrors: string[]
   readonly consoleLines: string[]
   readonly artifactDir: string
+  /** Underlying mock self-host server handle when backend === 'mock'. */
+  readonly mockServer: {
+    setBillingEntitlement?: (workspaceId: string, val: unknown) => void
+    setMemberRole?: (workspaceId: string, userId: string, role: string) => void
+    reset?: (hard?: boolean) => Promise<unknown>
+    stopDaemon?: () => Promise<void>
+    restartDaemon?: () => Promise<number>
+  } | null
   app?: ElectronApplication
   page?: Page
   launch(options?: { allowOrphanCleanup?: boolean }): Promise<Page>
+  closeApp(): Promise<void>
   invoke<T = unknown>(channel: string, ...args: unknown[]): Promise<T>
   bridge<T = unknown>(method: string, ...args: unknown[]): Promise<T>
   presetPage(options: { roost: boolean }): Promise<void>
-  configure(): Promise<{ projectName: string }>
+  configure(options?: {
+    scriptedAcpArgs?: string[]
+    agentName?: string
+  }): Promise<{ projectName: string }>
   signInAndOpenWorkspace(options: { roost: boolean }): Promise<Page>
   recordUiEvent(
     stage: string,
@@ -195,9 +210,7 @@ function isPidAlive(pid: number): boolean {
 }
 
 function defaultBin(repoRoot: string, name: string, envVal?: string): string {
-  return (
-    envVal?.trim() || join(repoRoot, 'apps/cli-rs/target/main-desktop-cloud/debug', name)
-  )
+  return envVal?.trim() || join(repoRoot, 'apps/cli-rs/target/main-desktop-cloud/debug', name)
 }
 
 export async function createCloudAcceptanceFixture(
@@ -208,7 +221,9 @@ export async function createCloudAcceptanceFixture(
     await import('../../../cli-rs/parity-e2e/mobile-selfhost-server.mts')
   const { createIsolatedE2eeSandbox } = await import('../../../cli-rs/parity-e2e/e2ee-e2e-lib.mts')
 
-  const electronDir = resolve(options.electronDir ?? process.env.LODY_E2E_APP_DIR ?? join(__dirname, '../..'))
+  const electronDir = resolve(
+    options.electronDir ?? process.env.LODY_E2E_APP_DIR ?? join(__dirname, '../..')
+  )
   const repoRoot = resolve(options.repoRoot ?? join(electronDir, '../..'))
   const mainEntry = join(electronDir, 'out/main/index.js')
   const executablePath = require('electron') as string
@@ -229,19 +244,20 @@ export async function createCloudAcceptanceFixture(
   const runId = randomUUID().slice(0, 8)
   const envBackend = process.env.LODY_ACCEPTANCE_BACKEND?.trim()
   const backend: AcceptanceBackendMode =
-    options.backend ??
-    (envBackend === 'external' ? 'external' : envBackend === 'real' ? 'real' : 'mock')
-  const backendUrl = options.backendUrl ?? process.env.LODY_ACCEPTANCE_BACKEND_URL?.trim()
+    options.backend ?? (envBackend === 'external' ? 'external' : 'mock')
   const externalConfigPath =
     options.externalConfigPath ?? process.env.LODY_ACCEPTANCE_EXTERNAL_CONFIG?.trim()
 
-  const artifactBase =
-    process.env.LODY_ACCEPTANCE_ROUND_DIR?.trim() || options.testInfo.outputDir
+  const artifactBase = process.env.LODY_ACCEPTANCE_ROUND_DIR?.trim() || options.testInfo.outputDir
   const repeatLabel = process.env.LODY_ACCEPTANCE_REPEAT_INDEX?.trim() || '1'
   const artifactDir = join(artifactBase, `${caseSlug(caseName)}-r${repeatLabel}`)
   await mkdir(artifactDir, { recursive: true })
 
-  const recordEnvFault = async (phase: string, message: string, details: Record<string, unknown>) => {
+  const recordEnvFault = async (
+    phase: string,
+    message: string,
+    details: Record<string, unknown>
+  ) => {
     const payload = redactValue({
       kind: 'env_fault',
       phase,
@@ -269,6 +285,7 @@ export async function createCloudAcceptanceFixture(
   let server: Awaited<ReturnType<typeof startMobileSelfhostServer>> | null = null
   let workspaceId = ''
   let workspaceSlug = ''
+  let userId = ''
   let email = ''
   let password = ''
   let acpEventLogPath = ''
@@ -290,9 +307,13 @@ export async function createCloudAcceptanceFixture(
     ]
     const liveness = await checkBackendLiveness(externalEndpoints)
     if (!liveness.ok) {
-      await recordEnvFault('before_case', 'External backend endpoint unreachable before case start', {
-        liveness
-      })
+      await recordEnvFault(
+        'before_case',
+        'External backend endpoint unreachable before case start',
+        {
+          liveness
+        }
+      )
     }
 
     externalTunnel = await createExternalTunnelProxyGroup(externalConfig)
@@ -303,7 +324,9 @@ export async function createCloudAcceptanceFixture(
       setOffline: (next, reason) => externalTunnel!.setOffline(next, reason),
       isOffline: () => externalTunnel!.isOffline(),
       setBlockVisibility: () => {
-        throw new Error('visibility 503 injection is not supported on TLS-passthrough external proxy')
+        throw new Error(
+          'visibility 503 injection is not supported on TLS-passthrough external proxy'
+        )
       },
       getBlockedVisibilityHits: () => 0,
       getDroppedOrRejected: () => externalTunnel!.getDroppedOrRejected(),
@@ -351,38 +374,24 @@ export async function createCloudAcceptanceFixture(
     projectDir = process.env.LODY_ACCEPTANCE_PROJECT_DIR?.trim() || process.cwd()
   } else {
     proxy = await createFaultProxy(() => upstreamPort)
-    if (backend === 'mock') {
-      server = await startMobileSelfhostServer({
-        port: 0,
-        httpOnly: true,
-        publicUrl: proxy.url,
-        startDaemon: options.startDaemon ?? false,
-        seedE2ee: false,
-        rustBin: options.startDaemon ? rustCliBin : undefined,
-        scriptedAcpBin: options.startDaemon ? scriptedAcpBin : undefined
-      })
-      upstreamPort = Number(new URL(server.internalHttpOrigin).port)
-      workspaceId = server.readyInfo.workspaceId
-      workspaceSlug = server.readyInfo.workspaceSlug
-      email = server.readyInfo.testAccount.email
-      password = server.readyInfo.testAccount.password
-      acpEventLogPath = server.acpEventLogPath
-      projectDir = server.projectDir
-      remoteDataDir = server.dataDir
-    } else {
-      if (!backendUrl) {
-        await proxy.close()
-        throw new Error('LODY_ACCEPTANCE_BACKEND_URL is required when backend=real')
-      }
-      const parsedUrl = new URL(backendUrl)
-      upstreamPort = Number(parsedUrl.port || (parsedUrl.protocol === 'https:' ? 443 : 80))
-      workspaceId = process.env.LODY_ACCEPTANCE_WORKSPACE_ID?.trim() || ''
-      workspaceSlug = process.env.LODY_ACCEPTANCE_WORKSPACE_SLUG?.trim() || ''
-      email = process.env.LODY_ACCEPTANCE_EMAIL?.trim() || ''
-      password = process.env.LODY_ACCEPTANCE_PASSWORD?.trim() || ''
-      acpEventLogPath = join(artifactDir, 'acp-events.jsonl')
-      projectDir = process.env.LODY_ACCEPTANCE_PROJECT_DIR?.trim() || process.cwd()
-    }
+    server = await startMobileSelfhostServer({
+      port: 0,
+      httpOnly: true,
+      publicUrl: proxy.url,
+      startDaemon: options.startDaemon ?? false,
+      seedE2ee: false,
+      rustBin: options.startDaemon ? rustCliBin : undefined,
+      scriptedAcpBin: options.startDaemon ? scriptedAcpBin : undefined
+    })
+    upstreamPort = Number(new URL(server.internalHttpOrigin).port)
+    workspaceId = server.readyInfo.workspaceId
+    workspaceSlug = server.readyInfo.workspaceSlug
+    userId = server.readyInfo.testAccount.userId
+    email = server.readyInfo.testAccount.email
+    password = server.readyInfo.testAccount.password
+    acpEventLogPath = server.acpEventLogPath
+    projectDir = server.projectDir
+    remoteDataDir = server.dataDir
     portsMap = { proxyPort: proxy.port, upstreamPort }
   }
 
@@ -439,7 +448,13 @@ export async function createCloudAcceptanceFixture(
     backendEvents.push(event)
     void appendFile(backendLogPath, `${JSON.stringify(event)}\n`).catch(() => undefined)
   }
-  recordBackendEvent('fixture_started', { backend, upstreamPort, proxyPort: proxy.port, roundSeed, caseSeed })
+  recordBackendEvent('fixture_started', {
+    backend,
+    upstreamPort,
+    proxyPort: proxy.port,
+    roundSeed,
+    caseSeed
+  })
 
   const requests = channel('http.server.request.start')
   const observe = (event: unknown) => {
@@ -487,7 +502,8 @@ export async function createCloudAcceptanceFixture(
     if (!existsSync(metaPath)) return null
     try {
       const raw = JSON.parse(await readFile(metaPath, 'utf8')) as { pid?: unknown }
-      const pid = typeof raw.pid === 'number' && Number.isInteger(raw.pid) && raw.pid > 0 ? raw.pid : null
+      const pid =
+        typeof raw.pid === 'number' && Number.isInteger(raw.pid) && raw.pid > 0 ? raw.pid : null
       if (pid) trackPid('app-server', pid)
       return pid
     } catch {
@@ -509,11 +525,16 @@ export async function createCloudAcceptanceFixture(
     consoleLogPath,
     workspaceId,
     workspaceSlug,
+    userId,
+    projectDir,
+    email,
+    password,
     proxy,
     ports: portsMap,
     pageErrors: [],
     consoleLines: [],
     artifactDir,
+    mockServer: server as CloudAcceptanceFixture['mockServer'],
     readAcpEvents,
     readAppServerPid,
     trackPid,
@@ -528,7 +549,8 @@ export async function createCloudAcceptanceFixture(
         sessionId: typeof sessionId === 'string' ? sessionId : undefined,
         inputId: typeof inputId === 'string' ? inputId : undefined,
         marker: typeof marker === 'string' ? marker : undefined,
-        detail: Object.keys(rest).length > 0 ? (redactValue(rest) as Record<string, unknown>) : undefined
+        detail:
+          Object.keys(rest).length > 0 ? (redactValue(rest) as Record<string, unknown>) : undefined
       })
     },
     recordBackendEvent,
@@ -656,7 +678,9 @@ export async function createCloudAcceptanceFixture(
                   'app.getAppServerBridgeStatus'
                 )
                 .catch(() => null)
-              return Boolean(status?.active && status?.bridgeReady && status?.ownership === 'spawned')
+              return Boolean(
+                status?.active && status?.bridgeReady && status?.ownership === 'spawned'
+              )
             },
             { timeoutMs: 10000 }
           )
@@ -694,6 +718,13 @@ export async function createCloudAcceptanceFixture(
         cloudCanonicalEnabled: true
       })
       return page
+    },
+    async closeApp() {
+      if (fixture.app) {
+        await closeDesktopApp(fixture.app).catch(() => undefined)
+        fixture.app = undefined
+        fixture.page = undefined
+      }
     },
     async invoke<T = unknown>(ipcChannel: string, ...args: unknown[]): Promise<T> {
       const page = fixture.page!
@@ -738,16 +769,16 @@ export async function createCloudAcceptanceFixture(
         { timeoutMs: 30000 }
       )
     },
-    async configure() {
+    async configure(configOpts?: { scriptedAcpArgs?: string[]; agentName?: string }) {
       const page = fixture.page!
       await fixture.waitFor('agent store ready', () => fixture.bridge('isAgentStoreReady'), {
         timeoutMs: 25000
       })
       const project = await fixture.bridge<{ name: string }>('addLocalProject', projectDir)
       await fixture.bridge('seedCustomAgent', {
-        name: 'Desktop Scripted ACP',
+        name: configOpts?.agentName ?? 'Desktop Scripted ACP',
         command: scriptedAcpBin,
-        args: ['--event-log', acpEventLogPath]
+        args: [...(configOpts?.scriptedAcpArgs ?? []), '--event-log', acpEventLogPath]
       })
       const pick = page.getByRole('button', { name: 'Select a project' })
       if (await pick.isVisible().catch(() => false)) {
@@ -814,7 +845,6 @@ export async function createCloudAcceptanceFixture(
       const rerunCommand = formatRerunCommand({
         seed: roundSeed,
         backend,
-        backendUrl,
         externalConfigPath,
         spec: options.specFile,
         grep: caseName,
@@ -965,6 +995,18 @@ export async function createCloudAcceptanceFixture(
         await closeDesktopApp(fixture.app).catch(() => undefined)
         fixture.app = undefined
       }
+      // Check backend liveness BEFORE tearing down the mock server or sandbox.
+      let mockBackendEnvFault:
+        | { name: string; url: string; alive: boolean; error?: string }[]
+        | null = null
+      if (backend === 'mock' && server) {
+        const liveness = await checkBackendLiveness([
+          { name: 'mock', url: server.internalHttpOrigin }
+        ])
+        if (!liveness.ok) {
+          mockBackendEnvFault = liveness.endpoints
+        }
+      }
       await box.close().catch(() => undefined)
 
       // Check for lingering tracked processes after teardown.
@@ -987,15 +1029,24 @@ export async function createCloudAcceptanceFixture(
           'utf8'
         ).catch(() => undefined)
       }
-      if (!failed && process.env.LODY_E2E_KEEP_TMP !== '1') {
+      if (!failed && !mockBackendEnvFault && process.env.LODY_E2E_KEEP_TMP !== '1') {
         await rm(tmpRoot, { recursive: true, force: true }).catch(() => undefined)
+      }
+      if (mockBackendEnvFault) {
+        await recordEnvFault('after_case', 'Mock backend server died during or after case', {
+          endpoints: mockBackendEnvFault
+        })
       }
       if (backend === 'external' && externalEndpoints.length > 0) {
         const liveness = await checkBackendLiveness(externalEndpoints)
         if (!liveness.ok) {
-          await recordEnvFault('after_case', 'External backend endpoint died during or after case', {
-            liveness
-          })
+          await recordEnvFault(
+            'after_case',
+            'External backend endpoint died during or after case',
+            {
+              liveness
+            }
+          )
         }
       }
       return { strayPids }

@@ -5,11 +5,8 @@ import { createServer as createNetServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import {
-  buildMergedTimeline,
-  formatRerunCommand,
-  waitForCondition
-} from './diagnostics.mts'
+import { buildMergedTimeline, formatRerunCommand, waitForCondition } from './diagnostics.mts'
+import { evaluateCriticalPathCoverage, loadCriticalPathManifest } from './critical-paths.mts'
 import {
   createExternalTunnelProxyGroup,
   loadExternalBackendConfig,
@@ -77,7 +74,13 @@ test('FaultProxy uses kernel-assigned port, logs requests without secrets, and t
 
   const proxy = await createFaultProxy(() => addr.port, {
     initialRules: [
-      { id: 'drop-2nd-submit', match: { method: 'POST', pathPrefix: '/api/mutation' }, afterCount: 2, count: 1, action: 'http_503' }
+      {
+        id: 'drop-2nd-submit',
+        match: { method: 'POST', pathPrefix: '/api/mutation' },
+        afterCount: 2,
+        count: 1,
+        action: 'http_503'
+      }
     ]
   })
   try {
@@ -133,17 +136,80 @@ test('merged timeline identifies session-new stall when input/submit succeeded a
       JSON.stringify({
         timestamp: new Date(base + 200).toISOString(),
         target: 'lody_diagnostics::pipeline',
-        fields: { stage: 'input_submit', session_id: 'sess-1', input_id: 'inp-1', receipt: 'Accepted' }
+        fields: {
+          stage: 'input_submit',
+          session_id: 'sess-1',
+          input_id: 'inp-1',
+          receipt: 'Accepted'
+        }
       })
     ],
-    acpEvents: [
-      { ts_ms: base + 1_000, pid: 100, event: 'session-new', session_id: 'acp-sess-1' }
-    ]
+    acpEvents: [{ ts_ms: base + 1_000, pid: 100, event: 'session-new', session_id: 'acp-sess-1' }]
   })
 
   assert.equal(events.length, 3)
   assert.ok(diagnosis.summary.includes('session-new'))
   assert.ok(diagnosis.summary.includes('41.0s'))
+  assert.ok(diagnosis.primaryStall?.missingStages.includes('prompt-start'))
+})
+
+test('merged timeline keeps distinct ui_send_click messages on the same session separate and prefers ui_send_click stalls over bare session-new', () => {
+  const base = 1_700_000_000_000
+  const { diagnosis } = buildMergedTimeline({
+    referenceTsMs: base + 30_000,
+    uiEvents: [
+      {
+        tsMs: base,
+        tsIso: new Date(base).toISOString(),
+        source: 'ui',
+        stage: 'ui_send_click',
+        sessionId: 'sess-1',
+        marker: 'msg-1'
+      },
+      {
+        tsMs: base + 2_000,
+        tsIso: new Date(base + 2_000).toISOString(),
+        source: 'ui',
+        stage: 'ui_reply_visible',
+        sessionId: 'sess-1',
+        marker: 'msg-1'
+      },
+      {
+        tsMs: base + 5_000,
+        tsIso: new Date(base + 5_000).toISOString(),
+        source: 'ui',
+        stage: 'ui_send_click',
+        sessionId: 'sess-1',
+        marker: 'msg-2'
+      }
+    ],
+    daemonLines: [
+      JSON.stringify({
+        timestamp: new Date(base + 100).toISOString(),
+        target: 'lody_diagnostics::pipeline',
+        fields: { stage: 'acp_prompt_send', session_id: 'sess-1', input_id: 'inp-1' }
+      })
+    ],
+    acpEvents: [
+      { ts_ms: base + 50, pid: 100, event: 'session-new', session_id: 'title-sess-1' },
+      {
+        ts_ms: base + 200,
+        pid: 100,
+        event: 'prompt-start',
+        session_id: 'acp-sess-1',
+        marker: 'msg-1'
+      },
+      {
+        ts_ms: base + 400,
+        pid: 100,
+        event: 'prompt-end',
+        session_id: 'acp-sess-1',
+        marker: 'msg-1'
+      }
+    ]
+  })
+  assert.equal(diagnosis.primaryStall?.correlationKey, 'msg-2')
+  assert.equal(diagnosis.primaryStall?.lastStage, 'ui_send_click')
   assert.ok(diagnosis.primaryStall?.missingStages.includes('prompt-start'))
 })
 
@@ -333,7 +399,11 @@ test('external sign-in resolves default plaintext workspace and rejects non-plai
       password: 'pw'
     })
     assert.equal(seenOrigin, 'https://127.0.0.1:4100')
-    assert.deepEqual(ws, { workspaceId: 'org-1', workspaceSlug: 'ws-one', contentMode: 'plaintext' })
+    assert.deepEqual(ws, {
+      workspaceId: 'org-1',
+      workspaceSlug: 'ws-one',
+      contentMode: 'plaintext'
+    })
 
     mode = 'encrypted'
     await assert.rejects(
@@ -364,7 +434,10 @@ test('preflight artifact hash snapshot detects missing or modified build outputs
     writeFileSync(join(electronDir, 'out/main/index.js'), 'main-v1')
     writeFileSync(join(electronDir, 'out/preload/index.js'), 'preload-v1')
     writeFileSync(join(electronDir, 'out/renderer/index.html'), '<html></html>')
-    writeFileSync(join(electronDir, 'src/renderer/src/generated/lody-next-wasm/lody_next_wasm_bg.wasm'), 'wasm')
+    writeFileSync(
+      join(electronDir, 'src/renderer/src/generated/lody-next-wasm/lody_next_wasm_bg.wasm'),
+      'wasm'
+    )
     const binA = join(dir, 'lody-app-server')
     const binB = join(dir, 'lody')
     const binC = join(dir, 'lody-scripted-acp')
@@ -378,7 +451,10 @@ test('preflight artifact hash snapshot detects missing or modified build outputs
       rustCliBin: binB,
       scriptedAcpBin: binC
     })
-    assert.equal(before.every((x) => x.exists), true)
+    assert.equal(
+      before.every((x) => x.exists),
+      true
+    )
 
     // Mutate one file and delete another mid-run.
     writeFileSync(join(electronDir, 'out/main/index.js'), 'main-v2')
@@ -394,10 +470,44 @@ test('preflight artifact hash snapshot detects missing or modified build outputs
     assert.equal(diff.missingAfter.length, 1)
     assert.equal(diff.changed.length, 2)
 
-    const lowMem = checkSystemResources({ diskPath: dir, minFreeMemMb: 999_999_999, minFreeDiskMb: 1 })
+    const lowMem = checkSystemResources({
+      diskPath: dir,
+      minFreeMemMb: 999_999_999,
+      minFreeDiskMb: 1
+    })
     assert.equal(lowMem.ok, false)
     assert.ok(lowMem.issues.some((i) => i.includes('memory')))
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('critical-path manifest reports coverage gaps and spec count mismatches', () => {
+  const manifest = loadCriticalPathManifest(join(import.meta.dirname, '..', 'critical-paths.json'))
+  assert.ok(manifest.specs.length >= 17)
+  assert.ok(manifest.paths.length >= 10)
+
+  const executedSpecs = new Map<
+    string,
+    Array<{ title: string; status: 'passed' | 'failed' | 'env_fault' }>
+  >([
+    [
+      'main-desktop-cloud-recovery.spec.ts',
+      [
+        { title: 'cloud disconnect and fault recovery: roost session', status: 'passed' },
+        { title: 'cloud disconnect and fault recovery: legacy loro session', status: 'passed' }
+      ]
+    ]
+  ])
+  const report = evaluateCriticalPathCoverage({
+    manifest,
+    executedSpecs,
+    activeBackend: 'mock'
+  })
+  assert.ok(report.coveredCells >= 2)
+  assert.ok(report.gaps.length > 0)
+  // Expected 6 cases in recovery spec, only 2 executed -> must report mismatch.
+  assert.deepEqual(report.specCountMismatches, [
+    { file: 'main-desktop-cloud-recovery.spec.ts', expected: 6, actual: 2 }
+  ])
 })

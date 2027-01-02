@@ -1,12 +1,7 @@
 import { existsSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import {
-  test,
-  expect,
-  type Page,
-  type TestInfo
-} from '../../../e2e/node_modules/@playwright/test'
+import { test, expect, type Page, type TestInfo } from '../../../e2e/node_modules/@playwright/test'
 import {
   COMPOSER_SELECTOR,
   createCloudAcceptanceFixture,
@@ -290,7 +285,9 @@ async function runRecoverySuite(mode: 'roost' | 'loro', testInfo: TestInfo) {
         const status = await d
           .invoke<{ active?: boolean; bridgeReady?: boolean }>('app.getAppServerBridgeStatus')
           .catch(() => null)
-        return Boolean(curPid !== null && curPid !== oldPid && status?.active && status?.bridgeReady)
+        return Boolean(
+          curPid !== null && curPid !== oldPid && status?.active && status?.bridgeReady
+        )
       },
       { timeoutMs: 45000 }
     )
@@ -408,11 +405,13 @@ async function runRecoverySuite(mode: 'roost' | 'loro', testInfo: TestInfo) {
           const editBtn = page.getByRole('button', { name: 'Edit', exact: true }).first()
           if (await editBtn.isVisible().catch(() => false)) {
             await editBtn.click()
-            await d.waitFor(
-              `edit button to restore marker=${offlineToken} into composer`,
-              async () => (await readComposerText(page)).includes(offlineToken),
-              { timeoutMs: 5000 }
-            ).catch(() => undefined)
+            await d
+              .waitFor(
+                `edit button to restore marker=${offlineToken} into composer`,
+                async () => (await readComposerText(page)).includes(offlineToken),
+                { timeoutMs: 5000 }
+              )
+              .catch(() => undefined)
             const afterEditComposer = await readComposerText(page)
             const afterEditViewport = await viewport
               .getByText(offlineToken, { exact: false })
@@ -461,17 +460,19 @@ async function runRecoverySuite(mode: 'roost' | 'loro', testInfo: TestInfo) {
     await expect(sendBtn).toBeEnabled({ timeout: 10000 })
     d.recordUiEvent('ui_send_click', { sessionId, marker: sigkillToken })
     await sendBtn.click()
-    await d.waitFor(
-      `offline send for marker=${sigkillToken} to enter UI or hit proxy before SIGKILL`,
-      async () => {
-        const inView = await viewport
-          .getByText(sigkillToken, { exact: false })
-          .count()
-          .catch(() => 0)
-        return inView > 0 || d.proxy.getDroppedOrRejected() > 0
-      },
-      { timeoutMs: 5000 }
-    ).catch(() => undefined)
+    await d
+      .waitFor(
+        `offline send for marker=${sigkillToken} to enter UI or hit proxy before SIGKILL`,
+        async () => {
+          const inView = await viewport
+            .getByText(sigkillToken, { exact: false })
+            .count()
+            .catch(() => 0)
+          return inView > 0 || d.proxy.getDroppedOrRejected() > 0
+        },
+        { timeoutMs: 5000 }
+      )
+      .catch(() => undefined)
     await killElectronHard(d.app!)
     d.app = undefined
 
@@ -493,18 +494,20 @@ async function runRecoverySuite(mode: 'roost' | 'loro', testInfo: TestInfo) {
     )
     await navigateToSession(page2, d, sessionId)
     const viewport2 = page2.locator('[data-conversation-scroll-engine]')
-    await d.waitFor(
-      `sigkill marker=${sigkillToken} to appear in composer or viewport after restart`,
-      async () => {
-        const inComp = (await readComposerText(page2)).includes(sigkillToken)
-        const inView = await viewport2
-          .getByText(sigkillToken, { exact: false })
-          .count()
-          .catch(() => 0)
-        return inComp || inView > 0
-      },
-      { timeoutMs: 10000 }
-    ).catch(() => undefined)
+    await d
+      .waitFor(
+        `sigkill marker=${sigkillToken} to appear in composer or viewport after restart`,
+        async () => {
+          const inComp = (await readComposerText(page2)).includes(sigkillToken)
+          const inView = await viewport2
+            .getByText(sigkillToken, { exact: false })
+            .count()
+            .catch(() => 0)
+          return inComp || inView > 0
+        },
+        { timeoutMs: 10000 }
+      )
+      .catch(() => undefined)
     const s4InComposer = (await readComposerText(page2)).includes(sigkillToken)
     const s4InViewport = await viewport2.getByText(sigkillToken, { exact: false }).count()
     const s4AcpMatches = (await d.readAcpEvents()).filter(
@@ -531,7 +534,10 @@ async function runRecoverySuite(mode: 'roost' | 'loro', testInfo: TestInfo) {
   } finally {
     const { strayPids } = await d.dispose(failed)
     if (!failed) {
-      expect(strayPids, `Stray processes remained after teardown: ${JSON.stringify(strayPids)}`).toEqual([])
+      expect(
+        strayPids,
+        `Stray processes remained after teardown: ${JSON.stringify(strayPids)}`
+      ).toEqual([])
     }
   }
 }
@@ -570,7 +576,10 @@ async function withRoostDesktop(
   } finally {
     const { strayPids } = await d.dispose(failed)
     if (!failed) {
-      expect(strayPids, `Stray processes remained after teardown: ${JSON.stringify(strayPids)}`).toEqual([])
+      expect(
+        strayPids,
+        `Stray processes remained after teardown: ${JSON.stringify(strayPids)}`
+      ).toEqual([])
     }
   }
 }
@@ -646,11 +655,13 @@ for (const cut of ['before', 'during'] as const) {
           count: 1,
           action: 'drop_socket'
         })
-        await d.waitFor(
-          'event-driven disconnect rule to fire during new conversation create',
-          () => d.proxy.getFaultLog().some((f) => f.ruleId === 'cut-during-new-conv'),
-          { timeoutMs: 10000 }
-        ).catch(() => undefined)
+        await d
+          .waitFor(
+            'event-driven disconnect rule to fire during new conversation create',
+            () => d.proxy.getFaultLog().some((f) => f.ruleId === 'cut-during-new-conv'),
+            { timeoutMs: 10000 }
+          )
+          .catch(() => undefined)
         d.proxy.setOffline(true, 'new-conv-during-send')
       }
       await d.waitFor(
@@ -743,7 +754,10 @@ test('transient visibility outage on cold start recovers automatically without l
   } finally {
     const { strayPids } = await d.dispose(failed)
     if (!failed) {
-      expect(strayPids, `Stray processes remained after teardown: ${JSON.stringify(strayPids)}`).toEqual([])
+      expect(
+        strayPids,
+        `Stray processes remained after teardown: ${JSON.stringify(strayPids)}`
+      ).toEqual([])
     }
   }
 })

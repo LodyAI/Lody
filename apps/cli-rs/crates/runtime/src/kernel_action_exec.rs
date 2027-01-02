@@ -859,7 +859,6 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
             slot.lock().active_turn_config = Some(ActiveTurnConfig::from_turn(turn));
             let port_send = Arc::clone(&port);
             let goal_control_owned = goal_control.cloned();
-            let prompt_started = std::time::Instant::now();
             let prompt_res = match tokio::task::spawn_blocking(move || {
                 if let Some(check) = input_guard {
                     check()?;
@@ -883,7 +882,6 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
                         session_id = %session_id,
                         input_id = %turn.turn_id,
                         outcome = "withheld_unverified",
-                        elapsed_ms = prompt_started.elapsed().as_millis() as u64,
                         "pipeline stage"
                     );
                     return DispatchPromptOutcome::Withheld;
@@ -905,7 +903,6 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
                 session_id = %session_id,
                 input_id = %turn.turn_id,
                 outcome = %outcome,
-                elapsed_ms = prompt_started.elapsed().as_millis() as u64,
                 "pipeline stage"
             );
             prompt_res

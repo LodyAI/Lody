@@ -99,7 +99,9 @@ export async function waitForCondition<T>(
       )
     }
     const remaining = options.timeoutMs - elapsedMs
-    await new Promise<void>((resolve) => setTimeout(resolve, Math.min(pollMs, Math.max(10, remaining))))
+    await new Promise<void>((resolve) =>
+      setTimeout(resolve, Math.min(pollMs, Math.max(10, remaining)))
+    )
   }
 }
 
@@ -169,8 +171,7 @@ export function shellQuote(value: string): string {
 
 export function formatRerunCommand(params: {
   seed: string
-  backend: 'mock' | 'real' | 'external'
-  backendUrl?: string
+  backend: 'mock' | 'external'
   externalConfigPath?: string
   spec: string
   grep: string
@@ -191,7 +192,6 @@ export function formatRerunCommand(params: {
     params.seed,
     '--backend',
     params.backend,
-    ...(params.backend === 'real' && params.backendUrl ? ['--backend-url', params.backendUrl] : []),
     ...(params.backend === 'external' && params.externalConfigPath
       ? ['--external-config', params.externalConfigPath]
       : []),
@@ -247,7 +247,8 @@ function extractDaemonPipelineEvents(
     const message = typeof rec.message === 'string' ? rec.message : ''
     const isRelevantDispatch =
       target.includes('router_dispatch') &&
-      (message.includes('input/submit') || String(rec.method ?? fields?.method ?? '') === 'input/submit')
+      (message.includes('input/submit') ||
+        String(rec.method ?? fields?.method ?? '') === 'input/submit')
     if (!isPipeline && !isRelevantDispatch) continue
     const tsMs = parseTimestampMs(rec.timestamp ?? rec.ts_ms ?? rec.ts ?? fields?.ts_ms)
     if (tsMs === null) continue
@@ -258,8 +259,8 @@ function extractDaemonPipelineEvents(
           ? 'rpc_dispatch'
           : message || 'daemon_event'
     const sessionId =
-      typeof (fields?.session_id ?? rec.session_id) === 'string'
-        ? String(fields?.session_id ?? rec.session_id)
+      typeof (fields?.session_id ?? rec.session_id ?? fields?.acp_session_id) === 'string'
+        ? String(fields?.session_id ?? rec.session_id ?? fields?.acp_session_id)
         : undefined
     const inputId =
       typeof (fields?.input_id ?? rec.input_id ?? fields?.turn_id ?? rec.turn_id) === 'string'
@@ -333,7 +334,12 @@ export function buildMergedTimeline(input: {
       tsIso: fault.tsIso,
       source: 'proxy',
       stage: `fault:${fault.kind}:${fault.action}`,
-      detail: { ruleId: fault.ruleId, path: fault.path, droppedSockets: fault.droppedSockets, reason: fault.reason }
+      detail: {
+        ruleId: fault.ruleId,
+        path: fault.path,
+        droppedSockets: fault.droppedSockets,
+        reason: fault.reason
+      }
     })
   }
 
@@ -342,7 +348,8 @@ export function buildMergedTimeline(input: {
   events.sort((a, b) => a.tsMs - b.tsMs)
 
   const referenceTsMs =
-    input.referenceTsMs ?? Math.max(Date.now(), events.length > 0 ? events[events.length - 1]!.tsMs : 0)
+    input.referenceTsMs ??
+    Math.max(Date.now(), events.length > 0 ? events[events.length - 1]!.tsMs : 0)
 
   const groups = new Map<
     string,
@@ -357,12 +364,17 @@ export function buildMergedTimeline(input: {
   for (const ev of events) {
     if (ev.source === 'proxy' || ev.stage.startsWith('absence_window_')) continue
     // Find an existing correlation sharing inputId, marker, or sessionId (when not a distinct message).
+    // A new ui_send_click with its own marker or inputId always starts a new message correlation.
+    const startsNewMessage = ev.stage === 'ui_send_click' && Boolean(ev.marker || ev.inputId)
     let key: string | undefined
     if (ev.inputId && groups.has(ev.inputId)) key = ev.inputId
     else if (ev.marker && groups.has(ev.marker)) key = ev.marker
-    else if (ev.sessionId) {
+    else if (ev.sessionId && !startsNewMessage) {
       for (const [candidateKey, g] of groups.entries()) {
-        if (g.sessionId === ev.sessionId && (!ev.inputId || !g.inputId || g.inputId === ev.inputId)) {
+        if (g.sessionId !== ev.sessionId) continue
+        const inputConflict = Boolean(ev.inputId && g.inputId && g.inputId !== ev.inputId)
+        const markerConflict = Boolean(ev.marker && g.marker && g.marker !== ev.marker)
+        if (!inputConflict && !markerConflict) {
           key = candidateKey
           break
         }
@@ -408,10 +420,26 @@ export function buildMergedTimeline(input: {
   })
 
   // Prefer incomplete message correlations (those that haven't reached ui_reply_visible) sorted by staleness.
+  // Deprioritize bare session-new-only ACP sessions when any message-level correlation is incomplete.
   const incomplete = correlations
     .filter((c) => !c.stagesSeen.includes('ui_reply_visible'))
     .sort((a, b) => b.stalledMs - a.stalledMs)
-  const primaryStall = incomplete[0] ?? correlations[correlations.length - 1] ?? null
+  const isMessageLevel = (c: TimelineCorrelation) =>
+    c.stagesSeen.some(
+      (s) =>
+        s === 'ui_send_click' ||
+        s === 'input_submit' ||
+        s === 'acp_prompt_send' ||
+        s === 'prompt-start'
+    )
+  const incompleteUiMessages = incomplete.filter((c) => c.stagesSeen.includes('ui_send_click'))
+  const incompleteMessages = incomplete.filter(isMessageLevel)
+  const primaryStall =
+    incompleteUiMessages[0] ??
+    incompleteMessages[0] ??
+    incomplete[0] ??
+    correlations[correlations.length - 1] ??
+    null
 
   const acpOnly = events.filter((e) => e.source === 'acp')
   const lastAcpEvent = acpOnly.length > 0 ? acpOnly[acpOnly.length - 1]! : null
@@ -423,7 +451,9 @@ export function buildMergedTimeline(input: {
     summary = `Last reached stage: "${primaryStall.lastStage}" (key=${primaryStall.correlationKey}), stalled for ${stallSec}s (${primaryStall.stalledMs}ms). Missing downstream stages: ${primaryStall.missingStages.join(' -> ') || 'none'}.`
     if (lastAcpEvent) {
       const acpStallSec =
-        lastAcpEvent.tsMs > 0 ? ((Math.max(0, referenceTsMs - lastAcpEvent.tsMs)) / 1000).toFixed(1) : 'unknown'
+        lastAcpEvent.tsMs > 0
+          ? (Math.max(0, referenceTsMs - lastAcpEvent.tsMs) / 1000).toFixed(1)
+          : 'unknown'
       summary += ` Last ACP event: "${lastAcpEvent.stage}" (stalled ${acpStallSec}s${lastAcpEvent.marker ? `, marker=${lastAcpEvent.marker}` : ''}).`
     }
   } else if (lastAcpEvent) {

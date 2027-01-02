@@ -1,9 +1,7 @@
-import { randomUUID } from 'node:crypto'
 import { channel } from 'node:diagnostics_channel'
 import { existsSync } from 'node:fs'
 import { appendFile, cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { createServer } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import {
   test,
@@ -12,6 +10,7 @@ import {
   type ElectronApplication,
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
+import { getCaseRng, resolveLocalCliHostEnv } from './lib/host-endpoint.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -30,7 +29,7 @@ const scriptedAcpBin =
 
 const COMPOSER_SELECTOR = '[data-keyboard-nav="composer"]'
 const RUST_LOG_FILTER =
-  'warn,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_client::roost_index_client=debug,lody_engine::session_loro::roost=debug'
+  'warn,lody_diagnostics::pipeline=debug,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_client::roost_index_client=debug,lody_engine::session_loro::roost=debug'
 
 const FORBIDDEN_ROOST_READ_SEND_OPS: RegExp[] = [
   /^next[A-Z]/,
@@ -75,21 +74,6 @@ interface CollabRequestRow {
   toBotId: string
   requestId: string
   doc: Record<string, unknown>
-}
-
-function getFreePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const server = createServer()
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address()
-      if (!addr || typeof addr === 'string') {
-        server.close(() => reject(new Error('Failed to bind ephemeral port')))
-        return
-      }
-      server.close(() => resolvePort(addr.port))
-    })
-    server.on('error', reject)
-  })
 }
 
 function parseTraceRecords(lines: string[]): TraceRecord[] {
@@ -285,7 +269,7 @@ async function readSessionHistoryBackendFromRiverrun(
   const streamsFlock = await import(
     join(repoRoot, 'apps/cli/node_modules/@loro-dev/streams-crdt/dist/flock.js')
   )
-  const flock = new Flock(`meta-check-${randomUUID().slice(0, 8)}`)
+  const flock = new Flock(`meta-check-${getCaseRng(test.info()).uuid().slice(0, 8)}`)
   const streamId = `${workspaceId}:meta`
   const crdt = new streamsFlock.StreamsCrdt({
     streamUrl: `${riverrunOrigin}/ds/lody/${encodeURIComponent(streamId)}`,
@@ -318,7 +302,7 @@ async function readCollabRequestRowsFromRiverrun(
   const streamsFlock = await import(
     join(repoRoot, 'apps/cli/node_modules/@loro-dev/streams-crdt/dist/flock.js')
   )
-  const flock = new Flock(`br-reader-${randomUUID().slice(0, 8)}`)
+  const flock = new Flock(`br-reader-${getCaseRng(test.info()).uuid().slice(0, 8)}`)
   const streamId = `${workspaceId}:br`
   const crdt = new streamsFlock.StreamsCrdt({
     streamUrl: `${riverrunOrigin}/ds/lody/${encodeURIComponent(streamId)}`,
@@ -461,7 +445,6 @@ async function createBotCloudDesktop(): Promise<BotCloudDesktopFixture> {
     pageErrors: [],
     reactErrors: [],
     async launch() {
-      const localHostPort = await getFreePort()
       const env = box.env({
         HOME: homeDir,
         XDG_STATE_HOME: xdgStateDir,
@@ -471,7 +454,7 @@ async function createBotCloudDesktop(): Promise<BotCloudDesktopFixture> {
         LODY_E2E: '1',
         LODY_E2E_SHOW_WINDOW: '1',
         LODY_DEMO_ENABLE_BOT_MODE: '1',
-        LODY_E2E_LOCAL_CLI_HOST_PORT: String(localHostPort),
+        ...resolveLocalCliHostEnv(),
         LODY_E2E_SELFHOST_URL: url,
         LODY_APP_SERVER_BIN: appServerBin,
         LODY_RUST_CLI_BIN: rustCliBin,
@@ -641,8 +624,8 @@ test('main desktop cloud: @colleague mention in own Roost Primary Bot renders on
       d.workspaceId,
       { email: d.ownerEmail, password: d.ownerPassword },
       {
-        email: `alice-${randomUUID().slice(0, 8)}@lody.local`,
-        password: `alice-pass-${randomUUID().slice(0, 8)}`,
+        email: `alice-${getCaseRng(test.info()).uuid().slice(0, 8)}@lody.local`,
+        password: `alice-pass-${getCaseRng(test.info()).uuid().slice(0, 8)}`,
         name: 'Alice'
       }
     )
@@ -703,7 +686,7 @@ test('main desktop cloud: @colleague mention in own Roost Primary Bot renders on
     await expect(composer).toBeEditable({ timeout: 20000 })
 
     // 4. Genuinely type "@Alice", select the colleague mention from the popup, type message, and send.
-    const markerText = `Please check release blocker ${randomUUID().slice(0, 8)}`
+    const markerText = `Please check release blocker ${getCaseRng(test.info()).uuid().slice(0, 8)}`
     const traceBeforeSend = (await readDaemonTrace(d.dataDir)).length
 
     await composer.click()

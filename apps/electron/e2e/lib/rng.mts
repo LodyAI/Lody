@@ -72,12 +72,12 @@ export function createSeededRng(seed: string): SeededRng {
 
   const token = (prefix: string): string => `${prefix}-${hex(8)}`
 
-  const pick = <T>(items: readonly T[]): T => {
+  const pick = <T,>(items: readonly T[]): T => {
     if (items.length === 0) throw new Error('SeededRng.pick called with empty array')
     return items[int(0, items.length - 1)]!
   }
 
-  const shuffle = <T>(items: readonly T[]): T[] => {
+  const shuffle = <T,>(items: readonly T[]): T[] => {
     const out = [...items]
     for (let i = out.length - 1; i > 0; i -= 1) {
       const j = int(0, i)

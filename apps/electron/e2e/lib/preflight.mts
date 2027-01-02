@@ -79,12 +79,24 @@ export async function snapshotBuildArtifacts(params: {
   const digests: ArtifactDigest[] = []
   for (const target of targets) {
     if (!existsSync(target.path)) {
-      digests.push({ label: target.label, path: target.path, exists: false, bytes: 0, sha256: null })
+      digests.push({
+        label: target.label,
+        path: target.path,
+        exists: false,
+        bytes: 0,
+        sha256: null
+      })
       continue
     }
     const stat = statSync(target.path)
     if (!stat.isFile() || stat.size === 0) {
-      digests.push({ label: target.label, path: target.path, exists: false, bytes: 0, sha256: null })
+      digests.push({
+        label: target.label,
+        path: target.path,
+        exists: false,
+        bytes: 0,
+        sha256: null
+      })
       continue
     }
     const sha256 = await sha256File(target.path)
@@ -134,7 +146,9 @@ export function checkSystemResources(params: {
     issues.push(`Insufficient free memory: ${freeMemMb}MB < ${minFreeMemMb}MB required`)
   }
   if (freeDiskMb < minFreeDiskMb) {
-    issues.push(`Insufficient free disk on ${params.diskPath}: ${freeDiskMb}MB < ${minFreeDiskMb}MB required`)
+    issues.push(
+      `Insufficient free disk on ${params.diskPath}: ${freeDiskMb}MB < ${minFreeDiskMb}MB required`
+    )
   }
   return {
     ok: issues.length === 0,
@@ -147,7 +161,10 @@ export function checkSystemResources(params: {
   }
 }
 
-export async function probeTcpEndpoint(urlStr: string, timeoutMs = 3000): Promise<{ alive: boolean; error?: string }> {
+export async function probeTcpEndpoint(
+  urlStr: string,
+  timeoutMs = 3000
+): Promise<{ alive: boolean; error?: string }> {
   let parsed: URL
   try {
     parsed = new URL(urlStr)
@@ -165,7 +182,9 @@ export async function probeTcpEndpoint(urlStr: string, timeoutMs = 3000): Promis
       sock.destroy()
       resolve(result)
     }
-    sock.setTimeout(timeoutMs, () => done({ alive: false, error: `TCP connect timed out after ${timeoutMs}ms` }))
+    sock.setTimeout(timeoutMs, () =>
+      done({ alive: false, error: `TCP connect timed out after ${timeoutMs}ms` })
+    )
     sock.once('connect', () => done({ alive: true }))
     sock.once('error', (err) => done({ alive: false, error: err.message }))
   })

@@ -1,9 +1,7 @@
-import { randomUUID } from 'node:crypto'
 import { channel } from 'node:diagnostics_channel'
 import { existsSync } from 'node:fs'
 import { appendFile, cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { createServer } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import {
   test,
@@ -12,6 +10,7 @@ import {
   type ElectronApplication,
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
+import { getCaseRng, resolveLocalCliHostEnv } from './lib/host-endpoint.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -31,7 +30,7 @@ const scriptedAcpBin =
 const COMPOSER_SELECTOR = '#chat-prompt, [data-keyboard-nav="composer"]'
 const VISIBLE_COMPOSER_SELECTOR = '#chat-prompt:visible, [data-keyboard-nav="composer"]:visible'
 const RUST_LOG_FILTER =
-  'warn,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_runtime::loro_session_runner=debug,lody_runtime::loro_session_lifecycle=debug,lody_engine::session_loro::queue=debug,lody_engine::session_loro::input_queue=debug'
+  'warn,lody_diagnostics::pipeline=debug,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_runtime::loro_session_runner=debug,lody_runtime::loro_session_lifecycle=debug,lody_engine::session_loro::queue=debug,lody_engine::session_loro::input_queue=debug'
 
 const ROUNDS_PER_FORMAT = Math.max(1, Number(process.env.LODY_QUEUE_DRAIN_ROUNDS || '10'))
 const PAUSED_CHECK_ROUNDS_PER_FORMAT = 2
@@ -60,23 +59,8 @@ interface DrainRoundResult {
   messages: Record<string, { marker: string; state: MsgState; acpStarts: number; detail?: string }>
 }
 
-function getFreePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const server = createServer()
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address()
-      if (!addr || typeof addr === 'string') {
-        server.close(() => reject(new Error('Failed to bind ephemeral port')))
-        return
-      }
-      server.close(() => resolvePort(addr.port))
-    })
-    server.on('error', reject)
-  })
-}
-
 async function writeAtomic(filePath: string, content: string): Promise<void> {
-  const tmp = `${filePath}.${randomUUID()}.tmp`
+  const tmp = `${filePath}.${getCaseRng(test.info()).uuid()}.tmp`
   await writeFile(tmp, content, 'utf8')
   const { rename } = await import('node:fs/promises')
   await rename(tmp, filePath)
@@ -249,7 +233,6 @@ async function createHarness() {
       return page!
     },
     async launch() {
-      const localHostPort = await getFreePort()
       const env = box.env({
         HOME: homeDir,
         XDG_STATE_HOME: xdgStateDir,
@@ -258,7 +241,7 @@ async function createHarness() {
         LODY_CLI_RUNTIME: 'rust-strict',
         LODY_E2E: '1',
         LODY_E2E_SHOW_WINDOW: '1',
-        LODY_E2E_LOCAL_CLI_HOST_PORT: String(localHostPort),
+        ...resolveLocalCliHostEnv(),
         LODY_E2E_SELFHOST_URL: url,
         LODY_E2EE_DEV_CUSTODY: '1',
         LODY_APP_SERVER_BIN: appServerBin,
@@ -412,7 +395,7 @@ async function createHarness() {
       await expect(p.getByRole('button', { name: projectName, exact: true })).toBeVisible({
         timeout: 15000
       })
-      const initMarker = `init-${format}-${randomUUID().slice(0, 8)}`
+      const initMarker = `init-${format}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
       await p.locator(COMPOSER_SELECTOR).first().fill(`[MARK:${initMarker}]`)
       await expect(p.getByTestId('composer-send').first()).toBeEnabled({ timeout: 20000 })
       await p.getByTestId('composer-send').first().click()
@@ -497,13 +480,13 @@ test('main desktop cloud queue drain: 20+ rounds of stop-then-queue and paused q
       // Pattern A: Exact soak Op 3 (stop_stream) -> Op 4 (queue_drain) on same session.
       for (let round = 1; round <= ROUNDS_PER_FORMAT; round += 1) {
         const sid = sids[round % sids.length]!
-        const stopTok = `qd-stop-${format}-r${round}-${randomUUID().slice(0, 6)}`
-        const q1Tok = `qd-q1-${format}-r${round}-${randomUUID().slice(0, 6)}`
-        const q2Tok = `qd-q2-${format}-r${round}-${randomUUID().slice(0, 6)}`
-        const q3Tok = `qd-q3-${format}-r${round}-${randomUUID().slice(0, 6)}`
-        const stopHold = join(h.tmpRoot, `qd-stop-hold-${randomUUID()}`)
-        const q1Hold = join(h.tmpRoot, `qd-q1-hold-${randomUUID()}`)
-        const rel = `qdrel-${randomUUID().slice(0, 6)}`
+        const stopTok = `qd-stop-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
+        const q1Tok = `qd-q1-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
+        const q2Tok = `qd-q2-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
+        const q3Tok = `qd-q3-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
+        const stopHold = join(h.tmpRoot, `qd-stop-hold-${getCaseRng(test.info()).uuid()}`)
+        const q1Hold = join(h.tmpRoot, `qd-q1-hold-${getCaseRng(test.info()).uuid()}`)
+        const rel = `qdrel-${getCaseRng(test.info()).uuid().slice(0, 6)}`
 
         await h.navigateToSession(sid)
 
@@ -573,10 +556,10 @@ test('main desktop cloud queue drain: 20+ rounds of stop-then-queue and paused q
       // Pattern B: Queue 2 while running -> Stop -> verify Paused UI & no auto-drain -> manual resume of 1st.
       for (let round = 1; round <= PAUSED_CHECK_ROUNDS_PER_FORMAT; round += 1) {
         const sid = sids[0]!
-        const p0Tok = `qp-p0-${format}-r${round}-${randomUUID().slice(0, 6)}`
-        const p1Tok = `qp-p1-${format}-r${round}-${randomUUID().slice(0, 6)}`
-        const p2Tok = `qp-p2-${format}-r${round}-${randomUUID().slice(0, 6)}`
-        const hold = join(h.tmpRoot, `qp-hold-${randomUUID()}`)
+        const p0Tok = `qp-p0-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
+        const p1Tok = `qp-p1-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
+        const p2Tok = `qp-p2-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
+        const hold = join(h.tmpRoot, `qp-hold-${getCaseRng(test.info()).uuid()}`)
 
         await h.navigateToSession(sid)
         await composer.fill(`[MARK:${p0Tok}] [SCRIPTED:HOLD:${hold}]`)
@@ -686,12 +669,12 @@ test('main desktop cloud queue drain: 20+ rounds of stop-then-queue and paused q
       for (let round = 1; round <= ROUNDS_PER_FORMAT; round += 1) {
         const sid = sids[round % sids.length]!
         const otherSid = sids[(round + 1) % sids.length]!
-        const stopTok = `sc-stop-${format}-r${round}-${randomUUID().slice(0, 6)}`
-        const q1Tok = `sc-q1-${format}-r${round}-${randomUUID().slice(0, 6)}`
-        const q2Tok = `sc-q2-${format}-r${round}-${randomUUID().slice(0, 6)}`
-        const stopHold = join(h.tmpRoot, `sc-stop-hold-${randomUUID()}`)
-        const q1Hold = join(h.tmpRoot, `sc-q1-hold-${randomUUID()}`)
-        const rel = `screl-${randomUUID().slice(0, 6)}`
+        const stopTok = `sc-stop-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
+        const q1Tok = `sc-q1-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
+        const q2Tok = `sc-q2-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
+        const stopHold = join(h.tmpRoot, `sc-stop-hold-${getCaseRng(test.info()).uuid()}`)
+        const q1Hold = join(h.tmpRoot, `sc-q1-hold-${getCaseRng(test.info()).uuid()}`)
+        const rel = `screl-${getCaseRng(test.info()).uuid().slice(0, 6)}`
 
         await h.navigateToSession(sid)
         await composer.fill(`[MARK:${stopTok}] [SCRIPTED:HOLD:${stopHold}]`)

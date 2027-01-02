@@ -1,9 +1,7 @@
-import { randomUUID } from 'node:crypto'
 import { channel } from 'node:diagnostics_channel'
 import { existsSync } from 'node:fs'
 import { appendFile, cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { createServer } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import {
   test,
@@ -12,6 +10,7 @@ import {
   type ElectronApplication,
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
+import { getCaseRng, resolveLocalCliHostEnv } from './lib/host-endpoint.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -31,7 +30,7 @@ const scriptedAcpBin =
 const COMPOSER_SELECTOR = '#chat-prompt, [data-keyboard-nav="composer"]'
 const VISIBLE_COMPOSER_SELECTOR = '#chat-prompt:visible, [data-keyboard-nav="composer"]:visible'
 const RUST_LOG_FILTER =
-  'warn,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_client::roost_index_client=debug,lody_engine::session_loro::roost=debug'
+  'warn,lody_diagnostics::pipeline=debug,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_client::roost_index_client=debug,lody_engine::session_loro::roost=debug'
 
 test.setTimeout(360000)
 
@@ -43,21 +42,6 @@ interface AcpEvent {
   marker?: string
   outcome?: string
   stop_reason?: string
-}
-
-function getFreePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const server = createServer()
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address()
-      if (!addr || typeof addr === 'string') {
-        server.close(() => reject(new Error('Failed to bind ephemeral port')))
-        return
-      }
-      server.close(() => resolvePort(addr.port))
-    })
-    server.on('error', reject)
-  })
 }
 
 async function readAcpEvents(eventLogPath: string): Promise<AcpEvent[]> {
@@ -208,7 +192,6 @@ async function createBatch7Fixture() {
     pageErrors,
     consoleLines,
     async launch(): Promise<Page> {
-      const localHostPort = await getFreePort()
       const env = box.env({
         HOME: homeDir,
         XDG_STATE_HOME: xdgStateDir,
@@ -217,7 +200,7 @@ async function createBatch7Fixture() {
         LODY_CLI_RUNTIME: 'rust-strict',
         LODY_E2E: '1',
         LODY_E2E_SHOW_WINDOW: '1',
-        LODY_E2E_LOCAL_CLI_HOST_PORT: String(localHostPort),
+        ...resolveLocalCliHostEnv(),
         LODY_E2E_SELFHOST_URL: url,
         LODY_E2EE_DEV_CUSTODY: '1',
         LODY_APP_SERVER_BIN: appServerBin,
@@ -440,7 +423,7 @@ async function exerciseForkAndSideChat(
   if (navigated) {
     forkedSessionId = routePath(page).split('/').at(-1)!
     await expect(page.locator(VISIBLE_COMPOSER_SELECTOR).first()).toBeEditable({ timeout: 20000 })
-    forkMarker = `${mode}-b7-forked-${randomUUID().slice(0, 6)}`
+    forkMarker = `${mode}-b7-forked-${getCaseRng(test.info()).uuid().slice(0, 6)}`
     await sendAndWaitEcho(page, forkMarker)
   }
   const forkEvents = (await readAcpEvents(d.acpEventLogPath)).filter(
@@ -495,7 +478,7 @@ async function exerciseForkAndSideChat(
       await expect.poll(() => sideComposers.count(), { timeout: 20000 }).toBeGreaterThanOrEqual(2)
       const sideComposer = sideComposers.last()
       await expect(sideComposer).toBeEditable({ timeout: 20000 })
-      sideChatMarker = `${mode}-b7-side-${randomUUID().slice(0, 6)}`
+      sideChatMarker = `${mode}-b7-side-${getCaseRng(test.info()).uuid().slice(0, 6)}`
       await sideComposer.fill(`[MARK:${sideChatMarker}]`)
       const sideSendBtn = page.locator('[data-testid="composer-send"]:visible').last()
       await expect(sideSendBtn).toBeEnabled({ timeout: 15000 })
@@ -542,7 +525,7 @@ async function runBatch7Suite(mode: 'roost' | 'loro') {
   let failed = false
   try {
     const { page } = await d.signInAndConfigure(isRoost)
-    const m1 = `${mode}-b7-init-${randomUUID().slice(0, 6)}`
+    const m1 = `${mode}-b7-init-${getCaseRng(test.info()).uuid().slice(0, 6)}`
     await sendAndWaitEcho(page, m1)
     await expect
       .poll(() => routePath(page), { timeout: 30000 })
@@ -616,7 +599,7 @@ async function runBatch7Suite(mode: 'roost' | 'loro') {
 
     if (isRoost) {
       d.server.setBillingEntitlement(d.workspaceId, { checkoutPending: true })
-      const qTok = `${mode}-b7-quota-${randomUUID().slice(0, 6)}`
+      const qTok = `${mode}-b7-quota-${getCaseRng(test.info()).uuid().slice(0, 6)}`
       await composer.fill(`[MARK:${qTok}]`)
       await expect(sendBtn).toBeEnabled({ timeout: 10000 })
       await sendBtn.click()
@@ -656,7 +639,7 @@ async function runBatch7Suite(mode: 'roost' | 'loro') {
     // Canonical Roost additionally performs live role refresh in `cloud_canonical.rs`.
     d.server.clearStreamsReadOnlyRejections()
     d.server.setMemberRole(d.workspaceId, d.userId, 'guest')
-    const roTok = `${mode}-b7-readonly-${randomUUID().slice(0, 6)}`
+    const roTok = `${mode}-b7-readonly-${getCaseRng(test.info()).uuid().slice(0, 6)}`
     await composer.fill(`[MARK:${roTok}]`)
     await expect(sendBtn).toBeEnabled({ timeout: 10000 })
     await sendBtn.click()
@@ -721,7 +704,7 @@ async function runBatch7Suite(mode: 'roost' | 'loro') {
     const tomb = await d.server.tombstoneSessionInMeta(d.workspaceId, forkedSessionId)
     console.log(tag, '4c tombstoned session:', JSON.stringify({ forkedSessionId, tomb }))
     await pRestart.waitForTimeout(1000)
-    const delTok = `${mode}-b7-deleted-${randomUUID().slice(0, 6)}`
+    const delTok = `${mode}-b7-deleted-${getCaseRng(test.info()).uuid().slice(0, 6)}`
     const delComposerVisible = await composer.isVisible().catch(() => false)
     if (delComposerVisible) {
       await composer.fill(`[MARK:${delTok}]`)

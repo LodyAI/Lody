@@ -1803,7 +1803,6 @@ async fn send_bound_roost_turn_inner(
     } else if ctx.target_machine_id.is_empty() {
         None
     } else {
-        let dispatch_started = std::time::Instant::now();
         let rpc_res = best_effort_feature_rpc(
             ctx.runtime,
             ctx.ws,
@@ -1833,7 +1832,6 @@ async fn send_bound_roost_turn_inner(
             target_machine_id = %ctx.target_machine_id,
             accepted,
             error_kind = error_kind.as_deref().unwrap_or(""),
-            elapsed_ms = dispatch_started.elapsed().as_millis() as u64,
             "pipeline stage"
         );
         rpc_res.ok()
@@ -2170,7 +2168,6 @@ pub(crate) async fn dispatch_roost_initial_turn_rpc(
     iso: &str,
     input_config: &Value,
 ) -> (RoostUploadOutcome, bool) {
-    let upload_started = std::time::Instant::now();
     let meta_upload = confirm_room_upload_bounded(
         runtime,
         ns,
@@ -2187,7 +2184,6 @@ pub(crate) async fn dispatch_roost_initial_turn_rpc(
         session_id = %sid.0,
         input_id = %turn_id,
         outcome = ?meta_upload,
-        elapsed_ms = upload_started.elapsed().as_millis() as u64,
         "pipeline stage"
     );
     if meta_upload != RoostUploadOutcome::Confirmed {
@@ -2195,7 +2191,6 @@ pub(crate) async fn dispatch_roost_initial_turn_rpc(
     }
     let mut accepted = false;
     if !machine_id.is_empty() {
-        let dispatch_started = std::time::Instant::now();
         let rpc_res = best_effort_feature_rpc(
             runtime,
             ws,
@@ -2219,7 +2214,6 @@ pub(crate) async fn dispatch_roost_initial_turn_rpc(
             target_machine_id = %machine_id,
             accepted,
             error_kind = error_kind.as_deref().unwrap_or(""),
-            elapsed_ms = dispatch_started.elapsed().as_millis() as u64,
             "pipeline stage"
         );
     }

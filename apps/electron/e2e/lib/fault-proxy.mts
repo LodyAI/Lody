@@ -135,7 +135,10 @@ export async function createFaultProxy(
     faultLog.push({ seq: faultSeq, tsMs, tsIso, ...entry })
   }
 
-  const recordRequest = (entry: Omit<ProxyRequestRecord, 'seq' | 'tsMs' | 'tsIso'>, startedMs: number) => {
+  const recordRequest = (
+    entry: Omit<ProxyRequestRecord, 'seq' | 'tsMs' | 'tsIso'>,
+    startedMs: number
+  ) => {
     reqSeq += 1
     requestLog.push({
       seq: reqSeq,
@@ -182,7 +185,8 @@ export async function createFaultProxy(
     return undefined
   }
 
-  const hasHttpRules = () => rules.some((r) => r.fired < r.count && (!r.match.kind || r.match.kind === 'http'))
+  const hasHttpRules = () =>
+    rules.some((r) => r.fired < r.count && (!r.match.kind || r.match.kind === 'http'))
 
   const server = createHttpServer((req: IncomingMessage, res: ServerResponse) => {
     const startedMs = Date.now()
@@ -191,14 +195,17 @@ export async function createFaultProxy(
 
     if (offline) {
       droppedOrRejected += 1
-      recordRequest({
-        method,
-        path: safePath,
-        status: null,
-        durationMs: Date.now() - startedMs,
-        kind: 'http',
-        faultAction: 'offline_drop'
-      }, startedMs)
+      recordRequest(
+        {
+          method,
+          path: safePath,
+          status: null,
+          durationMs: Date.now() - startedMs,
+          kind: 'http',
+          faultAction: 'offline_drop'
+        },
+        startedMs
+      )
       req.socket.destroy()
       return
     }
@@ -217,27 +224,33 @@ export async function createFaultProxy(
           res.writeHead(status, upstreamRes.headers)
           upstreamRes.pipe(res)
           upstreamRes.once('end', () => {
-            recordRequest({
-              method,
-              path: safePath,
-              status,
-              durationMs: Date.now() - startedMs,
-              kind: 'http'
-            }, startedMs)
+            recordRequest(
+              {
+                method,
+                path: safePath,
+                status,
+                durationMs: Date.now() - startedMs,
+                kind: 'http'
+              },
+              startedMs
+            )
           })
         }
       )
       upstream.on('error', () => {
         if (!res.headersSent) res.writeHead(502).end()
         else res.destroy()
-        recordRequest({
-          method,
-          path: safePath,
-          status: 502,
-          durationMs: Date.now() - startedMs,
-          kind: 'http',
-          faultAction: 'upstream_error'
-        }, startedMs)
+        recordRequest(
+          {
+            method,
+            path: safePath,
+            status: 502,
+            durationMs: Date.now() - startedMs,
+            kind: 'http',
+            faultAction: 'upstream_error'
+          },
+          startedMs
+        )
       })
       if (body && body.length > 0) upstream.end(body)
       else req.pipe(upstream)
@@ -264,14 +277,17 @@ export async function createFaultProxy(
           path: safePath,
           matchCount: blockedVisibilityHits
         })
-        recordRequest({
-          method,
-          path: safePath,
-          status: 503,
-          durationMs: Date.now() - startedMs,
-          kind: 'http',
-          faultAction: 'visibility_block_503'
-        }, startedMs)
+        recordRequest(
+          {
+            method,
+            path: safePath,
+            status: 503,
+            durationMs: Date.now() - startedMs,
+            kind: 'http',
+            faultAction: 'visibility_block_503'
+          },
+          startedMs
+        )
         res
           .writeHead(503, { 'content-type': 'application/json' })
           .end(JSON.stringify({ status: 'error', errorMessage: 'Service Unavailable' }))
@@ -283,26 +299,32 @@ export async function createFaultProxy(
         if (triggered) {
           if (triggered.action === 'drop_socket') {
             droppedOrRejected += 1
-            recordRequest({
-              method,
-              path: safePath,
-              status: null,
-              durationMs: Date.now() - startedMs,
-              kind: 'http',
-              faultAction: `rule:${triggered.id}:drop_socket`
-            }, startedMs)
+            recordRequest(
+              {
+                method,
+                path: safePath,
+                status: null,
+                durationMs: Date.now() - startedMs,
+                kind: 'http',
+                faultAction: `rule:${triggered.id}:drop_socket`
+              },
+              startedMs
+            )
             req.socket.destroy()
             return
           }
           const code = triggered.action === 'http_500' ? 500 : 503
-          recordRequest({
-            method,
-            path: safePath,
-            status: code,
-            durationMs: Date.now() - startedMs,
-            kind: 'http',
-            faultAction: `rule:${triggered.id}:${triggered.action}`
-          }, startedMs)
+          recordRequest(
+            {
+              method,
+              path: safePath,
+              status: code,
+              durationMs: Date.now() - startedMs,
+              kind: 'http',
+              faultAction: `rule:${triggered.id}:${triggered.action}`
+            },
+            startedMs
+          )
           res
             .writeHead(code, { 'content-type': 'application/json' })
             .end(JSON.stringify({ status: 'error', errorMessage: 'Injected fault' }))
@@ -329,14 +351,17 @@ export async function createFaultProxy(
 
     if (offline) {
       droppedOrRejected += 1
-      recordRequest({
-        method,
-        path: safePath,
-        status: null,
-        durationMs: Date.now() - startedMs,
-        kind: 'ws',
-        faultAction: 'offline_drop'
-      }, startedMs)
+      recordRequest(
+        {
+          method,
+          path: safePath,
+          status: null,
+          durationMs: Date.now() - startedMs,
+          kind: 'ws',
+          faultAction: 'offline_drop'
+        },
+        startedMs
+      )
       clientSocket.destroy()
       return
     }
@@ -344,14 +369,17 @@ export async function createFaultProxy(
     const triggered = matchArmedRule({ method, path: safePath, kind: 'ws', bodyText: '' })
     if (triggered && (triggered.action === 'drop_socket' || triggered.action === 'close_ws')) {
       droppedOrRejected += 1
-      recordRequest({
-        method,
-        path: safePath,
-        status: null,
-        durationMs: Date.now() - startedMs,
-        kind: 'ws',
-        faultAction: `rule:${triggered.id}:${triggered.action}`
-      }, startedMs)
+      recordRequest(
+        {
+          method,
+          path: safePath,
+          status: null,
+          durationMs: Date.now() - startedMs,
+          kind: 'ws',
+          faultAction: `rule:${triggered.id}:${triggered.action}`
+        },
+        startedMs
+      )
       clientSocket.destroy()
       return
     }
@@ -365,13 +393,16 @@ export async function createFaultProxy(
       if (head.length > 0) upstream.write(head)
       clientSocket.pipe(upstream)
       upstream.pipe(clientSocket)
-      recordRequest({
-        method,
-        path: safePath,
-        status: 101,
-        durationMs: Date.now() - startedMs,
-        kind: 'ws'
-      }, startedMs)
+      recordRequest(
+        {
+          method,
+          path: safePath,
+          status: 101,
+          durationMs: Date.now() - startedMs,
+          kind: 'ws'
+        },
+        startedMs
+      )
     })
     sockets.add(clientSocket as Socket)
     sockets.add(upstream)
