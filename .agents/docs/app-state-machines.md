@@ -33,7 +33,7 @@ python3 .agents/verification/state-machines/history.py --revision 886ad65f0c8063
 | 投递失败确认 | 主机串行 watcher 写入的每输入 ID 映射 | 新消息或下一次超时不能擦掉旧失败，生产者不清理恢复确认 |
 | 回复写入等待 | 每个输入自己的 TurnHistoryGate | waiting/opening/open 分开；原始期限覆盖回调，结束立即放行 |
 
-Inbox 不在每个客户端各执行一份。其他设备通过正文同步、用户凭据、激活元数据和可选 RPC 影响执行主机；模型把不同文档/通道的到达拆开，而不是任意打乱一个 CRDT import 的因果顺序。[Spec](../../specs/session-orchestration.md#idempotent-message-consumption) 定义意图，[Session 规则](../../apps/cli/src/session/AGENTS.md) 和 [Inbox 规则](../../apps/cli/src/orchestration/AGENTS.md) 定义边界。
+Inbox 由执行主机处理。模型区分历史正文、用户凭据、激活和可选的完整 RPC。只传 ID 的本机通知必须先找回正文和匹配的凭据。普通派发排除导入记录和主机已接管的修订。若另一条输入覆盖了激活，`prepared` 记录可能继续等待。[Spec](../../specs/session-orchestration.md#idempotent-message-consumption) 定义意图，[Session 规则](../../apps/cli/src/session/AGENTS.md) 和 [Inbox 规则](../../apps/cli/src/orchestration/AGENTS.md) 定义边界。
 
 ## 故障如何被限制在自身
 
