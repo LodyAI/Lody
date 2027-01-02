@@ -1,3 +1,5 @@
+import { openSorbetControl } from '@sorbetai/control';
+import '@/agent/sorbet-oauth-flows';
 import {
   applyProviderSetupCancellationToFlock,
   encodeAgentAccountProfileConfig,
@@ -48,7 +50,18 @@ export type ProviderSetupManagerOptions = {
   execution: ProviderSetupExecution;
   sync: ProviderSetupSyncScheduler;
   logger: Logger;
+  hasSorbetAvailableModels?: () => Promise<boolean>;
 };
+
+async function defaultHasSorbetAvailableModels(): Promise<boolean> {
+  const control = await openSorbetControl();
+  try {
+    const models = await control.providers.availableModels();
+    return models.length > 0;
+  } finally {
+    await control.close();
+  }
+}
 
 const RESUMABLE_STATUSES = new Set<ProviderSetupStatus>([
   'queued',
@@ -127,6 +140,7 @@ export class ProviderSetupManager {
   private readonly execution: ProviderSetupExecution;
   private readonly sync: ProviderSetupSyncScheduler;
   private readonly logger: Logger;
+  private readonly hasSorbetAvailableModels: () => Promise<boolean>;
   private drainPromise: Promise<void> | null = null;
   private drainRequested = false;
   private stopped = false;
@@ -139,6 +153,8 @@ export class ProviderSetupManager {
     this.execution = options.execution;
     this.sync = options.sync;
     this.logger = options.logger;
+    this.hasSorbetAvailableModels =
+      options.hasSorbetAvailableModels ?? defaultHasSorbetAvailableModels;
   }
 
   kick(): Promise<void> {
@@ -263,6 +279,25 @@ export class ProviderSetupManager {
         }
         publishUnverified =
           binaryStatus.status === 'not-installed' && !hasManagedAccountProfile(setup.config);
+      }
+
+      if (
+        setup.config.agentType === 'sorbet' &&
+        !setup.config.magpieGatewayUrl &&
+        Object.keys(setup.config.env).length === 0
+      ) {
+        let hasModels: boolean | undefined;
+        try {
+          hasModels = await this.hasSorbetAvailableModels();
+        } catch (error) {
+          this.logger.debug(
+            `[provider-setup] Sorbet preflight model check failed for ${setup.id}, falling back to ACP probe: ${formatErrorMessage(error)}`
+          );
+        }
+        if (hasModels === false) {
+          await this.updateStatus(setup.id, attempt, 'awaiting-auth');
+          return;
+        }
       }
 
       unexpectedFailureCode = 'verification-failed';

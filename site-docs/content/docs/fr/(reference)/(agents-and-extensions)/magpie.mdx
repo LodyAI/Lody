@@ -47,7 +47,7 @@ lody agent-config import-magpie --help
 lody daemon start
 lody workspace list
 
-# 2. Importer les 7 fournisseurs pris en charge depuis le port loopback par défaut (3425)
+# 2. Importer les 8 fournisseurs pris en charge depuis le port loopback par défaut (3425)
 lody agent-config import-magpie --workspace my-team --json
 ```
 
@@ -56,12 +56,13 @@ Remplacez `my-team` par l'ID, le nom ou le slug de votre espace de travail.
 </Tab>
 </Tabs>
 
-## Valeurs `--targets` prises en charge (7 fournisseurs)
+## Valeurs `--targets` prises en charge (8 fournisseurs)
 
-Par défaut, l'import depuis `http://127.0.0.1:3425` crée des configurations pour sept fournisseurs :
+Par défaut, l'import depuis `http://127.0.0.1:3425` crée des configurations pour huit fournisseurs :
 
 | Valeur `--targets` | Nom du fournisseur créé | Remarques |
 | --- | --- | --- |
+| `sorbet` | `Lody Agent` | Runtime intégré Lody Agent (connecte la passerelle personnalisée Magpie locale) |
 | `claude` | `Claude-magpie` | Runtime géré Claude Code |
 | `codex` | `Codex-magpie` | Runtime géré Codex |
 | `kimi` | `Kimi Code-magpie` | Runtime géré Kimi Code |

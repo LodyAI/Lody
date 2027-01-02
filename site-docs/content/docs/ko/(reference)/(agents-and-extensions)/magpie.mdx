@@ -47,7 +47,7 @@ lody agent-config import-magpie --help
 lody daemon start
 lody workspace list
 
-# 2. 기본 루프백 포트(3425)에서 지원하는 7개 프로바이더 모두 가져오기
+# 2. 기본 루프백 포트(3425)에서 지원하는 8개 프로바이더 모두 가져오기
 lody agent-config import-magpie --workspace my-team --json
 ```
 
@@ -56,12 +56,13 @@ lody agent-config import-magpie --workspace my-team --json
 </Tab>
 </Tabs>
 
-## 지원하는 `--targets` (7개 프로바이더)
+## 지원하는 `--targets` (8개 프로바이더)
 
-기본적으로 `http://127.0.0.1:3425`에서 가져오면 일곱 개 프로바이더 설정이 생성됩니다.
+기본적으로 `http://127.0.0.1:3425`에서 가져오면 여덟 개 프로바이더 설정이 생성됩니다.
 
 | `--targets` 값 | 생성되는 프로바이더 이름 | 참고 |
 | --- | --- | --- |
+| `sorbet` | `Lody Agent` | 내장 Lody Agent 런타임 (로컬 Magpie 사용자 지정 게이트웨이 연결) |
 | `claude` | `Claude-magpie` | 관리형 Claude Code 런타임 |
 | `codex` | `Codex-magpie` | 관리형 Codex 런타임 |
 | `kimi` | `Kimi Code-magpie` | 관리형 Kimi Code 런타임 |

@@ -696,4 +696,165 @@ describe('ProviderSetupManager', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('transitions builtin/sorbet directly to awaiting-auth without spawning refreshMachineAcpCapabilities when 0 Sorbet models exist', async () => {
+    const hasSorbetAvailableModels = vi.fn(async () => false);
+    const flock = new FakeMachineFlock();
+    const flush = vi.fn(async () => undefined);
+    const repo = {
+      openFlockDoc: vi.fn(async () => ({ flock })),
+      flush,
+    } as unknown as LoroRepo;
+    const refreshMachineAcpCapabilities = vi.fn(async () => ({
+      type: 'machine/acp-capabilities-refresh_response' as const,
+      machineId,
+      configId: setupId,
+      cliType: 'builtin' as const,
+      agentType: 'sorbet',
+      success: false,
+      authRequired: true,
+      modes: [],
+      models: [],
+    }));
+    const manager = new ProviderSetupManager({
+      repo,
+      workspaceId,
+      machineId,
+      execution: {
+        getMachineAcpBinaryStatus: vi.fn(),
+        refreshMachineAcpCapabilities,
+      },
+      sync: { markMachineFlockDocDirty: vi.fn() },
+      logger: createSilentLogger(),
+      hasSorbetAvailableModels,
+    } as ProviderSetupManagerOptions);
+
+    seedSetup(
+      flock,
+      createSetup('queued', {
+        name: 'Lody Agent',
+        agentType: 'sorbet',
+      })
+    );
+
+    await manager.kick();
+    expect(hasSorbetAvailableModels).toHaveBeenCalledOnce();
+    expect(refreshMachineAcpCapabilities).not.toHaveBeenCalled();
+    expect(readState(flock)).toEqual({
+      setup: expect.objectContaining({
+        id: setupId,
+        status: 'awaiting-auth',
+      }),
+      config: undefined,
+      cancellation: undefined,
+    });
+    manager.stop();
+  });
+
+  it('runs a single refreshMachineAcpCapabilities probe and publishes builtin/sorbet when Sorbet models already exist', async () => {
+    const hasSorbetAvailableModels = vi.fn(async () => true);
+    const flock = new FakeMachineFlock();
+    const flush = vi.fn(async () => undefined);
+    const repo = {
+      openFlockDoc: vi.fn(async () => ({ flock })),
+      flush,
+    } as unknown as LoroRepo;
+    const refreshMachineAcpCapabilities = vi.fn(async () => ({
+      type: 'machine/acp-capabilities-refresh_response' as const,
+      machineId,
+      configId: setupId,
+      cliType: 'builtin' as const,
+      agentType: 'sorbet',
+      success: true,
+      modes: [],
+      models: [{ modelId: 'anthropic/claude-sonnet-4-5', name: 'Claude Sonnet 4.5' }],
+    }));
+    const manager = new ProviderSetupManager({
+      repo,
+      workspaceId,
+      machineId,
+      execution: {
+        getMachineAcpBinaryStatus: vi.fn(),
+        refreshMachineAcpCapabilities,
+      },
+      sync: { markMachineFlockDocDirty: vi.fn() },
+      logger: createSilentLogger(),
+      hasSorbetAvailableModels,
+    } as ProviderSetupManagerOptions);
+
+    seedSetup(
+      flock,
+      createSetup('queued', {
+        name: 'Lody Agent',
+        agentType: 'sorbet',
+      })
+    );
+
+    await manager.kick();
+    expect(hasSorbetAvailableModels).toHaveBeenCalledOnce();
+    expect(refreshMachineAcpCapabilities).toHaveBeenCalledOnce();
+    expect(readState(flock)).toEqual({
+      setup: undefined,
+      config: expect.objectContaining({
+        id: setupId,
+        cliType: 'builtin',
+        agentType: 'sorbet',
+        name: 'Lody Agent',
+      }),
+      cancellation: undefined,
+    });
+    manager.stop();
+  });
+
+  it('skips the 0-model awaiting-auth shortcut when builtin/sorbet carries magpieGatewayUrl or per-config env', async () => {
+    const hasSorbetAvailableModels = vi.fn(async () => false);
+    const flock = new FakeMachineFlock();
+    const repo = {
+      openFlockDoc: vi.fn(async () => ({ flock })),
+      flush: vi.fn(async () => undefined),
+    } as unknown as LoroRepo;
+    const refreshMachineAcpCapabilities = vi.fn(async () => ({
+      type: 'machine/acp-capabilities-refresh_response' as const,
+      machineId,
+      configId: setupId,
+      cliType: 'builtin' as const,
+      agentType: 'sorbet',
+      success: true,
+      modes: [],
+      models: [{ modelId: 'magpie/gpt-5', name: 'GPT-5' }],
+    }));
+    const manager = new ProviderSetupManager({
+      repo,
+      workspaceId,
+      machineId,
+      execution: {
+        getMachineAcpBinaryStatus: vi.fn(),
+        refreshMachineAcpCapabilities,
+      },
+      sync: { markMachineFlockDocDirty: vi.fn() },
+      logger: createSilentLogger(),
+      hasSorbetAvailableModels,
+    });
+
+    seedSetup(
+      flock,
+      createSetup('queued', {
+        name: 'Lody Agent-magpie',
+        agentType: 'sorbet',
+        magpieGatewayUrl: 'http://127.0.0.1:3425',
+      })
+    );
+
+    await manager.kick();
+    expect(hasSorbetAvailableModels).not.toHaveBeenCalled();
+    expect(refreshMachineAcpCapabilities).toHaveBeenCalledOnce();
+    expect(readState(flock).config).toEqual(
+      expect.objectContaining({
+        id: setupId,
+        agentType: 'sorbet',
+        magpieGatewayUrl: 'http://127.0.0.1:3425',
+      })
+    );
+    manager.stop();
+  });
 });

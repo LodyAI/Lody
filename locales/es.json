@@ -11104,5 +11104,6 @@
   "sessions.annotation.tool.cover": "Cubrir (ocultar)",
   "sessions.annotation.tool.eraser": "Borrador",
   "sessions.videoPreview.frameLocation": "Fotograma {{time}}",
-  "sessions.videoPreview.annotateFrame": "Anotar fotograma en pausa"
+  "sessions.videoPreview.annotateFrame": "Anotar fotograma en pausa",
+  "harness.bootstrap.readyFromEnvironment": "Ya hay modelos disponibles en {{name}}. Configura Lody Agent directamente o conecta otro proveedor abajo."
 }

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 pub(crate) fn advertise(caps: &mut Value) {
     caps["sorbetCredentials"] = json!(2);
-    caps["sorbetProviders"] = json!(4);
+    caps["sorbetProviders"] = json!(5);
     caps["sorbetProviderEndpoints"] = json!(1);
     caps["sorbetLocalProviders"] = json!(1);
     caps["sorbetHostSettings"] = json!(4);
@@ -21,7 +21,7 @@ pub(crate) fn withdraw_streams_control(caps: &mut Value) {
 
 pub(crate) fn advertise_encrypted_control(caps: &mut Value) {
     caps["sorbetCredentialsRemote"] = json!(2);
-    caps["sorbetProvidersRemote"] = json!(4);
+    caps["sorbetProvidersRemote"] = json!(5);
     caps["sorbetProviderEndpointsRemote"] = json!(1);
     caps["sorbetLocalProvidersRemote"] = json!(1);
     caps["sorbetHostSettingsRemote"] = json!(4);

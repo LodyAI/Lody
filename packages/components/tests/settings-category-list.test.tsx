@@ -7,8 +7,10 @@ import { Provider, createStore, type Store } from 'jotai';
 import { BetaFeaturesSection } from '../src/components/settings/beta-features-setting';
 import { LodyAgentSpotlightHost } from '../src/components/feature-spotlight/lody-agent-spotlight-host';
 import { ExperimentalFeaturesSection } from '../src/components/settings/experimental-features-setting';
+import { getMachineRoomId, type MachineId } from '@lody/shared';
 import {
   agentConfigMetaCacheAtom,
+  currentWorkspaceIdAtom,
   currentWorkspaceSlugAtom,
   developerModeEnabledAtom,
   e2eeWorkspaceCreationEnabledAtom,
@@ -19,11 +21,16 @@ import {
   lodyAgentFeatureEnabledAtom,
   lodyAgentSpotlightEnabledAtom,
   lodyAgentSpotlightSeenAtom,
+  machineMetaCacheAtom,
   roostHistoryExperimentEnabledAtom,
   roostHistoryFeatureEnabledAtom,
+  runtimeAtom,
   settingsActiveTabAtom,
   settingsDialogOpenAtom,
+  userAtom,
 } from '../src/atoms';
+import { docMetaCacheReadyAtom } from '../src/atoms/doc-meta';
+import { localProbeAttemptedAtom, localProbeResultAtom } from '../src/atoms/local-probe';
 
 import { SettingsCategoryList } from '../src/components/settings/settings-category-list';
 import { MobileSettingsFoldContext } from '../src/components/mobile/mobile-settings-fold-context';
@@ -440,11 +447,26 @@ describe('SettingsCategoryList', () => {
 
   it('auto-opens the Lody Agent spotlight once when toggling the beta switch and opens Settings -> Lody Agent on configure', async () => {
     if (!store) throw new Error('Missing test store');
+    const machineId = 'machine-a' as MachineId;
+    store.set(currentWorkspaceIdAtom, 'ws-acme' as never);
     store.set(currentWorkspaceSlugAtom, 'acme');
     store.set(developerModeEnabledAtom, true);
     store.set(lodyAgentBetaEnabledAtom, false);
     store.set(lodyAgentSpotlightSeenAtom, false);
     store.set(settingsDialogOpenAtom, false);
+    store.set(localProbeAttemptedAtom, true);
+    store.set(localProbeResultAtom, { ok: true, machineId } as never);
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId(machineId)]: {
+        id: machineId,
+        name: 'Local Mac',
+        ownerUserId: 'account',
+        protocolCapabilities: { providerSetup: 1 },
+      } as never,
+    });
+
+    expect(store.get(lodyAgentFeatureEnabledAtom)).toBe(false);
+    expect(store.get(lodyAgentSpotlightEnabledAtom)).toBe(false);
 
     container = document.createElement('div');
     document.body.appendChild(container);
@@ -459,6 +481,7 @@ describe('SettingsCategoryList', () => {
           </Provider>
         </TestCloudPlatformProvider>
       );
+      await vi.dynamicImportSettled();
     });
 
     expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
@@ -474,6 +497,9 @@ describe('SettingsCategoryList', () => {
     await act(async () => {
       await vi.dynamicImportSettled();
     });
+
+    expect(store.get(lodyAgentFeatureEnabledAtom)).toBe(true);
+    expect(store.get(lodyAgentSpotlightEnabledAtom)).toBe(true);
 
     const dialog = document.body.querySelector('[data-lody-dialog-content]');
     expect(dialog).not.toBeNull();
@@ -500,20 +526,35 @@ describe('SettingsCategoryList', () => {
     await act(async () => {
       lodyAgentSwitch?.click();
     });
+    await act(async () => {
+      await vi.dynamicImportSettled();
+    });
 
     expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
   });
 
   it('suppresses the Lody Agent spotlight when a Lody Agent configuration already exists', async () => {
     if (!store) throw new Error('Missing test store');
+    const machineId = 'machine-a' as MachineId;
+    store.set(currentWorkspaceIdAtom, 'ws-acme' as never);
     store.set(currentWorkspaceSlugAtom, 'acme');
     store.set(developerModeEnabledAtom, true);
     store.set(lodyAgentBetaEnabledAtom, true);
     store.set(lodyAgentSpotlightSeenAtom, false);
+    store.set(localProbeAttemptedAtom, true);
+    store.set(localProbeResultAtom, { ok: true, machineId } as never);
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId(machineId)]: {
+        id: machineId,
+        name: 'Local Mac',
+        ownerUserId: 'account',
+        protocolCapabilities: { providerSetup: 1 },
+      } as never,
+    });
     store.set(agentConfigMetaCacheAtom, {
       'agent-config:sorbet-local': {
         id: 'sorbet-local' as never,
-        machineId: 'machine-a' as never,
+        machineId,
         name: 'Lody Agent',
         cliType: 'builtin',
         agentType: 'sorbet',
@@ -541,12 +582,24 @@ describe('SettingsCategoryList', () => {
 
   it('auto-opens the Lody Agent spotlight when the beta flag is already enabled and dismisses permanently on Later', async () => {
     if (!store) throw new Error('Missing test store');
+    const machineId = 'machine-a' as MachineId;
+    store.set(currentWorkspaceIdAtom, 'ws-acme' as never);
     store.set(currentWorkspaceSlugAtom, 'acme');
     store.set(developerModeEnabledAtom, true);
     store.set(lodyAgentBetaEnabledAtom, true);
     store.set(agentConfigMetaCacheAtom, {});
     store.set(lodyAgentSpotlightSeenAtom, false);
     store.set(settingsDialogOpenAtom, false);
+    store.set(localProbeAttemptedAtom, true);
+    store.set(localProbeResultAtom, { ok: true, machineId } as never);
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId(machineId)]: {
+        id: machineId,
+        name: 'Local Mac',
+        ownerUserId: 'account',
+        protocolCapabilities: { providerSetup: 1 },
+      } as never,
+    });
 
     container = document.createElement('div');
     document.body.appendChild(container);
@@ -583,11 +636,23 @@ describe('SettingsCategoryList', () => {
 
   it('does not auto-open the Lody Agent spotlight without explicit Beta opt-in and Developer mode', async () => {
     if (!store) throw new Error('Missing test store');
+    const machineId = 'machine-a' as MachineId;
+    store.set(currentWorkspaceIdAtom, 'ws-acme' as never);
     store.set(currentWorkspaceSlugAtom, 'acme');
     store.set(agentConfigMetaCacheAtom, {});
     store.set(lodyAgentSpotlightSeenAtom, false);
     store.set(developerModeEnabledAtom, true);
     store.set(lodyAgentBetaEnabledAtom, false);
+    store.set(localProbeAttemptedAtom, true);
+    store.set(localProbeResultAtom, { ok: true, machineId } as never);
+    store.set(machineMetaCacheAtom, {
+      [getMachineRoomId(machineId)]: {
+        id: machineId,
+        name: 'Local Mac',
+        ownerUserId: 'account',
+        protocolCapabilities: { providerSetup: 1 },
+      } as never,
+    });
 
     container = document.createElement('div');
     document.body.appendChild(container);
@@ -616,21 +681,57 @@ describe('SettingsCategoryList', () => {
 
     expect(store.get(lodyAgentSpotlightEnabledAtom)).toBe(false);
     expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
+
+    // Both gates together release the spotlight, so the assertions above are not vacuous.
+    await act(async () => {
+      store?.set(developerModeEnabledAtom, true);
+      await vi.dynamicImportSettled();
+    });
+
+    expect(store.get(lodyAgentSpotlightEnabledAtom)).toBe(true);
+    expect(document.body.querySelector('[data-lody-dialog-content]')).not.toBeNull();
   });
 
-  it('introduces Lody Agent to existing users once it opens to everyone', async () => {
+  it('waits for Electron local probe and Machine Flock hydration before deciding whether to open Spotlight', async () => {
     const freshStore = createStore();
+    const machineId = 'machine-cold-boot' as MachineId;
+    const prevElectron = window.__LODY_ELECTRON__;
+    window.__LODY_ELECTRON__ = true;
+
+    let resolveFlockDoc!: (value: unknown) => void;
+    const flockDocGate = new Promise((resolve) => {
+      resolveFlockDoc = resolve;
+    });
+
+    freshStore.set(currentWorkspaceIdAtom, 'ws-cold' as never);
     freshStore.set(currentWorkspaceSlugAtom, 'acme');
+    freshStore.set(developerModeEnabledAtom, true);
+    freshStore.set(lodyAgentBetaEnabledAtom, true);
     freshStore.set(lodyAgentSpotlightSeenAtom, false);
-    freshStore.set(developerModeEnabledAtom, false);
-    freshStore.set(lodyAgentBetaEnabledAtom, false);
+    freshStore.set(docMetaCacheReadyAtom, false);
+    freshStore.set(localProbeAttemptedAtom, false);
+    freshStore.set(localProbeResultAtom, { ok: true, machineId } as never);
+    freshStore.set(machineMetaCacheAtom, {
+      [getMachineRoomId(machineId)]: {
+        id: machineId,
+        name: 'Local Mac',
+        ownerUserId: 'account',
+        protocolCapabilities: { providerSetup: 1 },
+      } as never,
+    });
+    freshStore.set(runtimeAtom, {
+      workspaceId: 'ws-cold',
+      workspaceSlug: 'acme',
+      repo: {
+        openFlockDoc: vi.fn(() => flockDocGate),
+      },
+    } as never);
+
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
 
-    const originalRead = lodyAgentFeatureEnabledAtom.read;
     try {
-      lodyAgentFeatureEnabledAtom.read = () => true;
       await act(async () => {
         root?.render(
           <TestCloudPlatformProvider>
@@ -642,18 +743,190 @@ describe('SettingsCategoryList', () => {
         await vi.dynamicImportSettled();
       });
 
-      const configure = [
-        ...(document.body.querySelector('[data-lody-dialog-content]')?.querySelectorAll('button') ??
-          []),
-      ].find((button) => button.textContent === 'Set up Lody Agent');
-      await act(async () => configure?.click());
+      // Blocked on localProbeAttemptedAtom === false AND pending openFlockDoc.
+      expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
 
-      expect(freshStore.get(settingsActiveTabAtom)).toBe('lody-agent');
-      expect(freshStore.get(settingsDialogOpenAtom)).toBe(true);
-      expect(freshStore.get(lodyAgentSpotlightSeenAtom)).toBe(true);
+      await act(async () => {
+        freshStore.set(docMetaCacheReadyAtom, true);
+        freshStore.set(localProbeAttemptedAtom, true);
+        await vi.dynamicImportSettled();
+      });
+      // Still blocked while openFlockDoc is reading Machine Flock rows.
+      expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
+
+      // Hydrate an existing builtin/sorbet row from Machine Flock: Spotlight must NEVER flash open.
+      await act(async () => {
+        resolveFlockDoc({
+          flock: {
+            scan: () => [
+              {
+                key: ['agentConfig', 'sorbet-hydrated'],
+                value: {
+                  id: 'sorbet-hydrated',
+                  machineId,
+                  name: 'Lody Agent',
+                  cliType: 'builtin',
+                  agentType: 'sorbet',
+                  env: {},
+                },
+              },
+            ],
+            subscribe: () => () => {},
+          },
+          joinRoom: async () => ({ unsubscribe: () => {} }),
+        });
+      });
+      await act(async () => {
+        await vi.dynamicImportSettled();
+      });
+
+      expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
     } finally {
-      lodyAgentFeatureEnabledAtom.read = originalRead;
+      window.__LODY_ELECTRON__ = prevElectron;
     }
+  });
+
+  it('waits for remote Machine Flock sync across workspace machines, ignores non-owned teammate machines, and requires providerSetup protocol support', async () => {
+    const freshStore = createStore();
+    const ownMachineId = 'machine-own' as MachineId;
+    const remoteMachineId = 'machine-remote' as MachineId;
+
+    let remoteConfigs: Array<Record<string, unknown>> = [];
+    let finishRemoteSync!: () => void;
+    const remoteSyncGate = new Promise<void>((resolve) => {
+      finishRemoteSync = resolve;
+    });
+
+    freshStore.set(currentWorkspaceIdAtom, 'ws-remote-sync' as never);
+    freshStore.set(currentWorkspaceSlugAtom, 'acme');
+    freshStore.set(developerModeEnabledAtom, true);
+    freshStore.set(lodyAgentBetaEnabledAtom, true);
+    freshStore.set(lodyAgentSpotlightSeenAtom, false);
+    freshStore.set(docMetaCacheReadyAtom, true);
+    freshStore.set(localProbeAttemptedAtom, true);
+    freshStore.set(localProbeResultAtom, { ok: false } as never);
+    // First: non-owned teammate machine or old daemon without providerSetup must NOT open Spotlight.
+    freshStore.set(machineMetaCacheAtom, {
+      [getMachineRoomId(remoteMachineId)]: {
+        id: remoteMachineId,
+        name: 'Teammate Linux',
+        ownerUserId: 'teammate-user',
+        protocolCapabilities: { providerSetup: 1 },
+      } as never,
+      [getMachineRoomId(ownMachineId)]: {
+        id: ownMachineId,
+        name: 'Old Own Daemon',
+        ownerUserId: 'account',
+        protocolCapabilities: {},
+      } as never,
+    });
+    freshStore.set(runtimeAtom, {
+      workspaceId: 'ws-remote-sync',
+      workspaceSlug: 'acme',
+      repo: {
+        openFlockDoc: vi.fn(async () => ({
+          flock: {
+            scan: () => [],
+            subscribe: () => () => {},
+          },
+          joinRoom: async () => ({ unsubscribe: () => {} }),
+        })),
+      },
+    } as never);
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(
+        <TestCloudPlatformProvider>
+          <Provider store={freshStore}>
+            <LodyAgentSpotlightHost />
+          </Provider>
+        </TestCloudPlatformProvider>
+      );
+      await vi.dynamicImportSettled();
+    });
+    // Neither teammate's machine nor own machine without providerSetup may open Spotlight.
+    expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
+
+    // Now simulate Web / second device: local IndexedDB Flock doc loads empty immediately,
+    // while remote Flock sync (`firstSyncedWithRemote`) is still in flight for an online machine that already has Sorbet!
+    const subscribers = new Set<(batch: { events: unknown[] }) => void>();
+    await act(async () => {
+      freshStore.set(userAtom, { id: 'account' } as never);
+      freshStore.set(machineMetaCacheAtom, {
+        [getMachineRoomId(ownMachineId)]: {
+          id: ownMachineId,
+          name: 'Own Mac',
+          ownerUserId: 'account',
+          protocolCapabilities: { providerSetup: 1 },
+        } as never,
+        [getMachineRoomId(remoteMachineId)]: {
+          id: remoteMachineId,
+          name: 'Workspace Server',
+          ownerUserId: 'teammate-user',
+          protocolCapabilities: { providerSetup: 1 },
+        } as never,
+      });
+      freshStore.set(runtimeAtom, {
+        workspaceId: 'ws-remote-sync',
+        workspaceSlug: 'acme',
+        repo: {
+          openFlockDoc: vi.fn(async (roomId: string) => ({
+            flock: {
+              scan: () =>
+                roomId.includes(remoteMachineId)
+                  ? remoteConfigs.map((value) => ({
+                      key: ['agentConfig', String(value.id)],
+                      value,
+                    }))
+                  : [],
+              subscribe: (cb: (batch: { events: unknown[] }) => void) => {
+                subscribers.add(cb);
+                return () => subscribers.delete(cb);
+              },
+            },
+            joinRoom: async () => ({
+              unsubscribe: () => {},
+              firstSyncedWithRemote: remoteSyncGate,
+            }),
+          })),
+        },
+      } as never);
+      await vi.dynamicImportSettled();
+    });
+
+    // Even though localLoadedMachineIds settled with 0 configs, remote sync is pending -> NO FLASH!
+    expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
+
+    // Remote sync finishes and delivers builtin/sorbet on remoteMachineId -> Spotlight never opens.
+    await act(async () => {
+      remoteConfigs = [
+        {
+          id: 'sorbet-on-workspace-server',
+          machineId: remoteMachineId,
+          name: 'Lody Agent',
+          cliType: 'builtin',
+          agentType: 'sorbet',
+          env: {},
+        },
+      ];
+      for (const notify of subscribers) {
+        notify({
+          events: [
+            {
+              key: ['agentConfig', 'sorbet-on-workspace-server'],
+              value: remoteConfigs[0],
+            },
+          ],
+        });
+      }
+      finishRemoteSync();
+      await vi.dynamicImportSettled();
+    });
+    expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
   });
 
   function getButton(name: string): HTMLButtonElement {

@@ -135,4 +135,20 @@ describe('Magpie import contract', () => {
     value.endpoints = [value.endpoints[1]!];
     expect(parseMagpieImportLink(link(value)).targets).toEqual(['codex']);
   });
+  it('parses sorbet / lody-agent targets for Lody Agent without attaching a launch magpieGatewayUrl overlay', () => {
+    for (const alias of ['sorbet', 'lody-agent']) {
+      const withSorbet = payload();
+      withSorbet.endpoints[2]!.targets = [...withSorbet.endpoints[2]!.targets, alias];
+      const parsed = parseMagpieImportLink(link(withSorbet));
+      expect(parsed.targets).toContain('sorbet');
+    }
+    const settings = magpieProviderSettings('sorbet', gateway);
+    expect(settings).toEqual({
+      name: 'Lody Agent',
+      cliType: 'builtin',
+      agentType: 'sorbet',
+      env: {},
+    });
+    expect('magpieGatewayUrl' in settings).toBe(false);
+  });
 });

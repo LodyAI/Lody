@@ -198,6 +198,30 @@ describe('DesktopRunConfigMenu role face', () => {
     expect(document.querySelector('[role="menu"]')?.textContent).toContain('Ultrafast');
   });
 
+  it('offers a quiet Set up Lody Agent action inside the Composer Agent menu when provided', async () => {
+    const onSetupLodyAgent = vi.fn();
+    const view = await render({ onSetupLodyAgent } as Partial<MenuProps>);
+    const trigger = view.querySelector<HTMLButtonElement>('[data-run-config-trigger]')!;
+    await act(async () => {
+      trigger.click();
+    });
+    const agentSubTrigger = document.querySelector<HTMLElement>(
+      '[data-testid="run-config-agent-trigger"]'
+    );
+    expect(agentSubTrigger).not.toBeNull();
+    await act(async () => {
+      agentSubTrigger?.click();
+    });
+    const setupItem = document.querySelector<HTMLElement>(
+      '[data-testid="run-config-setup-lody-agent"]'
+    );
+    expect(setupItem?.textContent).toContain('Set up Lody Agent');
+    await act(async () => {
+      setupItem?.click();
+    });
+    expect(onSetupLodyAgent).toHaveBeenCalledOnce();
+  });
+
   it('keeps Role identity and pinned values on the locked face', async () => {
     const props = {
       agentRoles: { items: [roleItem], selectedRoleId: role.id, onSelect: () => undefined },

@@ -601,6 +601,131 @@ describe('Lody.registerAgent', () => {
 
     expect(createAgentConfig).not.toHaveBeenCalled();
   });
+
+  it('auto-claims Lody Agent (sorbet) unless opted out or a pending setup already exists', async () => {
+    const createAgentConfig = vi.fn(async () => 'sorbet-config-id');
+    const optOuts = new Set<'sorbet'>();
+    let pendingSetup = false;
+    const documentManager = {
+      getMachineAgentStore: () => undefined,
+      hasCompletedInitialMetaSync: vi.fn(() => true),
+      waitForInitialMetaSync: vi.fn(async () => true),
+      syncMachineFlockDoc: vi.fn(async () => true),
+      getBuiltinAgentOptOuts: vi.fn(async () => new Set(optOuts)),
+      hasAgentConfig: vi.fn(async () => false),
+      hasPendingProviderSetup: vi.fn(async () => pendingSetup),
+      createAgentConfig,
+      getAcpCapabilities: vi.fn(async () => null),
+      updateAcpCapabilities: vi.fn(async () => {}),
+    } as unknown as LoroDocumentManager;
+
+    const { Lody } = await import('../src/lib/lody');
+    const lody = new Lody(
+      {
+        logger: createSilentLogger(),
+        workspaceId: 'workspace-1',
+        token: 'token',
+        userId: 'user-1',
+        machineId: 'machine-1',
+        machineName: 'machine-name',
+      },
+      documentManager
+    );
+
+    await lody.registerAgent(['sorbet']);
+    await flushMicrotasks();
+
+    expect(createAgentConfig).toHaveBeenCalledWith('builtin', 'sorbet', 'machine-1', 'Lody Agent');
+
+    createAgentConfig.mockClear();
+    pendingSetup = true;
+    await lody.registerAgent(['sorbet']);
+    await flushMicrotasks();
+    expect(createAgentConfig).not.toHaveBeenCalled();
+
+    pendingSetup = false;
+    optOuts.add('sorbet');
+    await lody.registerAgent(['sorbet']);
+    await flushMicrotasks();
+    expect(createAgentConfig).not.toHaveBeenCalled();
+  });
+
+  it('defers claimable Sorbet store registration until attachRemoteBridge and preserves existing local agents during unmigrated MachineAgentStore migration', async () => {
+    const sorbetDir = mkdtempSync(join(tmpdir(), 'lody-sorbet-claim-e2ee-'));
+    writeFileSync(
+      join(sorbetDir, 'credentials.json'),
+      JSON.stringify({ openai: { type: 'api_key', key: 'sk-synthetic-claim' } })
+    );
+    vi.stubEnv('SORBET_DATA_DIR', sorbetDir);
+
+    let storeMigrated = false;
+    const migrateMachineAgents = vi.fn(async (_cliTypes: string[]) => {
+      storeMigrated = true;
+      return [];
+    });
+    const createdTypes: string[] = [];
+    const createAgentConfig = vi.fn(async (_cliType: string, agentType: string) => {
+      createdTypes.push(agentType);
+      return `${agentType}-config-id`;
+    });
+    const documentManager = {
+      ensureMachineFlockDocJoined: vi.fn(),
+      getMachineAgentStore: () => ({ migrated: storeMigrated, damaged: false }),
+      removeImportedAgentRecords: vi.fn(async () => {}),
+      migrateMachineAgents,
+      hasCompletedInitialMetaSync: vi.fn(() => true),
+      waitForInitialMetaSync: vi.fn(async () => true),
+      syncMachineFlockDoc: vi.fn(async () => true),
+      getBuiltinAgentOptOuts: vi.fn(async () => new Set()),
+      hasAgentConfig: vi.fn(async (_cliType: string, agentType: string) =>
+        createdTypes.includes(agentType)
+      ),
+      hasPendingProviderSetup: vi.fn(async () => false),
+      createAgentConfig,
+      getAcpCapabilities: vi.fn(async () => null),
+      updateAcpCapabilities: vi.fn(async () => {}),
+      writeSorbetStoreMirror: vi.fn(async () => true),
+    } as unknown as LoroDocumentManager;
+
+    const { Lody } = await import('../src/lib/lody');
+    const lody = new Lody(
+      {
+        logger: createSilentLogger(),
+        builtinAgentConfigCliTypes: ['claude', 'codex'],
+        workspaceId: 'workspace-e2ee',
+        token: 'token',
+        userId: 'user-1',
+        machineId: 'machine-1',
+        machineName: 'machine-name',
+      },
+      documentManager
+    );
+
+    try {
+      await lody.start();
+      // Give SorbetStoreMirror time to read credentials.json and invoke onClaimableStore.
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      await flushMicrotasks();
+
+      // Must NOT run registration or migrateMachineAgents(['sorbet']) before attachRemoteBridge!
+      expect(migrateMachineAgents).not.toHaveBeenCalled();
+      expect(createAgentConfig).not.toHaveBeenCalled();
+
+      await lody.attachRemoteBridge();
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      await flushMicrotasks();
+
+      expect(migrateMachineAgents).toHaveBeenCalledTimes(1);
+      expect(migrateMachineAgents.mock.calls[0]?.[0]).toEqual(
+        expect.arrayContaining(['claude', 'codex', 'sorbet'])
+      );
+      expect(createdTypes).toEqual(expect.arrayContaining(['claude', 'codex', 'sorbet']));
+    } finally {
+      await lody.cleanup();
+      vi.unstubAllEnvs();
+      rmSync(sorbetDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('Lody workspace cloud-port composition', () => {

@@ -47,7 +47,7 @@ lody agent-config import-magpie --help
 lody daemon start
 lody workspace list
 
-# 2. Импортируйте все 7 поддерживаемых провайдеров со стандартного loopback-порта (3425)
+# 2. Импортируйте все 8 поддерживаемых провайдеров со стандартного loopback-порта (3425)
 lody agent-config import-magpie --workspace my-team --json
 ```
 
@@ -56,12 +56,13 @@ lody agent-config import-magpie --workspace my-team --json
 </Tab>
 </Tabs>
 
-## Поддерживаемые значения `--targets` (7 провайдеров)
+## Поддерживаемые значения `--targets` (8 провайдеров)
 
-По умолчанию импорт с `http://127.0.0.1:3425` создаёт конфигурации для семи провайдеров:
+По умолчанию импорт с `http://127.0.0.1:3425` создаёт конфигурации для восьми провайдеров:
 
 | Значение `--targets` | Создаваемое имя провайдера | Примечания |
 | --- | --- | --- |
+| `sorbet` | `Lody Agent` | Встроенная среда Lody Agent (подключает локальный пользовательский шлюз Magpie) |
 | `claude` | `Claude-magpie` | Управляемая среда Claude Code |
 | `codex` | `Codex-magpie` | Управляемая среда Codex |
 | `kimi` | `Kimi Code-magpie` | Управляемая среда Kimi Code |

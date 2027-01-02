@@ -37,10 +37,6 @@ import type { SessionFileTransferPhase } from '@/lib/session-file-upload';
 // never silently turn a retry into a team conversation.
 export const privateDraftAtomFamily = atomFamily((_key: string) => atom<string | null>(null));
 export const firstChatIntentAtom = atom<(AgentSelection & { workspaceId: string }) | null>(null);
-// 'setup' targets only the one draft setup opened; workspace defaults stay untouched.
-export const draftAgentChoiceAtomFamily = atomFamily((_draftKey: string) =>
-  atom<{ kind: 'setup'; target: AgentSelection } | { kind: 'manual' } | null>(null)
-);
 
 export type PendingAttachmentSource = 'paste' | 'drop' | 'picker' | 'restored';
 

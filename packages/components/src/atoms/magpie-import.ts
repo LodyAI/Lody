@@ -32,6 +32,7 @@ export const receiveMagpieImportAtom = atom(null, (_get, set, url: string) => {
       kimi: crypto.randomUUID() as AgentConfigId,
       grok: crypto.randomUUID() as AgentConfigId,
       bub: crypto.randomUUID() as AgentConfigId,
+      sorbet: crypto.randomUUID() as AgentConfigId,
     },
   });
   return true;
@@ -67,6 +68,11 @@ export const importMagpieProvidersAtom = atom(
       throw new Error('Invalid Magpie selection');
     if (targets.includes('pi') && !machineSupportsProtocolCapability(machine, 'builtinPi'))
       throw new Error('This machine does not support Pi');
+    if (
+      targets.includes('sorbet') &&
+      !machineSupportsProtocolCapability(machine, 'sorbetProviders', 5)
+    )
+      throw new Error('Update the local agent to import Magpie into Lody Agent');
     set(magpieImportRunningAtom, true);
     try {
       await importMagpieToMachine({
@@ -82,6 +88,20 @@ export const importMagpieProvidersAtom = atom(
           return await runtime.requestMachineAgentConfig(machineId, operation);
         },
         newId: (target) => request.configIds[target],
+        sorbetAuthModeSupported: machineSupportsProtocolCapability(machine, 'sorbetProviders', 5),
+        ...(typeof runtime.requestLocalSorbetProviders === 'function'
+          ? {
+              sorbetProviders: async (sorbetRequest) => {
+                if (
+                  get(localMachineIdAtom) !== machineId ||
+                  get(activeWorkspaceRuntimeAtom) !== runtime ||
+                  get(pendingMagpieImportAtom)?.id !== request.id
+                )
+                  throw new Error('Import context changed');
+                return await runtime.requestLocalSorbetProviders(machineId, sorbetRequest);
+              },
+            }
+          : {}),
       });
       if (get(pendingMagpieImportAtom)?.id === request.id) set(pendingMagpieImportAtom, null);
     } finally {

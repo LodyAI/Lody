@@ -812,6 +812,8 @@ export type DesktopRunConfigMenuProps = {
     /** The machine those Roles are bound to, for resolving their stored ids. */
     machine?: MachineViewMeta | null;
   };
+  /** Quiet action opening Lody Agent setup when the target machine does not have it yet. */
+  onSetupLodyAgent?: () => void;
   /**
    * `top` opens the menu upward and keeps it there, for a control placed
    * above content it must not cover (a create dialog's footer actions).
@@ -842,6 +844,7 @@ export function DesktopRunConfigMenu({
   recentRunConfigs,
   onRecentRunConfigSelect,
   agentRoles,
+  onSetupLodyAgent,
   menuSide,
 }: DesktopRunConfigMenuProps) {
   const { t } = useTranslation();
@@ -1360,6 +1363,26 @@ export function DesktopRunConfigMenu({
                             : t('chat.runConfig.refreshAgent', 'Refresh {{name}}', {
                                 name: selectedAgentConfig.name,
                               })}
+                        </span>
+                      </Menu.Item>
+                    </>
+                  ) : null}
+                  {onSetupLodyAgent ? (
+                    <>
+                      {!agentRefresh.available || !selectedAgentConfig ? <Menu.Separator /> : null}
+                      <Menu.Item
+                        data-testid="run-config-setup-lody-agent"
+                        icon={
+                          <AgentIcon
+                            cliType="builtin"
+                            agentType="sorbet"
+                            className={stylex.props(surface.glyph16).className}
+                          />
+                        }
+                        onClick={() => onSetupLodyAgent()}
+                      >
+                        <span {...stylex.props(surface.truncate)}>
+                          {t('chat.cliHint.setupLodyAgent', 'Set up Lody Agent')}
                         </span>
                       </Menu.Item>
                     </>

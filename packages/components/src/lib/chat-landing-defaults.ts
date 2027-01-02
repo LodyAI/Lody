@@ -28,6 +28,9 @@ export const chatLandingDefaultsSchema = z.object({
   lastUsedProject: lastUsedProjectSchema.optional().catch(undefined),
   agentId: z.string().nullable().optional(),
   machineId: z.string().nullable().optional(),
+  /** Remembered ordinary Agent when an Agent Role overrides `agentId`/`machineId`. */
+  ordinaryAgentId: z.string().nullable().optional(),
+  ordinaryMachineId: z.string().nullable().optional(),
   repoFullName: z.string().nullable().optional(),
   branch: z.string().nullable().optional(),
   localMachineId: z.string().nullable().optional(),

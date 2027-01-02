@@ -6,9 +6,9 @@ Translation: current
 [中文](magpie-provider-import.zh.md)
 
 Opening a Magpie import link in the desktop opens one global confirmation dialog,
-independent of the current page. Users select Claude, Codex, Pi, DSH, Kimi Code, Grok and/or Bub with
+independent of the current page. Users select Claude, Codex, Pi, DSH, Kimi Code, Grok, Bub and/or Lody Agent (`sorbet`) with
 checkboxes; available targets start selected. Confirmation creates new builtin
-Providers named `Claude-magpie`, `Codex-magpie`, `Pi-magpie`, `DSH-magpie`, `Kimi Code-magpie`, `Grok-magpie`, and `Bub-magpie` only
+Providers named `Claude-magpie`, `Codex-magpie`, `Pi-magpie`, `DSH-magpie`, `Kimi Code-magpie`, `Grok-magpie`, and `Bub-magpie` (and creates or reuses `Lody Agent` with a loopback `Magpie` custom gateway in Sorbet) only
 on the current desktop's local execution machine. A selected remote machine never
 participates. Existing providers, roles, account bindings and native settings stay intact.
 
@@ -23,9 +23,24 @@ participates. Existing providers, roles, account bindings and native settings st
   "name": "Magpie",
   "auth": { "method": "apiKey", "apiKey": "magpie-lody" },
   "endpoints": [
-    { "protocol": "anthropic-messages", "baseUrl": "http://127.0.0.1:3425", "targets": ["claude-code"], "modelsUrl": "http://127.0.0.1:3425/v1/models" },
-    { "protocol": "openai-responses", "baseUrl": "http://127.0.0.1:3425/v1", "targets": ["codex"], "modelsUrl": "http://127.0.0.1:3425/v1/models" },
-    { "protocol": "openai-chat", "baseUrl": "http://127.0.0.1:3425/v1", "targets": ["pi", "dsh", "kimi-code", "grok", "bub"], "modelsUrl": "http://127.0.0.1:3425/v1/models" }
+    {
+      "protocol": "anthropic-messages",
+      "baseUrl": "http://127.0.0.1:3425",
+      "targets": ["claude-code"],
+      "modelsUrl": "http://127.0.0.1:3425/v1/models"
+    },
+    {
+      "protocol": "openai-responses",
+      "baseUrl": "http://127.0.0.1:3425/v1",
+      "targets": ["codex"],
+      "modelsUrl": "http://127.0.0.1:3425/v1/models"
+    },
+    {
+      "protocol": "openai-chat",
+      "baseUrl": "http://127.0.0.1:3425/v1",
+      "targets": ["pi", "dsh", "kimi-code", "grok", "bub", "sorbet"],
+      "modelsUrl": "http://127.0.0.1:3425/v1/models"
+    }
   ]
 }
 ```
@@ -91,6 +106,7 @@ are not hot-reloaded when Magpie's model catalog changes.
   catalog model without automatic fallbacks. Its ACP plugin owns the model menu;
   the full catalog is not repurposed as a fallback list.
 - DSH receives `DEEPSEEK_BASE_URL` and `DEEPSEEK_API_KEY`; its adapter discovers models.
+- Lody Agent (`sorbet`) reuses or creates the machine's `builtin/sorbet` config without a launch env overlay and registers or refreshes a loopback `Magpie` custom gateway (`<gateway>/v1`, `magpie-lody`) in Sorbet's custom provider registry.
 
 All vendor credentials stay with Magpie. Newly started runtimes default to the first
 catalog model; explicit session selections use the normal ACP startup contract.

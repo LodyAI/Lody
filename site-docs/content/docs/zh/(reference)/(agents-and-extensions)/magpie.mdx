@@ -47,7 +47,7 @@ lody agent-config import-magpie --help
 lody daemon start
 lody workspace list
 
-# 2. 从默认回环端口（3425）一次性导入全部 7 个 Provider
+# 2. 从默认回环端口（3425）一次性导入全部 8 个 Provider
 lody agent-config import-magpie --workspace my-team --json
 ```
 
@@ -56,12 +56,13 @@ lody agent-config import-magpie --workspace my-team --json
 </Tab>
 </Tabs>
 
-## 支持的 7 个 `--targets` 目标
+## 支持的 8 个 `--targets` 目标
 
-默认连接 `http://127.0.0.1:3425` 并导入以下 7 个 Provider：
+默认连接 `http://127.0.0.1:3425` 并导入以下 8 个 Provider：
 
 | `--targets` 取值 | 生成的 Provider 名称 | 说明 |
 | --- | --- | --- |
+| `sorbet` | `Lody Agent` | 内置 Lody Agent 运行时（挂载本机 Magpie 自定义网关） |
 | `claude` | `Claude-magpie` | Lody 托管 Claude Code 运行时 |
 | `codex` | `Codex-magpie` | Lody 托管 Codex 运行时 |
 | `kimi` | `Kimi Code-magpie` | Lody 托管 Kimi Code 运行时 |

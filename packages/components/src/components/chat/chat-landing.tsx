@@ -122,6 +122,8 @@ import {
   bugReportDialogOpenAtom,
   chatLandingSessionStateAtomFamily,
   cmdPatchAgentConfigAtom,
+  getAllAgentConfigAtom,
+  getAllProviderSetupsAtom,
   getRunnableAgentConfigsAtom,
   inboxFeatureEnabledAtom,
   lodyAgentFeatureEnabledAtom,
@@ -201,6 +203,7 @@ import {
   readChatLandingDefaults,
   recordChatLandingProjectUse,
   resolvePreferredChatLandingAgentSelection,
+  writeChatLandingDefaults,
 } from '@/lib/chat-landing-defaults';
 import { readAgentStartDefaults, learnAgentStartDefaults } from '@/lib/local-storage-cache';
 import { useAgentPermissionDefault } from '@/hooks/use-agent-permission-default';
@@ -533,6 +536,7 @@ import {
 import { getComposerInlineAttachmentsPolicy } from '../../plugins/composer-contributions';
 import {
   machineSupportsInlineAttachments,
+  machineSupportsProviderSetupProtocol,
   stripInlineAttachmentSpansFromInputBlocks,
 } from '@lody/shared';
 import type { Mention as MentionRange } from '@/ui/mention/index';
@@ -542,7 +546,6 @@ import {
 } from '@/components/mentions/mention-persistence';
 import {
   firstChatIntentAtom,
-  draftAgentChoiceAtomFamily,
   privateDraftAtomFamily,
   buildChatLandingDraftKey,
   buildChatLandingSurfaceDraftKey,
@@ -1681,21 +1684,19 @@ function WorkspaceChatLanding({
   const [ordinaryAgent, setOrdinaryAgent] = useState<AgentSelection | null>(null);
   const [reservingPrivate, setReservingPrivate] = useState(false);
   const [privateDraft, setPrivateDraft] = useAtom(privateDraftAtomFamily(chatLandingDraftKey));
-  const [draftChoice, setDraftChoice] = useAtom(draftAgentChoiceAtomFamily(chatLandingDraftKey));
-  const draftAgent = draftChoice?.kind === 'setup' ? draftChoice.target : null;
-  const selectedAgent = draftAgent ?? ordinaryAgent;
+  const selectedAgent = ordinaryAgent;
   const selectedConfig = useMemo<AgentConfigMeta | undefined>(
     () =>
       selectedAgent ? executorConfigs.find((cfg) => cfg.id === selectedAgent.agentId) : undefined,
     [executorConfigs, selectedAgent]
   );
-  const setSelectedAgent = useCallback(
-    (value: AgentSelection | null) => {
-      setDraftChoice({ kind: 'manual' });
-      setOrdinaryAgent(value);
-    },
-    [setDraftChoice]
-  );
+  const clearAutomaticAgentFallbackRef = useRef<
+    (explicitOrdinary?: AgentSelection | null) => void
+  >(() => {});
+  const setSelectedAgent = useCallback((value: AgentSelection | null) => {
+    clearAutomaticAgentFallbackRef.current(value);
+    setOrdinaryAgent(value);
+  }, []);
   const preparingPrompt = useRef<AbortController | null>(null);
   const sendDetached = useRef(false);
   useLayoutEffect(
@@ -3112,7 +3113,55 @@ function WorkspaceChatLanding({
     hasSelectableMachine: reachableMachines.size > 0,
   });
 
-  const { defaultsReady, repoDefaultsReady } = useChatLandingDefaults({
+  const prevActiveRoleRef = useRef<typeof activeAgentRole>(null);
+  useLayoutEffect(() => {
+    const prevRole = prevActiveRoleRef.current;
+    prevActiveRoleRef.current = activeAgentRole;
+    if (!prevRole || activeAgentRole || !workspaceId) return;
+    if (storedAgentRoleDraft?.kind !== 'cleared') return;
+    if (
+      ordinaryAgent?.agentId !== prevRole.agentConfigId ||
+      ordinaryAgent?.machineId !== prevRole.machineId
+    ) {
+      return;
+    }
+    const stored = readChatLandingDefaults(workspaceId);
+    if (
+      !stored?.ordinaryAgentId ||
+      (stored.ordinaryAgentId === prevRole.agentConfigId &&
+        (stored.ordinaryMachineId ?? stored.machineId) === prevRole.machineId)
+    ) {
+      return;
+    }
+    const requiredMachineId =
+      pinnedProjectMachineId ??
+      (contextType === 'local' ? (selectedLocalProject?.machineId ?? null) : null);
+    const restored = resolvePreferredChatLandingAgentSelection({
+      preferredAgentId: stored.ordinaryAgentId,
+      preferredMachineId: stored.ordinaryMachineId ?? stored.machineId ?? null,
+      requiredMachineId,
+      executorConfigs,
+      machines,
+    });
+    if (!restored) return;
+    clearAutomaticAgentFallbackRef.current(restored);
+    if (!requiredMachineId) {
+      setSelectedMachineId(restored.machineId);
+    }
+    setOrdinaryAgent(restored);
+  }, [
+    activeAgentRole,
+    contextType,
+    executorConfigs,
+    machines,
+    ordinaryAgent,
+    pinnedProjectMachineId,
+    selectedLocalProject?.machineId,
+    storedAgentRoleDraft?.kind,
+    workspaceId,
+  ]);
+
+  const { defaultsReady, repoDefaultsReady, clearAutomaticFallback } = useChatLandingDefaults({
     workspaceId,
     shouldRestoreContextType,
     contextType,
@@ -3125,10 +3174,9 @@ function WorkspaceChatLanding({
     visibleMachinesLoading,
     docMetaCacheReady,
     repositories,
-    suspendPersistence: !!draftAgent,
     selectedAgent: ordinaryAgent,
     setSelectedAgent: setOrdinaryAgent,
-    selectedMachineId: draftAgent ? (ordinaryAgent?.machineId ?? null) : selectedMachineId,
+    selectedMachineId,
     pinnedMachineId: pinnedProjectMachineId,
     selectedRepo,
     setSelectedRepo,
@@ -3140,6 +3188,7 @@ function WorkspaceChatLanding({
     setSelectedLocalBranch: handleSelectedLocalBranchChange,
     selectedAgentRoleId: agentRoleRestored ? (activeAgentRole?.id ?? null) : undefined,
   });
+  clearAutomaticAgentFallbackRef.current = clearAutomaticFallback;
 
   useEffect(() => {
     if (!repoDefaultsReady) return;
@@ -3151,8 +3200,6 @@ function WorkspaceChatLanding({
   useEffect(() => {
     if (!defaultsReady) return;
     if (contextType !== 'local' || selectedLocalProject) return;
-    // Setup drafts need a project on their own machine to send; the off-machine fallback would abandon it.
-    if (draftAgent && selectedMachineId !== draftAgent.machineId) return;
     if (selectedMachineId) {
       const machineProject = getFirstVisibleLocalProjectForMachine(selectedMachineId);
       if (machineProject) {
@@ -3181,7 +3228,6 @@ function WorkspaceChatLanding({
     contextType,
     defaultsReady,
     getFirstVisibleLocalProjectForMachine,
-    draftAgent,
     isOwnVisibleMachine,
     selectedMachineId,
     visibleLocalProjectMap,
@@ -3228,17 +3274,9 @@ function WorkspaceChatLanding({
       (nextSelection.agentId !== selectedAgent?.agentId ||
         nextSelection.machineId !== selectedAgent?.machineId)
     ) {
-      setDraftChoice(null);
       setOrdinaryAgent(nextSelection);
     }
-  }, [
-    setDraftChoice,
-    executorConfigs,
-    machines,
-    pinnedProjectMachineId,
-    selectedAgent,
-    workspaceId,
-  ]);
+  }, [executorConfigs, machines, pinnedProjectMachineId, selectedAgent, workspaceId]);
 
   useEffect(() => {
     const previousContextType = previousContextTypeRef.current;
@@ -4436,7 +4474,6 @@ function WorkspaceChatLanding({
         clearPendingFiles();
         resetDraftSessionId();
         setPrivateDraft(null);
-        setDraftChoice(null);
         updateLandingRunConfigDraft({
           type: 'clear-draft',
           draftKey: chatLandingDraftKey,
@@ -5202,7 +5239,8 @@ function WorkspaceChatLanding({
       if (!item || item.availability.kind !== 'available') return;
       const { role } = item;
       setPendingRecentRunConfig(null);
-      setSelectedAgent({ agentId: role.agentConfigId, machineId: role.machineId });
+      // Selecting a Role binds its execution site without altering the user's remembered ordinaryAgentId.
+      setOrdinaryAgent({ agentId: role.agentConfigId, machineId: role.machineId });
       updateLandingRunConfigDraft({
         type: 'select-role',
         draftKey: chatLandingDraftKey,
@@ -5210,7 +5248,7 @@ function WorkspaceChatLanding({
         targetKey: `${role.machineId}:${role.agentConfigId}`,
       });
     },
-    [chatLandingDraftKey, composerAgentRoleItems, setSelectedAgent, updateLandingRunConfigDraft]
+    [chatLandingDraftKey, composerAgentRoleItems, updateLandingRunConfigDraft]
   );
 
   const [intent, setIntent] = useAtom(firstChatIntentAtom);
@@ -5225,29 +5263,10 @@ function WorkspaceChatLanding({
       return;
     setIntent(null);
     if (isMobile) setMobileNewChatOpen(true);
-    const edits = sessionConfigSelection.edits;
-    const preserve =
-      prompt.length ||
-      pastedTextDrafts.length ||
-      fileItems.length ||
-      imageItems.length ||
-      draftChoice ||
-      draftSessionId ||
-      agentRolePreference ||
-      readChatLandingDefaults(workspaceId)?.agentRoleId ||
-      selectedProjectGroupId ||
-      (contextType === 'local' &&
-        selectedLocalProject &&
-        selectedLocalProject.machineId !== intent.machineId) ||
-      edits.model ||
-      edits.mode ||
-      Object.keys(edits.configOptions).length ||
-      Object.keys(edits.modelConfigOptions ?? {}).length;
-    if (
-      preserve ||
-      !machines.has(intent.machineId) ||
-      !executorConfigs.some((c) => c.id === intent.agentId && c.machineId === intent.machineId)
-    ) {
+    const targetValid =
+      machines.has(intent.machineId) &&
+      executorConfigs.some((c) => c.id === intent.agentId && c.machineId === intent.machineId);
+    if (!targetValid) {
       setComposerStatus({
         tone: 'info',
         message: t(
@@ -5257,10 +5276,58 @@ function WorkspaceChatLanding({
       });
       return;
     }
-    if (contextType === 'local' && !selectedLocalProject) setSelectedMachineId(intent.machineId);
-    setDraftChoice({
-      kind: 'setup',
-      target: { machineId: intent.machineId, agentId: intent.agentId },
+    const existingDefaults = readChatLandingDefaults(workspaceId);
+    const hasActiveRole = Boolean(
+      activeAgentRole ||
+      agentRolePreference ||
+      (existingDefaults?.agentRoleId && storedAgentRoleDraft?.kind !== 'cleared')
+    );
+    const hasConflictingScope = Boolean(
+      draftSessionId ||
+      (pinnedProjectMachineId && pinnedProjectMachineId !== intent.machineId) ||
+      (selectedProjectGroupId &&
+        projectGroupPinnedMachineId &&
+        projectGroupPinnedMachineId !== intent.machineId) ||
+      (contextType === 'local' &&
+        selectedLocalProject &&
+        selectedLocalProject.machineId !== intent.machineId)
+    );
+    if (hasActiveRole || hasConflictingScope) {
+      writeChatLandingDefaults(workspaceId, {
+        ...existingDefaults,
+        ordinaryAgentId: intent.agentId,
+        ordinaryMachineId: intent.machineId,
+      });
+      setComposerStatus({
+        tone: 'info',
+        message: t(
+          'lodyAgentSetting.keptDraft',
+          'Chat opened with its existing selection. Check the agent before sending.'
+        ),
+      });
+      return;
+    }
+    const nextSelection = {
+      machineId: intent.machineId,
+      agentId: intent.agentId,
+    };
+    clearAutomaticFallback(nextSelection);
+    setPendingRecentRunConfig(null);
+    updateLandingRunConfigDraft({
+      type: 'clear-draft',
+      draftKey: chatLandingDraftKey,
+      preserveRole: true,
+    });
+    setSelectedMachineId(intent.machineId);
+    setOrdinaryAgent(nextSelection);
+    writeChatLandingDefaults(workspaceId, {
+      ...existingDefaults,
+      contextType,
+      agentId: intent.agentId,
+      machineId: intent.machineId,
+      ordinaryAgentId: intent.agentId,
+      ordinaryMachineId: intent.machineId,
+      agentRoleId: null,
     });
   }, [
     intent,
@@ -5270,21 +5337,21 @@ function WorkspaceChatLanding({
     defaultsReady,
     setIntent,
     isMobile,
-    sessionConfigSelection.edits,
-    prompt,
-    pastedTextDrafts,
-    fileItems,
-    imageItems,
-    draftChoice,
-    draftSessionId,
+    activeAgentRole,
     agentRolePreference,
+    storedAgentRoleDraft,
+    draftSessionId,
+    pinnedProjectMachineId,
     selectedProjectGroupId,
+    projectGroupPinnedMachineId,
     contextType,
     selectedLocalProject,
     machines,
     executorConfigs,
     t,
-    setDraftChoice,
+    chatLandingDraftKey,
+    clearAutomaticFallback,
+    updateLandingRunConfigDraft,
   ]);
   /* Creating a Role from the composer opens on the configuration already in
      front of the user — "save what I am about to run" is the whole reason the
@@ -5385,7 +5452,22 @@ function WorkspaceChatLanding({
     }
     const item = composerAgentRoleItems.find((entry) => entry.role.id === storedRoleId);
     if (!item) {
-      if (agentRolesSynced) setAgentRoleRestored(true);
+      if (agentRolesSynced) {
+        const stored = readChatLandingDefaults(workspaceId);
+        if (stored?.ordinaryAgentId && stored.ordinaryAgentId !== stored.agentId) {
+          const fallback = resolvePreferredChatLandingAgentSelection({
+            preferredAgentId: stored.ordinaryAgentId,
+            preferredMachineId: stored.ordinaryMachineId ?? stored.machineId ?? null,
+            requiredMachineId: pinnedProjectMachineId,
+            executorConfigs,
+            machines,
+          });
+          if (fallback) {
+            setOrdinaryAgent(fallback);
+          }
+        }
+        setAgentRoleRestored(true);
+      }
       return;
     }
     setAgentRoleRestored(true);
@@ -5609,6 +5691,43 @@ function WorkspaceChatLanding({
     </ErrorBoundary>
   );
 
+  const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
+  const allAgentConfigsForSetup = useAtomValue(getAllAgentConfigAtom);
+  const allProviderSetups = useAtomValue(getAllProviderSetupsAtom);
+  const composerSetupTargetMachineId = useMemo(() => {
+    const candidate =
+      scopedMachineId ??
+      defaultMcpMachineId ??
+      [...reachableMachines.keys()].find(isOwnVisibleMachine) ??
+      null;
+    return candidate && isOwnVisibleMachine(candidate) ? candidate : null;
+  }, [defaultMcpMachineId, isOwnVisibleMachine, reachableMachines, scopedMachineId]);
+  const canOfferComposerLodyAgentSetup = useMemo(() => {
+    if (!lodyAgentEnabled || !composerSetupTargetMachineId) return false;
+    const targetMachine = machines.get(composerSetupTargetMachineId);
+    if (!machineSupportsProviderSetupProtocol(targetMachine)) return false;
+    const hasPublishedSorbet = allAgentConfigsForSetup.some(
+      (cfg) =>
+        cfg.machineId === composerSetupTargetMachineId &&
+        cfg.cliType === 'builtin' &&
+        cfg.agentType === 'sorbet'
+    );
+    if (hasPublishedSorbet) return false;
+    const hasPendingSorbet = allProviderSetups.some(
+      (setup) =>
+        setup.machineId === composerSetupTargetMachineId &&
+        setup.config.cliType === 'builtin' &&
+        setup.config.agentType === 'sorbet'
+    );
+    return !hasPendingSorbet;
+  }, [
+    allAgentConfigsForSetup,
+    allProviderSetups,
+    composerSetupTargetMachineId,
+    lodyAgentEnabled,
+    machines,
+  ]);
+
   const footerRunConfigControls = (
     <>
       <DesktopRunConfigMenu
@@ -5627,6 +5746,11 @@ function WorkspaceChatLanding({
         }}
         onAgentConfigChange={setSelectedAgent}
         offerAgentRefresh
+        onSetupLodyAgent={
+          canOfferComposerLodyAgentSetup && composerSetupTargetMachineId
+            ? () => openSettings('lody-agent', { machineId: composerSetupTargetMachineId })
+            : undefined
+        }
         modelOptions={modelOptions}
         selectedModelId={selectedModelId}
         onModelChange={setSelectedModelName}
@@ -6370,7 +6494,6 @@ function WorkspaceChatLanding({
     const ownMachineId = [...reachableMachines.keys()].find(isOwnVisibleMachine);
     openSettings('lody-agent', { machineId: defaultMcpMachineId ?? ownMachineId });
   };
-  const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
 
   const linkedSelectedRepo = useMemo(
     () => resolveLinkedWorkspaceGitHubRepo(selectedRepo, freshRepositories),

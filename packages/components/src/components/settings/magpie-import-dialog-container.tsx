@@ -46,7 +46,9 @@ export function MagpieImportDialogContainer() {
           unavailable ??
           (id === 'pi' && !machineSupportsProtocolCapability(machine, 'builtinPi')
             ? t('magpieImport.piUnavailable', 'Pi is not supported on this machine.')
-            : undefined),
+            : id === 'sorbet' && !machineSupportsProtocolCapability(machine, 'sorbetProviders', 5)
+              ? t('magpieImport.updateRequired', 'Update the local agent to import Magpie.')
+              : undefined),
       })),
     [request, unavailable, machine, t]
   );

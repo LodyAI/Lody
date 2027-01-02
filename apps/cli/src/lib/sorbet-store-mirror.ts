@@ -74,12 +74,22 @@ export async function readSorbetStore(
   }
 }
 
+export function hasClaimableSorbetStore(mirror: SorbetStoreMirror): boolean {
+  return mirror.credentials.length > 0 || mirror.providers.length > 0;
+}
+
 export type SorbetStoreMirrorOptions = {
   document: Pick<LoroDocumentManager, 'writeSorbetStoreMirror'>;
   machineId: MachineId;
   /** Defaults to this daemon's own Sorbet data directory. */
   dataDirectory?: string;
   logger?: { warn: (message: string) => void; debug: (message: string) => void };
+  /**
+   * Invoked when the machine's Sorbet store already contains persisted credentials
+   * or custom providers so the daemon can auto-claim `builtin/sorbet` (respecting
+   * Machine Flock sync readiness and `builtinAgentOptOut`).
+   */
+  onClaimableStore?: (mirror: SorbetStoreMirror) => void | Promise<void>;
 };
 
 /**
@@ -100,7 +110,15 @@ export function createSorbetStoreMirror(options: SorbetStoreMirrorOptions) {
       options.logger?.warn(`Sorbet store mirror failed to read: ${String(error)}`);
       return false;
     }
-    return await options.document.writeSorbetStoreMirror(options.machineId, mirror);
+    const changed = await options.document.writeSorbetStoreMirror(options.machineId, mirror);
+    if (hasClaimableSorbetStore(mirror)) {
+      try {
+        await options.onClaimableStore?.(mirror);
+      } catch (error) {
+        options.logger?.warn(`Sorbet store auto-claim failed: ${String(error)}`);
+      }
+    }
+    return changed;
   };
 }
 

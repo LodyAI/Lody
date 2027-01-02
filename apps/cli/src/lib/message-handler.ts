@@ -872,7 +872,7 @@ export interface MessageHandlerConfig {
       signal?: AbortSignal
     ) => Promise<void>;
     listModels: (
-      configId: AgentConfigId,
+      configId: AgentConfigId | undefined,
       providerId?: string,
       signal?: AbortSignal
     ) => Promise<
@@ -10805,6 +10805,22 @@ export class MessageHandler {
             throw formatSorbetControlFailure('Sorbet credentials operation failed', cause);
           }
         }
+        if (request.method === 'sorbet/models-list') {
+          try {
+            const { SorbetProvidersResultSchema } = await import('@lody/shared/local-machine-rpc');
+            const modelsConfigId = request.params.configId as AgentConfigId | undefined;
+            return SorbetProvidersResultSchema.parse({
+              type: 'sorbet/models-list',
+              models: await this.sorbetCredentials.listModels(
+                modelsConfigId,
+                request.params.providerId,
+                signal
+              ),
+            });
+          } catch (cause) {
+            throw formatSorbetControlFailure('Sorbet provider operation failed', cause);
+          }
+        }
         const configId = request.params.configId as AgentConfigId;
         const config = await this.workspaceDocument.getAgentConfigForMachineLaunch(
           configId,
@@ -10830,6 +10846,16 @@ export class MessageHandler {
               providers: await this.sorbetCredentials.listProviders(configId, signal),
             });
           }
+          const resumeAwaitingSorbetSetupIfReady = async () => {
+            const models = await this.sorbetCredentials
+              ?.listModels(configId, undefined, signal)
+              .catch(() => []);
+            if (models && models.length > 0) {
+              await this.providerSetupManager
+                .resumeAfterAuthentication(configId as AgentConfigId)
+                .catch(() => undefined);
+            }
+          };
           if (request.method === 'sorbet/providers-create') {
             const created = await this.sorbetCredentials.createProvider(
               configId,
@@ -10837,6 +10863,7 @@ export class MessageHandler {
               signal
             );
             this.mirrorSorbetStoreAfterWrite();
+            await resumeAwaitingSorbetSetupIfReady();
             return SorbetProvidersResultSchema.parse({
               type: 'sorbet/providers-create',
               provider: created,
@@ -10850,6 +10877,7 @@ export class MessageHandler {
               signal
             );
             this.mirrorSorbetStoreAfterWrite();
+            await resumeAwaitingSorbetSetupIfReady();
             return SorbetProvidersResultSchema.parse({
               type: 'sorbet/providers-update',
               provider: updated,
@@ -10871,16 +10899,10 @@ export class MessageHandler {
               signal
             );
             this.mirrorSorbetStoreAfterWrite();
+            await resumeAwaitingSorbetSetupIfReady();
             return { type: 'sorbet/providers-refresh' };
           }
-          return SorbetProvidersResultSchema.parse({
-            type: 'sorbet/models-list',
-            models: await this.sorbetCredentials.listModels(
-              configId,
-              request.params.providerId,
-              signal
-            ),
-          });
+          throw new Error('Unsupported Sorbet provider operation');
         } catch (cause) {
           throw formatSorbetControlFailure('Sorbet provider operation failed', cause);
         }

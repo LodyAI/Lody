@@ -11104,5 +11104,6 @@
   "sessions.annotation.tool.cover": "Masquer (caviarder)",
   "sessions.annotation.tool.eraser": "Gomme",
   "sessions.videoPreview.frameLocation": "Image {{time}}",
-  "sessions.videoPreview.annotateFrame": "Annoter l’image en pause"
+  "sessions.videoPreview.annotateFrame": "Annoter l’image en pause",
+  "harness.bootstrap.readyFromEnvironment": "Des modèles sont déjà disponibles sur {{name}}. Configurez Lody Agent directement ou connectez un autre fournisseur ci-dessous."
 }

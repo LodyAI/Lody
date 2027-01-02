@@ -2,7 +2,7 @@ import { useMemo } from 'react';
 import { useAtomValue } from 'jotai';
 import { type MachineId } from '@lody/shared';
 import { realOnlineMachineIdsAtom } from '@/atoms/presence';
-import { useMachineFlockRowsByMachineIds } from '@/hooks/use-machine-flock-rows';
+import { useMachineFlockRowsByMachineIdsState } from '@/hooks/use-machine-flock-rows';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 
 type UseMachineFlockAgentConfigsOptions = {
@@ -32,7 +32,7 @@ export function useMachineFlockAgentConfigs(
 export function useMachineFlockAgentConfigsForMachineIds(
   requestedMachineIds: readonly (MachineId | string | null | undefined)[],
   options: UseMachineFlockAgentConfigsOptions = {}
-): void {
+) {
   const onlineMachineIds = useAtomValue(realOnlineMachineIdsAtom);
   const machineIdsKey = useMemo(
     () => normalizeMachineIds(requestedMachineIds).join('\0'),
@@ -46,7 +46,7 @@ export function useMachineFlockAgentConfigsForMachineIds(
     () => machineIds.filter((machineId) => onlineMachineIds.has(machineId)),
     [machineIds, onlineMachineIds]
   );
-  useMachineFlockRowsByMachineIds(machineIds, {
+  return useMachineFlockRowsByMachineIdsState(machineIds, {
     // A setup is the unpublished half of a provider row, so every surface that
     // reads configs also needs it for progress, retry, and login recovery.
     families: ['agentConfig', 'providerSetup'],

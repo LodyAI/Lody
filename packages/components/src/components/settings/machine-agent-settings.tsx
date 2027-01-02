@@ -19,6 +19,7 @@ import { cloudOperations } from '@/lib/cloud-api-operations';
 import {
   MACHINE_PROTOCOL_CAPABILITIES,
   machineSupportsProtocolCapability,
+  machineSupportsProviderSetupProtocol,
   type AcpSessionMonitorSnapshot,
   type AgentConfigId,
   type AgentConfigMeta,
@@ -96,6 +97,7 @@ import { formatSessionTabSearch } from '@/lib/session-tab-url';
 import { useMachineMonitor } from '@/hooks/use-machine-monitor';
 import { useMachineLifecycleCapability } from '@/hooks/use-machine-lifecycle-capability';
 import { useOpenSettings } from '@/hooks/use-open-settings';
+import { AgentIcon } from '@/components/icons/agent-icon';
 import { CloudMachineCreateButton } from './cloud-machine-create-dialog';
 import {
   useMachinePairingEntry,
@@ -2698,12 +2700,45 @@ function MachineAgentSettingsView({
       />
     ) : null;
 
+  const selectedHasSorbet =
+    configsForMachine.some(
+      (config) => config.cliType === 'builtin' && config.agentType === 'sorbet'
+    ) ||
+    setupsForMachine.some(
+      (setup) => setup.config.cliType === 'builtin' && setup.config.agentType === 'sorbet'
+    );
+  const canOfferLodyAgentSetup = Boolean(
+    lodyAgentEnabled &&
+    resolvedSelectedMachine &&
+    machineSupportsProviderSetupProtocol(resolvedSelectedMachine) &&
+    selectedCanManageResources &&
+    !selectedHasSorbet &&
+    !providerUnavailableReason &&
+    !selectedIsCloudProvisioning
+  );
+
   return (
     <div {...stylex.props(inSettingsPane && surface.container, styles.page)}>
       {header}
 
       {inSettingsPane ? (
         <SettingsPageActions>
+          {resolvedSelectedMachine && canOfferLodyAgentSetup ? (
+            <Button
+              variant="ghost"
+              size="small"
+              onClick={() => openSettings('lody-agent', { machineId: resolvedSelectedMachine.id })}
+              data-testid="agent-provider-setup-lody-agent"
+              data-machine-id={resolvedSelectedMachine.id}
+            >
+              <AgentIcon
+                cliType="builtin"
+                agentType="sorbet"
+                className={stylex.props(styles.icon14).className}
+              />
+              {t('chat.cliHint.setupLodyAgent', 'Set up Lody Agent')}
+            </Button>
+          ) : null}
           {resolvedSelectedMachine ? (
             <Button
               variant="secondary"
@@ -2741,6 +2776,11 @@ function MachineAgentSettingsView({
           onAddProvider={
             inSettingsPane
               ? (initialForm) => openCreateDialog(resolvedSelectedMachine, initialForm)
+              : undefined
+          }
+          onSetupLodyAgent={
+            canOfferLodyAgentSetup
+              ? () => openSettings('lody-agent', { machineId: resolvedSelectedMachine.id })
               : undefined
           }
           flush

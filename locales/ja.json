@@ -11102,5 +11102,6 @@
   "sessions.annotation.tool.cover": "隠す（墨消し）",
   "sessions.annotation.tool.eraser": "消しゴム",
   "sessions.videoPreview.frameLocation": "フレーム {{time}}",
-  "sessions.videoPreview.annotateFrame": "一時停止中のフレームに注釈を付ける"
+  "sessions.videoPreview.annotateFrame": "一時停止中のフレームに注釈を付ける",
+  "harness.bootstrap.readyFromEnvironment": "{{name}} ではすでに利用可能なモデルがあります。このまま Lody Agent を設定するか、下から別のプロバイダーを接続してください。"
 }

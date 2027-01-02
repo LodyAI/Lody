@@ -5,7 +5,12 @@ import {
   type PluginScanResult,
   type SorbetHostSettings,
 } from '@sorbetai/control';
-import type { AgentConfigId, MachineId } from '@lody/shared';
+import {
+  MAGPIE_TOKEN,
+  isMagpieSorbetProviderBaseUrl,
+  type AgentConfigId,
+  type MachineId,
+} from '@lody/shared';
 import {
   SorbetPluginScanResultSchema,
   SorbetPluginsConfigSchema,
@@ -21,6 +26,32 @@ import {
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 
 export type { SorbetHostSettings, SorbetHostSettingsUpdate };
+
+/**
+ * Stores the public `magpie-lody` attribution token on a loopback Magpie custom
+ * provider and performs a best-effort model discovery refresh.
+ */
+export async function bindMagpieSorbetProviderToken(
+  providerId: string,
+  signal?: AbortSignal
+): Promise<void> {
+  const control = await openSorbetControl({ signal });
+  try {
+    await control.authentication.login({
+      providerId,
+      type: 'api_key',
+      interaction: {
+        ...(signal ? { signal } : {}),
+        prompt: async () => MAGPIE_TOKEN,
+        notify: () => {},
+      },
+      signal,
+    });
+    await control.providers.refresh({ providers: [providerId], signal }).catch(() => undefined);
+  } finally {
+    await control.close();
+  }
+}
 
 /**
  * The wire patch's `null` means delete: control's merge has no removal
@@ -272,7 +303,11 @@ export function createSorbetCredentialsHandler(
     ) {
       await validate(configId);
       const { createLocalSorbetProvider } = await import('@/agent/sorbet-provider-connection');
-      return createLocalSorbetProvider(provider, signal);
+      const created = await createLocalSorbetProvider(provider, signal);
+      if (provider.presetId === 'magpie' && isMagpieSorbetProviderBaseUrl(provider.baseUrl)) {
+        await bindMagpieSorbetProviderToken(created.id, signal);
+      }
+      return created;
     },
     /**
      * Sorbet's update replaces the whole definition, so the edit is applied over
@@ -332,8 +367,12 @@ export function createSorbetCredentialsHandler(
         await control.close();
       }
     },
-    async listModels(configId: AgentConfigId, providerId?: string, signal?: AbortSignal) {
-      await validate(configId);
+    async listModels(
+      configId: AgentConfigId | undefined,
+      providerId?: string,
+      signal?: AbortSignal
+    ) {
+      if (configId) await validate(configId);
       const control = await openSorbetControl({ signal });
       try {
         return (await control.providers.availableModels({ providerId, signal })).map((model) => ({

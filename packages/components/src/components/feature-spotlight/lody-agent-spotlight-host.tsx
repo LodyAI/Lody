@@ -1,6 +1,8 @@
-import { lazy, Suspense, useContext, useEffect, useState } from 'react';
+import { lazy, Suspense, useContext, useEffect, useMemo, useState } from 'react';
 import { useAtom, useAtomValue } from 'jotai';
+import { machineSupportsProviderSetupProtocol } from '@lody/shared';
 import {
+  activeWorkspaceRuntimeAtom,
   currentWorkspaceSlugAtom,
   getAllAgentConfigAtom,
   getAllProviderSetupsAtom,
@@ -8,7 +10,10 @@ import {
   lodyAgentSpotlightEnabledAtom,
   lodyAgentSpotlightSeenAtom,
 } from '@/atoms';
-import { localMachineIdAtom } from '@/atoms/local-probe';
+import { docMetaCacheReadyAtom } from '@/atoms/doc-meta';
+import { localMachineIdAtom, localProbeAttemptedAtom } from '@/atoms/local-probe';
+import { useOptionalAuthenticatedConvex } from '@/hooks/use-authenticated-convex';
+import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-flock-agent-configs';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { WorkspaceWindowOwnerContext } from '@/lib/desktop-window';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
@@ -24,27 +29,52 @@ export function LodyAgentSpotlightHost() {
   const enabled = useAtomValue(lodyAgentSpotlightEnabledAtom);
   const [seen, setSeen] = useAtom(lodyAgentSpotlightSeenAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
-  const configs = useAtomValue(getAllAgentConfigAtom);
-  const setups = useAtomValue(getAllProviderSetupsAtom);
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const docMetaCacheReady = useAtomValue(docMetaCacheReadyAtom);
   const machines = useAtomValue(getMachineMetaMapAtom);
   const localMachineId = useAtomValue(localMachineIdAtom);
+  const localProbeAttempted = useAtomValue(localProbeAttemptedAtom);
   const currentAccountId = useWorkspaceLocalAccountId();
+  const convexAuth = useOptionalAuthenticatedConvex();
   const { openSettings } = useOpenSettings();
+
+  const allMachineIds = useMemo(() => [...machines.keys()], [machines]);
+  const manageableMachineIds = useMemo(
+    () =>
+      [...machines.values()]
+        .filter(
+          (machine) =>
+            machineSupportsProviderSetupProtocol(machine) &&
+            (machine.id === localMachineId ||
+              (Boolean(currentAccountId) &&
+                (!machine.ownerUserId || machine.ownerUserId === currentAccountId)))
+        )
+        .map((machine) => machine.id),
+    [currentAccountId, localMachineId, machines]
+  );
+
+  const flockState = useMachineFlockAgentConfigsForMachineIds(allMachineIds);
+  const configs = useAtomValue(getAllAgentConfigAtom);
+  const setups = useAtomValue(getAllProviderSetupsAtom);
 
   const alreadyConfigured =
     configs.some((config) => config.cliType === 'builtin' && config.agentType === 'sorbet') ||
     setups.some(
       (setup) => setup.config.cliType === 'builtin' && setup.config.agentType === 'sorbet'
     );
-  const hasManageableMachine =
-    machines.size === 0 ||
-    !currentAccountId ||
-    [...machines.values()].some(
-      (machine) =>
-        machine.id === localMachineId ||
-        !machine.ownerUserId ||
-        machine.ownerUserId === currentAccountId
+  const hasManageableMachine = manageableMachineIds.length > 0;
+  const isElectron = typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true;
+  const localProbeReady = !isElectron || localProbeAttempted;
+  const authReady = convexAuth?.isLoading !== true;
+  const metaReady = authReady && (!runtime || docMetaCacheReady);
+  const flockHydrated =
+    !runtime?.repo?.openFlockDoc ||
+    allMachineIds.every(
+      (machineId) =>
+        flockState.remoteSyncedMachineIds.has(machineId) ||
+        flockState.localFailedMachineIds.has(machineId)
     );
+  const hydrated = metaReady && localProbeReady && flockHydrated;
   const isE2e = typeof window !== 'undefined' && window.__LODY_E2E__ === true;
   const open =
     !isE2e &&
@@ -52,8 +82,9 @@ export function LodyAgentSpotlightHost() {
     enabled &&
     !seen &&
     Boolean(workspaceSlug) &&
-    !alreadyConfigured &&
-    hasManageableMachine;
+    hydrated &&
+    hasManageableMachine &&
+    !alreadyConfigured;
   const [mounted, setMounted] = useState(open);
 
   useEffect(() => {

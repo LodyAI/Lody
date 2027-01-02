@@ -474,13 +474,17 @@ fn ensure_default_builtin_agents(
     dp: &Arc<dyn DataPlaneSyncPort>,
     workspace_id: &WorkspaceId,
 ) {
-    let cli_types = match runtime.default_builtin_cli_types.read().clone() {
+    let mut cli_types = match runtime.default_builtin_cli_types.read().clone() {
         Some(configured) => configured,
         None => detect_available_default_builtin_cli_types(
             lody_env::home_dir().as_deref(),
             &lody_env::process_env_map(),
         ),
     };
+    if runtime.store_mirror_sink().has_claimable_store() && !cli_types.iter().any(|t| t == "sorbet")
+    {
+        cli_types.push("sorbet".to_string());
+    }
     if cli_types.is_empty() {
         return;
     }

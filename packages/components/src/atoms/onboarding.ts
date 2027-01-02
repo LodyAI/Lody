@@ -34,6 +34,11 @@ export type DesktopOnboardingProviderSelection =
       kind: 'providerSetup';
       providerSetupId: ProviderSetupTask['id'];
       agentName: string;
+    }
+  | {
+      kind: 'lodyAgentSetup';
+      machineId?: MachineId;
+      agentName: string;
     };
 
 export interface DesktopOnboardingDraft {

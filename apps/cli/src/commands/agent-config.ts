@@ -10,6 +10,7 @@ import {
   MachineAcpCapabilitiesRefreshResponseSchema,
   importMagpieToMachine,
   isMachineDocRoomId,
+  machineSupportsProtocolCapability,
   negotiatedAcpCapabilitiesRefreshForce,
   toAgentConfigDraft,
   type AgentConfigCliType,
@@ -23,10 +24,12 @@ import {
   type MagpieImportedProvider,
   type WorkspaceId,
 } from '@lody/shared';
+import { SorbetProvidersResultSchema } from '@lody/shared/local-machine-rpc';
 import {
   dispatchLocalControl,
   getAuthContextOrThrow,
   listAliveDocMetas,
+  localMachineRpc,
   normalizeCliValue,
   printJson,
   resolveStructuredOutputMode,
@@ -958,7 +961,7 @@ const agentConfigImportMagpieCommand = new Command('import-magpie')
   .option('--link <url>', 'Import a Magpie lody://provider/import link instead of a gateway')
   .option(
     '--targets <types>',
-    'Comma-separated claude,codex,pi,dsh,kimi,grok,bub (default: all offered)'
+    'Comma-separated sorbet,claude,codex,pi,dsh,kimi,grok,bub (default: all offered)'
   )
   .option('--json', 'Print JSON output')
   .option('--debug', 'Enable debug output')
@@ -997,6 +1000,27 @@ const agentConfigImportMagpieCommand = new Command('import-magpie')
                 request,
                 control,
                 newId: () => uuidV4() as AgentConfigId,
+                sorbetAuthModeSupported: machineSupportsProtocolCapability(
+                  machine,
+                  'sorbetProviders',
+                  5
+                ),
+                ...(machineSupportsProtocolCapability(machine, 'sorbetProviders', 5)
+                  ? {
+                      sorbetProviders: async (sorbetRequest) =>
+                        SorbetProvidersResultSchema.parse(
+                          await localMachineRpc(
+                            {
+                              ...sorbetRequest,
+                              workspaceId: workspace.id,
+                              machineId: machine.id,
+                              timeoutMs: 30_000,
+                            },
+                            { timeoutMs: 30_000 }
+                          )
+                        ),
+                    }
+                  : {}),
               }),
               // Kept for scripts: the machine itself has stored the result by now.
               synced: true,

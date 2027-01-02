@@ -121,6 +121,7 @@ fn managed_builtin_agent_type(c: &Value) -> Option<&str> {
 fn auto_registered_builtin_display_name(agent_type: &str) -> Option<&'static str> {
     managed_builtin_display_name(agent_type).or(match agent_type {
         "deepseek" => Some("DeepSeek Harness"),
+        "sorbet" => Some("Lody Agent"),
         _ => None,
     })
 }
@@ -1242,9 +1243,12 @@ impl LoroEngineHub {
                             continue;
                         }
                         if next.rows.iter().any(|r| {
-                            r["key"][0] == "agentConfig"
+                            (r["key"][0] == "agentConfig"
                                 && r["value"]["cliType"] == "builtin"
-                                && r["value"]["agentType"] == cli_type
+                                && r["value"]["agentType"] == cli_type)
+                                || (r["key"][0] == "providerSetup"
+                                    && r["value"]["config"]["cliType"] == "builtin"
+                                    && r["value"]["config"]["agentType"] == cli_type)
                         }) {
                             continue;
                         }

@@ -608,10 +608,12 @@ export function ProvidersScreenView({
           </div>
         ) : null}
 
-        {lodyAgentEnabled && configs.length + setups.length === 0 ? (
+        {lodyAgentEnabled &&
+        !configs.some((c) => c.cliType === 'builtin' && c.agentType === 'sorbet') &&
+        !setups.some((s) => s.config.cliType === 'builtin' && s.config.agentType === 'sorbet') ? (
           <Button
             type="button"
-            variant="primary"
+            variant={configs.length + setups.length === 0 ? 'primary' : 'secondary'}
             size="large"
             disabled={noLocalMachine}
             onClick={() =>

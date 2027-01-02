@@ -79,7 +79,7 @@ export const DEFAULT_BUILTIN_AGENT_TYPES = [
 ] as const;
 export type DefaultBuiltinAgentType = (typeof DEFAULT_BUILTIN_AGENT_TYPES)[number];
 /** Builtin agent types that may be auto-registered at startup and opted out on deletion. */
-export type AutoRegisteredBuiltinAgentType = ManagedBuiltinAgentType | 'deepseek';
+export type AutoRegisteredBuiltinAgentType = ManagedBuiltinAgentType | 'deepseek' | 'sorbet';
 export type AgentConfigCliType = 'builtin' | 'registry' | 'custom';
 export type AgentType = string;
 
@@ -1070,7 +1070,7 @@ export const isManagedBuiltinAgentType = (
 export const isAutoRegisteredBuiltinAgentType = (
   agentType: string
 ): agentType is AutoRegisteredBuiltinAgentType =>
-  isManagedBuiltinAgentType(agentType) || agentType === 'deepseek';
+  isManagedBuiltinAgentType(agentType) || agentType === 'deepseek' || agentType === 'sorbet';
 
 /**
  * Builtins that may be created through the durable provider-setup queue.

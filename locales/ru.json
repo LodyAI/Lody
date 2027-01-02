@@ -11272,5 +11272,6 @@
   "sessions.annotation.tool.cover": "Скрыть (замазать)",
   "sessions.annotation.tool.eraser": "Ластик",
   "sessions.videoPreview.frameLocation": "Кадр {{time}}",
-  "sessions.videoPreview.annotateFrame": "Аннотировать текущий кадр"
+  "sessions.videoPreview.annotateFrame": "Аннотировать текущий кадр",
+  "harness.bootstrap.readyFromEnvironment": "На {{name}} уже есть доступные модели. Настройте Lody Agent напрямую или подключите другого провайдера ниже."
 }

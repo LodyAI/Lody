@@ -1,7 +1,16 @@
 /** Public local-gateway token: a usage label, never a vendor credential. */
 export const MAGPIE_CODEX_SKILLS = ['magpie-skills', 'magpie-setup'] as const;
 export const MAGPIE_TOKEN = 'magpie-lody';
-export const MAGPIE_TARGETS = ['claude', 'codex', 'pi', 'dsh', 'kimi', 'grok', 'bub'] as const;
+export const MAGPIE_TARGETS = [
+  'claude',
+  'codex',
+  'pi',
+  'dsh',
+  'kimi',
+  'grok',
+  'bub',
+  'sorbet',
+] as const;
 export type MagpieTarget = (typeof MAGPIE_TARGETS)[number];
 export type MagpieImport = { gatewayUrl: string; targets: MagpieTarget[] };
 
@@ -43,6 +52,15 @@ export function isMagpieGatewayUrl(value: unknown): value is string {
   } catch {
     return false;
   }
+}
+
+export function isMagpieSorbetProviderBaseUrl(value: unknown): boolean {
+  return (
+    typeof value === 'string' &&
+    value.endsWith('/v1') &&
+    !value.endsWith('//v1') &&
+    isMagpieGatewayUrl(value.slice(0, -3))
+  );
 }
 
 export function isMagpieImportLink(value: string): boolean {
@@ -138,7 +156,15 @@ export function parseMagpieImportLink(value: string): MagpieImport {
       ? { 'claude-code': 'claude' }
       : endpoint.protocol === 'openai-responses'
         ? { codex: 'codex' }
-        : { pi: 'pi', dsh: 'dsh', 'kimi-code': 'kimi', grok: 'grok', bub: 'bub' };
+        : {
+            pi: 'pi',
+            dsh: 'dsh',
+            'kimi-code': 'kimi',
+            grok: 'grok',
+            bub: 'bub',
+            sorbet: 'sorbet',
+            'lody-agent': 'sorbet',
+          };
     for (const target of endpoint.targets) {
       const resolved =
         typeof target === 'string' && Object.hasOwn(allowed, target) ? allowed[target] : undefined;
@@ -153,6 +179,14 @@ export function parseMagpieImportLink(value: string): MagpieImport {
 export function magpieProviderSettings(target: MagpieTarget, gatewayUrl: string) {
   const gateway = normalizeMagpieGateway(gatewayUrl);
   const env: Record<string, string> = {};
+  if (target === 'sorbet') {
+    return {
+      name: 'Lody Agent',
+      cliType: 'builtin' as const,
+      agentType: 'sorbet' as const,
+      env,
+    };
+  }
   if (target === 'claude')
     Object.assign(env, { ANTHROPIC_BASE_URL: gateway, ANTHROPIC_AUTH_TOKEN: MAGPIE_TOKEN });
   if (target === 'codex')

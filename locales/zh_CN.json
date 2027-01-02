@@ -11097,5 +11097,6 @@
   "sessions.annotation.tool.cover": "遮挡（隐藏内容）",
   "sessions.annotation.tool.eraser": "橡皮擦",
   "sessions.videoPreview.frameLocation": "第 {{time}} 帧",
-  "sessions.videoPreview.annotateFrame": "标注当前暂停帧"
+  "sessions.videoPreview.annotateFrame": "标注当前暂停帧",
+  "harness.bootstrap.readyFromEnvironment": "{{name}} 上已有可用模型。可直接启用 Lody Agent，或在下方连接其他提供商。"
 }

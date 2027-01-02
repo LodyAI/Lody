@@ -11,10 +11,14 @@ import { text } from 'node:stream/consumers';
 import { fileURLToPath } from 'node:url';
 import type { AgentConfigId, MachineId } from '@lody/shared';
 import { SorbetRemoteControlOperationSchema } from '@lody/shared/local-machine-rpc';
-import { createSorbetCredentialsHandler } from '@/lib/sorbet-credentials';
+import {
+  bindMagpieSorbetProviderToken,
+  createSorbetCredentialsHandler,
+} from '@/lib/sorbet-credentials';
 import { readSorbetStore } from '@/lib/sorbet-store-mirror';
 
 export const SORBET_STORE_MIRROR_METHOD = 'store-mirror';
+export const SORBET_MAGPIE_BIND_TOKEN_METHOD = 'magpie-bind-token';
 
 const configId = 'sorbet-control' as AgentConfigId;
 const machineId = 'local' as MachineId;
@@ -25,6 +29,13 @@ export async function runSorbetControlCommand(raw: {
 }): Promise<unknown> {
   if (raw.method === SORBET_STORE_MIRROR_METHOD) {
     return await readSorbetStore();
+  }
+  if (raw.method === SORBET_MAGPIE_BIND_TOKEN_METHOD) {
+    const providerId =
+      typeof raw.params?.providerId === 'string' ? raw.params.providerId.trim() : '';
+    if (!providerId) throw new Error('Missing Magpie Sorbet providerId');
+    await bindMagpieSorbetProviderToken(providerId);
+    return { ok: true };
   }
   const machineWide =
     /^sorbet\/(?:host-settings|plugins)-/u.test(raw.method) ||

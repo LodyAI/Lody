@@ -8,7 +8,7 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
 - Public documentation under `content/docs/` must only cover generally available
   features that users can reach without enabling Developer mode or Beta opt-ins.
   Never document Developer mode switches, hidden unlock gestures, or Beta /
-  developer-gated features (such as Lody Agent, Cloud Machines, End-to-End
+  developer-gated features (such as Cloud Machines, End-to-End
   Encrypted workspace creation, or internal extensions / `lody plugin`) in
   published docs pages, sidebar `meta.json` files, or `components/docs-replica/`
   previews; keep `site-docs/scripts/site-paths.test.mjs` enforcing this boundary.

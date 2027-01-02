@@ -69,25 +69,31 @@ function HarnessSurface({
       setup.config.cliType === 'builtin' &&
       setup.config.agentType === 'sorbet'
   );
-  const hasCredentials = Object.keys(sorbetState.credentials).length > 0;
+  const hasProviderAccess =
+    Object.keys(sorbetState.credentials).length > 0 || sorbetState.models.length > 0;
+  const awaitingInitialModels =
+    !hasProviderAccess && sorbetState.status === 'ready' && sorbetState.modelsFetching;
   const setupDone = isDeviceSetupDone(state, machineId);
   const setupStep = deviceSetupStep(state, machineId);
 
   // Latch active onboarding per machine so connecting the first provider on
   // Step 1 keeps the wizard open through Steps 2–5, while opening a fresh
   // browser / Web session against an already-configured machine enters Settings
-  // directly once its connected credentials arrive.
+  // directly once its connected credentials or environment models arrive.
   const [latchedWizardMachineId, setLatchedWizardMachineId] = useState<string | null>(null);
   // Only enter the Setup wizard for an already-configured machine when the
-  // daemon affirmatively reports zero credentials (`status === 'ready'`). When
-  // the store RPC errors or the machine is unreadable/offline, stay in Settings
+  // daemon affirmatively reports zero credentials and zero models (`status === 'ready'`).
+  // When the store RPC errors or the machine is unreadable/offline, stay in Settings
   // so the honest error/read-only banner renders instead of restarting setup.
   const shouldStartWizard =
     !setupDone &&
     (setupStep > 0 ||
       hasPendingSetup ||
       !configured ||
-      (configured && sorbetState.status === 'ready' && !hasCredentials));
+      (configured &&
+        sorbetState.status === 'ready' &&
+        !awaitingInitialModels &&
+        !hasProviderAccess));
 
   useEffect(() => {
     if (shouldStartWizard && machineId && latchedWizardMachineId !== machineId) {
@@ -100,8 +106,12 @@ function HarnessSurface({
   const wizardActive =
     shouldStartWizard || (Boolean(machineId) && latchedWizardMachineId === machineId);
   const checkingExistingMachine =
-    !setupDone && !wizardActive && configured && !hasCredentials && sorbetState.status !== 'ready';
-  const alreadyReadyOnMachine = !setupDone && !wizardActive && configured && hasCredentials;
+    !setupDone &&
+    !wizardActive &&
+    configured &&
+    !hasProviderAccess &&
+    (sorbetState.status !== 'ready' || awaitingInitialModels);
+  const alreadyReadyOnMachine = !setupDone && !wizardActive && configured && hasProviderAccess;
 
   useEffect(() => {
     if (alreadyReadyOnMachine) {

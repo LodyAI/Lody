@@ -47,7 +47,7 @@ lody agent-config import-magpie --help
 lody daemon start
 lody workspace list
 
-# 2. デフォルトのループバックポート（3425）から対応 7 プロバイダーすべてをインポート
+# 2. デフォルトのループバックポート（3425）から対応 8 プロバイダーすべてをインポート
 lody agent-config import-magpie --workspace my-team --json
 ```
 
@@ -56,12 +56,13 @@ lody agent-config import-magpie --workspace my-team --json
 </Tab>
 </Tabs>
 
-## 対応する `--targets`（7 プロバイダー）
+## 対応する `--targets`（8 プロバイダー）
 
-デフォルトでは `http://127.0.0.1:3425` からインポートすると、次の 7 つのプロバイダー構成が作成されます。
+デフォルトでは `http://127.0.0.1:3425` からインポートすると、次の 8 つのプロバイダー構成が作成されます。
 
 | `--targets` の値 | 作成されるプロバイダー名 | 補足 |
 | --- | --- | --- |
+| `sorbet` | `Lody Agent` | 組み込み Lody Agent ランタイム（ローカル Magpie カスタムゲートウェイを接続） |
 | `claude` | `Claude-magpie` | 管理版 Claude Code ランタイム |
 | `codex` | `Codex-magpie` | 管理版 Codex ランタイム |
 | `kimi` | `Kimi Code-magpie` | 管理版 Kimi Code ランタイム |

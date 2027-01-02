@@ -11101,5 +11101,6 @@
   "sessions.annotation.tool.cover": "Cover up (redact)",
   "sessions.annotation.tool.eraser": "Eraser",
   "sessions.videoPreview.frameLocation": "Frame {{time}}",
-  "sessions.videoPreview.annotateFrame": "Annotate paused frame"
+  "sessions.videoPreview.annotateFrame": "Annotate paused frame",
+  "harness.bootstrap.readyFromEnvironment": "Models are already available on {{name}}. Set up Lody Agent directly, or connect another provider below."
 }
