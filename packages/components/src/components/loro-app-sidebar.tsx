@@ -12,6 +12,7 @@ import { useMySessionScope } from '@/hooks/use-visible-session-metas';
 import {
   isSessionInTaskMachineFilter,
   isSessionInTaskOwnerFilter,
+  resolveSessionVisibilityState,
   resolveTaskMachineFilter,
   resolveTaskOwnerFilter,
   selectSidebarFilterMachines,
@@ -2860,12 +2861,73 @@ export function LoroAppSidebar({
       return map;
     }, [sessionSharingById])
   );
+  const canonicalRowVisibilityPredicate = useMemo(() => {
+    if (!showSessionSharing || machineAccessByMachineId.size === 0) return undefined;
+    const visibleMachineIdSet = new Set<MachineId>(machineAccessByMachineId.keys());
+    const ownedMachineIdSet = new Set<MachineId>();
+    const openLocalProjectMachineIdSet = new Set<MachineId>();
+    for (const [id, access] of machineAccessByMachineId) {
+      if (myAccountId && access.ownerUserId === myAccountId) {
+        ownedMachineIdSet.add(id);
+      }
+      if (myAccountId) {
+        const resolved = resolveMachineAccess({
+          machineId: id,
+          machineOwnerUserId: access.ownerUserId,
+          currentUserId: myAccountId,
+          security: workspaceSecurity,
+          shareEvidence: {
+            kind: 'visibility_row',
+            access,
+            requireRegistered: true,
+          },
+        });
+        if (resolved.kind === 'workspace_cloud_shared') {
+          openLocalProjectMachineIdSet.add(id);
+        }
+      }
+    }
+    const visibleLocalProjectKeySet = new Set<string>(visibleLocalProjectMap.keys());
+    return (row: NavSessionRow) =>
+      resolveSessionVisibilityState(
+        navSessionRowToSharingMeta(row),
+        visibleMachineIdSet,
+        visibleLocalProjectKeySet,
+        {
+          currentUserId: myAccountId,
+          workspaceHistoryReadable,
+          ownedMachineIds: ownedMachineIdSet,
+          openLocalProjectMachineIds: openLocalProjectMachineIdSet,
+          readSharedSessions: sessionAccessViews,
+          workspaceId: scopedWorkspaceId,
+        }
+      ) === 'visible';
+  }, [
+    machineAccessByMachineId,
+    myAccountId,
+    scopedWorkspaceId,
+    sessionAccessViews,
+    showSessionSharing,
+    visibleLocalProjectMap,
+    workspaceHistoryReadable,
+    workspaceSecurity,
+  ]);
   const renderedCanonicalProjection = useMemo(
     () =>
       canonicalProjection
-        ? applyCanonicalSidebarSharing(canonicalProjection, sidebarRowSharingById)
+        ? applyCanonicalSidebarSharing(canonicalProjection, sidebarRowSharingById, {
+            onlineMachineIds,
+            liveSessionStatuses,
+            isRowVisible: canonicalRowVisibilityPredicate,
+          })
         : null,
-    [canonicalProjection, sidebarRowSharingById]
+    [
+      canonicalProjection,
+      canonicalRowVisibilityPredicate,
+      liveSessionStatuses,
+      onlineMachineIds,
+      sidebarRowSharingById,
+    ]
   );
   const sessionByIdRef = useLatestRef(sessionById);
   const sessionSharingByIdRef = useLatestRef(sessionSharingById);

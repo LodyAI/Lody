@@ -315,6 +315,19 @@ export type NavigationSidebarUpdatedItem = SidebarUpdatedItem & {
   readOnly?: boolean;
 };
 
+export function navRowEffectiveActivity(row: NavSessionRow): {
+  readonly isWorking: boolean;
+  readonly isWaitingPermission: boolean;
+  readonly hasUnreadMessages: boolean;
+} {
+  return {
+    isWorking: row.isWorking === true || (row.tabSummary?.workingCount ?? 0) > 0,
+    isWaitingPermission:
+      row.isWaitingPermission === true || (row.tabSummary?.waitingPermissionCount ?? 0) > 0,
+    hasUnreadMessages: row.hasUnreadMessages === true || (row.tabSummary?.unreadCount ?? 0) > 0,
+  };
+}
+
 /**
  * Maps a canonical `NavSessionRow` directly onto `SidebarUpdatedItem` without
  * any `SessionMeta` cache lookup.
@@ -323,6 +336,7 @@ export function navSessionRowToSidebarUpdatedItem(
   row: NavSessionRow
 ): NavigationSidebarUpdatedItem {
   const sectionLabel = row.sectionLabel ?? '';
+  const activity = navRowEffectiveActivity(row);
   const item: NavigationSidebarUpdatedItem = {
     id: row.id,
     kind: row.kind,
@@ -352,11 +366,13 @@ export function navSessionRowToSidebarUpdatedItem(
     ...(row.settledAt !== undefined ? { settledAt: row.settledAt } : {}),
     ...(row.focusRestoredAt !== undefined ? { focusRestoredAt: row.focusRestoredAt } : {}),
     ...(row.lastReadAt !== undefined ? { lastReadAt: row.lastReadAt } : {}),
-    ...(row.isWorking !== undefined ? { isWorking: row.isWorking } : {}),
-    ...(row.hasUnreadMessages !== undefined ? { hasUnreadMessages: row.hasUnreadMessages } : {}),
+    ...(activity.isWorking || row.isWorking !== undefined ? { isWorking: activity.isWorking } : {}),
+    ...(activity.hasUnreadMessages || row.hasUnreadMessages !== undefined
+      ? { hasUnreadMessages: activity.hasUnreadMessages }
+      : {}),
     ...(row.isOffline !== undefined ? { isOffline: row.isOffline } : {}),
-    ...(row.isWaitingPermission !== undefined
-      ? { isWaitingPermission: row.isWaitingPermission }
+    ...(activity.isWaitingPermission || row.isWaitingPermission !== undefined
+      ? { isWaitingPermission: activity.isWaitingPermission }
       : {}),
     ...(row.hasFailedTurn !== undefined ? { hasFailedTurn: row.hasFailedTurn } : {}),
     ...(row.deliveryStalled !== undefined ? { deliveryStalled: row.deliveryStalled } : {}),

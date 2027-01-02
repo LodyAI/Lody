@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { ONLY_CHATS_KEY, type SidebarNavItem } from '../src/atoms/focus-layer';
 import {
+  applyCanonicalSidebarSharing,
   buildCanonicalSidebarProjection,
   buildCanonicalStatusViewInput,
   buildSidebarNavigationItems,
@@ -1288,5 +1289,133 @@ describe('buildCanonicalSidebarProjection', () => {
     expect(localMeta?.pullRequestState).toEqual({
       [prUrl]: { s: 's', m: 'q' },
     });
+  });
+
+  it('folds tabSummary activity, preserves Local Project opener-root/reparent/detach fields, and overlays live presence, status, and visibility', () => {
+    const nav = makeNavSource({
+      layoutRevision: 21,
+      groups: [
+        { key: 'focus', kind: 'focus', label: 'Focus', count: 2, countKind: 'exact' },
+        {
+          key: 'localProject:m-off:proj-1',
+          kind: 'localProject',
+          label: 'alpha',
+          machineId: 'm-off',
+          localProjectId: 'proj-1',
+          count: 2,
+          countKind: 'exact',
+        },
+        { key: 'chats', kind: 'chats', label: 'Chats', count: 1, countKind: 'exact' },
+      ],
+      expandedGroups: new Set(['focus', 'localProject:m-off:proj-1', 'chats']),
+      rootsByGroup: {
+        focus: {
+          layoutRevision: 21,
+          items: [
+            makeNavSession({
+              id: 's-tab-unread',
+              machineId: 'm-off',
+              groupKey: 'focus',
+              hasUnreadMessages: false,
+              isWorking: false,
+              isWaitingPermission: false,
+              isOffline: false,
+              latestMessageAt: 1_000,
+              tabSummary: {
+                count: 2,
+                unreadCount: 1,
+                waitingPermissionCount: 1,
+                workingCount: 1,
+              },
+            }),
+            makeNavSession({
+              id: 's-hidden-teammate',
+              machineId: 'm-private-other',
+              groupKey: 'focus',
+              owner: { id: 'teammate-1', name: 'Bob', image: null },
+              latestMessageAt: 900,
+            }),
+          ],
+          after: null,
+          hasAfter: false,
+          isLoadingMore: false,
+        },
+        'localProject:m-off:proj-1': {
+          layoutRevision: 21,
+          items: [
+            makeNavSession({
+              id: 'lp-detached',
+              kind: 'local',
+              machineId: 'm-off',
+              localProjectId: 'proj-1',
+              groupKey: 'localProject:m-off:proj-1',
+              openedBySessionId: 'lp-opener',
+              openerRootSessionId: 'lp-root',
+              openedByRowSessionId: null,
+            }),
+            makeNavSession({
+              id: 'lp-reparented',
+              kind: 'local',
+              machineId: 'm-off',
+              localProjectId: 'proj-1',
+              groupKey: 'localProject:m-off:proj-1',
+              openedBySessionId: 'lp-opener',
+              openerRootSessionId: 'lp-root',
+              openedByRowSessionId: 'lp-new-parent',
+            }),
+          ],
+          after: null,
+          hasAfter: false,
+          isLoadingMore: false,
+        },
+        chats: {
+          layoutRevision: 21,
+          items: [
+            makeNavSession({
+              id: 'chat-live',
+              kind: 'chat',
+              machineId: 'm-on',
+              groupKey: 'chats',
+              isWorking: false,
+              isOffline: false,
+            }),
+          ],
+          after: null,
+          hasAfter: false,
+          isLoadingMore: false,
+        },
+      },
+    });
+
+    const baseProjection = buildCanonicalSidebarProjection(nav);
+
+    // Child-tab unread/waiting/working must roll up onto sidebar row and unreadItems.
+    expect(baseProjection.hasUnread).toBe(true);
+    expect(baseProjection.unreadItems).toEqual([{ id: 's-tab-unread', latestMessageAt: 1_000 }]);
+    const focusRow = baseProjection.updatedItems.find((item) => item.id === 's-tab-unread');
+    expect(focusRow?.hasUnreadMessages).toBe(true);
+    expect(focusRow?.isWaitingPermission).toBe(true);
+    expect(focusRow?.isWorking).toBe(true);
+
+    // Local Project rows preserve openedByRootSessionId and parentConversationId (detach & reparent).
+    const localRows = baseProjection.workspaceLocalProjectSessionsByKey.get('m-off:proj-1') ?? [];
+    const detached = localRows.find((r) => r.id === 'lp-detached');
+    const reparented = localRows.find((r) => r.id === 'lp-reparented');
+    expect(detached?.openedByRootSessionId).toBe('lp-root');
+    expect(detached?.parentConversationId).toBeNull();
+    expect(reparented?.openedByRootSessionId).toBe('lp-root');
+    expect(reparented?.parentConversationId).toBe('lp-new-parent');
+
+    // Ephemeral onlineMachineIds, liveSessionStatuses, and visibility filter apply cleanly.
+    const overlaid = applyCanonicalSidebarSharing(baseProjection, new Map(), {
+      onlineMachineIds: new Set(['m-on']),
+      liveSessionStatuses: new Map([['chat-live', { type: 'requestPermission' } as never]]),
+      isRowVisible: (row) => row.machineId !== 'm-private-other',
+    });
+    expect(overlaid.updatedItems.map((i) => i.id)).toEqual(['s-tab-unread']);
+    expect(overlaid.updatedItems[0]?.isOffline).toBe(true);
+    expect(overlaid.workspaceChatSessions[0]?.isOffline).toBe(false);
+    expect(overlaid.workspaceChatSessions[0]?.isWorking).toBe(true);
+    expect(overlaid.workspaceChatSessions[0]?.isWaitingPermission).toBe(true);
   });
 });
