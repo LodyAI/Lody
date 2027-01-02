@@ -1090,6 +1090,13 @@ async fn refresh_workspace_rows_local_updates_snapshot_after_remote_pulled() {
     let initial = coord.ensure_snapshot(true).await.expect("initial snapshot");
     assert!(initial.workspace_rows.is_empty());
     assert!(coord.remote_pulled.load(Ordering::Acquire));
+    // The background coordinator syncs this room too. Stop it, then drain anything already on
+    // the wire with one in-order round trip, so the count below covers only the refresh under test.
+    coord.abort_all();
+    coord
+        .refresh_workspace_rows_local()
+        .await
+        .expect("drain in-flight requests");
     let syncs_after_initial = sync_rooms_calls.load(Ordering::SeqCst);
     assert!(syncs_after_initial >= 1);
 
