@@ -1541,6 +1541,7 @@
   "chat.projectPicker.localOn": "{{machine}} 上的本地项目",
   "chat.projectPicker.noMachine": "没有机器",
   "chat.projectPicker.emptyText": "没有找到项目",
+  "chat.projectPicker.loading": "正在加载项目…",
   "chat.mobileHome.allGitHubReposHeading": "全部仓库",
   "chat.mobileHome.allLocalProjectsHeading": "全部项目",
   "chat.mobileHome.allMachines": "全部",

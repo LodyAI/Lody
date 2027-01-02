@@ -1659,6 +1659,7 @@
   "chat.projectPicker.localOn": "{{machine}} 上的本機專案",
   "chat.projectPicker.noMachine": "無主機",
   "chat.projectPicker.emptyText": "找不到專案",
+  "chat.projectPicker.loading": "正在載入專案…",
   "chat.mobileHome.allGitHubReposHeading": "所有儲存庫",
   "chat.mobileHome.allLocalProjectsHeading": "所有專案",
   "chat.mobileHome.allMachines": "全部",

@@ -1372,6 +1372,7 @@
   "chat.projectPicker.localOn": "Local sur {{machine}}",
   "chat.projectPicker.noMachine": "Aucune machine",
   "chat.projectPicker.emptyText": "Aucun projet trouvé",
+  "chat.projectPicker.loading": "Chargement des projets…",
   "chat.mobileHome.allGitHubReposHeading": "Tous les dépôts",
   "chat.mobileHome.allLocalProjectsHeading": "Tous les projets",
   "chat.mobileHome.allMachines": "Toutes",

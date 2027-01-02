@@ -1372,6 +1372,7 @@
   "chat.projectPicker.localOn": "{{machine}} 上のローカル",
   "chat.projectPicker.noMachine": "マシンなし",
   "chat.projectPicker.emptyText": "プロジェクトが見つかりません",
+  "chat.projectPicker.loading": "プロジェクトを読み込み中…",
   "chat.mobileHome.allGitHubReposHeading": "すべてのリポジトリ",
   "chat.mobileHome.allLocalProjectsHeading": "すべてのプロジェクト",
   "chat.mobileHome.allMachines": "すべて",

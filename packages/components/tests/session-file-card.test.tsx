@@ -242,6 +242,77 @@ it('downloads a remote local attachment only after clicking its card', async () 
   }
 });
 
+it('finishes a remote download whose path is resolved on click', async () => {
+  await initI18n('en');
+  const previousOverride = getElectronIpcBridgeOverride();
+  const redacted = {
+    type: 'local_attachment' as const,
+    path: '',
+    machineId: 'remote',
+    kind: 'file' as const,
+    fileName: 'input.txt',
+    mimeType: 'text/plain',
+    sizeBytes: 5,
+  };
+  setElectronIpcBridgeOverride({
+    nativeWorkspaceMeta: true,
+    invoke: async () => ({
+      status: 'ok',
+      attachment: { ...redacted, path: '/synthetic/input.txt' },
+    }),
+  });
+  const finish = Promise.withResolvers<import('@lody/shared').FileDownloadResponse>();
+  let saved: Uint8Array | undefined;
+  const save = vi.spyOn(fileSaver, 'saveBytesAsFile').mockImplementation(async (_name, bytes) => {
+    saved = bytes;
+    return { saved: true };
+  });
+  const store = createStore();
+  store.set(currentWorkspaceIdAtom, 'workspace' as never);
+  store.set(localProbeResultAtom, { ok: true, machineId: 'local' });
+  store.set(runtimeAtom, {
+    requestFileDownloadChunk: async () => finish.promise,
+  } as unknown as WorkspaceRuntime);
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        createElement(
+          Provider,
+          { store },
+          createElement(LocalAttachmentCard, {
+            sessionId: 'session' as never,
+            messageId: 'u-1',
+            itemIndex: 0,
+            attachment: redacted,
+          })
+        )
+      )
+    );
+    await act(async () => (container.querySelector('button') as HTMLButtonElement).click());
+    expect(container.textContent).toContain('Downloading from original computer');
+    await act(async () =>
+      finish.resolve({
+        status: 'ok',
+        path: 'input.txt',
+        offset: 0,
+        revision: 'a'.repeat(64),
+        sizeBytes: 5,
+        data: btoa('hello'),
+      })
+    );
+    expect(Array.from(saved ?? [])).toEqual([104, 101, 108, 108, 111]);
+    expect(container.textContent).not.toContain('Downloading from original computer');
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    save.mockRestore();
+    setElectronIpcBridgeOverride(previousOverride);
+  }
+});
+
 it.each(['/tmp/image # 中文.png', '/tmp/question?.txt', '/tmp/file:123', '/tmp/literal%20.txt'])(
   'opens a local attachment with its exact canonical path %s',
   async (filePath) => {

@@ -11124,8 +11124,9 @@ export const LocalAttachmentCard = ({
     sessionId,
     messageId ?? null,
     itemIndex ?? null,
-    effectiveAttachment.machineId,
-    effectiveAttachment.path,
+    // The displayed item, not its resolved path, so resolving on click keeps the download current.
+    attachment.machineId,
+    attachment.path,
     machineId,
   ]);
   const currentBinding = useRef<string | null>(binding);
