@@ -1,3 +1,5 @@
+import type { BotChatMemberChangedMeta } from './ai';
+import type { SessionHistoryInput } from './schema';
 import type { BotFlockReadable, BotFlockScanRow, BotFlockWritable } from './bot-flock';
 import {
   isPlainRecord,
@@ -273,6 +275,31 @@ export const findMatchingBotChat = (
   });
   return matches.find((c) => Boolean(c.mainChatOf)) ?? matches[0];
 };
+
+/**
+ * Builds a durable, quiet `role: 'system'` notice entry persisted in a group
+ * chat's session history when a member joins or leaves — never wakes the Bot.
+ */
+export const buildBotChatMemberNoticeEntry = (input: {
+  readonly id: string;
+  readonly meta: BotChatMemberChangedMeta;
+  readonly now: number;
+}): SessionHistoryInput => ({
+  id: input.id,
+  role: 'system',
+  timestamp: new Date(input.now).toISOString(),
+  read: undefined,
+  userId: undefined,
+  fileDiff: [],
+  items: [
+    {
+      type: 'system_notice',
+      text: undefined,
+      name: 'bot_chat_member_changed',
+      meta: input.meta,
+    },
+  ],
+});
 
 /**
  * Devin `Os` thread folding rule:

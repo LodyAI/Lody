@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   applyBotChatFlockEvents,
   applyLeaveBotChat,
+  buildBotChatMemberNoticeEntry,
   canAccessBotChat,
   canLeaveBotChat,
   canRenameBotChat,
@@ -16,6 +17,7 @@ import {
   type SessionId,
   type WorkspaceId,
 } from '../src';
+import { SystemNoticeSchema } from '../src/message-schemas';
 
 const wsId = 'ws-group-1' as WorkspaceId;
 const botId = 'bot:primary:ws-group-1:alice' as BotId;
@@ -159,5 +161,36 @@ describe('bot-chats contracts', () => {
       { key: ['chat', doc.chatId], value: undefined },
     ]);
     expect(afterDelete[doc.chatId]).toBeUndefined();
+  });
+
+  it('builds schema-valid quiet system notice entries for member join/leave', () => {
+    const added = buildBotChatMemberNoticeEntry({
+      id: 'sys:bot-chat-member:1',
+      now: 1700000000000,
+      meta: {
+        action: 'added',
+        actorUserId: 'alice',
+        actorName: 'Alice',
+        memberUserId: 'bob',
+        memberName: 'Bob',
+      },
+    });
+    expect(added.role).toBe('system');
+    expect(added.userId).toBeUndefined();
+    expect(added.items).toHaveLength(1);
+    const parsedAdded = SystemNoticeSchema.safeParse(added.items[0]);
+    expect(parsedAdded.success).toBe(true);
+
+    const left = buildBotChatMemberNoticeEntry({
+      id: 'sys:bot-chat-member:2',
+      now: 1700000001000,
+      meta: {
+        action: 'left',
+        actorUserId: 'bob',
+        memberUserId: 'bob',
+      },
+    });
+    const parsedLeft = SystemNoticeSchema.safeParse(left.items[0]);
+    expect(parsedLeft.success).toBe(true);
   });
 });

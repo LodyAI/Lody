@@ -6009,6 +6009,24 @@ export const SystemNoticeView = ({
       }
       return <InlineNoticeDividerRow message={switchMessage} isAgentSwitched />;
     }
+    case 'bot_chat_member_changed': {
+      const m = notice.meta as
+        | {
+            action?: 'added' | 'left';
+            actorUserId?: string;
+            actorName?: string;
+            memberUserId?: string;
+            memberName?: string;
+          }
+        | undefined;
+      const actor = m?.actorName?.trim() || m?.actorUserId || '';
+      const member = m?.memberName?.trim() || m?.memberUserId || '';
+      const text =
+        m?.action === 'left'
+          ? t('chats.memberLeftNotice', '{{member}} left', { member })
+          : t('chats.memberAddedNotice', '{{actor}} added {{member}}', { actor, member });
+      return <InlineNoticeDividerRow message={text} />;
+    }
     case 'resume_from_external_chat_history':
       break;
     case 'session_fork_origin': {

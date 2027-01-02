@@ -411,9 +411,11 @@ export function BotChatsHost({
           onRequestLeaveOrDelete={(chatId) => {
             const target = combinedChats.find((c) => c.chatId === chatId);
             if (!target || target.chatId.startsWith('main:')) return;
-            void botChats.leaveOrDeleteChat(target).then((res) => {
-              if (res.deleted || selectedChatId === chatId) onSelectBot(target.botId);
-            });
+            void botChats
+              .leaveOrDeleteChat(target, resolveMember(currentUserId).name)
+              .then((res) => {
+                if (res.deleted || selectedChatId === chatId) onSelectBot(target.botId);
+              });
           }}
         />
       ) : (
@@ -463,9 +465,11 @@ export function BotChatsHost({
                 onRequestLeaveOrDelete={(chatId) => {
                   const target = botChats.chats.find((c) => c.chatId === chatId);
                   if (!target) return;
-                  void botChats.leaveOrDeleteChat(target).then((res) => {
-                    if (res.deleted || selectedChatId === chatId) onSelectBot(target.botId);
-                  });
+                  void botChats
+                    .leaveOrDeleteChat(target, resolveMember(currentUserId).name)
+                    .then((res) => {
+                      if (res.deleted || selectedChatId === chatId) onSelectBot(target.botId);
+                    });
                 }}
               />
             </>
@@ -516,17 +520,22 @@ export function BotChatsHost({
           }}
           onAddPerson={async (userId) => {
             if (settingsChat.chatId.startsWith('main:')) return;
-            await botChats.addMember(settingsChat, userId);
+            const actorName = resolveMember(currentUserId).name;
+            const memberName = resolveMember(userId).name;
+            await botChats.addMember(settingsChat, userId, { actorName, memberName });
             toast.success(
               t('chats.memberAdded', '{{actor}} added {{member}}', {
-                actor: resolveMember(currentUserId).name,
-                member: resolveMember(userId).name,
+                actor: actorName,
+                member: memberName,
               })
             );
           }}
           onLeaveOrDelete={async () => {
             if (settingsChat.chatId.startsWith('main:')) return;
-            const res = await botChats.leaveOrDeleteChat(settingsChat);
+            const res = await botChats.leaveOrDeleteChat(
+              settingsChat,
+              resolveMember(currentUserId).name
+            );
             if (res.deleted || selectedChatId === settingsChat.chatId) {
               onSelectBot(settingsChat.botId);
             }

@@ -1,5 +1,6 @@
 import {
   applyLeaveBotChat,
+  buildBotChatMemberNoticeEntry,
   canAccessBotChat,
   createBotChatDoc,
   getServerNow,
@@ -162,28 +163,48 @@ export function useBotChats(input: {
   );
 
   const addMember = useCallback(
-    async (chat: BotChatDoc, memberUserId: string) => {
-      if (!runtime) throw new Error('Workspace runtime unavailable');
+    async (
+      chat: BotChatDoc,
+      memberUserId: string,
+      names?: { readonly actorName?: string; readonly memberName?: string }
+    ) => {
+      if (!runtime || !currentUserId) throw new Error('Workspace runtime unavailable');
       const trimmed = memberUserId.trim();
       if (!trimmed || chat.memberUserIds.includes(trimmed)) return chat;
+      const now = getServerNow();
       const updated: BotChatDoc = {
         ...chat,
         memberUserIds: [...chat.memberUserIds, trimmed],
-        updatedAt: getServerNow(),
+        updatedAt: now,
       };
       await writeWorkspaceBotChat(
         { repo: runtime.repo, workspaceId: runtime.workspaceId, writer: runtime.writer },
         updated
       );
+      if (!chat.mainChatOf) {
+        const entry = buildBotChatMemberNoticeEntry({
+          id: `sys:bot-chat-member:${crypto.randomUUID()}`,
+          now,
+          meta: {
+            action: 'added',
+            actorUserId: currentUserId,
+            ...(names?.actorName ? { actorName: names.actorName } : {}),
+            memberUserId: trimmed,
+            ...(names?.memberName ? { memberName: names.memberName } : {}),
+          },
+        });
+        await runtime.writer.appendSessionHistory(chat.sessionId, entry).catch(() => {});
+      }
       return updated;
     },
-    [runtime]
+    [currentUserId, runtime]
   );
 
   const leaveOrDeleteChat = useCallback(
-    async (chat: BotChatDoc) => {
+    async (chat: BotChatDoc, memberName?: string) => {
       if (!runtime || !currentUserId) throw new Error('Workspace runtime unavailable');
-      const outcome = applyLeaveBotChat(chat, currentUserId, getServerNow());
+      const now = getServerNow();
+      const outcome = applyLeaveBotChat(chat, currentUserId, now);
       const deps = { repo: runtime.repo, workspaceId: runtime.workspaceId, writer: runtime.writer };
       if (outcome.deleted) {
         await deleteWorkspaceBotChat(deps, chat.chatId);
@@ -191,6 +212,20 @@ export function useBotChats(input: {
       }
       if (outcome.chat) {
         await writeWorkspaceBotChat(deps, outcome.chat);
+        if (!chat.mainChatOf) {
+          const entry = buildBotChatMemberNoticeEntry({
+            id: `sys:bot-chat-member:${crypto.randomUUID()}`,
+            now,
+            meta: {
+              action: 'left',
+              actorUserId: currentUserId,
+              ...(memberName ? { actorName: memberName } : {}),
+              memberUserId: currentUserId,
+              ...(memberName ? { memberName } : {}),
+            },
+          });
+          await runtime.writer.appendSessionHistory(chat.sessionId, entry).catch(() => {});
+        }
       }
       return { deleted: false as const, chat: outcome.chat };
     },

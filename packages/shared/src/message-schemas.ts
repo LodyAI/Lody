@@ -4700,6 +4700,19 @@ export const SystemNoticeSchema = z.discriminatedUnion('name', [
   }),
   z.object({
     type: z.literal('system_notice'),
+    name: z.literal('bot_chat_member_changed'),
+    meta: z
+      .object({
+        action: z.enum(['added', 'left']),
+        actorUserId: SharedTrimmedNonEmptyStringSchema,
+        actorName: SharedOptionalStringSchema,
+        memberUserId: SharedTrimmedNonEmptyStringSchema,
+        memberName: SharedOptionalStringSchema,
+      })
+      .optional(),
+  }),
+  z.object({
+    type: z.literal('system_notice'),
     name: z.literal('bot_trigger_receipt'),
     meta: z
       .object({
