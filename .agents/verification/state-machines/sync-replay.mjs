@@ -2,41 +2,38 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { createRequire } from 'node:module';
+import { replayTools } from './replay-tools.mjs';
 import { pathToFileURL } from 'node:url';
 const root=path.resolve(process.argv[2]);
 const tools=path.resolve(process.argv[3]??'/tmp/lody-inbox-verification-tools');
-const require=createRequire(path.join(tools,'package.json'));
-const {build}=require('esbuild');
-for(const [name,version] of Object.entries({effect:'4.0.2',zod:'4.3.6','better-sqlite3':'13.0.3',esbuild:'0.28.2'})){assert.equal(JSON.parse(await fs.readFile(path.join(tools,'node_modules',name,'package.json'),'utf8')).version,version,'Locked verifier dependency: '+name);}
+const { require, build, select } = replayTools(root, tools);
 const Database=require('better-sqlite3');
 const variant=process.argv[4]??'current';
 const scratch=await fs.mkdtemp(path.join(os.tmpdir(),'lody-inbox-sync-replay-'));
 const subject=path.join(scratch,'subject.mjs');
-function span(text,first,next){assert.equal(text.split(first).length,2);const start=text.indexOf(first),end=text.indexOf(next,start+first.length);assert.ok(end>start);return text.slice(start,end);}
-const handler=await fs.readFile(path.join(root,'apps/cli/src/lib/message-handler.ts'),'utf8');
-let writerBody=span(handler,'  private async writeAssistantEntryForTurn(','\n  /**');
+let writerBody = await select('apps/cli/src/lib/message-handler.ts',
+  ['writeAssistantEntryForTurn'], 'MessageHandler');
 if(variant==='unsafe-late-write'){
  const guard="      if (signal?.aborted) {\n        span.end();\n        return;\n      }\n      await backend.openAssistantTurn";
  assert.equal(writerBody.split(guard).length,2);
  writerBody=writerBody.replace(guard,'      await backend.openAssistantTurn');
 }
-const author=await fs.readFile(path.join(root,'packages/shared/src/message-author.ts'),'utf8');
 const writerModule=[
  "import {z} from 'zod';",
  `import {AGENT_BRAND_IDS} from ${JSON.stringify(path.join(root,'packages/shared/src/agent-brand.ts'))};`,
  `import {getServerNow} from ${JSON.stringify(path.join(root,'packages/shared/src/time-sync.ts'))};`,
- span(author,'const id =','const short ='),
- span(author,'export function readMessageAuthor(','\n/**'),
+ await select('packages/shared/src/message-author.ts', [
+   'id', 'label', 'AgentRoleSnapshotSchema', 'AgentMessageAuthorSchema',
+   'ExternalMessageAuthorSchema', 'MessageAuthorSchema', 'readMessageAuthor',
+ ]),
  'const startTraceSpan=()=>({end(){},fail(){}});',
- 'export class AssistantWriterSubject { constructor(backend){this.backend=backend;this.logger={debug(){}};} async getSessionBackend(){return await this.backend;}',
+ 'export class AssistantWriterSubject { constructor(backend){this.backend=backend;this.logger={debug(){}};this.pluginTurnEvents={publish(){}};} async getSessionBackend(){return await this.backend;}',
  writerBody,'}'
 ].join('\n');
 await build({stdin:{contents:[
  `export * from ${JSON.stringify(path.join(root,'apps/cli/src/orchestration/inbox/sqlite.ts'))};`,
  `export * from ${JSON.stringify(path.join(root,'apps/cli/src/session/turn-history-gate.ts'))};`,writerModule
 ].join('\n'),resolveDir:root,loader:'ts'},outfile:subject,bundle:true,format:'esm',platform:'node',packages:'external',logLevel:'silent',plugins:[{name:'real-boundaries',setup(b){
- b.onResolve({filter:/^(effect|zod|better-sqlite3)$/},a=>({path:require.resolve(a.path),external:true}));
  b.onResolve({filter:/^@\/utils\/logger$/},()=>({path:'logger',namespace:'fixture'}));
  b.onResolve({filter:/^@\/utils\/format-error$/},()=>({path:path.join(root,'apps/cli/src/utils/format-error.ts')}));
  b.onLoad({filter:/\/turn-history-gate\.ts$/},async a=>{
@@ -146,14 +143,25 @@ for(const [trigger,release] of [['history','dispose'],['history','deadline'],['t
  globalThis.setTimeout=callback=>{deadline=callback;return {unref(){}};};
  globalThis.clearTimeout=()=>{cleared=true;};
  let enter,complete;const entered=new Promise(r=>enter=r),hook=new Promise(r=>complete=r);let waiterReleased=false;
- let gate;
+ let gate, probeSignal, writerSignal;
  try{
-  gate=TurnHistoryGate.waitForUserTurn({logger:{debug(){},warn(){},error(){}},sessionId:'s',userTurnId:'rpc-turn',hasUserTurn:async()=>trigger==='history',subscribeHistory:()=>()=>{},onBeforeOpen:async()=>{enter();await hook;}});
+  gate=TurnHistoryGate.waitForUserTurn({logger:{debug(){},warn(){},error(){}},sessionId:'s',userTurnId:'rpc-turn',hasUserTurn:async (_id, signal) => {
+    probeSignal = signal;
+    return trigger === 'history';
+  }, subscribeHistory:()=>()=>{}, onBeforeOpen:async (_reason, signal) => {
+    writerSignal = signal;
+    enter();
+    await hook;
+  }});
   if(trigger==='timeout')deadline();
-  await entered;if(trigger==='history'){assert.equal(gate.isOpen,false);if(variant!=='unsafe-gate')assert.equal(cleared,false);}
+  await entered;
+  assert.equal(probeSignal.aborted, true, 'Opening must stop history catch-up');
+  assert.equal(writerSignal.aborted, false, 'TimeoutMetadata: opening must preserve the writer');
+  if(trigger==='history'){assert.equal(gate.isOpen,false);if(variant!=='unsafe-gate')assert.equal(cleared,false);}
   const waiter=gate.waitUntilOpen().then(()=>{waiterReleased=true;});
   if(release==='dispose')gate.dispose();else if(!cleared)deadline();
   await Promise.resolve();await Promise.resolve();
+  assert.equal(writerSignal.aborted, release === 'dispose', 'TimeoutMetadata: only disposal aborts the writer');
   const result=waiterReleased?'PASS':'FAIL';
   gateResults.push({trigger,release,property:release==='dispose'?'DisposeUnblocks':'DeadlineUnblocks',result,openFlag:gate.isOpen,waiterReleasedAfterDispose:waiterReleased});
   complete();await waiter;assert.equal(waiterReleased,true,'finishing old hook finally releases waiters');
