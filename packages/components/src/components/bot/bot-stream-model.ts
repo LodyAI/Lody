@@ -12,10 +12,6 @@ import {
   type SessionId,
 } from '@lody/shared';
 import type { ReactNode } from 'react';
-import type {
-  OperationProgressGroup,
-  OperationProgressGroupKind,
-} from '@/components/ai-gui/created-session-list';
 import { parseHistoryItemsForRender } from '@/components/ai-gui/build-chat-stream-items';
 import { formatBotTaskPreviewText } from './bot-task-board-model';
 import { shouldRenderSystemRowItem } from '@/components/ai-gui/message-content-guards';
@@ -93,31 +89,17 @@ export function latestBotMessagePreview(
   return null;
 }
 
-/** Pure `operation_progress` rows for Bot conversations (excludes completion receipts). */
-export function getBotOperationProgressGroup(
-  message: SessionHistoryParsed
-): OperationProgressGroup | null {
-  if (message.role !== 'system') return null;
-  let groupKind: OperationProgressGroupKind | null = null;
-  const cards: OperationProgressGroup['cards'] = [];
-  for (const item of message.items) {
-    if (item.type !== 'operation_progress') return null;
-    const nextKind: OperationProgressGroupKind =
-      item.operationKind === 'session_chat' || item.operationKind === 'session_chat_many'
-        ? 'chat'
-        : 'create';
-    if (groupKind && groupKind !== nextKind) return null;
-    groupKind = nextKind;
-    cards.push(
-      ...item.items.map((entry) => ({
-        sessionId: entry.target.sessionId,
-        fallbackTitle: entry.label,
-        status: entry.status,
-      }))
-    );
-  }
-  return groupKind && cards.length ? { kind: groupKind, cards } : null;
-}
+/**
+ * System-turn items that belong to background orchestration rather than a
+ * DevinBot-style human conversation stream: completion receipts, inline
+ * dispatched-session pills (`operation_progress`), and settled-session lists.
+ * Delegated child sessions live in the sidebar `Sessions` list instead.
+ */
+export const isHiddenBotSystemItem = (entry: MessageContent): boolean =>
+  entry.type === 'operation_completion' ||
+  entry.type === 'operation_completion_batch' ||
+  entry.type === 'operation_progress' ||
+  (entry.type === 'system_notice' && entry.name === 'session_settled');
 
 export type BotUserReaction = {
   readonly emoji: string;
@@ -189,7 +171,7 @@ export function buildBotUserReactionsByTurnId(
 const isHiddenCoordinatorSystemMessage = (message: SessionHistoryParsed): boolean => {
   let sawHiddenOperationItem = false;
   for (const entry of message.items) {
-    if (entry.type === 'operation_completion' || entry.type === 'operation_completion_batch') {
+    if (isHiddenBotSystemItem(entry)) {
       sawHiddenOperationItem = true;
       continue;
     }
@@ -406,9 +388,10 @@ export function foldReadCoordinatorRows(
 /**
  * Pure virtual row builder exclusively for Bot conversations.
  * Plain assistant text, thoughts, tool calls, plans, diffs, watchdog wakes,
- * and hidden operation completion receipts are omitted; only user messages,
- * trigger banners, dispatched task lists, explicit `bot_message`
- * bubbles/cards, and `system_notice` rows are emitted.
+ * inline dispatched-session pills (`operation_progress`), settled-session
+ * notices (`session_settled`), and operation completion receipts are omitted;
+ * only user messages, trigger banners, explicit `bot_message` bubbles/cards,
+ * and visible `system_notice` rows are emitted.
  */
 export function buildBotVirtualRows({
   items,
@@ -467,44 +450,11 @@ export function buildBotVirtualRows({
       if (isHiddenCoordinatorSystemMessage(msg)) {
         continue;
       }
-      const progressGroup = getBotOperationProgressGroup(msg);
-      if (progressGroup) {
-        const groupedItems = [item];
-        while (position + 1 < items.length) {
-          const next = items[position + 1];
-          if (
-            next?.type !== 'message' ||
-            next.sessionId !== item.sessionId ||
-            getBotOperationProgressGroup(next.message)?.kind !== progressGroup.kind
-          ) {
-            break;
-          }
-          groupedItems.push(next);
-          position += 1;
-        }
-        rows.push({
-          type: 'message',
-          key: msg.id,
-          messageIndex,
-          item:
-            groupedItems.length === 1
-              ? item
-              : {
-                  ...item,
-                  message: {
-                    ...msg,
-                    items: groupedItems.flatMap((entry) => entry.message.items),
-                  },
-                },
-        });
-        continue;
-      }
       const hasOtherVisible = msg.items.some(
         (entry) =>
+          !isHiddenBotSystemItem(entry) &&
           shouldRenderSystemRowItem(entry) &&
-          hasVisibleOperationContent(entry) &&
-          entry.type !== 'operation_completion' &&
-          entry.type !== 'operation_completion_batch'
+          hasVisibleOperationContent(entry)
       );
       if (!hasOtherVisible) continue;
       rows.push({
@@ -554,7 +504,7 @@ export function buildBotVirtualRows({
               },
             });
           }
-        } else if (entry.type === 'system_notice') {
+        } else if (entry.type === 'system_notice' && entry.name !== 'session_settled') {
           coordinatorEntries.push({
             key: `${msg.id}:coord-notice:${entry.name}:${itemIndex}`,
             content: {

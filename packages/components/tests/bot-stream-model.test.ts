@@ -230,7 +230,7 @@ describe('bot-stream-model', () => {
     ]);
   });
 
-  it('keeps operation_progress and system_notice rows while hiding completion receipts and watchdog wakes', () => {
+  it('hides operation_progress, session_settled, completion receipts, and watchdog wakes while keeping visible system_notice rows', () => {
     const completionBatch = wrap(
       makeMessage('sys-batch-1', 'system', [
         {
@@ -247,6 +247,15 @@ describe('bot-stream-model', () => {
         makeCompletion('d-create-1', 'op-create-1', 'child-1', {
           operationKind: 'session_create',
         }) as unknown as MessageContent,
+      ])
+    );
+    const settledNotice = wrap(
+      makeMessage('sys-settled-1', 'system', [
+        {
+          type: 'system_notice',
+          name: 'session_settled',
+          meta: { targets: [{ sessionId: 'child-1' as SessionId, title: 'Fix test' }] },
+        } as unknown as MessageContent,
       ])
     );
     const scheduleNotice = wrap(
@@ -272,6 +281,7 @@ describe('bot-stream-model', () => {
     const rows = buildBotVirtualRows({
       items: [
         makeProgress('sys-progress', 'op-prog-1', 'child-1'),
+        settledNotice,
         completionBatch,
         createdCompletion,
         scheduleNotice,
@@ -280,7 +290,6 @@ describe('bot-stream-model', () => {
       ],
     });
     expect(rows.map((row) => row.key)).toEqual([
-      'sys-progress',
       'sys-schedule',
       'assistant:coord-turn-clean:bubble:b-clean',
     ]);
@@ -754,7 +763,6 @@ describe('bot-stream-model', () => {
       'u-human-1',
       'assistant:a-card-1:bubble:card-1',
       'assistant:a-card-1:card:card-1',
-      'sys-prog-agent',
       'assistant:a-summary-1:bubble:summary-1',
     ]);
 

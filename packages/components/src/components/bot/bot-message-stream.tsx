@@ -63,7 +63,6 @@ import type {
   ConversationRowComponentProps,
   ConversationScrollerState,
 } from '@/components/ai-gui/conversation-list/types';
-import { getOperationProgressGroupKind } from '@/components/ai-gui/created-session-list';
 import { getCopyTextFromMessageItems } from '@/components/ai-gui/message-copy';
 import {
   isMessageActionsToggleTap,
@@ -136,10 +135,6 @@ import { BotBubbleAvatar } from './bot-bubble-avatar';
 import { BotChildAttentionCards } from './bot-child-attention-cards';
 import { BotQuestionCard } from './bot-question-card';
 import { useBotConversation } from './bot-conversation';
-import {
-  BotDispatchedSessionList,
-  getBotOperationProgressGroup,
-} from './bot-dispatched-session-list';
 import { BotMessageBody } from './bot-message-body';
 import { toggleBotReadGroupExpanded } from './bot-read-bubbles';
 import { BotBubbleSideActions, BotInlineQuoteChip, BotThreadReplyCountPill } from './bot-reply-ui';
@@ -147,6 +142,7 @@ import {
   buildBotUserReactionsByTurnId,
   buildBotVirtualRows,
   getTextContentFromMessageItems,
+  isHiddenBotSystemItem,
   isHiddenBotUserTurn,
   resolveActiveBotStatus,
   type BotUserReaction,
@@ -1487,22 +1483,10 @@ export function BotSystemMessageRow({
   onNavigateSession?: (target: SessionNavigationTarget) => void;
 }) {
   const coordinator = useBotConversation();
-  const coordinatorProgressGroup = getBotOperationProgressGroup(message);
-  if (coordinatorProgressGroup) {
-    return (
-      <BotDispatchedSessionList
-        cards={coordinatorProgressGroup.cards}
-        kind={coordinatorProgressGroup.kind}
-        onOpenTask={coordinator?.openTask}
-        onNavigateSession={onNavigateSession}
-      />
-    );
-  }
   const systemItems = message.items.flatMap((item, itemIndex) =>
+    !isHiddenBotSystemItem(item) &&
     shouldRenderSystemRowItem(item) &&
-    hasVisibleOperationContent(item) &&
-    item.type !== 'operation_completion' &&
-    item.type !== 'operation_completion_batch'
+    hasVisibleOperationContent(item)
       ? [{ item, itemIndex }]
       : []
   );
@@ -1522,18 +1506,6 @@ export function BotSystemMessageRow({
               onNavigateSession,
             })}
           </Fragment>
-        ) : item.type === 'operation_progress' ? (
-          <BotDispatchedSessionList
-            key={item.operationId}
-            kind={getOperationProgressGroupKind(item.operationKind)}
-            cards={item.items.map((target) => ({
-              sessionId: target.target.sessionId,
-              fallbackTitle: target.label,
-              status: target.status,
-            }))}
-            onOpenTask={coordinator?.openTask}
-            onNavigateSession={onNavigateSession}
-          />
         ) : null
       )}
     </div>
