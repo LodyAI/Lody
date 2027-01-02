@@ -93,6 +93,7 @@ export const E2EE_RPC_POLICIES = {
   'session/live-status': sessionRead,
   'session/list-interactions': sessionRead,
   'session/respond-interaction': sessionControl,
+  'session/hold-interaction': sessionControl,
   'code-collab/open-diff-manifest': sessionRead,
   'code-collab/read-blob': sessionRead,
   'machine/status': machineRead,

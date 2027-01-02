@@ -2528,24 +2528,25 @@ async fn exercise_encrypted_permission(direct: bool) {
         caller_pid: None,
         account_id: Some(UserId(USER.to_string())),
     };
-    let interactions = |reply: Option<&Value>| {
+    let interactions = |command: &lody_app::SessionInteractionCommand| {
         fx.runtime
-            .session_interactions(&caller, &fx.ws, &SessionId(sid.to_owned()), reply)
+            .session_interactions(&caller, &fx.ws, &SessionId(sid.to_owned()), command)
             .expect("interaction owner")
     };
     if direct {
         fx.wait_until("executable encrypted request", || {
-            interactions(None)["pending"][0]["interactionId"].is_string()
+            interactions(&lody_app::SessionInteractionCommand::List)["pending"][0]["interactionId"]
+                .is_string()
         })
         .await;
     }
-    let pending = interactions(None)["pending"][0].clone();
+    let pending = interactions(&lody_app::SessionInteractionCommand::List)["pending"][0].clone();
     let answer = |outcome: &Value| {
         let reply = json!({
             "turnId":pending["turnId"],"interactionId":pending["interactionId"],"requestId":"perm-1",
             "responseId":"a7f7332c-ff55-4aed-af1a-bbbb55104130","outcome":outcome,
         });
-        interactions(Some(&reply))["disposition"].clone()
+        interactions(&lody_app::SessionInteractionCommand::Respond(reply))["disposition"].clone()
     };
     let write_outcome = |outcome_val: Value| {
         let mut req = tool_item["permissionRequest"].clone();
@@ -2654,7 +2655,10 @@ async fn exercise_encrypted_permission(direct: bool) {
     });
     if direct {
         assert_eq!(answer(&signed), "accepted");
-        assert_eq!(interactions(None)["pending"], json!([]));
+        assert_eq!(
+            interactions(&lody_app::SessionInteractionCommand::List)["pending"],
+            json!([])
+        );
     } else {
         write_outcome(signed);
     }

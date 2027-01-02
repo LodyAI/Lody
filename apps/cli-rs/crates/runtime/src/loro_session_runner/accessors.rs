@@ -297,6 +297,109 @@ impl LoroSessionRunner {
             } else {
                 None
             };
+            let async_match = {
+                let mut guard = slot.lock();
+                let turn_scoped_present = matches!(&guard.state.phase, SessionPhase::Running(running)
+                    if running.pending_permissions.contains_key(&decision.request_id)
+                        && guard.pending_perm_meta.contains_key(&decision.request_id));
+                if turn_scoped_present {
+                    None
+                } else {
+                    let live_instance = guard
+                        .warm
+                        .as_ref()
+                        .filter(|w| !w.exited.load(Ordering::SeqCst))
+                        .map(|w| w.instance_id.as_str());
+                    let matches = guard
+                        .async_elicitations
+                        .get(&decision.request_id)
+                        .is_some_and(|entry| {
+                            live_instance == Some(entry.agent_instance_id.as_str())
+                                && direct.is_none_or(|(id, _)| {
+                                    entry.perm.interaction.interaction_id == id
+                                })
+                                && stored.is_none_or(|(owner, tool)| {
+                                    owner == &entry.perm.owner && tool == entry.perm.tool_call_id
+                                })
+                        });
+                    if matches {
+                        guard
+                            .async_elicitations
+                            .remove(&decision.request_id)
+                            .map(|entry| {
+                                (
+                                    entry.perm,
+                                    entry.port,
+                                    entry.agent_instance_id,
+                                    guard.is_roost,
+                                    active_turn_id(&guard.state).map(ToOwned::to_owned),
+                                )
+                            })
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some((perm_meta, port, agent_instance_id, is_roost, active_tid)) = async_match {
+                let sink = self.history_sink_for(&ws, session_id, is_roost);
+                let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                let persisted = if let Some((_, outcome)) = direct {
+                    sink.persist_interaction_outcome(&perm_meta, outcome, now_ms)
+                        .await
+                        && slot.lock().warm.as_ref().is_some_and(|w| {
+                            !w.exited.load(Ordering::SeqCst) && w.instance_id == agent_instance_id
+                        })
+                } else {
+                    true
+                };
+                let resolve_req_id = decision.request_id.clone();
+                let resolve_tcid = perm_meta.tool_call_id.clone();
+                let resolve_opt = decision.selected_option_id.clone();
+                let forwarded = if forward_loro_permission_reply(
+                    &sink,
+                    &perm_meta,
+                    Some(&port),
+                    &ws,
+                    session_id,
+                    stored.is_none() && direct.is_none(),
+                    decision.request_id.clone(),
+                    decision.selected_option_id.clone().filter(|_| persisted),
+                    decision.cancelled || !persisted,
+                    decision.notes.clone(),
+                    decision.meta.clone().filter(|_| persisted),
+                    now_ms,
+                )
+                .await
+                {
+                    self.notifications.spawn_permission_resolved(
+                        ws.clone(),
+                        session_id.to_string(),
+                        resolve_req_id.clone(),
+                        resolve_tcid,
+                    );
+                    if let Some(cb) = self.interaction_resolved.read().clone() {
+                        cb(
+                            &ws,
+                            session_id,
+                            active_tid.as_deref(),
+                            &resolve_req_id,
+                            &perm_meta.options,
+                            resolve_opt.as_deref().filter(|_| persisted),
+                            decision.cancelled || !persisted,
+                        );
+                    }
+                    persisted
+                } else {
+                    false
+                };
+                slot.lock().drain_wake.notify_one();
+                if forwarded {
+                    self.current_tonbo_hold()
+                        .mark_activity("permission-resolved");
+                    return true;
+                }
+                continue;
+            }
             let (actions, is_roost, port, active_tid, perm_meta) = {
                 let mut guard = slot.lock();
                 // Claim the reply in the same critical section as the ownership

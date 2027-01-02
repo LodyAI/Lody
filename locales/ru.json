@@ -2462,6 +2462,7 @@
   "sessions.askQuestion.noteLabel": "Дополнительный контекст (необязательно)",
   "sessions.askQuestion.continuing": "Продолжение…",
   "sessions.askQuestion.counter": "Вопрос {{current}}/{{total}}",
+  "sessions.askQuestion.draftRecovered": "Вопрос закрыт — введённый текст перенесён в поле сообщения.",
   "sessions.askQuestion.goToQuestion": "Перейти к вопросу {{n}}",
   "sessions.askQuestion.next": "Далее",
   "sessions.askQuestion.prev": "Назад",

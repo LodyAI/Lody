@@ -2632,6 +2632,7 @@
   "sessions.askQuestion.noteLabel": "Additional context (optional)",
   "sessions.askQuestion.continuing": "Continuing",
   "sessions.askQuestion.counter": "Question {{current}}/{{total}}",
+  "sessions.askQuestion.draftRecovered": "Question closed — your typed text was moved to the message box.",
   "sessions.askQuestion.goToQuestion": "Go to question {{n}}",
   "sessions.askQuestion.next": "Next",
   "sessions.askQuestion.prev": "Prev",

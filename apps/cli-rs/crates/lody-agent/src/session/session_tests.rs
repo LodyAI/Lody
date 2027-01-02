@@ -112,6 +112,103 @@ fn ask_user_question_elicitation_bridges_answer_cancel_and_decline() {
 }
 
 #[test]
+fn async_elicitation_survives_turn_cancel_and_cancels_on_close() {
+    let mut st = ConnState::new("codex");
+    st.phase = ConnPhase::InTurn {
+        version: AcpProtocolVersion::V2,
+        session_id: "s-async".into(),
+        prompt_rpc_id: 1,
+        v2_prompt_accepted: true,
+    };
+    let params = json!({
+        "mode": "form",
+        "sessionId": "s-async",
+        "toolCallId": "tc-async",
+        "message": "Input requested",
+        "_meta": {
+            "ai.lody/elicitation": { "version": 1 },
+            "codex": { "delivery": "async" }
+        },
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "choice": {
+                    "type": "string",
+                    "title": "Choice",
+                    "description": "Which option?",
+                    "oneOf": [{ "const": "a", "title": "A" }, { "const": "b", "title": "B" }]
+                }
+            }
+        }
+    });
+    let emitted = st
+        .apply(ConnEvent::ElicitationRequested {
+            request_id: "e-async-1".into(),
+            raw_id: json!(101),
+            params: params.clone(),
+            property_order: Vec::new(),
+            now_ms: 1_000,
+        })
+        .unwrap();
+    assert!(matches!(
+        emitted.as_slice(),
+        [ConnEffect::EmitEvent(AcpInboundEvent::PermissionRequest {
+            meta: Some(meta),
+            ..
+        })] if meta["codex"]["delivery"] == "async"
+    ));
+
+    let cancelled = st.apply(ConnEvent::CancelTurn).unwrap();
+    assert!(
+        !cancelled
+            .iter()
+            .any(|e| matches!(e, ConnEffect::ReplyElicitationCancelled { raw_id } if raw_id == &json!(101))),
+        "async elicitation must survive CancelTurn"
+    );
+
+    let replied = st
+        .apply(ConnEvent::ReplyPermission {
+            request_id: "e-async-1".into(),
+            outcome_json: json!({
+                "outcome": "selected",
+                "optionId": "answer",
+                "_meta": {
+                    "lody": { "elicitation": { "version": 1, "answers": { "choice": "a" } } }
+                }
+            }),
+        })
+        .unwrap();
+    assert!(matches!(
+        replied.as_slice(),
+        [ConnEffect::WriteJson(msg)]
+            if msg["id"] == 101 && msg["result"]["action"] == "accept"
+    ));
+
+    // A still-open async elicitation received after the turn settles is cancelled when the connection closes.
+    let _ = st
+        .apply(ConnEvent::FinishTurn {
+            rpc_id: None,
+            outcome: Ok("cancelled".into()),
+        })
+        .unwrap();
+    drop(
+        st.apply(ConnEvent::ElicitationRequested {
+            request_id: "e-async-2".into(),
+            raw_id: json!(102),
+            params,
+            property_order: Vec::new(),
+            now_ms: 2_000,
+        })
+        .unwrap(),
+    );
+    let closed = st.apply(ConnEvent::BeginClosing).unwrap();
+    assert!(closed.iter().any(|e| matches!(
+        e,
+        ConnEffect::ReplyElicitationCancelled { raw_id } if raw_id == &json!(102)
+    )));
+}
+
+#[test]
 fn one_permission_prompt_can_be_rejected_immediately_and_replied_to_only_once() {
     let mut st = ConnState::new("custom:test");
     let options = vec![
