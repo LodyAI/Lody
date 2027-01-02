@@ -7932,6 +7932,7 @@
   "e2ee.recovery.passwordChangeTitle": "復元パスワードを変更",
   "e2ee.recovery.passwordCurrentLabel": "現在の復元パスワード",
   "e2ee.recovery.passwordLabel": "復元パスワード",
+  "e2ee.recovery.passwordNewLabel": "新しい復元パスワード",
   "e2ee.recovery.passwordPlaceholder": "12文字以上",
   "e2ee.recovery.passwordConfirmLabel": "復元パスワード（確認）",
   "e2ee.recovery.passwordLengthHint": "12文字以上。パスワードマネージャーへの保存を推奨します。",

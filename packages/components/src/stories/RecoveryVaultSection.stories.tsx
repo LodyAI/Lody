@@ -499,6 +499,7 @@ export const ChangePassword: Story = {
     const body = within(document.body);
     await userEvent.click(await body.findByRole('menuitem', { name: 'Change' }));
     await expect(await body.findByTestId('e2ee-recovery-current-password')).toBeVisible();
+    await expect(body.getByLabelText('New recovery password')).toBeVisible();
   },
 };
 

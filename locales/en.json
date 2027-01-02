@@ -8224,6 +8224,7 @@
   "e2ee.recovery.passwordChangeTitle": "Change recovery password",
   "e2ee.recovery.passwordCurrentLabel": "Current recovery password",
   "e2ee.recovery.passwordLabel": "Recovery password",
+  "e2ee.recovery.passwordNewLabel": "New recovery password",
   "e2ee.recovery.passwordPlaceholder": "At least 12 characters",
   "e2ee.recovery.passwordConfirmLabel": "Confirm recovery password",
   "e2ee.recovery.passwordLengthHint": "At least 12 characters. Store it in a password manager.",

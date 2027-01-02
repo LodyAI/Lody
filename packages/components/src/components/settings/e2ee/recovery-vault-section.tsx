@@ -2474,6 +2474,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
                 setPassword={setNextPassword}
                 setConfirmPassword={setConfirmPassword}
                 busy={busy}
+                replacesCurrent={passwordDialog === 'change'}
               />
               {dialogError && (
                 <Alert.Root tone="danger">
