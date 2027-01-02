@@ -566,6 +566,9 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
     compromised?: boolean;
     availableMethods?: readonly RecoveryUnlockMethod[];
   }>();
+  /** What the add or replace dialog still says while it closes. */
+  const [lastSwitchAdd, setLastSwitchAdd] = useState(switchAdd);
+  if (switchAdd && switchAdd !== lastSwitchAdd) setLastSwitchAdd(switchAdd);
 
   useEffect(
     () => () => {
@@ -2638,19 +2641,19 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
       </AlertDialog.Root>
       <RecoverySwitchAddDialog
         open={switchAdd !== undefined}
-        targetMethod={switchAdd?.method ?? null}
+        targetMethod={lastSwitchAdd?.method ?? null}
         canAdd={
-          switchAdd?.replaceOnly
+          lastSwitchAdd?.replaceOnly
             ? false
-            : switchAdd?.method === 'file'
+            : lastSwitchAdd?.method === 'file'
               ? Boolean(saveFile)
-              : switchAdd?.method === 'password'
+              : lastSwitchAdd?.method === 'password'
                 ? Boolean(setPassword)
                 : true
         }
-        replaceOnly={switchAdd?.replaceOnly === true}
-        compromised={switchAdd?.compromised === true}
-        availableMethods={switchAdd?.availableMethods}
+        replaceOnly={lastSwitchAdd?.replaceOnly === true}
+        compromised={lastSwitchAdd?.compromised === true}
+        availableMethods={lastSwitchAdd?.availableMethods}
         onMethodChange={(nextMethod) => {
           setDialogError(null);
           if (nextMethod === 'passkey') {
@@ -2683,7 +2686,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
         }
         requiresFileToAdd={hasFile && !activePasskey && !hasPassword}
         uncoveredWorkspaces={plan?.uncovered ?? []}
-        defaultPasskeyLabel={switchAdd?.defaultPasskeyLabel ?? ''}
+        defaultPasskeyLabel={lastSwitchAdd?.defaultPasskeyLabel ?? ''}
         busy={busy}
         errorKey={dialogError}
         onClose={closeSwitchAddDialog}
