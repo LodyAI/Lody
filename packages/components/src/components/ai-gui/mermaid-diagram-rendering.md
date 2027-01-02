@@ -19,11 +19,16 @@ why they read the way they do. Coverage:
   images and embedded stylesheets are excluded.
 - Links and images are disabled. An agent's diagram must not make the desktop
   fetch a remote image or carry a navigable link.
-- Diagram colors come from the app palette, never from the markup. The
-  markdown stylesheet maps `--pele-*` to theme tokens on the block, so an inline
-  diagram matches Lody Light or Vesper and switches without re-rendering, and
-  the SVG cache is keyed by source alone. Labels use the prose foreground; chart
-  series keep Pele's categorical palette, since status tokens carry meaning.
+- The markdown stylesheet maps Pele's default colors (`--pele-*`) to theme
+  tokens on the block. An inline diagram switches between Lody Light and
+  Vesper without re-rendering, so the SVG cache is keyed by source alone.
+  Labels use the prose foreground. Chart series keep Pele's categorical
+  palette, since status tokens carry meaning.
+- A flowchart node with a fixed, opaque fill from `style` or `classDef` needs
+  its own ink when it would otherwise inherit the theme's prose color.
+  Pick the higher-contrast black or white on the sanitized SVG before caching.
+  The result depends only on the fill, so it survives theme changes and export.
+  Keep explicit label colors and leave translucent fills to the theme.
 - A copy that leaves the block carries resolved plain colors:
   `resolveMermaidColors` reads them where the diagram sits, and SVG/PNG download
   (`withMermaidColors`) and the portalled viewer clone (`applyMermaidColors`)

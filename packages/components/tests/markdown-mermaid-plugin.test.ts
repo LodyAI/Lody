@@ -21,6 +21,47 @@ describe('markdown mermaid rendering', () => {
     expect(svg).toContain('Start');
   });
 
+  it('contrasts inherited labels with light and dark flowchart node fills', async () => {
+    const svg = await renderMarkdownMermaidSvg(
+      [
+        'flowchart LR',
+        '  A[Draft] --> B{Review}:::dark --> C[Done]',
+        '  style A fill:#dbeafe,stroke:#2563eb',
+        '  classDef dark fill:#123',
+      ].join('\n')
+    );
+    const host = document.createElement('div');
+    host.innerHTML = svg;
+    expect(host.querySelector<SVGElement>('rect')?.style.fill).toBe('#dbeafe');
+    expect(host.querySelector<SVGElement>('polygon')?.style.fill).toBe('#123');
+    const labels = [...host.querySelectorAll('text')];
+    expect(labels.map((label) => [label.textContent, label.getAttribute('fill')])).toEqual([
+      ['Draft', '#000'],
+      ['Review', '#fff'],
+      ['Done', null],
+    ]);
+  });
+
+  it('leaves explicit label colors and translucent node fills alone', async () => {
+    const svg = await renderMarkdownMermaidSvg(
+      [
+        'graph LR',
+        '  A[Draft]:::custom --> B[Review] --> C[Done]',
+        '  classDef custom fill:#dcfce7,color:#14532d',
+        '  style B fill:#fffa',
+        '  style C fill:#fff,fill-opacity:0.2',
+      ].join('\n')
+    );
+    const host = document.createElement('div');
+    host.innerHTML = svg;
+    const labels = [...host.querySelectorAll('text')];
+    expect(labels.map((label) => label.style.fill || label.getAttribute('fill'))).toEqual([
+      '#14532d',
+      null,
+      null,
+    ]);
+  });
+
   it('renders diagram types the previous renderer showed as source', async () => {
     const pie = await renderMarkdownMermaidSvg(
       ['pie title Pets', '  "Dogs" : 40', '  "Cats" : 60'].join('\n')
