@@ -381,6 +381,12 @@ opened workspace joined under the original `lookupId`, the requester marks its o
 announcement approved in the background. Key reception continues even if the notice
 fails and the announcement stays visible until expiry.
 
+Opening one workspace does not end a partial request. An omitted workspace may
+have been unticked or its admission may still be retried. The coordinator checks
+with backoff until the original deadline and installs only verified approvals.
+Starting another pairing can immediately retire this coordinator's own partial
+request by lookup ID once no approved installation is pending.
+
 An approving device first verifies its retained local identity before presenting an
 announcement. Nothing is signed until the person types, pastes or scans the new device's
 code: `verifyAutomaticPairingCode(id, code)` has the host fetch and authenticate the

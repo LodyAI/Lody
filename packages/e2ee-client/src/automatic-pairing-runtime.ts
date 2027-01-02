@@ -207,7 +207,7 @@ const hasPendingApprovedSiblings = (
         item.approval === 'approved'
     )
   );
-const shouldReleaseSettledPartialApproval = (
+const isSettledPartialApproval = (
   state: E2eeAccountPairingRequestState | null | undefined
 ): boolean =>
   Boolean(
@@ -306,23 +306,16 @@ export function makeAutomaticPairingRuntime(options: {
     siblingSettlement = null;
     current.cancel();
   };
-  const releaseSettledPartialApproval = (
-    lookupId: string,
-    state: E2eeAccountPairingRequestState | null | undefined
-  ) =>
-    shouldReleaseSettledPartialApproval(state) && runtime.cancelAccountPairing
-      ? Effect.asVoid(
-          Effect.result(
-            promise(() => runtime.cancelAccountPairing!({ expectedLookupId: lookupId }))
-          )
-        )
-      : Effect.void;
   const ensureSiblingSettlement = (
-    lookupId: string,
-    expiresAt: number,
-    primaryWorkspaceId: string
+    value: RequesterEntry,
+    state: E2eeAccountPairingRequestState | null | undefined
   ) => {
     if (closed || !runtime.accountPairingRequest) return;
+    const lookupId = requesterLookupIdOf(value.state);
+    const { expiresAt, workspaceId: primaryWorkspaceId } = value.context;
+    if (!lookupId || state?.lookupId !== lookupId || !isRequesterAdmitted(value.state)) return;
+    if (!hasPendingApprovedSiblings(state, primaryWorkspaceId) && !isSettledPartialApproval(state))
+      return;
     if (siblingSettlement?.lookupId === lookupId) return;
     stopSiblingSettlement();
     const cancelSignal = Deferred.makeUnsafe<void>();
@@ -339,12 +332,19 @@ export function makeAutomaticPairingRuntime(options: {
     void options
       .run(
         Effect.gen(function* () {
-          for (let attempt = 0; attempt < siblingMaxAttempts; attempt++) {
+          let interval = siblingIntervalMs;
+          let attempts = 0;
+          while (attempts < siblingMaxAttempts) {
+            if (cancelled || closed || (account && options.account() !== account)) return;
+            const remaining = expiresAt - (yield* now);
+            if (remaining <= 0) return;
+            yield* Effect.raceFirst(
+              siblingSleep(Math.min(interval, remaining)),
+              Deferred.await(cancelSignal)
+            );
             if (cancelled || closed || (account && options.account() !== account)) return;
             if ((yield* now) >= expiresAt) return;
-            yield* Effect.raceFirst(siblingSleep(siblingIntervalMs), Deferred.await(cancelSignal));
-            if (cancelled || closed || (account && options.account() !== account)) return;
-            if ((yield* now) >= expiresAt) return;
+            attempts++;
             const next = yield* Effect.result(promise(() => runtime.accountPairingRequest!()));
             if (cancelled || closed || (account && options.account() !== account)) return;
             if (Result.isFailure(next)) {
@@ -352,11 +352,15 @@ export function makeAutomaticPairingRuntime(options: {
               continue;
             }
             const current = next.success;
-            if (!current || (current.lookupId && current.lookupId !== lookupId)) return;
-            if (!hasPendingApprovedSiblings(current, primaryWorkspaceId)) {
-              yield* releaseSettledPartialApproval(lookupId, current);
-              return;
-            }
+            if (current?.lookupId !== lookupId) return;
+            if (hasPendingApprovedSiblings(current, primaryWorkspaceId)) {
+              interval = siblingIntervalMs;
+            } else if (isSettledPartialApproval(current)) {
+              // An omission may be an unticked workspace or an admission still being retried.
+              // Back off until the original deadline without spending the install retry budget.
+              interval = Math.min(interval * 2, 30_000);
+              attempts = 0;
+            } else return;
           }
         })
       )
@@ -751,12 +755,7 @@ export function makeAutomaticPairingRuntime(options: {
         promise(() => runtime.accountPairingRequest?.() ?? Promise.resolve(null))
       );
       yield* updateKeys(value);
-      const lookupId = requesterLookupIdOf(value.state);
-      if (lookupId && Result.isSuccess(latest)) {
-        if (hasPendingApprovedSiblings(latest.success, value.context.workspaceId))
-          ensureSiblingSettlement(lookupId, value.context.expiresAt, value.context.workspaceId);
-        else yield* releaseSettledPartialApproval(lookupId, latest.success);
-      }
+      if (Result.isSuccess(latest)) ensureSiblingSettlement(value, latest.success);
       return snapshotRequester(value);
     }
     if (value.state._tag === 'Terminal') return snapshotRequester(value);
@@ -773,7 +772,6 @@ export function makeAutomaticPairingRuntime(options: {
       );
     const completeJoinedWorkspace = (state: E2eeAccountPairingRequestState) =>
       Effect.gen(function* () {
-        const lookupId = requesterLookupIdOf(value.state) ?? state.lookupId;
         // Settings can approve the displayed code without ever opening the inbox.
         // Only this waiting entry binds the host's original to its discovery id.
         if (
@@ -793,11 +791,7 @@ export function makeAutomaticPairingRuntime(options: {
         }
         toAdmittedSyncing(value);
         yield* updateKeys(value);
-        if (lookupId) {
-          if (hasPendingApprovedSiblings(state, hint.workspaceId))
-            ensureSiblingSettlement(lookupId, value.context.expiresAt, hint.workspaceId);
-          else yield* releaseSettledPartialApproval(lookupId, state);
-        }
+        ensureSiblingSettlement(value, state);
         return snapshotRequester(value);
       });
     if (value.state._tag === 'Preparing') {
@@ -821,7 +815,25 @@ export function makeAutomaticPairingRuntime(options: {
           }
           targetOnly = true;
         }
-        if (retained?.status === 'waiting') return yield* Effect.fail(refuse('pairing-elsewhere'));
+        if (retained?.status === 'waiting') {
+          const expectedLookupId = retained.lookupId;
+          if (
+            !expectedLookupId ||
+            !runtime.cancelAccountPairing ||
+            retained.direction !== 'requester-shows' ||
+            !isSettledPartialApproval(retained) ||
+            ![...requesting.values()].some(
+              (other) =>
+                isRequesterAdmitted(other.state) &&
+                requesterLookupIdOf(other.state) === expectedLookupId
+            )
+          )
+            return yield* Effect.fail(refuse('pairing-elsewhere'));
+          yield* check();
+          yield* promise(() => runtime.cancelAccountPairing!({ expectedLookupId }));
+          stopSiblingSettlement(expectedLookupId);
+          yield* check();
+        }
         advanceRequester(value, 'Preparing', {
           _tag: 'Preparing',
           attempted: true,

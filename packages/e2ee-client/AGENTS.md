@@ -118,12 +118,10 @@ and [platform rules](../platform/AGENTS.md) before changing these boundaries.
   verified under the entered 128-bit code; the relay never carries that code, and a
   wrong code ends nothing. Under an approver-shown code, scanning
   only submits a request: it signs the ticked workspaces after an explicit click.
-  Approvers publish only once every admitted workspace has its
-  invitation, so `omitted` coverage is exact. Offline account pairing stays
-  `waiting` until all requested workspaces join (supporting multiple approvers);
-  single-approver automatic pairing releases its underlying request once every
-  approved workspace settles and retries remaining approved siblings in bounded
-  background work after the opened workspace joins.
+  Offline pairing supports multiple approvers. Automatic pairing keeps checking
+  partial approvals until expiry: `omitted` can change on retry. A new request
+  may replace only this coordinator's own partial request once all approved
+  workspaces settle, by exact lookup ID.
 - Requester listings open only the workspaces a request names. Cached history saves
   downloads, never verification.
 
