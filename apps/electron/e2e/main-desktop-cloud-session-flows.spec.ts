@@ -167,15 +167,70 @@ async function runSessionFlowsSuite(mode: 'roost' | 'loro', testInfo: TestInfo) 
     console.log(tag, 'model after restart:', afterRestartEv?.outcome)
 
     // ------------------------------------------------------------------
+    // 1a. Real wheel scroll up to first message (m1) must stay in viewport
+    //     without snapping back to bottom, then wheel back down to latest.
+    // ------------------------------------------------------------------
+    const scrollViewport = page2.locator('[data-conversation-scroll-engine]').first()
+    await expect(scrollViewport).toBeVisible({ timeout: 10000 })
+    const isInsideViewport = async (target: ReturnType<Page['locator']>): Promise<boolean> => {
+      const vpBox = await scrollViewport.boundingBox()
+      const elBox = await target.boundingBox().catch(() => null)
+      if (!vpBox || !elBox || elBox.height <= 0) return false
+      return elBox.y + elBox.height > vpBox.y + 4 && elBox.y < vpBox.y + vpBox.height - 4
+    }
+    const vpBox = await scrollViewport.boundingBox()
+    expect(vpBox, 'conversation viewport must have a layout box').not.toBeNull()
+    await page2.mouse.move(vpBox!.x + vpBox!.width / 2, vpBox!.y + vpBox!.height / 2)
+
+    const firstMsgLoc = scrollViewport.getByText(m1, { exact: false }).first()
+    const latestMsgLoc = scrollViewport.getByText(`Echo: [MARK:${m3}]`, { exact: false }).first()
+    const startedAboveViewport = !(await isInsideViewport(firstMsgLoc))
+    for (let step = 0; step < 25; step += 1) {
+      if (await isInsideViewport(firstMsgLoc)) break
+      await page2.mouse.wheel(0, -800)
+      await page2.evaluate(
+        () =>
+          new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))
+      )
+    }
+    expect(
+      await isInsideViewport(firstMsgLoc),
+      `real mouse.wheel up must bring first message (${m1}) inside viewport (startedAbove=${startedAboveViewport})`
+    ).toBe(true)
+    await observeAbsenceWindow(
+      800,
+      'verify real wheel scroll up holds first message inside viewport without snapping back',
+      (ev) => d.recordBackendEvent(ev.stage, ev.detail)
+    )
+    expect(
+      await isInsideViewport(firstMsgLoc),
+      `first message (${m1}) must stay inside viewport after wheel scroll up (not pulled back to bottom)`
+    ).toBe(true)
+
+    for (let step = 0; step < 25; step += 1) {
+      if (await isInsideViewport(latestMsgLoc)) break
+      await page2.mouse.wheel(0, 800)
+      await page2.evaluate(
+        () =>
+          new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))
+      )
+    }
+    expect(
+      await isInsideViewport(latestMsgLoc),
+      `real mouse.wheel down must bring latest reply (${m3}) inside viewport`
+    ).toBe(true)
+
+    // ------------------------------------------------------------------
     // 1b. Fork session (continues conversing with preserved history)
     // ------------------------------------------------------------------
-    let forkBtn = page2.getByRole('button', { name: 'Fork session', exact: true }).first()
+    // Target the fork action on the latest reply (inside the viewport), not turn 1 above it.
+    let forkBtn = page2.getByRole('button', { name: 'Fork session', exact: true }).last()
     let forkBtnVisible = await forkBtn.isVisible().catch(() => false)
     if (!forkBtnVisible) {
       const moreBtn = page2
         .locator('button[aria-label="More options"], button[aria-haspopup="menu"]')
         .filter({ has: page2.locator('svg') })
-        .first()
+        .last()
       if (await moreBtn.isVisible().catch(() => false)) {
         await moreBtn.click()
         const menuFork = page2.getByRole('menuitem', { name: /Fork/i }).first()
@@ -187,51 +242,44 @@ async function runSessionFlowsSuite(mode: 'roost' | 'loro', testInfo: TestInfo) 
         }
       }
     }
-    let forkedSessionId: string | null = null
-    let forkHistoryVisible = false
-    let forkReplyOk = false
-    let forkAcpSeen = false
-    if (forkBtnVisible) {
-      await forkBtn.click()
-      const forkMenu = page2
-        .locator('[role="menu"], [role="dialog"], [data-radix-popper-content-wrapper]')
-        .first()
-      const forkMenuText = (await forkMenu.textContent({ timeout: 5000 }).catch(() => '')) ?? ''
-      console.log(tag, 'fork menu text:', JSON.stringify(forkMenuText))
-      const forkItem = forkMenu
-        .locator('[role="menuitem"], button')
-        .filter({ hasText: /New session|Standalone|Current|Fork/i })
-        .first()
-      if (await forkItem.isVisible().catch(() => false)) {
-        await forkItem.click()
-        await d
-          .waitFor(
-            'route to switch to forked session',
-            () => {
-              const cur = routePath(page2)
-              return cur.includes('/sessions/') && !cur.endsWith(`/${sessionId}`)
-            },
-            { timeoutMs: 25000 }
-          )
-          .catch(() => undefined)
-        const maybeForked = routePath(page2).split('/').at(-1)
-        if (maybeForked && maybeForked !== sessionId) {
-          forkedSessionId = maybeForked
-          const fViewport = page2.locator('[data-conversation-scroll-engine]')
-          forkHistoryVisible = await fViewport
-            .getByText(`Echo: [MARK:${m1}]`, { exact: false })
-            .first()
-            .isVisible({ timeout: 15000 })
-            .catch(() => false)
-          const fMarker = d.rng.token(`${mode}-fork`)
-          await sendAndWaitEcho(d, page2, fMarker)
-          forkReplyOk = true
-          forkAcpSeen = (await d.readAcpEvents()).some((ev) => ev.event === 'session-fork')
-        }
-      } else {
-        await page2.keyboard.press('Escape')
-      }
-    }
+    expect(forkBtnVisible, 'Expected Fork session button or menu item to be visible').toBe(true)
+    await expect(forkBtn).toBeVisible({ timeout: 10000 })
+    await forkBtn.click()
+    const forkMenu = page2
+      .locator('[role="menu"], [role="dialog"], [data-radix-popper-content-wrapper]')
+      .first()
+    const forkMenuText = (await forkMenu.textContent({ timeout: 5000 }).catch(() => '')) ?? ''
+    console.log(tag, 'fork menu text:', JSON.stringify(forkMenuText))
+    const forkItem = forkMenu
+      .locator('[role="menuitem"], button')
+      .filter({ hasText: /New session|Standalone|Current|Fork/i })
+      .first()
+    await expect(forkItem, `Expected fork option inside menu: ${forkMenuText}`).toBeVisible({
+      timeout: 5000
+    })
+    await forkItem.click()
+    await d.waitFor(
+      'route to switch to forked session',
+      () => {
+        const cur = routePath(page2)
+        return cur.includes('/sessions/') && !cur.endsWith(`/${sessionId}`)
+      },
+      { timeoutMs: 25000 }
+    )
+    const forkedSessionId = routePath(page2).split('/').at(-1) ?? null
+    expect(forkedSessionId, 'Expected route to switch to a new forked session id').toBeTruthy()
+    expect(forkedSessionId).not.toBe(sessionId)
+    const fViewport = page2.locator('[data-conversation-scroll-engine]')
+    const forkHistoryVisible = await fViewport
+      .getByText(`Echo: [MARK:${m1}]`, { exact: false })
+      .first()
+      .isVisible({ timeout: 15000 })
+      .catch(() => false)
+    expect(forkHistoryVisible, `Expected forked session history to include ${m1}`).toBe(true)
+    const fMarker = d.rng.token(`${mode}-fork`)
+    await sendAndWaitEcho(d, page2, fMarker)
+    const forkReplyOk = true
+    const forkAcpSeen = (await d.readAcpEvents()).some((ev) => ev.event === 'session-fork')
     console.log(
       tag,
       'fork result:',
@@ -240,7 +288,8 @@ async function runSessionFlowsSuite(mode: 'roost' | 'loro', testInfo: TestInfo) 
         forkedSessionId,
         forkHistoryVisible,
         forkReplyOk,
-        forkAcpSeen
+        forkAcpSeen,
+        startedAboveViewport
       })
     )
 
@@ -463,8 +512,8 @@ async function runSessionFlowsSuite(mode: 'roost' | 'loro', testInfo: TestInfo) 
       // Now remove the failed message and check if blockedToken unblocks!
       const removeBtn = viewport2
         .getByRole('button', { name: /Remove local copy|Remove|Delete/i })
-        .first()
-      const editBtn = viewport2.getByRole('button', { name: 'Edit', exact: true }).first()
+        .last()
+      const editBtn = viewport2.getByRole('button', { name: 'Edit', exact: true }).last()
       if (await editBtn.isVisible().catch(() => false)) {
         await editBtn.click()
         await observeAbsenceWindow(500, 'allow edit action to settle', (ev) =>

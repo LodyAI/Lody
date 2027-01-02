@@ -280,19 +280,19 @@ test('main desktop cloud session ops: startup health, model switch, draft restar
 
     // 6b. Check Fork / sub-session menu availability on the Roost session.
     await page2.locator('[role="tab"]').first().click()
-    const forkBtn = page2.getByRole('button', { name: 'Fork session', exact: true }).first()
-    const forkVisible = await forkBtn.isVisible().catch(() => false)
-    console.log('[session-ops] fork session button visible:', forkVisible)
-    if (forkVisible) {
-      await forkBtn.click()
-      const forkMenuText = await page2
-        .locator('[role="menu"], [role="dialog"], [data-radix-popper-content-wrapper]')
-        .first()
-        .textContent({ timeout: 5000 })
-        .catch(() => '(no fork menu)')
-      console.log('[session-ops] fork menu text:', JSON.stringify(forkMenuText))
-      await page2.keyboard.press('Escape')
-    }
+    const forkBtn = page2.getByRole('button', { name: 'Fork session', exact: true }).last()
+    await expect(forkBtn, 'Expected Fork session button to be visible').toBeVisible({
+      timeout: 10000
+    })
+    console.log('[session-ops] fork session button visible: true')
+    await forkBtn.click()
+    const forkMenuText = await page2
+      .locator('[role="menu"], [role="dialog"], [data-radix-popper-content-wrapper]')
+      .first()
+      .textContent({ timeout: 5000 })
+      .catch(() => '(no fork menu)')
+    console.log('[session-ops] fork menu text:', JSON.stringify(forkMenuText))
+    await page2.keyboard.press('Escape')
 
     // 7. Archive via sidebar context menu and Delete permanently in Archive view.
     const projectGroup = page2
