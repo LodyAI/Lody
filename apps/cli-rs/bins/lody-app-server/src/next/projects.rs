@@ -3,10 +3,10 @@
 //! Enforces the same owner-checked default local plaintext workspace boundary as
 //! `local_conversation.rs`, strips raw filesystem paths from renderer responses,
 //! and only accepts local directory paths through explicit host-side chooser helpers.
-use super::{Host, port};
+use super::Host;
 use lody_app::{AppQuery, AppResponse, VerifiedPrincipal};
 use lody_app_protocol::next::*;
-use lody_ports::{PortError, PortErrorKind, PortResult};
+use lody_ports::{PortError, PortResult};
 use lody_runtime::DaemonRuntime;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -351,6 +351,7 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lody_ports::PortErrorKind;
 
     #[test]
     fn rejects_renderer_supplied_paths_commands_and_unknown_fields() {

@@ -1971,11 +1971,11 @@ fn main() -> ExitCode {
                 Arc::clone(&ids),
                 pair_runtime_profile.take(),
             )
-            .and_then(|(rt, hub, bundle)| {
+            .map(|(rt, hub, bundle)| {
                 if let Err(error) = bundle.bind_and_restore_sync(&rt, hub, None) {
                     lody_telemetry::tracing::warn!(%error, "could not restore encrypted workspaces");
                 }
-                Ok(rt)
+                rt
             });
             #[cfg(not(feature = "connected"))]
             let compose_res = compose_runtime(

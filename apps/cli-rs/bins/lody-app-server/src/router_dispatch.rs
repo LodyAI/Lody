@@ -766,10 +766,12 @@ impl PendingRequestWork {
                         );
                         #[cfg(feature = "desktop-next")]
                         {
-                            crate::router_helpers::next_wire::scope_next_request_log_context(
-                                &method,
-                                &req_id_str,
-                                ui_call,
+                            Box::pin(
+                                crate::router_helpers::next_wire::scope_next_request_log_context(
+                                    &method,
+                                    &req_id_str,
+                                    ui_call,
+                                ),
                             )
                             .await;
                         }

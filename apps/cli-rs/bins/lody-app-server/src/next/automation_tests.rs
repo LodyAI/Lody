@@ -1,6 +1,6 @@
 use super::*;
 use lody_app_protocol::next::{MachineId, WorkspaceId};
-use lody_ports::UserId;
+use lody_ports::{PortErrorKind, UserId};
 use serde_json::json;
 
 fn test_owner(ws: &str, user: &str, machine: &str) -> Owner {

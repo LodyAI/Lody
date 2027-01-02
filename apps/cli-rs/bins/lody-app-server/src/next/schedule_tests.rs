@@ -1,6 +1,7 @@
 use super::*;
 use crate::assembly::{DaemonSubsystemConfig, DaemonSubsystemFactory, LocalDaemonSubsystemFactory};
 use lody_app_protocol::next::{MachineId, WorkspaceId};
+use lody_ports::PortErrorKind;
 use lody_ports::{
     ClockPort, IdGeneratorPort, ScheduleDestination, ScheduleMisfirePolicy, ScheduleOverlapPolicy,
     ScheduleRepoPort, ScheduleRetryPolicy, SequentialIdGenerator, StorageLeaseMode, UserId,

@@ -603,7 +603,7 @@ impl ConnectionSession {
         match self.prepare_text(raw) {
             DispatchOutcome::Done(directive) => directive,
             DispatchOutcome::AsyncWork(work) => {
-                (*work).execute().await;
+                Box::pin((*work).execute()).await;
                 ConnectionDirective::Continue
             }
         }

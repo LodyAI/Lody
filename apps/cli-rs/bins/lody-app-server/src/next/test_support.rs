@@ -135,10 +135,10 @@ impl Window {
             let result = match action {
                 TestHostAction::Rewrite => Box::pin(host.rewrite(data)).await,
                 TestHostAction::Automation => Box::pin(host.automation(data)).await,
-                TestHostAction::Inbox => host.inbox(data).await,
-                TestHostAction::Manage => host.manage(data).await,
-                TestHostAction::Doc => host.doc(data).await,
-                TestHostAction::Queue => host.queue(data).await,
+                TestHostAction::Inbox => Box::pin(host.inbox(data)).await,
+                TestHostAction::Manage => Box::pin(host.manage(data)).await,
+                TestHostAction::Doc => Box::pin(host.doc(data)).await,
+                TestHostAction::Queue => Box::pin(host.queue(data)).await,
             };
             host.verify().await?;
             wire(result?)

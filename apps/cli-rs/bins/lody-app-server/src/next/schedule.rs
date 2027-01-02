@@ -16,7 +16,7 @@ use lody_ports::data_plane::{
     ScheduleDefinitionView, ScheduleEditExpectation, ScheduleListResult, ScheduleRecord,
     ScheduleSummary,
 };
-use lody_ports::{PortError, PortErrorKind, validate_schedule_identifier};
+use lody_ports::{PortError, validate_schedule_identifier};
 use lody_runtime::DaemonRuntime;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};

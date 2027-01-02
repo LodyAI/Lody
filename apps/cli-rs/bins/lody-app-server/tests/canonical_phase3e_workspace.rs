@@ -936,23 +936,22 @@ async fn phase3e_workspace_views_and_29_commands_roundtrip_over_uds() {
     .await;
     let mut moved_sec_opt: Option<Value> = None;
     let mut saw_nav_push = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while (moved_sec_opt.is_none() || !saw_nav_push) && tokio::time::Instant::now() < deadline {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        match tokio::time::timeout(remaining, ui.recv_json()).await {
-            Ok(msg)
+    // A timeout leaves the missing part unset, and the assertions below name it.
+    drop(
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while moved_sec_opt.is_none() || !saw_nav_push {
+                let msg = ui.recv_json().await;
                 if msg.get("method").and_then(Value::as_str) == Some(METHOD_VIEW_CHANGED)
-                    && msg["params"]["watchId"].as_u64() == Some(nav_watch_id) =>
-            {
-                saw_nav_push = true;
+                    && msg["params"]["watchId"].as_u64() == Some(nav_watch_id)
+                {
+                    saw_nav_push = true;
+                } else if msg.get("id").and_then(Value::as_i64) == Some(51) {
+                    moved_sec_opt = Some(msg);
+                }
             }
-            Ok(msg) if msg.get("id").and_then(Value::as_i64) == Some(51) => {
-                moved_sec_opt = Some(msg);
-            }
-            Ok(_) => continue,
-            Err(_) => break,
-        }
-    }
+        })
+        .await,
+    );
     let moved_sec = moved_sec_opt.expect("moveSection response");
     assert!(moved_sec.get("error").is_none(), "{moved_sec}");
     let moved_sec_res: NavigationMoveSectionResult =

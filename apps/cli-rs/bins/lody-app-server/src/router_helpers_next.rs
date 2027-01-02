@@ -528,10 +528,7 @@ pub(crate) struct ReplyInput {
 #[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct ValidatedReply {
-    pub(crate) user_turn_id: String,
-    pub(crate) assistant_id: String,
     pub(crate) generation: u64,
-    pub(crate) tool_call_id: String,
     pub(crate) decision: PermissionDecision,
 }
 
@@ -562,10 +559,7 @@ pub(crate) fn validate_interaction_reply(input: ReplyInput) -> Result<ValidatedR
     }
     let meta = validate_interaction_meta(input.meta)?;
     Ok(ValidatedReply {
-        user_turn_id: input.user_turn_id,
-        assistant_id: input.assistant_id,
         generation: input.generation,
-        tool_call_id: input.tool_call_id,
         decision: PermissionDecision {
             request_id: input.request_id,
             selected_option_id: input.selected_option_id,

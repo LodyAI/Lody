@@ -1,5 +1,5 @@
-#![expect(clippy::disallowed_methods, reason = "test helper task")]
 #![cfg(feature = "desktop-next")]
+#![expect(clippy::disallowed_methods, reason = "test helper task")]
 #![forbid(unsafe_code)]
 
 use lody_app_protocol::session_commands::{

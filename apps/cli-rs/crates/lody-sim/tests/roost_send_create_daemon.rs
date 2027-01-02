@@ -1419,20 +1419,16 @@ impl HoldingGate {
         }
     }
     fn wait_entered(&self, timeout: std::time::Duration) {
-        let mut guard = self.state.lock().expect("holding gate");
-        let deadline = std::time::Instant::now() + timeout;
-        while guard.1 == 0 {
-            let now = std::time::Instant::now();
-            assert!(
-                now < deadline,
-                "timed out waiting for HoldingSession::send_prompt to enter"
-            );
-            let (next, _) = self
-                .cvar
-                .wait_timeout(guard, deadline - now)
-                .expect("holding gate");
-            guard = next;
-        }
+        let guard = self.state.lock().expect("holding gate");
+        let (state, wait) = self
+            .cvar
+            .wait_timeout_while(guard, timeout, |state| state.1 == 0)
+            .expect("holding gate");
+        drop(state);
+        assert!(
+            !wait.timed_out(),
+            "timed out waiting for HoldingSession::send_prompt to enter"
+        );
     }
     fn release(&self) {
         let mut guard = self.state.lock().expect("holding gate");

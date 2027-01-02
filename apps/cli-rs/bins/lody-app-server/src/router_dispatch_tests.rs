@@ -862,7 +862,7 @@ async fn request_task_panic_returns_internal_for_reads_and_unconfirmed_for_write
         lane: DispatchLane::Business,
         id: RequestId::Number(7),
         req_id_str: "7".to_owned(),
-        method: METHOD_VIEW_READ.to_owned(),
+        method: lody_app_protocol::METHOD_VIEW_READ.to_owned(),
         workspace_id: Some("ws-1".to_owned()),
         req_start_ms: 0,
         #[cfg(feature = "desktop-next")]

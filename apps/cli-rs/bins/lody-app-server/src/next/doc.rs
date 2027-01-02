@@ -7,7 +7,7 @@ mod receipts;
 #[path = "doc_tests.rs"]
 mod tests;
 
-use super::{Host, parse, port, wire};
+use super::{Host, parse, wire};
 use lody_app_protocol::next::Error;
 use lody_client::desktop_workspace::next_doc::{Binding, Change, Document, Page, Position, Writer};
 use lody_ports::{PortError, PortErrorKind};

@@ -9,9 +9,7 @@
 use super::{Host, Owner, parse, wire};
 use lody_app::{AppQuery, AppResponse, VerifiedPrincipal, local_roost};
 use lody_app_protocol::next::{Error, SessionId};
-use lody_ports::{
-    AutomationActivityCursor, AutomationWaitState, PortError, PortErrorKind, is_local_workspace_id,
-};
+use lody_ports::{AutomationActivityCursor, AutomationWaitState, PortError, is_local_workspace_id};
 use lody_runtime::{DaemonRuntime, LocalWaitCancellation};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
