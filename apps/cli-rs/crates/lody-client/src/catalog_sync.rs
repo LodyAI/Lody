@@ -165,28 +165,52 @@ pub(crate) async fn flock_room_non_empty(
     workspace_id: &WorkspaceId,
     room: RoomKey,
 ) -> PortResult<bool> {
-    match repo_client
-        .raw_call(ClientRequest::FlockScanPage {
-            namespace: workspace_id.0.clone(),
-            room,
-            query: FlockScanQuery {
-                limit: Some(1),
-                ..FlockScanQuery::default()
-            },
-            budget: FlockReadBudget {
-                max_rows: 1,
-                max_bytes: FLOCK_SCAN_MAX_BYTES,
-            },
-            cursor: None,
-        })
-        .await
-    {
-        Ok(RpcResult::FlockPage { page, .. }) => Ok(page.entries.iter().any(|e| !e.deleted)),
-        Ok(other) => Err(PortError::new(
-            PortErrorKind::Internal,
-            format!("expected flock_page from non-empty check, got {other:?}"),
-        )),
-        Err(err) => Err(map_client_err(err)),
+    let mut cursor = None;
+    let mut page_size = 1usize;
+    loop {
+        match repo_client
+            .raw_call(ClientRequest::FlockScanPage {
+                namespace: workspace_id.0.clone(),
+                room: room.clone(),
+                query: FlockScanQuery {
+                    limit: Some(page_size),
+                    ..FlockScanQuery::default()
+                },
+                budget: FlockReadBudget {
+                    max_rows: page_size,
+                    max_bytes: FLOCK_SCAN_MAX_BYTES,
+                },
+                cursor: cursor.clone(),
+            })
+            .await
+        {
+            Ok(RpcResult::FlockPage { page, .. }) => {
+                if page.entries.iter().any(|e| !e.deleted) {
+                    return Ok(true);
+                }
+                if page.eof {
+                    return Ok(false);
+                }
+                let next_cursor = page.cursor;
+                if next_cursor.is_none() || next_cursor == cursor {
+                    return Err(PortError::new(
+                        PortErrorKind::Internal,
+                        "flock non-empty scan stopped advancing before eof",
+                    ));
+                }
+                // `FlockReadBudget::max_rows` counts tombstones, so advance past
+                // leading deleted rows instead of treating a tombstone as an empty room.
+                cursor = next_cursor;
+                page_size = 64;
+            }
+            Ok(other) => {
+                return Err(PortError::new(
+                    PortErrorKind::Internal,
+                    format!("expected flock_page from non-empty check, got {other:?}"),
+                ));
+            }
+            Err(err) => return Err(map_client_err(err)),
+        }
     }
 }
 
