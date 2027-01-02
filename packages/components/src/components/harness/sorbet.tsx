@@ -59,6 +59,7 @@ import {
   sorbetProvidersQueryOptions,
   sorbetQueryKeys,
   useSorbetHostSettingsQuery,
+  useSorbetPluginsConfigQuery,
   useSorbetPluginsQuery,
   type SorbetAuthCatalogStatus,
   type SorbetPluginsStatus,
@@ -571,6 +572,30 @@ export function useSorbetPlugins() {
     pluginsCapable,
     includeCompatibility,
     locale: i18n.resolvedLanguage || i18n.language,
+  });
+}
+
+/**
+ * Lightweight `plugins.json` config reader/writer on the selected harness
+ * machine (no filesystem or AST plugin scan). Used by plugin-backed settings
+ * panels such as `TweaksPanel`.
+ */
+export function useSorbetPluginsConfig() {
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const localMachineId = useAtomValue(localMachineIdAtom);
+  const localProbeAttempted = useAtomValue(localProbeAttemptedAtom);
+  const { machine, machineId, isLoading } = useHarnessMachine();
+  const effectiveLoading =
+    (!machine && isLoading) || (isElectronRenderer() && !localProbeAttempted);
+  const workspaceScope = runtime?.workspaceId ?? '';
+  const pluginsCapable = Boolean(machine && supportsSorbetPlugins(machine, localMachineId));
+
+  return useSorbetPluginsConfigQuery({
+    runtime,
+    workspaceId: workspaceScope,
+    machineId,
+    effectiveLoading,
+    pluginsCapable,
   });
 }
 
