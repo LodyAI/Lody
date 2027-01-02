@@ -31,6 +31,7 @@ use std::time::Duration;
 
 const MIN_REMOTE_PUSH_BACKOFF_MS: u64 = 1_000;
 const MAX_REMOTE_PUSH_BACKOFF_MS: u64 = 30_000;
+const STARTUP_LIST_ACTIVE_OPS_MAX_RETRIES: u32 = 5;
 const MAX_CONCURRENT_REMOTE_RECOVERY: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2653,27 +2654,117 @@ impl DaemonRuntime {
         crate::cloud_mounts::reconcile_cloud_catalog_mounts(self);
         self.remote_retry_state.bump_reconnect_epoch();
         self.wake_mounts_after_cloud_attach();
-        if let Ok(active) = self.deps.inbox.list_active_operations()
-            && !active.is_empty()
-            && let Ok(rt) = tokio::runtime::Handle::try_current()
-        {
-            let this = self.clone();
-            drop(rt.spawn(async move {
-                for op in &active {
-                    this.recover_remote_active_operation_on_startup(op).await;
-                }
-                if let Err(err) = tokio::task::spawn_blocking(move || {
-                    this.reconcile_active_operations_from_history();
-                })
-                .await
-                {
-                    lody_telemetry::tracing::warn!(
-                        error = %err,
-                        "mcp_remote_dispatch.reconcile_history_join"
-                    );
-                }
-            }));
+        self.spawn_startup_remote_op_recovery();
+    }
+
+    fn spawn_startup_remote_op_recovery(&self) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
         }
+        let Some(spawner) = self
+            .root_scope
+            .lock()
+            .as_ref()
+            .map(crate::task_scope::TaskScope::spawner)
+        else {
+            return;
+        };
+        let initial_active = match self.deps.inbox.list_active_operations() {
+            Ok(active) => Some(active),
+            Err(err) => {
+                let transient = is_transient_port_error(&err);
+                lody_telemetry::tracing::warn!(
+                    error = %err,
+                    retryable = transient,
+                    "mcp_remote_dispatch.startup_list_active_operations_failed"
+                );
+                if !transient {
+                    return;
+                }
+                None
+            }
+        };
+        if matches!(initial_active.as_ref(), Some(active) if active.is_empty()) {
+            return;
+        }
+        let this = self.clone();
+        drop(spawner.spawn_cooperative(move |cancel| async move {
+            let active = match initial_active {
+                Some(active) => active,
+                None => {
+                    let mut loaded = None;
+                    for attempt in 0..STARTUP_LIST_ACTIVE_OPS_MAX_RETRIES {
+                        let backoff_ms = MIN_REMOTE_PUSH_BACKOFF_MS
+                            .saturating_mul(1u64 << attempt.min(5))
+                            .min(MAX_REMOTE_PUSH_BACKOFF_MS);
+                        tokio::select! {
+                            () = cancel.cancelled() => return,
+                            () = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                        }
+                        if cancel.is_cancelled() {
+                            return;
+                        }
+                        let deps_c = Arc::clone(&this.deps);
+                        let list_res = tokio::task::spawn_blocking(move || {
+                            deps_c.inbox.list_active_operations()
+                        })
+                        .await
+                        .unwrap_or_else(|e| {
+                            Err(PortError::new(PortErrorKind::Internal, e.to_string()))
+                        });
+                        match list_res {
+                            Ok(ops) => {
+                                loaded = Some(ops);
+                                break;
+                            }
+                            Err(err) => {
+                                let transient = is_transient_port_error(&err);
+                                lody_telemetry::tracing::warn!(
+                                    attempt = attempt + 1,
+                                    max_attempts = STARTUP_LIST_ACTIVE_OPS_MAX_RETRIES,
+                                    retryable = transient,
+                                    error = %err,
+                                    "mcp_remote_dispatch.startup_list_active_operations_retry_failed"
+                                );
+                                if !transient {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    let Some(ops) = loaded else {
+                        lody_telemetry::tracing::warn!(
+                            max_attempts = STARTUP_LIST_ACTIVE_OPS_MAX_RETRIES,
+                            "mcp_remote_dispatch.startup_list_active_operations_exhausted"
+                        );
+                        return;
+                    };
+                    ops
+                }
+            };
+            if active.is_empty() || cancel.is_cancelled() {
+                return;
+            }
+            for op in &active {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                this.recover_remote_active_operation_on_startup(op).await;
+            }
+            if cancel.is_cancelled() {
+                return;
+            }
+            if let Err(err) = tokio::task::spawn_blocking(move || {
+                this.reconcile_active_operations_from_history();
+            })
+            .await
+            {
+                lody_telemetry::tracing::warn!(
+                    error = %err,
+                    "mcp_remote_dispatch.reconcile_history_join"
+                );
+            }
+        }));
     }
 
     pub(crate) fn handle_data_plane_room_changed(

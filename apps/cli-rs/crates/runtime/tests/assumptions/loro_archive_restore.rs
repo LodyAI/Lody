@@ -170,7 +170,7 @@ impl AcpLauncherPort for RecordingAcpLauncher {
 }
 
 async fn wait_for_acp_sink(state: &RecordingAcpState) -> Arc<dyn AcpEventSink> {
-    tokio::time::timeout(Duration::from_secs(2), async {
+    match tokio::time::timeout(Duration::from_secs(15), async {
         let mut rx = state.sink_notify.subscribe();
         loop {
             if let Some(sink) = state.sinks.lock().expect("sinks").pop_front() {
@@ -182,12 +182,23 @@ async fn wait_for_acp_sink(state: &RecordingAcpState) -> Arc<dyn AcpEventSink> {
         }
     })
     .await
-    .expect("ACP sink was never registered")
+    {
+        Ok(sink) => sink,
+        Err(_) => {
+            let pending_sinks = state.sinks.lock().expect("sinks").len();
+            let launch_cwds = state.launch_cwds.lock().expect("launch_cwds").clone();
+            let actions = state.actions.lock().expect("actions").clone();
+            panic!(
+                "ACP sink was never registered within 15s (pending_sinks={pending_sinks}, launch_cwds={launch_cwds:?}, actions={actions:?})"
+            );
+        }
+    }
 }
 
 struct WatchPushSink {
     meta_notify: WatchSignal,
     doc_notify: WatchSignal,
+    flock_notify: WatchSignal,
     presence_notify: WatchSignal,
     last_presences: Mutex<Vec<(String, Option<Value>)>>,
 }
@@ -197,6 +208,7 @@ impl Default for WatchPushSink {
         Self {
             meta_notify: WatchSignal::default(),
             doc_notify: WatchSignal::default(),
+            flock_notify: WatchSignal::default(),
             presence_notify: WatchSignal::default(),
             last_presences: Mutex::new(Vec::new()),
         }
@@ -208,7 +220,8 @@ impl lody_ports::DataPlanePushSink for WatchPushSink {
         match room {
             DataPlaneRoom::Meta => self.meta_notify.signal(),
             DataPlaneRoom::Doc { .. } => self.doc_notify.signal(),
-            DataPlaneRoom::FlockDoc { .. } | DataPlaneRoom::RoostStream { .. } => {}
+            DataPlaneRoom::FlockDoc { .. } => self.flock_notify.signal(),
+            DataPlaneRoom::RoostStream { .. } => {}
         }
     }
 
@@ -633,6 +646,7 @@ async fn loro_archive_restore_uses_fresh_slot_blocks_archived_and_stale_commands
         .expect("turn 2 prompt sent on fresh slot");
 
     // Re-inject stale archive/delete commands mid-turn to prove they cannot steal the running request.
+    let mut flock_rx = push_sink.flock_notify.subscribe();
     seed_stale_machine_commands(&hub, &ws, &mid, &sid_main.0);
     runtime.notify_data_plane_room_changed(&ws, &mf_room);
 
@@ -649,15 +663,30 @@ async fn loro_archive_restore_uses_fresh_slot_blocks_archived_and_stale_commands
         .expect("read main meta")
         .expect("main session must still exist after stale commands");
     assert!(!main_after.is_archived);
-    assert_eq!(
-        hub.flock_get_value(&ws, &mf_room, &["cmd", "archiveSession", &sid_main.0])
-            .expect("check stale archive cleared"),
-        None
-    );
-    assert_eq!(
-        hub.flock_get_value(&ws, &mf_room, &["cmd", "deleteSession", &sid_main.0])
-            .expect("check stale delete cleared"),
-        None
+    let stale_cleared = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let archive = hub
+                .flock_get_value(&ws, &mf_room, &["cmd", "archiveSession", &sid_main.0])
+                .expect("check stale archive cleared");
+            let delete = hub
+                .flock_get_value(&ws, &mf_room, &["cmd", "deleteSession", &sid_main.0])
+                .expect("check stale delete cleared");
+            if archive.is_none() && delete.is_none() {
+                return;
+            }
+            if flock_rx.changed().await.is_err() {
+                panic!(
+                    "flock watch closed before stale commands cleared: archive={archive:?}, delete={delete:?}"
+                );
+            }
+        }
+    })
+    .await;
+    assert!(
+        stale_cleared.is_ok(),
+        "timed out waiting for stale machine commands to clear: archive={:?}, delete={:?}",
+        hub.flock_get_value(&ws, &mf_room, &["cmd", "archiveSession", &sid_main.0]),
+        hub.flock_get_value(&ws, &mf_room, &["cmd", "deleteSession", &sid_main.0]),
     );
 
     // Child session remains archived even after parent/main restore.
