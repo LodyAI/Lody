@@ -495,13 +495,28 @@ function navSessionRowToLocalProjectSessionMeta(
     ? [
         {
           url: row.pr.url,
-          number: row.pr.number ?? undefined,
-          status: row.pr.status ?? undefined,
-          ciState: row.pr.ciState ?? undefined,
-          readiness: row.pr.readiness ?? undefined,
+          ...(row.pr.number != null ? { number: row.pr.number } : {}),
+          status: row.pr.status === 'queued' ? 'open' : (row.pr.status ?? undefined),
         },
       ]
     : undefined;
+  const prMergeCode =
+    row.pr?.status === 'queued'
+      ? 'q'
+      : row.pr?.readiness === 'y'
+        ? 'c'
+        : row.pr?.readiness === 'n'
+          ? 'b'
+          : undefined;
+  const pullRequestState =
+    row.pr?.url && (row.pr.ciState || prMergeCode)
+      ? {
+          [row.pr.url]: {
+            ...(row.pr.ciState ? { s: row.pr.ciState } : {}),
+            ...(prMergeCode ? { m: prMergeCode } : {}),
+          },
+        }
+      : undefined;
   return {
     id: row.id as SessionId,
     title: row.title,
@@ -536,6 +551,7 @@ function navSessionRowToLocalProjectSessionMeta(
       ? { externalHistoryProvider: row.externalHistoryProvider }
       : {}),
     ...(pullRequests ? { pullRequests } : {}),
+    ...(pullRequestState ? { pullRequestState } : {}),
     ...(row.diffStats
       ? {
           diff: {

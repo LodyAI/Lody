@@ -1240,4 +1240,53 @@ describe('buildCanonicalSidebarProjection', () => {
       { id: 'settled-1', canManage: true },
     ]);
   });
+
+  it('projects PR pullRequestState on Local Project rows from canonical nav rows', () => {
+    const prUrl = 'https://github.com/acme/web/pull/77';
+    const nav = makeNavSource({
+      layoutRevision: 20,
+      groups: [
+        {
+          key: 'localProject:m1:proj-1',
+          kind: 'localProject',
+          label: 'web',
+          machineId: 'm1',
+          localProjectId: 'proj-1',
+          count: 1,
+          countKind: 'exact',
+        },
+      ],
+      expandedGroups: new Set(['localProject:m1:proj-1']),
+      rootsByGroup: {
+        'localProject:m1:proj-1': {
+          layoutRevision: 20,
+          items: [
+            makeNavSession({
+              id: 'lp-pr-1',
+              kind: 'local',
+              machineId: 'm1',
+              localProjectId: 'proj-1',
+              groupKey: 'localProject:m1:proj-1',
+              pr: {
+                url: prUrl,
+                number: 77,
+                status: 'queued',
+                ciState: 's',
+                readiness: 'y',
+              },
+            }),
+          ],
+          after: null,
+          hasAfter: false,
+          isLoadingMore: false,
+        },
+      },
+    });
+    const projection = buildCanonicalSidebarProjection(nav);
+    const localMeta = projection.workspaceLocalProjectSessionsByKey.get('m1:proj-1')?.[0];
+    expect(localMeta?.pullRequests).toEqual([{ url: prUrl, number: 77, status: 'open' }]);
+    expect(localMeta?.pullRequestState).toEqual({
+      [prUrl]: { s: 's', m: 'q' },
+    });
+  });
 });
