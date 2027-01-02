@@ -5054,6 +5054,7 @@
   "settings.notifications.unsupported": "此瀏覽器不支援推播通知。",
   "settings.notifications.unsupportedDesktop": "此裝置不支援桌面通知。",
   "settings.route.loadingTitle": "正在載入設定",
+  "settings.sections.personal": "個人",
   "settings.sections.workspace": "工作區",
   "settings.sections.agent": "Agent",
   "settings.sections.usageBilling": "用量與帳單",

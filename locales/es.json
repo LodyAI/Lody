@@ -4767,6 +4767,7 @@
   "settings.notifications.unsupported": "Este navegador no admite notificaciones push.",
   "settings.notifications.unsupportedDesktop": "Este dispositivo no admite notificaciones de escritorio.",
   "settings.route.loadingTitle": "Cargando configuración",
+  "settings.sections.personal": "Personal",
   "settings.sections.workspace": "Espacio de trabajo",
   "settings.sections.agent": "Agente",
   "settings.sections.usageBilling": "Uso y facturación",

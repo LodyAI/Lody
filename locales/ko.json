@@ -4767,6 +4767,7 @@
   "settings.notifications.unsupported": "이 브라우저는 푸시 알림을 지원하지 않습니다.",
   "settings.notifications.unsupportedDesktop": "이 기기는 데스크톱 알림을 지원하지 않습니다.",
   "settings.route.loadingTitle": "설정 불러오는 중",
+  "settings.sections.personal": "개인",
   "settings.sections.workspace": "워크스페이스",
   "settings.sections.agent": "에이전트",
   "settings.sections.usageBilling": "사용량 및 결제",

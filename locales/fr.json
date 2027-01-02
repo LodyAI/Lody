@@ -4767,6 +4767,7 @@
   "settings.notifications.unsupported": "Ce navigateur ne prend pas en charge les notifications push.",
   "settings.notifications.unsupportedDesktop": "Cet appareil ne prend pas en charge les notifications sur le bureau.",
   "settings.route.loadingTitle": "Chargement des paramètres",
+  "settings.sections.personal": "Personnel",
   "settings.sections.workspace": "Espace de travail",
   "settings.sections.agent": "Agent",
   "settings.sections.usageBilling": "Utilisation et facturation",
