@@ -11,7 +11,6 @@ import {
 import {
   CircleCheck,
   CircleX,
-  GitMerge,
   GitPullRequest,
   GitPullRequestDraft,
   Hand,
@@ -271,7 +270,7 @@ const REASON_GLYPH: Record<HomeNowReason, { glyph: LucideIcon | null; tone: styl
     // The unread dot is not a lucide glyph; ReasonMark draws it.
     finished: { glyph: null, tone: styles.quiet },
     draft: { glyph: GitPullRequestDraft, tone: styles.quiet },
-    readyToMerge: { glyph: GitMerge, tone: styles.good },
+    readyToMerge: { glyph: GitPullRequest, tone: styles.good },
     openPr: { glyph: GitPullRequest, tone: styles.quiet },
     recent: { glyph: History, tone: styles.quiet },
   };
