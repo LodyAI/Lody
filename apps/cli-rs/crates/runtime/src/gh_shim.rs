@@ -979,9 +979,14 @@ mod tests {
     impl OutputWhenReady for Command {
         /// Another test that forks while a script is being written briefly holds it open for writing.
         fn output_when_ready(&mut self) -> std::process::Output {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
             loop {
                 match self.output() {
                     Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "script stayed ExecutableFileBusy past 2s: {self:?}"
+                        );
                         std::thread::yield_now();
                     }
                     result => return result.unwrap(),
@@ -1349,6 +1354,13 @@ mod tests {
         )
         .unwrap();
         assert!(!stale_link.exists(), "precondition: symlink is dangling");
+        assert!(
+            Command::new(&fake_git)
+                .arg("--exec-path")
+                .output_when_ready()
+                .status
+                .success()
+        );
 
         ensure_gh_shim_and_git_transport(tmp.path(), &state, &node_exe, None, Some(&fake_git))
             .unwrap();
@@ -1385,6 +1397,13 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
         fs::copy(&fake_git, exec_dir.join("git")).unwrap();
+        assert!(
+            Command::new(&fake_git)
+                .arg("--exec-path")
+                .output_when_ready()
+                .status
+                .success()
+        );
 
         let state = broker_state_file_path_for_workspace(tmp.path(), "ws_ssh");
         write_private_credential_file(
@@ -1666,6 +1685,13 @@ mod tests {
         )
         .unwrap();
         fs::copy(&fake_git, exec_dir.join("git")).unwrap();
+        assert!(
+            Command::new(&fake_git)
+                .arg("--exec-path")
+                .output_when_ready()
+                .status
+                .success()
+        );
 
         let state = broker_state_file_path_for_workspace(tmp.path(), "ws_hdr");
         write_private_credential_file(
