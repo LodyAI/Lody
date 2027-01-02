@@ -1,10 +1,20 @@
 import * as stylex from '@stylexjs/stylex';
-import type { BotId, BotInboxCardDoc, MachineId, SessionId, WorkspaceId } from '@lody/shared';
+import {
+  parsePermissionSubjectRef,
+  type BotId,
+  type BotInboxCardDoc,
+  type MachineId,
+  type SessionId,
+  type WorkspaceId,
+} from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
-import { Clock, ExternalLink } from 'lucide-react';
+import { useAtomValue } from 'jotai';
+import { Clock, ExternalLink, GitPullRequest, KeyRound } from 'lucide-react';
 import { useState } from 'react';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { useTranslation } from 'react-i18next';
 import { BotAttachmentList } from '@/components/bot/bot-attachment-list';
 import { sendBotCollabRequestAction } from '@/components/bot/bot-collab-shared';
@@ -236,6 +246,32 @@ const styles = stylex.create({
     lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
   },
+  domainRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    gap: space[2],
+  },
+  domainMessage: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: space[2],
+    minWidth: 0,
+    color: colors.label,
+    fontWeight: 500,
+  },
+  domainIcon: {
+    flexShrink: 0,
+    color: colors.secondaryLabel,
+  },
+  domainMeta: {
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.secondaryLabel,
+    fontFamily:
+      'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
+  },
   error: {
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
@@ -273,8 +309,11 @@ export function BotInboxDetailView({
 }) {
   const { t } = useTranslation();
   const [note, setNote] = useState('');
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const currentUserId = useWorkspaceLocalAccountId();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const permissionRef = parsePermissionSubjectRef(card.subjectRef);
   const isDomain =
     card.kind === 'permission' ||
     card.kind === 'secret' ||
@@ -283,6 +322,61 @@ export function BotInboxDetailView({
   const collabRequestId = card.subjectRef?.startsWith('collab_request:')
     ? card.subjectRef.slice('collab_request:'.length)
     : null;
+
+  const answerPermission = async (kind: 'allow_once' | 'allow_always' | 'reject_once') => {
+    if (!permissionRef || busy || !runtime?.requestSessionInteractions || !currentUserId) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const targetSessionId = permissionRef.sessionId as SessionId;
+      const listed = (await runtime.requestSessionInteractions(
+        machineId,
+        targetSessionId,
+        currentUserId,
+        { action: 'list' }
+      )) as {
+        type?: string;
+        pending?: Array<{
+          interactionId?: string;
+          turnId?: string;
+          toolCall?: {
+            permissionRequest?: {
+              requestId?: string;
+              options?: Array<{ kind?: string; optionId?: string }>;
+            };
+          };
+        }>;
+      };
+      const pending = listed.pending?.find(
+        (entry) => entry.interactionId === permissionRef.interactionId
+      );
+      const request = pending?.toolCall?.permissionRequest;
+      if (!pending || !pending.interactionId || !pending.turnId || !request?.requestId) {
+        throw new Error('The permission request is no longer pending');
+      }
+      const option = request.options?.find((candidate) => candidate.kind === kind);
+      const outcome = { outcome: 'selected' as const, optionId: option?.optionId ?? kind };
+      const reply = {
+        interactionId: pending.interactionId,
+        turnId: pending.turnId,
+        requestId: request.requestId,
+        responseId: crypto.randomUUID(),
+        outcome,
+      };
+      const result = (await runtime.requestSessionInteractions(
+        machineId,
+        targetSessionId,
+        currentUserId,
+        { action: 'respond', reply }
+      )) as { disposition?: string };
+      if (result.disposition === 'rejected') throw new Error('Permission answer was rejected');
+      onDone();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not answer the permission request');
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const runCollab = async (optionId: string) => {
     if (!collabRequestId || busy) return;
@@ -410,10 +504,83 @@ export function BotInboxDetailView({
           sessionId={card.sourceSessionId as never}
         />
       ) : null}
-
-      {isDomain ? (
+      {permissionRef ? (
+        <div {...stylex.props(styles.footer)}>
+          <div {...stylex.props(styles.footerLeft)}>
+            <Button
+              size="small"
+              variant="primary"
+              disabled={busy}
+              onClick={() => void answerPermission('allow_once')}
+            >
+              {t('sessions.permission.allowChoices', 'Allow')}
+            </Button>
+            <Button
+              size="small"
+              variant="secondary"
+              disabled={busy}
+              onClick={() => void answerPermission('allow_always')}
+            >
+              {t('sessions.permission.fallbackAllowAlways', 'Always allow')}
+            </Button>
+          </div>
+          <Button
+            size="small"
+            variant="ghost"
+            disabled={busy}
+            onClick={() => void answerPermission('reject_once')}
+          >
+            {t('sessions.permission.refuseChoices', 'Decline')}
+          </Button>
+        </div>
+      ) : isDomain ? (
         <div {...stylex.props(styles.domainCallout)}>
-          {t('inbox.bot.domainOwned', 'This card is handled in its own surface.')}
+          {card.kind === 'pr_gate' ? (
+            <>
+              <div {...stylex.props(styles.domainRow)}>
+                <span {...stylex.props(styles.domainMessage)}>
+                  <GitPullRequest
+                    size={14}
+                    aria-hidden="true"
+                    {...stylex.props(styles.domainIcon)}
+                  />
+                  <span>
+                    {t('inbox.bot.prGateDomain', 'Review this pull request before merging.')}
+                  </span>
+                </span>
+                {card.subject?.url && isSafeHttpUrl(card.subject.url) ? (
+                  <Button
+                    size="small"
+                    variant="secondary"
+                    onClick={() => void openExternalUrl(card.subject!.url!)}
+                  >
+                    <span>{t('inbox.bot.openPr', 'Open PR')}</span>
+                    <ExternalLink size={12} aria-hidden="true" />
+                  </Button>
+                ) : null}
+              </div>
+              {card.subject?.headSha ? (
+                <span {...stylex.props(styles.domainMeta)}>
+                  {t('inbox.bot.prGateHead', {
+                    sha: shortSha(card.subject.headSha),
+                    defaultValue: 'Head commit: {{sha}}',
+                  })}
+                </span>
+              ) : null}
+            </>
+          ) : card.kind === 'secret' ? (
+            <span {...stylex.props(styles.domainMessage)}>
+              <KeyRound size={14} aria-hidden="true" {...stylex.props(styles.domainIcon)} />
+              <span>
+                {t(
+                  'inbox.bot.secretDomain',
+                  'Credentials are managed in the native connector dialog.'
+                )}
+              </span>
+            </span>
+          ) : (
+            t('inbox.bot.domainOwned', 'This card is handled in its own surface.')
+          )}
         </div>
       ) : (
         <>

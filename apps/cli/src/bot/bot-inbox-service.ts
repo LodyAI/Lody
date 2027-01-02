@@ -8,6 +8,7 @@ import {
   getServerNow,
   getSessionRoomId,
   isBotSession,
+  isGenericInboxSettleAllowed,
   readSessionBotContextKind,
   readSessionBotId,
   sortBotInboxCards,
@@ -388,10 +389,10 @@ export class BotInboxService {
     if (existing.forUserId !== this.deps.userId) {
       return response(sessionId, { ok: false, error: 'Inbox card access denied' });
     }
-    if (existing.subjectRef?.startsWith('collab_request:')) {
+    if (!isGenericInboxSettleAllowed(existing)) {
       return response(sessionId, {
         ok: false,
-        error: 'Collaboration request cards settle through the collaboration RPC',
+        error: 'Domain inbox cards require their own settlement path',
       });
     }
     if (sessionBotId && existing.botId !== sessionBotId) {
@@ -451,14 +452,6 @@ export class BotInboxService {
     } catch (error) {
       this.deps.logger.debug(`[bot-inbox] persist failed: ${formatErrorMessage(error)}`);
       return response(sessionId, { ok: false, error: formatErrorMessage(error) });
-    }
-    if (
-      saved.kind === 'permission' ||
-      saved.kind === 'secret' ||
-      saved.kind === 'pr_gate' ||
-      saved.kind === 'question'
-    ) {
-      return response(sessionId, { ok: true, cardId: saved.id, card: saved });
     }
     if (action.kind === 'resolve') {
       try {

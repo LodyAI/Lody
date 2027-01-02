@@ -11122,5 +11122,9 @@
   "inbox.bot.effortDeep": "じっくり",
   "inbox.bot.snoozeLabel": "スヌーズ",
   "inbox.bot.snoozeOneHour": "1時間",
-  "inbox.bot.openPr": "PRを開く"
+  "inbox.bot.openPr": "PRを開く",
+  "bot.actions.error.prHeadChanged": "このカードの作成後にプルリクエストへ新しいコミットが追加されました。マージ前に最新コミットを確認してください。",
+  "inbox.bot.secretDomain": "認証情報はネイティブのコネクタダイアログで管理されます。",
+  "inbox.bot.prGateHead": "最新コミット: {{sha}}",
+  "inbox.bot.prGateDomain": "マージ前にこのプルリクエストを確認してください。"
 }

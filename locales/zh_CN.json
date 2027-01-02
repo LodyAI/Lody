@@ -11117,5 +11117,9 @@
   "inbox.bot.effortDeep": "较耗时",
   "inbox.bot.snoozeLabel": "延后",
   "inbox.bot.snoozeOneHour": "1 小时",
-  "inbox.bot.openPr": "打开 PR"
+  "inbox.bot.openPr": "打开 PR",
+  "bot.actions.error.prHeadChanged": "此卡片创建后拉取请求已有新提交。请在合并前查看最新提交。",
+  "inbox.bot.secretDomain": "凭据在原生连接器对话框中管理。",
+  "inbox.bot.prGateHead": "最新提交：{{sha}}",
+  "inbox.bot.prGateDomain": "请在合并前审阅此拉取请求。"
 }

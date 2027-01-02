@@ -11124,5 +11124,9 @@
   "inbox.bot.effortDeep": "Approfondi",
   "inbox.bot.snoozeLabel": "Reporter",
   "inbox.bot.snoozeOneHour": "1 h",
-  "inbox.bot.openPr": "Ouvrir la PR"
+  "inbox.bot.openPr": "Ouvrir la PR",
+  "bot.actions.error.prHeadChanged": "La pull request comporte de nouveaux commits depuis la création de cette carte. Vérifiez le dernier commit avant de fusionner.",
+  "inbox.bot.secretDomain": "Les identifiants sont gérés dans la boîte de dialogue native du connecteur.",
+  "inbox.bot.prGateHead": "Commit principal : {{sha}}",
+  "inbox.bot.prGateDomain": "Vérifiez cette pull request avant de fusionner."
 }
