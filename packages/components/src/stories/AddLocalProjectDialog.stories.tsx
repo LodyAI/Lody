@@ -5,6 +5,7 @@ import { fn } from 'storybook/test';
 import type { LocalProjectBrowseDirectoryResult, LocalProjectId, MachineId } from '@lody/shared';
 import {
   AddLocalProjectDialog,
+  type AddLocalProjectDialogProps,
   type RemoteDirectoryOps,
   type RemoteDirectoryPickerMachine,
 } from '@/components/local-projects/add-local-project-dialog';
@@ -32,17 +33,27 @@ const LONG_HOME =
   '/Users/zoe/Workspaces/customer-implementations/north-america/enterprise/accounts/acme-retail-platform/frontend/packages/dashboard/src/features/local-project-import';
 
 const FAKE_TREE: Record<string, FakeEntry[]> = {
+  '/': [{ name: 'Applications' }, { name: 'Library' }, { name: 'Users' }, { name: 'opt' }],
+  '/Users': [{ name: 'Shared' }, { name: 'zoe' }],
   '/Users/zoe': [
     { name: 'Code' },
+    { name: 'Desktop' },
     { name: 'Documents' },
     { name: 'Downloads' },
+    { name: 'Movies' },
+    { name: 'Music' },
+    { name: 'Pictures' },
     { name: '.config' },
   ],
   '/Users/zoe/Code': [
+    { name: 'design-tokens', hints: { git: true } },
+    { name: 'experiments' },
+    { name: 'field-notes' },
     { name: 'lody', hints: { git: true } },
     { name: 'loro', hints: { git: true }, registeredProjectId: 'lp_loro' as LocalProjectId },
-    { name: 'experiments' },
+    { name: 'playground' },
     { name: 'vault', error: 'unreadable' },
+    { name: 'weekend-projects' },
   ],
   '/Users/zoe/Code/lody': [{ name: 'apps' }, { name: 'packages' }, { name: 'docs' }],
   '/Users/zoe/Documents': [],
@@ -50,24 +61,19 @@ const FAKE_TREE: Record<string, FakeEntry[]> = {
   [LONG_HOME]: [{ name: 'scripts' }, { name: 'static' }, { name: 'table' }, { name: 'template' }],
 };
 
-function buildBrowseResult(
-  path: string,
-  homeDir = HOME,
-  tree = FAKE_TREE
-): LocalProjectBrowseDirectoryResult {
+function buildBrowseResult(path: string, tree = FAKE_TREE): LocalProjectBrowseDirectoryResult {
   const entries = (tree[path] ?? [])
     .filter((entry) => !entry.name.startsWith('.'))
     .map((entry) => ({
       name: entry.name,
-      absolutePath: `${path}/${entry.name}`,
+      absolutePath: `${path === '/' ? '' : path}/${entry.name}`,
       isSymlink: false,
       hidden: entry.name.startsWith('.'),
       ...(entry.hints ? { hints: entry.hints } : {}),
       ...(entry.registeredProjectId ? { registeredProjectId: entry.registeredProjectId } : {}),
       ...(entry.error ? { error: entry.error } : {}),
     }));
-  const parentPath =
-    path === homeDir || path === '/' ? null : path.slice(0, path.lastIndexOf('/')) || '/';
+  const parentPath = path === '/' ? null : path.slice(0, path.lastIndexOf('/')) || '/';
   return { path, parentPath, entries, truncated: false };
 }
 
@@ -82,7 +88,8 @@ function createFakeOps(homeDir = HOME): RemoteDirectoryOps {
       await new Promise((resolve) => setTimeout(resolve, 220));
       return {
         ok: true,
-        value: buildBrowseResult(args.absolutePath ?? homeDir, homeDir, tree),
+        // The daemon answers with the real path, which has no trailing slash.
+        value: buildBrowseResult((args.absolutePath ?? homeDir).replace(/(.)\/+$/, '$1'), tree),
       };
     },
     createDirectory: async (_machineId, args) => {
@@ -148,6 +155,13 @@ const MANY_MACHINES: RemoteDirectoryPickerMachine[] = [
     ownership: { kind: 'teammate', ownerName: 'Alex Chen' },
   },
   {
+    id: 'm_studio' as MachineId,
+    name: 'Mac Studio',
+    online: true,
+    ownership: { kind: 'own' },
+    supportsCreateDirectory: true,
+  },
+  {
     id: 'm_old' as MachineId,
     name: 'old-laptop',
     online: false,
@@ -162,12 +176,14 @@ function StoryShell({
   machinesLoading,
   ops,
   initialMachineId,
+  systemPicker,
 }: {
   isMobile: boolean;
   machines: RemoteDirectoryPickerMachine[];
   machinesLoading?: boolean;
   ops: RemoteDirectoryOps;
   initialMachineId?: MachineId;
+  systemPicker?: AddLocalProjectDialogProps['systemPicker'];
 }) {
   const [open, setOpen] = useState(true);
   return (
@@ -182,6 +198,7 @@ function StoryShell({
         machines={machines}
         machinesLoading={machinesLoading}
         initialMachineId={initialMachineId}
+        systemPicker={systemPicker}
         ops={ops}
         onAdded={fn()}
         onLocateRegistered={fn()}
@@ -204,6 +221,19 @@ export const Desktop: Story = {};
 
 export const DesktopMultipleMachines: Story = {
   args: { machines: MANY_MACHINES },
+};
+
+/** One click selects, two open; the star keeps a folder in the sidebar. */
+export const DesktopExplorer: Story = {
+  args: { machines: MANY_MACHINES, initialMachineId: ONE_MACHINE[0].id },
+};
+
+/** On the desktop app, this computer's row opens the system's own folder dialog. */
+export const DesktopThisComputer: Story = {
+  args: {
+    machines: MANY_MACHINES,
+    systemPicker: { machineId: ONE_MACHINE[0].id, open: fn() },
+  },
 };
 
 export const DesktopLoadingMachines: Story = {

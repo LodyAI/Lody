@@ -15,10 +15,11 @@ test(
       files: { 'README.md': '# Synthetic Lody E2E workspace\n' },
     });
     try {
-      const projectPage = new ProjectLifecyclePage(desktop.page, {
-        projectRoot: repo.rootPath,
-        projectName: repo.name,
-      } as never);
+      const projectPage = new ProjectLifecyclePage(
+        desktop.page,
+        { projectRoot: repo.rootPath, projectName: repo.name } as never,
+        desktop.harness
+      );
       await projectPage.addProjectThroughProductUi();
       await projectPage.selectProjectFromPicker();
       await projectPage.removeProjectAfterReviewingDirectorySafety();

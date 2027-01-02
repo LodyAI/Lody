@@ -41,7 +41,7 @@ test(
         dispose: () => repo.dispose(),
       } as unknown as SessionForkFixture;
 
-      const forkPage = new SessionForkPage(desktop.page, adapter);
+      const forkPage = new SessionForkPage(desktop.page, adapter, desktop.harness);
       const resources = await forkPage.createCompletedSourceAndForkToWorktree();
       await forkPage.verifyOriginAndCleanup(resources);
     } finally {
