@@ -58,6 +58,7 @@ import {
   resolveAcpLauncher,
 } from '@/agent/acp-analytics';
 import { resolveElectronRunAsNodeEnv } from '@/electron-bootstrap-env';
+import { resolveAntigravityBrainDir } from '@/agent/antigravity-compaction';
 import { scrubInheritedClaudeAuthEnv, shouldScrubClaudeAuthEnv } from '@/agent/claude-env-conflict';
 import { getCachedLoginShellEnvSyncLegacy, getLoginShellEnvLegacy } from '@/agent/login-shell-env';
 import { mergeLoginShellEnv, withDefaultAcpPathEntries } from '@/agent/setting';
@@ -694,6 +695,7 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
       );
       let agentProcessHandle: SessionProcessHandle;
       let preparedLaunch: PreparedProfileLaunch | undefined;
+      let antigravityBrainDir: string | undefined;
       try {
         callbacks.abortSignal?.throwIfAborted();
         const managedProfile = this.config.managedProfile;
@@ -721,6 +723,23 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
           env: startupEnv,
           workdir: this.getWorkdir(),
         });
+        const childEnv = resolveElectronRunAsNodeEnv(
+          executable.command,
+          callbacks.withManagedProvider
+            ? {
+                ...callbacks.env,
+                ...Object.fromEntries(
+                  Object.entries(startupEnv).filter(([key]) =>
+                    ['PATH', 'HOME', 'TMPDIR', 'LANG', 'TZ', 'NODE_ENV'].includes(key)
+                  )
+                ),
+              }
+            : startupEnv
+        );
+        antigravityBrainDir = resolveAntigravityBrainDir({
+          args: executable.args,
+          env: childEnv,
+        });
         const isSorbetConnector =
           this.config.agentCliType === 'builtin' &&
           this.config.agentType === 'sorbet' &&
@@ -729,19 +748,7 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
           this.sandbox.spawn(executable.command, executable.args, {
             cwd: this.getWorkdir(),
             ...(isSorbetConnector ? { singleProcessOnly: true } : {}),
-            env: resolveElectronRunAsNodeEnv(
-              executable.command,
-              callbacks.withManagedProvider
-                ? {
-                    ...callbacks.env,
-                    ...Object.fromEntries(
-                      Object.entries(startupEnv).filter(([key]) =>
-                        ['PATH', 'HOME', 'TMPDIR', 'LANG', 'TZ', 'NODE_ENV'].includes(key)
-                      )
-                    ),
-                  }
-                : startupEnv
-            ),
+            env: childEnv,
             stdio: ['pipe', 'pipe', 'pipe'],
           });
         agentProcessHandle = await (callbacks.withManagedProvider
@@ -885,6 +892,7 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
             cliType: callbacks.cliType,
             agentType: callbacks.agentType,
           },
+          antigravityBrainDir,
           modelId: this.config.modelId,
           configOptionValues: this.config.configOptionValues,
           systemPrompt: this.config.systemPrompt,
