@@ -15,7 +15,8 @@ import {
   assertMessageSendChannel,
   type MessageChannelCheckResult,
   type MessageSendKind,
-  type RichMessageReason
+  type RichMessageReason,
+  type SessionFormat
 } from './channel-assertions.mts'
 import {
   buildMergedTimeline,
@@ -143,6 +144,7 @@ export interface CloudAcceptanceFixture {
   assertSendChannel(options: {
     traceBefore: number
     sessionId?: string
+    sessionFormat?: SessionFormat
     kind: MessageSendKind
     richReason?: RichMessageReason
     label?: string
@@ -852,6 +854,7 @@ export async function createCloudAcceptanceFixture(
       const result = assertMessageSendChannel({
         daemonLines: slice,
         sessionId: checkOpts.sessionId,
+        sessionFormat: checkOpts.sessionFormat,
         kind: checkOpts.kind,
         richReason: checkOpts.richReason,
         label: checkOpts.label

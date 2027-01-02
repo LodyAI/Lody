@@ -587,6 +587,40 @@ test('message send channel assertion rejects silent legacy fallbacks on plain te
   })
   assert.equal(rich.status, 'allowed_legacy_rich')
   assert.ok(rich.reportTag?.includes('[LEGACY_CHANNEL_ALLOWED:quote]'))
+
+  // Legacy loro session MUST stay on the legacy channel and MUST NOT emit input/submit.
+  const loroOk = assertMessageSendChannel({
+    daemonLines: [rpcLine('client/execute', 'desktopWorkspace.commit', '')],
+    sessionId: 'loro-s1',
+    sessionFormat: 'loro',
+    kind: 'plain',
+    label: 'loro-init'
+  })
+  assert.equal(loroOk.status, 'ok_legacy_loro')
+
+  assert.throws(
+    () =>
+      assertMessageSendChannel({
+        daemonLines: [rpcLine('input/submit', '', 'loro-s1')],
+        sessionId: 'loro-s1',
+        sessionFormat: 'loro',
+        kind: 'plain',
+        label: 'loro-wrong-channel'
+      }),
+    /loro-wrong-channel.*input\/submit/
+  )
+
+  assert.throws(
+    () =>
+      assertMessageSendChannel({
+        daemonLines: [],
+        sessionId: 'loro-s1',
+        sessionFormat: 'loro',
+        kind: 'plain',
+        label: 'loro-no-commit'
+      }),
+    /loro-no-commit/
+  )
 })
 
 test('merged timeline parses turn_dispatch_step and classifies memory_pressure_blocked as env_fault', () => {

@@ -89,9 +89,13 @@ async function runRecoverySuite(mode: 'roost' | 'loro', testInfo: TestInfo) {
     await d.assertSendChannel({
       traceBefore: traceBeforeInit,
       sessionId,
+      sessionFormat: mode,
       kind: 'plain',
       label: `${mode}-init`
     })
+    if (mode === 'loro') {
+      expect(await countPrompts(d, initToken)).toBe(1)
+    }
     console.log(tag, 'created session:', sessionId)
 
     // ------------------------------------------------------------------
@@ -459,26 +463,77 @@ async function runRecoverySuite(mode: 'roost' | 'loro', testInfo: TestInfo) {
     )
 
     // ------------------------------------------------------------------
-    // Scenario 4: Force-close app (SIGKILL) right after clicking Send while offline
+    // Scenario 4: Force-close app (SIGKILL) right after message is committed to IndexedDB while offline
     // ------------------------------------------------------------------
     const sigkillToken = d.rng.token(`${mode}-sigkill`)
+    const idbDbName = mode === 'roost' ? 'lody-cloud-canonical-inputs-v1' : 'lody-session-inputs-v1'
     d.proxy.setOffline(true, 'sigkill-offline')
     await composer.fill(`[MARK:${sigkillToken}]`)
     await expect(sendBtn).toBeEnabled({ timeout: 10000 })
+    const clickAtMs = Date.now()
     d.recordUiEvent('ui_send_click', { sessionId, marker: sigkillToken })
     await sendBtn.click()
-    // Wait specifically for the sent message to appear in the viewport (NOT an unrelated
-    // background proxy drop, which can fire immediately when offline).
-    await d.waitFor(
-      `offline send for marker=${sigkillToken} to enter UI viewport before SIGKILL`,
+    // Measure optimistic UI display -> durable IndexedDB commit gap, and wait for the IDB row
+    // to be readable after transaction completion before SIGKILL.
+    const uiVisibleAtMs = await d.waitFor(
+      `optimistic UI display for marker=${sigkillToken}`,
       async () => {
         const inView = await viewport
           .getByText(sigkillToken, { exact: false })
           .count()
           .catch(() => 0)
-        return inView > 0
+        return inView > 0 ? Date.now() : 0
       },
-      { timeoutMs: 10000 }
+      { timeoutMs: 10000, pollMs: 5 }
+    )
+    const idbCommittedAtMs = await d.waitFor(
+      `IndexedDB commit in ${idbDbName}.inputs for marker=${sigkillToken}`,
+      async () => {
+        const found = await page
+          .evaluate(
+            async ({ dbName, marker }) => {
+              return await new Promise<boolean>((resolve) => {
+                const openReq = indexedDB.open(dbName)
+                openReq.onerror = () => resolve(false)
+                openReq.onsuccess = () => {
+                  const db = openReq.result
+                  if (!db.objectStoreNames.contains('inputs')) {
+                    db.close()
+                    resolve(false)
+                    return
+                  }
+                  const tx = db.transaction('inputs', 'readonly')
+                  const req = tx.objectStore('inputs').getAll()
+                  req.onerror = () => {
+                    db.close()
+                    resolve(false)
+                  }
+                  req.onsuccess = () => {
+                    const hit = (req.result ?? []).some((row) =>
+                      JSON.stringify(row).includes(marker)
+                    )
+                    db.close()
+                    resolve(hit)
+                  }
+                }
+              })
+            },
+            { dbName: idbDbName, marker: sigkillToken }
+          )
+          .catch(() => false)
+        return found ? Date.now() : 0
+      },
+      { timeoutMs: 10000, pollMs: 5 }
+    )
+    console.log(
+      tag,
+      'S4 UI->IDB commit gap:',
+      JSON.stringify({
+        dbName: idbDbName,
+        clickToUiMs: uiVisibleAtMs - clickAtMs,
+        uiToIdbMs: idbCommittedAtMs - uiVisibleAtMs,
+        clickToIdbMs: idbCommittedAtMs - clickAtMs
+      })
     )
     await killElectronHard(d.app!)
     d.app = undefined

@@ -7,10 +7,12 @@ export const LEGACY_COMMIT_OP = 'desktopWorkspace.commit'
 
 export type MessageSendKind = 'plain' | 'rich'
 export type RichMessageReason = 'quote' | 'annotation' | 'mention'
+export type SessionFormat = 'roost' | 'loro'
 
 export interface MessageChannelCheckInput {
   daemonLines: readonly string[]
   sessionId?: string
+  sessionFormat?: SessionFormat
   kind: MessageSendKind
   richReason?: RichMessageReason
   label?: string
@@ -18,13 +20,21 @@ export interface MessageChannelCheckInput {
 
 export interface MessageChannelCheckResult {
   label: string
+  sessionFormat: SessionFormat
   kind: MessageSendKind
   richReason?: RichMessageReason
   sessionId?: string
   usedInputSubmit: boolean
   legacyTurnOps: string[]
   commitOps: string[]
-  status: 'ok' | 'allowed_legacy_rich' | 'forbidden_legacy_fallback' | 'missing_input_submit'
+  status:
+    | 'ok'
+    | 'ok_legacy_loro'
+    | 'allowed_legacy_rich'
+    | 'forbidden_legacy_fallback'
+    | 'forbidden_canonical_for_loro'
+    | 'missing_input_submit'
+    | 'missing_legacy_commit_for_loro'
   reportTag?: string
 }
 
@@ -103,6 +113,47 @@ export function evaluateMessageSendChannel(
 
   const sortedLegacy = Array.from(legacyTurnOps).sort()
   const sortedCommits = Array.from(commitOps).sort()
+  const sessionFormat: SessionFormat = input.sessionFormat ?? 'roost'
+
+  // Legacy historyBackend=loro sessions stay strictly on the legacy channel (no input/submit).
+  if (sessionFormat === 'loro') {
+    if (usedInputSubmit) {
+      return {
+        label,
+        sessionFormat,
+        kind: input.kind,
+        sessionId: input.sessionId,
+        usedInputSubmit,
+        legacyTurnOps: sortedLegacy,
+        commitOps: sortedCommits,
+        status: 'forbidden_canonical_for_loro',
+        reportTag: `[FORBIDDEN_CANONICAL_FOR_LORO] ${label}: legacy loro session unexpectedly emitted input/submit`
+      }
+    }
+    if (sortedLegacy.length === 0 && sortedCommits.length === 0) {
+      return {
+        label,
+        sessionFormat,
+        kind: input.kind,
+        sessionId: input.sessionId,
+        usedInputSubmit,
+        legacyTurnOps: sortedLegacy,
+        commitOps: sortedCommits,
+        status: 'missing_legacy_commit_for_loro',
+        reportTag: `[MISSING_LEGACY_COMMIT] ${label}: legacy loro send did not emit desktopWorkspace.commit or legacy turn op`
+      }
+    }
+    return {
+      label,
+      sessionFormat,
+      kind: input.kind,
+      sessionId: input.sessionId,
+      usedInputSubmit,
+      legacyTurnOps: sortedLegacy,
+      commitOps: sortedCommits,
+      status: 'ok_legacy_loro'
+    }
+  }
 
   // Note: desktopWorkspace.commit is also legitimately used for metadata edits (rename/archive/pin).
   // We treat desktopWorkspace.commit as a turn fallback only when input/submit did not fire.
@@ -114,6 +165,7 @@ export function evaluateMessageSendChannel(
       const reason = input.richReason ?? 'mention'
       return {
         label,
+        sessionFormat,
         kind: input.kind,
         richReason: reason,
         sessionId: input.sessionId,
@@ -126,6 +178,7 @@ export function evaluateMessageSendChannel(
     }
     return {
       label,
+      sessionFormat,
       kind: input.kind,
       richReason: input.richReason,
       sessionId: input.sessionId,
@@ -140,6 +193,7 @@ export function evaluateMessageSendChannel(
     const ops = sortedLegacy.length > 0 ? sortedLegacy : sortedCommits
     return {
       label,
+      sessionFormat,
       kind: input.kind,
       sessionId: input.sessionId,
       usedInputSubmit,
@@ -152,6 +206,7 @@ export function evaluateMessageSendChannel(
   if (!usedInputSubmit) {
     return {
       label,
+      sessionFormat,
       kind: input.kind,
       sessionId: input.sessionId,
       usedInputSubmit,
@@ -163,6 +218,7 @@ export function evaluateMessageSendChannel(
   }
   return {
     label,
+    sessionFormat,
     kind: input.kind,
     sessionId: input.sessionId,
     usedInputSubmit,
@@ -184,6 +240,16 @@ export function assertMessageSendChannel(
   if (result.status === 'missing_input_submit') {
     throw new Error(
       `Plain-text message "${result.label}" did not emit input/submit in daemon trace`
+    )
+  }
+  if (result.status === 'forbidden_canonical_for_loro') {
+    throw new Error(
+      `Legacy loro message "${result.label}" unexpectedly emitted input/submit: ${result.reportTag}`
+    )
+  }
+  if (result.status === 'missing_legacy_commit_for_loro') {
+    throw new Error(
+      `Legacy loro message "${result.label}" did not emit a legacy commit/turn op: ${result.reportTag}`
     )
   }
   return result
