@@ -93,6 +93,8 @@ export type SessionInfoBarProps = {
   associatedSchedules?: readonly SessionAssociatedSchedule[];
   /** CI check runs for the session's PR; cluster-only verdict chip (click = popover). */
   prCiRuns?: readonly PrCiRun[];
+  prCiSource?: 'head' | 'merge-queue';
+  prCiNotice?: string | null;
   onOpenPrCiRun?: (run: PrCiRun) => void;
   /** Compact CI state from the session row; live runs override it when present. */
   prCiState?: SessionPullRequestCiState | null;
@@ -428,6 +430,8 @@ export function SessionInfoBar({
   scheduledTasks,
   associatedSchedules,
   prCiRuns,
+  prCiSource,
+  prCiNotice,
   onOpenPrCiRun,
   prCiState,
   projectName,
@@ -855,6 +859,8 @@ export function SessionInfoBar({
             onOpenAllChanges={onOpenAllChanges}
             diffStat={diffStat}
             prCiRuns={prCiRuns}
+            prCiSource={prCiSource}
+            prCiNotice={prCiNotice}
             onOpenPrCiRun={onOpenPrCiRun}
             prCiState={prCiState}
             {...itemMode}

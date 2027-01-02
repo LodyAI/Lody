@@ -733,6 +733,13 @@ const styles = stylex.create({
   },
   ciOverall: { fontWeight: themeFontWeight.medium },
   ciCount: { color: themeColors.mutedForeground, fontVariantNumeric: 'tabular-nums' },
+  ciNotice: { color: themeColors.mutedForeground, lineHeight: 1.35 },
+  ciNoticeDivided: {
+    paddingBottom: themeSpace[1.5],
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: 'hsl(var(--border) / 0.6)',
+  },
   ciList: {
     display: 'flex',
     maxHeight: '14rem',
@@ -1854,6 +1861,8 @@ export function ContextChip({
   onOpenAllChanges,
   diffStat,
   prCiRuns,
+  prCiSource,
+  prCiNotice,
   onOpenPrCiRun,
   prCiState,
   ...itemMode
@@ -1883,6 +1892,8 @@ export function ContextChip({
   onOpenAllChanges?: () => void;
   diffStat?: LineChange | null;
   prCiRuns?: readonly PrCiRun[];
+  prCiSource?: 'head' | 'merge-queue';
+  prCiNotice?: string | null;
   onOpenPrCiRun?: (run: PrCiRun) => void;
   /** CI verdict from session metadata, the same value the sidebar shows. Live
    *  runs only list the checks; they never change this summary. */
@@ -1986,7 +1997,7 @@ export function ContextChip({
       </span>
     </>
   ) : null;
-  const hasLiveCiPill = Boolean(pr && prCiRuns && prCiRuns.length > 0);
+  const hasLiveCiPill = Boolean(pr && ((prCiRuns && prCiRuns.length > 0) || prCiNotice));
   const prIcon = hasLiveCiPill ? (
     <>
       <span {...stylex.props(styles.prIconCompact)} data-context-pr-icon="compact">
@@ -2057,7 +2068,14 @@ export function ContextChip({
       {prControl}
       {hasLiveCiPill ? (
         <span {...stylex.props(styles.ciSlot)}>
-          <PrCiPill runs={prCiRuns} state={prCiState} onOpenRun={onOpenPrCiRun} inset />
+          <PrCiPill
+            runs={prCiRuns}
+            source={prCiSource}
+            notice={prCiNotice}
+            state={prCiState}
+            onOpenRun={onOpenPrCiRun}
+            inset
+          />
         </span>
       ) : null}
     </div>
@@ -2455,10 +2473,14 @@ export function usePrCiPresentation(
 
 function PrCiPopoverBody({
   runs,
+  source = 'head',
+  notice,
   state,
   onOpenRun,
 }: {
   runs: readonly PrCiRun[];
+  source?: 'head' | 'merge-queue';
+  notice?: string | null;
   state?: SessionPullRequestCiState | null;
   onOpenRun?: (run: PrCiRun) => void;
 }) {
@@ -2468,16 +2490,47 @@ function PrCiPopoverBody({
   const ciOverallProps = stylex.props(styles.ciOverall);
   const ciListProps = stylex.props(styles.ciList);
   const ciRunGlyphProps = stylex.props(styles.ciRunGlyph);
-  return (
-    <div {...stylex.props(styles.ciPanel)}>
-      <div className={cn(stylex.props(styles.ciHeaderRow).className, INFO_BAR_TEXT_CLASS)}>
-        <span {...ciOverallProps} className={cn(ciOverallProps.className, toneClassName)}>
-          {overallLabel ?? t('sessions.prCi.label', 'CI checks')}
-        </span>
+  const isMergeQueue = source === 'merge-queue';
+  const headerText = isMergeQueue
+    ? overallLabel
+      ? `${t('sessions.prCi.mergeQueueLabel', 'Merge queue')} · ${overallLabel}`
+      : t('sessions.prTab.mergeQueueChecks', 'Merge queue checks')
+    : (overallLabel ?? t('sessions.prCi.label', 'CI checks'));
+  const header = (
+    <div className={cn(stylex.props(styles.ciHeaderRow).className, INFO_BAR_TEXT_CLASS)}>
+      <span {...ciOverallProps} className={cn(ciOverallProps.className, toneClassName)}>
+        {headerText}
+      </span>
+      {runs.length > 0 ? (
         <span {...stylex.props(styles.ciCount)}>
           · {settled}/{runs.length}
         </span>
+      ) : null}
+    </div>
+  );
+  const noticeRow = notice ? (
+    <div
+      data-pr-ci-notice=""
+      className={cn(
+        stylex.props(styles.ciNotice, runs.length > 0 && styles.ciNoticeDivided).className,
+        INFO_BAR_TEXT_CLASS
+      )}
+    >
+      {notice}
+    </div>
+  ) : null;
+  if (runs.length === 0) {
+    return (
+      <div {...stylex.props(styles.ciPanel)}>
+        {header}
+        {noticeRow}
       </div>
+    );
+  }
+  return (
+    <div {...stylex.props(styles.ciPanel)}>
+      {header}
+      {noticeRow}
       <ul
         {...ciListProps}
         className={cn(ciListProps.className, 'scrollbar-pro', INFO_BAR_TEXT_CLASS)}
@@ -2529,11 +2582,15 @@ function PrCiPopoverBody({
  */
 export function PrCiPill({
   runs,
+  source = 'head',
+  notice,
   state,
   onOpenRun,
   inset = false,
 }: {
   runs: readonly PrCiRun[] | undefined;
+  source?: 'head' | 'merge-queue';
+  notice?: string | null;
   /** Session metadata CI code; it decides the verdict when present. */
   state?: SessionPullRequestCiState | null;
   /** Open a check run (e.g. its GitHub Actions page). */
@@ -2543,14 +2600,17 @@ export function PrCiPill({
 }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
-  const hasRuns = !!runs && runs.length > 0;
-  const presentation = usePrCiPresentation(hasRuns ? runs! : [], state);
-  if (!hasRuns) return null;
+  const runList = runs ?? [];
+  const hasRuns = runList.length > 0;
+  const presentation = usePrCiPresentation(runList, state);
+  if (!hasRuns && !notice) return null;
 
   const { overall, settled, overallLabel, toneClassName, VerdictIcon } = presentation;
-  const label = overallLabel
-    ? `${t('sessions.prCi.label', 'CI checks')} · ${overallLabel}`
-    : t('sessions.prCi.label', 'CI checks');
+  const prefix =
+    source === 'merge-queue'
+      ? `${t('sessions.prCi.label', 'CI checks')} · ${t('sessions.prCi.mergeQueueLabel', 'Merge queue')}`
+      : t('sessions.prCi.label', 'CI checks');
+  const label = overallLabel ? `${prefix} · ${overallLabel}` : prefix;
   const pillProps = stylex.props(
     styles.ciPillButton,
     inset && styles.prCiCellInset,
@@ -2574,9 +2634,9 @@ export function PrCiPill({
               className={cn(ciRunGlyphProps.className, toneClassName)}
               aria-hidden="true"
             />
-            {overall === 'running' ? (
+            {overall === 'running' && hasRuns ? (
               <span {...stylex.props(styles.ciPillCount)}>
-                {settled}/{runs!.length}
+                {settled}/{runList.length}
               </span>
             ) : null}
           </button>
@@ -2591,7 +2651,13 @@ export function PrCiPill({
         maxWidth="min(24rem, 90vw)"
         xstyle={styles.ciPopover}
       >
-        <PrCiPopoverBody runs={runs!} state={state} onOpenRun={onOpenRun} />
+        <PrCiPopoverBody
+          runs={runList}
+          source={source}
+          notice={notice}
+          state={state}
+          onOpenRun={onOpenRun}
+        />
       </Popover.Content>
     </Popover.Root>
   );

@@ -27,6 +27,8 @@ export interface PrCachePayload {
   reviews: GitHubReview[];
   issueComments: GitHubIssueComment[];
   checkRuns: GitHubCheckRunsSummary;
+  mergeQueueCheckRuns?: GitHubCheckRunsSummary | null;
+  mergeQueueCheckRunsSha?: string | null;
   checksPermissionError: boolean;
 }
 
@@ -108,6 +110,13 @@ export async function readPrCacheEntry(
           payload: {
             ...stored.payload,
             checkRuns: normalizeCheckRunsSummary(stored.payload.checkRuns),
+            ...(stored.payload.mergeQueueCheckRuns
+              ? {
+                  mergeQueueCheckRuns: normalizeCheckRunsSummary(
+                    stored.payload.mergeQueueCheckRuns
+                  ),
+                }
+              : {}),
           },
         };
         if (result) memoryCache.set(key, result);

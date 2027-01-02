@@ -319,6 +319,33 @@ describe('parsePrPollBatchResponse', () => {
     expect(policyResult.batch.pullRequests[0]?.pr?.mergeQueueFailure).toBeUndefined();
   });
 
+  it('projects in-queue awaiting/pending merge queue checks to pending CI even when head checks passed', () => {
+    const body = successFixtureBody();
+    body.data.repository.p0 = prNode(101, {
+      isInMergeQueue: true,
+      commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] },
+      mergeQueueEntry: {
+        id: 'mq-pending',
+        state: 'AWAITING_CHECKS',
+        headCommit: { oid: 'mq-sha', statusCheckRollup: { state: 'PENDING' } },
+      },
+    });
+    body.data.repository.p1 = prNode(102, {
+      isInMergeQueue: true,
+      commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] },
+      mergeQueueEntry: {
+        id: 'mq-expected',
+        state: 'AWAITING_CHECKS',
+        headCommit: { oid: 'mq-sha-2', statusCheckRollup: { state: 'EXPECTED' } },
+      },
+    });
+    const result = parsePrPollBatchResponse(body, makeBatch());
+    expect(result.kind).toBe('success');
+    if (result.kind !== 'success') return;
+    expect(result.batch.pullRequests[0]?.pr).toMatchObject({ ciState: 'p', queuedForMerge: true });
+    expect(result.batch.pullRequests[1]?.pr).toMatchObject({ ciState: 'x', queuedForMerge: true });
+  });
+
   it('a per-alias null (deleted/moved PR) is a CONFIRMED missing PR (ok: true)', () => {
     const body = successFixtureBody();
     (body.data.repository as Record<string, unknown>).p1 = null;

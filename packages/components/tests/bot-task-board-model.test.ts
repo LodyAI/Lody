@@ -488,11 +488,26 @@ describe('project board', () => {
       total: 2,
       mergeable: 1,
       merged: 0,
+      queued: 0,
       failingCi: 1,
       pendingCi: 0,
       conflicts: 1,
       draft: 0,
       open: 2,
+    });
+    const queuedBoard = board([
+      coordinator,
+      session('queued-pr', {
+        ...openedByCoord(),
+        pullRequests: [{ url: 'https://github.com/LodyAI/lody/pull/3279', status: 'open' }],
+        pullRequestState: { 'https://github.com/LodyAI/lody/pull/3279': { s: 'p', m: 'q', t: 1 } },
+      }),
+    ]);
+    expect(summarizeBotTaskBoardPullRequests(queuedBoard.review[0]!.pullRequests)).toMatchObject({
+      total: 1,
+      queued: 1,
+      mergeable: 0,
+      pendingCi: 1,
     });
   });
 

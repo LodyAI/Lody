@@ -183,6 +183,34 @@ describe('ContextChip actions', () => {
     ).toBe('CI checks');
   });
 
+  it('labels merge queue check runs and surfaces ejection notices in PrCiPill', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(ContextChip, {
+          mode: 'stage',
+          branch: 'feature',
+          pr: { url: 'https://github.com/loro-dev/lody/pull/2894', status: 'queued' },
+          onOpenPr: vi.fn(),
+          prCiState: 'f',
+          prCiSource: 'merge-queue',
+          prCiNotice: 'Removed from merge queue · timeout',
+          prCiRuns: [{ name: 'merge-group-ci', status: 'failure' }],
+        })
+      );
+    });
+    const pill = container.querySelector<HTMLButtonElement>('button[aria-label^="CI checks"]');
+    expect(pill?.getAttribute('aria-label')).toBe('CI checks · Merge queue · CI failed');
+    await act(async () => {
+      pill?.click();
+    });
+    expect(document.body.querySelector('[data-pr-ci-notice]')?.textContent).toBe(
+      'Removed from merge queue · timeout'
+    );
+  });
+
   it('keeps a demoted merge action reachable from the overflow menu', async () => {
     // Merge is a split button only while it leads. Unpublished work outranks it,
     // and the overflow list used to filter merge actions out entirely — which

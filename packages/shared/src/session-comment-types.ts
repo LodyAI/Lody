@@ -157,6 +157,11 @@ export interface GitHubMergeQueueState {
     id: string;
     position: number | null;
     state: GitHubMergeQueueEntryState | null;
+    headCommitSha?: string | null;
+  } | null;
+  recentFailure?: {
+    commitSha: string | null;
+    reason: string | null;
   } | null;
 }
 

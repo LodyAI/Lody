@@ -19,6 +19,7 @@ import {
   githubFetchProjectSkillsAtCommit,
   githubFetchPullRequestDetails,
   githubFetchPullRequestReviews,
+  resolveGitHubMergeQueueCheckRef,
   githubSearchBranches,
   githubMergePullRequest,
   isGitHubAutoMergeCleanStatusError,
@@ -249,6 +250,7 @@ describe('GitHub PR live reads', () => {
   });
 
   it('forwards reload mode to every request in a manual refresh', async () => {
+    let gqlPrOverride: Record<string, unknown> | null = null;
     const fetchMock = vi.fn(async (input: string | URL | Request, _init?: RequestInit) => {
       const url = String(input);
       if (url.endsWith('/pulls/42')) {
@@ -277,7 +279,7 @@ describe('GitHub PR live reads', () => {
                 squashMergeAllowed: true,
                 rebaseMergeAllowed: false,
                 mergeQueue: { id: 'MQ_1', configuration: { mergeMethod: 'SQUASH' } },
-                pullRequest: {
+                pullRequest: gqlPrOverride ?? {
                   isInMergeQueue: false,
                   mergeQueueEntry: null,
                   autoMergeRequest: null,
@@ -326,6 +328,39 @@ describe('GitHub PR live reads', () => {
         viewerCanDisable: false,
       },
     });
+
+    gqlPrOverride = {
+      isInMergeQueue: true,
+      mergeQueueEntry: {
+        id: 'MQE_1',
+        position: 2,
+        state: 'AWAITING_CHECKS',
+        headCommit: { oid: 'mq-sha' },
+      },
+    };
+    const queued = await githubFetchPullRequestDetails('token', 'owner/repo', 42);
+    expect(queued.mergeQueue?.entry?.headCommitSha).toBe('mq-sha');
+    expect(resolveGitHubMergeQueueCheckRef(queued)).toBe('mq-sha');
+
+    gqlPrOverride = {
+      isInMergeQueue: false,
+      mergeQueueEntry: null,
+      timelineItems: {
+        nodes: [
+          {
+            __typename: 'RemovedFromMergeQueueEvent',
+            reason: 'timeout',
+            beforeCommit: { oid: 'ejected-sha', statusCheckRollup: { state: 'FAILURE' } },
+          },
+        ],
+      },
+    };
+    const ejected = await githubFetchPullRequestDetails('token', 'owner/repo', 42);
+    expect(ejected.mergeQueue?.recentFailure).toEqual({
+      commitSha: 'ejected-sha',
+      reason: 'timeout',
+    });
+    expect(resolveGitHubMergeQueueCheckRef(ejected)).toBe('ejected-sha');
   });
 });
 

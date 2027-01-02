@@ -2663,11 +2663,8 @@ describe('machine/git-host-control v3 PR and MR listing', () => {
           token: tokens[Math.min(tokenIndex++, tokens.length - 1)]!,
         }),
         githubPrApi: {
-          fetchPullRequestDetails: async (token, repoFullName, prNumber) => {
+          fetchPullRequestDetails: async (_token, repoFullName, prNumber) => {
             detailCalls += 1;
-            if (token === 'gho_stale_token') {
-              throw new GitHubAuthError('expired');
-            }
             return {
               number: prNumber,
               nodeId: 'PR_661',
@@ -2692,17 +2689,31 @@ describe('machine/git-host-control v3 PR and MR listing', () => {
               commits: 1,
               mergeable: true,
               mergeableState: 'clean',
+              mergeQueue: {
+                enabled: true,
+                inQueue: true,
+                mergeMethod: 'squash',
+                entry: {
+                  id: 'mq-661',
+                  position: 1,
+                  state: 'AWAITING_CHECKS',
+                  headCommitSha: 'mq-sha',
+                },
+              },
             };
           },
           fetchPRReviewComments: async () => [],
           fetchPullRequestReviews: async () => [],
           fetchPRIssueComments: async () => [],
-          fetchCheckRuns: async () => ({
-            status: 'completed',
-            conclusion: 'success',
-            total: 1,
-            runs: [],
-          }),
+          fetchCheckRuns: async (token, _repo, ref) => {
+            if (token === 'gho_stale_token') throw new GitHubAuthError('expired');
+            return {
+              status: 'completed',
+              conclusion: 'success',
+              total: ref === 'mq-sha' ? 2 : 1,
+              runs: [],
+            };
+          },
           fetchPullRequestCommits: async () => [
             {
               sha: 'head-sha',
@@ -2759,6 +2770,7 @@ describe('machine/git-host-control v3 PR and MR listing', () => {
     if (details.ok) {
       expect(details.mrDetails?.pullRequest.title).toBe('recall-org/Recall #661');
       expect(details.mrDetails?.checkRuns.conclusion).toBe('success');
+      expect(details.mrDetails?.mergeQueueCheckRuns?.total).toBe(2);
     }
 
     const changes = await handleMachineGitHostControl(

@@ -61,9 +61,11 @@ Effect adapters: `pr-poller-workspace.ts` (Loro repo + presence + credentials
 - **Merge-queue failure projection.** `timelineItems(last: 1)` must query
   `PULL_REQUEST_COMMIT`, `HEAD_REF_FORCE_PUSHED_EVENT`, `ADDED_TO_MERGE_QUEUE_EVENT`,
   and `REMOVED_FROM_MERGE_QUEUE_EVENT` together so newer pushes or re-enqueues
-  supersede earlier ejections. Merge-queue check failures (in-queue or ejected)
-  override `ciState` to `'f'`/`'e'` even when the PR head rollup passed; conflicts
-  (`mergeState === 'd'`) override `queuedForMerge` so Auto delivery resolves them.
+  supersede earlier ejections. In-queue merge-queue checks override `ciState`
+  (`'f'`/`'e'` on failure, `'p'`/`'x'` while pending/awaiting), and ejected
+  check failures override `ciState` to `'f'`/`'e'` even when the PR head rollup
+  passed; conflicts (`mergeState === 'd'`) override `queuedForMerge` so Auto
+  delivery resolves them.
 - **Success stamps commit AFTER effects.** `lastSuccessAtMs` (and the discovery
   fingerprint) are recorded only when the alias was actually queried, the
   provider result was valid (a malformed alias is never a confirmed empty),

@@ -17,6 +17,7 @@ import {
   normalizeGitHostBaseUrl,
   normalizeRepoPathSegments,
   normalizeUserGitHostUrl,
+  resolveGitHubMergeQueueCheckRef,
   type DiscoveredGitHostCandidate,
   type GitHostConnectionTestResult,
   type GitHostInstanceDescriptor,
@@ -801,7 +802,8 @@ export class GitHostService {
           operation.repoFullName,
           operation.prNumber
         );
-        const [reviewThreads, reviews, issueComments, checkRuns] = await Promise.all([
+        const mqCheckRef = resolveGitHubMergeQueueCheckRef(pullRequest);
+        const results = await Promise.all([
           this.githubPrApi
             .fetchPRReviewComments(token, operation.repoFullName, operation.prNumber)
             .catch((err) => {
@@ -828,13 +830,23 @@ export class GitHostService {
                   return emptyCheckRuns;
                 })
             : Promise.resolve(emptyCheckRuns),
+          mqCheckRef
+            ? this.githubPrApi
+                .fetchCheckRuns(token, operation.repoFullName, mqCheckRef)
+                .catch((err) => {
+                  if (err instanceof GitHubAuthError) throw err;
+                  return null;
+                })
+            : Promise.resolve(null),
         ]);
+        const [reviewThreads, reviews, issueComments, checkRuns, mergeQueueCheckRuns] = results;
         return {
           pullRequest,
           reviewThreads,
           reviews,
           issueComments,
           checkRuns,
+          ...(mergeQueueCheckRuns ? { mergeQueueCheckRuns } : {}),
         };
       },
       (mrDetails) => ({

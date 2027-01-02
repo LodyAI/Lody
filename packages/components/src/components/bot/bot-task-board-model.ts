@@ -584,6 +584,7 @@ type BotTaskBoardPullRequestSummary = {
   readonly total: number;
   readonly mergeable: number;
   readonly merged: number;
+  readonly queued: number;
   readonly failingCi: number;
   readonly pendingCi: number;
   readonly conflicts: number;
@@ -596,6 +597,7 @@ export function summarizeBotTaskBoardPullRequests(
 ): BotTaskBoardPullRequestSummary {
   let mergeable = 0;
   let merged = 0;
+  let queued = 0;
   let failingCi = 0;
   let pendingCi = 0;
   let conflicts = 0;
@@ -609,6 +611,7 @@ export function summarizeBotTaskBoardPullRequests(
     if (pr.status === 'closed') continue;
     if (pr.status === 'draft') draft += 1;
     else open += 1;
+    if (pr.displayStatus === 'queued') queued += 1;
     if (pr.state?.m === 'd') conflicts += 1;
     if (pr.state?.s === 'f' || pr.state?.s === 'e') failingCi += 1;
     else if (pr.state?.s === 'p') pendingCi += 1;
@@ -618,6 +621,7 @@ export function summarizeBotTaskBoardPullRequests(
     total: pullRequests.length,
     mergeable,
     merged,
+    queued,
     failingCi,
     pendingCi,
     conflicts,

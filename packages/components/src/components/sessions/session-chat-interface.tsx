@@ -6696,10 +6696,24 @@ export const SessionChatInterface = memo(
       }
     }, [awaitPrStatus, captureSessionEvent, markActivePrReadyForReview, t, workspaceDirty]);
 
-    const infoBarPrCiRuns = useMemo(
-      () => activePrData?.checkRuns.runs.map(mapGitHubCheckRunToPrCiRun),
-      [activePrData?.checkRuns.runs]
-    );
+    const infoBarPrCi = useMemo(() => {
+      const mq = activePrData?.pullRequest.mergeQueue;
+      const recentFailure = mq?.recentFailure;
+      const removed = t('sessions.prTab.verdictMergeQueueRemoved', 'Removed from merge queue');
+      const notice =
+        !mq?.inQueue && recentFailure
+          ? recentFailure.reason
+            ? `${removed} · ${recentFailure.reason}`
+            : removed
+          : null;
+      const mqRuns = activePrData?.mergeQueueCheckRuns?.runs;
+      const showMq = Boolean(mqRuns?.length && (mq?.inQueue || recentFailure));
+      return {
+        runs: (showMq ? mqRuns : activePrData?.checkRuns.runs)?.map(mapGitHubCheckRunToPrCiRun),
+        source: showMq ? ('merge-queue' as const) : ('head' as const),
+        notice,
+      };
+    }, [activePrData, t]);
     const handleOpenPrCiRun = useCallback((run: PrCiRun) => {
       if (run.url) window.open(run.url, '_blank', 'noopener,noreferrer');
     }, []);
@@ -9700,7 +9714,9 @@ export const SessionChatInterface = memo(
                         scheduleSource={sessionScheduleSource}
                         scheduledTasks={pendingScheduledTasks}
                         associatedSchedules={associatedSchedules}
-                        prCiRuns={infoBarPrCiRuns}
+                        prCiRuns={infoBarPrCi.runs}
+                        prCiSource={infoBarPrCi.source}
+                        prCiNotice={infoBarPrCi.notice}
                         onOpenPrCiRun={handleOpenPrCiRun}
                         prCiState={latestPrState?.s}
                         projectName={infoBarProjectName}

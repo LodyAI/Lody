@@ -302,6 +302,7 @@ function PrTabShell(props: PrTabShellProps) {
       reviews: data.reviews,
       issueComments: data.issueComments,
       checkRuns: data.checkRuns,
+      ...(data.mergeQueueCheckRuns ? { mergeQueueCheckRuns: data.mergeQueueCheckRuns } : {}),
       ...(data.environments && data.environments.length > 0
         ? { environments: data.environments }
         : {}),

@@ -834,6 +834,23 @@ describe('PrTabView merge card', () => {
   });
 
   it('renders Queued state pill and badge when the PR is in the merge queue', () => {
+    const passing = (id: number, name: string): GitHubCheckRunsSummary => ({
+      status: 'completed',
+      conclusion: 'success',
+      total: 1,
+      runs: [
+        {
+          id,
+          name,
+          status: 'completed',
+          conclusion: 'success',
+          htmlUrl: null,
+          startedAt: null,
+          completedAt: null,
+          appName: null,
+        },
+      ],
+    });
     const queuedPr: GitHubPullRequestDetails = {
       ...pullRequest,
       mergeQueue: {
@@ -843,11 +860,16 @@ describe('PrTabView merge card', () => {
         entry: { id: 'mq-1', position: 2, state: 'AWAITING_CHECKS' },
       },
     };
-    const { card } = render(queuedPr);
+    const { card } = render(queuedPr, {
+      data: { ...data, pullRequest: queuedPr, checkRuns: passing(1, 'pr-unit') },
+    });
     const statePill = container?.querySelector<HTMLElement>('[data-pr-state="queued"]');
     expect(statePill?.textContent).toBe('Queued');
     expect(statePill?.querySelector('.lucide-git-merge-queue')).not.toBeNull();
     expect(card?.getAttribute('data-pr-merge-card')).toBe('queued');
+    expect(card?.querySelector('button[aria-expanded]')?.getAttribute('aria-expanded')).toBe(
+      'true'
+    );
 
     flushSync(() => root?.unmount());
     root = undefined;
@@ -856,6 +878,35 @@ describe('PrTabView merge card', () => {
 
     render(queuedPr, { embedded: true });
     expect(container?.querySelector('.lucide-git-merge-queue')).not.toBeNull();
+
+    flushSync(() => root?.unmount());
+    root = undefined;
+    container?.remove();
+    container = undefined;
+
+    const ejectedBlockedPr: GitHubPullRequestDetails = {
+      ...pullRequest,
+      mergeableState: 'blocked',
+      mergeQueue: {
+        enabled: true,
+        inQueue: false,
+        mergeMethod: 'squash',
+        entry: null,
+        recentFailure: { commitSha: 'mq-sha', reason: 'timeout' },
+      },
+    };
+    const ejected = render(ejectedBlockedPr, {
+      data: {
+        ...data,
+        pullRequest: ejectedBlockedPr,
+        checkRuns: passing(1, 'pr-unit'),
+        mergeQueueCheckRuns: passing(2, 'merge-group-e2e'),
+      },
+    });
+    const text = ejected.card?.textContent ?? '';
+    expect(text).toMatch(/Merge queue checks.*merge-group-e2e.*Pull request checks/);
+    expect(text).toContain('Removed from merge queue · timeout');
+    expect(text).not.toContain('All checks passed');
   });
 
   it('renders a single safe environment URL link in the tab row next to Summary/Changes', () => {

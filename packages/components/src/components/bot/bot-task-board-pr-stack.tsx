@@ -163,7 +163,7 @@ function resolvePrAvatarTone(
   if (pr.status === 'merged') return 'merged';
   if (pr.status === 'closed') return 'danger';
   if (merge === 'd' || ci === 'f' || ci === 'e') return 'danger';
-  if (ci === 'p') return 'warning';
+  if (pr.displayStatus === 'queued' || ci === 'p') return 'warning';
   if (pr.status === 'open') return 'open';
   return 'default';
 }
@@ -181,7 +181,7 @@ function formatPrTooltip(pr: SessionPullRequestView): string {
           ? ' · CI:pending'
           : '';
   const conflict = resolvePrMergeState(pr) === 'd' ? ' · conflict' : '';
-  return `${repo ? `${repo} ` : ''}${num} (${pr.status}${ci}${conflict})`;
+  return `${repo ? `${repo} ` : ''}${num} (${pr.displayStatus}${ci}${conflict})`;
 }
 
 /** Shows only CI status not already printed on the adjacent `<BotTaskBoardPrMenu>` pill. */
@@ -279,7 +279,7 @@ export function BotTaskBoardPrStack({
   const summaryTone =
     summary.failingCi > 0 || summary.conflicts > 0
       ? 'danger'
-      : summary.pendingCi > 0
+      : summary.pendingCi > 0 || summary.queued > 0
         ? 'warning'
         : summary.merged === summary.total
           ? 'merged'
@@ -287,7 +287,7 @@ export function BotTaskBoardPrStack({
             ? 'open'
             : 'default';
 
-  const summaryText =
+  const baseSummaryText =
     summary.conflicts > 0
       ? t('bot.board.prClusterConflicts', '{{count}} PR · {{issues}} conflict', {
           count: summary.total,
@@ -318,6 +318,19 @@ export function BotTaskBoardPrStack({
                 : t('bot.board.prClusterCount', '{{count}} PR', {
                     count: summary.total,
                   });
+  const summaryText =
+    !summary.conflicts &&
+    !summary.failingCi &&
+    !summary.pendingCi &&
+    summary.merged !== summary.total &&
+    summary.queued > 0
+      ? summary.queued === summary.total
+        ? t('bot.board.prClusterAllQueued', '{{count}} PR · Queued', { count: summary.total })
+        : t('bot.board.prClusterQueued', '{{count}} PR · {{queued}} queued', {
+            count: summary.total,
+            queued: summary.queued,
+          })
+      : baseSummaryText;
 
   return (
     <Popover.Root open={open} onOpenChange={handlePopoverOpenChange}>
@@ -350,7 +363,11 @@ export function BotTaskBoardPrStack({
                       tone === 'danger' && botSurface.prAvatarDanger
                     )}
                   >
-                    <SessionPrIcon prStatus={pr.status} prCiState={resolvePrCiState(pr)} compact />
+                    <SessionPrIcon
+                      prStatus={pr.displayStatus}
+                      prCiState={resolvePrCiState(pr)}
+                      compact
+                    />
                   </span>
                 );
               })}
