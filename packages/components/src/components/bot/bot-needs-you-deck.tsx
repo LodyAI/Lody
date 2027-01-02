@@ -47,7 +47,7 @@ import { openExternalUrl } from '@/lib/native-browser';
 import { Menu } from '@/ui/menu';
 import { WINDOW_DRAG_EXEMPT_CLASS, WindowDragStrip } from '@/ui/window-drag-region';
 import { BotAttachmentList } from './bot-attachment-list';
-import { sendBotCollabRequestAction } from './bot-collab-shared';
+import { useSendBotCollabAction } from './bot-collab-actions';
 
 const OTHER_CHOICE_KEY = '__other_reply_in_chat__';
 const MONO_FONT =
@@ -1163,6 +1163,7 @@ export function BotNeedsYouDeck({
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const currentUserId = useWorkspaceLocalAccountId();
   const { cards } = useBotInboxCards({ enabled: true });
+  const sendBotCollabAction = useSendBotCollabAction();
 
   const [selection, setSelection] = useState<{ bucket: DeckBucket; cardId: string } | null>(null);
   const [holdPeeking, setHoldPeeking] = useState(false);
@@ -1310,21 +1311,23 @@ export function BotNeedsYouDeck({
     if (!requestId || busy) return;
     setBusy(true);
     setError(null);
-    const base = { toBotId: card.botId as BotId, requestId };
-    const action =
+    const decision =
       optionId === 'approve'
-        ? { kind: 'approve' as const, ...base, reviewBeforeSend: false }
+        ? ({ kind: 'approve', reviewBeforeSend: false } as const)
         : optionId === 'draft'
-          ? { kind: 'approve' as const, ...base, reviewBeforeSend: true }
+          ? ({ kind: 'approve', reviewBeforeSend: true } as const)
           : optionId === 'decline'
-            ? { kind: 'reject' as const, ...base }
-            : { kind: 'acknowledge' as const, ...base };
-    const res = await sendBotCollabRequestAction({
-      bot: { machineId, activeSessionId: card.sourceSessionId as SessionId },
-      workspaceId,
-      action,
-      t,
-    });
+            ? ({ kind: 'reject' } as const)
+            : ({ kind: 'acknowledge' } as const);
+    const res = await sendBotCollabAction(
+      {
+        id: card.botId as BotId,
+        machineId,
+        activeSessionId: (card.sourceSessionId ?? botSessionId ?? card.botId) as SessionId,
+      },
+      requestId,
+      decision
+    );
     setBusy(false);
     if (!res) setError(t('inbox.bot.actionFailed', 'Could not update this card'));
   };
