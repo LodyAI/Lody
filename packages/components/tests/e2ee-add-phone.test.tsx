@@ -918,6 +918,8 @@ describe('prompt inside the workspace', () => {
   });
   it.each([
     ['no backup exists', 'missing'],
+    ['the backup does not cover the workspace', 'uncovered'],
+    ['the workspace was opened with the backup', 'restored'],
     ['the backup cannot be read', 'unreadable'],
   ])('never shows beside the recovery reminder when %s', async (_, outcome) => {
     const host = approverHost();
@@ -940,9 +942,23 @@ describe('prompt inside the workspace', () => {
     expect(prompts()).toEqual([]);
     await act(async () => {
       if (outcome === 'unreadable') plan.reject(new Error('offline'));
-      else plan.resolve({ hasVault: false, covered: [], methods: [] } as unknown as RecoveryPlan);
+      else if (outcome === 'missing')
+        plan.resolve({ hasVault: false, covered: [], methods: [] } as unknown as RecoveryPlan);
+      else
+        plan.resolve({
+          hasVault: true,
+          replacing: false,
+          covered: [
+            {
+              id: 'w1',
+              name: 'Design',
+              status: { kind: 'notSet', ...(outcome === 'restored' ? { restored: true } : {}) },
+            },
+          ],
+          uncovered: [],
+        });
     });
-    if (outcome === 'missing') {
+    if (outcome === 'missing' || outcome === 'uncovered') {
       expect(prompts()).toEqual(['e2ee-chat-recovery-notice']);
       await click('e2ee-chat-recovery-dismiss');
     }
