@@ -927,18 +927,65 @@ test('daily gaps probe: (1) local_attachment preview/download, (2) rich input se
     let globalFoundMs: number | null = null
     let globalJumpMs: number | null = null
     let globalHighlighted = false
+    let globalEverHighlighted = false
+    let globalHighlightedAtMs: number | null = null
     let globalScrollDeltaUp = 0
     let globalScrollDeltaDown = 0
     try {
       await expect(group).toBeVisible({ timeout: 60000 })
       globalFoundMs = Math.round(performance.now() - gStart)
+      await p.evaluate(() => {
+        const state = { ever: false, atMs: null as number | null, startMs: performance.now() }
+        ;(window as unknown as Record<string, unknown>).__gap3Highlight = state
+        const check = () => {
+          if (state.ever) return
+          if (document.querySelector('[data-search-jump-highlighted="true"]')) {
+            state.ever = true
+            state.atMs = Math.round(performance.now() - state.startMs)
+          }
+        }
+        check()
+        const obs = new MutationObserver(check)
+        obs.observe(document.documentElement, {
+          subtree: true,
+          childList: true,
+          attributes: true,
+          attributeFilter: ['data-search-jump-highlighted']
+        })
+        ;(window as unknown as Record<string, unknown>).__gap3HighlightObs = obs
+      })
       const jumpStart = performance.now()
       await group.locator('[cmdk-item]').first().click()
       await expect(viewport.getByText(earlyNeedle, { exact: false }).first()).toBeVisible({
         timeout: 30000
       })
       globalJumpMs = Math.round(performance.now() - jumpStart)
-      globalHighlighted = (await p.locator('[data-search-jump-highlighted="true"]').count()) > 0
+      await expect
+        .poll(
+          () =>
+            p.evaluate(() => {
+              const s = (window as unknown as Record<string, { ever?: boolean }>).__gap3Highlight
+              return Boolean(
+                s?.ever || document.querySelector('[data-search-jump-highlighted="true"]')
+              )
+            }),
+          { timeout: 1000 }
+        )
+        .toBe(true)
+        .catch(() => {})
+      const hlState = await p.evaluate(() => {
+        const obs = (window as unknown as Record<string, MutationObserver | undefined>)
+          .__gap3HighlightObs
+        obs?.disconnect()
+        const s = (
+          window as unknown as Record<string, { ever?: boolean; atMs?: number | null } | undefined>
+        ).__gap3Highlight
+        const now = Boolean(document.querySelector('[data-search-jump-highlighted="true"]'))
+        return { ever: Boolean(s?.ever || now), atMs: s?.atMs ?? null, now }
+      })
+      globalHighlighted = hlState.now
+      globalEverHighlighted = hlState.ever
+      globalHighlightedAtMs = hlState.atMs
       const scrollBefore = await viewport.evaluate((el) => el.scrollTop)
       await viewport.evaluate((el) => {
         el.scrollTop = Math.max(0, el.scrollTop - 400)
@@ -964,6 +1011,8 @@ test('daily gaps probe: (1) local_attachment preview/download, (2) rich input se
         globalFoundMs,
         globalJumpMs,
         globalHighlighted,
+        globalEverHighlighted,
+        globalHighlightedAtMs,
         globalScrollDeltaUp,
         globalScrollDeltaDown
       })

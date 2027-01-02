@@ -760,4 +760,89 @@ describe('useConversationSearchJump', () => {
     );
     expect(store.get(conversationSearchJumpTargetAtom)).toBeNull();
   });
+
+  it('preserves active highlight across conversationView replacement on the same session and clears on expiry', async () => {
+    vi.useFakeTimers();
+    const store = createStore();
+    store.set(conversationSearchJumpTargetAtom, {
+      sessionId: 'sess-rerender' as SessionId,
+      messageId: 'turn-10',
+      query: 'needle',
+      nonce: 3,
+    });
+
+    const makeView = () =>
+      ({
+        sessionId: 'sess-rerender' as SessionId,
+        turnCount: 50,
+        version: 1,
+        structureVersion: 1,
+        lastUpdateAt: null,
+        ready: Promise.resolve(),
+        index: () => undefined,
+        indexOf: (id: string) => (id === 'turn-10' ? 10 : -1),
+        readAll: async () => [],
+        readMetadata: async () => [],
+        turn: () => undefined,
+        isHydrated: () => true,
+        acquireRange: () => ({ ready: Promise.resolve(), release: vi.fn() }),
+        subscribe: () => () => {},
+        dispose: () => {},
+      }) as unknown as ConversationView;
+
+    const msgRoot = document.createElement('div');
+    const targetEl = document.createElement('div');
+    targetEl.setAttribute('data-conversation-turn-id', 'turn-10');
+    msgRoot.appendChild(targetEl);
+
+    const scrollToIndex = vi.fn();
+    const revealContent = vi.fn();
+    const chatStreamRef = { current: { scrollToIndex, revealContent } };
+    const messageAreaRef = { current: msgRoot };
+    const suppressStickyAutoScrollRef = { current: false };
+
+    function JumpHarness({ view }: { view: ConversationView }) {
+      useConversationSearchJump({
+        sessionId: 'sess-rerender' as SessionId,
+        conversationView: view,
+        chatStreamRef,
+        messageAreaRef,
+        suppressStickyAutoScrollRef,
+      });
+      return null;
+    }
+
+    renderEl(
+      <Provider store={store}>
+        <JumpHarness view={makeView()} />
+      </Provider>
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      vi.advanceTimersByTime(32);
+    });
+    expect(targetEl.getAttribute('data-search-jump-highlighted')).toBe('true');
+
+    // Re-rendering with a new ConversationView instance on the same session must
+    // not clear the active highlight prematurely or replay the jump.
+    renderEl(
+      <Provider store={store}>
+        <JumpHarness view={makeView()} />
+      </Provider>
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(targetEl.getAttribute('data-search-jump-highlighted')).toBe('true');
+    expect(scrollToIndex).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      vi.advanceTimersByTime(2250);
+    });
+    expect(targetEl.getAttribute('data-search-jump-highlighted')).toBeNull();
+    expect(store.get(conversationSearchJumpTargetAtom)).toBeNull();
+  });
 });
