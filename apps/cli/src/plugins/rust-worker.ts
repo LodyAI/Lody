@@ -1,12 +1,24 @@
 import { randomUUID } from 'node:crypto';
-import { lstatSync, realpathSync } from 'node:fs';
+import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { Effect } from 'effect';
+import {
+  getSkillScanCandidateDirs,
+  planSessionPullRequestLink,
+  snapshotAgentRole,
+  type AgentRoleId,
+} from '@lody/shared';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import type { InternalMachineInput } from '@lody/shared/plugins/internal-machine-contract';
-import type { PluginMachineRequest } from '@lody/shared/plugins/machine-rpc';
+import {
+  pluginInitialRole,
+  pluginRpcResultSchema,
+  pluginSessionCreateParams,
+  type PluginMachineRequest,
+  type PluginMachineResult,
+} from '@lody/shared/plugins/machine-rpc';
 import type { PluginManifest } from '@lody/shared/plugins/manifest-schema';
 import { formatErrorMessage } from '@/utils/format-error';
 import { installCliHttpGlobalDispatcher } from '@/utils/http-transport';
@@ -18,6 +30,7 @@ import {
   type PluginControlEnvelope,
 } from './plugin-control-approval';
 import { makePluginRuntime, Registry, type PluginRuntime } from './plugin-runtime';
+import { ActivePluginBusinessKey, SessionCreateReceipts } from './session-create-receipts';
 import { PluginHost } from './workflow/plugin-host';
 import {
   createSessionMcpManager,
@@ -123,7 +136,11 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
   const exit = options.onExit ?? ((code: number) => process.exit(code));
 
   const send = (value: unknown) => outStream.write(JSON.stringify(value) + '\n');
+  type SessionCreateResult = Extract<PluginMachineResult, { type: 'plugin/session-create' }>;
+  type PluginInitialRoleValue = NonNullable<SessionCreateResult['role']>;
   const runtimes = new Map<string, Promise<PluginRuntime>>();
+  const completedSessionCreates = new Map<string, SessionCreateResult>();
+  const inFlightSessionCreates = new Map<string, Promise<SessionCreateResult>>();
   const inFlight = new Set<Promise<void>>();
   const pendingHostRpc = new Map<
     string,
@@ -243,6 +260,16 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
     return creating;
   };
 
+  const clearSessionCreateCache = (root: string) => {
+    const prefix = `${path.resolve(root)}\0`;
+    for (const key of completedSessionCreates.keys()) {
+      if (key.startsWith(prefix)) completedSessionCreates.delete(key);
+    }
+    for (const key of inFlightSessionCreates.keys()) {
+      if (key.startsWith(prefix)) inFlightSessionCreates.delete(key);
+    }
+  };
+
   const disposeAll = async () => {
     shuttingDown = true;
     for (const [id, entry] of pendingHostRpc) {
@@ -250,6 +277,8 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
       entry.reject(new Error('Plugin worker is shutting down'));
       pendingHostRpc.delete(id);
     }
+    completedSessionCreates.clear();
+    inFlightSessionCreates.clear();
     await sessionMcp.releaseAllMcp();
     const pending = [...runtimes.values()];
     runtimes.clear();
@@ -264,11 +293,19 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
   const disposeMatching = async (workspaceId: string, root?: string) => {
     await sessionMcp.releaseWorkspaceMcp(workspaceId);
     const targetRoot = root ? path.resolve(root) : undefined;
+    if (targetRoot) {
+      clearSessionCreateCache(targetRoot);
+    } else {
+      clearSessionCreateCache(
+        path.join(resolveDataDir(), 'plugins', encodeURIComponent(workspaceId))
+      );
+    }
     const matched: Promise<PluginRuntime>[] = [];
     for (const [key, promise] of runtimes.entries()) {
       const [ws, , rtRoot] = key.split('\0');
       if (ws === workspaceId && (!targetRoot || rtRoot === targetRoot)) {
         runtimes.delete(key);
+        if (rtRoot) clearSessionCreateCache(rtRoot);
         matched.push(promise);
       }
     }
@@ -304,14 +341,18 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
       }
       encRoot = validated;
     }
+    let parsedSessionCreate: ReturnType<typeof pluginSessionCreateParams.safeParse> | undefined;
     if (frame.request.method === 'plugin/session-create') {
-      send({
-        id: frame.id,
-        ok: false,
-        code: 'capability_unavailable',
-        error: 'plugin_session_create_unavailable',
-      });
-      return;
+      parsedSessionCreate = pluginSessionCreateParams.safeParse(frame.request.params);
+      if (!parsedSessionCreate.success) {
+        send({
+          id: frame.id,
+          ok: false,
+          code: 'validation_failed',
+          error: 'Invalid plugin session-create request',
+        });
+        return;
+      }
     }
     if (
       frame.request.method === 'plugin/control' &&
@@ -345,6 +386,9 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
         return;
       }
     }
+    const root = path.resolve(
+      encRoot ?? path.join(resolveDataDir(), 'plugins', encodeURIComponent(frame.workspaceId))
+    );
     try {
       const runtime = await getRuntime(frame.workspaceId, frame.machineId, encRoot);
       const result = await runtime.runPromise(
@@ -364,18 +408,235 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
               if (shuttingDown) throw new Error('Plugin worker is shutting down');
             },
             createSession: async () => {
-              throw new Error('plugin_session_create_unavailable');
+              if (shuttingDown) throw new Error('Plugin worker is shutting down');
+              if (!parsedSessionCreate?.success) {
+                throw new Error('Invalid plugin session-create request');
+              }
+              const p = parsedSessionCreate.data;
+              const pr =
+                p.input.pullRequestUrl === undefined
+                  ? undefined
+                  : planSessionPullRequestLink(
+                      undefined,
+                      p.input.pullRequestUrl,
+                      'user',
+                      Date.now()
+                    );
+              if (pr && !pr.ok) throw new Error('Unsupported pull request link');
+
+              const selectedPluginSkills = (p.input.skillIds ?? []).filter((id) =>
+                id.startsWith('plugin:')
+              );
+              const nonPluginSkillIds = (p.input.skillIds ?? []).filter(
+                (id) => !id.startsWith('plugin:')
+              );
+              const wantsWorkflowCatalog =
+                selectedPluginSkills.length > 0 ||
+                !!p.input.roleId?.startsWith('plugin:') ||
+                !!p.input.providerId?.startsWith('plugin:');
+              const contributions = wantsWorkflowCatalog
+                ? await runtime.runPromise(Effect.map(Registry, (r) => r.workflow.catalog()))
+                : [];
+
+              let resolvedRole: PluginInitialRoleValue | undefined;
+              let workflowRoleSkills: readonly string[] = [];
+              let workflowRoleDefaultProvider: string | undefined;
+              if (p.input.roleId?.startsWith('plugin:')) {
+                const roleId = p.input.roleId;
+                const group = contributions.find((g) => g.roles.has(roleId));
+                const wfRole = group?.roles.get(roleId);
+                if (!group || !wfRole) throw new Error('Plugin role unavailable');
+                workflowRoleSkills = wfRole.skills;
+                workflowRoleDefaultProvider = wfRole.defaultProvider;
+                const prefix = [
+                  wfRole.prompt,
+                  ...wfRole.skills.map((sid) => {
+                    const sk = group.skills.get(sid);
+                    if (!sk) throw new Error('Plugin skill unavailable');
+                    return sk.markdown;
+                  }),
+                ]
+                  .filter(Boolean)
+                  .join('\n\n');
+                resolvedRole = {
+                  snapshot: snapshotAgentRole({
+                    id: wfRole.id as AgentRoleId,
+                    revision: 1,
+                    name: wfRole.name,
+                    emoji: wfRole.emoji,
+                  }),
+                  ...(prefix ? { prefix } : {}),
+                  ...(wfRole.mcpServers.length ? { mcpServerIds: wfRole.mcpServers } : {}),
+                };
+              }
+
+              const effectivePluginProviderId = workflowRoleDefaultProvider?.startsWith('plugin:')
+                ? workflowRoleDefaultProvider
+                : !p.input.roleId && p.input.providerId?.startsWith('plugin:')
+                  ? p.input.providerId
+                  : undefined;
+              let resolvedProvider:
+                | { id: string; cliType: 'builtin'; agentType: string }
+                | undefined;
+              if (effectivePluginProviderId) {
+                const declared = contributions
+                  .find((g) => g.acpProviders.has(effectivePluginProviderId))
+                  ?.acpProviders.get(effectivePluginProviderId);
+                if (!declared) throw new Error('No matching agent configuration');
+                resolvedProvider = {
+                  id: declared.id,
+                  cliType: 'builtin',
+                  agentType: declared.managedAgent,
+                };
+              }
+
+              const skillMarkdown = selectedPluginSkills
+                .filter((id) => !workflowRoleSkills.includes(id))
+                .map((id) => {
+                  const s = contributions.find((g) => g.skills.has(id))?.skills.get(id);
+                  if (!s) throw new Error('Plugin skill unavailable');
+                  return s.markdown;
+                })
+                .join('\n\n');
+              const resolvedSkillPrompt = skillMarkdown || undefined;
+
+              mkdirSync(root, { recursive: true });
+              const receiptsPath = path.join(root, 'receipts.sqlite');
+              const receiptScope = {
+                workspaceId: frame.workspaceId,
+                callerUserId: frame.userId,
+                canonicalTargetKey: JSON.stringify([frame.machineId, p.target.projectId ?? null]),
+                pluginId: p.pluginId,
+              };
+
+              let sessionId: string;
+              let frozenRole: PluginInitialRoleValue | undefined;
+              let frozenSkills: string | undefined;
+              const receipts = new SessionCreateReceipts(receiptsPath);
+              try {
+                const reserve = () =>
+                  receipts.reserve(
+                    receiptScope,
+                    p.input.requestId,
+                    p.input.businessKey ?? null,
+                    p.input,
+                    resolvedRole,
+                    resolvedSkillPrompt
+                  );
+                try {
+                  sessionId = reserve();
+                } catch (error) {
+                  if (!(error instanceof ActivePluginBusinessKey)) throw error;
+                  const status = (await callHost('plugin-session-status', {
+                    workspaceId: frame.workspaceId,
+                    machineId: frame.machineId,
+                    sessionId: error.sessionId,
+                  })) as { exists?: unknown; archived?: unknown } | undefined;
+                  const canRelease = status?.archived === true || status?.exists === false;
+                  if (!canRelease) throw error;
+                  if (shuttingDown) throw new Error('Plugin worker is shutting down');
+                  const staleKey = `${root}\0${error.sessionId}`;
+                  const cachedStale = completedSessionCreates.get(staleKey);
+                  if (cachedStale && status?.archived === true) {
+                    completedSessionCreates.set(staleKey, { ...cachedStale, archived: true });
+                  } else if (status?.exists === false) {
+                    completedSessionCreates.delete(staleKey);
+                  }
+                  receipts.releaseArchived(frame.workspaceId, error.sessionId);
+                  sessionId = reserve();
+                }
+                frozenSkills = receipts.skillPrompt(sessionId);
+                frozenRole = pluginInitialRole.optional().parse(receipts.initialRole(sessionId));
+              } finally {
+                receipts.close();
+              }
+
+              const cacheKey = `${root}\0${sessionId}`;
+              const completed = completedSessionCreates.get(cacheKey);
+              if (completed) return completed;
+
+              const existingInFlight = inFlightSessionCreates.get(cacheKey);
+              if (existingInFlight) return await existingInFlight;
+
+              const creating = (async (): Promise<SessionCreateResult> => {
+                if (shuttingDown) throw new Error('Plugin worker is shutting down');
+                const hostRaw = await callHost('plugin-session-create', {
+                  workspaceId: frame.workspaceId,
+                  machineId: frame.machineId,
+                  userId: frame.userId,
+                  machineOwner: frame.machineOwner,
+                  ...(frame.encrypted ? { encrypted: true } : {}),
+                  ...(frame.scopeGrant ? { scopeGrant: frame.scopeGrant } : {}),
+                  sessionId,
+                  pluginId: p.pluginId,
+                  scope: p.scope,
+                  target: p.target,
+                  input: p.input,
+                  ...(resolvedRole ? { resolvedRole } : {}),
+                  ...(workflowRoleDefaultProvider &&
+                  !workflowRoleDefaultProvider.startsWith('plugin:')
+                    ? { roleDefaultProvider: workflowRoleDefaultProvider }
+                    : {}),
+                  ...(resolvedProvider ? { resolvedProvider } : {}),
+                  ...(resolvedSkillPrompt ? { resolvedSkillPrompt } : {}),
+                  ...(pr?.ok ? { prLink: { field: pr.field, value: pr.value } } : {}),
+                  ...(nonPluginSkillIds.length > 0
+                    ? {
+                        nonPluginSkillIds,
+                        skillScanDirs: getSkillScanCandidateDirs(),
+                      }
+                    : {}),
+                });
+                if (!hostRaw || typeof hostRaw !== 'object') {
+                  throw new Error('Invalid plugin session-create host response');
+                }
+                const hostObj = hostRaw as Record<string, unknown>;
+                const effectiveRole =
+                  frozenRole ?? pluginInitialRole.optional().parse(hostObj.role);
+                const parsedReceipt = pluginRpcResultSchema.parse({
+                  type: 'plugin/session-create',
+                  sessionId: hostObj.sessionId ?? sessionId,
+                  userId: hostObj.userId ?? frame.userId,
+                  createdAt: hostObj.createdAt,
+                  cliType: hostObj.cliType,
+                  agentType: hostObj.agentType,
+                  archived: hostObj.archived,
+                  ...(effectiveRole ? { role: effectiveRole } : {}),
+                  ...(frozenSkills ? { skillPrompt: frozenSkills } : {}),
+                });
+                if (parsedReceipt.type !== 'plugin/session-create') {
+                  throw new Error('Invalid session receipt');
+                }
+                completedSessionCreates.set(cacheKey, parsedReceipt);
+                return parsedReceipt;
+              })();
+
+              inFlightSessionCreates.set(cacheKey, creating);
+              try {
+                return await creating;
+              } finally {
+                if (inFlightSessionCreates.get(cacheKey) === creating) {
+                  inFlightSessionCreates.delete(cacheKey);
+                }
+              }
             },
           })
         )
       );
       send({ id: frame.id, ok: true, result });
     } catch (err) {
+      const msg = formatErrorMessage(err);
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err && typeof err.code === 'string'
+          ? err.code
+          : msg.includes('forbidden') || msg === 'Owner required'
+            ? 'forbidden'
+            : 'internal';
       send({
         id: frame.id,
         ok: false,
-        code: 'internal',
-        error: formatErrorMessage(err),
+        code,
+        error: msg,
       });
     }
   };

@@ -5,7 +5,11 @@ import { PassThrough } from 'node:stream';
 import { describe, expect, it } from 'vitest';
 import { createRustPluginWorker } from './rust-worker';
 
-function startWorker(opts: { dataDir: string; approve?: (request: object) => Promise<boolean> }) {
+function startWorker(opts: {
+  dataDir: string;
+  approve?: (request: object) => Promise<boolean>;
+  onHostRpc?: (method: string, params: Record<string, unknown>) => Promise<unknown>;
+}) {
   const input = new PassThrough();
   const output = new PassThrough();
   let exited: number | undefined;
@@ -19,8 +23,36 @@ function startWorker(opts: { dataDir: string; approve?: (request: object) => Pro
       const line = buf.slice(0, nl).trim();
       buf = buf.slice(nl + 1);
       if (line) {
-        lines.push(JSON.parse(line) as Record<string, unknown>);
-        while (waiters.length) waiters.shift()?.();
+        const parsed = JSON.parse(line) as Record<string, unknown>;
+        if (parsed.type === 'host-rpc' && typeof parsed.id === 'string') {
+          const reqId = parsed.id;
+          const method = String(parsed.method ?? '');
+          const params = (parsed.params ?? {}) as Record<string, unknown>;
+          void Promise.resolve()
+            .then(async () => {
+              if (!opts.onHostRpc) throw new Error(`Unhandled host-rpc: ${method}`);
+              return await opts.onHostRpc(method, params);
+            })
+            .then(
+              (result) => {
+                input.write(
+                  JSON.stringify({ type: 'host-rpc-response', id: reqId, result }) + '\n'
+                );
+              },
+              (err) => {
+                input.write(
+                  JSON.stringify({
+                    type: 'host-rpc-response',
+                    id: reqId,
+                    error: err instanceof Error ? err.message : String(err),
+                  }) + '\n'
+                );
+              }
+            );
+        } else {
+          lines.push(parsed);
+          while (waiters.length) waiters.shift()?.();
+        }
       }
       nl = buf.indexOf('\n');
     }
@@ -80,7 +112,7 @@ describe('createRustPluginWorker', () => {
       expect(result.type).toBe('plugin/catalog');
       expect(result.installations.some((i) => i.manifest.id === 'instabox')).toBe(true);
 
-      // `plugin/session-create` fails immediately with a clear unavailable code.
+      // `plugin/session-create` reaches Registry.machineRpc and rejects disabled plugins.
       const createRes = await w.call({
         id: 2,
         kind: 'machine-rpc',
@@ -101,7 +133,7 @@ describe('createRustPluginWorker', () => {
         },
       });
       expect(createRes.ok).toBe(false);
-      expect(createRes.code).toBe('capability_unavailable');
+      expect(createRes.error).toBe('Plugin disabled');
 
       // `/plugin/control` `inspect` skips approval; `disable` requires approval.
       const inspectRes = await w.call({
@@ -939,6 +971,334 @@ describe('createRustPluginWorker', () => {
       expect(cat.ok).toBe(true);
 
       await w.call({ id: 5, kind: 'shutdown' });
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('reserves a session for feedback-triage, deduplicates retries by idempotencyKey, and rejects unauthorized scopes', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'lody-plugin-worker-session-create-'));
+    try {
+      const hostCreateCalls: Record<string, unknown>[] = [];
+      const archivedSessions = new Set<string>();
+      const createdSessions = new Set<string>();
+      const w = startWorker({
+        dataDir,
+        approve: async () => true,
+        onHostRpc: async (method, params) => {
+          if (method === 'plugin-session-status') {
+            const sid = String(params.sessionId ?? '');
+            return {
+              exists: createdSessions.has(sid),
+              archived: archivedSessions.has(sid),
+            };
+          }
+          if (method === 'plugin-session-create') {
+            hostCreateCalls.push(params);
+            const sid = String(params.sessionId ?? '');
+            createdSessions.add(sid);
+            return {
+              sessionId: sid,
+              userId: params.userId,
+              createdAt: '2027-01-02T00:00:00.000Z',
+              cliType: 'builtin',
+              agentType: 'claude',
+              archived: archivedSessions.has(sid),
+            };
+          }
+          throw new Error(`Unexpected host-rpc method: ${method}`);
+        },
+      });
+
+      // Enable instabox (lacks `sessions.write`) and feedback-triage (declares `sessions.write`).
+      const setInstaboxSecret = await w.call({
+        id: 1,
+        kind: 'machine-rpc',
+        workspaceId: 'ws-triage',
+        machineId: 'm-1',
+        userId: 'u-1',
+        machineOwner: true,
+        request: {
+          method: 'plugin/control',
+          workspaceId: 'ws-triage',
+          machineId: 'm-1',
+          params: {
+            action: 'set-secret',
+            pluginId: 'instabox',
+            fieldKey: 'apiKey',
+            value: 'ibk_test_secret',
+          },
+        },
+      });
+      expect(setInstaboxSecret.ok).toBe(true);
+
+      const enableInstabox = await w.call({
+        id: 2,
+        kind: 'machine-rpc',
+        workspaceId: 'ws-triage',
+        machineId: 'm-1',
+        userId: 'u-1',
+        machineOwner: true,
+        request: {
+          method: 'plugin/control',
+          workspaceId: 'ws-triage',
+          machineId: 'm-1',
+          params: { action: 'enable', pluginId: 'instabox' },
+        },
+      });
+      expect(enableInstabox.ok).toBe(true);
+
+      // Plugin lacking `sessions.write` is rejected by Registry.machineRpc without calling host.
+      const forbiddenPlugin = await w.call({
+        id: 3,
+        kind: 'machine-rpc',
+        workspaceId: 'ws-triage',
+        machineId: 'm-1',
+        userId: 'u-1',
+        machineOwner: true,
+        request: {
+          method: 'plugin/session-create',
+          workspaceId: 'ws-triage',
+          machineId: 'm-1',
+          params: {
+            pluginId: 'instabox',
+            scope: 'machine',
+            target: { workspaceId: 'ws-triage', machineId: 'm-1' },
+            input: { requestId: 'req-instabox', prompt: 'hi' },
+          },
+        },
+      });
+      expect(forbiddenPlugin.ok).toBe(false);
+      expect(forbiddenPlugin.code).toBe('forbidden');
+      expect(forbiddenPlugin.error).toBe('Plugin create forbidden');
+      expect(hostCreateCalls).toHaveLength(0);
+
+      const enableTriage = await w.call({
+        id: 4,
+        kind: 'machine-rpc',
+        workspaceId: 'ws-triage',
+        machineId: 'm-1',
+        userId: 'u-1',
+        machineOwner: true,
+        request: {
+          method: 'plugin/control',
+          workspaceId: 'ws-triage',
+          machineId: 'm-1',
+          params: { action: 'enable', pluginId: 'feedback-triage' },
+        },
+      });
+      expect(enableTriage.ok).toBe(true);
+
+      // Unauthorized project scope (missing or mismatched scopeGrant.projectId) and non-owner machine scope are rejected.
+      const missingProjectGrant = await w.call({
+        id: 5,
+        kind: 'machine-rpc',
+        workspaceId: 'ws-triage',
+        machineId: 'm-1',
+        userId: 'u-member',
+        machineOwner: false,
+        scopeGrant: { projectId: 'proj-other' },
+        request: {
+          method: 'plugin/session-create',
+          workspaceId: 'ws-triage',
+          machineId: 'm-1',
+          params: {
+            pluginId: 'feedback-triage',
+            scope: 'project',
+            target: { workspaceId: 'ws-triage', machineId: 'm-1', projectId: 'proj-1' },
+            input: { requestId: 'req-bad-scope', prompt: 'triage card' },
+          },
+        },
+      });
+      expect(missingProjectGrant.ok).toBe(false);
+      expect(missingProjectGrant.code).toBe('forbidden');
+      expect(missingProjectGrant.error).toBe('Plugin create forbidden');
+      expect(hostCreateCalls).toHaveLength(0);
+
+      // Passing non-undefined clientDigest on bundled internal extension is rejected.
+      const unexpectedDigest = await w.call({
+        id: 6,
+        kind: 'machine-rpc',
+        workspaceId: 'ws-triage',
+        machineId: 'm-1',
+        userId: 'u-1',
+        machineOwner: true,
+        request: {
+          method: 'plugin/session-create',
+          workspaceId: 'ws-triage',
+          machineId: 'm-1',
+          params: {
+            pluginId: 'feedback-triage',
+            clientDigest: 'a'.repeat(64),
+            scope: 'machine',
+            target: { workspaceId: 'ws-triage', machineId: 'm-1' },
+            input: { requestId: 'req-bad-digest', prompt: 'triage card' },
+          },
+        },
+      });
+      expect(unexpectedDigest.ok).toBe(false);
+      expect(unexpectedDigest.code).toBe('forbidden');
+      expect(unexpectedDigest.error).toBe('Plugin create forbidden');
+      expect(hostCreateCalls).toHaveLength(0);
+
+      // 1. Successful session reservation + bundled skill markdown resolution + shared receipts.sqlite path.
+      const createPayload = {
+        pluginId: 'feedback-triage',
+        scope: 'machine',
+        target: { workspaceId: 'ws-triage', machineId: 'm-1' },
+        input: {
+          requestId: 'req-card-1',
+          businessKey: 'github:issue:LodyAI/lody#42',
+          prompt: 'Investigate and fix issue #42',
+          skillIds: ['plugin:feedback-triage:feedback-triage'],
+          pullRequestUrl: 'https://github.com/LodyAI/lody/pull/42',
+        },
+      };
+      const firstCreate = await w.call({
+        id: 7,
+        kind: 'machine-rpc',
+        workspaceId: 'ws-triage',
+        machineId: 'm-1',
+        userId: 'u-1',
+        machineOwner: true,
+        request: {
+          method: 'plugin/session-create',
+          workspaceId: 'ws-triage',
+          machineId: 'm-1',
+          params: createPayload,
+        },
+      });
+      expect(firstCreate.ok).toBe(true);
+      expect(hostCreateCalls).toHaveLength(1);
+      const firstReceipt = firstCreate.result as {
+        type: string;
+        sessionId: string;
+        userId: string;
+        cliType: string;
+        agentType: string;
+        archived: boolean;
+        skillPrompt?: string;
+      };
+      expect(firstReceipt.type).toBe('plugin/session-create');
+      expect(firstReceipt.userId).toBe('u-1');
+      expect(firstReceipt.cliType).toBe('builtin');
+      expect(firstReceipt.agentType).toBe('claude');
+      expect(firstReceipt.archived).toBe(false);
+      expect(firstReceipt.skillPrompt).toContain('plugin__feedback-triage__list_cards');
+      expect(existsSync(join(dataDir, 'plugins', 'ws-triage', 'receipts.sqlite'))).toBe(true);
+
+      // 2. Idempotent replay with same requestId returns identical sessionId without calling callHost('plugin-session-create') twice.
+      const replayCreate = await w.call({
+        id: 8,
+        kind: 'machine-rpc',
+        workspaceId: 'ws-triage',
+        machineId: 'm-1',
+        userId: 'u-1',
+        machineOwner: true,
+        request: {
+          method: 'plugin/session-create',
+          workspaceId: 'ws-triage',
+          machineId: 'm-1',
+          params: createPayload,
+        },
+      });
+      expect(replayCreate.ok).toBe(true);
+      expect((replayCreate.result as { sessionId: string }).sessionId).toBe(firstReceipt.sessionId);
+      expect(hostCreateCalls).toHaveLength(1);
+
+      // Conflicting payload with same requestId fails with idempotency_conflict.
+      const mismatchReplay = await w.call({
+        id: 9,
+        kind: 'machine-rpc',
+        workspaceId: 'ws-triage',
+        machineId: 'm-1',
+        userId: 'u-1',
+        machineOwner: true,
+        request: {
+          method: 'plugin/session-create',
+          workspaceId: 'ws-triage',
+          machineId: 'm-1',
+          params: {
+            ...createPayload,
+            input: { ...createPayload.input, prompt: 'Different prompt' },
+          },
+        },
+      });
+      expect(mismatchReplay.ok).toBe(false);
+      expect(mismatchReplay.error).toBe('idempotency_conflict');
+      expect(hostCreateCalls).toHaveLength(1);
+
+      // 3. Active businessKey conflict rejects while firstReceipt.sessionId is active.
+      const activeConflict = await w.call({
+        id: 10,
+        kind: 'machine-rpc',
+        workspaceId: 'ws-triage',
+        machineId: 'm-1',
+        userId: 'u-1',
+        machineOwner: true,
+        request: {
+          method: 'plugin/session-create',
+          workspaceId: 'ws-triage',
+          machineId: 'm-1',
+          params: {
+            ...createPayload,
+            input: { ...createPayload.input, requestId: 'req-card-2' },
+          },
+        },
+      });
+      expect(activeConflict.ok).toBe(false);
+      expect(activeConflict.error).toBe('business_key_conflict');
+      expect(hostCreateCalls).toHaveLength(1);
+
+      // 4. After archiving firstReceipt.sessionId, businessKey is released and re-reserved cleanly.
+      archivedSessions.add(firstReceipt.sessionId);
+      const afterArchive = await w.call({
+        id: 11,
+        kind: 'machine-rpc',
+        workspaceId: 'ws-triage',
+        machineId: 'm-1',
+        userId: 'u-1',
+        machineOwner: true,
+        request: {
+          method: 'plugin/session-create',
+          workspaceId: 'ws-triage',
+          machineId: 'm-1',
+          params: {
+            ...createPayload,
+            input: { ...createPayload.input, requestId: 'req-card-2' },
+          },
+        },
+      });
+      expect(afterArchive.ok).toBe(true);
+      expect(hostCreateCalls).toHaveLength(2);
+      const secondSessionId = (afterArchive.result as { sessionId: string }).sessionId;
+      expect(secondSessionId).not.toBe(firstReceipt.sessionId);
+
+      // 5. Authorized project-scoped reservation succeeds when scopeGrant.projectId matches.
+      const projectScoped = await w.call({
+        id: 12,
+        kind: 'machine-rpc',
+        workspaceId: 'ws-triage',
+        machineId: 'm-1',
+        userId: 'u-member',
+        machineOwner: false,
+        scopeGrant: { projectId: 'proj-1' },
+        request: {
+          method: 'plugin/session-create',
+          workspaceId: 'ws-triage',
+          machineId: 'm-1',
+          params: {
+            pluginId: 'feedback-triage',
+            scope: 'project',
+            target: { workspaceId: 'ws-triage', machineId: 'm-1', projectId: 'proj-1' },
+            input: { requestId: 'req-proj-1', prompt: 'Project triage session' },
+          },
+        },
+      });
+      expect(projectScoped.ok).toBe(true);
+      expect(hostCreateCalls).toHaveLength(3);
+
+      await w.call({ id: 13, kind: 'shutdown' });
     } finally {
       rmSync(dataDir, { recursive: true, force: true });
     }
