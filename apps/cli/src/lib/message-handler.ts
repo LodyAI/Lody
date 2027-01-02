@@ -10589,6 +10589,18 @@ export class MessageHandler {
         )
           throw new Error('Sorbet credentials scope mismatch');
         if (!this.sorbetCredentials) throw new Error('Sorbet credentials unsupported');
+        const formatSorbetControlFailure = (prefix: string, cause: unknown): Error => {
+          const raw = cause instanceof Error ? cause.message.trim() : '';
+          const sanitized = raw
+            .replace(
+              /\b(?:Bearer|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,})\b/gi,
+              '<redacted>'
+            )
+            .replace(/\s+/g, ' ')
+            .slice(0, 240);
+          this.logger.warn(`${prefix} (${request.method})${sanitized ? `: ${sanitized}` : ''}`);
+          return new Error(prefix);
+        };
         // Host settings and plugins are machine-wide; the rest resolve a builtin Sorbet config first.
         const isHostSettings =
           request.method === 'sorbet/host-settings-get' ||
@@ -10617,8 +10629,8 @@ export class MessageHandler {
                 { includeLocale: request.params.includeLocale === true }
               ),
             });
-          } catch {
-            throw new Error('Sorbet host settings operation failed');
+          } catch (cause) {
+            throw formatSorbetControlFailure('Sorbet host settings operation failed', cause);
           }
         }
         const isPlugins =
@@ -10654,8 +10666,8 @@ export class MessageHandler {
               type: 'sorbet/plugins-entry-configure',
               config: await this.sorbetCredentials.configurePluginEntry(request.params, signal),
             });
-          } catch {
-            throw new Error('Sorbet plugins operation failed');
+          } catch (cause) {
+            throw formatSorbetControlFailure('Sorbet plugins operation failed', cause);
           }
         }
         if (request.method === 'sorbet/local-providers-probe') {
@@ -10667,8 +10679,8 @@ export class MessageHandler {
               type: 'sorbet/local-providers-probe',
               results: await this.sorbetCredentials.probeLocalProviders(signal),
             });
-          } catch {
-            throw new Error('Sorbet local providers probe failed');
+          } catch (cause) {
+            throw formatSorbetControlFailure('Sorbet local providers probe failed', cause);
           }
         }
         if (
@@ -10712,8 +10724,8 @@ export class MessageHandler {
             );
             this.mirrorSorbetStoreAfterWrite();
             return { type: 'sorbet/provider-endpoints-reset' };
-          } catch {
-            throw new Error('Sorbet provider endpoints operation failed');
+          } catch (cause) {
+            throw formatSorbetControlFailure('Sorbet provider endpoints operation failed', cause);
           }
         }
         if (request.method === 'sorbet/credentials-list') {
@@ -10737,8 +10749,8 @@ export class MessageHandler {
               ...(await this.sorbetCredentials.catalog(signal)),
               credentials,
             });
-          } catch {
-            throw new Error('Sorbet credentials operation failed');
+          } catch (cause) {
+            throw formatSorbetControlFailure('Sorbet credentials operation failed', cause);
           }
         }
         const configId = request.params.configId as AgentConfigId;
@@ -10817,8 +10829,8 @@ export class MessageHandler {
               signal
             ),
           });
-        } catch {
-          throw new Error('Sorbet provider operation failed');
+        } catch (cause) {
+          throw formatSorbetControlFailure('Sorbet provider operation failed', cause);
         }
       }
       case 'mcp/list-tools':

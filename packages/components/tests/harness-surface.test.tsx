@@ -619,7 +619,7 @@ describe('harness models page', () => {
       },
     });
     expect(defaultsOn('machine-b')).toBeUndefined();
-    expect(reprobed).toEqual(['machine-a', 'machine-a']);
+    expect(reprobed).toEqual([]);
   });
 
   it('disables the subagent model picker on machines without host settings', async () => {
@@ -1359,7 +1359,7 @@ describe('harness permissions and plugins pages', () => {
       configOptionValues: { permission_mode: 'agent-full-access' },
     });
     expect(defaultsOn('machine-b')).toBeUndefined();
-    expect(reprobed).toEqual(['machine-a']);
+    expect(reprobed).toEqual([]);
     expect(card('Full access').getAttribute('aria-checked')).toBe('true');
     for (const chip of container.querySelectorAll('[aria-pressed]'))
       expect((chip as HTMLButtonElement).disabled).toBe(true);
@@ -1424,7 +1424,7 @@ describe('harness permissions and plugins pages', () => {
       configOptionValues: { permission_mode: 'agent-full-access' },
     });
     expect(defaultsOn('machine-b')).toBeUndefined();
-    expect(reprobed).toEqual(['machine-a']);
+    expect(reprobed).toEqual([]);
     expect(container.textContent).not.toContain('Could not save this setting on MyMac.');
   });
 

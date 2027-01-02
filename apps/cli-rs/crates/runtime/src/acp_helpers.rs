@@ -195,7 +195,7 @@ pub(crate) fn classify_prompt_failure(
             data,
             ..
         } if AcpFailure::session_rpc_failure(-32002, rpc_msg, data.as_ref()).is_none()
-    );
+    ) || is_non_terminating_agent_rpc_error(f);
 
     PromptFailureDisposition::Failed {
         reason_code,
@@ -203,6 +203,33 @@ pub(crate) fn classify_prompt_failure(
         formatted_message,
         keep_warm_agent,
     }
+}
+
+fn is_non_terminating_agent_rpc_error(failure: &AcpFailure) -> bool {
+    let AcpFailure::AgentRpc {
+        data: Some(Value::Object(obj)),
+        ..
+    } = failure
+    else {
+        return false;
+    };
+    if let Some(code) = obj.get("code").and_then(Value::as_str)
+        && matches!(
+            code.to_ascii_lowercase().as_str(),
+            "model_error"
+                | "model_aborted"
+                | "model_invalid_response"
+                | "quota_exhausted"
+                | "billing_exhausted"
+                | "no_model_available"
+        )
+    {
+        return true;
+    }
+    matches!(
+        obj.get("errorKind").and_then(Value::as_str),
+        Some("rate_limit" | "quota_exceeded" | "overloaded")
+    )
 }
 
 const ACP_CAPABILITY_CACHE_VERSION: u64 = 14;
@@ -855,6 +882,32 @@ mod tests {
         ));
         let code = msg.into();
         assert_eq!(events, [KernelEvent::AgentTurnFailed { generation, code }]);
+
+        let sorbet_model_err = AcpFailure::from_rpc_error(
+            "session/prompt",
+            -32603,
+            "HTTP 429 rate limited",
+            Some(json!({
+                "code": "model_error",
+                "errorKind": "rate_limit",
+                "resetsAtEpochSeconds": 1_766_500_000_i64,
+            })),
+        );
+        let (sorbet_failed, sorbet_events) = run(&sorbet_model_err, "HTTP 429 rate limited", true);
+        assert!(matches!(
+            sorbet_failed,
+            PromptFailureDisposition::Failed {
+                keep_warm_agent: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            sorbet_events,
+            [KernelEvent::AgentTurnFailed {
+                generation,
+                code: "HTTP 429 rate limited".into(),
+            }]
+        );
 
         let crash = AcpFailure::ProcessCrashed {
             exit: Some(1),
