@@ -41,6 +41,7 @@ import {
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import {
+  authTokenAtom,
   conversationFontSizeAtom,
   currentWorkspaceIdAtom,
   queuedMessageBehaviorAtom,
@@ -137,7 +138,10 @@ import { BotMessageStream, type BotMessageStreamHandle } from './bot-message-str
 import { Dialog } from '@lody/ui/dialog';
 import type { SessionFilePayload, SessionImagePayload } from '@lody/shared';
 import { ImageGroupBubble, SessionFileGroup } from '@/components/ai-gui/view';
-import { BotNeedsYouDeck } from './bot-needs-you-deck';
+import { BotNeedsYouDeck, type BotDeckPreviewTarget } from './bot-needs-you-deck';
+import { protectedAttachmentBlob } from '@/lib/encrypted-session-attachment';
+import { buildSessionFileDownloadUrl } from '@/lib/session-file-upload';
+import { getSessionImageBlobUrl } from '@/lib/session-image-cache';
 import { BotQuestionEyebrow } from './bot-question-card';
 import { findLatestOpenBotQuestion } from './bot-stream-model';
 import { sendBotInboxAction } from '@/lib/bot-inbox-client';
@@ -198,6 +202,7 @@ interface BotChatSurfaceProps {
     ownerSessionId: SessionId | null,
     pr: Pick<SessionPullRequestView, 'repoFullName' | 'number' | 'url'>
   ) => boolean | void;
+  onOpenPreview?: (target: BotDeckPreviewTarget) => boolean | void;
   onOpenSession?: (sessionId: SessionId) => void;
   onNavigateSession?: (target: SessionNavigationTarget) => void;
   onFilePathClick?: (filePath: string) => void;
@@ -365,6 +370,7 @@ export const BotChatSurface = memo(
       onClearReplyDraft,
       onOpenThread,
       onOpenPr,
+      onOpenPreview,
       onOpenSession,
       onNavigateSession,
       onFilePathClick,
@@ -1237,6 +1243,84 @@ export const BotChatSurface = memo(
       () => new Set(sessionAttachmentLookup.keys()),
       [sessionAttachmentLookup]
     );
+    const authToken = useAtomValue(authTokenAtom);
+    const [resolvedAttachmentUrls, setResolvedAttachmentUrls] = useState<
+      ReadonlyMap<string, string>
+    >(() => new Map());
+    useEffect(() => {
+      if (!deckState.expanded || !workspaceId || sessionAttachmentLookup.size === 0) return;
+      let cancelled = false;
+      const createdVideoUrls: string[] = [];
+      const next = new Map<string, string>();
+      const tasks: Promise<void>[] = [];
+
+      for (const [ref, entry] of sessionAttachmentLookup.entries()) {
+        if (entry.kind === 'image') {
+          if (!authToken && entry.image.transport !== 'local' && !entry.image.localImageId) {
+            continue;
+          }
+          tasks.push(
+            getSessionImageBlobUrl({
+              ...entry.image,
+              workspaceId: workspaceId as WorkspaceId,
+              sessionId: entry.image.storageSessionId ?? session.id,
+              attachmentToken:
+                runtime?.workspaceId === workspaceId ? runtime.attachmentToken : undefined,
+              token: authToken ?? '',
+              variant: 'original',
+            })
+              .then((url) => {
+                if (!cancelled) next.set(ref, url);
+              })
+              .catch(() => {})
+          );
+        } else if (
+          entry.file.mimeType?.toLowerCase().startsWith('video/') ||
+          /\.(mp4|webm|mov)$/i.test(entry.file.fileName ?? '')
+        ) {
+          if (!authToken && !entry.file.encryption) continue;
+          tasks.push(
+            (async () => {
+              const targetSessionId = entry.file.storageSessionId ?? session.id;
+              const blob = entry.file.encryption
+                ? await protectedAttachmentBlob({
+                    workspaceId: workspaceId as WorkspaceId,
+                    sessionId: targetSessionId,
+                    encryption: entry.file.encryption,
+                    attachmentToken:
+                      runtime?.workspaceId === workspaceId ? runtime.attachmentToken : undefined,
+                  })
+                : await fetch(
+                    buildSessionFileDownloadUrl(
+                      workspaceId as WorkspaceId,
+                      targetSessionId,
+                      entry.file.fileId
+                    ),
+                    {
+                      headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined,
+                    }
+                  ).then((res) => {
+                    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                    return res.blob();
+                  });
+              if (cancelled) return;
+              const objectUrl = URL.createObjectURL(blob);
+              createdVideoUrls.push(objectUrl);
+              next.set(ref, objectUrl);
+            })().catch(() => {})
+          );
+        }
+      }
+
+      if (tasks.length === 0) return;
+      void Promise.all(tasks).then(() => {
+        if (!cancelled) setResolvedAttachmentUrls(new Map(next));
+      });
+      return () => {
+        cancelled = true;
+        for (const url of createdVideoUrls) URL.revokeObjectURL(url);
+      };
+    }, [authToken, deckState.expanded, runtime, session.id, sessionAttachmentLookup, workspaceId]);
     const handleOpenDeckAttachment = useCallback(
       (attachment: { ref: string; label: string }) => {
         const resolved = sessionAttachmentLookup.get(attachment.ref);
@@ -1452,6 +1536,7 @@ export const BotChatSurface = memo(
                 onExpandedChange={handleDeckExpandedChange}
                 onScrimWheel={(deltaX, deltaY) => streamRef.current?.scrollBy(deltaX, deltaY)}
                 onOpenPr={onOpenPr}
+                onOpenPreview={onOpenPreview}
                 onOpenSession={onOpenSession}
                 onFixConflicts={(prUrl, prTitle) => {
                   inputAreaRef.current?.setInputText(
@@ -1465,6 +1550,7 @@ export const BotChatSurface = memo(
                 }}
                 onOpenAttachment={handleOpenDeckAttachment}
                 resolvableAttachmentRefs={resolvableAttachmentRefs}
+                resolvedAttachmentUrls={resolvedAttachmentUrls}
               />
             ) : null}
             <BotCollabApprovalBanner bot={bot} />

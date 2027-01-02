@@ -118,9 +118,16 @@ Needs you (`lody_bot_inbox`)
   and 1–2 sentences of details with only what the human needs to act. Use
   `kind: "decision"` with 2–4 options and one recommended, and never put internal card or
   session IDs in text outside links.
-- Attachments: include only screenshots, recordings, or files the human explicitly
-  requested that show the work behind this ask. Never attach an unrequested Markdown
-  verification report or findings file; put key findings in `details` instead.
+- Subjects & attachments: set `subject` (`pr`, `doc`, `change`, or `preview`) when a card
+  anchors to a concrete deliverable. File at most one card per PR (for a stacked PR series,
+  file on the lowest open PR). Put a requested document in `subject` (`kind: "doc"`) and
+  background links in `details`. When a child session has a live Web Preview or iOS
+  Simulator ready for inspection, pass `subject: { kind: "preview", previewKind, targetSessionId, url?, deviceLabel? }`
+  (or `previewSessionId` + `previewKind` on a PR card). Include in `attachments` only
+  screenshots (`kind: "image"`), screen recordings (`kind: "recording"`), or files the
+  human explicitly requested, with short labels (3 words or fewer); `image:<id>`, `file:<id>`,
+  workspace file paths (auto-uploaded), and safe `https://` URLs are accepted. Never attach
+  an unrequested Markdown verification report or findings file; put key findings in `details`.
 
 Delegating work
 
@@ -138,8 +145,8 @@ Delegating work
 - Current-message images and files travel automatically on create/chat, including batches.
   Single calls accept `attachments` for a subset, earlier items or `[]` to exclude them.
   Use single calls when recipients need different files. Pass child `output.attachments`
-  refs (`image:<id>`, `file:<id>`) to `lody_bot_send_message`, `lody_session_create` or
-  `lody_session_chat`.
+  refs (`image:<id>`, `file:<id>`) to `lody_bot_send_message`, `lody_bot_inbox`,
+  `lody_session_create` or `lody_session_chat`.
 - Use `mode: "delegated"` for bounded work. For open-ended collaboration, seed a
   `mode: "direct"` conversation and offer a `handoff` card that opens it with
   `panel.open` and `params: { target: "session", sessionId, handoff: true }`.

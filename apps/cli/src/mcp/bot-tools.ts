@@ -22,9 +22,12 @@ import {
   BotCardKindSchema,
   botCardActionsToInboxOptions,
   createAgentInboxCardDoc,
+  BotInboxAttachmentInputSchema,
   BotInboxAttachmentSchema,
   BotInboxOptionSchema,
   BotInboxSubjectSchema,
+  type BotInboxAttachment,
+  type BotInboxAttachmentInput,
   BotQuestionItemSchema,
   BotChannelSettingsPatchSchema,
   BotCollaborationModeSchema,
@@ -403,7 +406,7 @@ const BotSendMessageCardInputSchema = z
         '1-4 predicted next-step or decision options in the user language. Put the recommended choice first with tone: "primary" and include a 1-sentence description on each option; the user can type directly in the chat input for any other instructions.'
       ),
     attachments: z
-      .array(BotInboxAttachmentSchema)
+      .array(BotInboxAttachmentInputSchema)
       .max(6)
       .optional()
       .describe(
@@ -458,7 +461,7 @@ const BotInboxManageInputSchema = z
       .optional()
       .describe('up to 5 ticket references; pass [] on update to clear'),
     attachments: z
-      .array(BotInboxAttachmentSchema)
+      .array(BotInboxAttachmentInputSchema)
       .max(6)
       .optional()
       .describe(
@@ -554,7 +557,7 @@ const BotQuestionToolInputSchema = z
       .optional()
       .describe('1 to 6 sub-questions presented in the inline question wizard'),
     body: z.string().trim().max(MAX_BOT_MESSAGE_CHARS).optional(),
-    attachments: z.array(BotInboxAttachmentSchema).max(6).optional(),
+    attachments: z.array(BotInboxAttachmentInputSchema).max(6).optional(),
     questionId: z.string().trim().min(1).max(128).optional(),
   })
   .strict();
@@ -1103,6 +1106,118 @@ async function resolveVerifiedSessionBot(
   return read.bot;
 }
 
+const INBOX_IMAGE_URL_EXT = /\.(png|jpe?g|webp|gif|avif)(?:$|[?#])/i;
+const INBOX_VIDEO_URL_EXT = /\.(mp4|webm|mov)(?:$|[?#])/i;
+const UNSAFE_URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:(?:\/\/|[^\s]*)/;
+
+const tryParseSafeHttpUrl = (value: string): string | null => {
+  try {
+    const parsed = new URL(value);
+    if (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      !parsed.username &&
+      !parsed.password
+    ) {
+      return value;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+};
+
+const inferInboxAttachmentKindFromUrl = (url: string): BotInboxAttachment['kind'] => {
+  if (INBOX_VIDEO_URL_EXT.test(url)) return 'recording';
+  if (INBOX_IMAGE_URL_EXT.test(url)) return 'image';
+  return 'link';
+};
+
+const isVideoFilePayload = (mimeType?: string, fileName?: string): boolean =>
+  Boolean(
+    mimeType?.toLowerCase().startsWith('video/') || (fileName && INBOX_VIDEO_URL_EXT.test(fileName))
+  );
+
+/**
+ * Resolves `BotInboxAttachmentInput[]` (safe http(s) URLs, `image:<id>`, `file:<id>`,
+ * or workspace-contained local file paths) into persisted `BotInboxAttachment[]`
+ * with raw machine paths eliminated.
+ */
+export async function resolveBotInboxAttachmentInputs(args: {
+  attachments: readonly BotInboxAttachmentInput[] | undefined;
+  cwd: string;
+  workspaceId: WorkspaceId;
+  sessionId: SessionId;
+  machineId: MachineId;
+  relay?: SessionAttachmentTransfer;
+  readCallerHistory: () => Promise<readonly AttachmentHistoryTurn[]>;
+  readDelegatedTurn: (
+    targetSessionId: SessionId,
+    delegatedTurnId: string
+  ) => Promise<AttachmentHistoryTurn | undefined>;
+}): Promise<BotInboxAttachment[] | undefined> {
+  if (args.attachments === undefined) return undefined;
+  if (args.attachments.length === 0) return [];
+
+  const resolvedSlots = new Array<BotInboxAttachment | undefined>(args.attachments.length);
+  const localIndices: number[] = [];
+  const localInputs: string[] = [];
+
+  for (const [index, entry] of args.attachments.entries()) {
+    const ref = entry.ref.trim();
+    const safeUrl = tryParseSafeHttpUrl(ref);
+    if (safeUrl) {
+      resolvedSlots[index] = BotInboxAttachmentSchema.parse({
+        label: entry.label,
+        ref: safeUrl,
+        kind: entry.kind ?? inferInboxAttachmentKindFromUrl(safeUrl),
+      });
+      continue;
+    }
+    const isSessionRef = ref.startsWith('image:') || ref.startsWith('file:');
+    if (!isSessionRef && UNSAFE_URI_SCHEME_RE.test(ref)) {
+      throw new Error(`Unsupported attachment URL or scheme: ${ref}`);
+    }
+    localIndices.push(index);
+    localInputs.push(ref);
+  }
+
+  if (localInputs.length > 0) {
+    const prepared = await resolveOrPrepareSessionAttachments({
+      inputs: localInputs,
+      cwd: args.cwd,
+      containWithin: args.cwd,
+      workspaceId: args.workspaceId,
+      callerSessionId: args.sessionId,
+      targetSessionId: args.sessionId,
+      sourceMachineId: args.machineId,
+      relay: args.relay,
+      readCallerHistory: args.readCallerHistory,
+      readDelegatedTurn: args.readDelegatedTurn,
+    });
+    for (const [i, attachment] of prepared.entries()) {
+      const slotIndex = localIndices[i]!;
+      const source = args.attachments[slotIndex]!;
+      if (attachment.type === 'image') {
+        resolvedSlots[slotIndex] = BotInboxAttachmentSchema.parse({
+          label: source.label,
+          ref: `image:${attachment.imageId}`,
+          kind: source.kind ?? 'image',
+        });
+      } else {
+        resolvedSlots[slotIndex] = BotInboxAttachmentSchema.parse({
+          label: source.label,
+          ref: `file:${attachment.fileId}`,
+          kind:
+            source.kind ??
+            (isVideoFilePayload(attachment.mimeType, attachment.fileName) ? 'recording' : 'file'),
+        });
+      }
+    }
+  }
+
+  return resolvedSlots.filter((item): item is BotInboxAttachment => item !== undefined);
+}
+
 /** Registers coordinator/Bot MCP tools using the server's scoped session registrar. */
 export function registerBotTools(deps: BotToolsDeps): void {
   const {
@@ -1198,6 +1313,28 @@ export function registerBotTools(deps: BotToolsDeps): void {
       isOwnPrimaryBot,
     };
   }
+
+  const resolveScopedInboxAttachments = (
+    attachments: readonly BotInboxAttachmentInput[] | undefined,
+    context: Pick<BotToolContext, 'ctx' | 'daemon' | 'workspaceId' | 'sessionId' | 'meta'>
+  ) =>
+    resolveBotInboxAttachmentInputs({
+      attachments,
+      cwd: context.ctx.workdir,
+      workspaceId: context.workspaceId,
+      sessionId: context.sessionId,
+      machineId: context.daemon.machineId,
+      relay: tryCreateCommandAttachmentTransfer(),
+      readCallerHistory: () =>
+        readCallerAttachmentHistory(context.daemon.manager, context.sessionId, context.meta),
+      readDelegatedTurn: (targetSessionId, delegatedTurnId) =>
+        readDelegatedAttachmentTurn(
+          context.daemon.manager,
+          targetSessionId,
+          delegatedTurnId,
+          context.daemon.machineId
+        ),
+    });
 
   if (botToolsExposure !== 'none' && botToolsExposure !== 'collab_request') {
     const applyBotTurnOutput = async (output: BotTurnOutputInput): Promise<CallToolResult> => {
@@ -1414,6 +1551,15 @@ export function registerBotTools(deps: BotToolsDeps): void {
 
       let inboxCardId: string | undefined;
       if (normalizedCard && isOwnerCaller) {
+        const resolvedCardAttachments = output.card?.attachments?.length
+          ? await resolveScopedInboxAttachments(output.card.attachments, {
+              ctx,
+              daemon,
+              workspaceId,
+              sessionId,
+              meta,
+            })
+          : undefined;
         const metaBotId = readSessionBotId(meta) ?? (sessionId as unknown as BotId);
         const cardKind = normalizedCard.kind ?? 'next_step';
         const cardId = randomUUID();
@@ -1428,7 +1574,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
           title: normalizedCard.title,
           ...(normalizedCard.summary ? { summary: normalizedCard.summary } : {}),
           options: botCardActionsToInboxOptions(normalizedCard.actions, normalizedCard.kind),
-          ...(output.card?.attachments?.length ? { attachments: output.card.attachments } : {}),
+          ...(resolvedCardAttachments?.length ? { attachments: resolvedCardAttachments } : {}),
           priority: 0,
           isBlocking: cardKind === 'decision' || cardKind === 'review_ready',
           urgency: 'important',
@@ -1796,7 +1942,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
           title: 'Manage Bot Inbox cards',
           description:
             'Manage Needs-you inbox cards across the full lifecycle (actions: list, create, update, adjust, snooze, close). ' +
-            'Supports approval (single confirm button), decision (2 to 4 options with 1 recommended), freeform (0 to 3 quick-reply buttons), and fyi cards, typed pr/doc/change subjects, and automatic effort escalation. File a PR card only when the human must act; update an existing card rather than filing another. engagedAt may be backdated on create/adjust for auto cards; human engagement is sticky and read-only.',
+            'Supports approval (single confirm button), decision (2 to 4 options with 1 recommended), freeform (0 to 3 quick-reply buttons), and fyi cards, typed pr/doc/change/preview subjects, auto-uploaded workspace attachments, and automatic effort escalation. File a PR card only when the human must act (lowest open PR for a stack); update an existing card rather than filing another. engagedAt may be backdated on create/adjust for auto cards; human engagement is sticky and read-only.',
           inputSchema: BotInboxManageInputSchema,
           exemptFromHelp: true,
         },
@@ -1827,6 +1973,10 @@ export function registerBotTools(deps: BotToolsDeps): void {
                 throw new Error('engagedAt must be a valid ISO-8601 timestamp or epoch ms');
               }
             }
+            const resolvedAttachments = await resolveScopedInboxAttachments(
+              args.attachments,
+              context
+            );
             const manageRequest: BotInboxManageRequest = {
               action: args.action,
               ...(args.state !== undefined ? { state: args.state } : {}),
@@ -1844,7 +1994,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
               ...(args.effort !== undefined ? { effort: args.effort } : {}),
               ...(args.options !== undefined ? { options: args.options } : {}),
               ...(args.subject !== undefined ? { subject: args.subject } : {}),
-              ...(args.attachments !== undefined ? { attachments: args.attachments } : {}),
+              ...(resolvedAttachments !== undefined ? { attachments: resolvedAttachments } : {}),
               ...(args.tickets !== undefined ? { tickets: args.tickets } : {}),
               ...(args.connections !== undefined ? { connections: args.connections } : {}),
               ...(until !== undefined ? { until } : {}),
@@ -1926,12 +2076,17 @@ export function registerBotTools(deps: BotToolsDeps): void {
               if (!parsed.success) throw new Error('Invalid inline question item');
               return parsed.data;
             });
+            const resolvedQuestionAttachments = args.attachments?.length
+              ? await resolveScopedInboxAttachments(args.attachments, context)
+              : undefined;
             const question = await service.ask({
               sessionId: context.sessionId,
               meta: context.meta,
               questions,
               ...(args.body ? { body: args.body } : {}),
-              ...(args.attachments ? { attachments: args.attachments } : {}),
+              ...(resolvedQuestionAttachments?.length
+                ? { attachments: resolvedQuestionAttachments }
+                : {}),
               ...(context.daemon.readActiveAssistantTurnId?.(context.sessionId)
                 ? { turnId: context.daemon.readActiveAssistantTurnId(context.sessionId) }
                 : {}),

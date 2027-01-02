@@ -93,4 +93,62 @@ describe('BotAttachmentList', () => {
     });
     expect(container!.querySelector('[data-bot-attachment-list]')).toBeNull();
   });
+
+  it('renders collapsible media tray with resolved image/recording tiles and opens Lightbox & video modals', async () => {
+    const attachments: BotInboxAttachment[] = [
+      { label: 'After screenshot', ref: 'image:img-1', kind: 'image' },
+      { label: 'Test recording', ref: 'file:rec-1', kind: 'recording' },
+      { label: 'Design doc', ref: 'https://example.com/spec', kind: 'link' },
+    ];
+    const resolvedMediaUrls = new Map<string, string>([
+      ['image:img-1', 'blob:https://lody.local/img-1'],
+      ['file:rec-1', 'blob:https://lody.local/rec-1'],
+    ]);
+
+    await act(async () => {
+      root!.render(
+        <BotAttachmentList
+          attachments={attachments}
+          sessionId={sessionId}
+          showPreviews
+          collapsible
+          resolvedMediaUrls={resolvedMediaUrls}
+        />
+      );
+    });
+
+    const toggle = container!.querySelector(
+      '[data-bot-attachment-tray-toggle]'
+    ) as HTMLButtonElement | null;
+    expect(toggle).not.toBeNull();
+    expect(toggle?.getAttribute('aria-expanded')).toBe('true');
+
+    const imgTile = container!.querySelector(
+      '[data-bot-attachment-media="image"]'
+    ) as HTMLButtonElement | null;
+    const videoTile = container!.querySelector(
+      '[data-bot-attachment-media="recording"]'
+    ) as HTMLButtonElement | null;
+    expect(imgTile?.querySelector('img')?.getAttribute('src')).toBe(
+      'blob:https://lody.local/img-1'
+    );
+    expect(videoTile?.querySelector('video')?.getAttribute('src')).toBe(
+      'blob:https://lody.local/rec-1'
+    );
+
+    // Clicking the recording tile opens the built-in video Lightbox modal.
+    await act(async () => {
+      videoTile!.click();
+    });
+    const videoModal = document.body.querySelector('[data-bot-attachment-lightbox="recording"]');
+    expect(videoModal).not.toBeNull();
+    expect(videoModal?.querySelector('video')?.hasAttribute('controls')).toBe(true);
+
+    // Collapsing the tray hides media tiles while keeping the toggle pill visible.
+    await act(async () => {
+      toggle!.click();
+    });
+    expect(toggle?.getAttribute('aria-expanded')).toBe('false');
+    expect(container!.querySelector('[data-bot-attachment-media-grid]')).toBeNull();
+  });
 });

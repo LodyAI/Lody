@@ -11267,5 +11267,11 @@
   "bot.triggers.preflight.cwd": "作業ディレクトリ",
   "bot.triggers.preflight.invalid": "保存する前にプリフライトチェックを修正してください。",
   "bot.triggers.schedule.sweepPresetTitle": "Sweep / Heartbeat",
-  "bot.triggers.schedule.sweepPresetChip": "Sweep / Heartbeat（4時間ごと）"
+  "bot.triggers.schedule.sweepPresetChip": "Sweep / Heartbeat（4時間ごと）",
+  "inbox.bot.attachmentsCount": "添付 ({{count}})",
+  "inbox.bot.openExternal": "リンクを開く",
+  "inbox.bot.webPreview": "Web プレビュー",
+  "inbox.bot.iosSimulator": "iOS シミュレーター",
+  "inbox.bot.openPreview": "プレビューを開く",
+  "inbox.bot.openSimulator": "シミュレーターを開く"
 }

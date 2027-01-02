@@ -18,6 +18,9 @@ import { selectHistoryActionRows } from '../src/session-data/history-selection';
 import type { BotId, SessionId } from '../src/ids';
 import {
   BOT_INBOX_RETENTION_LIMIT,
+  BotInboxAttachmentInputSchema,
+  BotInboxAttachmentSchema,
+  BotInboxSubjectSchema,
   applyAgentInboxMutation,
   applyHumanInboxAction,
   createAgentInboxCardDoc,
@@ -437,5 +440,61 @@ describe('bot inbox card contract', () => {
     const stacks = groupWatchedPrStacks([stackedPr, basePr]);
     expect(stacks).toHaveLength(1);
     expect(stacks[0]!.prs.map((p) => p.prNumber)).toEqual([10, 11]);
+  });
+
+  it('supports recording attachments, preview subjects, and separates input paths from persisted refs', () => {
+    const recording = BotInboxAttachmentSchema.parse({
+      label: 'Test recording',
+      ref: 'file:rec-1',
+      kind: 'recording',
+    });
+    expect(recording.kind).toBe('recording');
+
+    // Local workspace paths are valid MCP inputs, but never valid persisted refs.
+    expect(
+      BotInboxAttachmentInputSchema.safeParse({
+        label: 'After fix',
+        ref: 'screenshots/after.png',
+      }).success
+    ).toBe(true);
+    expect(
+      BotInboxAttachmentSchema.safeParse({
+        label: 'After fix',
+        ref: 'screenshots/after.png',
+      }).success
+    ).toBe(false);
+
+    const previewSubject = BotInboxSubjectSchema.parse({
+      kind: 'preview',
+      previewKind: 'ios_simulator',
+      targetSessionId: 'child-sim-1',
+      deviceLabel: 'iPhone 16 Pro',
+    });
+    expect(previewSubject.previewKind).toBe('ios_simulator');
+
+    const prWithPreview = BotInboxSubjectSchema.parse({
+      kind: 'pr',
+      url: 'https://github.com/LodyAI/Lody/pull/501',
+      previewSessionId: 'child-web-1',
+      previewKind: 'web',
+      deviceLabel: 'localhost:3000',
+    });
+    expect(prWithPreview.previewSessionId).toBe('child-web-1');
+
+    const card = createAgentInboxCardDoc({
+      id: 'card-preview-1',
+      forUserId: 'user-1',
+      botId: 'bot-1',
+      sourceSessionId: 'sess-1',
+      kind: 'fyi',
+      title: 'Inspect live iOS Simulator build',
+      subject: previewSubject,
+      attachments: [recording],
+      createdAt: 1000,
+    });
+    expect(normalizeBotInboxCardDoc(card)).toMatchObject({
+      subject: { kind: 'preview', previewKind: 'ios_simulator', targetSessionId: 'child-sim-1' },
+      attachments: [{ label: 'Test recording', ref: 'file:rec-1', kind: 'recording' }],
+    });
   });
 });

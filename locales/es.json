@@ -11269,5 +11269,11 @@
   "bot.triggers.preflight.cwd": "Directorio de trabajo",
   "bot.triggers.preflight.invalid": "Corrige la comprobación previa antes de guardar.",
   "bot.triggers.schedule.sweepPresetTitle": "Sweep / Heartbeat",
-  "bot.triggers.schedule.sweepPresetChip": "Sweep / Heartbeat (4h)"
+  "bot.triggers.schedule.sweepPresetChip": "Sweep / Heartbeat (4h)",
+  "inbox.bot.attachmentsCount": "Adjuntos ({{count}})",
+  "inbox.bot.openExternal": "Abrir enlace",
+  "inbox.bot.webPreview": "Vista previa web",
+  "inbox.bot.iosSimulator": "Simulador de iOS",
+  "inbox.bot.openPreview": "Abrir vista previa",
+  "inbox.bot.openSimulator": "Abrir simulador"
 }

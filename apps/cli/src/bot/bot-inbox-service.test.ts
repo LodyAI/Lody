@@ -19,6 +19,7 @@ import type { Logger } from '@/utils/logger';
 import { composeTestSessionDoc } from '../../tests/session-doc-fixture';
 import { BotInboxService } from './bot-inbox-service';
 import { isToolAllowedForBotExposure } from './bot-tools-policy';
+import { resolveBotInboxAttachmentInputs } from '@/mcp/bot-tools';
 
 const noop = () => {};
 const silentLogger: Logger = {
@@ -579,5 +580,93 @@ describe('BotInboxService', () => {
     expect(okResult.card?.status).toBe('resolved');
     expect(okResult.card?.resolution?.status).toBe('merged');
     expect(mergedCalls).toEqual([{ method: 'rebase', sha: 'head-500-v2' }]);
+  });
+
+  it('resolves inbox attachments from safe URLs and session history while rejecting unsafe schemes', async () => {
+    const history = [
+      {
+        id: 't1',
+        role: 'assistant',
+        items: [
+          {
+            type: 'file',
+            fileId: 'vid-1',
+            fileName: 'walkthrough.mp4',
+            mimeType: 'video/mp4',
+            sizeBytes: 128,
+            transport: 'r2',
+          },
+          {
+            type: 'image_group',
+            images: [
+              {
+                imageId: 'img-1',
+                fileName: 'after.png',
+                mimeType: 'image/png',
+                sizeBytes: 64,
+                width: 100,
+                height: 100,
+                transport: 'r2',
+              },
+            ],
+          },
+        ],
+      },
+    ];
+
+    const resolved = await resolveBotInboxAttachmentInputs({
+      attachments: [
+        { label: 'Demo video', ref: 'https://cdn.example.com/demo.mp4' },
+        { label: 'Screenshot', ref: 'image:img-1' },
+        { label: 'Flow recording', ref: 'file:vid-1' },
+      ],
+      cwd: process.cwd(),
+      workspaceId,
+      sessionId,
+      machineId,
+      readCallerHistory: async () => history as never,
+      readDelegatedTurn: async () => undefined,
+    });
+    expect(resolved).toEqual([
+      { label: 'Demo video', ref: 'https://cdn.example.com/demo.mp4', kind: 'recording' },
+      { label: 'Screenshot', ref: 'image:img-1', kind: 'image' },
+      { label: 'Flow recording', ref: 'file:vid-1', kind: 'recording' },
+    ]);
+
+    expect(
+      await resolveBotInboxAttachmentInputs({
+        attachments: [],
+        cwd: process.cwd(),
+        workspaceId,
+        sessionId,
+        machineId,
+        readCallerHistory: async () => [],
+        readDelegatedTurn: async () => undefined,
+      })
+    ).toEqual([]);
+
+    await expect(
+      resolveBotInboxAttachmentInputs({
+        attachments: [{ label: 'Bad scheme', ref: 'javascript:alert(1)' }],
+        cwd: process.cwd(),
+        workspaceId,
+        sessionId,
+        machineId,
+        readCallerHistory: async () => [],
+        readDelegatedTurn: async () => undefined,
+      })
+    ).rejects.toThrow(/Unsupported attachment URL or scheme/i);
+
+    await expect(
+      resolveBotInboxAttachmentInputs({
+        attachments: [{ label: 'Cred URL', ref: 'https://user:pass@example.com/a.png' }],
+        cwd: process.cwd(),
+        workspaceId,
+        sessionId,
+        machineId,
+        readCallerHistory: async () => [],
+        readDelegatedTurn: async () => undefined,
+      })
+    ).rejects.toThrow(/Unsupported attachment URL or scheme/i);
   });
 });

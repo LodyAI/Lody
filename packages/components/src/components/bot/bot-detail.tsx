@@ -47,6 +47,9 @@ import {
   useDesktopConversationHeaderStyle,
 } from '@/components/sessions/desktop-session-detail-layout';
 import { PrTabContainer } from '@/components/sessions/pr-tab-container';
+import { SessionBrowserPanel } from '@/components/sessions/session-browser-panel';
+import { SessionIosSimulatorPanel } from '@/components/sessions/ios-simulator/session-ios-simulator-panel';
+import type { BotDeckPreviewTarget } from './bot-needs-you-deck';
 import {
   SessionChatInterface,
   type SessionChatInterfaceHandle,
@@ -281,6 +284,43 @@ function BotAccessGate({
         </Button>
       ) : null}
     </div>
+  );
+}
+
+function BotPreviewViewerTab({
+  tab,
+  fallbackSession,
+  active,
+  className,
+}: {
+  tab: Extract<BotViewerTab, { type: 'preview' }>;
+  fallbackSession: SessionMeta | null;
+  active: boolean;
+  className?: string;
+}) {
+  const targetSession = useAtomValue(sessionMetaAtomFamily(tab.sessionId)) ?? fallbackSession;
+  const urlNavigationRequest = useMemo(
+    () => (tab.url ? { id: 1, url: tab.url, fromPage: false } : null),
+    [tab.url]
+  );
+  if (!targetSession) return null;
+  if (tab.previewKind === 'ios_simulator') {
+    return (
+      <SessionIosSimulatorPanel
+        session={targetSession}
+        platform="ios"
+        active={active}
+        autoAttachExisting
+      />
+    );
+  }
+  return (
+    <SessionBrowserPanel
+      session={targetSession}
+      active={active}
+      urlNavigationRequest={urlNavigationRequest}
+      className={className}
+    />
   );
 }
 
@@ -696,6 +736,35 @@ export function BotDetail({ botId, chatId }: BotDetailProps) {
     [isMobile, upsertViewerTab]
   );
 
+  const handleOpenPreviewTab = useCallback(
+    (target: BotDeckPreviewTarget): boolean => {
+      if (isMobile) {
+        if (!workspaceSlug) return false;
+        void router.navigate({
+          to: '/$workspaceName/sessions/$sessionId',
+          params: { workspaceName: workspaceSlug, sessionId: target.sessionId },
+          ...(target.previewKind === 'ios_simulator' ? { search: { simulator: true } } : {}),
+        });
+        return true;
+      }
+      const label =
+        target.label?.trim() ||
+        (target.previewKind === 'ios_simulator'
+          ? t('inbox.bot.iosSimulator', 'iOS Simulator')
+          : t('inbox.bot.webPreview', 'Web Preview'));
+      upsertViewerTab({
+        id: `preview:${target.previewKind}:${target.sessionId}`,
+        type: 'preview',
+        previewKind: target.previewKind,
+        sessionId: target.sessionId,
+        ...(target.url ? { url: target.url } : {}),
+        label,
+      });
+      return true;
+    },
+    [isMobile, router, t, upsertViewerTab, workspaceSlug]
+  );
+
   const handleOpenExternalLink = useCallback(
     (rawHref: string, linkLabel?: string): boolean => {
       const trimmed = rawHref.trim();
@@ -843,7 +912,16 @@ export function BotDetail({ botId, chatId }: BotDetailProps) {
       ...viewerTabs.map((tab): SessionSidePanelTabItem => ({
         id: tab.id,
         label: tab.label,
-        kind: tab.type === 'url' ? 'browser' : tab.type === 'file' ? 'file' : 'pr',
+        kind:
+          tab.type === 'preview'
+            ? tab.previewKind === 'ios_simulator'
+              ? 'ios-simulator'
+              : 'browser'
+            : tab.type === 'url'
+              ? 'browser'
+              : tab.type === 'file'
+                ? 'file'
+                : 'pr',
         ...(tab.type === 'file' ? { filePath: tab.filePath } : {}),
         closeable: true,
       })),
@@ -1129,6 +1207,7 @@ export function BotDetail({ botId, chatId }: BotDetailProps) {
       onClearReplyDraft={handleClearReplyDraft}
       onOpenThread={handleOpenThread}
       onOpenPr={isMobile ? undefined : handleOpenOwnedPrTab}
+      onOpenPreview={handleOpenPreviewTab}
       onOpenSession={isMobile ? undefined : handleOpenPanelSession}
       onNavigateSession={handleNavigatePanelSession}
       onFilePathClick={isMobile ? undefined : handleOpenFilePath}
@@ -1351,6 +1430,13 @@ export function BotDetail({ botId, chatId }: BotDetailProps) {
                   sessionId={tab.ownerSessionId}
                   actionSessionId={tab.ownerSessionId}
                   visible={isViewerActive && visible}
+                  className={stylex.props(styles.rootFill).className}
+                />
+              ) : tab.type === 'preview' ? (
+                <BotPreviewViewerTab
+                  tab={tab}
+                  fallbackSession={activeSession ?? null}
+                  active={isViewerActive && visible}
                   className={stylex.props(styles.rootFill).className}
                 />
               ) : tab.type === 'file' ? (

@@ -11267,5 +11267,11 @@
   "bot.triggers.preflight.cwd": "작업 디렉터리",
   "bot.triggers.preflight.invalid": "저장하기 전에 사전 검사를 수정하세요.",
   "bot.triggers.schedule.sweepPresetTitle": "Sweep / Heartbeat",
-  "bot.triggers.schedule.sweepPresetChip": "Sweep / Heartbeat (4시간)"
+  "bot.triggers.schedule.sweepPresetChip": "Sweep / Heartbeat (4시간)",
+  "inbox.bot.attachmentsCount": "첨부 파일 ({{count}})",
+  "inbox.bot.openExternal": "링크 열기",
+  "inbox.bot.webPreview": "웹 미리보기",
+  "inbox.bot.iosSimulator": "iOS 시뮬레이터",
+  "inbox.bot.openPreview": "미리보기 열기",
+  "inbox.bot.openSimulator": "시뮬레이터 열기"
 }

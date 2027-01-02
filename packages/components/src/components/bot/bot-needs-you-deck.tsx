@@ -31,8 +31,10 @@ import {
   Info,
   KeyRound,
   MessageSquare,
+  Monitor,
   MoreHorizontal,
   RotateCcw,
+  Smartphone,
   Star,
   X,
 } from 'lucide-react';
@@ -1178,6 +1180,13 @@ function DeckPrSubjectCard({
   );
 }
 
+export interface BotDeckPreviewTarget {
+  readonly sessionId: SessionId;
+  readonly previewKind: 'web' | 'ios_simulator';
+  readonly url?: string;
+  readonly label?: string;
+}
+
 /**
  * DevinBot `BotTopHeaderAndInbox` + morphing single-card `NeedsYouDeck`:
  * - Top-center 52px live Bot avatar (`data-bot-header-identity="true"`)
@@ -1206,10 +1215,12 @@ export function BotNeedsYouDeck({
   onScrimWheel,
   onFixConflicts,
   onOpenPr,
+  onOpenPreview,
   onOpenSession,
   onReplyInChat,
   onOpenAttachment,
   resolvableAttachmentRefs,
+  resolvedAttachmentUrls,
 }: {
   botId: BotId;
   botSessionId?: SessionId;
@@ -1232,10 +1243,12 @@ export function BotNeedsYouDeck({
     ownerSessionId: SessionId | null,
     pr: Pick<SessionPullRequestView, 'repoFullName' | 'number' | 'url'>
   ) => boolean | void;
+  onOpenPreview?: (target: BotDeckPreviewTarget) => boolean | void;
   onOpenSession?: (sessionId: SessionId) => void;
   onReplyInChat: (card: BotInboxCardDoc) => void;
   onOpenAttachment?: (attachment: BotInboxAttachment) => boolean;
   resolvableAttachmentRefs?: ReadonlySet<string>;
+  resolvedAttachmentUrls?: ReadonlyMap<string, string>;
 }) {
   const { t } = useTranslation();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
@@ -1910,27 +1923,24 @@ export function BotNeedsYouDeck({
                     </div>
                   ) : null}
 
-                  {item.tickets?.length || item.connections?.length || item.attachments?.length ? (
+                  {item.attachments?.length ? (
+                    <BotAttachmentList
+                      attachments={item.attachments}
+                      sessionId={item.sourceSessionId as SessionId}
+                      showPreviews
+                      collapsible
+                      resolvedMediaUrls={resolvedAttachmentUrls}
+                      onOpenAttachment={onOpenAttachment}
+                      resolvableRefs={resolvableAttachmentRefs}
+                    />
+                  ) : null}
+
+                  {item.tickets?.length || item.connections?.length ? (
                     <dl {...stylex.props(styles.dl)}>
                       {item.tickets?.length ? (
                         <div {...stylex.props(styles.dlRow)}>
                           <dt {...stylex.props(styles.dt)}>{t('inbox.bot.tickets', 'Tickets')}</dt>
                           <dd {...stylex.props(styles.dd)}>{item.tickets.join(', ')}</dd>
-                        </div>
-                      ) : null}
-                      {item.attachments?.length ? (
-                        <div {...stylex.props(styles.dlRow)}>
-                          <dt {...stylex.props(styles.dt)}>
-                            {t('inbox.bot.attachments', 'Attachments')}
-                          </dt>
-                          <dd {...stylex.props(styles.dd)}>
-                            <BotAttachmentList
-                              attachments={item.attachments}
-                              sessionId={item.sourceSessionId as SessionId}
-                              onOpenAttachment={onOpenAttachment}
-                              resolvableRefs={resolvableAttachmentRefs}
-                            />
-                          </dd>
                         </div>
                       ) : null}
                       {item.connections?.length ? (
@@ -1969,6 +1979,63 @@ export function BotNeedsYouDeck({
                       }
                     />
                   ) : null}
+
+                  {(() => {
+                    if (!onOpenPreview) return null;
+                    const targetSessionId =
+                      item.subject?.kind === 'preview'
+                        ? item.subject.targetSessionId
+                        : prUrl
+                          ? item.subject?.previewSessionId
+                          : undefined;
+                    if (!targetSessionId) return null;
+                    const previewKind = item.subject?.previewKind ?? 'web';
+                    const previewUrl =
+                      item.subject?.kind === 'preview' ? item.subject.url : undefined;
+                    const isSim = previewKind === 'ios_simulator';
+                    return (
+                      <button
+                        type="button"
+                        data-bot-deck-preview-card=""
+                        onClick={() => {
+                          const opened = onOpenPreview({
+                            sessionId: targetSessionId as SessionId,
+                            previewKind,
+                            ...(previewUrl ? { url: previewUrl } : {}),
+                            ...(item.subject?.deviceLabel
+                              ? { label: item.subject.deviceLabel }
+                              : {}),
+                          });
+                          if (opened !== false) closeDeck();
+                        }}
+                        {...stylex.props(styles.subjectCard)}
+                      >
+                        <span {...stylex.props(styles.docOpenRow)}>
+                          <span {...stylex.props(styles.subjectCardTitle)}>
+                            {isSim ? (
+                              <Smartphone size={13} aria-hidden="true" />
+                            ) : (
+                              <Monitor size={13} aria-hidden="true" />
+                            )}{' '}
+                            {item.subject?.deviceLabel ||
+                              (isSim
+                                ? t('inbox.bot.iosSimulator', 'iOS Simulator')
+                                : t('inbox.bot.webPreview', 'Web Preview'))}
+                          </span>
+                          <span {...stylex.props(styles.docOpenBadge)}>
+                            {isSim
+                              ? t('inbox.bot.openSimulator', 'Open Simulator')
+                              : t('inbox.bot.openPreview', 'Open Preview')}
+                          </span>
+                        </span>
+                        {previewUrl ? (
+                          <span {...stylex.props(styles.subjectCardMeta)}>
+                            <span {...stylex.props(styles.monoText)}>{previewUrl}</span>
+                          </span>
+                        ) : null}
+                      </button>
+                    );
+                  })()}
 
                   {docSubject ? (
                     <button
