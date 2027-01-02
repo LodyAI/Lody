@@ -1,5 +1,9 @@
 import { formatE2eeDeviceLabel } from '@lody/shared/e2ee-device-notes'
-import { METHOD_CLIENT_EXECUTE } from '@lody/shared/app-server-wire'
+import {
+  JSONRPC_ERROR_CODES,
+  METHOD_CLIENT_EXECUTE,
+  WINDOW_CONNECTION_LOST
+} from '@lody/shared/app-server-wire'
 import { base64ToBytes, bytesToBase64 } from '@lody/shared/local-loro-data-plane'
 import type { CanonicalNavigationTransport } from '@lody/components/hooks/use-navigation-view'
 import type {
@@ -14,6 +18,9 @@ import type { CanonicalHistoryTransport } from '@lody/components/providers/canon
 import {
   AppServerBridgeClient,
   BridgePortAcquireRejectedError,
+  BridgePortClosedError,
+  BridgeRpcClientError,
+  type BridgeFenceEvent,
   type BridgeNotificationEvent
 } from './app-server-bridge-client'
 import { createCanonicalCloudTransport } from './app-server-canonical-cloud'
@@ -735,6 +742,54 @@ export function isLocalCanonicalWorkspaceId(workspaceId: string): boolean {
   return trimmed === 'local' || trimmed.startsWith('lw_')
 }
 
+const DEFAULT_CANONICAL_REBIND_WAIT_MS = 15_000
+const MAX_CANONICAL_REBIND_ATTEMPTS = 3
+
+const PERMANENT_ATTACH_DENIAL_RE =
+  /\boutside the window scope\b|\bmember[_-]removed\b|\bworkspace[_-]removed\b|\bnot[_ ]a[_ ]member\b|\bdevice[_-]revoked\b|\baccount[_-]mismatch\b|\brevoked:/i
+
+function isConfirmedUnauthorizedAttachError(error: unknown): boolean {
+  if (error instanceof CanonicalClientError) {
+    return error.code === 'unauthorized'
+  }
+  if (error instanceof BridgeRpcClientError) {
+    if (error.code === WINDOW_CONNECTION_LOST) return false
+    if (
+      error.code === JSONRPC_ERROR_CODES.UNAUTHORIZED ||
+      error.code === JSONRPC_ERROR_CODES.FORBIDDEN
+    ) {
+      return true
+    }
+    if (error.code === JSONRPC_ERROR_CODES.NOT_FOUND && /workspace/i.test(error.message)) {
+      return true
+    }
+    return PERMANENT_ATTACH_DENIAL_RE.test(error.message)
+  }
+  return false
+}
+
+function isTransientRebindAttachError(error: unknown): boolean {
+  if (error instanceof BridgePortClosedError) return true
+  if (error instanceof BridgeRpcClientError) {
+    return (
+      error.code === WINDOW_CONNECTION_LOST ||
+      error.code === JSONRPC_ERROR_CODES.BUSY ||
+      error.code === JSONRPC_ERROR_CODES.TIMEOUT ||
+      error.code === JSONRPC_ERROR_CODES.UNAVAILABLE ||
+      error.code === JSONRPC_ERROR_CODES.NOT_INITIALIZED
+    )
+  }
+  if (error instanceof CanonicalClientError) {
+    return (
+      error.code === 'closed' ||
+      error.code === 'busy' ||
+      error.code === 'unconfirmed' ||
+      error.code === 'catchingUp'
+    )
+  }
+  return false
+}
+
 /**
  * Maintains one lazily attached `CanonicalWorkspaceClient` per `workspaceId` so
  * sessions within a workspace share a single canonical scope and teardown stays
@@ -744,6 +799,7 @@ export function createCanonicalWorkspaceClientRegistry(options: {
   readonly client: CanonicalBridgeLike
   readonly wasm: CanonicalWasmModuleLike
   readonly supportsWorkspace?: (workspaceId: string) => boolean
+  readonly rebindWaitTimeoutMs?: number
 }): CanonicalWorkspaceClientRegistry {
   interface WorkspaceEntry {
     readonly client: CanonicalWorkspaceClient
@@ -752,10 +808,95 @@ export function createCanonicalWorkspaceClientRegistry(options: {
     disposed: boolean
   }
 
-  const entries = new Map<string, WorkspaceEntry>()
-  let disposed = false
+  type RebindOutcome =
+    | { readonly kind: 'rebound' }
+    | { readonly kind: 'retry'; readonly reason: string }
+    | { readonly kind: 'detached' }
+    | { readonly kind: 'invalidated'; readonly reason: string }
 
-  const getClient = (workspaceId: string): Promise<CanonicalWorkspaceClient> => {
+  const rebindWaitTimeoutMs = options.rebindWaitTimeoutMs ?? DEFAULT_CANONICAL_REBIND_WAIT_MS
+  const entries = new Map<string, WorkspaceEntry>()
+  const workspaceGenerations = new Map<string, number>()
+  const pendingRebinds = new Map<string, Promise<RebindOutcome>>()
+  const readyWaiters = new Set<() => void>()
+  let disposed = false
+  let readySeq = 0
+  let fenced = false
+  let lastFence: BridgeFenceEvent | null = null
+
+  const wakeReadyWaiters = (): void => {
+    for (const wake of [...readyWaiters]) {
+      wake()
+    }
+  }
+
+  const stopFenceSub = options.client.onFenceUpdated?.((event) => {
+    if (disposed) return
+    fenced = true
+    lastFence = event
+    if (event.reason === 'account_signed_out') {
+      wakeReadyWaiters()
+    }
+  })
+  const stopReadySub = options.client.onReady?.(() => {
+    if (disposed) return
+    readySeq += 1
+    fenced = false
+    lastFence = null
+    wakeReadyWaiters()
+  })
+
+  const getWorkspaceGeneration = (workspaceId: string): number =>
+    workspaceGenerations.get(workspaceId) ?? 0
+
+  const isSignedOutForWorkspace = (workspaceId: string): boolean =>
+    lastFence?.reason === 'account_signed_out' && !isLocalCanonicalWorkspaceId(workspaceId)
+
+  const waitForReadyChange = (
+    workspaceId: string,
+    wsGen: number,
+    minReadySeq: number
+  ): Promise<'ready' | 'signed_out' | 'cancelled' | 'timeout'> => {
+    if (disposed || getWorkspaceGeneration(workspaceId) !== wsGen) {
+      return Promise.resolve('cancelled')
+    }
+    if (isSignedOutForWorkspace(workspaceId)) {
+      return Promise.resolve('signed_out')
+    }
+    if (!fenced && readySeq > minReadySeq) {
+      return Promise.resolve('ready')
+    }
+    return new Promise((resolve) => {
+      let settled = false
+      const cleanup = () => {
+        readyWaiters.delete(onWake)
+        clearTimeout(timer)
+      }
+      const finish = (outcome: 'ready' | 'signed_out' | 'cancelled' | 'timeout') => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolve(outcome)
+      }
+      const onWake = () => {
+        if (disposed || getWorkspaceGeneration(workspaceId) !== wsGen) {
+          finish('cancelled')
+          return
+        }
+        if (isSignedOutForWorkspace(workspaceId)) {
+          finish('signed_out')
+          return
+        }
+        if (!fenced && readySeq > minReadySeq) {
+          finish('ready')
+        }
+      }
+      const timer = setTimeout(() => finish('timeout'), rebindWaitTimeoutMs)
+      readyWaiters.add(onWake)
+    })
+  }
+
+  const attachOrReuseClient = (workspaceId: string): Promise<CanonicalWorkspaceClient> => {
     if (disposed) {
       return Promise.reject(new Error('canonical_workspace_registry_disposed'))
     }
@@ -817,7 +958,175 @@ export function createCanonicalWorkspaceClientRegistry(options: {
     return entry.ready
   }
 
+  const getClient = async (workspaceId: string): Promise<CanonicalWorkspaceClient> => {
+    if (disposed) {
+      throw new Error('canonical_workspace_registry_disposed')
+    }
+    if (fenced) {
+      if (isSignedOutForWorkspace(workspaceId)) {
+        throw new CanonicalClientError('unauthorized', 'Account signed out')
+      }
+      const wsGen = getWorkspaceGeneration(workspaceId)
+      const outcome = await waitForReadyChange(workspaceId, wsGen, readySeq)
+      if (outcome === 'signed_out') {
+        throw new CanonicalClientError('unauthorized', 'Account signed out')
+      }
+      if (outcome === 'cancelled') {
+        throw new CanonicalClientError('closed', 'Canonical workspace client closed')
+      }
+      if (outcome === 'timeout') {
+        throw new CanonicalClientError('closed', 'Timed out waiting for reissued bridge port')
+      }
+    }
+    return await attachOrReuseClient(workspaceId)
+  }
+
+  const rebindWorkspaceAfterInvalidation = (workspaceId: string): Promise<RebindOutcome> => {
+    const existingRebind = pendingRebinds.get(workspaceId)
+    if (existingRebind) return existingRebind
+
+    const wsGen = getWorkspaceGeneration(workspaceId)
+    const isCancelled = () => disposed || getWorkspaceGeneration(workspaceId) !== wsGen
+
+    const existingEntry = entries.get(workspaceId)
+    if (existingEntry && (existingEntry.client.isRevoked() || existingEntry.client.isDetached())) {
+      entries.delete(workspaceId)
+      existingEntry.disposed = true
+    }
+
+    const promise = (async (): Promise<RebindOutcome> => {
+      // Yield a microtask so an immediately-following `fence-updated` on the same
+      // port turn updates `fenced` / `lastFence` before we decide whether to wait.
+      await Promise.resolve()
+      if (isCancelled()) return { kind: 'detached' }
+      if (isSignedOutForWorkspace(workspaceId)) {
+        return { kind: 'invalidated', reason: 'unauthorized' }
+      }
+
+      for (let attempt = 0; attempt < MAX_CANONICAL_REBIND_ATTEMPTS; attempt += 1) {
+        if (isCancelled()) return { kind: 'detached' }
+        if (isSignedOutForWorkspace(workspaceId)) {
+          return { kind: 'invalidated', reason: 'unauthorized' }
+        }
+        if (fenced) {
+          const waited = await waitForReadyChange(workspaceId, wsGen, readySeq)
+          if (waited === 'cancelled') return { kind: 'detached' }
+          if (waited === 'signed_out') {
+            return { kind: 'invalidated', reason: 'unauthorized' }
+          }
+          if (waited === 'timeout') {
+            return { kind: 'retry', reason: 'scope_rebind_timeout' }
+          }
+        }
+
+        const readySeqBeforeAttempt = readySeq
+        try {
+          const wsClient = await attachOrReuseClient(workspaceId)
+          if (isCancelled()) return { kind: 'detached' }
+          if (wsClient.isAttached() && !wsClient.isRevoked() && !wsClient.isDetached()) {
+            return { kind: 'rebound' }
+          }
+        } catch (error) {
+          if (isCancelled()) return { kind: 'detached' }
+          if (isSignedOutForWorkspace(workspaceId)) {
+            return { kind: 'invalidated', reason: 'unauthorized' }
+          }
+          if (isConfirmedUnauthorizedAttachError(error)) {
+            return {
+              kind: 'invalidated',
+              reason: error instanceof Error ? error.message : 'unauthorized'
+            }
+          }
+          if (isTransientRebindAttachError(error)) {
+            if (attempt + 1 >= MAX_CANONICAL_REBIND_ATTEMPTS) {
+              return {
+                kind: 'retry',
+                reason: error instanceof Error ? error.message : 'scope_rebind_retry'
+              }
+            }
+            if (readySeq === readySeqBeforeAttempt) {
+              const waited = await waitForReadyChange(workspaceId, wsGen, readySeqBeforeAttempt)
+              if (waited === 'cancelled') return { kind: 'detached' }
+              if (waited === 'signed_out') {
+                return { kind: 'invalidated', reason: 'unauthorized' }
+              }
+              if (waited === 'timeout') {
+                return { kind: 'retry', reason: 'scope_rebind_timeout' }
+              }
+            }
+            continue
+          }
+          return {
+            kind: 'retry',
+            reason: error instanceof Error ? error.message : 'scope_rebind_retry'
+          }
+        }
+      }
+      return { kind: 'retry', reason: 'scope_rebind_retry' }
+    })().finally(() => {
+      if (pendingRebinds.get(workspaceId) === promise) {
+        pendingRebinds.delete(workspaceId)
+      }
+    })
+
+    pendingRebinds.set(workspaceId, promise)
+    return promise
+  }
+
+  const wrapWatch = async <
+    THandle extends { close(): void | Promise<void> },
+    TEvent extends { readonly kind: string }
+  >(
+    workspaceId: string,
+    openWatch: (
+      wsClient: CanonicalWorkspaceClient,
+      wrappedOnEvent: (event: TEvent) => void
+    ) => Promise<THandle>,
+    onEvent: (event: TEvent) => void
+  ): Promise<THandle> => {
+    const wsClient = await getClient(workspaceId)
+    let callerClosed = false
+    const handle = await openWatch(wsClient, (event) => {
+      if (callerClosed || disposed) return
+      if (event.kind !== 'invalidated') {
+        onEvent(event)
+        return
+      }
+      const inv = event as unknown as {
+        readonly kind: 'invalidated'
+        readonly scopeId?: number
+        readonly reason?: string
+      }
+      void rebindWorkspaceAfterInvalidation(workspaceId).then((outcome) => {
+        if (callerClosed || disposed) return
+        if (outcome.kind === 'rebound') {
+          onEvent({ kind: 'closed', reason: 'scope_rebound' } as unknown as TEvent)
+        } else if (outcome.kind === 'retry') {
+          onEvent({ kind: 'closed', reason: outcome.reason } as unknown as TEvent)
+        } else if (outcome.kind === 'detached') {
+          onEvent({ kind: 'closed', reason: 'detached' } as unknown as TEvent)
+        } else {
+          onEvent({
+            kind: 'invalidated',
+            ...(inv.scopeId !== undefined ? { scopeId: inv.scopeId } : {}),
+            reason: outcome.reason
+          } as unknown as TEvent)
+        }
+      })
+    })
+    return {
+      ...handle,
+      close() {
+        callerClosed = true
+        return handle.close()
+      }
+    }
+  }
+
   const forgetWorkspace = (workspaceId: string): void => {
+    workspaceGenerations.set(workspaceId, getWorkspaceGeneration(workspaceId) + 1)
+    pendingRebinds.delete(workspaceId)
+    wakeReadyWaiters()
     const entry = entries.get(workspaceId)
     if (!entry) return
     entries.delete(workspaceId)
@@ -828,6 +1137,10 @@ export function createCanonicalWorkspaceClientRegistry(options: {
   const dispose = (): void => {
     if (disposed) return
     disposed = true
+    stopFenceSub?.()
+    stopReadySub?.()
+    pendingRebinds.clear()
+    wakeReadyWaiters()
     const active = [...entries.values()]
     entries.clear()
     for (const entry of active) {
@@ -842,8 +1155,12 @@ export function createCanonicalWorkspaceClientRegistry(options: {
   ): CanonicalHistoryTransport => ({
     async watchHistory(params, onEvent) {
       assertCanonicalWorkspaceMatch(params.workspaceId, workspaceId)
-      const wsClient = await getClient(workspaceId)
-      return await wsClient.createHistoryTransport(sessionId).watchHistory(params, onEvent)
+      return await wrapWatch(
+        workspaceId,
+        (wsClient, wrappedOnEvent) =>
+          wsClient.createHistoryTransport(sessionId).watchHistory(params, wrappedOnEvent),
+        onEvent
+      )
     },
     async readHistoryPage(params) {
       assertCanonicalWorkspaceMatch(params.workspaceId, workspaceId)
@@ -1087,16 +1404,28 @@ export function createCanonicalWorkspaceClientRegistry(options: {
 
   const createNavigationTransport = (workspaceId: string): CanonicalNavigationTransport => ({
     async watchGroups(params, onEvent) {
-      const wsClient = await getClient(workspaceId)
-      return await wsClient.createNavigationTransport().watchGroups(params, onEvent)
+      return await wrapWatch(
+        workspaceId,
+        (wsClient, wrappedOnEvent) =>
+          wsClient.createNavigationTransport().watchGroups(params, wrappedOnEvent),
+        onEvent
+      )
     },
     async watchRoots(params, onEvent) {
-      const wsClient = await getClient(workspaceId)
-      return await wsClient.createNavigationTransport().watchRoots(params, onEvent)
+      return await wrapWatch(
+        workspaceId,
+        (wsClient, wrappedOnEvent) =>
+          wsClient.createNavigationTransport().watchRoots(params, wrappedOnEvent),
+        onEvent
+      )
     },
     async watchChildren(params, onEvent) {
-      const wsClient = await getClient(workspaceId)
-      return await wsClient.createNavigationTransport().watchChildren(params, onEvent)
+      return await wrapWatch(
+        workspaceId,
+        (wsClient, wrappedOnEvent) =>
+          wsClient.createNavigationTransport().watchChildren(params, wrappedOnEvent),
+        onEvent
+      )
     },
     async readMoreGroups(params) {
       const wsClient = await getClient(workspaceId)
@@ -1130,26 +1459,46 @@ export function createCanonicalWorkspaceClientRegistry(options: {
       return await wsClient.createWorkspaceDataTransport().readRuntimeState(signal)
     },
     async watchWorkspaceCatalog(onEvent) {
-      const wsClient = await getClient(workspaceId)
-      return await wsClient.createWorkspaceDataTransport().watchWorkspaceCatalog(onEvent)
+      return await wrapWatch(
+        workspaceId,
+        (wsClient, wrappedOnEvent) =>
+          wsClient.createWorkspaceDataTransport().watchWorkspaceCatalog(wrappedOnEvent),
+        onEvent
+      )
     },
     async watchMachineFlock(machineId, families, onEvent) {
-      const wsClient = await getClient(workspaceId)
-      return await wsClient
-        .createWorkspaceDataTransport()
-        .watchMachineFlock(machineId, families, onEvent)
+      return await wrapWatch(
+        workspaceId,
+        (wsClient, wrappedOnEvent) =>
+          wsClient
+            .createWorkspaceDataTransport()
+            .watchMachineFlock(machineId, families, wrappedOnEvent),
+        onEvent
+      )
     },
     async watchSchedules(onEvent) {
-      const wsClient = await getClient(workspaceId)
-      return await wsClient.createWorkspaceDataTransport().watchSchedules(onEvent)
+      return await wrapWatch(
+        workspaceId,
+        (wsClient, wrappedOnEvent) =>
+          wsClient.createWorkspaceDataTransport().watchSchedules(wrappedOnEvent),
+        onEvent
+      )
     },
     async watchBots(onEvent) {
-      const wsClient = await getClient(workspaceId)
-      return await wsClient.createWorkspaceDataTransport().watchBots(onEvent)
+      return await wrapWatch(
+        workspaceId,
+        (wsClient, wrappedOnEvent) =>
+          wsClient.createWorkspaceDataTransport().watchBots(wrappedOnEvent),
+        onEvent
+      )
     },
     async watchInteractions(sessionId, onEvent) {
-      const wsClient = await getClient(workspaceId)
-      return await wsClient.createWorkspaceDataTransport().watchInteractions(sessionId, onEvent)
+      return await wrapWatch(
+        workspaceId,
+        (wsClient, wrappedOnEvent) =>
+          wsClient.createWorkspaceDataTransport().watchInteractions(sessionId, wrappedOnEvent),
+        onEvent
+      )
     },
     async readSessionMeta(sessionId, signal) {
       const wsClient = await getClient(workspaceId)

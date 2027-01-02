@@ -3,17 +3,22 @@ import { EventEmitter } from 'node:events'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import {
+  JSONRPC_ERROR_CODES,
   METHOD_ATTACHMENT_CANCEL,
   METHOD_ATTACHMENT_STAGE,
   METHOD_CLIENT_EXECUTE,
   METHOD_DOC_CLOSE,
   METHOD_DOC_OPEN,
   METHOD_INPUT_SUBMIT,
+  METHOD_SCOPE_INVALIDATED,
   METHOD_TURN_STOP,
   METHOD_VIEW_READ,
+  METHOD_VIEW_WATCH,
+  METHOD_WATCH_CLOSE,
   METHOD_WORKSPACE_ATTACH,
   METHOD_WORKSPACE_DETACH,
-  METHOD_WORKSPACE_SELECT
+  METHOD_WORKSPACE_SELECT,
+  WINDOW_CONNECTION_LOST
 } from '@lody/shared/app-server-wire'
 import { AppServerBridgeClient } from './app-server-bridge-client.ts'
 import {
@@ -1363,7 +1368,11 @@ function createMockCanonicalWasmModule() {
           if (reply.result?.scopeId !== scopeId) throw 'unauthorized'
           return JSON.stringify(reply.result.page)
         },
-        notice() {
+        notice(json) {
+          const notice = JSON.parse(json)
+          if (notice.method === METHOD_SCOPE_INVALIDATED) {
+            return JSON.stringify({ invalidated: notice.params?.scopeId === scopeId })
+          }
           return JSON.stringify({})
         },
         close() {},
@@ -2349,4 +2358,601 @@ void test('initRendererAppServerBridge immediately re-acquires with a fresh nonc
       globalThis.window = previousWindow
     }
   }
+})
+
+void test('createCanonicalWorkspaceClientRegistry auto-rebinds watches across bridge port reissue when account still has workspace access', async () => {
+  const client = new AppServerBridgeClient()
+  const wasm = createMockCanonicalWasmModule()
+  const registry = createCanonicalWorkspaceClientRegistry({ client, wasm })
+
+  let nextScopeId = 11
+  let attachCalls = 0
+  let watchCalls = 0
+  let oldPortFenced = false
+
+  const attachServerToPort = (serverPort, { isOldPort = false } = {}) => {
+    serverPort.on('message', ({ data }) => {
+      if (!data || data.type !== 'rpc-request') return
+      if (isOldPort && oldPortFenced) {
+        serverPort.postMessage({
+          type: 'rpc-response',
+          id: data.id,
+          error: { code: WINDOW_CONNECTION_LOST, message: 'Access fence invalidated' }
+        })
+        return
+      }
+      if (data.method === METHOD_WORKSPACE_ATTACH) {
+        attachCalls += 1
+        const scopeId = nextScopeId
+        nextScopeId += 11
+        serverPort.postMessage({
+          type: 'rpc-response',
+          id: data.id,
+          result: {
+            scopeId,
+            workspaceId: data.params.workspaceId,
+            machineId: 'm-cloud',
+            userId: 'u-cloud',
+            capabilities: {
+              history: true,
+              inputSubmit: true,
+              inputReceipt: true,
+              turnStop: true
+            }
+          }
+        })
+        return
+      }
+      if (data.method === METHOD_VIEW_WATCH) {
+        watchCalls += 1
+        const kind = data.params?.query?.kind
+        const currentScope = nextScopeId - 11
+        const items =
+          kind === 'navigation'
+            ? [
+                {
+                  id: 'focus',
+                  version: 1,
+                  body: 'Focus',
+                  detail: {
+                    kind: 'navGroup',
+                    groupKind: 'focus',
+                    label: 'Focus',
+                    count: 1,
+                    countKind: 'exact'
+                  }
+                }
+              ]
+            : kind === 'workspaceCatalog'
+              ? [
+                  {
+                    id: 'ps-1',
+                    version: 1,
+                    body: 'Pinned',
+                    detail: {
+                      kind: 'pinSection',
+                      label: 'Pinned',
+                      orderKey: '0A',
+                      collapsedByDefault: false,
+                      revision: 1
+                    }
+                  }
+                ]
+              : [
+                  {
+                    id: 'turn-1',
+                    version: 1,
+                    body: 'hello',
+                    detail: {
+                      kind: 'message',
+                      role: 'user',
+                      createdAtMs: 1,
+                      truncated: false
+                    }
+                  }
+                ]
+        serverPort.postMessage({
+          type: 'rpc-response',
+          id: data.id,
+          result: {
+            scopeId: currentScope,
+            page: {
+              revision: watchCalls,
+              items,
+              before: null,
+              after: null,
+              consistency: 'live',
+              coverage: 'complete',
+              sync: 'local'
+            }
+          }
+        })
+        return
+      }
+      if (data.method === METHOD_WORKSPACE_DETACH || data.method === METHOD_WATCH_CLOSE) {
+        serverPort.postMessage({ type: 'rpc-response', id: data.id, result: {} })
+      }
+    })
+  }
+
+  const pair1 = createMockRendererPortPair()
+  attachServerToPort(pair1.port2, { isOldPort: true })
+  client.attachPort(pair1.port1)
+  announceReady(pair1.port2, 1)
+
+  const wsId = 'jx7cloud_rebind'
+  const navEvents = []
+  const histEvents = []
+  const catEvents = []
+
+  const navHandle = await registry.provider
+    .createNavigationTransport(wsId)
+    .watchGroups(
+      { list: { kind: 'active', scope: 'mine', groupBy: 'status', zone: 'UTC' }, limit: 20 },
+      (ev) => navEvents.push(ev)
+    )
+  const histHandle = await registry.provider
+    .createHistoryTransport(wsId, 'sess-1')
+    .watchHistory(
+      { workspaceId: wsId, sessionId: 'sess-1', projection: 'turns', rows: 20, bytes: 65_536 },
+      (ev) => histEvents.push(ev)
+    )
+  const catHandle = await registry.provider
+    .createWorkspaceDataTransport(wsId)
+    .watchWorkspaceCatalog((ev) => catEvents.push(ev))
+
+  assert.equal(attachCalls, 1)
+  assert.equal(navEvents.at(-1)?.kind, 'snapshot')
+  assert.equal(histEvents.at(-1)?.kind, 'snapshot')
+  assert.equal(catEvents.at(-1)?.kind, 'snapshot')
+
+  // Simulate bridge applyAccessFence: scope/invalidated + fence-updated on old port, then new port.
+  oldPortFenced = true
+  pair1.port2.postMessage({
+    type: 'rpc-notification',
+    method: METHOD_SCOPE_INVALIDATED,
+    params: { scopeId: 11 }
+  })
+  pair1.port2.postMessage({
+    type: 'fence-updated',
+    accountEpoch: 1,
+    workspaceEpoch: 2,
+    reason: 'workspace_epoch_changed'
+  })
+  await flushMicrotasks(4)
+
+  // Before replacement port arrives, none of the watches should be poisoned with invalidated.
+  assert.equal(
+    navEvents.some((ev) => ev.kind === 'invalidated'),
+    false
+  )
+  assert.equal(
+    histEvents.some((ev) => ev.kind === 'invalidated'),
+    false
+  )
+  assert.equal(
+    catEvents.some((ev) => ev.kind === 'invalidated'),
+    false
+  )
+
+  // Main reissues a fresh port with updated epochs.
+  const pair2 = createMockRendererPortPair()
+  attachServerToPort(pair2.port2)
+  client.attachPort(pair2.port1)
+  pair2.port2.postMessage({
+    type: 'ready',
+    connectionEpoch: 2,
+    accountEpoch: 1,
+    workspaceEpoch: 2
+  })
+  await flushMicrotasks(8)
+
+  // All three watches must receive recoverable closed(scope_rebound), never invalidated,
+  // and only ONE deduplicated workspace/attach probe should have occurred for the rebind.
+  assert.equal(attachCalls, 2)
+  assert.deepEqual(navEvents.at(-1), { kind: 'closed', reason: 'scope_rebound' })
+  assert.deepEqual(histEvents.at(-1), { kind: 'closed', reason: 'scope_rebound' })
+  assert.deepEqual(catEvents.at(-1), { kind: 'closed', reason: 'scope_rebound' })
+  assert.equal(
+    navEvents.some((ev) => ev.kind === 'invalidated'),
+    false
+  )
+  assert.equal(
+    histEvents.some((ev) => ev.kind === 'invalidated'),
+    false
+  )
+  assert.equal(
+    catEvents.some((ev) => ev.kind === 'invalidated'),
+    false
+  )
+
+  // Consumers immediately reopen watches using the newly bound scope without extra attach.
+  const reopenedNav = []
+  const navHandle2 = await registry.provider
+    .createNavigationTransport(wsId)
+    .watchGroups(
+      { list: { kind: 'active', scope: 'mine', groupBy: 'status', zone: 'UTC' }, limit: 20 },
+      (ev) => reopenedNav.push(ev)
+    )
+  assert.equal(attachCalls, 2)
+  assert.equal(reopenedNav.at(-1)?.kind, 'snapshot')
+
+  await navHandle.close()
+  await histHandle.close()
+  await catHandle.close()
+  await navHandle2.close()
+  registry.dispose()
+  client.close('test_done')
+})
+
+void test('createCanonicalWorkspaceClientRegistry permanently invalidates watches when rebind confirms workspace removal or unauthorized', async () => {
+  const client = new AppServerBridgeClient()
+  const wasm = createMockCanonicalWasmModule()
+  const registry = createCanonicalWorkspaceClientRegistry({ client, wasm })
+
+  let allowAttach = true
+  let oldPortFenced = false
+
+  const attachServer = (serverPort, { isOldPort = false } = {}) => {
+    serverPort.on('message', ({ data }) => {
+      if (!data || data.type !== 'rpc-request') return
+      if (isOldPort && oldPortFenced) {
+        serverPort.postMessage({
+          type: 'rpc-response',
+          id: data.id,
+          error: { code: WINDOW_CONNECTION_LOST, message: 'Access fence invalidated' }
+        })
+        return
+      }
+      if (data.method === METHOD_WORKSPACE_ATTACH) {
+        if (!allowAttach) {
+          serverPort.postMessage({
+            type: 'rpc-response',
+            id: data.id,
+            error: {
+              code: JSONRPC_ERROR_CODES.FORBIDDEN,
+              message: `Workspace '${data.params.workspaceId}' is outside the window scope`
+            }
+          })
+          return
+        }
+        serverPort.postMessage({
+          type: 'rpc-response',
+          id: data.id,
+          result: {
+            scopeId: 31,
+            workspaceId: data.params.workspaceId,
+            machineId: 'm-cloud',
+            userId: 'u-cloud',
+            capabilities: {
+              history: true,
+              inputSubmit: true,
+              inputReceipt: true,
+              turnStop: true
+            }
+          }
+        })
+        return
+      }
+      if (data.method === METHOD_VIEW_WATCH) {
+        serverPort.postMessage({
+          type: 'rpc-response',
+          id: data.id,
+          result: {
+            scopeId: 31,
+            page: {
+              revision: 1,
+              items: [],
+              before: null,
+              after: null,
+              consistency: 'live',
+              coverage: 'complete',
+              sync: 'local'
+            }
+          }
+        })
+      }
+    })
+  }
+
+  const pair1 = createMockRendererPortPair()
+  attachServer(pair1.port2, { isOldPort: true })
+  client.attachPort(pair1.port1)
+  announceReady(pair1.port2, 1)
+
+  const wsId = 'jx7cloud_removed'
+  const navEvents = []
+  const histEvents = []
+  const navHandle = await registry.provider
+    .createNavigationTransport(wsId)
+    .watchGroups(
+      { list: { kind: 'active', scope: 'mine', groupBy: 'status', zone: 'UTC' }, limit: 20 },
+      (ev) => navEvents.push(ev)
+    )
+  const histHandle = await registry.provider
+    .createHistoryTransport(wsId, 'sess-1')
+    .watchHistory(
+      { workspaceId: wsId, sessionId: 'sess-1', projection: 'turns', rows: 20, bytes: 65_536 },
+      (ev) => histEvents.push(ev)
+    )
+
+  oldPortFenced = true
+  allowAttach = false
+  pair1.port2.postMessage({
+    type: 'rpc-notification',
+    method: METHOD_SCOPE_INVALIDATED,
+    params: { scopeId: 31 }
+  })
+  pair1.port2.postMessage({
+    type: 'fence-updated',
+    accountEpoch: 1,
+    workspaceEpoch: 2,
+    reason: 'member_removed'
+  })
+  await flushMicrotasks(4)
+
+  const pair2 = createMockRendererPortPair()
+  attachServer(pair2.port2)
+  client.attachPort(pair2.port1)
+  pair2.port2.postMessage({
+    type: 'ready',
+    connectionEpoch: 2,
+    accountEpoch: 1,
+    workspaceEpoch: 2
+  })
+  await flushMicrotasks(8)
+
+  assert.equal(navEvents.at(-1)?.kind, 'invalidated')
+  assert.equal(histEvents.at(-1)?.kind, 'invalidated')
+
+  await navHandle.close()
+  await histHandle.close()
+  registry.dispose()
+  client.close('test_done')
+})
+
+void test('createCanonicalWorkspaceClientRegistry invalidates cloud workspace immediately on account_signed_out while rebinding local workspace on reissued port', async () => {
+  const client = new AppServerBridgeClient()
+  const wasm = createMockCanonicalWasmModule()
+  const registry = createCanonicalWorkspaceClientRegistry({ client, wasm })
+
+  let oldPortFenced = false
+  let localScopeId = 42
+  const attachServer = (serverPort, { isOldPort = false } = {}) => {
+    serverPort.on('message', ({ data }) => {
+      if (!data || data.type !== 'rpc-request') return
+      if (isOldPort && oldPortFenced) {
+        serverPort.postMessage({
+          type: 'rpc-response',
+          id: data.id,
+          error: { code: WINDOW_CONNECTION_LOST, message: 'Access fence invalidated' }
+        })
+        return
+      }
+      if (data.method === METHOD_WORKSPACE_ATTACH) {
+        const wsId = data.params.workspaceId
+        if (!isOldPort && !isLocalCanonicalWorkspaceId(wsId)) {
+          serverPort.postMessage({
+            type: 'rpc-response',
+            id: data.id,
+            error: {
+              code: JSONRPC_ERROR_CODES.FORBIDDEN,
+              message: `Workspace '${wsId}' is outside the window scope`
+            }
+          })
+          return
+        }
+        const scopeId = isLocalCanonicalWorkspaceId(wsId) ? localScopeId++ : 41
+        serverPort.postMessage({
+          type: 'rpc-response',
+          id: data.id,
+          result: {
+            scopeId,
+            workspaceId: wsId,
+            machineId: 'm-local',
+            userId: 'u-local',
+            capabilities: {
+              history: true,
+              inputSubmit: true,
+              inputReceipt: true,
+              turnStop: true
+            }
+          }
+        })
+        return
+      }
+      if (data.method === METHOD_VIEW_WATCH) {
+        const wsId = data.params?.query?.workspaceId
+        serverPort.postMessage({
+          type: 'rpc-response',
+          id: data.id,
+          result: {
+            scopeId: isLocalCanonicalWorkspaceId(wsId) ? localScopeId - 1 : 41,
+            page: {
+              revision: 1,
+              items: [],
+              before: null,
+              after: null,
+              consistency: 'live',
+              coverage: 'complete',
+              sync: 'local'
+            }
+          }
+        })
+      }
+    })
+  }
+
+  const pair1 = createMockRendererPortPair()
+  attachServer(pair1.port2, { isOldPort: true })
+  client.attachPort(pair1.port1)
+  announceReady(pair1.port2, 1)
+
+  const cloudEvents = []
+  const localEvents = []
+  const cloudHandle = await registry.provider
+    .createHistoryTransport('jx7cloud_signout', 's-cloud')
+    .watchHistory(
+      {
+        workspaceId: 'jx7cloud_signout',
+        sessionId: 's-cloud',
+        projection: 'turns',
+        rows: 20,
+        bytes: 65_536
+      },
+      (ev) => cloudEvents.push(ev)
+    )
+  const localHandle = await registry.provider
+    .createHistoryTransport('lw_local_signout', 's-local')
+    .watchHistory(
+      {
+        workspaceId: 'lw_local_signout',
+        sessionId: 's-local',
+        projection: 'turns',
+        rows: 20,
+        bytes: 65_536
+      },
+      (ev) => localEvents.push(ev)
+    )
+
+  oldPortFenced = true
+  pair1.port2.postMessage({
+    type: 'rpc-notification',
+    method: METHOD_SCOPE_INVALIDATED,
+    params: { scopeId: 41 }
+  })
+  pair1.port2.postMessage({
+    type: 'rpc-notification',
+    method: METHOD_SCOPE_INVALIDATED,
+    params: { scopeId: 42 }
+  })
+  pair1.port2.postMessage({
+    type: 'fence-updated',
+    accountEpoch: 2,
+    workspaceEpoch: 1,
+    reason: 'account_signed_out'
+  })
+  await flushMicrotasks(6)
+
+  // Cloud workspace invalidates immediately without waiting for any replacement port.
+  assert.equal(cloudEvents.at(-1)?.kind, 'invalidated')
+  // Local workspace has NOT been permanently poisoned while waiting for local port reissue.
+  assert.equal(
+    localEvents.some((ev) => ev.kind === 'invalidated'),
+    false
+  )
+
+  // Reissue port with local scope intact -> local workspace recovers cleanly.
+  const pair2 = createMockRendererPortPair()
+  attachServer(pair2.port2)
+  client.attachPort(pair2.port1)
+  pair2.port2.postMessage({
+    type: 'ready',
+    connectionEpoch: 2,
+    accountEpoch: 2,
+    workspaceEpoch: 1
+  })
+  await flushMicrotasks(8)
+
+  assert.deepEqual(localEvents.at(-1), { kind: 'closed', reason: 'scope_rebound' })
+  assert.equal(
+    localEvents.some((ev) => ev.kind === 'invalidated'),
+    false
+  )
+
+  await cloudHandle.close()
+  await localHandle.close()
+  registry.dispose()
+  client.close('test_done')
+})
+
+void test('createCanonicalWorkspaceClientRegistry rebinds on direct server scope/invalidated when still authorized and invalidates on -32006 unauthorized', async () => {
+  const client = new AppServerBridgeClient()
+  const wasm = createMockCanonicalWasmModule()
+  const registry = createCanonicalWorkspaceClientRegistry({ client, wasm })
+
+  let nextScopeId = 51
+  let denyNextAttach = false
+  const { port1, port2 } = createMockRendererPortPair()
+  port2.on('message', ({ data }) => {
+    if (!data || data.type !== 'rpc-request') return
+    if (data.method === METHOD_WORKSPACE_ATTACH) {
+      if (denyNextAttach) {
+        port2.postMessage({
+          type: 'rpc-response',
+          id: data.id,
+          error: { code: JSONRPC_ERROR_CODES.UNAUTHORIZED, message: 'unauthorized' }
+        })
+        return
+      }
+      const scopeId = nextScopeId++
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.id,
+        result: {
+          scopeId,
+          workspaceId: data.params.workspaceId,
+          machineId: 'm-1',
+          userId: 'u-1',
+          capabilities: { history: true, inputSubmit: true, inputReceipt: true, turnStop: true }
+        }
+      })
+      return
+    }
+    if (data.method === METHOD_VIEW_WATCH) {
+      port2.postMessage({
+        type: 'rpc-response',
+        id: data.id,
+        result: {
+          scopeId: nextScopeId - 1,
+          page: {
+            revision: 1,
+            items: [],
+            before: null,
+            after: null,
+            consistency: 'live',
+            coverage: 'complete',
+            sync: 'local'
+          }
+        }
+      })
+    }
+  })
+
+  client.attachPort(port1)
+  announceReady(port2, 1)
+
+  const wsId = 'jx7cloud_direct_inv'
+  const events1 = []
+  const h1 = await registry.provider
+    .createWorkspaceDataTransport(wsId)
+    .watchSchedules((ev) => events1.push(ev))
+
+  // Server invalidates scope 51 while account still has access -> recovers via closed(scope_rebound).
+  port2.postMessage({
+    type: 'rpc-notification',
+    method: METHOD_SCOPE_INVALIDATED,
+    params: { scopeId: 51 }
+  })
+  await flushMicrotasks(8)
+  assert.deepEqual(events1.at(-1), { kind: 'closed', reason: 'scope_rebound' })
+
+  // Reopen on scope 52, then server revokes with -32006 -> must emit invalidated.
+  const events2 = []
+  const h2 = await registry.provider
+    .createWorkspaceDataTransport(wsId)
+    .watchSchedules((ev) => events2.push(ev))
+  denyNextAttach = true
+  port2.postMessage({
+    type: 'rpc-notification',
+    method: METHOD_SCOPE_INVALIDATED,
+    params: { scopeId: 52 }
+  })
+  await flushMicrotasks(8)
+  assert.equal(events2.at(-1)?.kind, 'invalidated')
+
+  await h1.close()
+  await h2.close()
+  registry.dispose()
+  client.close('test_done')
 })

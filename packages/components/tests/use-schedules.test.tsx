@@ -490,4 +490,71 @@ describe('Schedule Registry recovery', () => {
       setCanonicalWorkspaceTransportProvider(null);
     }
   });
+
+  it('reopens canonical watchSchedules on recoverable closed(scope_rebound) and stops permanently on invalidated', async () => {
+    vi.useFakeTimers();
+    const callbacks: Array<(event: any) => void> = [];
+    const watchSchedules = vi.fn(async (onEvent: (event: any) => void) => {
+      callbacks.push(onEvent);
+      const idx = callbacks.length;
+      onEvent({
+        kind: 'snapshot',
+        revision: idx,
+        consistency: 'live',
+        items: [
+          {
+            scheduleId: `sched-rebind-${idx}`,
+            title: `Schedule ${idx}`,
+            machineId: 'machine-1',
+            ownerId: 'u-1',
+            enabled: true,
+            status: 'scheduled',
+            triggerKind: 'cron',
+            nextRunAtMs: 12345,
+            contentRevision: idx,
+            activationId: `act-${idx}`,
+            definitionFingerprint: '0'.repeat(64),
+            updatedAtMs: 999 + idx,
+          },
+        ],
+      });
+      return { close: vi.fn() };
+    });
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createWorkspaceDataTransport: () => ({
+        readRuntimeState: async () => null,
+        watchWorkspaceCatalog: async () => ({ close: vi.fn() }),
+        watchMachineFlock: async () => ({ close: vi.fn() }),
+        watchSchedules,
+        watchBots: async () => ({ close: vi.fn() }),
+        watchInteractions: async () => ({ close: vi.fn() }),
+        readSessionMeta: async () => null,
+      }),
+    });
+    try {
+      const h = harness('workspace-a');
+      await mount(h);
+      expect(watchSchedules).toHaveBeenCalledTimes(1);
+      expect(snapshot().rows[0]!.scheduleId).toBe('sched-rebind-1');
+
+      await act(async () => {
+        callbacks[0]!({ kind: 'closed', reason: 'scope_rebound' });
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+      expect(watchSchedules).toHaveBeenCalledTimes(2);
+      expect(snapshot().rows[0]!.scheduleId).toBe('sched-rebind-2');
+      expect(snapshot().error).toBeUndefined();
+
+      await act(async () => {
+        callbacks[1]!({ kind: 'invalidated', scopeId: 11, reason: 'unauthorized' });
+        await vi.advanceTimersByTimeAsync(20_000);
+      });
+      expect(watchSchedules).toHaveBeenCalledTimes(2);
+      expect(snapshot().error).toBe('REGISTRY_UNAVAILABLE');
+    } finally {
+      setCanonicalWorkspaceTransportProvider(null);
+      vi.useRealTimers();
+    }
+  });
 });

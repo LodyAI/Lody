@@ -886,4 +886,111 @@ describe('usePendingInteractions canonical plaintext cloud flow', () => {
     expect(holdInteraction).toHaveBeenCalledTimes(3);
     expect(legacySend).not.toHaveBeenCalled();
   });
+
+  it('usePendingInteractions reopens canonical watch on scope_rebound closed and stops permanently on confirmed invalidated', async () => {
+    vi.useFakeTimers();
+    try {
+      const watchCallbacks: Array<
+        (event: CanonicalDataWatchEvent<CanonicalInteractionRow>) => void
+      > = [];
+      const watchInteractions = vi.fn(
+        async (
+          _sessionId: string,
+          onEvent: (event: CanonicalDataWatchEvent<CanonicalInteractionRow>) => void
+        ) => {
+          watchCallbacks.push(onEvent);
+          onEvent({
+            kind: 'snapshot',
+            revision: watchCallbacks.length,
+            consistency: 'live',
+            items: [
+              {
+                requestId: `req-${watchCallbacks.length}`,
+                bindingToken: `bt_${watchCallbacks.length}`,
+                turnId: 'turn-1',
+                title: 'Approve command',
+                options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+                requestedAtMs: 1,
+                deadlineMs: null,
+                contextComplete: true,
+              },
+            ],
+          });
+          return { close: vi.fn() };
+        }
+      );
+
+      setCanonicalWorkspaceTransportProvider({
+        createHistoryTransport: () => null,
+        createInputTransport: () => ({
+          submit: async () => 'accepted',
+          lookupReceipt: async () => 'unknown',
+          stopTurn: async () => 'applied',
+          stageAttachments: async () => {},
+          cancelAttachmentStaging: async () => false,
+          respondInteraction: vi.fn(async () => ({
+            requestId: 'req-1',
+            outcome: 'accepted' as const,
+          })),
+        }),
+        createWorkspaceDataTransport: () => ({
+          readRuntimeState: async () => null,
+          watchWorkspaceCatalog: async () => ({ close: vi.fn() }),
+          watchMachineFlock: async () => ({ close: vi.fn() }),
+          watchSchedules: async () => ({ close: vi.fn() }),
+          watchBots: async () => ({ close: vi.fn() }),
+          watchInteractions,
+          readSessionMeta: async () => null,
+        }),
+      });
+
+      const runtime = {
+        workspaceId: 'ws-rebind-int' as WorkspaceId,
+        contentMode: 'plaintext',
+        requestSessionInteractions: vi.fn(),
+      } as unknown as WorkspaceRuntime;
+
+      let queue: ReturnType<typeof usePendingInteractions> | null = null;
+      const Probe = () => {
+        queue = usePendingInteractions({
+          runtime,
+          sessionId: 's-int' as SessionId,
+          machineId: 'm-1' as MachineId,
+          userId: 'u-1',
+          historyBackend: 'roost',
+          supported: true,
+          visible: true,
+          connection: 'online',
+          status: 'requestPermission',
+        });
+        return null;
+      };
+
+      container = document.createElement('div');
+      document.body.appendChild(container);
+      root = createRoot(container);
+      await act(async () => root!.render(createElement(Probe)));
+      expect(watchInteractions).toHaveBeenCalledTimes(1);
+      expect(queue?.pending.map((p) => p.permission.requestId)).toEqual(['req-1']);
+
+      // Recoverable closed(scope_rebound) must reopen watch and deliver fresh rows.
+      await act(async () => {
+        watchCallbacks[0]!({ kind: 'closed', reason: 'scope_rebound' });
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+      expect(watchInteractions).toHaveBeenCalledTimes(2);
+      expect(queue?.pending.map((p) => p.permission.requestId)).toEqual(['req-2']);
+
+      // Confirmed invalidated must clear pending and NEVER reopen.
+      await act(async () => {
+        watchCallbacks[1]!({ kind: 'invalidated', scopeId: 11, reason: 'unauthorized' });
+        await vi.advanceTimersByTimeAsync(20_000);
+      });
+      expect(watchInteractions).toHaveBeenCalledTimes(2);
+      expect(queue?.pending).toEqual([]);
+      expect(queue?.failed).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
