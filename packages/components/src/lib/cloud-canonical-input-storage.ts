@@ -77,7 +77,7 @@ export function isTransientCanonicalSendError(error: unknown): boolean {
   }
   if (error instanceof DOMException && error.name === 'AbortError') return false;
   const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
-  return /failed to fetch|networkerror|network request failed|econnrefused|econnreset|socket hang up|offline|entitlement unavailable|temporarily unavailable/i.test(
+  return /failed to fetch|networkerror|network request failed|econnrefused|econnreset|socket hang up|offline|entitlement unavailable|temporarily unavailable|cloud_visibility_unavailable/i.test(
     message
   );
 }

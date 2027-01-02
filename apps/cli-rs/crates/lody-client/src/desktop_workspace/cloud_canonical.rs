@@ -1411,11 +1411,13 @@ impl DesktopWindow {
                             cfg.get("configOptionValues")
                                 .and_then(Value::as_object)
                                 .cloned(),
-                            cfg.get("agentRoleId").and_then(Value::as_str).map(|s| {
-                                ClearableString {
+                            match cfg.get("agentRoleId") {
+                                Some(Value::Null) => Some(ClearableString { value: None }),
+                                Some(Value::String(s)) => Some(ClearableString {
                                     value: Some(s.to_owned()),
-                                }
-                            }),
+                                }),
+                                _ => None,
+                            },
                         ),
                         None => (Some(false), None, None, None, None),
                     };

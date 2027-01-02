@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { channel } from 'node:diagnostics_channel'
 import { existsSync } from 'node:fs'
-import { appendFile, cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { appendFile, cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import {
   createServer as createHttpServer,
   request as httpRequest,
@@ -995,6 +995,46 @@ const countPrompts = async (d: RecoveryFixture, marker: string) =>
     (e) => e.event === 'prompt-start' && e.mode !== 'title' && e.marker === marker
   ).length
 
+async function readAppServerRpcMethods(dataDir: string): Promise<string[]> {
+  const logsDir = join(dataDir, 'logs')
+  if (!existsSync(logsDir)) return []
+  const entries = await readdir(logsDir).catch(() => [])
+  const methods: string[] = []
+  for (const name of entries) {
+    if (!/app-server.*\.log$/i.test(name) && !name.endsWith('.log') && !name.endsWith('.jsonl')) {
+      continue
+    }
+    const content = await readFile(join(logsDir, name), 'utf8').catch(() => '')
+    for (const line of content.split('\n')) {
+      if (!line.trim()) continue
+      try {
+        const record = JSON.parse(line) as {
+          message?: unknown
+          target?: unknown
+          method?: unknown
+          fields?: { method?: unknown }
+        }
+        const isCompleted =
+          (record.message === 'rpc completed' &&
+            record.target === 'lody_app_server::router_dispatch') ||
+          (record.message === 'slow rpc completed' &&
+            record.target === 'lody_app_server::diagnostics')
+        if (!isCompleted) continue
+        const method =
+          typeof record.method === 'string'
+            ? record.method
+            : typeof record.fields?.method === 'string'
+              ? record.fields.method
+              : undefined
+        if (method) methods.push(method)
+      } catch {
+        // Ignore non-JSON log lines.
+      }
+    }
+  }
+  return methods
+}
+
 test('approvals in a conversation created this run survive a disconnect and reach the agent', () =>
   withRoostDesktop(async (d, page, send) => {
     const view = page.locator('[data-conversation-scroll-engine]')
@@ -1041,8 +1081,33 @@ for (const cut of ['before', 'during'] as const) {
           .getByText('Echo: [MARK:new-offline]')
           .first()
       ).toBeVisible({ timeout: 20000 })
+      await expect
+        .poll(
+          async () =>
+            (await readAppServerRpcMethods(d.dataDir)).filter((m) => m === 'input/submit').length,
+          {
+            timeout: 15000
+          }
+        )
+        .toBeGreaterThanOrEqual(1)
+      const submitsAfterFirst = (await readAppServerRpcMethods(d.dataDir)).filter(
+        (m) => m === 'input/submit'
+      ).length
+      // Verify a subsequent turn on the existing role-less session also stays on canonical input/submit.
+      await send('[MARK:followup-roleless]')
+      await expect.poll(() => countPrompts(d, 'followup-roleless'), { timeout: 60000 }).toBe(1)
+      await expect
+        .poll(
+          async () =>
+            (await readAppServerRpcMethods(d.dataDir)).filter((m) => m === 'input/submit').length,
+          {
+            timeout: 15000
+          }
+        )
+        .toBeGreaterThan(submitsAfterFirst)
       await page.waitForTimeout(5000)
       expect(await countPrompts(d, 'new-offline')).toBe(1)
+      expect(await countPrompts(d, 'followup-roleless')).toBe(1)
     }))
 }
 

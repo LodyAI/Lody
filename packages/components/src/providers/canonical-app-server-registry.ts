@@ -33,7 +33,7 @@ export interface CanonicalMemoryBinding {
  */
 export interface CanonicalTurnRunConfig {
   readonly agentConfigId?: string;
-  readonly agentRoleId?: string;
+  readonly agentRoleId?: string | null;
   readonly agentRoleRevision?: number;
   readonly modeId?: string;
   readonly modelId?: string;
