@@ -718,4 +718,68 @@ describe('useSessionDoc opening', () => {
       vi.useRealTimers();
     }
   });
+
+  it('cancels canonical lease and falls back on cloudDirectOnly queue edits with new attachments, rich blocks, or null config clears', async () => {
+    const { canSaveQueuedEditCanonicallyOnCloud } = await import('../src/hooks/use-session-doc');
+    expect(
+      canSaveQueuedEditCanonicallyOnCloud({
+        inputConfig: { modelId: 'claude-sonnet', agentRoleId: 'role-1' },
+        inputBlocks: [{ type: 'text', text: 'simple update' }],
+        attachments: [],
+      })
+    ).toBe(true);
+    expect(
+      canSaveQueuedEditCanonicallyOnCloud({
+        inputConfig: { modelId: 'claude-sonnet' },
+        inputBlocks: [{ type: 'text', text: 'with new file' }],
+        attachments: [
+          {
+            id: 'a1',
+            kind: 'file',
+            name: 'x.txt',
+            mimeType: 'text/plain',
+            lastModified: 1,
+            source: new Blob(['hi']),
+          },
+        ],
+      })
+    ).toBe(false);
+    expect(
+      canSaveQueuedEditCanonicallyOnCloud({
+        inputConfig: { agentRoleId: null },
+        inputBlocks: [{ type: 'text', text: 'clear role' }],
+        attachments: [],
+      })
+    ).toBe(false);
+    expect(
+      canSaveQueuedEditCanonicallyOnCloud({
+        inputConfig: { modelId: null },
+        inputBlocks: [{ type: 'text', text: 'clear model' }],
+        attachments: [],
+      })
+    ).toBe(false);
+    expect(
+      canSaveQueuedEditCanonicallyOnCloud({
+        inputConfig: {},
+        inputBlocks: [
+          { type: 'comment_reference', filePath: 'a.ts', startLine: 1, endLine: 2, text: 'note' },
+          { type: 'text', text: 'updated' },
+        ],
+        attachments: [],
+      })
+    ).toBe(false);
+    expect(
+      canSaveQueuedEditCanonicallyOnCloud({
+        inputConfig: {},
+        inputBlocks: [
+          {
+            type: 'text',
+            text: '> quote\nupdated',
+            spans: [{ kind: 'message_quote', start: 0, end: 7, target: 'm-1' }],
+          },
+        ],
+        attachments: [],
+      })
+    ).toBe(false);
+  });
 });

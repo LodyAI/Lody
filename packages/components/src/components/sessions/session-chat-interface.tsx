@@ -7855,17 +7855,22 @@ export const SessionChatInterface = memo(
               : null;
           if (!guide && canonicalInput?.promoteQueuedItem && item.userTurnId) {
             try {
-              await canonicalInput.promoteQueuedItem({
+              const res = await canonicalInput.promoteQueuedItem({
                 sessionId: session.id,
                 queueItemId: item.$cid,
                 inputId: item.userTurnId,
                 ...(targetTurnId ? { interruptExpectedTurnId: targetTurnId } : {}),
               });
-              void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
-              if (!targetTurnId) {
-                anchorChatToMessage(item.userTurnId);
+              if (res.promoted) {
+                if (targetTurnId) {
+                  setInterruptingQueueItem({ cid: item.$cid, turnId: targetTurnId });
+                }
+                void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
+                if (!targetTurnId) {
+                  anchorChatToMessage(item.userTurnId);
+                }
+                return;
               }
-              return;
             } catch (error) {
               if (!isCanonicalUnsupportedError(error)) {
                 throw error;
