@@ -4,7 +4,6 @@ import {
   DEFAULT_BOT_SOUL_TONE,
   buildDefaultSoulMarkdown,
   derivePrimaryBotId,
-  getAcpCapabilityCacheKey,
   isSupportedBotAgentConfig,
   type AgentConfigMeta,
   type BotId,
@@ -430,15 +429,8 @@ export function BotOnboarding({
   );
 
   const lodyAgentConfigs = useMemo(
-    () =>
-      allExecutorConfigs.filter((config) =>
-        isSupportedBotAgentConfig(config, {
-          capability: machines.get(config.machineId)?.acpCapabilities?.[
-            getAcpCapabilityCacheKey(config.id)
-          ],
-        })
-      ),
-    [allExecutorConfigs, machines]
+    () => allExecutorConfigs.filter((config) => isSupportedBotAgentConfig(config)),
+    [allExecutorConfigs]
   );
 
   const handleComplete = async ({

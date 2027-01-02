@@ -1180,7 +1180,7 @@ describe('WorkspaceBot first-class catalog rows', () => {
     expect(readMemoryReposFromFlock(flock)).toEqual([repoB]);
   });
 
-  it('fails closed in findManagedActiveWorkspaceBot and selects ACP systemPrompt-capable agents in selectBotAgentConfig', () => {
+  it('fails closed in findManagedActiveWorkspaceBot and selects ACP agents in selectBotAgentConfig', () => {
     const wsId = 'ws-verify-1' as WorkspaceId;
     const ownedSpecId = createSpecialistBotId('user-1', 'discord');
     const archivedSpecId = createSpecialistBotId('user-1', 'old');
@@ -1234,6 +1234,15 @@ describe('WorkspaceBot first-class catalog rows', () => {
       agentType: 'bub',
       env: {},
     };
+    const registryAcp: AgentConfigMeta = {
+      id: 'cfg-registry' as AgentConfigId,
+      machineId: m1,
+      name: 'Registry ACP',
+      description: '',
+      cliType: 'registry',
+      agentType: 'amp',
+      env: {},
+    };
     const e2eAgent: AgentConfigMeta = {
       id: 'cfg-e2e' as AgentConfigId,
       machineId: m1,
@@ -1244,7 +1253,7 @@ describe('WorkspaceBot first-class catalog rows', () => {
       env: {},
     };
 
-    // Known ACP systemPrompt-capable builtins and custom ACP adapters are allowed directly.
+    // Every ACP cliType (builtin, registry, custom) is selectable directly.
     expect(
       selectBotAgentConfig([claude, sorbet], { machineId: m1, agentConfigId: claude.id })
     ).toEqual({
@@ -1257,7 +1266,13 @@ describe('WorkspaceBot first-class catalog rows', () => {
       agentConfig: customAcp,
       fallbackAgentConfigId: customAcp.id,
     });
-    // Fallback without a matching bound config prefers Lody Agent first, then any supported agent.
+    expect(
+      selectBotAgentConfig([registryAcp], { machineId: m1, agentConfigId: registryAcp.id })
+    ).toEqual({
+      agentConfig: registryAcp,
+      fallbackAgentConfigId: registryAcp.id,
+    });
+    // Fallback without a matching bound config prefers Lody Agent first, then any ACP agent.
     expect(selectBotAgentConfig([claude, sorbet], { machineId: m1 })).toEqual({
       agentConfig: sorbet,
       fallbackAgentConfigId: sorbet.id,
@@ -1266,43 +1281,12 @@ describe('WorkspaceBot first-class catalog rows', () => {
       agentConfig: claude,
       fallbackAgentConfigId: claude.id,
     });
-    // When a capability probe explicitly reports systemPrompt: false, the bound ID is rejected/dropped.
-    expect(
-      selectBotAgentConfig(
-        [claude, sorbet],
-        { machineId: m1, agentConfigId: claude.id },
-        { capabilitiesByConfigId: { [claude.id]: { systemPrompt: false } } }
-      )
-    ).toEqual({
-      agentConfig: sorbet,
-      fallbackAgentConfigId: sorbet.id,
-    });
-    expect(
-      selectBotAgentConfig(
-        [claude],
-        { machineId: m1, agentConfigId: claude.id },
-        { capabilitiesByConfigId: { [claude.id]: { systemPrompt: false } } }
-      )
-    ).toEqual({
-      agentConfig: undefined,
-      fallbackAgentConfigId: undefined,
-    });
-    // Unknown builtins are rejected until probed with systemPrompt: true.
+    // Builtins outside the old hardcoded list are allowed without a capability probe.
     expect(
       selectBotAgentConfig([unsupportedBuiltin], {
         machineId: m1,
         agentConfigId: unsupportedBuiltin.id,
       })
-    ).toEqual({
-      agentConfig: undefined,
-      fallbackAgentConfigId: undefined,
-    });
-    expect(
-      selectBotAgentConfig(
-        [unsupportedBuiltin],
-        { machineId: m1, agentConfigId: unsupportedBuiltin.id },
-        { capabilitiesByConfigId: { [unsupportedBuiltin.id]: { systemPrompt: true } } }
-      )
     ).toEqual({
       agentConfig: unsupportedBuiltin,
       fallbackAgentConfigId: unsupportedBuiltin.id,

@@ -486,6 +486,13 @@ export function readSystemPromptCapability(sessionCapabilities: unknown): boolea
   return isRecord(capability) && !Array.isArray(capability);
 }
 
+const INLINE_SYSTEM_PROMPT_TAG = 'lody_system_prompt';
+
+/** Frames a client system prompt delivered inline when the agent lacks ACP `systemPrompt`. */
+function formatInlineSystemPrompt(systemPrompt: string): string {
+  return `<${INLINE_SYSTEM_PROMPT_TAG}>\n${systemPrompt}\n</${INLINE_SYSTEM_PROMPT_TAG}>`;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
@@ -603,10 +610,11 @@ export interface AgentClientOptions {
   /** Launcher family (npx/uvx/local) for ACP startup analytics; non-PII. */
   launcher?: AcpLauncher;
   /**
-   * Client system prompt sent as standard ACP `systemPrompt` (append mode) on every
-   * session establishment: new, load, resume and fork. Requires the agent to
-   * advertise `sessionCapabilities.systemPrompt`; startup fails otherwise, and the
-   * text is never moved into a user message.
+   * Client system prompt for a Bot conversation. Sent as standard ACP `systemPrompt`
+   * (append mode) on every session establishment: new, load, resume and fork when
+   * the agent advertises `sessionCapabilities.systemPrompt`. Agents that do not
+   * advertise it receive the same text as a leading `<lody_system_prompt>` block on
+   * the first prompt after each establishment instead.
    */
   systemPrompt?: string;
   /** Controls Bot-only MCP tool exposure (`true` = full interactive chat, `'trigger'` = lean headless trigger). */
@@ -731,6 +739,8 @@ export class AgentClient {
   private readonly terminalEnabled: boolean;
   private acpSessionId: string | null = null;
   private systemPromptSupported = false;
+  /** True until the next submitted prompt carries the inline fallback system prompt. */
+  private inlineSystemPromptPending = false;
   /** `realpath` of the workdir, negotiated with Antigravity as the ACP `cwd`. */
   private antigravitySessionCwd: string | null = null;
   private readonly subagentSnapshots = new Map<string, LodySubagentSnapshot>();
@@ -2346,7 +2356,7 @@ export class AgentClient {
       ...(this.additionalDirectories.length > 0
         ? { additionalDirectories: this.additionalDirectories }
         : {}),
-      ...(this.options.systemPrompt !== undefined
+      ...(this.options.systemPrompt !== undefined && this.systemPromptSupported
         ? {
             systemPrompt: {
               mode: 'append' as const,
@@ -2842,13 +2852,8 @@ export class AgentClient {
       );
     }
     if (this.options.systemPrompt !== undefined && !this.systemPromptSupported) {
-      captureAcpSessionEstablishFailed({
-        ...startupAnalyticsProps,
-        sessionPath: forkSessionId ? 'fork' : resumeSessionId ? 'resume' : 'new',
-        reason: 'protocol_error',
-      });
-      throw new Error(
-        '[ACP_SYSTEM_PROMPT_UNSUPPORTED] This agent does not accept a system prompt, so it cannot run a Bot conversation. Choose an agent that supports system prompts.'
+      this.logger.debug(
+        `[${this.options.sessionId}] Agent does not advertise ACP systemPrompt; delivering the Bot system prompt inline with the first prompt of each session establishment`
       );
     }
 
@@ -3121,6 +3126,7 @@ export class AgentClient {
     this.notifiedNativeWork = this.getNativeWork();
     this.devinSubagentTaskIds.clear();
     this.sessionWorkdir = workdir;
+    this.inlineSystemPromptPending = this.shouldDeliverInlineSystemPrompt();
     return sessionResponse;
   }
 
@@ -3228,6 +3234,7 @@ export class AgentClient {
     this.devinSubagentTaskIds.clear();
     this.antigravityPlanTracker.clear();
     this.authenticationRequired = false;
+    this.inlineSystemPromptPending = this.shouldDeliverInlineSystemPrompt();
     this.logger.debug(
       `[${this.options.sessionId}] Adopted replacement ACP session: ${sessionResponse.sessionId}`
     );
@@ -3241,6 +3248,20 @@ export class AgentClient {
   /** The agent advertised standard ACP `sessionCapabilities.systemPrompt` in `initialize`. */
   supportsSystemPrompt(): boolean {
     return this.systemPromptSupported;
+  }
+
+  private shouldDeliverInlineSystemPrompt(): boolean {
+    const prompt = this.options.systemPrompt;
+    return !this.systemPromptSupported && prompt !== undefined && prompt.trim().length > 0;
+  }
+
+  /** Consumes the per-establishment fallback prompt, if the agent lacks ACP `systemPrompt`. */
+  private takeInlineSystemPromptText(): string | undefined {
+    if (!this.inlineSystemPromptPending || !this.shouldDeliverInlineSystemPrompt()) {
+      return undefined;
+    }
+    this.inlineSystemPromptPending = false;
+    return formatInlineSystemPrompt(this.options.systemPrompt!);
   }
 
   supportsActiveTurnFork(): boolean {
@@ -3580,7 +3601,7 @@ export class AgentClient {
     const goalPrompt = options?.goalControl
       ? this.buildGoalControlPrompt(prompt, options.goalControl)
       : null;
-    const effectiveBlocks = goalPrompt ? goalPrompt.prompt : prompt;
+    const promptBlocks = goalPrompt ? goalPrompt.prompt : prompt;
     const promptMeta = goalPrompt?._meta ?? options?._meta;
     const isV2 = this.transport.kind === 'v2';
     const span = startTraceSpan(
@@ -3589,7 +3610,7 @@ export class AgentClient {
       {
         sessionId: this.options.sessionId,
         acpSessionId: sessionId,
-        promptBlocks: effectiveBlocks.length,
+        promptBlocks: promptBlocks.length,
         ...(options?.goalControl ? { goalAction: options.goalControl.action } : {}),
       }
     );
@@ -3607,9 +3628,16 @@ export class AgentClient {
       }
 
       if (transport.kind === 'v2') {
-        const domainBlocks = this.expandLeadingSlashSkillBlocks(
-          effectiveBlocks.map(upliftV1ContentBlock)
+        const expandedDomainBlocks = this.expandLeadingSlashSkillBlocks(
+          promptBlocks.map(upliftV1ContentBlock)
         );
+        const inlineSystemPrompt = this.takeInlineSystemPromptText();
+        const domainBlocks = inlineSystemPrompt
+          ? [
+              upliftV1ContentBlock({ type: 'text', text: inlineSystemPrompt }),
+              ...expandedDomainBlocks,
+            ]
+          : expandedDomainBlocks;
         const idempotencyKey = randomUUID();
         const wireSessionId = asAgentWireSessionId(sessionId);
 
@@ -3690,6 +3718,10 @@ export class AgentClient {
 
       // V1 prompt path: tracked in both `sessionRuntime.runRawExecution` (shutdown drain)
       // and `pendingPrompts` (synchronous `pendingPromptCompletion` for SessionExecutionService).
+      const inlineSystemPrompt = this.takeInlineSystemPromptText();
+      const effectiveBlocks: acp.ContentBlock[] = inlineSystemPrompt
+        ? [{ type: 'text', text: inlineSystemPrompt }, ...promptBlocks]
+        : promptBlocks;
       const antigravityModel = this.isAntigravityServer() ? this.currentModel?.modelId : undefined;
       const usageAccountingId = antigravityModel ? `${sessionId}:scope:${randomUUID()}` : undefined;
       const rawPromptPromise = transport.connection.prompt({

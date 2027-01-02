@@ -1,6 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
 import {
-  getAcpCapabilityCacheKey,
   isLocalMemoryRepo,
   isLodyMemoryBinding,
   isSupportedBotAgentConfig,
@@ -114,11 +113,7 @@ export function SwitchBotMachineDialog({
       visibleMachineIndex.machines,
       visibleMachineIndex
     );
-    const botAgents = allExecutorConfigs.filter((c) =>
-      isSupportedBotAgentConfig(c, {
-        capability: rpcMachines.get(c.machineId)?.acpCapabilities?.[getAcpCapabilityCacheKey(c.id)],
-      })
-    );
+    const botAgents = allExecutorConfigs.filter((c) => isSupportedBotAgentConfig(c));
     const eligibleIds = new Set<string>();
     const options: BotMachineOption[] = [];
     for (const [id, meta] of rpcMachines) {
@@ -136,7 +131,6 @@ export function SwitchBotMachineDialog({
         name: meta.name?.trim() || id,
         isOnline: true,
         protocolCapabilities: meta.protocolCapabilities,
-        acpCapabilities: meta.acpCapabilities,
       });
     }
     return {

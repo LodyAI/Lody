@@ -511,7 +511,7 @@ async function resolveBotAgentConfigOnMachine(args: {
     }
     if (!isBotRuntimeAgentAllowed(matched)) {
       throw new Error(
-        '[BOT_AGENT_UNSUPPORTED] This agent does not support Bot conversations (ACP systemPrompt is required). Choose an agent that supports system prompts.'
+        '[BOT_AGENT_UNSUPPORTED] This agent cannot run Bot conversations. Choose an ACP agent.'
       );
     }
     return matched;
@@ -519,7 +519,7 @@ async function resolveBotAgentConfigOnMachine(args: {
 
   if (supported.length === 0) {
     throw new Error(
-      `[BOT_AGENT_UNSUPPORTED] No Bot-compatible agent configuration (supporting ACP systemPrompt) is available on machine ${machineId}. Configure an agent in Settings first.`
+      `[BOT_AGENT_UNSUPPORTED] No ACP agent configuration is available on machine ${machineId}. Configure an agent in Settings first.`
     );
   }
   return supported[0]!;

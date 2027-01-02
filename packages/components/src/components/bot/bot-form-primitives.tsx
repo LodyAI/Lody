@@ -1,10 +1,8 @@
 import * as stylex from '@stylexjs/stylex';
 import {
-  getAcpCapabilityCacheKey,
   getBotAgentProviderLabel,
   isSupportedBotAgentConfig,
   machineSupportsBotSessions,
-  type AcpCapabilityCacheEntry,
   type AgentConfigMeta,
   type MachineId,
   type MachineMeta,
@@ -587,18 +585,10 @@ export interface BotMachineOption {
   readonly name: string;
   readonly isOnline: boolean;
   readonly protocolCapabilities?: MachineMeta['protocolCapabilities'];
-  readonly acpCapabilities?: Readonly<
-    Record<string, Pick<AcpCapabilityCacheEntry, 'systemPrompt'> | undefined>
-  >;
 }
 
 export function buildBotMachineOptions(
-  machines: ReadonlyMap<
-    MachineId,
-    Pick<MachineMeta, 'name' | 'protocolCapabilities'> & {
-      readonly acpCapabilities?: BotMachineOption['acpCapabilities'];
-    }
-  >,
+  machines: ReadonlyMap<MachineId, Pick<MachineMeta, 'name' | 'protocolCapabilities'>>,
   onlineMachines: ReadonlyArray<{ readonly id: MachineId }>,
   extraAgentConfigs?: readonly AgentConfigMeta[]
 ): BotMachineOption[] {
@@ -608,7 +598,6 @@ export function buildBotMachineOptions(
     name: meta.name?.trim() || id,
     isOnline: onlineIds.has(id),
     protocolCapabilities: meta.protocolCapabilities,
-    acpCapabilities: meta.acpCapabilities,
   }));
   if (extraAgentConfigs) {
     for (const config of extraAgentConfigs) {
@@ -647,18 +636,9 @@ export function useBotMachineAgentOptions({
   readonly preferredMachineId?: MachineId | null;
 }) {
   const agentsByMachine = useMemo(() => {
-    const machineCapsById = new Map<MachineId, BotMachineOption['acpCapabilities']>();
-    for (const machine of machines) {
-      if (machine.acpCapabilities) {
-        machineCapsById.set(machine.id, machine.acpCapabilities);
-      }
-    }
     const map = new Map<MachineId, AgentConfigMeta[]>();
     for (const config of agentConfigs) {
-      const capability = machineCapsById.get(config.machineId)?.[
-        getAcpCapabilityCacheKey(config.id)
-      ];
-      if (!isSupportedBotAgentConfig(config, { capability })) continue;
+      if (!isSupportedBotAgentConfig(config)) continue;
       const list = map.get(config.machineId);
       if (list) list.push(config);
       else map.set(config.machineId, [config]);
@@ -672,7 +652,7 @@ export function useBotMachineAgentOptions({
       });
     }
     return map;
-  }, [agentConfigs, machines]);
+  }, [agentConfigs]);
 
   const sortedMachines = useMemo(
     () =>
@@ -887,7 +867,7 @@ export function BotMachineAgentPicker({
               <p {...stylex.props(botFormStyles.emptyText)}>
                 {t(
                   'bot.onboarding.noLodyAgent',
-                  'Bot mode requires an agent that supports ACP system prompts on the selected machine.'
+                  'Bot mode requires an ACP agent on the selected machine.'
                 )}
               </p>
               {onOpenAgentSettings ? (

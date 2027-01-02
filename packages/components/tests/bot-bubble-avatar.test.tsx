@@ -219,13 +219,13 @@ describe('BotBubbleAvatar and vector Lottie player', () => {
 });
 
 describe('buildBotMachineOptions', () => {
-  it('adds extra machines only for supported Bot ACP agent configs without duplicates', () => {
+  it('adds extra machines for ACP Bot agent configs without duplicates', () => {
     const machineKnown = 'machine-known' as MachineId;
     const machinePiOnly = 'machine-pi' as MachineId;
     const machineSorbetOnline = 'machine-sorbet-online' as MachineId;
     const machineSorbetOffline = 'machine-sorbet-offline' as MachineId;
     const machineClaude = 'machine-claude' as MachineId;
-    const machineUnsupported = 'machine-bub' as MachineId;
+    const machineBub = 'machine-bub' as MachineId;
     const machineE2e = 'machine-e2e' as MachineId;
     const machineNonBuiltin = 'machine-acp' as MachineId;
 
@@ -239,7 +239,7 @@ describe('buildBotMachineOptions', () => {
       { id: 'c3b', machineId: machineSorbetOnline, cliType: 'builtin', agentType: 'codex' },
       { id: 'c4', machineId: machineSorbetOffline, cliType: 'builtin', agentType: 'sorbet' },
       { id: 'c5', machineId: machineClaude, cliType: 'builtin', agentType: 'claude' },
-      { id: 'c6', machineId: machineUnsupported, cliType: 'builtin', agentType: 'bub' },
+      { id: 'c6', machineId: machineBub, cliType: 'builtin', agentType: 'bub' },
       { id: 'c7', machineId: machineE2e, cliType: 'custom', agentType: 'custom-e2e-bot' },
       { id: 'c8', machineId: machineNonBuiltin, cliType: 'acp', agentType: 'sorbet' },
     ] as AgentConfigMeta[];
@@ -256,12 +256,12 @@ describe('buildBotMachineOptions', () => {
         name: 'Studio',
         isOnline: true,
         protocolCapabilities: undefined,
-        acpCapabilities: undefined,
       },
       { id: machinePiOnly, name: machinePiOnly, isOnline: true },
       { id: machineSorbetOnline, name: machineSorbetOnline, isOnline: true },
       { id: machineSorbetOffline, name: machineSorbetOffline, isOnline: false },
       { id: machineClaude, name: machineClaude, isOnline: false },
+      { id: machineBub, name: machineBub, isOnline: false },
     ]);
   });
 });

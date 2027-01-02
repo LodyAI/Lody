@@ -78,7 +78,7 @@ export async function enqueueBotSessionTurn(
   }
   if (!options.allowChildAgent && !isBotRuntimeAgentAllowed({ cliType, agentType })) {
     throw new Error(
-      '[BOT_AGENT_UNSUPPORTED] This agent does not support Bot conversations (ACP systemPrompt is required). Choose an agent that supports system prompts.'
+      '[BOT_AGENT_UNSUPPORTED] This agent cannot run Bot conversations. Choose an ACP agent.'
     );
   }
 

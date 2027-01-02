@@ -4,7 +4,6 @@ import {
   MEMORY_SOUL_FILE,
   buildDefaultSoulMarkdown,
   createSpecialistBotId,
-  getAcpCapabilityCacheKey,
   getBotAgentProviderLabel,
   isLodyMemoryBinding,
   isSupportedBotAgentConfig,
@@ -656,15 +655,8 @@ export function SpecialistBotDialog({
   );
 
   const supportedBotAgentConfigs = useMemo(
-    () =>
-      allExecutorConfigs.filter((config) =>
-        isSupportedBotAgentConfig(config, {
-          capability: machines.get(config.machineId)?.acpCapabilities?.[
-            getAcpCapabilityCacheKey(config.id)
-          ],
-        })
-      ),
-    [allExecutorConfigs, machines]
+    () => allExecutorConfigs.filter((config) => isSupportedBotAgentConfig(config)),
+    [allExecutorConfigs]
   );
   const machineOptions = useMemo(
     () => buildBotMachineOptions(machines, onlineMachines, supportedBotAgentConfigs),
@@ -1765,7 +1757,7 @@ export function SpecialistBotDialog({
                         <span {...stylex.props(styles.sectionHint)}>
                           {t(
                             'bot.specialist.runtimeHint',
-                            'Specialist Bots run on any agent supporting ACP system prompts and inherit isolated Connectors in their right panel.'
+                            'Specialist Bots run on any ACP agent and inherit isolated Connectors in their right panel.'
                           )}
                         </span>
                       </div>
@@ -1824,7 +1816,7 @@ export function SpecialistBotDialog({
                       <span {...stylex.props(styles.sectionHint)}>
                         {t(
                           'bot.specialist.runtimeHint',
-                          'Specialist Bots run on any agent supporting ACP system prompts and inherit isolated Connectors in their right panel.'
+                          'Specialist Bots run on any ACP agent and inherit isolated Connectors in their right panel.'
                         )}
                       </span>
                     </div>

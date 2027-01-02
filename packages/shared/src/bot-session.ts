@@ -1,4 +1,4 @@
-import { getBuiltinAgentByAgentType, type AcpCapabilityCacheEntry } from './ai';
+import { getBuiltinAgentByAgentType } from './ai';
 import { normalizeBoundedText } from './bot-normalize';
 import type { AgentConfigId, BotId, MachineId } from './ids';
 import { machineSupportsBotSessions } from './machine-protocol-capabilities';
@@ -137,40 +137,18 @@ export const E2E_SCRIPTED_BOT_AGENT_TYPE_PREFIX =
   `custom-${E2E_SCRIPTED_BOT_AGENT_ID_PREFIX}` as const;
 
 /**
- * Shipped builtin ACP adapters known to advertise standard ACP
- * `sessionCapabilities.systemPrompt` (`append` mode). Runtime probes are
- * authoritative whenever present (`capability.systemPrompt === true | false`).
- */
-export const KNOWN_BOT_SYSTEM_PROMPT_BUILTIN_AGENTS: ReadonlySet<string> = new Set([
-  'sorbet',
-  'claude',
-  'codex',
-  'deepseek',
-  'kimi',
-  'pi',
-  'grok',
-  'devin',
-  'minimax',
-  'antigravity',
-]);
-
-/**
  * Whether an agent configuration is permitted as a Bot host.
  *
- * Any ACP agent that supports `sessionCapabilities.systemPrompt` is supported:
- * - When a runtime capability probe is supplied, `capability.systemPrompt` is
- *   authoritative (`true` allows any builtin/custom agent; `false` rejects it).
- * - Before a runtime probe is cached, known `systemPrompt`-capable builtin
- *   adapters and custom ACP adapters (excluding un-opted-in `custom-e2e-*`
- *   test harnesses) are allowed; `AgentClient` enforces
- *   `[ACP_SYSTEM_PROMPT_UNSUPPORTED]` at startup if the upstream agent rejects
- *   `systemPrompt`.
+ * Every ACP agent configuration (`builtin`, `registry`, or `custom`) may host a
+ * Bot. Agents that do not advertise ACP `sessionCapabilities.systemPrompt`
+ * receive the Bot system prompt inline on the first prompt after each session
+ * establishment (`AgentClient`). Un-opted-in `custom-e2e-*` test harnesses stay
+ * gated behind `allowE2eScripted`.
  */
 export const isSupportedBotAgentConfig = (
   config: Partial<Pick<AgentConfigMeta, 'cliType' | 'agentType'>> | null | undefined,
   options?: {
     readonly allowE2eScripted?: boolean;
-    readonly capability?: Pick<AcpCapabilityCacheEntry, 'systemPrompt'> | null;
   }
 ): boolean => {
   if (!config?.cliType || typeof config.agentType !== 'string' || !config.agentType.trim()) {
@@ -182,22 +160,18 @@ export const isSupportedBotAgentConfig = (
   ) {
     return options?.allowE2eScripted === true;
   }
-  if (options?.capability?.systemPrompt === true) return true;
-  if (options?.capability?.systemPrompt === false) return false;
-  if (config.cliType === 'builtin') {
-    return KNOWN_BOT_SYSTEM_PROMPT_BUILTIN_AGENTS.has(config.agentType);
-  }
-  return config.cliType === 'custom';
+  return (
+    config.cliType === 'builtin' || config.cliType === 'registry' || config.cliType === 'custom'
+  );
 };
 
 /**
  * Resolves the authoritative Bot agent configuration on `machineId` in a single pass.
  *
- * When a bound `agentConfigId` exists on that machine but is unsupported (for
- * example its runtime probe reported `systemPrompt: false`), it is explicitly
- * dropped instead of carried forward via `fallbackAgentConfigId`. Fallback
- * selection prefers Lody Agent (`builtin:sorbet`) when present, then any other
- * supported ACP agent on the machine.
+ * When a bound `agentConfigId` exists on that machine and is allowed, it wins.
+ * Otherwise the bound ID is dropped instead of carried forward via
+ * `fallbackAgentConfigId`. Fallback selection prefers Lody Agent
+ * (`builtin:sorbet`) when present, then any other ACP agent on the machine.
  */
 export function selectBotAgentConfig(
   configs: readonly AgentConfigMeta[],
@@ -207,9 +181,6 @@ export function selectBotAgentConfig(
   },
   options?: {
     readonly allowE2eScripted?: boolean;
-    readonly capabilitiesByConfigId?: Readonly<
-      Record<string, Pick<AcpCapabilityCacheEntry, 'systemPrompt'> | undefined>
-    >;
   }
 ): {
   readonly agentConfig: AgentConfigMeta | undefined;
@@ -221,7 +192,6 @@ export function selectBotAgentConfig(
   const check = (cfg: AgentConfigMeta): boolean =>
     isSupportedBotAgentConfig(cfg, {
       allowE2eScripted: options?.allowE2eScripted,
-      capability: options?.capabilitiesByConfigId?.[cfg.id],
     });
   let rejectedBoundId = false;
   if (target.agentConfigId) {
@@ -304,15 +274,10 @@ export const isBotSession = (meta: Pick<SessionMeta, 'bot'> | null | undefined):
   readSessionBotKind(meta) !== 'none';
 
 /**
- * Whether an agent configuration may run a Bot conversation: its runtime
- * probe must have reported standard ACP `sessionCapabilities.systemPrompt`.
+ * Whether a machine's daemon understands Bot sessions. Agent system prompt
+ * delivery uses ACP `systemPrompt` or the inline fallback, so it does not gate
+ * Bot starts.
  */
-const acpCapabilitySupportsBot = (
-  capability: Pick<AcpCapabilityCacheEntry, 'systemPrompt'> | null | undefined
-): boolean => capability?.systemPrompt === true;
-
-/** Both halves of the Bot gate: the daemon understands the marker and the agent accepts a system prompt. */
 export const canStartBotSession = (
-  machine: Parameters<typeof machineSupportsBotSessions>[0],
-  capability: Pick<AcpCapabilityCacheEntry, 'systemPrompt'> | null | undefined
-): boolean => machineSupportsBotSessions(machine) && acpCapabilitySupportsBot(capability);
+  machine: Parameters<typeof machineSupportsBotSessions>[0]
+): boolean => machineSupportsBotSessions(machine);

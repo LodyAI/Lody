@@ -262,7 +262,7 @@ describe('MachineDocument ACP capabilities', () => {
     await expect(write([])).resolves.toMatchObject({ authMethods: [] });
   });
 
-  it('records system prompt support that gates coordinator conversations', async () => {
+  it('records system prompt support without gating Bot conversations', async () => {
     const flock = new FakeMachineFlock();
     const repo = {
       openFlockDoc: vi.fn(async () => ({ flock, syncOnce: vi.fn(async () => undefined) })),
@@ -298,11 +298,12 @@ describe('MachineDocument ACP capabilities', () => {
 
     await write(true);
     expect(stored()?.systemPrompt).toBe(true);
-    expect(canStartBotSession(currentDaemon, stored())).toBe(true);
-    expect(canStartBotSession({ protocolCapabilities: {} }, stored())).toBe(false);
+    expect(canStartBotSession(currentDaemon)).toBe(true);
+    expect(canStartBotSession({ protocolCapabilities: {} })).toBe(false);
 
     await write(false);
-    expect(canStartBotSession(currentDaemon, stored())).toBe(false);
+    expect(stored()?.systemPrompt).toBe(false);
+    expect(canStartBotSession(currentDaemon)).toBe(true);
   });
 
   it('never lets an empty catalog from the same launch replace a usable one', async () => {

@@ -306,7 +306,7 @@ When the user asks how things are going
 
 以下都是 owner 定的，其中前两条取代了前面「Harness 先用 Lody Agent」和「原型只用 Agent Role 顶替」的说法。
 
-- **协调者先复用已有的 provider**，但只能选支持通过 ACP 接收 System Prompt 的 agent。不支持的 agent 不能当协调者，也不退回到把提示词拼进用户消息。
+- **协调者先复用已有的 provider**，任意 ACP agent 都可以被选中。不支持通过 ACP 接收 System Prompt 的 agent 会在每次会话建立后的第一条提示词开头内联收到它（[fallback 决定](../../implemented/feature/2027-01-02-bot-inline-system-prompt-fallback.zh.md)），这取代了之前不把提示词拼进用户消息的决定。
 - **第一版要写产品代码并开 PR**，由 Agent Role「天才程序员」实现，起草者不亲自实现。
 - 第一版范围（起草者按上面两条划的，owner 未逐条确认）：
   - 对话上的协调者标记；
@@ -320,7 +320,7 @@ When the user asks how things are going
 
 - **标记。** `SessionMeta.coordinator: { version: 1 }`，和第一条消息的元数据一起写一次，所以在普通、E2EE 和 Roost 工作区里都和 `project` 走同一条元数据路径。协调者的 fork（Side Chat 和新 worktree fork）会复制标记，因为它们延续同一段对话。机器不认识的标记版本会让启动失败，而不是不带提示词照常运行。
 - **下发。** 机器把提示词作为 ACP `systemPrompt`（`append` 模式）放进 `session/new`、`session/load`、`session/resume`、`session/fork`，包括编辑重发时的替换会话。append 保留 provider 自己的指令、工具和权限。其他对话不发 `systemPrompt`，请求不变。
-- **支持判断。** agent 在 `initialize` 里声明 `agentCapabilities.sessionCapabilities.systemPrompt`（各适配器实现的 ACP 不稳定字段）就算支持。不声明时启动以 `ACP_SYSTEM_PROMPT_UNSUPPORTED` 失败，不退回到拼进用户消息。探测和对话启动都会把结果记在 agent 配置能力条目的 `systemPrompt` 上。
+- **支持判断。** agent 在 `initialize` 里声明 `agentCapabilities.sessionCapabilities.systemPrompt`（各适配器实现的 ACP 不稳定字段）时就走 ACP 字段；不声明时运行时使用[内联 fallback](../../implemented/feature/2027-01-02-bot-inline-system-prompt-fallback.zh.md)，不再让启动失败。探测和对话启动都会把结果记在 agent 配置能力条目的 `systemPrompt` 上。
 - **哪些 provider。** 按当前固定的适配器提交（2026-11-12）看源码：Claude（append 和 override）、Codex（只有 append）、DeepSeek Harness、Pi，以及绑定了会话运行时的 Kimi 都声明了。Grok 和 Devin 转发上游 CLI 的能力，Lody Agent（Sorbet）不在本仓库发布；这几个只能看运行时探测结果。没有对任何 provider 做端到端运行。
 - **门槛。** 新增机器协议能力 `coordinatorSessions`，表示这台机器会下发提示词。界面只在机器声明了它、且该 agent 配置的能力条目里 `systemPrompt: true` 时，才让它当协调者。这个字段出现之前写的条目算不支持，直到该配置启动过一次对话或在设置里刷新。旧机器和旧客户端不会碰到它们不认识的标记。
 - **入口。** 打开开发者模式后，本地项目行的菜单里有「开始协调者对话」。它打开带 `coordinator=true` 的新对话页，只列出符合条件的 agent，发第一条消息时写入标记。GitHub 仓库和多仓库项目暂时没有入口。

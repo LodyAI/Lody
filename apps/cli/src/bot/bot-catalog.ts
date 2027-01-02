@@ -919,18 +919,16 @@ export async function readBotWorkItemsForSession(
 /**
  * Checks whether a Bot session's runtime agent is permitted to execute.
  *
- * Any ACP agent supporting `sessionCapabilities.systemPrompt` is permitted
- * (`AgentClient` enforces `[ACP_SYSTEM_PROMPT_UNSUPPORTED]` at startup if the
- * upstream adapter declines `systemPrompt`). Unpackaged desktop E2E runs
- * (`LODY_E2E=1`) additionally allow deterministic local `custom-e2e-*` agents.
+ * Any ACP agent is permitted; `AgentClient` uses ACP `systemPrompt` when
+ * advertised and otherwise delivers the Bot prompt inline. Unpackaged desktop
+ * E2E runs (`LODY_E2E=1`) additionally allow deterministic local
+ * `custom-e2e-*` agents.
  */
 export const isBotRuntimeAgentAllowed = (
-  agent: Partial<Pick<SessionMeta, 'cliType' | 'agentType'>> | null | undefined,
-  capability?: { readonly systemPrompt?: boolean } | null
+  agent: Partial<Pick<SessionMeta, 'cliType' | 'agentType'>> | null | undefined
 ): boolean =>
   isSupportedBotAgentConfig(agent, {
     allowE2eScripted: process.env.LODY_E2E === '1',
-    capability,
   });
 
 /**
@@ -941,8 +939,7 @@ export const isBotRuntimeAgentAllowed = (
  * 1. Visibility, archive, and ownership verification (`[BOT_ACCESS_REVOKED]`)
  *    before inspecting runtime details so unauthorized callers cannot probe
  *    Bot runtime metadata.
- * 2. ACP `systemPrompt`-capable runtime check (`[BOT_AGENT_UNSUPPORTED]`)
- *    against `agent ?? meta`.
+ * 2. ACP agent eligibility (`[BOT_AGENT_UNSUPPORTED]`) against `agent ?? meta`.
  *
  * Returns the verified `WorkspaceBot` row (`null` for ordinary or legacy
  * `botId`-less Bot sessions).
@@ -984,7 +981,7 @@ export async function assertBotSessionExecutionAccess(
       if (groupChat && canAccessBotChat(groupChat, verifiedBot, requesterUserId)) {
         if (!isBotRuntimeAgentAllowed(agent ?? meta)) {
           throw new Error(
-            '[BOT_AGENT_UNSUPPORTED] This agent does not support Bot conversations (ACP systemPrompt is required). Choose an agent that supports system prompts.'
+            '[BOT_AGENT_UNSUPPORTED] This agent cannot run Bot conversations. Choose an ACP agent.'
           );
         }
         return verifiedBot;
@@ -1005,7 +1002,7 @@ export async function assertBotSessionExecutionAccess(
   }
   if (!isBotRuntimeAgentAllowed(agent ?? meta)) {
     throw new Error(
-      '[BOT_AGENT_UNSUPPORTED] This agent does not support Bot conversations (ACP systemPrompt is required). Choose an agent that supports system prompts.'
+      '[BOT_AGENT_UNSUPPORTED] This agent cannot run Bot conversations. Choose an ACP agent.'
     );
   }
   return verifiedBot;
