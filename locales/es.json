@@ -7933,6 +7933,7 @@
   "e2ee.recovery.passwordChangeTitle": "Cambiar contraseña de recuperación",
   "e2ee.recovery.passwordCurrentLabel": "Contraseña de recuperación actual",
   "e2ee.recovery.passwordLabel": "Contraseña de recuperación",
+  "e2ee.recovery.passwordNewLabel": "Nueva contraseña de recuperación",
   "e2ee.recovery.passwordPlaceholder": "Al menos 12 caracteres",
   "e2ee.recovery.passwordConfirmLabel": "Confirmar contraseña de recuperación",
   "e2ee.recovery.passwordLengthHint": "Mínimo 12 caracteres. Guárdala en un gestor de contraseñas.",

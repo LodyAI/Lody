@@ -7920,6 +7920,7 @@
   "e2ee.recovery.passwordChangeTitle": "Изменить пароль восстановления",
   "e2ee.recovery.passwordCurrentLabel": "Текущий пароль восстановления",
   "e2ee.recovery.passwordLabel": "Пароль восстановления",
+  "e2ee.recovery.passwordNewLabel": "Новый пароль восстановления",
   "e2ee.recovery.passwordPlaceholder": "Не менее 12 символов",
   "e2ee.recovery.passwordConfirmLabel": "Подтвердите пароль восстановления",
   "e2ee.recovery.passwordLengthHint": "От 12 символов. Храните в менеджере паролей.",

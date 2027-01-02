@@ -7933,6 +7933,7 @@
   "e2ee.recovery.passwordChangeTitle": "Modifier le mot de passe de récupération",
   "e2ee.recovery.passwordCurrentLabel": "Mot de passe de récupération actuel",
   "e2ee.recovery.passwordLabel": "Mot de passe de récupération",
+  "e2ee.recovery.passwordNewLabel": "Nouveau mot de passe de récupération",
   "e2ee.recovery.passwordPlaceholder": "Au moins 12 caractères",
   "e2ee.recovery.passwordConfirmLabel": "Confirmer le mot de passe de récupération",
   "e2ee.recovery.passwordLengthHint": "12 caractères minimum. Conservez-le dans un gestionnaire.",

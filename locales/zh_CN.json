@@ -8223,6 +8223,7 @@
   "e2ee.recovery.passwordChangeTitle": "修改恢复密码",
   "e2ee.recovery.passwordCurrentLabel": "当前恢复密码",
   "e2ee.recovery.passwordLabel": "恢复密码",
+  "e2ee.recovery.passwordNewLabel": "新的恢复密码",
   "e2ee.recovery.passwordPlaceholder": "至少 12 个字符",
   "e2ee.recovery.passwordConfirmLabel": "确认恢复密码",
   "e2ee.recovery.passwordLengthHint": "至少 12 位字符，建议保存在密码管理器中。",

@@ -7,18 +7,23 @@ export function RecoveryNewPasswordFields({
   setPassword,
   setConfirmPassword,
   busy,
+  replacesCurrent = false,
 }: {
   password: string;
   confirmPassword: string;
   setPassword: (value: string) => void;
   setConfirmPassword: (value: string) => void;
   busy: boolean;
+  /** The account already has a recovery password, which this one replaces. */
+  replacesCurrent?: boolean;
 }) {
   const { t } = useTranslation();
   return (
     <>
       <E2eePasswordField
-        label={t('e2ee.recovery.passwordLabel')}
+        label={t(
+          replacesCurrent ? 'e2ee.recovery.passwordNewLabel' : 'e2ee.recovery.passwordLabel'
+        )}
         hint={t('e2ee.recoverySetup.password.requirement')}
         autoComplete="new-password"
         data-testid="e2ee-recovery-new-password"

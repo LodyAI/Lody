@@ -7932,6 +7932,7 @@
   "e2ee.recovery.passwordChangeTitle": "복구 비밀번호 변경",
   "e2ee.recovery.passwordCurrentLabel": "현재 복구 비밀번호",
   "e2ee.recovery.passwordLabel": "복구 비밀번호",
+  "e2ee.recovery.passwordNewLabel": "새 복구 비밀번호",
   "e2ee.recovery.passwordPlaceholder": "12자 이상 입력",
   "e2ee.recovery.passwordConfirmLabel": "복구 비밀번호 확인",
   "e2ee.recovery.passwordLengthHint": "12자 이상. 비밀번호 관리자에 저장하는 것을 권장합니다.",
