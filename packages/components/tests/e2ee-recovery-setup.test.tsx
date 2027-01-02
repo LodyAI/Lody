@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act } from 'react';
+import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { createStore, Provider } from 'jotai';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -11,7 +11,7 @@ import {
   type RecoveryPort,
   type RecoveryUnlockMethod,
 } from '../src/components/settings/e2ee/recovery-port';
-import { ForceDesktopLayoutProvider } from '../src/hooks/use-mobile';
+import { ForceDesktopLayoutProvider, ForceMobileLayoutProvider } from '../src/hooks/use-mobile';
 import { syntheticRecoveryPort } from '../src/stories/synthetic-recovery-port';
 import { createTestI18n, withTestI18n } from './test-i18n';
 
@@ -120,13 +120,17 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-const show = (recovery: { port: RecoveryPort } | null = { port }) =>
+const Computer = ForceDesktopLayoutProvider;
+const Phone = ({ children }: { children: ReactNode }) => (
+  <ForceMobileLayoutProvider force>{children}</ForceMobileLayoutProvider>
+);
+const show = (recovery: { port: RecoveryPort } | null = { port }, Device = Computer) =>
   act(async () =>
     root.render(
       withTestI18n(
         <Provider store={createStore()}>
           <E2eeRecoveryHostContext.Provider value={recovery}>
-            <ForceDesktopLayoutProvider>
+            <Device>
               <E2eeRecoverySetup
                 workspaceId={WORKSPACE}
                 workspaceName="Acme"
@@ -134,7 +138,7 @@ const show = (recovery: { port: RecoveryPort } | null = { port }) =>
                 onDone={() => left.push('done')}
                 onSkip={() => left.push('skipped')}
               />
-            </ForceDesktopLayoutProvider>
+            </Device>
           </E2eeRecoveryHostContext.Provider>
         </Provider>,
         i18n
@@ -255,6 +259,54 @@ it('adds the workspace to the recovery the account already has', async () => {
   expect(left).toEqual(['done']);
 });
 
+it('says that the password was wrong when only the retry got an answer', async () => {
+  host.vault = 'password';
+  let online = false;
+  const setupWorkspace: RecoveryPort['setupWorkspace'] = async (...args) => {
+    if (!online) throw new Error('fetch failed');
+    return port.setupWorkspace(...args);
+  };
+  await show({ port: { ...port, setupWorkspace } });
+  await type('password', 'not the right one');
+  await press('continue');
+  expect(control('password')).toBeNull();
+  online = true;
+  await press('continue');
+  expect(container.querySelector('[role="alert"]')!.textContent).toBe('e2ee.away.typed.wrong');
+  await type('password', SECRET);
+  expect(container.querySelector('[role="alert"]')).toBeNull();
+  await press('continue');
+  expect(left).toEqual(['done']);
+});
+
+it('moves the focus to the password step on a phone, without opening its keyboard', async () => {
+  await show({ port: { ...port, create: null } }, Phone);
+  await choose('e2ee.recoverySetup.instead.password');
+  expect(container.querySelector('h1')!.contains(document.activeElement)).toBe(true);
+});
+
+it('leaves no typed password in the page when the step fades out', async () => {
+  const animate = vi.fn(() => ({}));
+  vi.stubGlobal('matchMedia', () => ({
+    matches: false,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }));
+  Object.assign(Element.prototype, { animate });
+  try {
+    host.passkey = false;
+    await show();
+    await type('password', SECRET);
+    await choose('e2ee.recoverySetup.instead.saveFile');
+    const fading = [...container.querySelectorAll('input')];
+    expect(fading.length).toBeGreaterThan(0);
+    expect(fading.map((field) => field.value).join('')).toBe('');
+    expect(container.innerHTML).not.toContain(SECRET);
+  } finally {
+    Reflect.deleteProperty(Element.prototype, 'animate');
+  }
+});
+
 it('waits until the host knows the new workspace, and can be put off meanwhile', async () => {
   host.listed = false;
   await show();
@@ -293,6 +345,15 @@ it('finishes in the background after Not now, without moving the person', async 
 });
 
 it('leaves at once where it has nothing to offer', async () => {
+  await show(null);
+  expect(left).toEqual(['skipped']);
+
+  // Recovery can also be turned off while the step is open.
+  await act(async () => root.unmount());
+  root = createRoot(container);
+  left = [];
+  await show();
+  expect(left).toEqual([]);
   await show(null);
   expect(left).toEqual(['skipped']);
 

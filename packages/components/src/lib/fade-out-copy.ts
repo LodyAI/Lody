@@ -3,16 +3,20 @@
  * caller's styles place it, and is gone after a moment. Nobody can press, focus or hear it.
  */
 export function fadeOutCopy(node: Element, copy: HTMLElement, host: HTMLElement) {
-  // A `display: contents` box has no opacity of its own. One still arriving leaves from there.
-  const painted = getComputedStyle(node).display === 'contents' ? node.firstElementChild : node;
-  const opacity = painted ? getComputedStyle(painted).opacity : 1;
+  // One still arriving leaves from there.
+  const { opacity } = getComputedStyle(node);
   copy.inert = true;
   copy.ariaHidden = 'true';
   // Automation and labels must keep finding the real one.
   for (const part of [copy, ...copy.querySelectorAll<HTMLElement | SVGElement>('*')]) {
-    for (const name of ['id', 'data-testid', 'data-step', 'autofocus']) part.removeAttribute(name);
+    for (const name of ['id', 'data-testid', 'autofocus']) part.removeAttribute(name);
     // A copied entrance would play again, from invisible.
     part.style.animation = 'none';
+    // A clone keeps what was typed, which can be a password.
+    if (part instanceof HTMLInputElement) {
+      part.value = '';
+      part.removeAttribute('value');
+    }
   }
   copy.style.pointerEvents = 'none';
   host.append(copy);

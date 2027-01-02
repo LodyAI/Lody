@@ -41,12 +41,15 @@ export function E2eeRecoveryStep({
   action,
   others = [],
   typing,
+  focusesField,
 }: E2eeRecoveryFrame & {
   title: string;
   text?: string;
   note?: ReactNode;
   children?: ReactNode;
   typing?: boolean;
+  /** A field takes the focus instead of the title. */
+  focusesField?: boolean;
   /** `form` submits that form instead. */
   action?: { label: string; icon?: ReactNode } & ({ onPress: () => void } | { form: string });
   others?: readonly E2eeOtherWay[];
@@ -68,7 +71,7 @@ export function E2eeRecoveryStep({
       testId="e2ee-recovery-setup"
       step={title}
       title={
-        typing ? (
+        focusesField ? (
           title
         ) : (
           <span key={title} ref={focusHeading} tabIndex={-1}>

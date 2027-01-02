@@ -108,7 +108,8 @@ export function useRecoverySetup({
       else setUnfinished({ why: 'failed', code });
     }
   };
-  usePoll(!known && !unfinished, POLL_MS, read, undefined, true);
+  // Without a port nothing here works any more, whatever was known: reading then leaves.
+  usePoll(!port || (!known && !unfinished), POLL_MS, read, undefined, true);
 
   const hasVault = known?.plan.hasVault === true;
   const methods: readonly RecoveryUnlockMethod[] = !known

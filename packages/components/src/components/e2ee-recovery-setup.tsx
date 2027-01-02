@@ -46,7 +46,7 @@ export function E2eeRecoverySetup({
 }) {
   const { t } = useTranslation();
   const device = thisDevice(useIsHandheldScanner());
-  const deviceKind = device === 'mac' || device === 'computer' ? 'computer' : 'phone';
+  const deviceKind = device === 'mac' || device === 'computer' ? 'computer' : 'device';
   const setup = useRecoverySetup({ workspaceId, accountId, onDone, onSkip });
   const { plan, created, methods, method, unfinished, busy, pick, run } = setup;
   const slow = useDelayedFlag(!plan, 500);
@@ -133,7 +133,10 @@ export function E2eeRecoverySetup({
             : t(
                 reason === 'waiting'
                   ? 'e2ee.recovery.replacePending'
-                  : recoveryErrorKey(code, method)
+                  : // Settings names the recovery file here, which this account may not have.
+                    code.includes('e2ee_recovery_prf-unavailable')
+                    ? 'e2ee.recoverySetup.passkey.unsupported'
+                    : recoveryErrorKey(code, method)
               )
         }
         note={reason !== 'stopped' && t('e2ee.recoverySetup.unfinished.fine', { workspace })}

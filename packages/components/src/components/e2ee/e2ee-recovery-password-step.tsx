@@ -36,7 +36,10 @@ export function E2eeRecoveryPasswordStep({
   const autoFocus = !useIsHandheldScanner();
   const [password, setPassword] = useState('');
   const [again, setAgain] = useState('');
-  const [submitted, setSubmitted] = useState<string>();
+  const [submitted, setSubmitted] = useState(
+    // Refused after a retry from another screen, so nothing was typed here yet.
+    wrong ? '' : undefined
+  );
   const short = !validRecoveryPasswordInput(password);
   const different = isNew && password !== again;
   // The answer is about the password that was sent, so the next key takes it away. One this
@@ -54,6 +57,7 @@ export function E2eeRecoveryPasswordStep({
       action={{ label: submitLabel, form }}
       others={others}
       typing
+      focusesField={autoFocus}
     >
       <form
         id={form}

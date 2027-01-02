@@ -1265,6 +1265,37 @@ describe('recovery right after creating an encrypted workspace', () => {
     expect(fixture.create).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ['the request sent again answers, then the first', ['second', 'first']],
+    ['the request sent again answers and the first is lost', ['second', 'lost first']],
+    ['the first is lost and the request sent again answers', ['lost first', 'second']],
+  ])('opens once when a session check sent it again: %s', async (_, order) => {
+    const [first, second] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    reply = first.promise;
+    await createPrivate();
+    fixture.organizations = [listed];
+    stable.availability.canCreateFree = false;
+    await rerender();
+    reply = second.promise;
+    fixture.liveSession = { isPending: false, isRetrying: false, error: new Error('offline') };
+    await rerender();
+    expect(fixture.create).toHaveBeenCalledTimes(2);
+    for (const answer of order) {
+      expect(container!.textContent).not.toBe('');
+      await act(async () =>
+        answer === 'second'
+          ? second.resolve()
+          : answer === 'first'
+            ? first.resolve()
+            : first.reject(new Error('lost'))
+      );
+      if (answer === 'second') expect(setup()).not.toBeNull();
+      expect(navigate).not.toHaveBeenCalled();
+    }
+    await act(async () => setup('-skip')!.click());
+    expect(navigate).toHaveBeenCalledExactlyOnceWith(opened);
+  });
+
   describe('for a saved request that resumes on page load', () => {
     const load = async () => {
       savePendingE2eeWorkspace(localStorage, { ...pending, name: listed.name, slug: listed.slug });
@@ -1288,19 +1319,58 @@ describe('recovery right after creating an encrypted workspace', () => {
       expect(navigate).not.toHaveBeenCalled();
     });
 
-    it.each([true, false])(
-      'waits for a reply that is slower than the list, and opens the workspace without one (%s)',
-      async (answers) => {
-        const answered = Promise.withResolvers<void>();
-        reply = answered.promise;
-        fixture.organizationsLoading = true;
-        await load();
-        await listFirst();
-        await act(async () => (answers ? answered.resolve() : answered.reject(new Error('lost'))));
-        expect(setup() !== null).toBe(answers);
-        expect(navigate.mock.calls).toEqual(answers ? [] : [[opened]]);
-      }
-    );
+    it('waits for a reply that is slower than the list', async () => {
+      const answered = Promise.withResolvers<void>();
+      reply = answered.promise;
+      fixture.organizationsLoading = true;
+      await load();
+      await listFirst();
+      await act(async () => answered.resolve());
+      expect(setup()).not.toBeNull();
+      expect(navigate).not.toHaveBeenCalled();
+    });
+
+    it('does not replace another request that the person continued meanwhile', async () => {
+      const [first, second] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+      savePendingE2eeWorkspace(localStorage, {
+        ...pending,
+        requestId: 'another-request-0123456789',
+        name: 'Another',
+        slug: 'another',
+      });
+      reply = first.promise;
+      await load();
+      const resumed = vi.mocked(fixture.create).mock.calls[0]![0].requestId;
+      const continued = listPendingE2eeWorkspaces(localStorage, 'account').find(
+        (request) => request.requestId !== resumed
+      )!;
+      reply = second.promise;
+      await act(async () =>
+        container!
+          .querySelector<HTMLElement>(
+            `[data-testid="e2ee-creation-resume-${continued.requestId}"]`
+          )!
+          .click()
+      );
+      await act(async () => first.resolve());
+      expect(setup()).toBeNull();
+      await act(async () => second.resolve());
+      await act(async () => setup('-skip')!.click());
+      expect(navigate).toHaveBeenCalledExactlyOnceWith({
+        ...opened,
+        params: { workspaceName: continued.slug },
+      });
+    });
+
+    it('does not keep the person from another workspace that is listed', async () => {
+      reply = new Promise(() => {});
+      fixture.organizationsLoading = true;
+      await load();
+      fixture.organizationsLoading = false;
+      fixture.organizations = [{ id: 'ws-other', name: 'Other', slug: 'other' }];
+      await rerender();
+      expect(navigate).toHaveBeenCalledWith({ ...opened, params: { workspaceName: 'other' } });
+    });
 
     it('still waits when a session check sent the request again', async () => {
       const [first, second] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
@@ -1315,6 +1385,16 @@ describe('recovery right after creating an encrypted workspace', () => {
       await act(async () => second.resolve());
       expect(setup()).not.toBeNull();
       expect(navigate).not.toHaveBeenCalled();
+    });
+
+    it('shows the plan to pay for once the person creates another workspace meanwhile', async () => {
+      reply = new Promise(() => {});
+      await load();
+      stable.availability.canCreateFree = false;
+      await rerender();
+      expect(button('organization.continueToCheckout')).toBeUndefined();
+      await typeInto('workspace-name', 'Open');
+      expect(button('organization.continueToCheckout')).toBeDefined();
     });
 
     it('can be archived meanwhile', async () => {

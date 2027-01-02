@@ -46,7 +46,7 @@ const styles = stylex.create({
 export function E2eeGuideSteps({
   steps,
 }: {
-  steps: readonly (string | { title: string; detail: ReactNode })[];
+  steps: readonly { title: string; detail: ReactNode }[];
 }) {
   return (
     <ol role="list" {...stylex.props(styles.list)}>
@@ -55,14 +55,10 @@ export function E2eeGuideSteps({
           <span aria-hidden="true" {...stylex.props(styles.marker)}>
             {index + 1}
           </span>
-          {typeof step === 'string' ? (
-            <span>{step}</span>
-          ) : (
-            <span>
-              <span {...stylex.props(styles.title)}>{step.title}</span>
-              <span {...stylex.props(styles.detail)}>{step.detail}</span>
-            </span>
-          )}
+          <span>
+            <span {...stylex.props(styles.title)}>{step.title}</span>
+            <span {...stylex.props(styles.detail)}>{step.detail}</span>
+          </span>
         </li>
       ))}
     </ol>
