@@ -1,6 +1,6 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { describe, expect, it } from 'vitest';
 import { createRustPluginWorker } from './rust-worker';
@@ -296,7 +296,79 @@ describe('createRustPluginWorker', () => {
       expect(erased.ok).toBe(true);
       expect(existsSync(encRoot)).toBe(false);
 
-      const stopRes = await w.call({ id: 5, kind: 'shutdown' });
+      // Positive containment & symlink checks before runtime creation or rm -rf erasure.
+      const outsideDir = mkdtempSync(join(tmpdir(), 'lody-plugin-worker-outside-'));
+      try {
+        const outsideMarker = join(outsideDir, 'keep.txt');
+        writeFileSync(outsideMarker, 'keep');
+        const outsidePlugins = join(outsideDir, 'plugins');
+        mkdirSync(outsidePlugins, { recursive: true });
+        writeFileSync(join(outsidePlugins, 'keep.txt'), 'keep');
+
+        const plaintextKeep = join(dataDir, 'plugins', 'keep.txt');
+        mkdirSync(join(dataDir, 'plugins'), { recursive: true });
+        writeFileSync(plaintextKeep, 'keep');
+
+        const symlinkParent = join(dataDir, 'e2ee', 'symlink-identity');
+        mkdirSync(join(dataDir, 'e2ee'), { recursive: true });
+        symlinkSync(outsideDir, symlinkParent, 'dir');
+
+        const realIdentity = join(dataDir, 'e2ee', 'real-identity');
+        mkdirSync(realIdentity, { recursive: true });
+        const symlinkLeaf = join(realIdentity, 'plugins');
+        symlinkSync(join(dataDir, 'plugins'), symlinkLeaf, 'dir');
+
+        const rejectedRoots = [
+          dataDir,
+          outsideDir,
+          outsidePlugins,
+          join(dataDir, 'e2ee'),
+          join(dataDir, 'e2ee', 'plugins'),
+          `${join(dataDir, 'e2ee', 'id-a')}${sep}..${sep}id-b${sep}plugins`,
+          `${join(dataDir, 'e2ee', 'id-a', 'plugins')}${sep}..${sep}..${sep}..${sep}plugins`,
+          join(symlinkParent, 'plugins'),
+          symlinkLeaf,
+        ];
+
+        let reqId = 10;
+        for (const badCandidate of rejectedRoots) {
+          const rpcAttempt = await w.call({
+            id: reqId++,
+            kind: 'machine-rpc',
+            workspaceId: 'ws-enc',
+            machineId: 'm-1',
+            userId: 'u-1',
+            machineOwner: true,
+            encrypted: true,
+            encryptedRoot: badCandidate,
+            request: {
+              method: 'plugin/catalog',
+              workspaceId: 'ws-enc',
+              machineId: 'm-1',
+              params: {},
+            },
+          });
+          expect(rpcAttempt.ok).toBe(false);
+          expect(rpcAttempt.code).toBe('forbidden');
+
+          const eraseAttempt = await w.call({
+            id: reqId++,
+            kind: 'erase-identity-plugins',
+            workspaceId: 'ws-enc',
+            root: badCandidate,
+          });
+          expect(eraseAttempt.ok).toBe(false);
+          expect(eraseAttempt.code).toBe('forbidden');
+        }
+
+        expect(existsSync(outsideMarker)).toBe(true);
+        expect(existsSync(join(outsidePlugins, 'keep.txt'))).toBe(true);
+        expect(existsSync(plaintextKeep)).toBe(true);
+      } finally {
+        rmSync(outsideDir, { recursive: true, force: true });
+      }
+
+      const stopRes = await w.call({ id: 99, kind: 'shutdown' });
       expect(stopRes.ok).toBe(true);
     } finally {
       rmSync(dataDir, { recursive: true, force: true });
@@ -373,9 +445,66 @@ describe('createRustPluginWorker', () => {
         turn: { turnId: 'asst-1', sourceTurnId: 'turn-1', userId: 'u-1' },
       });
       expect(bound.ok).toBe(true);
-      const servers = (bound.result as { servers: Array<{ name: string; url?: string }> }).servers;
+      const servers = (
+        bound.result as {
+          servers: Array<{
+            name: string;
+            url?: string;
+            headers?: Array<{ name: string; value: string }>;
+          }>;
+        }
+      ).servers;
       expect(servers).toHaveLength(1);
       expect(servers[0]?.name).toBe('lody-plugin-tools');
+
+      const invokeOversizedEcho = async (server: (typeof servers)[number]) => {
+        const authHeader = server.headers?.find((h) => h.name === 'Authorization')?.value ?? '';
+        const res = await fetch(server.url!, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream',
+            Authorization: authHeader,
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: {
+              name: 'plugin__mcp-tool-test__echo',
+              arguments: { text: 'x'.repeat(20_000) },
+            },
+          }),
+        });
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as {
+          result?: { content?: Array<{ type: string; text: string }> };
+        };
+        const parsed = JSON.parse(body.result?.content?.[0]?.text ?? '{}') as {
+          type?: string;
+          bytes?: number;
+        };
+        expect(parsed.type).toBe('plugin-tool-artifact');
+        expect(parsed.bytes).toBeGreaterThan(16_384);
+      };
+
+      const { DatabaseSync } = await import('node:sqlite');
+      const countRows = (sessionId: string) => {
+        const sqlitePath = join(pluginDir, 'plugin-turn-results.sqlite');
+        expect(existsSync(sqlitePath)).toBe(true);
+        const db = new DatabaseSync(sqlitePath);
+        try {
+          const row = db
+            .prepare('SELECT COUNT(*) AS count FROM results WHERE session = ?')
+            .get(sessionId) as { count: number };
+          return Number(row.count);
+        } finally {
+          db.close();
+        }
+      };
+
+      await invokeOversizedEcho(servers[0]!);
+      expect(countRows('sess-1')).toBe(1);
 
       const rel = await w.call({
         id: 2,
@@ -386,8 +515,62 @@ describe('createRustPluginWorker', () => {
         turnOnly: true,
       });
       expect(rel.ok).toBe(true);
+      expect(countRows('sess-1')).toBe(0);
 
-      const stopRes = await w.call({ id: 3, kind: 'shutdown' });
+      // Full session release and workspace stop also purge spilled tool results.
+      const bound2 = await w.call({
+        id: 3,
+        kind: 'bind-session-mcp',
+        workspaceId: 'ws-mcp',
+        machineId: 'm-1',
+        sessionId: 'sess-1',
+        userId: 'u-1',
+        machineOwner: true,
+        requesterUserId: 'u-1',
+        mcpServerIds: [],
+        turn: { turnId: 'asst-2', sourceTurnId: 'turn-2', userId: 'u-1' },
+      });
+      expect(bound2.ok).toBe(true);
+      const servers2 = (bound2.result as { servers: typeof servers }).servers;
+      await invokeOversizedEcho(servers2[0]!);
+      expect(countRows('sess-1')).toBe(1);
+
+      const fullRel = await w.call({
+        id: 4,
+        kind: 'release-session-mcp',
+        workspaceId: 'ws-mcp',
+        machineId: 'm-1',
+        sessionId: 'sess-1',
+      });
+      expect(fullRel.ok).toBe(true);
+      expect(countRows('sess-1')).toBe(0);
+
+      const bound3 = await w.call({
+        id: 5,
+        kind: 'bind-session-mcp',
+        workspaceId: 'ws-mcp',
+        machineId: 'm-1',
+        sessionId: 'sess-2',
+        userId: 'u-1',
+        machineOwner: true,
+        requesterUserId: 'u-1',
+        mcpServerIds: [],
+        turn: { turnId: 'asst-3', sourceTurnId: 'turn-3', userId: 'u-1' },
+      });
+      expect(bound3.ok).toBe(true);
+      const servers3 = (bound3.result as { servers: typeof servers }).servers;
+      await invokeOversizedEcho(servers3[0]!);
+      expect(countRows('sess-2')).toBe(1);
+
+      const stopWs = await w.call({
+        id: 6,
+        kind: 'stop-workspace',
+        workspaceId: 'ws-mcp',
+      });
+      expect(stopWs.ok).toBe(true);
+      expect(countRows('sess-2')).toBe(0);
+
+      const stopRes = await w.call({ id: 7, kind: 'shutdown' });
       expect(stopRes.ok).toBe(true);
     } finally {
       internalExtensions.delete('mcp-tool-test');

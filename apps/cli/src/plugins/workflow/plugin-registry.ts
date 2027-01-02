@@ -669,6 +669,10 @@ export function registryLayer(
                   ? [parsed.data]
                   : [];
               })[0];
+            const clientDigest =
+              'clientDigest' in definition && typeof definition.clientDigest === 'string'
+                ? definition.clientDigest
+                : undefined;
             items.set(definition.manifest.id, {
               enabled: saved?.enabled ?? false,
               preferences: saved?.preferences,
@@ -681,6 +685,7 @@ export function registryLayer(
                 machineDigest: createHash('sha256')
                   .update(JSON.stringify(definition.manifest))
                   .digest('hex'),
+                ...(clientDigest !== undefined ? { clientDigest } : {}),
                 provenance: { kind: 'builtin' },
               },
             });
@@ -986,7 +991,7 @@ export function registryLayer(
             return yield* io(actor.createSession);
           }
           const { descriptorId, scope, target, input, clientDigest } = r.params;
-          if (clientDigest && clientDigest !== item.current.clientDigest)
+          if (clientDigest !== item.current.clientDigest)
             return yield* Effect.fail(new Error('Stale plugin generation'));
           if (
             target.workspaceId !== workspaceId ||

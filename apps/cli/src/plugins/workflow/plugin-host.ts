@@ -348,9 +348,11 @@ export const makePluginHostLayer = (
               throw new AggregateError(failures, 'Internal extension shutdown incomplete');
           } finally {
             hostDisposed = true;
+            liveAdmissions.clear();
           }
         }).pipe(Effect.orDie)
       );
+      const liveAdmissions = new Map<number, () => Promise<boolean>>();
       const locks = new Map<string, Promise<unknown>>();
       const serialize = <A>(id: string, f: () => Promise<A>) =>
         io(async () => {
@@ -420,7 +422,7 @@ export const makePluginHostLayer = (
           const row = store?.next(id, g.runtime.resumeEvents);
           if (!row || g.life.signal.aborted) return;
           try {
-            await deliver(id, row.frame);
+            await deliver(id, row.frame, liveAdmissions.get(row.seq));
           } catch (error) {
             if (
               !(error instanceof Error) ||
@@ -643,7 +645,14 @@ export const makePluginHostLayer = (
         broadcast: (frame, admit) =>
           io(async () => {
             if (admit && !(await admit())) return;
-            store?.record(frame);
+            const seq = store?.record(frame);
+            if (seq !== undefined && admit) {
+              liveAdmissions.set(seq, admit);
+              if (liveAdmissions.size > 4096) {
+                const oldest = liveAdmissions.keys().next().value;
+                if (oldest !== undefined) liveAdmissions.delete(oldest);
+              }
+            }
             const results = await Promise.allSettled(
               [...active.entries()].map(async ([id, g]) => {
                 if (store && g.runtime.resumeEvents.includes(frame.eventType)) await drain(id);

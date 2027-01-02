@@ -36,37 +36,56 @@ export function identityPluginVault(
   const directory = join(root, SETTINGS_DIR);
   const namespace = wrappingKey(root);
   const file = (key: string) => join(directory, createHash('sha256').update(key).digest('hex'));
-  let opening: Promise<Buffer> | undefined;
-  async function open(create: boolean) {
-    const retained = await vault.read(namespace);
-    if (retained) return Buffer.from(retained, 'base64');
-    if (!create) throw Error('Plugin configuration wrapping key unavailable');
-    const bytes = randomBytes(32);
-    await vault.write(namespace, bytes.toString('base64'));
-    return bytes;
-  }
-  const wrapping = (create: boolean) =>
-    (opening ??= open(create).catch((error) => {
-      opening = undefined;
-      throw error;
-    }));
+  let cachedKey: Buffer | undefined;
+  let creatingKey: Promise<Buffer> | undefined;
+  const ensureKey = () =>
+    cachedKey
+      ? Promise.resolve(cachedKey)
+      : (creatingKey ??= (async () => {
+          const retained = await vault.read(namespace);
+          if (retained) {
+            cachedKey = Buffer.from(retained, 'base64');
+            return cachedKey;
+          }
+          const bytes = randomBytes(32);
+          await vault.write(namespace, bytes.toString('base64'));
+          cachedKey = bytes;
+          return bytes;
+        })().finally(() => {
+          creatingKey = undefined;
+        }));
   return {
     async read(key) {
       const data = await readFile(file(key)).catch((err) => {
         if (err.code === 'ENOENT') return undefined;
         throw err;
       });
-      if (!data) return undefined;
-      const cipher = createDecipheriv('aes-256-gcm', await wrapping(false), data.subarray(0, 12));
-      cipher.setAAD(Buffer.from(key));
-      cipher.setAuthTag(data.subarray(12, 28));
-      return Buffer.concat([cipher.update(data.subarray(28)), cipher.final()]).toString();
+      if (!data || data.length < 28) return undefined;
+      let keyBytes = cachedKey;
+      if (!keyBytes) {
+        if (creatingKey) {
+          keyBytes = await creatingKey;
+        } else {
+          const retained = await vault.read(namespace);
+          if (!retained) return undefined;
+          keyBytes = Buffer.from(retained, 'base64');
+          cachedKey ??= keyBytes;
+        }
+      }
+      try {
+        const cipher = createDecipheriv('aes-256-gcm', keyBytes, data.subarray(0, 12));
+        cipher.setAAD(Buffer.from(key));
+        cipher.setAuthTag(data.subarray(12, 28));
+        return Buffer.concat([cipher.update(data.subarray(28)), cipher.final()]).toString();
+      } catch {
+        return undefined;
+      }
     },
     async write(key, value) {
       // Persist ownership before creating the key, including on an interrupted first write.
       await mkdir(directory, { recursive: true, mode: 0o700 });
       const nonce = randomBytes(12);
-      const cipher = createCipheriv('aes-256-gcm', await wrapping(true), nonce);
+      const cipher = createCipheriv('aes-256-gcm', await ensureKey(), nonce);
       cipher.setAAD(Buffer.from(key));
       const ciphertext = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
       const tmp = join(directory, randomUUID());

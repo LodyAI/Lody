@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { realpathSync } from 'node:fs';
+import { lstatSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -157,9 +157,27 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
 
   const validateEncryptedRoot = (candidate: string | undefined): string | null => {
     if (!candidate || !path.isAbsolute(candidate)) return null;
+    const rawParts = candidate.split(/[/\\]+/);
+    if (rawParts.includes('..') || rawParts.includes('.')) return null;
+    const dataRoot = path.resolve(resolveDataDir());
+    const e2eeBase = path.join(dataRoot, 'e2ee');
     const resolved = path.resolve(candidate);
-    const plaintextBase = path.resolve(resolveDataDir(), 'plugins');
-    if (resolved === plaintextBase || resolved.startsWith(plaintextBase + path.sep)) return null;
+    if (!resolved.startsWith(e2eeBase + path.sep)) return null;
+    const rel = path.relative(e2eeBase, resolved);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null;
+    const relParts = rel.split(path.sep);
+    if (relParts.length < 2 || relParts[relParts.length - 1] !== 'plugins') return null;
+    let current = dataRoot;
+    for (const segment of ['e2ee', ...relParts]) {
+      current = path.join(current, segment);
+      try {
+        const st = lstatSync(current);
+        if (st.isSymbolicLink() || !st.isDirectory()) return null;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') break;
+        return null;
+      }
+    }
     return resolved;
   };
   const sessionMcp = createSessionMcpManager(callHost);
@@ -204,7 +222,7 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
         (message) => rootLogger.warn(message),
         encryptedRoot ? identityPluginVault(root) : undefined,
         undefined,
-        undefined,
+        async () => !shuttingDown,
         projectStore
       );
       try {
