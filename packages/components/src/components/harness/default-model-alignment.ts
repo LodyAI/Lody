@@ -22,7 +22,7 @@ const ORIGIN_PROVIDER_AFFINITY: Record<string, readonly string[]> = {
 
 const ORIGIN_MODEL_FAMILY_PATTERN: Record<string, RegExp> = {
   claude: /(?:^|[./_-])claude(?:$|[./_-])/iu,
-  codex: /(?:^|[./_-])(?:gpt-(?:[5-9]|\d{2})|gpt-4\.1|codex|o3|o4)(?:$|[./_0-9-])/iu,
+  codex: /(?:^|[./_-])(?:gpt-|codex|o[134](?:$|[-.]))/iu,
   deepseek: /(?:^|[./_-])deepseek(?:$|[./_-])/iu,
   kimi: /(?:^|[./_-])(?:kimi|moonshot)(?:$|[./_-])/iu,
   grok: /(?:^|[./_-])grok(?:$|[./_-])/iu,
@@ -30,136 +30,95 @@ const ORIGIN_MODEL_FAMILY_PATTERN: Record<string, RegExp> = {
   antigravity: /(?:^|[./_-])(?:gemini|claude)(?:$|[./_-])/iu,
 };
 
-function stripSnapshotDates(modelId: string): string {
-  return modelId.replace(/(?:^|[-.])20\d{6}(?=$|[-.])/gu, '');
-}
+/**
+ * Default chat model per provider, mirrored from
+ * `@earendil-works/pi-coding-agent`'s `defaultModelPerProvider` (1.6.0),
+ * except `deepseek`: the catalog's `deepseek-flash` is DeepSeek V4.1 Flash,
+ * newer than the map's V4 Pro. Keep in sync with the pi-ai catalog.
+ */
+const PREFERRED_MODEL_PER_PROVIDER: Readonly<Record<string, string>> = {
+  'amazon-bedrock': 'us.anthropic.claude-opus-5-5',
+  'ant-ling': 'Ring-2.6-1T',
+  anthropic: 'claude-opus-5-5',
+  openai: 'gpt-6.2-sol',
+  azure: 'gpt-6.2-sol',
+  'openai-codex': 'gpt-6.2-sol',
+  radius: 'balanced',
+  nvidia: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+  deepseek: 'deepseek-flash',
+  google: 'gemini-4-argon',
+  'google-vertex': 'gemini-4-argon',
+  'github-copilot': 'gpt-6.1-sol',
+  openrouter: 'moonshotai/kimi-k2.7-code',
+  'vercel-ai-gateway': 'zai/glm-5.3',
+  xai: 'grok-4.7',
+  groq: 'openai/gpt-oss-120b',
+  cerebras: 'gpt-oss-120b',
+  zai: 'glm-5.3',
+  'zai-coding-cn': 'glm-5.3',
+  mistral: 'devstral-medium-latest',
+  minimax: 'MiniMax-M3',
+  'minimax-cn': 'MiniMax-M3',
+  moonshotai: 'kimi-k2.7-code',
+  'moonshotai-cn': 'kimi-k2.7-code',
+  huggingface: 'moonshotai/Kimi-K2.7-Code',
+  fireworks: 'accounts/fireworks/models/kimi-k3',
+  together: 'moonshotai/Kimi-K3',
+  baseten: 'zai-org/GLM-5.3',
+  opencode: 'kimi-k2.7-code',
+  'opencode-go': 'kimi-k3.1-pro',
+  'kimi-coding': 'kimi-for-coding',
+  meta: 'muse-spark-1.3',
+  'cloudflare-workers-ai': '@cf/moonshotai/kimi-k2.7-code',
+  'cloudflare-ai-gateway': 'workers-ai/@cf/moonshotai/kimi-k2.7-code',
+  'qwen-token-plan': 'qwen3.8-max',
+  'qwen-token-plan-cn': 'qwen3.8-max',
+  'qwen-token-plan-individual': 'qwen3.8-max',
+  'qwen-token-plan-individual-cn': 'qwen3.8-max',
+  xiaomi: 'mimo-v2.6-pro',
+  'xiaomi-token-plan-cn': 'mimo-v2.6-pro',
+  'xiaomi-token-plan-ams': 'mimo-v2.6-pro',
+  'xiaomi-token-plan-sgp': 'mimo-v2.6-pro',
+};
 
-function parseVersionBonus(modelId: string, pattern: RegExp): number {
-  const match = pattern.exec(stripSnapshotDates(modelId));
-  if (!match) return 0;
-  const major = Number.parseInt(match[1] ?? '0', 10);
-  const rawMinor = match[2] !== undefined ? Number.parseInt(match[2], 10) : 0;
-  const minor = Number.isFinite(rawMinor) && rawMinor < 10_000 ? rawMinor : 0;
-  if (!Number.isFinite(major) || major >= 10_000) return 0;
-  return Math.min(95, major * 10 + minor);
-}
+/**
+ * Preferred model ids when one custom gateway (for example Magpie) serves
+ * several vendors' models under a single provider id. Checked in order; the
+ * first match wins, otherwise the first model of the origin family is used.
+ */
+const PREFERRED_MODEL_BY_ORIGIN: Record<string, readonly string[]> = {
+  claude: ['claude-opus-5-5'],
+  codex: ['gpt-6.2-sol'],
+  deepseek: ['deepseek-flash', 'deepseek-v4.1-flash'],
+  kimi: ['kimi-for-coding', 'kimi-k2.7-code'],
+  grok: ['grok-4.7'],
+  gemini: ['gemini-4-argon'],
+  antigravity: ['gemini-4-argon', 'claude-opus-5-5'],
+};
 
-function scoreCodingFlagshipQuality(modelId: string): number {
-  const id = modelId.toLowerCase();
-  let score = 0;
+function pickProviderDefault(
+  providerId: string,
+  models: readonly SorbetModel[]
+): SorbetModel | undefined {
+  const lowerProvider = providerId.toLowerCase();
+  const providerModels = models.filter((model) => model.providerId.toLowerCase() === lowerProvider);
+  if (providerModels.length === 0) return undefined;
 
-  // Prefer cross-region `global.` profiles over unprefixed IDs and penalize single-region Bedrock profiles.
-  if (id.startsWith('global.')) {
-    score += 25;
-  } else if (/^(?:apac|au|ca|eu|in|jp|us|us-gov)\./u.test(id)) {
-    score -= 35;
+  const preferredId = PREFERRED_MODEL_PER_PROVIDER[lowerProvider];
+  if (preferredId !== undefined) {
+    const preferred = providerModels.find((model) => model.modelId === preferredId);
+    if (preferred !== undefined) return preferred;
   }
-
-  // Penalize dated snapshots and preview/experimental builds behind stable aliases.
-  if (/(?:^|[-.])20\d{6}(?:$|[-.])/u.test(id)) {
-    score -= 70;
-  } else if (id.includes('preview') || id.includes('experimental')) {
-    score -= 45;
-  }
-
-  // Penalize non-coding, novelty, deep-research, specialized tool-only, multimodal-only, and tiny tiers.
-  if (/(?:^|[./_-])(?:fable|story|creative|roleplay)(?:$|[./_0-9-])/u.test(id)) {
-    score -= 800;
-  }
-  if (/deep-research|research-preview/u.test(id)) {
-    score -= 800;
-  }
-  if (/computer-use|customtools|robotics|(?:^|[./_-])gemma-/u.test(id)) {
-    score -= 650;
-  }
-  if (
-    /(?:^|[./_-])(?:realtime|audio|tts|transcribe|whisper|image|imagen|dall-e|embedding|moderation)(?:$|[./_0-9-])/u.test(
-      id
-    )
-  ) {
-    score -= 900;
-  }
-  if (/chat-latest$/u.test(id)) {
-    score -= 450;
-  }
-  if (
-    /(?:^|[./_-])(?:nano|micro|lite|mini|haiku|flash-lite|small|8b|7b|3b|1b)(?:$|[./_0-9-])/u.test(
-      id
-    )
-  ) {
-    score -= 220;
-  }
-
-  // Anthropic coding flagships
-  if (/claude-sonnet-(\d+)(?:[-.](\d+))?/u.test(id)) {
-    score += 520 + parseVersionBonus(id, /claude-sonnet-(\d+)(?:[-.](\d+))?/u);
-  } else if (/claude-(\d+)[-._](\d+)-sonnet/u.test(id)) {
-    score += 510 + parseVersionBonus(id, /claude-(\d+)[-._](\d+)-sonnet/u);
-  } else if (/claude-opus-(\d+)(?:[-.](\d+))?/u.test(id)) {
-    score += 480 + parseVersionBonus(id, /claude-opus-(\d+)(?:[-.](\d+))?/u);
-  }
-
-  // OpenAI / Codex coding flagships
-  if (/gpt-(\d+)(?:\.(\d+))?-codex/u.test(id)) {
-    score += 535 + parseVersionBonus(id, /gpt-(\d+)(?:\.(\d+))?-codex/u);
-  } else if (/(?:^|[./_-])codex-mini/u.test(id)) {
-    score += 360;
-  } else if (/gpt-([5-9]|\d{2})(?:\.(\d+))?/u.test(id)) {
-    score += 490 + parseVersionBonus(id, /gpt-([5-9]|\d{2})(?:\.(\d+))?/u);
-  } else if (/gpt-4\.1(?!-(?:mini|nano))/u.test(id)) {
-    score += 430;
-  } else if (/(?:^|[./_-])o3(?:-pro)?(?:$|[./_-])/u.test(id)) {
-    score += 420;
-  }
-
-  // Google Gemini coding flagships
-  if (/gemini-pro-latest/u.test(id)) {
-    score += 520;
-  } else if (/gemini-(\d+)(?:\.(\d+))?-pro/u.test(id)) {
-    score += 500 + parseVersionBonus(id, /gemini-(\d+)(?:\.(\d+))?-pro/u);
-  } else if (
-    /gemini-([4-9]|\d{2})(?:[.-](\d+))?/u.test(id) &&
-    !id.includes('flash') &&
-    !id.includes('lite')
-  ) {
-    score += 505 + parseVersionBonus(id, /gemini-([4-9]|\d{2})(?:[.-](\d+))?/u);
-  } else if (/gemini-(\d+)(?:\.(\d+))?-flash(?!-lite)/u.test(id)) {
-    score += 360 + parseVersionBonus(id, /gemini-(\d+)(?:\.(\d+))?-flash/u);
-  }
-
-  // DeepSeek coding flagships
-  if (/deepseek-v(\d+)(?:[-.](\d+))?(?:-pro)?/u.test(id)) {
-    const proBonus = id.includes('-pro') ? 25 : 0;
-    score += 490 + proBonus + parseVersionBonus(id, /deepseek-v(\d+)(?:[-.](\d+))?/u);
-  } else if (/deepseek-(?:chat|coder|v3)/u.test(id)) {
-    score += 470;
-  } else if (/deepseek-(?:reasoner|r1)/u.test(id)) {
-    score += 430;
-  }
-
-  // Kimi / Moonshot coding flagships
-  if (/kimi-for-coding/u.test(id)) {
-    score += 520;
-  } else if (/kimi-k(\d+)/u.test(id)) {
-    const highspeedPenalty = id.includes('highspeed') ? -20 : 0;
-    score += 480 + highspeedPenalty + parseVersionBonus(id, /kimi-k(\d+)(?:[.-](\d+))?/u);
-  }
-
-  // xAI Grok coding flagships
-  if (/grok-code/u.test(id)) {
-    score += 490;
-  } else if (/grok-(\d+)(?:\.(\d+))?/u.test(id)) {
-    score += 470 + parseVersionBonus(id, /grok-(\d+)(?:\.(\d+))?/u);
-  }
-
-  return score;
+  return providerModels[0];
 }
 
 /**
- * Picks an initial coding-flagship model selector for a newly configured Lody Agent
- * instance, aligning to the user's previous default CLI harness family when available
- * and deprioritizing ambient cloud IAM (`amazon-bedrock`, `google-vertex`) behind
- * explicit provider connections unless explicitly stored in `credentials.json`.
+ * Picks an initial default model for a newly configured Lody Agent instance:
+ * the origin agent's provider first, then a custom gateway's model of the
+ * origin vendor family, using the provider's known default id when present
+ * and otherwise that provider's (or family's) first available model.
+ * Ambient cloud IAM providers (`amazon-bedrock`, `google-vertex`) stay behind
+ * explicit provider connections unless the user stored credentials for them.
  */
 export function selectInitialSorbetDefaultModel({
   models,
@@ -174,29 +133,34 @@ export function selectInitialSorbetDefaultModel({
   const explicitlyConnected = new Set(
     (connectedProviderIds ?? []).map((providerId) => providerId.trim().toLowerCase())
   );
+  const isAmbient = (model: SorbetModel) =>
+    AMBIENT_IAM_PROVIDERS.has(model.providerId.toLowerCase()) &&
+    !explicitlyConnected.has(model.providerId.toLowerCase());
+  const nonAmbient = models.filter((model) => !isAmbient(model));
 
-  let best: SorbetModel | null = null;
-  let bestScore = Number.NEGATIVE_INFINITY;
+  for (const providerId of preferredProviders) {
+    if (AMBIENT_IAM_PROVIDERS.has(providerId) && !explicitlyConnected.has(providerId)) continue;
+    const candidate = pickProviderDefault(providerId, nonAmbient.length > 0 ? nonAmbient : models);
+    if (candidate !== undefined) return candidate.selector;
+  }
 
-  for (const candidate of models) {
-    const providerId = candidate.providerId.toLowerCase();
-    const isAmbientIam =
-      AMBIENT_IAM_PROVIDERS.has(providerId) && !explicitlyConnected.has(providerId);
-    let tierScore = isAmbientIam ? 0 : 1000;
-
-    const providerRank = preferredProviders.indexOf(providerId);
-    if (providerRank >= 0 && !isAmbientIam) {
-      tierScore = 3000 - providerRank * 50;
-    } else if (!isAmbientIam && preferredFamilyPattern?.test(candidate.modelId)) {
-      tierScore = 2500;
-    }
-
-    const totalScore = tierScore + scoreCodingFlagshipQuality(candidate.modelId);
-    if (totalScore > bestScore) {
-      bestScore = totalScore;
-      best = candidate;
+  if (preferredFamilyPattern !== undefined) {
+    const familyModels = nonAmbient.filter((model) => preferredFamilyPattern.test(model.modelId));
+    if (familyModels.length > 0) {
+      for (const preferredId of PREFERRED_MODEL_BY_ORIGIN[normalizedOrigin] ?? []) {
+        const preferred = familyModels.find((model) =>
+          model.modelId.toLowerCase().endsWith(preferredId)
+        );
+        if (preferred !== undefined) return preferred.selector;
+      }
+      return familyModels[0]?.selector ?? null;
     }
   }
 
-  return best?.selector ?? null;
+  const candidates = nonAmbient.length > 0 ? nonAmbient : models;
+  const firstProviderId = candidates[0]?.providerId;
+  if (firstProviderId === undefined) return null;
+  return (
+    pickProviderDefault(firstProviderId, candidates)?.selector ?? candidates[0].selector ?? null
+  );
 }

@@ -3625,22 +3625,28 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
         displayName: 'Amazon Nova 2 Lite',
       },
       {
-        selector: 'anthropic/claude-fable-5',
+        selector: 'anthropic/claude-fable-5-2',
         providerId: 'anthropic',
-        modelId: 'claude-fable-5',
-        displayName: 'Claude Fable 5',
+        modelId: 'claude-fable-5-2',
+        displayName: 'Claude Fable 5.2',
       },
       {
-        selector: 'anthropic/claude-sonnet-4-6',
+        selector: 'anthropic/claude-opus-5-5',
         providerId: 'anthropic',
-        modelId: 'claude-sonnet-4-6',
-        displayName: 'Claude Sonnet 4.6',
+        modelId: 'claude-opus-5-5',
+        displayName: 'Claude Opus 5.5',
       },
       {
-        selector: 'openai/gpt-5.2-codex',
+        selector: 'anthropic/claude-sonnet-5-5',
+        providerId: 'anthropic',
+        modelId: 'claude-sonnet-5-5',
+        displayName: 'Claude Sonnet 5.5',
+      },
+      {
+        selector: 'openai/gpt-6.2-sol',
         providerId: 'openai',
-        modelId: 'gpt-5.2-codex',
-        displayName: 'GPT-5.2 Codex',
+        modelId: 'gpt-6.2-sol',
+        displayName: 'GPT-6.2 Sol',
       },
     ];
     try {
@@ -3741,7 +3747,7 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
 
       expect(patches).toHaveLength(1);
       expect(patches[0]?.next.sessionDefaults?.configOptionValues?.model).toBe(
-        'anthropic/claude-sonnet-4-6'
+        'anthropic/claude-opus-5-5'
       );
 
       const openChatButton = Array.from(container.querySelectorAll('button')).find(
