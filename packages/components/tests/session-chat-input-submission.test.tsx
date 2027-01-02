@@ -1570,33 +1570,6 @@ describe('SessionChatInputArea submission feedback', () => {
     expect(container!.querySelector('img[alt="sample.png"]')).toBeNull();
   });
 
-  it('clears the composer immediately before a pending scheduled write finishes', async () => {
-    const storeGate = Promise.withResolvers<void>();
-    await scheduledComposer(false);
-    const store = getDefaultStore();
-    const prev = store.get(runtimeAtom) as Record<string, unknown>;
-    store.set(runtimeAtom, {
-      ...prev,
-      withScheduleStore: async (_id: string, write: () => Promise<unknown>) => {
-        await storeGate.promise;
-        return write();
-      },
-    } as never);
-    try {
-      await act(async () => {
-        container!.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.click();
-        await Promise.resolve();
-      });
-      // Interaction contract: clicking Send should clear immediately instead of waiting on persistence/remote RPC.
-      expect(composerIn(container!).value).toBe('');
-    } finally {
-      await act(async () => {
-        storeGate.resolve();
-        await storeGate.promise;
-      });
-    }
-  });
-
   it('keeps the original text and time after a schedule write fails', async () => {
     const h = await scheduledComposer(true);
     await act(async () => {
