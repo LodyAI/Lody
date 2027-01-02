@@ -795,6 +795,12 @@ pub(crate) fn open_session_with_policy(
                     detail: "missing sessionId in session/new response".to_owned(),
                 })?
                 .to_string();
+            lody_telemetry::tracing::debug!(
+                target: "lody_diagnostics::pipeline",
+                stage = "acp_session_new",
+                acp_session_id = %sid,
+                "pipeline stage"
+            );
             (sid, new_res)
         }
     };

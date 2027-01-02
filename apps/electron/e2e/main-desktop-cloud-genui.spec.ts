@@ -1,9 +1,7 @@
-import { randomUUID } from 'node:crypto'
 import { channel } from 'node:diagnostics_channel'
 import { existsSync } from 'node:fs'
 import { appendFile, cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { createServer } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import {
   test,
@@ -12,6 +10,7 @@ import {
   type ElectronApplication,
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
+import { getCaseRng, resolveLocalCliHostEnv, selectProject } from './lib/host-endpoint.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -30,7 +29,7 @@ const scriptedAcpBin =
 
 const COMPOSER_SELECTOR = '#chat-prompt, [data-keyboard-nav="composer"]'
 const RUST_LOG_FILTER =
-  'warn,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_client::roost_index_client=debug,lody_engine::session_loro::roost=debug'
+  'warn,lody_diagnostics::pipeline=debug,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_client::roost_index_client=debug,lody_engine::session_loro::roost=debug'
 
 const FORBIDDEN_ROOST_READ_SEND_OPS: RegExp[] = [
   /^next[A-Z]/,
@@ -51,21 +50,6 @@ interface TraceRecord {
   workspace_id?: unknown
   session_id?: unknown
   fields?: Record<string, unknown>
-}
-
-function getFreePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const server = createServer()
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address()
-      if (!addr || typeof addr === 'string') {
-        server.close(() => reject(new Error('Failed to bind ephemeral port')))
-        return
-      }
-      server.close(() => resolvePort(addr.port))
-    })
-    server.on('error', reject)
-  })
 }
 
 function parseTraceRecords(lines: string[]): TraceRecord[] {
@@ -351,7 +335,6 @@ test('main desktop cloud: #5648 GenUI media, carousel, schedule, citations, refs
   }
 
   const launchDesktop = async (): Promise<Page> => {
-    const localHostPort = await getFreePort()
     const env = box.env({
       HOME: homeDir,
       XDG_STATE_HOME: xdgStateDir,
@@ -360,7 +343,7 @@ test('main desktop cloud: #5648 GenUI media, carousel, schedule, citations, refs
       LODY_CLI_RUNTIME: 'rust-strict',
       LODY_E2E: '1',
       LODY_E2E_SHOW_WINDOW: '1',
-      LODY_E2E_LOCAL_CLI_HOST_PORT: String(localHostPort),
+      ...resolveLocalCliHostEnv(),
       LODY_E2E_SELFHOST_URL: url,
       LODY_E2EE_DEV_CUSTODY: '1',
       LODY_APP_SERVER_BIN: appServerBin,
@@ -465,22 +448,16 @@ test('main desktop cloud: #5648 GenUI media, carousel, schedule, citations, refs
       command: scriptedAcpBin,
       args: ['--event-log', server.acpEventLogPath]
     })
-    const pick = page!.getByRole('button', { name: 'Select a project' })
-    if (await pick.isVisible().catch(() => false)) {
-      await pick.click()
-      await page!.getByPlaceholder('Search projects').fill(project.name)
-      await page!.getByText(project.name, { exact: true }).first().click({ timeout: 5000 })
-    }
-    await expect(page!.getByRole('button', { name: project.name, exact: true })).toBeVisible({
-      timeout: 15000
-    })
+    await selectProject(page!, project.name)
 
     // 1. Submit turn 1 that renders all #5648 GenUI primitives + inline leaf tags.
     const composer = page!.locator(COMPOSER_SELECTOR).first()
     const sendButton = page!.getByTestId('composer-send')
     await expect(composer).toBeEditable({ timeout: 20000 })
     const genuiMarkdown = buildGenui5648Markdown()
-    await composer.fill(`[SCRIPTED:REPLY:${genuiMarkdown}] [MARK:genui-${randomUUID()}]`)
+    await composer.fill(
+      `[SCRIPTED:REPLY:${genuiMarkdown}] [MARK:genui-${getCaseRng(test.info()).uuid()}]`
+    )
     await expect(sendButton).toBeEnabled({ timeout: 15000 })
     await sendButton.click()
 

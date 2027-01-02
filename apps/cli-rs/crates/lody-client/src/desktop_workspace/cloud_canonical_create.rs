@@ -698,6 +698,16 @@ impl DesktopWindow {
         )
         .await;
         drop(catalog.flush_after_mutation().await);
+        lody_telemetry::tracing::debug!(
+            target: "lody_diagnostics::pipeline",
+            stage = "create_publish",
+            session_id = %sid.0,
+            input_id = %input.input_id,
+            published,
+            meta_upload = ?meta_upload,
+            rpc_accepted,
+            "pipeline stage"
+        );
         if meta_upload != RoostUploadOutcome::Confirmed {
             return Ok(SendTurnResult::Unknown {
                 id: input.input_id,

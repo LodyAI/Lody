@@ -12,6 +12,7 @@ import { createConnection, createServer, type Socket } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import Database from 'better-sqlite3'
 import { LoroDoc } from 'loro-crdt'
+import { selectProject } from './lib/host-endpoint.mts'
 import {
   test,
   expect,
@@ -877,15 +878,7 @@ test('does not show recovery banner for Next offline pending input across offlin
       command: scriptedAcpBin,
       args: ['--event-log', server.acpEventLogPath]
     })
-    const pick = run1.page.getByRole('button', { name: 'Select a project' })
-    if (await pick.isVisible().catch(() => false)) {
-      await pick.click()
-      await run1.page.getByPlaceholder('Search projects').fill(project.name)
-      await run1.page.getByText(project.name, { exact: true }).first().click({ timeout: 5000 })
-    }
-    await expect(run1.page.getByRole('button', { name: project.name, exact: true })).toBeVisible({
-      timeout: 15000
-    })
+    await selectProject(run1.page, project.name)
 
     // Create a Loro session online so `loro-repo/<ws>/repo.sqlite3` exists and Next uses `lody-session-inputs-v1`.
     const composer1 = run1.page.locator(VISIBLE_COMPOSER_SELECTOR).first()

@@ -1,9 +1,7 @@
-import { randomUUID } from 'node:crypto'
 import { channel } from 'node:diagnostics_channel'
 import { existsSync } from 'node:fs'
 import { appendFile, cp, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { createServer } from 'node:net'
 import { basename, dirname, join, resolve } from 'node:path'
 import {
   test,
@@ -12,6 +10,7 @@ import {
   type ElectronApplication,
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
+import { getCaseRng, resolveLocalCliHostEnv } from './lib/host-endpoint.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -30,7 +29,7 @@ const scriptedAcpBin =
 
 const COMPOSER_SELECTOR = '#chat-prompt, [data-keyboard-nav="composer"]'
 const RUST_LOG_FILTER =
-  'warn,lody_app_server::router_dispatch=debug,lody_app_server::router_helpers=debug,lody_app_server::next=debug,lody_app_server::diagnostics=debug,lody_client::desktop_workspace=debug,lody_client::roost_index_client=debug,lody_engine::session_loro::roost=debug'
+  'warn,lody_diagnostics::pipeline=debug,lody_app_server::router_dispatch=debug,lody_app_server::router_helpers=debug,lody_app_server::next=debug,lody_app_server::diagnostics=debug,lody_client::desktop_workspace=debug,lody_client::roost_index_client=debug,lody_engine::session_loro::roost=debug'
 
 const FORBIDDEN_ROOST_READ_SEND_OPS: RegExp[] = [
   /^next[A-Z]/,
@@ -89,23 +88,8 @@ interface TimingEntry {
   memory?: MemorySnapshot
 }
 
-function getFreePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const server = createServer()
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address()
-      if (!addr || typeof addr === 'string') {
-        server.close(() => reject(new Error('Failed to bind ephemeral port')))
-        return
-      }
-      server.close(() => resolvePort(addr.port))
-    })
-    server.on('error', reject)
-  })
-}
-
 function writeAtomic(filePath: string, content: string): Promise<void> {
-  const tmpPath = `${filePath}.${randomUUID()}.tmp`
+  const tmpPath = `${filePath}.${getCaseRng(test.info()).uuid()}.tmp`
   return writeFile(tmpPath, content, 'utf8').then(() => rename(tmpPath, filePath))
 }
 
@@ -861,7 +845,7 @@ test('main desktop cloud scale: 2000 sessions, 10k-message Roost, live stream, a
     }
 
     const writeMetaBatch = async (populate: (flock: InstanceType<typeof Flock>) => void) => {
-      const flock = new Flock(`scale-seed-${randomUUID().slice(0, 8)}`)
+      const flock = new Flock(`scale-seed-${getCaseRng(test.info()).uuid().slice(0, 8)}`)
       const crdt = new streamsFlock.StreamsCrdt({
         streamUrl: metaStreamUrl,
         adapter: streamsFlock.createFlockAdapter(flock),
@@ -1099,7 +1083,6 @@ test('main desktop cloud scale: 2000 sessions, 10k-message Roost, live stream, a
 
     // --- 2. Cold start real main.tsx Desktop ---
     const coldStart = performance.now()
-    const localHostPort = await getFreePort()
     const env = box.env({
       HOME: homeDir,
       XDG_STATE_HOME: xdgStateDir,
@@ -1108,7 +1091,7 @@ test('main desktop cloud scale: 2000 sessions, 10k-message Roost, live stream, a
       LODY_CLI_RUNTIME: 'rust-strict',
       LODY_E2E: '1',
       LODY_E2E_SHOW_WINDOW: '1',
-      LODY_E2E_LOCAL_CLI_HOST_PORT: String(localHostPort),
+      ...resolveLocalCliHostEnv(),
       LODY_E2E_SELFHOST_URL: url,
       LODY_E2EE_DEV_CUSTODY: '1',
       LODY_APP_SERVER_BIN: appServerBin,
@@ -1344,9 +1327,9 @@ test('main desktop cloud scale: 2000 sessions, 10k-message Roost, live stream, a
     })
 
     // --- 8. Send a live message in the 10k-message Roost session and verify streaming reply ---
-    const holdBarrier = join(tmpRoot, `scale-stream-hold-${randomUUID()}`)
-    const streamToken = `scale-stream-${randomUUID()}`
-    const releaseToken = `scale-release-${randomUUID()}`
+    const holdBarrier = join(tmpRoot, `scale-stream-hold-${getCaseRng(test.info()).uuid()}`)
+    const streamToken = `scale-stream-${getCaseRng(test.info()).uuid()}`
+    const releaseToken = `scale-release-${getCaseRng(test.info()).uuid()}`
     const traceBeforeSend = (await readDaemonTrace(dataDir)).length
     const sendStart = performance.now()
     const composer = page.locator(COMPOSER_SELECTOR).first()

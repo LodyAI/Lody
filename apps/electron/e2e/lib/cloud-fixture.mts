@@ -1,0 +1,1113 @@
+import { randomUUID } from 'node:crypto'
+import { channel } from 'node:diagnostics_channel'
+import { existsSync } from 'node:fs'
+import { appendFile, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { basename, dirname, join, resolve } from 'node:path'
+import {
+  expect,
+  _electron,
+  type ElectronApplication,
+  type Page,
+  type TestInfo
+} from '../../../../e2e/node_modules/@playwright/test'
+import {
+  assertMessageSendChannel,
+  type MessageChannelCheckResult,
+  type MessageSendKind,
+  type RichMessageReason,
+  type SessionFormat
+} from './channel-assertions.mts'
+import {
+  buildMergedTimeline,
+  collectEnvironmentInfo,
+  formatRerunCommand,
+  readGitInfo,
+  renderDiagnosisMarkdown,
+  waitForCondition,
+  type PipelineStageEvent
+} from './diagnostics.mts'
+import {
+  createExternalTunnelProxyGroup,
+  loadExternalBackendConfig,
+  provisionExternalAccount,
+  resolveExternalBackendConfigPath,
+  signInAndResolvePlaintextWorkspace,
+  type ExternalBackendConfig,
+  type ExternalTunnelProxyGroup
+} from './external-backend.mts'
+import { createFaultProxy, type FaultProxy, type FaultReplayFile } from './fault-proxy.mts'
+import { selectProject } from './host-endpoint.mts'
+import { checkBackendLiveness } from './preflight.mts'
+import { redactText, redactValue } from './redact.mts'
+import {
+  caseSlug,
+  createSeededRng,
+  deriveCaseSeed,
+  resolveRoundSeed,
+  type SeededRng
+} from './rng.mts'
+
+export const COMPOSER_SELECTOR = '#chat-prompt, [data-keyboard-nav="composer"]'
+export const DEFAULT_RUST_LOG_FILTER =
+  process.env.LODY_RECOVERY_RUST_LOG?.trim() ||
+  'warn,lody_diagnostics::pipeline=debug,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_client::roost_index_client=debug,lody_client::rpc::roost_write=debug,lody_engine::session_loro::roost=debug,lody_runtime::loro_session_runner=debug,lody_runtime::loro_session_runner::input_queue=debug,lody_runtime::kernel_action_exec=debug,lody_runtime::acp_resume_handover=debug,lody_agent::session=debug'
+
+export interface AcpEvent {
+  ts_ms?: number
+  pid: number
+  event: string
+  session_id?: string
+  mode?: string
+  marker?: string
+  outcome?: string
+  stop_reason?: string
+}
+
+export type AcceptanceBackendMode = 'mock' | 'external'
+
+export class EnvFaultError extends Error {
+  readonly details: Record<string, unknown>
+  constructor(message: string, details: Record<string, unknown>) {
+    super(`[ENV_FAULT] ${message}`)
+    this.name = 'EnvFaultError'
+    this.details = details
+  }
+}
+
+export interface CloudFixtureOptions {
+  testInfo: TestInfo
+  specFile: string
+  electronDir?: string
+  repoRoot?: string
+  startDaemon?: boolean
+  backend?: AcceptanceBackendMode
+  externalConfigPath?: string
+  showWindow?: boolean
+}
+
+export interface CloudAcceptanceFixture {
+  readonly roundSeed: string
+  readonly caseSeed: string
+  readonly caseName: string
+  readonly runId: string
+  readonly rng: SeededRng
+  readonly backend: AcceptanceBackendMode
+  readonly tmpRoot: string
+  readonly dataDir: string
+  readonly remoteDataDir: string | null
+  readonly acpEventLogPath: string
+  readonly consoleLogPath: string
+  readonly workspaceId: string
+  readonly workspaceSlug: string
+  readonly userId: string
+  readonly projectDir: string
+  readonly email: string
+  readonly password: string
+  readonly proxy: FaultProxy
+  readonly ports: Record<string, number>
+  readonly pageErrors: string[]
+  readonly consoleLines: string[]
+  readonly artifactDir: string
+  /** Underlying mock self-host server handle when backend === 'mock'. */
+  readonly mockServer: {
+    setBillingEntitlement?: (workspaceId: string, val: unknown) => void
+    setMemberRole?: (workspaceId: string, userId: string, role: string) => void
+    reset?: (hard?: boolean) => Promise<unknown>
+    stopDaemon?: () => Promise<void>
+    restartDaemon?: () => Promise<number>
+  } | null
+  app?: ElectronApplication
+  page?: Page
+  launch(options?: { allowOrphanCleanup?: boolean }): Promise<Page>
+  closeApp(): Promise<void>
+  invoke<T = unknown>(channel: string, ...args: unknown[]): Promise<T>
+  bridge<T = unknown>(method: string, ...args: unknown[]): Promise<T>
+  presetPage(options: { roost: boolean }): Promise<void>
+  configure(options?: {
+    scriptedAcpArgs?: string[]
+    agentName?: string
+  }): Promise<{ projectName: string }>
+  signInAndOpenWorkspace(options: { roost: boolean }): Promise<Page>
+  recordUiEvent(
+    stage: string,
+    detail?: { sessionId?: string; inputId?: string; marker?: string; [k: string]: unknown }
+  ): void
+  recordBackendEvent(stage: string, detail?: Record<string, unknown>): void
+  waitFor<T>(
+    description: string,
+    check: () => Promise<T> | T,
+    options: { timeoutMs: number; pollMs?: number; isDone?: (value: T) => boolean }
+  ): Promise<T>
+  readAcpEvents(): Promise<AcpEvent[]>
+  readDaemonLines(): Promise<string[]>
+  assertSendChannel(options: {
+    traceBefore: number
+    sessionId?: string
+    sessionFormat?: SessionFormat
+    kind: MessageSendKind
+    richReason?: RichMessageReason
+    label?: string
+  }): Promise<MessageChannelCheckResult>
+  readAppServerPid(): Promise<number | null>
+  trackPid(label: string, pid: number | null | undefined): void
+  getStateSnapshot(): Promise<Record<string, unknown>>
+  saveFailureArtifacts(prefix: string): Promise<string>
+  dispose(failed: boolean): Promise<{ strayPids: Array<{ label: string; pid: number }> }>
+}
+
+async function readJsonlFiles(dir: string, pattern: RegExp): Promise<string[]> {
+  if (!existsSync(dir)) return []
+  const files = (await readdir(dir)).filter((name) => pattern.test(name)).sort()
+  const contents = await Promise.all(
+    files.map((name) => readFile(join(dir, name), 'utf8').catch(() => ''))
+  )
+  return contents.join('\n').split('\n').filter(Boolean)
+}
+
+async function copyLogsRedacted(srcDir: string, destDir: string): Promise<void> {
+  if (!existsSync(srcDir)) return
+  await mkdir(destDir, { recursive: true })
+  const entries = await readdir(srcDir, { withFileTypes: true }).catch(() => [])
+  for (const entry of entries) {
+    const srcPath = join(srcDir, entry.name)
+    const destPath = join(destDir, entry.name)
+    if (entry.isDirectory()) {
+      await copyLogsRedacted(srcPath, destPath)
+    } else if (entry.isFile()) {
+      const content = await readFile(srcPath, 'utf8').catch(() => null)
+      if (content !== null) {
+        await writeFile(destPath, redactText(content), 'utf8').catch(() => undefined)
+      }
+    }
+  }
+}
+
+export async function closeDesktopApp(
+  app: ElectronApplication,
+  quitTimeoutMs = 20000
+): Promise<void> {
+  const child = app.process()
+  const killTimer = setTimeout(() => {
+    try {
+      child.kill('SIGKILL')
+    } catch {
+      // Already exited.
+    }
+  }, quitTimeoutMs)
+  let hardCapTimer: ReturnType<typeof setTimeout> | undefined
+  const hardCap = new Promise<void>((resolveCap) => {
+    hardCapTimer = setTimeout(resolveCap, quitTimeoutMs + 5000)
+  })
+  try {
+    // Guard against Playwright app.close() hanging indefinitely when a child holds pipes open.
+    await Promise.race([app.close().catch(() => undefined), hardCap])
+  } finally {
+    clearTimeout(killTimer)
+    if (hardCapTimer) clearTimeout(hardCapTimer)
+  }
+}
+
+export async function killElectronHard(app: ElectronApplication): Promise<void> {
+  const child = app.process()
+  const exited = new Promise<void>((resolveExit) => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      resolveExit()
+      return
+    }
+    child.once('exit', () => resolveExit())
+  })
+  try {
+    child.kill('SIGKILL')
+  } catch {
+    // Already exited.
+  }
+  await exited
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+function defaultBin(repoRoot: string, name: string, envVal?: string): string {
+  return envVal?.trim() || join(repoRoot, 'apps/cli-rs/target/main-desktop-cloud/debug', name)
+}
+
+export async function createCloudAcceptanceFixture(
+  options: CloudFixtureOptions
+): Promise<CloudAcceptanceFixture> {
+  await import('../../scripts/node-test-ts-resolve.mjs')
+  const { startMobileSelfhostServer } =
+    await import('../../../cli-rs/parity-e2e/mobile-selfhost-server.mts')
+  const { createIsolatedE2eeSandbox } = await import('../../../cli-rs/parity-e2e/e2ee-e2e-lib.mts')
+
+  const electronDir = resolve(
+    options.electronDir ?? process.env.LODY_E2E_APP_DIR ?? join(__dirname, '../..')
+  )
+  const repoRoot = resolve(options.repoRoot ?? join(electronDir, '../..'))
+  const mainEntry = join(electronDir, 'out/main/index.js')
+  const executablePath = require('electron') as string
+  const appServerBin = defaultBin(repoRoot, 'lody-app-server', process.env.LODY_APP_SERVER_BIN)
+  const rustCliBin = defaultBin(
+    repoRoot,
+    'lody',
+    process.env.LODY_PARITY_RUST_BIN || process.env.LODY_RUST_CLI_BIN
+  )
+  const scriptedAcpBin =
+    process.env.LODY_SCRIPTED_ACP_BIN?.trim() || join(dirname(appServerBin), 'lody-scripted-acp')
+
+  const roundSeed = resolveRoundSeed()
+  const caseName = options.testInfo.title
+  const caseSeed = deriveCaseSeed(roundSeed, caseName)
+  const rng = createSeededRng(caseSeed)
+  // Unique runId only for temp dir / global isolation; never consumes case PRNG.
+  const runId = randomUUID().slice(0, 8)
+  const envBackend = process.env.LODY_ACCEPTANCE_BACKEND?.trim()
+  const backend: AcceptanceBackendMode =
+    options.backend ?? (envBackend === 'external' ? 'external' : 'mock')
+  const externalConfigPath = resolveExternalBackendConfigPath(options.externalConfigPath)
+
+  const artifactBase = process.env.LODY_ACCEPTANCE_ROUND_DIR?.trim() || options.testInfo.outputDir
+  const repeatLabel = process.env.LODY_ACCEPTANCE_REPEAT_INDEX?.trim() || '1'
+  const artifactDir = join(artifactBase, `${caseSlug(caseName)}-r${repeatLabel}`)
+  await mkdir(artifactDir, { recursive: true })
+
+  const recordEnvFault = async (
+    phase: string,
+    message: string,
+    details: Record<string, unknown>
+  ) => {
+    const payload = redactValue({
+      kind: 'env_fault',
+      phase,
+      caseName,
+      backend,
+      message,
+      detectedAt: new Date().toISOString(),
+      details
+    })
+    await writeFile(
+      join(artifactDir, 'env-fault.json'),
+      `${JSON.stringify(payload, null, 2)}\n`,
+      'utf8'
+    ).catch(() => undefined)
+    throw new EnvFaultError(message, payload as Record<string, unknown>)
+  }
+
+  let upstreamPort = 0
+  let proxy: FaultProxy
+  let externalTunnel: ExternalTunnelProxyGroup | null = null
+  let externalConfig: ExternalBackendConfig | null = null
+  let externalEndpoints: Array<{ name: string; url: string }> = []
+  let portsMap: Record<string, number> = {}
+
+  let server: Awaited<ReturnType<typeof startMobileSelfhostServer>> | null = null
+  let workspaceId = ''
+  let workspaceSlug = ''
+  let userId = ''
+  let email = ''
+  let password = ''
+  let acpEventLogPath = ''
+  let projectDir = ''
+  let remoteDataDir: string | null = null
+
+  if (backend === 'external') {
+    if (!externalConfigPath) {
+      throw new Error(
+        'LODY_ACCEPTANCE_EXTERNAL_CONFIG (or --external-config) is required when backend=external'
+      )
+    }
+    externalConfig = loadExternalBackendConfig(externalConfigPath)
+    externalEndpoints = [
+      { name: 'convex', url: externalConfig.convex },
+      { name: 'auth', url: externalConfig.auth },
+      { name: 'streams', url: externalConfig.streams },
+      { name: 'worker', url: externalConfig.worker }
+    ]
+    const liveness = await checkBackendLiveness(externalEndpoints)
+    if (!liveness.ok) {
+      await recordEnvFault(
+        'before_case',
+        'External backend endpoint unreachable before case start',
+        {
+          liveness
+        }
+      )
+    }
+
+    externalTunnel = await createExternalTunnelProxyGroup(externalConfig)
+    portsMap = { ...externalTunnel.ports }
+    proxy = {
+      port: externalTunnel.ports.convex,
+      url: externalTunnel.urls.convex,
+      setOffline: (next, reason) => externalTunnel!.setOffline(next, reason),
+      isOffline: () => externalTunnel!.isOffline(),
+      setBlockVisibility: () => {
+        throw new Error(
+          'visibility 503 injection is not supported on TLS-passthrough external proxy'
+        )
+      },
+      getBlockedVisibilityHits: () => 0,
+      getDroppedOrRejected: () => externalTunnel!.getDroppedOrRejected(),
+      armRule: (rule) =>
+        externalTunnel!.armRule({
+          id: rule.id,
+          afterCount: rule.afterCount,
+          count: rule.count,
+          action: 'drop_socket'
+        }),
+      clearRules: () => {
+        externalTunnel!.loadReplay([])
+      },
+      loadReplay: (events) => externalTunnel!.loadReplay(events),
+      getFaultLog: () => externalTunnel!.getFaultLog(),
+      getRequestLog: () =>
+        externalTunnel!.getConnectionLog().map((c) => ({
+          seq: c.seq,
+          tsMs: c.tsMs,
+          tsIso: c.tsIso,
+          method: 'TCP',
+          path: c.endpoint,
+          status: c.faultAction ? null : 200,
+          durationMs: c.durationMs,
+          kind: 'http',
+          faultAction: c.faultAction
+        })),
+      getStateSummary: () => externalTunnel!.getStateSummary(),
+      close: () => externalTunnel!.close()
+    }
+
+    const account = await provisionExternalAccount(externalConfig)
+    email = account.email
+    password = account.password
+    const wsInfo = await signInAndResolvePlaintextWorkspace({
+      authUrl: externalConfig.auth,
+      webOrigin: externalConfig.web,
+      caFile: externalConfig.caFile,
+      email,
+      password
+    })
+    workspaceId = wsInfo.workspaceId
+    workspaceSlug = wsInfo.workspaceSlug
+    acpEventLogPath = join(artifactDir, 'acp-events.jsonl')
+    projectDir = process.env.LODY_ACCEPTANCE_PROJECT_DIR?.trim() || process.cwd()
+  } else {
+    proxy = await createFaultProxy(() => upstreamPort)
+    server = await startMobileSelfhostServer({
+      port: 0,
+      httpOnly: true,
+      publicUrl: proxy.url,
+      startDaemon: options.startDaemon ?? false,
+      seedE2ee: false,
+      rustBin: options.startDaemon ? rustCliBin : undefined,
+      scriptedAcpBin: options.startDaemon ? scriptedAcpBin : undefined
+    })
+    upstreamPort = Number(new URL(server.internalHttpOrigin).port)
+    workspaceId = server.readyInfo.workspaceId
+    workspaceSlug = server.readyInfo.workspaceSlug
+    userId = server.readyInfo.testAccount.userId
+    email = server.readyInfo.testAccount.email
+    password = server.readyInfo.testAccount.password
+    acpEventLogPath = server.acpEventLogPath
+    projectDir = server.projectDir
+    remoteDataDir = server.dataDir
+    portsMap = { proxyPort: proxy.port, upstreamPort }
+  }
+
+  if (process.env.LODY_ACCEPTANCE_REPLAY_FAULTS?.trim()) {
+    const replayPath = resolve(process.env.LODY_ACCEPTANCE_REPLAY_FAULTS.trim())
+    const parsed = JSON.parse(await readFile(replayPath, 'utf8')) as FaultReplayFile
+    if (Array.isArray(parsed.events)) {
+      proxy.loadReplay(parsed.events)
+    }
+  }
+
+  const box = createIsolatedE2eeSandbox()
+  if (server) box.own(server.close)
+  box.own(() => proxy.close())
+
+  const tmpRoot = box.root
+  const dataDir = box.dataDir
+  const homeDir = join(tmpRoot, 'home')
+  const profileDir = join(tmpRoot, 'profile')
+  const xdgStateDir = join(tmpRoot, 'xdg-state')
+  const consoleLogPath = join(tmpRoot, 'console.log')
+  const backendLogPath = join(tmpRoot, 'backend.log')
+  await mkdir(homeDir, { recursive: true })
+  await mkdir(profileDir, { recursive: true })
+  await mkdir(xdgStateDir, { recursive: true })
+  await writeFile(
+    join(profileDir, 'onboarding-state.json'),
+    JSON.stringify({ completed: true }, null, 2),
+    'utf8'
+  )
+
+  const uiEvents: PipelineStageEvent[] = []
+  const backendEvents: PipelineStageEvent[] = []
+  const channelChecks: MessageChannelCheckResult[] = []
+  let artifactsSaved = false
+  const trackedPids = new Map<string, number>()
+
+  const trackPid = (label: string, pid: number | null | undefined) => {
+    if (typeof pid === 'number' && Number.isInteger(pid) && pid > 0) {
+      trackedPids.set(`${label}:${pid}`, pid)
+    }
+  }
+  if (server?.readyInfo.daemonPid) {
+    trackPid('remote-daemon', server.readyInfo.daemonPid)
+  }
+
+  const recordBackendEvent = (stage: string, detail?: Record<string, unknown>) => {
+    const tsMs = Date.now()
+    const event: PipelineStageEvent = {
+      tsMs,
+      tsIso: new Date(tsMs).toISOString(),
+      source: 'backend',
+      stage,
+      detail: redactValue(detail ?? {}) as Record<string, unknown>
+    }
+    backendEvents.push(event)
+    void appendFile(backendLogPath, `${JSON.stringify(event)}\n`).catch(() => undefined)
+  }
+  recordBackendEvent('fixture_started', {
+    backend,
+    upstreamPort,
+    proxyPort: proxy.port,
+    roundSeed,
+    caseSeed
+  })
+
+  const requests = channel('http.server.request.start')
+  const observe = (event: unknown) => {
+    const { request, response } = event as { request: IncomingMessage; response: ServerResponse }
+    if (request.socket.localPort !== upstreamPort) return
+    if (request.headers.origin === 'null' || request.headers.origin === 'file://') {
+      response.setHeader('Access-Control-Allow-Origin', request.headers.origin)
+      response.setHeader('Access-Control-Allow-Credentials', 'true')
+      response.setHeader(
+        'Access-Control-Allow-Methods',
+        'GET, POST, PUT, HEAD, PATCH, DELETE, OPTIONS'
+      )
+      response.setHeader(
+        'Access-Control-Allow-Headers',
+        request.headers['access-control-request-headers'] ?? 'Content-Type'
+      )
+      response.setHeader(
+        'Access-Control-Expose-Headers',
+        'Set-Better-Auth-Cookie, Stream-Next-Offset, Stream-Up-To-Date, Stream-End-Offset, Stream-Server-Time-Ms, Stream-SSE-Data-Encoding'
+      )
+    }
+  }
+  requests.subscribe(observe)
+  box.own(async () => {
+    requests.unsubscribe(observe)
+  })
+
+  const readAcpEvents = async (): Promise<AcpEvent[]> => {
+    if (!acpEventLogPath || !existsSync(acpEventLogPath)) return []
+    const raw = await readFile(acpEventLogPath, 'utf8')
+    return raw
+      .split('\n')
+      .filter(Boolean)
+      .flatMap((line) => {
+        try {
+          return [JSON.parse(line) as AcpEvent]
+        } catch {
+          return []
+        }
+      })
+  }
+
+  const readAppServerPid = async (): Promise<number | null> => {
+    const metaPath = join(dataDir, 'run', 'app-server.json')
+    if (!existsSync(metaPath)) return null
+    try {
+      const raw = JSON.parse(await readFile(metaPath, 'utf8')) as { pid?: unknown }
+      const pid =
+        typeof raw.pid === 'number' && Number.isInteger(raw.pid) && raw.pid > 0 ? raw.pid : null
+      if (pid) trackPid('app-server', pid)
+      return pid
+    } catch {
+      return null
+    }
+  }
+
+  const fixture: CloudAcceptanceFixture = {
+    roundSeed,
+    caseSeed,
+    caseName,
+    runId,
+    rng,
+    backend,
+    tmpRoot,
+    dataDir,
+    remoteDataDir,
+    acpEventLogPath,
+    consoleLogPath,
+    workspaceId,
+    workspaceSlug,
+    userId,
+    projectDir,
+    email,
+    password,
+    proxy,
+    ports: portsMap,
+    pageErrors: [],
+    consoleLines: [],
+    artifactDir,
+    mockServer: server as CloudAcceptanceFixture['mockServer'],
+    readAcpEvents,
+    readAppServerPid,
+    trackPid,
+    recordUiEvent(stage, detail) {
+      const tsMs = Date.now()
+      const { sessionId, inputId, marker, ...rest } = detail ?? {}
+      uiEvents.push({
+        tsMs,
+        tsIso: new Date(tsMs).toISOString(),
+        source: 'ui',
+        stage,
+        sessionId: typeof sessionId === 'string' ? sessionId : undefined,
+        inputId: typeof inputId === 'string' ? inputId : undefined,
+        marker: typeof marker === 'string' ? marker : undefined,
+        detail:
+          Object.keys(rest).length > 0 ? (redactValue(rest) as Record<string, unknown>) : undefined
+      })
+    },
+    recordBackendEvent,
+    async getStateSnapshot() {
+      const appServerPid = await readAppServerPid()
+      const acpEvents = await readAcpEvents()
+      let route: string | undefined
+      if (fixture.page) {
+        try {
+          route = new URL(fixture.page.url()).hash.slice(1)
+        } catch {
+          route = undefined
+        }
+      }
+      return {
+        route,
+        appServerPid,
+        proxy: proxy.getStateSummary(),
+        acpEventCount: acpEvents.length,
+        lastAcpEvents: acpEvents.slice(-5),
+        pageErrorCount: fixture.pageErrors.length,
+        lastUiEvents: uiEvents.slice(-5)
+      }
+    },
+    async waitFor(description, check, waitOpts) {
+      return waitForCondition(description, check, {
+        ...waitOpts,
+        getState: () => fixture.getStateSnapshot()
+      })
+    },
+    async launch(launchOpts?: { allowOrphanCleanup?: boolean }) {
+      // On Unix, omit LODY_E2E_LOCAL_CLI_HOST_PORT so Electron and CLI share a per-dataDir Unix socket
+      // with zero probe-then-bind port race. On Windows, use a unique named pipe.
+      const hostEndpointEnv: Record<string, string> =
+        process.platform === 'win32'
+          ? { LODY_E2E_LOCAL_CLI_HOST_PIPE: String.raw`\\.\pipe\lody-e2e-${runId}-${Date.now()}` }
+          : {}
+      const externalEnv: Record<string, string> =
+        backend === 'external' && externalTunnel && externalConfig
+          ? {
+              LODY_E2E_SELFHOST_URL: externalTunnel.urls.convex,
+              LODY_E2E_SELFHOST_SITE_URL: externalTunnel.urls.auth,
+              LODY_E2E_SELFHOST_WORKER_URL: externalTunnel.urls.worker,
+              LODY_E2E_SELFHOST_STREAMS_URL: externalTunnel.urls.streams,
+              LODY_E2E_CA_CERT: externalConfig.caFile,
+              NODE_EXTRA_CA_CERTS: externalConfig.caFile,
+              SSL_CERT_FILE: externalConfig.caFile
+            }
+          : {
+              LODY_E2E_SELFHOST_URL: proxy.url
+            }
+      const env = box.env({
+        ...hostEndpointEnv,
+        HOME: homeDir,
+        XDG_STATE_HOME: xdgStateDir,
+        LODY_PLATFORM: 'cloud',
+        LODY_DESKTOP_APP_SERVER: '1',
+        LODY_CLI_RUNTIME: 'rust-strict',
+        LODY_E2E: '1',
+        ...(options.showWindow !== false && process.env.LODY_E2E_SHOW_WINDOW !== '0'
+          ? { LODY_E2E_SHOW_WINDOW: '1' }
+          : {}),
+        ...externalEnv,
+        LODY_E2EE_DEV_CUSTODY: '1',
+        LODY_APP_SERVER_BIN: appServerBin,
+        LODY_RUST_CLI_BIN: rustCliBin,
+        LODY_PARITY_RUST_BIN: rustCliBin,
+        LODY_SCRIPTED_ACP_BIN: scriptedAcpBin,
+        LODY_ELECTRON_USER_DATA_DIR: profileDir,
+        LODY_ELECTRON_PLAINTEXT_AUTH_STORAGE: '1',
+        LODY_ELECTRON_DISABLE_SHELL_ENV: '1',
+        LODY_ELECTRON_DISABLE_SYSTEM_PROXY_ENV: '1',
+        RUST_LOG: process.env.RUST_LOG?.trim() || DEFAULT_RUST_LOG_FILTER
+      })
+      delete env.LODY_NEXT
+
+      const app = await _electron.launch({
+        executablePath,
+        cwd: electronDir,
+        env,
+        args: [
+          ...(process.platform === 'linux' && (process.env.CI || process.getuid?.() === 0)
+            ? ['--no-sandbox', '--disable-dev-shm-usage']
+            : []),
+          mainEntry,
+          '--user-data-dir=' + profileDir,
+          '--lang=en-US',
+          '--disable-background-networking',
+          '--no-proxy-server',
+          '--use-mock-keychain',
+          '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1'
+        ],
+        timeout: 60000
+      })
+      fixture.app = app
+      trackPid('electron', app.process().pid)
+      const electronCtx = app.context()
+      electronCtx.on('weberror', (err) => {
+        fixture.pageErrors.push(redactText(err.error().message))
+      })
+      electronCtx.on('console', (msg) => {
+        const line = `[${new Date().toISOString()}][${msg.type()}] ${redactText(msg.text())}`
+        fixture.consoleLines.push(line)
+        void appendFile(consoleLogPath, `${line}\n`).catch(() => undefined)
+      })
+
+      const page = await app.firstWindow({ timeout: 60000 })
+      fixture.page = page
+      page.on('dialog', (dialog) => {
+        const action = dialog.type() === 'beforeunload' ? dialog.accept() : dialog.dismiss()
+        void action.catch(() => undefined)
+      })
+      await fixture.waitFor(
+        'window.ipc preload bridge ready',
+        () => page.evaluate(() => Boolean(Reflect.get(window, 'ipc'))),
+        { timeoutMs: 30000 }
+      )
+      if (launchOpts?.allowOrphanCleanup) {
+        try {
+          await fixture.waitFor(
+            'app-server bridge ready (spawned)',
+            async () => {
+              const status = await fixture
+                .invoke<{ active?: boolean; bridgeReady?: boolean; ownership?: string }>(
+                  'app.getAppServerBridgeStatus'
+                )
+                .catch(() => null)
+              return Boolean(
+                status?.active && status?.bridgeReady && status?.ownership === 'spawned'
+              )
+            },
+            { timeoutMs: 10000 }
+          )
+        } catch {
+          const orphanPid = await readAppServerPid()
+          recordBackendEvent('orphan_cleanup_after_sigkill', { orphanPid })
+          await closeDesktopApp(fixture.app!).catch(() => undefined)
+          fixture.app = undefined
+          if (orphanPid !== null) {
+            try {
+              process.kill(orphanPid, 'SIGKILL')
+            } catch {
+              // Already exited.
+            }
+          }
+          return await fixture.launch()
+        }
+      } else {
+        await fixture.waitFor(
+          'app-server bridge ready (spawned)',
+          async () => {
+            const status = await fixture
+              .invoke<{ active?: boolean; bridgeReady?: boolean; ownership?: string }>(
+                'app.getAppServerBridgeStatus'
+              )
+              .catch(() => null)
+            return Boolean(status?.active && status?.bridgeReady && status?.ownership === 'spawned')
+          },
+          { timeoutMs: 30000 }
+        )
+      }
+      await readAppServerPid()
+      expect(await fixture.invoke('app.getAppServerCutoverSwitch')).toMatchObject({
+        enabled: true,
+        cloudCanonicalEnabled: true
+      })
+      return page
+    },
+    async closeApp() {
+      if (fixture.app) {
+        await closeDesktopApp(fixture.app).catch(() => undefined)
+        fixture.app = undefined
+        fixture.page = undefined
+      }
+    },
+    async invoke<T = unknown>(ipcChannel: string, ...args: unknown[]): Promise<T> {
+      const page = fixture.page!
+      await fixture.waitFor(
+        `window.ipc ready before invoking ${ipcChannel}`,
+        () => page.evaluate(() => Boolean(Reflect.get(window, 'ipc'))),
+        { timeoutMs: 15000 }
+      )
+      return page.evaluate(
+        ({ ipcChannel, args }) =>
+          (
+            window as unknown as {
+              ipc: { invoke: (c: string, ...a: unknown[]) => Promise<unknown> }
+            }
+          ).ipc.invoke(ipcChannel, ...args),
+        { ipcChannel, args }
+      ) as Promise<T>
+    },
+    async bridge<T = unknown>(method: string, ...args: unknown[]): Promise<T> {
+      const page = fixture.page!
+      return page.evaluate(
+        ({ method, args }) =>
+          (
+            window as unknown as {
+              __LODY_E2E_BRIDGE__: Record<string, (...a: unknown[]) => unknown>
+            }
+          ).__LODY_E2E_BRIDGE__[method](...args),
+        { method, args }
+      ) as Promise<T>
+    },
+    async presetPage({ roost }) {
+      const page = fixture.page!
+      await page.evaluate((enableRoost) => {
+        localStorage.setItem('lody-language', JSON.stringify('en'))
+        localStorage.setItem('lody-developer-mode-enabled', 'true')
+        localStorage.setItem('lody-roost-history-enabled', enableRoost ? 'true' : 'false')
+      }, roost)
+      await page.reload()
+      await fixture.waitFor(
+        'window.ipc ready after page reload',
+        () => page.evaluate(() => Boolean(Reflect.get(window, 'ipc'))),
+        { timeoutMs: 30000 }
+      )
+    },
+    async configure(configOpts?: { scriptedAcpArgs?: string[]; agentName?: string }) {
+      const page = fixture.page!
+      await fixture.waitFor('agent store ready', () => fixture.bridge('isAgentStoreReady'), {
+        timeoutMs: 25000
+      })
+      const project = await fixture.bridge<{ name: string }>('addLocalProject', projectDir)
+      await fixture.bridge('seedCustomAgent', {
+        name: configOpts?.agentName ?? 'Desktop Scripted ACP',
+        command: scriptedAcpBin,
+        args: [...(configOpts?.scriptedAcpArgs ?? []), '--event-log', acpEventLogPath]
+      })
+      await selectProject(page, project.name)
+      return { projectName: project.name }
+    },
+    async signInAndOpenWorkspace({ roost }) {
+      const page = await fixture.launch()
+      await fixture.invoke('auth.signInWithDevEmailPassword', {
+        email,
+        password,
+        rememberMe: true
+      })
+      await fixture.invoke('auth.setActive', { organizationId: workspaceId })
+      await fixture.presetPage({ roost })
+      await fixture.waitFor(
+        'renderer runtimeReady after sign-in',
+        () =>
+          page.evaluate(() =>
+            Boolean(
+              (
+                window as unknown as {
+                  __LODY_E2E_BRIDGE__?: { getState: () => { runtimeReady?: boolean } }
+                }
+              ).__LODY_E2E_BRIDGE__?.getState().runtimeReady
+            )
+          ),
+        { timeoutMs: 45000 }
+      )
+      await fixture.bridge('navigate', `/${workspaceSlug}/chat`)
+      await fixture.waitFor(
+        `workspace ${workspaceId} active and runtimeReady`,
+        async () => {
+          const state = await fixture
+            .bridge<{ workspaceId?: string; runtimeReady?: boolean }>('getState')
+            .catch(() => null)
+          return state?.workspaceId === workspaceId && state?.runtimeReady === true
+        },
+        { timeoutMs: 45000 }
+      )
+      await expect(page.locator(COMPOSER_SELECTOR).first()).toBeEditable({ timeout: 30000 })
+      return page
+    },
+    async readDaemonLines() {
+      return readJsonlFiles(join(dataDir, 'logs'), /^daemon-.*\.jsonl$/)
+    },
+    async assertSendChannel(checkOpts) {
+      const slice = (await fixture.readDaemonLines()).slice(checkOpts.traceBefore)
+      const result = assertMessageSendChannel({
+        daemonLines: slice,
+        sessionId: checkOpts.sessionId,
+        sessionFormat: checkOpts.sessionFormat,
+        kind: checkOpts.kind,
+        richReason: checkOpts.richReason,
+        label: checkOpts.label
+      })
+      channelChecks.push(result)
+      if (result.reportTag) {
+        options.testInfo.annotations.push({
+          type: result.status === 'allowed_legacy_rich' ? 'legacy-channel-allowed' : 'send-channel',
+          description: result.reportTag
+        })
+        console.log(`[send-channel] ${result.reportTag}`)
+      }
+      return result
+    },
+    async saveFailureArtifacts(prefix: string) {
+      artifactsSaved = true
+      await mkdir(artifactDir, { recursive: true })
+      const git = readGitInfo(repoRoot)
+      const faultEvents = proxy.getFaultLog()
+      const faultReplayPath = join(artifactDir, 'fault-sequence.json')
+      const replayPayload: FaultReplayFile = {
+        schemaVersion: 1,
+        recordedAt: new Date().toISOString(),
+        seed: roundSeed,
+        caseName,
+        events: faultEvents
+      }
+      await writeFile(faultReplayPath, `${JSON.stringify(replayPayload, null, 2)}\n`, 'utf8')
+
+      const rerunCommand = formatRerunCommand({
+        seed: roundSeed,
+        backend,
+        externalConfigPath,
+        spec: options.specFile,
+        grep: caseName,
+        appServerBin,
+        rustCliBin,
+        scriptedAcpBin,
+        electronDir,
+        commit: git.commit,
+        replayFaultsPath: faultEvents.length > 0 ? faultReplayPath : undefined
+      })
+      await writeFile(join(artifactDir, 'repro.txt'), `${rerunCommand}\n`, 'utf8')
+
+      // Capture all window screenshots + DOM structure + body text snapshot.
+      for (const [index, win] of (fixture.app?.windows() ?? []).entries()) {
+        await win
+          .screenshot({ path: join(artifactDir, `${prefix}-${index}.png`), timeout: 5000 })
+          .catch(() => undefined)
+        const html = await win.content().catch(() => '')
+        if (html) {
+          await writeFile(
+            join(artifactDir, `${prefix}-${index}-dom.html`),
+            redactText(html),
+            'utf8'
+          ).catch(() => undefined)
+        }
+        const text = await win
+          .locator('body')
+          .innerText({ timeout: 3000 })
+          .catch(() => '')
+        if (text) {
+          await writeFile(
+            join(artifactDir, `${prefix}-${index}-text.txt`),
+            redactText(text),
+            'utf8'
+          ).catch(() => undefined)
+        }
+      }
+
+      if (channelChecks.length > 0) {
+        await writeFile(
+          join(artifactDir, 'channel-report.json'),
+          `${JSON.stringify(channelChecks, null, 2)}\n`,
+          'utf8'
+        ).catch(() => undefined)
+      }
+      // Copy main-process + local app-server logs (redacted).
+      await copyLogsRedacted(join(dataDir, 'logs'), join(artifactDir, 'logs'))
+      await copyLogsRedacted(join(profileDir, 'logs'), join(artifactDir, 'main-process-logs'))
+
+      // Copy remote daemon logs when present.
+      if (remoteDataDir) {
+        await copyLogsRedacted(join(remoteDataDir, 'logs'), join(artifactDir, 'remote-daemon-logs'))
+      }
+
+      if (existsSync(consoleLogPath)) {
+        const raw = await readFile(consoleLogPath, 'utf8').catch(() => '')
+        await writeFile(join(artifactDir, 'console.log'), redactText(raw), 'utf8').catch(
+          () => undefined
+        )
+      }
+      await writeFile(
+        join(artifactDir, 'page-errors.json'),
+        `${JSON.stringify(fixture.pageErrors.map(redactText), null, 2)}\n`,
+        'utf8'
+      )
+
+      let acpRaw: Record<string, unknown>[] = []
+      if (acpEventLogPath && existsSync(acpEventLogPath)) {
+        const raw = await readFile(acpEventLogPath, 'utf8').catch(() => '')
+        await writeFile(join(artifactDir, 'acp-events.jsonl'), redactText(raw), 'utf8').catch(
+          () => undefined
+        )
+        acpRaw = raw
+          .split('\n')
+          .filter(Boolean)
+          .flatMap((line) => {
+            try {
+              return [JSON.parse(line) as Record<string, unknown>]
+            } catch {
+              return []
+            }
+          })
+      }
+
+      const proxyRequests = proxy.getRequestLog()
+      await writeFile(
+        join(artifactDir, 'proxy-requests.jsonl'),
+        `${proxyRequests.map((r) => JSON.stringify(r)).join('\n')}${proxyRequests.length ? '\n' : ''}`,
+        'utf8'
+      )
+
+      if (existsSync(backendLogPath)) {
+        const raw = await readFile(backendLogPath, 'utf8').catch(() => '')
+        await writeFile(join(artifactDir, 'backend.log'), redactText(raw), 'utf8').catch(
+          () => undefined
+        )
+      }
+
+      const envInfo = collectEnvironmentInfo({
+        roundSeed,
+        caseSeed,
+        caseName,
+        runId,
+        repeatIndex: Number(repeatLabel),
+        backend,
+        git,
+        ports: fixture.ports,
+        binaries: { appServerBin, rustCliBin, scriptedAcpBin, electronDir },
+        rerunCommand
+      })
+      await writeFile(
+        join(artifactDir, 'environment.json'),
+        `${JSON.stringify(envInfo, null, 2)}\n`,
+        'utf8'
+      )
+
+      const daemonLines = await readJsonlFiles(join(dataDir, 'logs'), /^daemon-.*\.jsonl$/)
+      const remoteDaemonLines = remoteDataDir
+        ? await readJsonlFiles(join(remoteDataDir, 'logs'), /^daemon-.*\.jsonl$/)
+        : []
+      const { events, diagnosis } = buildMergedTimeline({
+        uiEvents,
+        daemonLines,
+        remoteDaemonLines,
+        acpEvents: acpRaw,
+        proxyRequests,
+        faultEvents,
+        backendEvents
+      })
+      await writeFile(
+        join(artifactDir, 'timeline.jsonl'),
+        `${events.map((e) => JSON.stringify(redactValue(e))).join('\n')}${events.length ? '\n' : ''}`,
+        'utf8'
+      )
+      await writeFile(
+        join(artifactDir, 'diagnosis.json'),
+        `${JSON.stringify(redactValue(diagnosis), null, 2)}\n`,
+        'utf8'
+      )
+      await writeFile(
+        join(artifactDir, 'diagnosis.md'),
+        redactText(renderDiagnosisMarkdown(diagnosis, rerunCommand)),
+        'utf8'
+      )
+
+      console.error(`\n[acceptance-failure] ${caseName}`)
+      console.error(`[acceptance-failure] Artifacts: ${artifactDir}`)
+      console.error(`[acceptance-failure] Diagnosis: ${diagnosis.summary}`)
+      console.error(`[acceptance-failure] Rerun: ${rerunCommand}\n`)
+      return artifactDir
+    },
+    async dispose(failed: boolean) {
+      const testDidNotPass =
+        failed ||
+        (options.testInfo.status !== undefined &&
+          options.testInfo.status !== options.testInfo.expectedStatus)
+      if (testDidNotPass && !artifactsSaved) {
+        // Ensure artifacts are archived even when Playwright hard-times-out and skips catch blocks.
+        await fixture.saveFailureArtifacts('teardown-failure').catch(() => undefined)
+      }
+      proxy.setOffline(false, 'dispose')
+      if (fixture.app) {
+        await closeDesktopApp(fixture.app).catch(() => undefined)
+        fixture.app = undefined
+      }
+      // Check backend liveness BEFORE tearing down the mock server or sandbox.
+      let mockBackendEnvFault:
+        | { name: string; url: string; alive: boolean; error?: string }[]
+        | null = null
+      if (backend === 'mock' && server) {
+        const liveness = await checkBackendLiveness([
+          { name: 'mock', url: server.internalHttpOrigin }
+        ])
+        if (!liveness.ok) {
+          mockBackendEnvFault = liveness.endpoints
+        }
+      }
+      await box.close().catch(() => undefined)
+
+      // Check for lingering tracked processes after teardown.
+      const strayPids: Array<{ label: string; pid: number }> = []
+      for (const [key, pid] of trackedPids.entries()) {
+        if (isPidAlive(pid)) {
+          strayPids.push({ label: key.split(':')[0]!, pid })
+          try {
+            process.kill(pid, 'SIGKILL')
+          } catch {
+            // Already exited.
+          }
+        }
+      }
+      if (strayPids.length > 0 || failed) {
+        await mkdir(artifactDir, { recursive: true })
+        await writeFile(
+          join(artifactDir, 'stray-processes.json'),
+          `${JSON.stringify({ strayPids, checkedAt: new Date().toISOString() }, null, 2)}\n`,
+          'utf8'
+        ).catch(() => undefined)
+      }
+      if (!failed && !mockBackendEnvFault && process.env.LODY_E2E_KEEP_TMP !== '1') {
+        await rm(tmpRoot, { recursive: true, force: true }).catch(() => undefined)
+      }
+      if (mockBackendEnvFault) {
+        await recordEnvFault('after_case', 'Mock backend server died during or after case', {
+          endpoints: mockBackendEnvFault
+        })
+      }
+      if (backend === 'external' && externalEndpoints.length > 0) {
+        const liveness = await checkBackendLiveness(externalEndpoints)
+        if (!liveness.ok) {
+          await recordEnvFault(
+            'after_case',
+            'External backend endpoint died during or after case',
+            {
+              liveness
+            }
+          )
+        }
+      }
+      return { strayPids }
+    }
+  }
+  return fixture
+}

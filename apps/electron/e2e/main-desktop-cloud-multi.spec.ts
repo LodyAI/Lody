@@ -1,9 +1,8 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import { channel } from 'node:diagnostics_channel'
 import { existsSync } from 'node:fs'
 import { appendFile, cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { createServer } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import { deflateSync } from 'node:zlib'
 import {
@@ -13,6 +12,11 @@ import {
   type ElectronApplication,
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
+import { DEFAULT_RUST_LOG_FILTER } from './lib/cloud-fixture.mts'
+import { collectEnvironmentInfo, readGitInfo } from './lib/diagnostics.mts'
+import { selectProject as selectProjectShared } from './lib/host-endpoint.mts'
+import { redactText } from './lib/redact.mts'
+import { createSeededRng, deriveCaseSeed, resolveRoundSeed } from './lib/rng.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -30,8 +34,20 @@ const scriptedAcpBin =
   process.env.LODY_SCRIPTED_ACP_BIN?.trim() || join(dirname(appServerBin), 'lody-scripted-acp')
 
 const COMPOSER_SELECTOR = '#chat-prompt, [data-keyboard-nav="composer"]'
-const RUST_LOG_FILTER =
-  'warn,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_client::roost_index_client=debug,lody_engine::session_loro::roost=debug'
+const RUST_LOG_FILTER = process.env.RUST_LOG?.trim() || DEFAULT_RUST_LOG_FILTER
+
+const caseRngCache = new Map<string, ReturnType<typeof createSeededRng>>()
+
+function currentCaseRng() {
+  const info = test.info()
+  const key = `${info.testId}:${info.repeatEachIndex}`
+  let rng = caseRngCache.get(key)
+  if (!rng) {
+    rng = createSeededRng(deriveCaseSeed(resolveRoundSeed(), info.title))
+    caseRngCache.set(key, rng)
+  }
+  return rng
+}
 
 type SessionFormat = 'roost' | 'loro'
 
@@ -54,21 +70,6 @@ interface AcpEvent {
   marker?: string
   outcome?: string
   stop_reason?: string
-}
-
-function getFreePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const server = createServer()
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address()
-      if (!addr || typeof addr === 'string') {
-        server.close(() => reject(new Error('Failed to bind ephemeral port')))
-        return
-      }
-      server.close(() => resolvePort(addr.port))
-    })
-    server.on('error', reject)
-  })
 }
 
 function crc32(buf: Buffer): number {
@@ -328,16 +329,22 @@ async function createDesktopClient(ctx: SelfhostContext, label: string): Promise
     reactErrors: [],
     label,
     async launch() {
-      const localHostPort = await getFreePort()
+      // On Unix, omit LODY_E2E_LOCAL_CLI_HOST_PORT to use a per-dataDir Unix socket (no port race).
+      const hostEndpointEnv: Record<string, string> =
+        process.platform === 'win32'
+          ? {
+              LODY_E2E_LOCAL_CLI_HOST_PIPE: String.raw`\\.\pipe\lody-e2e-${box.runId}-${Date.now()}`
+            }
+          : {}
       const env = box.env({
+        ...hostEndpointEnv,
         HOME: homeDir,
         XDG_STATE_HOME: xdgStateDir,
         LODY_PLATFORM: 'cloud',
         LODY_DESKTOP_APP_SERVER: '1',
         LODY_CLI_RUNTIME: 'rust-strict',
         LODY_E2E: '1',
-        LODY_E2E_SHOW_WINDOW: '1',
-        LODY_E2E_LOCAL_CLI_HOST_PORT: String(localHostPort),
+        ...(process.env.LODY_E2E_SHOW_WINDOW === '1' ? { LODY_E2E_SHOW_WINDOW: '1' } : {}),
         LODY_E2E_SELFHOST_URL: ctx.url,
         LODY_E2EE_DEV_CUSTODY: '1',
         LODY_APP_SERVER_BIN: appServerBin,
@@ -492,10 +499,36 @@ async function createDesktopClient(ctx: SelfhostContext, label: string): Promise
         }).catch(() => undefined)
       }
       if (existsSync(consoleLogPath)) {
-        await cp(consoleLogPath, test.info().outputPath(`console-${label}.log`)).catch(
-          () => undefined
-        )
+        const raw = await readFile(consoleLogPath, 'utf8').catch(() => '')
+        await writeFile(
+          test.info().outputPath(`console-${label}.log`),
+          redactText(raw),
+          'utf8'
+        ).catch(() => undefined)
       }
+      if (ctx.server.dataDir && existsSync(join(ctx.server.dataDir, 'logs'))) {
+        await cp(
+          join(ctx.server.dataDir, 'logs'),
+          test.info().outputPath(`remote-daemon-logs-${label}`),
+          {
+            recursive: true
+          }
+        ).catch(() => undefined)
+      }
+      const roundSeed = resolveRoundSeed()
+      const caseName = test.info().title
+      const envInfo = collectEnvironmentInfo({
+        roundSeed,
+        caseSeed: deriveCaseSeed(roundSeed, caseName),
+        caseName,
+        label,
+        git: readGitInfo(repoRoot)
+      })
+      await writeFile(
+        test.info().outputPath(`environment-${label}.json`),
+        `${JSON.stringify(envInfo, null, 2)}\n`,
+        'utf8'
+      ).catch(() => undefined)
     },
     async dispose(failed: boolean) {
       if (client.app) {
@@ -520,15 +553,7 @@ async function createDesktopClient(ctx: SelfhostContext, label: string): Promise
 }
 
 async function selectProject(page: Page, projectName: string): Promise<void> {
-  const pick = page.getByRole('button', { name: 'Select a project' })
-  if (await pick.isVisible().catch(() => false)) {
-    await pick.click()
-    await page.getByPlaceholder('Search projects').fill(projectName)
-    await page.getByText(projectName, { exact: true }).first().click({ timeout: 5000 })
-  }
-  await expect(page.getByRole('button', { name: projectName, exact: true })).toBeVisible({
-    timeout: 15000
-  })
+  await selectProjectShared(page, projectName)
 }
 
 async function navigateToSession(
@@ -565,7 +590,7 @@ async function createSessionOfFormat(
 
   const composer = page.locator(COMPOSER_SELECTOR).first()
   const sendButton = page.getByTestId('composer-send')
-  const seedToken = `${format}-${label}-${randomUUID().slice(0, 8)}`
+  const seedToken = `${format}-${label}-${currentCaseRng().uuid().slice(0, 8)}`
   await composer.fill(`[MARK:${seedToken}]`)
   await expect(sendButton).toBeEnabled({ timeout: 15000 })
   await sendButton.click()
@@ -636,7 +661,7 @@ for (const format of ['roost', 'loro'] as const) {
       })
 
       // Live update: send from window 1 -> window 2 sees the reply without reloading.
-      const syncToken = `mw-sync-${format}-${randomUUID().slice(0, 8)}`
+      const syncToken = `mw-sync-${format}-${currentCaseRng().uuid().slice(0, 8)}`
       await page1.locator(COMPOSER_SELECTOR).first().fill(`[MARK:${syncToken}]`)
       await page1.getByTestId('composer-send').click()
       await expect(
@@ -653,8 +678,8 @@ for (const format of ['roost', 'loro'] as const) {
       ).toBeVisible({ timeout: 30000 })
 
       // Cross-window Stop: start held turn in window 1, stop from window 2.
-      const holdBarrier = join(d.tmpRoot, `mw-hold-${format}-${randomUUID()}`)
-      const holdToken = `mw-hold-${format}-${randomUUID().slice(0, 8)}`
+      const holdBarrier = join(d.tmpRoot, `mw-hold-${format}-${currentCaseRng().uuid()}`)
+      const holdToken = `mw-hold-${format}-${currentCaseRng().uuid().slice(0, 8)}`
       await page1
         .locator(COMPOSER_SELECTOR)
         .first()
@@ -679,8 +704,8 @@ for (const format of ['roost', 'loro'] as const) {
 
       // Independent drafts across different sessions (window 1 on A, window 2 on B).
       await navigateToSession(page2, d, ctx.workspaceSlug, sessionB)
-      const draftA = `draft-win1-${format}-${randomUUID().slice(0, 8)}`
-      const draftB = `draft-win2-${format}-${randomUUID().slice(0, 8)}`
+      const draftA = `draft-win1-${format}-${currentCaseRng().uuid().slice(0, 8)}`
+      const draftB = `draft-win2-${format}-${currentCaseRng().uuid().slice(0, 8)}`
       await page1.locator(COMPOSER_SELECTOR).first().fill(draftA)
       await page2.locator(COMPOSER_SELECTOR).first().fill(draftB)
       await page1.waitForTimeout(600)
@@ -733,7 +758,7 @@ test('workspace switch & sign-out/sign-in: no data leak, releases old views, res
     await waitForRuntimeReady(page)
 
     // Rename WS1 sessions so sidebar checks are unambiguous.
-    const ws1RoostTitle = `WS1 Roost ${randomUUID().slice(0, 6)}`
+    const ws1RoostTitle = `WS1 Roost ${currentCaseRng().uuid().slice(0, 6)}`
     await d.bridge('navigate', `/${ctx.workspaceSlug}/chat`)
     await expect(page.locator(`[data-sidebar-session-id="${roostWs1}"]`)).toBeVisible({
       timeout: 20000
@@ -756,23 +781,38 @@ test('workspace switch & sign-out/sign-in: no data leak, releases old views, res
       timeout: 15000
     })
 
-    // Create a second plaintext workspace for the same user.
-    const ws2Slug = `ws-second-${randomUUID().slice(0, 6)}`
-    const createRes = await d.invoke<{ data?: { id?: string; slug?: string } }>(
-      'auth.createOrganization',
-      { name: 'Second Workspace', slug: ws2Slug }
-    )
-    const ws2Id = createRes?.data?.id
-    expect(typeof ws2Id).toBe('string')
-
+    // Create a second plaintext workspace through the UI flow so refetchOrganizationState() stays in sync.
+    const ws2Slug = `ws-second-${currentCaseRng().uuid().slice(0, 6)}`
+    const ws2Name = 'Second Workspace'
     const traceBeforeSwitch = (await readDaemonTrace(d.dataDir)).length
 
-    // Switch to Workspace 2.
-    await d.invoke('auth.setActive', { organizationId: ws2Id })
-    await d.bridge('navigate', `/${ws2Slug}/chat`)
+    await d.bridge('navigate', '/workspace/create?allowExisting=true')
+    await expect(page.getByTestId('create-workspace-page')).toBeVisible({ timeout: 20000 })
+    await page.locator('#workspace-name').fill(ws2Name)
+    await page.locator('#workspace-slug').fill(ws2Slug)
+    const createWsBtn = page.getByRole('button', { name: /Create workspace/i }).first()
+    await expect(createWsBtn).toBeEnabled({ timeout: 15000 })
+    await createWsBtn.click()
+
     await expect
-      .poll(() => d.bridge('getState'), { timeout: 45000 })
-      .toMatchObject({ workspaceId: ws2Id, runtimeReady: true })
+      .poll(
+        async () => {
+          const state = (await d.bridge('getState')) as {
+            workspaceId?: string
+            runtimeReady?: boolean
+          }
+          return (
+            state.runtimeReady === true &&
+            Boolean(state.workspaceId) &&
+            state.workspaceId !== ctx.workspaceId
+          )
+        },
+        { timeout: 45000 }
+      )
+      .toBe(true)
+    const ws2Id = ((await d.bridge('getState')) as { workspaceId: string }).workspaceId
+    expect(typeof ws2Id).toBe('string')
+    expect(ws2Id).not.toBe(ctx.workspaceId)
 
     // WS1 sessions must NOT leak into WS2 sidebar.
     await expect(page.locator(`[data-sidebar-session-id="${roostWs1}"]`)).toHaveCount(0, {
@@ -842,7 +882,7 @@ test('workspace switch & sign-out/sign-in: no data leak, releases old views, res
         .getByText(roostWs1Token, { exact: false })
         .first()
     ).toBeVisible({ timeout: 30000 })
-    const roostAfter = `roost-relogin-${randomUUID().slice(0, 8)}`
+    const roostAfter = `roost-relogin-${currentCaseRng().uuid().slice(0, 8)}`
     await page.locator(COMPOSER_SELECTOR).first().fill(`[MARK:${roostAfter}]`)
     await page.getByTestId('composer-send').click()
     await expect(
@@ -860,7 +900,7 @@ test('workspace switch & sign-out/sign-in: no data leak, releases old views, res
         .getByText(loroWs1Token, { exact: false })
         .first()
     ).toBeVisible({ timeout: 30000 })
-    const loroAfter = `loro-relogin-${randomUUID().slice(0, 8)}`
+    const loroAfter = `loro-relogin-${currentCaseRng().uuid().slice(0, 8)}`
     await page.locator(COMPOSER_SELECTOR).first().fill(`[MARK:${loroAfter}]`)
     await page.getByTestId('composer-send').click()
     await expect(
@@ -911,7 +951,7 @@ for (const format of ['roost', 'loro'] as const) {
       await navigateToSession(pageB, b, ctx.workspaceSlug, sessionId)
 
       // A sends -> B sees reply live.
-      const liveToken = `dual-live-${format}-${randomUUID().slice(0, 8)}`
+      const liveToken = `dual-live-${format}-${currentCaseRng().uuid().slice(0, 8)}`
       await pageA.locator(COMPOSER_SELECTOR).first().fill(`[MARK:${liveToken}]`)
       await pageA.getByTestId('composer-send').click()
       await expect(
@@ -922,7 +962,7 @@ for (const format of ['roost', 'loro'] as const) {
       ).toBeVisible({ timeout: 30000 })
 
       // A renames -> B sees renamed title live.
-      const renamed = `Dual ${format} ${randomUUID().slice(0, 6)}`
+      const renamed = `Dual ${format} ${currentCaseRng().uuid().slice(0, 6)}`
       await rowA().click({ button: 'right' })
       await pageA
         .getByRole('menuitem', { name: /^(Rename|重命名)$/u })
@@ -994,8 +1034,8 @@ for (const format of ['roost', 'loro'] as const) {
       const raceRounds = format === 'loro' ? 10 : 1
       const raceTokens: Array<{ tokA: string; tokB: string }> = []
       for (let round = 0; round < raceRounds; round += 1) {
-        const tokA = `dual-race-a-${format}-r${round}-${randomUUID().slice(0, 8)}`
-        const tokB = `dual-race-b-${format}-r${round}-${randomUUID().slice(0, 8)}`
+        const tokA = `dual-race-a-${format}-r${round}-${currentCaseRng().uuid().slice(0, 8)}`
+        const tokB = `dual-race-b-${format}-r${round}-${currentCaseRng().uuid().slice(0, 8)}`
         raceTokens.push({ tokA, tokB })
         await pageA.locator(COMPOSER_SELECTOR).first().fill(`[MARK:${tokA}]`)
         await pageB.locator(COMPOSER_SELECTOR).first().fill(`[MARK:${tokB}]`)
@@ -1126,8 +1166,8 @@ for (const format of ['roost', 'loro'] as const) {
         .toBe('match')
 
       // Simultaneous stop from A and B on a held turn.
-      const holdBarrier = join(a.tmpRoot, `dual-stop-${format}-${randomUUID()}`)
-      const holdToken = `dual-hold-${format}-${randomUUID().slice(0, 8)}`
+      const holdBarrier = join(a.tmpRoot, `dual-stop-${format}-${currentCaseRng().uuid()}`)
+      const holdToken = `dual-hold-${format}-${currentCaseRng().uuid().slice(0, 8)}`
       await pageA
         .locator(COMPOSER_SELECTOR)
         .first()
@@ -1258,26 +1298,7 @@ for (const format of ['roost', 'loro'] as const) {
       // Select the remote daemon's machine/project/agent (NOT Desktop's embedded local daemon).
       const remoteProjectName = ctx.projectDir.split('/').at(-1)!
       console.log(`[multi:remote-${format}] 4. selecting remote project ${remoteProjectName}`)
-      await expect
-        .poll(
-          async () => {
-            const pick = page.getByRole('button', { name: 'Select a project' })
-            if (await pick.isVisible().catch(() => false)) {
-              await pick.click()
-              await page.getByPlaceholder('Search projects').fill(remoteProjectName)
-              const item = page.getByText(remoteProjectName, { exact: true }).first()
-              if (await item.isVisible({ timeout: 2000 }).catch(() => false)) {
-                await item.click()
-                return true
-              }
-              await page.keyboard.press('Escape')
-              return false
-            }
-            return page.getByRole('button', { name: remoteProjectName, exact: true }).isVisible()
-          },
-          { timeout: 35000, intervals: [500, 1000] }
-        )
-        .toBe(true)
+      await selectProjectShared(page, remoteProjectName, { timeoutMs: 35000 })
       console.log(`[multi:remote-${format}] 5. remote project selected`)
 
       const composer = page.locator(COMPOSER_SELECTOR).first()
@@ -1286,7 +1307,7 @@ for (const format of ['roost', 'loro'] as const) {
       const viewport = page.locator('[data-conversation-scroll-engine]')
 
       // 1. Send + streaming reply executed by remote daemon.
-      const streamToken = `rem-stream-${format}-${randomUUID().slice(0, 8)}`
+      const streamToken = `rem-stream-${format}-${currentCaseRng().uuid().slice(0, 8)}`
       await composer.fill(`[MARK:${streamToken}]`)
       await expect(sendButton).toBeEnabled({ timeout: 15000 })
       await sendButton.click()
@@ -1310,8 +1331,8 @@ for (const format of ['roost', 'loro'] as const) {
         .toBe(true)
 
       // 2. Streaming hold + Stop on remote daemon.
-      const holdBarrier = join(d.tmpRoot, `rem-hold-${format}-${randomUUID()}`)
-      const holdToken = `rem-hold-${format}-${randomUUID().slice(0, 8)}`
+      const holdBarrier = join(d.tmpRoot, `rem-hold-${format}-${currentCaseRng().uuid()}`)
+      const holdToken = `rem-hold-${format}-${currentCaseRng().uuid().slice(0, 8)}`
       await composer.fill(`[MARK:${holdToken}] [SCRIPTED:HOLD:${holdBarrier}]`)
       await expect(sendButton).toBeEnabled({ timeout: 15000 })
       await sendButton.click()
@@ -1335,9 +1356,9 @@ for (const format of ['roost', 'loro'] as const) {
       await expect(stopButton).toBeHidden({ timeout: 20000 })
 
       // 3. Queue on remote daemon.
-      const qHoldBarrier = join(d.tmpRoot, `rem-qhold-${format}-${randomUUID()}`)
-      const qHoldToken = `rem-qhold-${format}-${randomUUID().slice(0, 8)}`
-      const qFollowToken = `rem-qfollow-${format}-${randomUUID().slice(0, 8)}`
+      const qHoldBarrier = join(d.tmpRoot, `rem-qhold-${format}-${currentCaseRng().uuid()}`)
+      const qHoldToken = `rem-qhold-${format}-${currentCaseRng().uuid().slice(0, 8)}`
+      const qFollowToken = `rem-qfollow-${format}-${currentCaseRng().uuid().slice(0, 8)}`
       await composer.fill(`[MARK:${qHoldToken}] [SCRIPTED:HOLD:${qHoldBarrier}]`)
       await sendButton.click()
       await expect
@@ -1357,12 +1378,12 @@ for (const format of ['roost', 'loro'] as const) {
       const pngBytes = makeSolidPng(0x33, 0x66, 0x99)
       const pngSha = sha256Hex(pngBytes)
       const pngPath = join(d.tmpRoot, `rem-${format}.png`)
-      const txtBytes = Buffer.from(`remote file ${format} ${randomUUID()}\n`, 'utf8')
+      const txtBytes = Buffer.from(`remote file ${format} ${currentCaseRng().uuid()}\n`, 'utf8')
       const txtSha = sha256Hex(txtBytes)
       const txtPath = join(d.tmpRoot, `rem-${format}.txt`)
       await writeFile(pngPath, pngBytes)
       await writeFile(txtPath, txtBytes)
-      const attMarker = `rem-att-${format}-${randomUUID().slice(0, 8)}`
+      const attMarker = `rem-att-${format}-${currentCaseRng().uuid().slice(0, 8)}`
       await page.locator('input[type="file"][multiple]').first().setInputFiles([pngPath, txtPath])
       await composer.fill(`[MARK:${attMarker}] [SCRIPTED:INSPECT_ATTACHMENTS]`)
       await expect(sendButton).toBeEnabled({ timeout: 20000 })
@@ -1379,7 +1400,7 @@ for (const format of ['roost', 'loro'] as const) {
 
       // 5. Remote machine goes offline -> send -> observe UI -> restore online -> delivered exactly once.
       await ctx.server.stopDaemon!()
-      const offlineToken = `rem-offline-${format}-${randomUUID().slice(0, 8)}`
+      const offlineToken = `rem-offline-${format}-${currentCaseRng().uuid().slice(0, 8)}`
       await page.waitForTimeout(1000)
       await composer.fill(`[MARK:${offlineToken}]`)
       const sendEnabledOffline = await sendButton.isEnabled().catch(() => false)

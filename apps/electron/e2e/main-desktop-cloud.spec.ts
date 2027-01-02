@@ -1,37 +1,31 @@
-import { createHash, randomUUID } from 'node:crypto'
-import { channel } from 'node:diagnostics_channel'
+import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { appendFile, cp, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
-import type { IncomingMessage, ServerResponse } from 'node:http'
-import { createServer } from 'node:net'
+import { readdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { deflateSync } from 'node:zlib'
 import {
   test,
   expect,
-  _electron,
   type ElectronApplication,
-  type Page
+  type Page,
+  type TestInfo
 } from '../../../e2e/node_modules/@playwright/test'
+import {
+  COMPOSER_SELECTOR,
+  createCloudAcceptanceFixture,
+  type CloudAcceptanceFixture
+} from './lib/cloud-fixture.mts'
+import { selectProject } from './lib/host-endpoint.mts'
 
+const SPEC_FILE = 'main-desktop-cloud.spec.ts'
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
-const mainEntry = join(electronDir, 'out/main/index.js')
-const executablePath = require('electron') as string
 
 const defaultTargetBin = (name: string) =>
   join(repoRoot, 'apps/cli-rs/target/main-desktop-cloud/debug', name)
 const appServerBin = process.env.LODY_APP_SERVER_BIN?.trim() || defaultTargetBin('lody-app-server')
-const rustCliBin =
-  process.env.LODY_PARITY_RUST_BIN?.trim() ||
-  process.env.LODY_RUST_CLI_BIN?.trim() ||
-  defaultTargetBin('lody')
 const scriptedAcpBin =
   process.env.LODY_SCRIPTED_ACP_BIN?.trim() || join(dirname(appServerBin), 'lody-scripted-acp')
-
-const COMPOSER_SELECTOR = '#chat-prompt, [data-keyboard-nav="composer"]'
-const RUST_LOG_FILTER =
-  'warn,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_client::roost_index_client=debug,lody_engine::session_loro::roost=debug'
 
 // Roost history/send/stop must never fall back to legacy desktopWorkspace.roost* or next* RPCs.
 const FORBIDDEN_ROOST_READ_SEND_OPS: RegExp[] = [
@@ -70,23 +64,11 @@ interface AcpEvent {
   stop_reason?: string
 }
 
-function getFreePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const server = createServer()
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address()
-      if (!addr || typeof addr === 'string') {
-        server.close(() => reject(new Error('Failed to bind ephemeral port')))
-        return
-      }
-      server.close(() => resolvePort(addr.port))
-    })
-    server.on('error', reject)
-  })
-}
+let tempWriteCounter = 0
 
 function writeAtomic(filePath: string, content: string): Promise<void> {
-  const tmpPath = `${filePath}.${randomUUID()}.tmp`
+  tempWriteCounter += 1
+  const tmpPath = `${filePath}.${tempWriteCounter}.tmp`
   return writeFile(tmpPath, content, 'utf8').then(() => rename(tmpPath, filePath))
 }
 
@@ -239,188 +221,41 @@ function routePath(page: Page): string {
   return new URL(page.url()).hash.slice(1).split('?')[0] ?? ''
 }
 
-interface CloudDesktopFixture {
-  readonly tmpRoot: string
-  readonly dataDir: string
-  readonly homeDir: string
-  readonly profileDir: string
-  readonly xdgStateDir: string
-  readonly consoleLogPath: string
-  readonly url: string
-  readonly workspaceId: string
-  readonly workspaceSlug: string
-  readonly acpEventLogPath: string
-  readonly projectDir: string
-  readonly email: string
-  readonly password: string
-  readonly userId: string
-  readonly pageErrors: string[]
+interface CloudDesktopFixture extends CloudAcceptanceFixture {
   readonly reactErrors: string[]
   readonly canonicalBusyErrors: string[]
-  app?: ElectronApplication
-  page?: Page
-  launch(): Promise<Page>
-  invoke<T = unknown>(channel: string, ...args: unknown[]): Promise<T>
-  bridge<T = unknown>(method: string, ...args: unknown[]): Promise<T>
-  presetPage(options?: { roost?: boolean }): Promise<void>
   configure(options?: { extraAcpArgs?: string[] }): Promise<{ projectName: string }>
-  signInAndOpenWorkspace(options?: { roost?: boolean }): Promise<Page>
-  saveFailureArtifacts(prefix: string): Promise<void>
-  dispose(failed: boolean): Promise<void>
 }
 
-async function createPlaintextCloudDesktop(): Promise<CloudDesktopFixture> {
-  await import('../scripts/node-test-ts-resolve.mjs')
-  const { startMobileSelfhostServer } =
-    await import('../../cli-rs/parity-e2e/mobile-selfhost-server.mts')
-  const { createIsolatedE2eeSandbox } = await import('../../cli-rs/parity-e2e/e2ee-e2e-lib.mts')
-
-  const server = await startMobileSelfhostServer({
-    port: 0,
-    httpOnly: true,
-    publicUrl: '',
-    startDaemon: false,
-    seedE2ee: false
+async function createPlaintextCloudDesktop(testInfo: TestInfo): Promise<CloudDesktopFixture> {
+  const base = await createCloudAcceptanceFixture({
+    testInfo,
+    specFile: SPEC_FILE,
+    showWindow: process.env.LODY_E2E_SHOW_WINDOW === '1'
   })
-  const {
-    convexUrl: url,
-    workspaceId,
-    workspaceSlug,
-    testAccount: { email, password, userId }
-  } = server.readyInfo
-
-  const box = createIsolatedE2eeSandbox()
-  box.own(server.close)
-  const tmpRoot = box.root
-  const dataDir = box.dataDir
-  const homeDir = join(tmpRoot, 'home')
-  const profileDir = join(tmpRoot, 'profile')
-  const xdgStateDir = join(tmpRoot, 'xdg-state')
-  const consoleLogPath = join(tmpRoot, 'console.log')
-  await mkdir(homeDir, { recursive: true })
-  await mkdir(profileDir, { recursive: true })
-  await mkdir(xdgStateDir, { recursive: true })
-  await writeFile(
-    join(profileDir, 'onboarding-state.json'),
-    JSON.stringify({ completed: true }, null, 2),
-    'utf8'
-  )
-
-  // Electron net.fetch and the built file:// renderer send opaque origins.
-  const requests = channel('http.server.request.start')
-  const observe = (event: unknown) => {
-    const { request, response } = event as { request: IncomingMessage; response: ServerResponse }
-    if (request.socket.localPort !== Number(new URL(url).port)) return
-    if (request.headers.origin === 'null' || request.headers.origin === 'file://') {
-      response.setHeader('Access-Control-Allow-Origin', request.headers.origin)
-      response.setHeader('Access-Control-Allow-Credentials', 'true')
-      response.setHeader(
-        'Access-Control-Allow-Methods',
-        'GET, POST, PUT, HEAD, PATCH, DELETE, OPTIONS'
-      )
-      response.setHeader(
-        'Access-Control-Allow-Headers',
-        request.headers['access-control-request-headers'] ?? 'Content-Type'
-      )
-      response.setHeader(
-        'Access-Control-Expose-Headers',
-        'Set-Better-Auth-Cookie, Stream-Next-Offset, Stream-Up-To-Date, Stream-End-Offset, Stream-Server-Time-Ms, Stream-SSE-Data-Encoding'
-      )
-    }
-  }
-  requests.subscribe(observe)
-  box.own(async () => {
-    requests.unsubscribe(observe)
-  })
-
+  const reactErrors: string[] = []
+  const canonicalBusyErrors: string[] = []
   const fixture: CloudDesktopFixture = {
-    tmpRoot,
-    dataDir,
-    homeDir,
-    profileDir,
-    xdgStateDir,
-    consoleLogPath,
-    url,
-    workspaceId,
-    workspaceSlug,
-    acpEventLogPath: server.acpEventLogPath,
-    projectDir: server.projectDir,
-    email,
-    password,
-    userId,
-    pageErrors: [],
-    reactErrors: [],
-    canonicalBusyErrors: [],
+    ...base,
+    reactErrors,
+    canonicalBusyErrors,
     async launch() {
-      const localHostPort = await getFreePort()
-      const env = box.env({
-        HOME: homeDir,
-        XDG_STATE_HOME: xdgStateDir,
-        LODY_PLATFORM: 'cloud',
-        LODY_DESKTOP_APP_SERVER: '1',
-        LODY_CLI_RUNTIME: 'rust-strict',
-        LODY_E2E: '1',
-        LODY_E2E_SHOW_WINDOW: '1',
-        LODY_E2E_LOCAL_CLI_HOST_PORT: String(localHostPort),
-        LODY_E2E_SELFHOST_URL: url,
-        LODY_E2EE_DEV_CUSTODY: '1',
-        LODY_APP_SERVER_BIN: appServerBin,
-        LODY_RUST_CLI_BIN: rustCliBin,
-        LODY_PARITY_RUST_BIN: rustCliBin,
-        LODY_SCRIPTED_ACP_BIN: scriptedAcpBin,
-        LODY_ELECTRON_USER_DATA_DIR: profileDir,
-        LODY_ELECTRON_PLAINTEXT_AUTH_STORAGE: '1',
-        LODY_ELECTRON_DISABLE_SHELL_ENV: '1',
-        LODY_ELECTRON_DISABLE_SYSTEM_PROXY_ENV: '1',
-        RUST_LOG: RUST_LOG_FILTER
-      })
-      delete env.LODY_NEXT
-
-      const app = await _electron.launch({
-        executablePath,
-        cwd: electronDir,
-        env,
-        args: [
-          ...(process.platform === 'linux' && (process.env.CI || process.getuid?.() === 0)
-            ? ['--no-sandbox', '--disable-dev-shm-usage']
-            : []),
-          mainEntry,
-          '--user-data-dir=' + profileDir,
-          '--lang=en-US',
-          '--disable-background-networking',
-          '--no-proxy-server',
-          '--use-mock-keychain',
-          '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1'
-        ],
-        timeout: 60000
-      })
-      fixture.app = app
-
-      const electronCtx = app.context()
-      electronCtx.on('weberror', (err) => {
-        fixture.pageErrors.push(err.error().message)
-      })
+      const page = await base.launch()
+      fixture.app = base.app
+      fixture.page = page
+      const electronCtx = base.app!.context()
       electronCtx.on('console', (msg) => {
         const text = msg.text()
         if (
           msg.type() === 'error' &&
           /react error|react-dom|react\.dev\/errors|error occurred in the </i.test(text)
         ) {
-          fixture.reactErrors.push(text)
+          reactErrors.push(text)
         }
         if (msg.type() === 'error' && /CanonicalClientError:\s*busy/i.test(text)) {
-          fixture.canonicalBusyErrors.push(text)
+          canonicalBusyErrors.push(text)
         }
-        void appendFile(consoleLogPath, `[${msg.type()}] ${text}\n`)
       })
-
-      const page = await app.firstWindow({ timeout: 60000 })
-      fixture.page = page
-      page.on('dialog', (dialog) => {
-        const action = dialog.type() === 'beforeunload' ? dialog.accept() : dialog.dismiss()
-        void action.catch(() => undefined)
-      })
-      await page.waitForFunction(() => !!Reflect.get(window, 'ipc'), undefined, { timeout: 30000 })
       expect(
         await page.evaluate(
           () =>
@@ -430,142 +265,69 @@ async function createPlaintextCloudDesktop(): Promise<CloudDesktopFixture> {
               }
             ).__LODY_CLOUD_ENDPOINTS__?.VITE_CONVEX_DEPLOY_URL
         )
-      ).toBe(url)
-      await expect
-        .poll(() => fixture.invoke('app.getAppServerBridgeStatus'), { timeout: 30000 })
-        .toMatchObject({ active: true, bridgeReady: true, ownership: 'spawned' })
-      expect(await fixture.invoke('app.getAppServerCutoverSwitch')).toMatchObject({
-        enabled: true,
-        cloudCanonicalEnabled: true
-      })
+      ).toBe(base.proxy.url)
       return page
     },
-    async invoke<T = unknown>(ipcChannel: string, ...args: unknown[]): Promise<T> {
-      const page = fixture.page!
-      await page.waitForFunction(() => !!Reflect.get(window, 'ipc'))
-      return page.evaluate(
-        ({ ipcChannel, args }) =>
-          (
-            window as unknown as {
-              ipc: { invoke: (c: string, ...a: unknown[]) => Promise<unknown> }
-            }
-          ).ipc.invoke(ipcChannel, ...args),
-        { ipcChannel, args }
-      ) as Promise<T>
-    },
-    async bridge<T = unknown>(method: string, ...args: unknown[]): Promise<T> {
-      const page = fixture.page!
-      return page.evaluate(
-        ({ method, args }) =>
-          (
-            window as unknown as {
-              __LODY_E2E_BRIDGE__: Record<string, (...a: unknown[]) => unknown>
-            }
-          ).__LODY_E2E_BRIDGE__[method](...args),
-        { method, args }
-      ) as Promise<T>
-    },
-    async presetPage({ roost = true } = {}) {
-      const page = fixture.page!
-      await page.evaluate((enableRoost) => {
-        localStorage.setItem('lody-language', JSON.stringify('en'))
-        localStorage.setItem('lody-developer-mode-enabled', 'true')
-        localStorage.setItem('lody-roost-history-enabled', enableRoost ? 'true' : 'false')
-      }, roost)
-      await page.reload()
-      await page.waitForFunction(() => !!Reflect.get(window, 'ipc'), undefined, { timeout: 30000 })
-    },
-    async configure(options) {
-      const page = fixture.page!
-      await expect.poll(() => fixture.bridge('isAgentStoreReady'), { timeout: 25000 }).toBe(true)
-      const project = await fixture.bridge<{ name: string }>('addLocalProject', server.projectDir)
-      await fixture.bridge('seedCustomAgent', {
-        name: 'Desktop Scripted ACP',
-        command: scriptedAcpBin,
-        args: ['--event-log', server.acpEventLogPath, ...(options?.extraAcpArgs ?? [])]
-      })
-      const pick = page.getByRole('button', { name: 'Select a project' })
-      if (await pick.isVisible().catch(() => false)) {
-        await pick.click()
-        await page.getByPlaceholder('Search projects').fill(project.name)
-        await page.getByText(project.name, { exact: true }).first().click({ timeout: 5000 })
-      }
-      await expect(page.getByRole('button', { name: project.name, exact: true })).toBeVisible({
-        timeout: 15000
-      })
-      return { projectName: project.name }
+    async configure(options?: { extraAcpArgs?: string[] }) {
+      return base.configure({ scriptedAcpArgs: options?.extraAcpArgs })
     },
     async signInAndOpenWorkspace({ roost = true } = {}) {
       const page = await fixture.launch()
       const login = await fixture.invoke<{ data?: { user?: { id?: string } } }>(
         'auth.signInWithDevEmailPassword',
-        { email, password, rememberMe: true }
+        { email: base.email, password: base.password, rememberMe: true }
       )
-      expect(login.data?.user?.id).toBe(userId)
-      expect(await fixture.invoke('auth.getLoginState')).toMatchObject({
-        phase: 'authenticated',
-        session: { user: { id: userId } }
-      })
-      await fixture.invoke('auth.setActive', { organizationId: workspaceId })
+      if (base.userId) {
+        expect(login.data?.user?.id).toBe(base.userId)
+        expect(await fixture.invoke('auth.getLoginState')).toMatchObject({
+          phase: 'authenticated',
+          session: { user: { id: base.userId } }
+        })
+      }
+      await fixture.invoke('auth.setActive', { organizationId: base.workspaceId })
       await fixture.presetPage({ roost })
-      await page.waitForFunction(
+      await base.waitFor(
+        'renderer runtimeReady after sign-in',
         () =>
-          (
-            window as unknown as {
-              __LODY_E2E_BRIDGE__?: { getState: () => { runtimeReady?: boolean } }
-            }
-          ).__LODY_E2E_BRIDGE__?.getState().runtimeReady,
-        undefined,
-        { timeout: 45000 }
+          page.evaluate(() =>
+            Boolean(
+              (
+                window as unknown as {
+                  __LODY_E2E_BRIDGE__?: { getState: () => { runtimeReady?: boolean } }
+                }
+              ).__LODY_E2E_BRIDGE__?.getState().runtimeReady
+            )
+          ),
+        { timeoutMs: 45000 }
       )
-      await fixture.bridge('navigate', `/${workspaceSlug}/chat`)
-      await expect
-        .poll(() => fixture.bridge('getState'), { timeout: 45000 })
-        .toMatchObject({ workspaceId, runtimeReady: true })
+      await fixture.bridge('navigate', `/${base.workspaceSlug}/chat`)
+      await base.waitFor(
+        `workspace ${base.workspaceId} active and runtimeReady`,
+        async () => {
+          const state = await fixture
+            .bridge<{ workspaceId?: string; runtimeReady?: boolean }>('getState')
+            .catch(() => null)
+          return state?.workspaceId === base.workspaceId && state?.runtimeReady === true
+        },
+        { timeoutMs: 45000 }
+      )
       await expect(page.locator(COMPOSER_SELECTOR).first()).toBeEditable({ timeout: 30000 })
       return page
     },
-    async saveFailureArtifacts(prefix: string) {
-      for (const [index, win] of (fixture.app?.windows() ?? []).entries()) {
-        const shotPath = test.info().outputPath(`${prefix}-${index}.png`)
-        await win
-          .screenshot({ path: shotPath, timeout: 5000 })
-          .then(() =>
-            test
-              .info()
-              .attach(`${prefix}-${index}.png`, { path: shotPath, contentType: 'image/png' })
-          )
-          .catch(() => undefined)
-      }
-      if (existsSync(join(dataDir, 'logs'))) {
-        await cp(join(dataDir, 'logs'), test.info().outputPath('logs'), {
-          recursive: true
-        }).catch(() => undefined)
-      }
-      if (existsSync(consoleLogPath)) {
-        await cp(consoleLogPath, test.info().outputPath('console.log')).catch(() => undefined)
-      }
-    },
     async dispose(failed: boolean) {
-      if (fixture.app) {
-        await closeDesktopApp(fixture.app).catch((closeError) => {
-          if (!failed) throw closeError
-        })
-        fixture.app = undefined
+      base.app = fixture.app
+      const res = await base.dispose(failed)
+      fixture.app = undefined
+      fixture.page = undefined
+      if (!failed) {
+        expect(
+          res.strayPids,
+          `Stray processes remained after teardown: ${JSON.stringify(res.strayPids)}`
+        ).toEqual([])
       }
-      try {
-        await box.close()
-      } catch (closeError) {
-        if (!failed) throw closeError
-      }
-      if (!failed && process.env.LODY_E2E_KEEP_TMP !== '1') {
-        await rm(tmpRoot, { recursive: true, force: true }).catch(() => undefined)
-      } else if (failed) {
-        console.log('[main-desktop-cloud] preserved temp root:', tmpRoot)
-      }
+      return res
     }
   }
-
   return fixture
 }
 
@@ -580,8 +342,8 @@ async function navigateToSession(page: Page, d: CloudDesktopFixture, sessionId: 
   await expect(page.locator(COMPOSER_SELECTOR).first()).toBeEditable({ timeout: 20000 })
 }
 
-test('main desktop cloud: plaintext workspace Roost login, sidebar, history, send, streaming reply, stop, and cold restart', async () => {
-  const d = await createPlaintextCloudDesktop()
+test('main desktop cloud: plaintext workspace Roost login, sidebar, history, send, streaming reply, stop, and cold restart', async ({}, testInfo) => {
+  const d = await createPlaintextCloudDesktop(testInfo)
   let failed = false
   try {
     const page = await d.signInAndOpenWorkspace({ roost: true })
@@ -592,7 +354,7 @@ test('main desktop cloud: plaintext workspace Roost login, sidebar, history, sen
     const stopButton = page.getByTestId('composer-stop')
 
     // 1. Create a Roost session on the plaintext cloud workspace and send the first message.
-    const firstToken = `cloud-first-${randomUUID()}`
+    const firstToken = `cloud-first-${d.rng.uuid()}`
     await composer.fill(`[MARK:${firstToken}]`)
     await expect(sendButton).toBeEnabled({ timeout: 15000 })
     await sendButton.click()
@@ -654,9 +416,9 @@ test('main desktop cloud: plaintext workspace Roost login, sidebar, history, sen
       .toBe(true)
 
     // 4. Send a held message and assert the intermediate streaming chunk renders BEFORE release.
-    const holdBarrier = join(d.tmpRoot, `cloud-stream-hold-${randomUUID()}`)
-    const streamToken = `cloud-stream-${randomUUID()}`
-    const releaseToken = `cloud-release-${randomUUID()}`
+    const holdBarrier = join(d.tmpRoot, `cloud-stream-hold-${d.rng.uuid()}`)
+    const streamToken = `cloud-stream-${d.rng.uuid()}`
+    const releaseToken = `cloud-release-${d.rng.uuid()}`
     const traceBeforeSend = (await readDaemonTrace(d.dataDir)).length
 
     await composer.fill(`[MARK:${streamToken}] [SCRIPTED:HOLD:${holdBarrier}]`)
@@ -689,8 +451,8 @@ test('main desktop cloud: plaintext workspace Roost login, sidebar, history, sen
       .toBe(true)
 
     // 5. Send another held message and stop it via the real composer Stop button.
-    const stopBarrier = join(d.tmpRoot, `cloud-stop-hold-${randomUUID()}`)
-    const stopToken = `cloud-stop-${randomUUID()}`
+    const stopBarrier = join(d.tmpRoot, `cloud-stop-hold-${d.rng.uuid()}`)
+    const stopToken = `cloud-stop-${d.rng.uuid()}`
     const eventsBeforeStop = (await readAcpEvents(d.acpEventLogPath)).length
     const traceBeforeStop = (await readDaemonTrace(d.dataDir)).length
 
@@ -818,8 +580,8 @@ test('main desktop cloud: plaintext workspace Roost login, sidebar, history, sen
   }
 })
 
-test('main desktop cloud: legacy historyBackend=loro session coexists with Roost, opens, sends, replies, and persists across cold restart', async () => {
-  const d = await createPlaintextCloudDesktop()
+test('main desktop cloud: legacy historyBackend=loro session coexists with Roost, opens, sends, replies, and persists across cold restart', async ({}, testInfo) => {
+  const d = await createPlaintextCloudDesktop(testInfo)
   let failed = false
   try {
     // 1. Sign in with Roost enabled and create a companion Roost session in the workspace.
@@ -829,7 +591,7 @@ test('main desktop cloud: legacy historyBackend=loro session coexists with Roost
     const composer = page.locator(COMPOSER_SELECTOR).first()
     const sendButton = page.getByTestId('composer-send')
 
-    const roostToken = `cloud-companion-roost-${randomUUID()}`
+    const roostToken = `cloud-companion-roost-${d.rng.uuid()}`
     await composer.fill(`[MARK:${roostToken}]`)
     await expect(sendButton).toBeEnabled({ timeout: 15000 })
     await sendButton.click()
@@ -861,17 +623,9 @@ test('main desktop cloud: legacy historyBackend=loro session coexists with Roost
       .poll(() => d.bridge('getState'), { timeout: 45000 })
       .toMatchObject({ workspaceId: d.workspaceId, runtimeReady: true })
 
-    const pick = page.getByRole('button', { name: 'Select a project' })
-    if (await pick.isVisible().catch(() => false)) {
-      await pick.click()
-      await page.getByPlaceholder('Search projects').fill(projectName)
-      await page.getByText(projectName, { exact: true }).first().click({ timeout: 5000 })
-    }
-    await expect(page.getByRole('button', { name: projectName, exact: true })).toBeVisible({
-      timeout: 15000
-    })
+    await selectProject(page, projectName)
 
-    const legacyFirstToken = `cloud-legacy-loro-first-${randomUUID()}`
+    const legacyFirstToken = `cloud-legacy-loro-first-${d.rng.uuid()}`
     await expect(composer).toBeEditable({ timeout: 20000 })
     await composer.fill(`[MARK:${legacyFirstToken}]`)
     await expect(sendButton).toBeEnabled({ timeout: 15000 })
@@ -924,7 +678,7 @@ test('main desktop cloud: legacy historyBackend=loro session coexists with Roost
     ).toBeVisible({ timeout: 30000 })
 
     const eventsBeforeFollowup = (await readAcpEvents(d.acpEventLogPath)).length
-    const legacyFollowupToken = `cloud-legacy-loro-followup-${randomUUID()}`
+    const legacyFollowupToken = `cloud-legacy-loro-followup-${d.rng.uuid()}`
     await composer.fill(`[MARK:${legacyFollowupToken}]`)
     await expect(sendButton).toBeEnabled({ timeout: 15000 })
     await sendButton.click()
@@ -1109,7 +863,7 @@ async function createAndOpenCloudRoostSession(
   const composer = page.locator(COMPOSER_SELECTOR).first()
   const sendButton = page.getByTestId('composer-send')
 
-  const seedToken = `cloud-seed-${randomUUID()}`
+  const seedToken = `cloud-seed-${d.rng.uuid()}`
   await composer.fill(`[MARK:${seedToken}]`)
   await expect(sendButton).toBeEnabled({ timeout: 15000 })
   await sendButton.click()
@@ -1204,8 +958,8 @@ async function readAttachmentJsonFromViewport(
   }
 }
 
-test('main desktop cloud: immediate stop before first reply chunk cancels ACP and does not resume after cold restart', async () => {
-  const d = await createPlaintextCloudDesktop()
+test('main desktop cloud: immediate stop before first reply chunk cancels ACP and does not resume after cold restart', async ({}, testInfo) => {
+  const d = await createPlaintextCloudDesktop(testInfo)
   let failed = false
   try {
     const { page, sessionId } = await createAndOpenCloudRoostSession(d, { behavior: 'queue' })
@@ -1214,8 +968,8 @@ test('main desktop cloud: immediate stop before first reply chunk cancels ACP an
     const sendButton = page.getByTestId('composer-send')
     const stopButton = page.getByTestId('composer-stop')
 
-    const stopBarrier = join(d.tmpRoot, `cloud-imm-stop-${randomUUID()}`)
-    const stopToken = `cloud-imm-stop-${randomUUID()}`
+    const stopBarrier = join(d.tmpRoot, `cloud-imm-stop-${d.rng.uuid()}`)
+    const stopToken = `cloud-imm-stop-${d.rng.uuid()}`
     const eventsBefore = (await readAcpEvents(d.acpEventLogPath)).length
     const traceBefore = (await readDaemonTrace(d.dataDir)).length
 
@@ -1275,8 +1029,8 @@ test('main desktop cloud: immediate stop before first reply chunk cancels ACP an
   }
 })
 
-test('main desktop cloud: queue edit, reorder, withdraw, and auto-execute on turn end', async () => {
-  const d = await createPlaintextCloudDesktop()
+test('main desktop cloud: queue edit, reorder, withdraw, and auto-execute on turn end', async ({}, testInfo) => {
+  const d = await createPlaintextCloudDesktop(testInfo)
   let failed = false
   try {
     const { page, sessionId } = await createAndOpenCloudRoostSession(d, { behavior: 'queue' })
@@ -1286,13 +1040,13 @@ test('main desktop cloud: queue edit, reorder, withdraw, and auto-execute on tur
     const stopButton = page.getByTestId('composer-stop')
     const queueRows = page.locator('[data-message-queue-row]')
 
-    const holdBarrier = join(d.tmpRoot, `cloud-q-hold-${randomUUID()}`)
-    const holdToken = `cloud-q-hold-${randomUUID()}`
-    const q1Token = `cloud-q1-${randomUUID()}`
-    const q1EditedToken = `cloud-q1-edited-${randomUUID()}`
-    const q2Token = `cloud-q2-${randomUUID()}`
-    const q3Token = `cloud-q3-${randomUUID()}`
-    const releaseToken = `cloud-q-rel-${randomUUID()}`
+    const holdBarrier = join(d.tmpRoot, `cloud-q-hold-${d.rng.uuid()}`)
+    const holdToken = `cloud-q-hold-${d.rng.uuid()}`
+    const q1Token = `cloud-q1-${d.rng.uuid()}`
+    const q1EditedToken = `cloud-q1-edited-${d.rng.uuid()}`
+    const q2Token = `cloud-q2-${d.rng.uuid()}`
+    const q3Token = `cloud-q3-${d.rng.uuid()}`
+    const releaseToken = `cloud-q-rel-${d.rng.uuid()}`
     const eventsBefore = (await readAcpEvents(d.acpEventLogPath)).length
     const traceBefore = (await readDaemonTrace(d.dataDir)).length
 
@@ -1394,8 +1148,8 @@ test('main desktop cloud: queue edit, reorder, withdraw, and auto-execute on tur
   }
 })
 
-test('main desktop cloud: interrupt-and-send (no-steer agent) cancels active turn and delivers new message to ACP', async () => {
-  const d = await createPlaintextCloudDesktop()
+test('main desktop cloud: interrupt-and-send (no-steer agent) cancels active turn and delivers new message to ACP', async ({}, testInfo) => {
+  const d = await createPlaintextCloudDesktop(testInfo)
   let failed = false
   try {
     // Use load-only-v1 (no steering capability) so guide + steerForceInterrupt triggers interrupt_and_queue.
@@ -1409,9 +1163,9 @@ test('main desktop cloud: interrupt-and-send (no-steer agent) cancels active tur
     const sendButton = page.getByTestId('composer-send')
     const viewport = page.locator('[data-conversation-scroll-engine]')
 
-    const holdBarrierA = join(d.tmpRoot, `cloud-int-hold-a-${randomUUID()}`)
-    const holdTokenA = `cloud-int-a-${randomUUID()}`
-    const interruptToken = `cloud-int-new-${randomUUID()}`
+    const holdBarrierA = join(d.tmpRoot, `cloud-int-hold-a-${d.rng.uuid()}`)
+    const holdTokenA = `cloud-int-a-${d.rng.uuid()}`
+    const interruptToken = `cloud-int-new-${d.rng.uuid()}`
     const eventsBeforeA = (await readAcpEvents(d.acpEventLogPath)).length
 
     await composer.fill(`[MARK:${holdTokenA}] [SCRIPTED:HOLD:${holdBarrierA}]`)
@@ -1474,8 +1228,8 @@ test('main desktop cloud: interrupt-and-send (no-steer agent) cancels active tur
   }
 })
 
-test('main desktop cloud: queue promote cancels active turn and delivers queued message to ACP', async () => {
-  const d = await createPlaintextCloudDesktop()
+test('main desktop cloud: queue promote cancels active turn and delivers queued message to ACP', async ({}, testInfo) => {
+  const d = await createPlaintextCloudDesktop(testInfo)
   let failed = false
   try {
     const { page, sessionId } = await createAndOpenCloudRoostSession(d, {
@@ -1487,9 +1241,9 @@ test('main desktop cloud: queue promote cancels active turn and delivers queued 
     const sendButton = page.getByTestId('composer-send')
     const viewport = page.locator('[data-conversation-scroll-engine]')
 
-    const holdBarrierB = join(d.tmpRoot, `cloud-int-hold-b-${randomUUID()}`)
-    const holdTokenB = `cloud-int-b-${randomUUID()}`
-    const promoteToken = `cloud-promote-${randomUUID()}`
+    const holdBarrierB = join(d.tmpRoot, `cloud-int-hold-b-${d.rng.uuid()}`)
+    const holdTokenB = `cloud-int-b-${d.rng.uuid()}`
+    const promoteToken = `cloud-promote-${d.rng.uuid()}`
     const eventsBeforeB = (await readAcpEvents(d.acpEventLogPath)).length
 
     await composer.fill(`[MARK:${holdTokenB}] [SCRIPTED:HOLD:${holdBarrierB}]`)
@@ -1557,8 +1311,8 @@ test('main desktop cloud: queue promote cancels active turn and delivers queued 
   }
 })
 
-test('main desktop cloud: steer injects into live held turn without starting a new turn', async () => {
-  const d = await createPlaintextCloudDesktop()
+test('main desktop cloud: steer injects into live held turn without starting a new turn', async ({}, testInfo) => {
+  const d = await createPlaintextCloudDesktop(testInfo)
   let failed = false
   try {
     const { page, sessionId } = await createAndOpenCloudRoostSession(d, {
@@ -1571,10 +1325,10 @@ test('main desktop cloud: steer injects into live held turn without starting a n
     const stopButton = page.getByTestId('composer-stop')
     const viewport = page.locator('[data-conversation-scroll-engine]')
 
-    const holdBarrier = join(d.tmpRoot, `cloud-steer-hold-${randomUUID()}`)
-    const holdToken = `cloud-steer-hold-${randomUUID()}`
-    const steerToken = `cloud-steer-${randomUUID()}`
-    const releaseToken = `cloud-steer-rel-${randomUUID()}`
+    const holdBarrier = join(d.tmpRoot, `cloud-steer-hold-${d.rng.uuid()}`)
+    const holdToken = `cloud-steer-hold-${d.rng.uuid()}`
+    const steerToken = `cloud-steer-${d.rng.uuid()}`
+    const releaseToken = `cloud-steer-rel-${d.rng.uuid()}`
     const eventsBefore = (await readAcpEvents(d.acpEventLogPath)).length
 
     await composer.fill(`[MARK:${holdToken}] [SCRIPTED:HOLD:${holdBarrier}]`)
@@ -1635,8 +1389,8 @@ test('main desktop cloud: steer injects into live held turn without starting a n
   }
 })
 
-test('main desktop cloud: image and plain file attachments preserve exact SHA-256 bytes on send and queue', async () => {
-  const d = await createPlaintextCloudDesktop()
+test('main desktop cloud: image and plain file attachments preserve exact SHA-256 bytes on send and queue', async ({}, testInfo) => {
+  const d = await createPlaintextCloudDesktop(testInfo)
   let failed = false
   try {
     const { page, sessionId } = await createAndOpenCloudRoostSession(d, { behavior: 'queue' })
@@ -1651,14 +1405,14 @@ test('main desktop cloud: image and plain file attachments preserve exact SHA-25
     const sendPngBytes = makeSolidPng(0x12, 0x34, 0x56)
     const sendPngSha = sha256Hex(sendPngBytes)
     const sendPngPath = join(d.tmpRoot, 'cloud-send-pixel.png')
-    const sendTxtToken = `cloud-send-file-${randomUUID()}`
+    const sendTxtToken = `cloud-send-file-${d.rng.uuid()}`
     const sendTxtBytes = Buffer.from(`synthetic cloud direct file ${sendTxtToken}\n`, 'utf8')
     const sendTxtSha = sha256Hex(sendTxtBytes)
     const sendTxtPath = join(d.tmpRoot, 'cloud-send-note.txt')
     await writeFile(sendPngPath, sendPngBytes)
     await writeFile(sendTxtPath, sendTxtBytes)
 
-    const sendAttMarker = `cloud-att-send-${randomUUID()}`
+    const sendAttMarker = `cloud-att-send-${d.rng.uuid()}`
     await fileInput.setInputFiles([sendPngPath, sendTxtPath])
     await composer.fill(`[MARK:${sendAttMarker}] [SCRIPTED:INSPECT_ATTACHMENTS]`)
     await expect(sendButton).toBeEnabled({ timeout: 20000 })
@@ -1678,9 +1432,9 @@ test('main desktop cloud: image and plain file attachments preserve exact SHA-25
     })
 
     // Part B: Queued send with a distinct PNG image + plain text file.
-    const holdBarrier = join(d.tmpRoot, `cloud-att-hold-${randomUUID()}`)
-    const holdToken = `cloud-att-hold-${randomUUID()}`
-    const releaseToken = `cloud-att-rel-${randomUUID()}`
+    const holdBarrier = join(d.tmpRoot, `cloud-att-hold-${d.rng.uuid()}`)
+    const holdToken = `cloud-att-hold-${d.rng.uuid()}`
+    const releaseToken = `cloud-att-rel-${d.rng.uuid()}`
     await composer.fill(`[MARK:${holdToken}] [SCRIPTED:HOLD:${holdBarrier}]`)
     await expect(sendButton).toBeEnabled({ timeout: 15000 })
     await sendButton.click()
@@ -1692,14 +1446,14 @@ test('main desktop cloud: image and plain file attachments preserve exact SHA-25
     const queuePngBytes = makeSolidPng(0xab, 0xcd, 0xef)
     const queuePngSha = sha256Hex(queuePngBytes)
     const queuePngPath = join(d.tmpRoot, 'cloud-queue-pixel.png')
-    const queueTxtToken = `cloud-queue-file-${randomUUID()}`
+    const queueTxtToken = `cloud-queue-file-${d.rng.uuid()}`
     const queueTxtBytes = Buffer.from(`synthetic cloud queued file ${queueTxtToken}\n`, 'utf8')
     const queueTxtSha = sha256Hex(queueTxtBytes)
     const queueTxtPath = join(d.tmpRoot, 'cloud-queue-note.txt')
     await writeFile(queuePngPath, queuePngBytes)
     await writeFile(queueTxtPath, queueTxtBytes)
 
-    const queueAttMarker = `cloud-att-queue-${randomUUID()}`
+    const queueAttMarker = `cloud-att-queue-${d.rng.uuid()}`
     await fileInput.setInputFiles([queuePngPath, queueTxtPath])
     await composer.fill(`[MARK:${queueAttMarker}] [SCRIPTED:INSPECT_ATTACHMENTS]`)
     await expect(sendButton).toBeEnabled({ timeout: 20000 })
@@ -1739,9 +1493,9 @@ test('main desktop cloud: image and plain file attachments preserve exact SHA-25
   }
 })
 
-test('main desktop cloud: rename, pin, mark unread/read, archive, and restore persist across cold restart', async () => {
+test('main desktop cloud: rename, pin, mark unread/read, archive, and restore persist across cold restart', async ({}, testInfo) => {
   test.setTimeout(180000)
-  const d = await createPlaintextCloudDesktop()
+  const d = await createPlaintextCloudDesktop(testInfo)
   let failed = false
   try {
     const { page: initialPage, sessionId } = await createAndOpenCloudRoostSession(d, {
@@ -1751,7 +1505,7 @@ test('main desktop cloud: rename, pin, mark unread/read, archive, and restore pe
     const rowById = (p: Page) => p.locator(`[data-sidebar-session-id="${sessionId}"]`).first()
 
     // 1. Rename
-    const renamedTitle = `Cloud Ops ${randomUUID().slice(0, 8)}`
+    const renamedTitle = `Cloud Ops ${d.rng.uuid().slice(0, 8)}`
     await rowById(page).click({ button: 'right' })
     await page
       .getByRole('menuitem', { name: /^(Rename|重命名)$/u })
@@ -1889,9 +1643,9 @@ test('main desktop cloud: rename, pin, mark unread/read, archive, and restore pe
   }
 })
 
-test('main desktop cloud: relaunch after Electron SIGKILL reclaims orphaned lody-app-server and restores Roost history', async () => {
+test('main desktop cloud: relaunch after Electron SIGKILL reclaims orphaned lody-app-server and restores Roost history', async ({}, testInfo) => {
   test.setTimeout(180000)
-  const d = await createPlaintextCloudDesktop()
+  const d = await createPlaintextCloudDesktop(testInfo)
   let failed = false
   try {
     const { page: initialPage, sessionId } = await createAndOpenCloudRoostSession(d, {
@@ -1899,7 +1653,7 @@ test('main desktop cloud: relaunch after Electron SIGKILL reclaims orphaned lody
     })
     const composer = initialPage.locator(COMPOSER_SELECTOR).first()
     const sendButton = initialPage.getByTestId('composer-send')
-    const token = `cloud-sigkill-orphan-${randomUUID().slice(0, 8)}`
+    const token = `cloud-sigkill-orphan-${d.rng.uuid().slice(0, 8)}`
     await composer.fill(`[MARK:${token}]`)
     await expect(sendButton).toBeEnabled({ timeout: 15000 })
     await sendButton.click()

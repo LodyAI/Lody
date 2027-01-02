@@ -364,6 +364,7 @@ impl Host {
             SendTurnResult::Unknown { .. } => Receipt::Unknown,
             SendTurnResult::NotSent { .. } => Receipt::Rejected,
         };
+        lody_telemetry::tracing::debug!(target: "lody_diagnostics::pipeline", stage = "input_submit", session_id = %target.session_id.0, input_id = %input.input_id.0, is_create = true, ?receipt, "pipeline stage");
         if receipt == Receipt::Accepted {
             let sid = &target.session_id.0;
             drop(
@@ -472,6 +473,7 @@ impl Host {
                 SendTurnResult::Unknown { .. } => Receipt::Unknown,
                 SendTurnResult::NotSent { .. } => Receipt::Rejected,
             };
+            lody_telemetry::tracing::debug!(target: "lody_diagnostics::pipeline", stage = "input_submit", session_id = %sid.0, input_id = %id.0, is_create = false, ?receipt, "pipeline stage");
             if !input.attachments.is_empty() {
                 self.record_receipt_for_machine(sid, machine, id, receipt)
                     .await;

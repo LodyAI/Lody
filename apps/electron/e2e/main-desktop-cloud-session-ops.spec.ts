@@ -1,36 +1,16 @@
-import { randomUUID } from 'node:crypto'
-import { channel } from 'node:diagnostics_channel'
 import { existsSync } from 'node:fs'
-import { appendFile, cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
-import type { IncomingMessage, ServerResponse } from 'node:http'
-import { createServer } from 'node:net'
-import { dirname, join, resolve } from 'node:path'
+import { readdir, readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { test, expect, type Page } from '../../../e2e/node_modules/@playwright/test'
 import {
-  test,
-  expect,
-  _electron,
-  type ElectronApplication,
-  type Page
-} from '../../../e2e/node_modules/@playwright/test'
+  COMPOSER_SELECTOR,
+  closeDesktopApp,
+  createCloudAcceptanceFixture,
+  type CloudAcceptanceFixture
+} from './lib/cloud-fixture.mts'
+import { observeAbsenceWindow } from './lib/diagnostics.mts'
 
-const electronDir = resolve(__dirname, '..')
-const repoRoot = resolve(electronDir, '../..')
-const mainEntry = join(electronDir, 'out/main/index.js')
-const executablePath = require('electron') as string
-
-const defaultTargetBin = (name: string) =>
-  join(repoRoot, 'apps/cli-rs/target/main-desktop-cloud/debug', name)
-const appServerBin = process.env.LODY_APP_SERVER_BIN?.trim() || defaultTargetBin('lody-app-server')
-const rustCliBin =
-  process.env.LODY_PARITY_RUST_BIN?.trim() ||
-  process.env.LODY_RUST_CLI_BIN?.trim() ||
-  defaultTargetBin('lody')
-const scriptedAcpBin =
-  process.env.LODY_SCRIPTED_ACP_BIN?.trim() || join(dirname(appServerBin), 'lody-scripted-acp')
-
-const COMPOSER_SELECTOR = '#chat-prompt, [data-keyboard-nav="composer"]'
-const RUST_LOG_FILTER =
-  'warn,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_client::roost_index_client=debug,lody_engine::session_loro::roost=debug'
+const SPEC_FILE = 'main-desktop-cloud-session-ops.spec.ts'
 
 test.setTimeout(240000)
 
@@ -42,21 +22,6 @@ interface TraceRecord {
   code?: unknown
   query?: { kind?: unknown }
   fields?: Record<string, unknown>
-}
-
-function getFreePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const server = createServer()
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address()
-      if (!addr || typeof addr === 'string') {
-        server.close(() => reject(new Error('Failed to bind ephemeral port')))
-        return
-      }
-      server.close(() => resolvePort(addr.port))
-    })
-    server.on('error', reject)
-  })
 }
 
 function parseTraceRecords(lines: string[]): TraceRecord[] {
@@ -80,295 +45,11 @@ async function readDaemonTrace(dataDir: string): Promise<string[]> {
   return contents.join('').split('\n').filter(Boolean)
 }
 
-async function closeDesktopApp(app: ElectronApplication, quitTimeoutMs = 20000): Promise<void> {
-  const child = app.process()
-  const timer = setTimeout(() => child.kill('SIGKILL'), quitTimeoutMs)
-  try {
-    await app.close()
-  } finally {
-    clearTimeout(timer)
-  }
-}
-
 function routePath(page: Page): string {
   return new URL(page.url()).hash.slice(1).split('?')[0] ?? ''
 }
 
-interface CloudDesktopFixture {
-  readonly tmpRoot: string
-  readonly dataDir: string
-  readonly consoleLogPath: string
-  readonly acpEventLogPath: string
-  readonly workspaceId: string
-  readonly workspaceSlug: string
-  readonly pageErrors: string[]
-  readonly consoleLines: string[]
-  app?: ElectronApplication
-  page?: Page
-  launch(): Promise<Page>
-  invoke<T = unknown>(channel: string, ...args: unknown[]): Promise<T>
-  bridge<T = unknown>(method: string, ...args: unknown[]): Promise<T>
-  presetPage(options?: { roost?: boolean }): Promise<void>
-  configure(): Promise<{ projectName: string }>
-  signInAndOpenWorkspace(options?: { roost?: boolean }): Promise<Page>
-  saveFailureArtifacts(prefix: string): Promise<void>
-  dispose(failed: boolean): Promise<void>
-}
-
-async function createPlaintextCloudDesktop(): Promise<CloudDesktopFixture> {
-  await import('../scripts/node-test-ts-resolve.mjs')
-  const { startMobileSelfhostServer } =
-    await import('../../cli-rs/parity-e2e/mobile-selfhost-server.mts')
-  const { createIsolatedE2eeSandbox } = await import('../../cli-rs/parity-e2e/e2ee-e2e-lib.mts')
-
-  const server = await startMobileSelfhostServer({
-    port: 0,
-    httpOnly: true,
-    publicUrl: '',
-    startDaemon: false,
-    seedE2ee: false
-  })
-  const {
-    convexUrl: url,
-    workspaceId,
-    workspaceSlug,
-    testAccount: { email, password, userId }
-  } = server.readyInfo
-
-  const box = createIsolatedE2eeSandbox()
-  box.own(server.close)
-  const tmpRoot = box.root
-  const dataDir = box.dataDir
-  const homeDir = join(tmpRoot, 'home')
-  const profileDir = join(tmpRoot, 'profile')
-  const xdgStateDir = join(tmpRoot, 'xdg-state')
-  const consoleLogPath = join(tmpRoot, 'console.log')
-  await mkdir(homeDir, { recursive: true })
-  await mkdir(profileDir, { recursive: true })
-  await mkdir(xdgStateDir, { recursive: true })
-  await writeFile(
-    join(profileDir, 'onboarding-state.json'),
-    JSON.stringify({ completed: true }, null, 2),
-    'utf8'
-  )
-
-  const requests = channel('http.server.request.start')
-  const observe = (event: unknown) => {
-    const { request, response } = event as { request: IncomingMessage; response: ServerResponse }
-    if (request.socket.localPort !== Number(new URL(url).port)) return
-    if (request.headers.origin === 'null' || request.headers.origin === 'file://') {
-      response.setHeader('Access-Control-Allow-Origin', request.headers.origin)
-      response.setHeader('Access-Control-Allow-Credentials', 'true')
-      response.setHeader(
-        'Access-Control-Allow-Methods',
-        'GET, POST, PUT, HEAD, PATCH, DELETE, OPTIONS'
-      )
-      response.setHeader(
-        'Access-Control-Allow-Headers',
-        request.headers['access-control-request-headers'] ?? 'Content-Type'
-      )
-      response.setHeader(
-        'Access-Control-Expose-Headers',
-        'Set-Better-Auth-Cookie, Stream-Next-Offset, Stream-Up-To-Date, Stream-End-Offset, Stream-Server-Time-Ms, Stream-SSE-Data-Encoding'
-      )
-    }
-  }
-  requests.subscribe(observe)
-  box.own(async () => {
-    requests.unsubscribe(observe)
-  })
-
-  const fixture: CloudDesktopFixture = {
-    tmpRoot,
-    dataDir,
-    consoleLogPath,
-    acpEventLogPath: server.acpEventLogPath,
-    workspaceId,
-    workspaceSlug,
-    pageErrors: [],
-    consoleLines: [],
-    async launch() {
-      const localHostPort = await getFreePort()
-      const env = box.env({
-        HOME: homeDir,
-        XDG_STATE_HOME: xdgStateDir,
-        LODY_PLATFORM: 'cloud',
-        LODY_DESKTOP_APP_SERVER: '1',
-        LODY_CLI_RUNTIME: 'rust-strict',
-        LODY_E2E: '1',
-        LODY_E2E_SHOW_WINDOW: '1',
-        LODY_E2E_LOCAL_CLI_HOST_PORT: String(localHostPort),
-        LODY_E2E_SELFHOST_URL: url,
-        LODY_E2EE_DEV_CUSTODY: '1',
-        LODY_APP_SERVER_BIN: appServerBin,
-        LODY_RUST_CLI_BIN: rustCliBin,
-        LODY_PARITY_RUST_BIN: rustCliBin,
-        LODY_SCRIPTED_ACP_BIN: scriptedAcpBin,
-        LODY_ELECTRON_USER_DATA_DIR: profileDir,
-        LODY_ELECTRON_PLAINTEXT_AUTH_STORAGE: '1',
-        LODY_ELECTRON_DISABLE_SHELL_ENV: '1',
-        LODY_ELECTRON_DISABLE_SYSTEM_PROXY_ENV: '1',
-        RUST_LOG: RUST_LOG_FILTER
-      })
-      delete env.LODY_NEXT
-
-      const app = await _electron.launch({
-        executablePath,
-        cwd: electronDir,
-        env,
-        args: [
-          ...(process.platform === 'linux' && (process.env.CI || process.getuid?.() === 0)
-            ? ['--no-sandbox', '--disable-dev-shm-usage']
-            : []),
-          mainEntry,
-          '--user-data-dir=' + profileDir,
-          '--lang=en-US',
-          '--disable-background-networking',
-          '--no-proxy-server',
-          '--use-mock-keychain',
-          '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1'
-        ],
-        timeout: 60000
-      })
-      fixture.app = app
-      const electronCtx = app.context()
-      electronCtx.on('weberror', (err) => {
-        fixture.pageErrors.push(err.error().message)
-      })
-      electronCtx.on('console', (msg) => {
-        const line = `[${msg.type()}] ${msg.text()}`
-        fixture.consoleLines.push(line)
-        void appendFile(consoleLogPath, `${line}\n`)
-      })
-
-      const page = await app.firstWindow({ timeout: 60000 })
-      fixture.page = page
-      page.on('dialog', (dialog) => {
-        const action = dialog.type() === 'beforeunload' ? dialog.accept() : dialog.dismiss()
-        void action.catch(() => undefined)
-      })
-      await page.waitForFunction(() => !!Reflect.get(window, 'ipc'), undefined, { timeout: 30000 })
-      await expect
-        .poll(() => fixture.invoke('app.getAppServerBridgeStatus'), { timeout: 30000 })
-        .toMatchObject({ active: true, bridgeReady: true, ownership: 'spawned' })
-      expect(await fixture.invoke('app.getAppServerCutoverSwitch')).toMatchObject({
-        enabled: true,
-        cloudCanonicalEnabled: true
-      })
-      return page
-    },
-    async invoke<T = unknown>(ipcChannel: string, ...args: unknown[]): Promise<T> {
-      const page = fixture.page!
-      await page.waitForFunction(() => !!Reflect.get(window, 'ipc'))
-      return page.evaluate(
-        ({ ipcChannel, args }) =>
-          (
-            window as unknown as {
-              ipc: { invoke: (c: string, ...a: unknown[]) => Promise<unknown> }
-            }
-          ).ipc.invoke(ipcChannel, ...args),
-        { ipcChannel, args }
-      ) as Promise<T>
-    },
-    async bridge<T = unknown>(method: string, ...args: unknown[]): Promise<T> {
-      const page = fixture.page!
-      return page.evaluate(
-        ({ method, args }) =>
-          (
-            window as unknown as {
-              __LODY_E2E_BRIDGE__: Record<string, (...a: unknown[]) => unknown>
-            }
-          ).__LODY_E2E_BRIDGE__[method](...args),
-        { method, args }
-      ) as Promise<T>
-    },
-    async presetPage({ roost = true } = {}) {
-      const page = fixture.page!
-      await page.evaluate((enableRoost) => {
-        localStorage.setItem('lody-language', JSON.stringify('en'))
-        localStorage.setItem('lody-developer-mode-enabled', 'true')
-        localStorage.setItem('lody-roost-history-enabled', enableRoost ? 'true' : 'false')
-      }, roost)
-      await page.reload()
-      await page.waitForFunction(() => !!Reflect.get(window, 'ipc'), undefined, { timeout: 30000 })
-    },
-    async configure() {
-      const page = fixture.page!
-      await expect.poll(() => fixture.bridge('isAgentStoreReady'), { timeout: 25000 }).toBe(true)
-      const project = await fixture.bridge<{ name: string }>('addLocalProject', server.projectDir)
-      await fixture.bridge('seedCustomAgent', {
-        name: 'Desktop Scripted ACP',
-        command: scriptedAcpBin,
-        args: ['--behave', 'next-options', '--event-log', server.acpEventLogPath]
-      })
-      const pick = page.getByRole('button', { name: 'Select a project' })
-      if (await pick.isVisible().catch(() => false)) {
-        await pick.click()
-        await page.getByPlaceholder('Search projects').fill(project.name)
-        await page.getByText(project.name, { exact: true }).first().click({ timeout: 5000 })
-      }
-      await expect(page.getByRole('button', { name: project.name, exact: true })).toBeVisible({
-        timeout: 15000
-      })
-      return { projectName: project.name }
-    },
-    async signInAndOpenWorkspace({ roost = true } = {}) {
-      const page = await fixture.launch()
-      await fixture.invoke('auth.signInWithDevEmailPassword', {
-        email,
-        password,
-        rememberMe: true
-      })
-      await fixture.invoke('auth.setActive', { organizationId: workspaceId })
-      await fixture.presetPage({ roost })
-      await page.waitForFunction(
-        () =>
-          (
-            window as unknown as {
-              __LODY_E2E_BRIDGE__?: { getState: () => { runtimeReady?: boolean } }
-            }
-          ).__LODY_E2E_BRIDGE__?.getState().runtimeReady,
-        undefined,
-        { timeout: 45000 }
-      )
-      await fixture.bridge('navigate', `/${workspaceSlug}/chat`)
-      await expect
-        .poll(() => fixture.bridge('getState'), { timeout: 45000 })
-        .toMatchObject({ workspaceId, runtimeReady: true })
-      await expect(page.locator(COMPOSER_SELECTOR).first()).toBeEditable({ timeout: 30000 })
-      return page
-    },
-    async saveFailureArtifacts(prefix: string) {
-      for (const [index, win] of (fixture.app?.windows() ?? []).entries()) {
-        const shotPath = test.info().outputPath(`${prefix}-${index}.png`)
-        await win.screenshot({ path: shotPath, timeout: 5000 }).catch(() => undefined)
-      }
-      if (existsSync(join(dataDir, 'logs'))) {
-        await cp(join(dataDir, 'logs'), test.info().outputPath('logs'), {
-          recursive: true
-        }).catch(() => undefined)
-      }
-      if (existsSync(consoleLogPath)) {
-        await cp(consoleLogPath, test.info().outputPath('console.log')).catch(() => undefined)
-      }
-    },
-    async dispose(failed: boolean) {
-      if (fixture.app) {
-        await closeDesktopApp(fixture.app).catch(() => undefined)
-        fixture.app = undefined
-      }
-      await box.close().catch(() => undefined)
-      if (!failed && process.env.LODY_E2E_KEEP_TMP !== '1') {
-        await rm(tmpRoot, { recursive: true, force: true }).catch(() => undefined)
-      } else if (failed) {
-        console.log('[main-desktop-cloud-session-ops] preserved temp root:', tmpRoot)
-      }
-    }
-  }
-  return fixture
-}
-
-async function navigateToSession(page: Page, d: CloudDesktopFixture, sessionId: string) {
+async function navigateToSession(page: Page, d: CloudAcceptanceFixture, sessionId: string) {
   await d.bridge('navigate', `/${d.workspaceSlug}/sessions/${sessionId}`)
   await expect(page).toHaveURL(new RegExp(`#/[^/]+/sessions/${sessionId}(?:\\?.*)?$`, 'u'), {
     timeout: 30000
@@ -379,15 +60,23 @@ async function navigateToSession(page: Page, d: CloudDesktopFixture, sessionId: 
   await expect(page.locator(COMPOSER_SELECTOR).first()).toBeEditable({ timeout: 20000 })
 }
 
-test('main desktop cloud session ops: startup health, model switch, draft restart, search, new tab, and delete', async () => {
-  const d = await createPlaintextCloudDesktop()
+test('main desktop cloud session ops: startup health, model switch, draft restart, search, new tab, and delete', async ({}, testInfo) => {
+  const d = await createCloudAcceptanceFixture({
+    testInfo,
+    specFile: SPEC_FILE,
+    showWindow: process.env.LODY_E2E_SHOW_WINDOW === '1'
+  })
   let failed = false
   try {
     const page = await d.signInAndOpenWorkspace({ roost: true })
-    const { projectName } = await d.configure()
+    const { projectName } = await d.configure({ scriptedAcpArgs: ['--behave', 'next-options'] })
 
-    // 1. Startup console & view/watch audit (Items 1, 2, 3).
-    await page.waitForTimeout(2000)
+    // 1. Startup console & view/watch audit: observe idle window to catch spurious errors or watch storms.
+    await observeAbsenceWindow(
+      2000,
+      'audit startup console and view/watch RPC counts after workspace load',
+      (ev) => d.recordBackendEvent(ev.stage, ev.detail)
+    )
     const startupConsole = d.consoleLines.join('\n')
     const interestingConsole = d.consoleLines.filter((l) =>
       /invalid_payload|sharing review|reading 'conflict'|view\/watch|cloudMachines|inbox\.listMine|unsupported/i.test(
@@ -448,20 +137,31 @@ test('main desktop cloud session ops: startup health, model switch, draft restar
     // 2. Create a Roost session and wait for first reply.
     const composer = page.locator(COMPOSER_SELECTOR).first()
     const sendButton = page.getByTestId('composer-send')
-    const firstToken = `ops-first-${randomUUID().slice(0, 8)}`
+    const firstToken = d.rng.token('ops-first')
     await composer.fill(`[MARK:${firstToken}]`)
     await expect(sendButton).toBeEnabled({ timeout: 15000 })
+    d.recordUiEvent('ui_send_click', { marker: firstToken })
     await sendButton.click()
 
-    await expect
-      .poll(() => routePath(page), { timeout: 30000 })
-      .toMatch(new RegExp(`^/${d.workspaceSlug}/sessions/[^/]+$`, 'u'))
+    await d.waitFor(
+      `route to transition to created session for marker=${firstToken}`,
+      () => new RegExp(`^/${d.workspaceSlug}/sessions/[^/]+$`, 'u').test(routePath(page)),
+      { timeoutMs: 30000 }
+    )
     const roostSessionId = routePath(page).split('/').at(-1)!
 
     const viewport = page.locator('[data-conversation-scroll-engine]')
-    await expect(
-      viewport.getByText(`Echo: [MARK:${firstToken}]`, { exact: false }).first()
-    ).toBeVisible({ timeout: 30000 })
+    await d.waitFor(
+      `UI reply visible for marker=${firstToken}`,
+      () =>
+        viewport
+          .getByText(`Echo: [MARK:${firstToken}]`, { exact: false })
+          .first()
+          .isVisible()
+          .catch(() => false),
+      { timeoutMs: 30000 }
+    )
+    d.recordUiEvent('ui_reply_visible', { sessionId: roostSessionId, marker: firstToken })
 
     // 3. Switch model (Scripted Standard -> Scripted Quick) and config option (Normal -> Brief)
     // inside the desktop run-configuration menu (`[data-testid="run-config-trigger"]`).
@@ -516,23 +216,32 @@ test('main desktop cloud session ops: startup health, model switch, draft restar
     await page.keyboard.press('Escape')
 
     // 4. Draft persistence across cold restart.
-    const draftText = `persist-draft-${randomUUID().slice(0, 8)}`
+    const draftText = d.rng.token('persist-draft')
     await composer.fill(draftText)
-    await page.waitForTimeout(800)
+    // Wait for debounced draft persistence before closing Electron.
+    await observeAbsenceWindow(
+      800,
+      'allow debounced draft autosave to flush before cold restart',
+      (ev) => d.recordBackendEvent(ev.stage, ev.detail)
+    )
 
     await closeDesktopApp(d.app!)
     d.app = undefined
 
     const page2 = await d.launch()
-    await page2.waitForFunction(
+    await d.waitFor(
+      'renderer runtimeReady after cold restart',
       () =>
-        (
-          window as unknown as {
-            __LODY_E2E_BRIDGE__?: { getState: () => { runtimeReady?: boolean } }
-          }
-        ).__LODY_E2E_BRIDGE__?.getState().runtimeReady,
-      undefined,
-      { timeout: 45000 }
+        page2.evaluate(() =>
+          Boolean(
+            (
+              window as unknown as {
+                __LODY_E2E_BRIDGE__?: { getState: () => { runtimeReady?: boolean } }
+              }
+            ).__LODY_E2E_BRIDGE__?.getState().runtimeReady
+          )
+        ),
+      { timeoutMs: 45000 }
     )
     await navigateToSession(page2, d, roostSessionId)
     const composer2 = page2.locator(COMPOSER_SELECTOR).first()
@@ -561,9 +270,11 @@ test('main desktop cloud session ops: startup health, model switch, draft restar
     await expect(newTabBtn).toBeVisible({ timeout: 10000 })
     const tabCountBefore = await page2.locator('[role="tab"]').count()
     await newTabBtn.click()
-    await expect
-      .poll(() => page2.locator('[role="tab"]').count(), { timeout: 10000 })
-      .toBeGreaterThan(tabCountBefore)
+    await d.waitFor(
+      `tab count to increase beyond ${tabCountBefore}`,
+      async () => (await page2.locator('[role="tab"]').count()) > tabCountBefore,
+      { timeoutMs: 10000 }
+    )
     const tabCountAfter = await page2.locator('[role="tab"]').count()
     console.log('[session-ops] new tab created:', tabCountBefore, '->', tabCountAfter)
 
@@ -617,6 +328,12 @@ test('main desktop cloud session ops: startup health, model switch, draft restar
     await d.saveFailureArtifacts('session-ops-failure')
     throw error
   } finally {
-    await d.dispose(failed)
+    const { strayPids } = await d.dispose(failed)
+    if (!failed) {
+      expect(
+        strayPids,
+        `Stray processes remained after teardown: ${JSON.stringify(strayPids)}`
+      ).toEqual([])
+    }
   }
 })

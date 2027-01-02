@@ -522,11 +522,20 @@ impl EventRecorder {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
+        let ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path)
-            && let Ok(mut line) = serde_json::to_string(&event)
+            && let Ok(mut value) = serde_json::to_value(&event)
         {
-            line.push('\n');
-            let _ = file.write_all(line.as_bytes());
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("ts_ms".to_string(), json!(ts_ms));
+            }
+            if let Ok(mut line) = serde_json::to_string(&value) {
+                line.push('\n');
+                let _ = file.write_all(line.as_bytes());
+            }
         }
     }
 }

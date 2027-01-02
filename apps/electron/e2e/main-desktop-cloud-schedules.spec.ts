@@ -1,9 +1,7 @@
-import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { appendFile, cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { channel } from 'node:diagnostics_channel'
-import { createServer } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import {
   test,
@@ -12,6 +10,11 @@ import {
   type ElectronApplication,
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
+import {
+  getCaseRng,
+  resolveLocalCliHostEnv,
+  selectProject as selectProjectShared
+} from './lib/host-endpoint.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -30,7 +33,7 @@ const scriptedAcpBin =
 
 const COMPOSER_SELECTOR = '#chat-prompt, [data-keyboard-nav="composer"]'
 const RUST_LOG_FILTER =
-  'warn,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_runtime::ts_schedule=debug,lody_runtime::automation_runner=debug'
+  'warn,lody_diagnostics::pipeline=debug,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_runtime::ts_schedule=debug,lody_runtime::automation_runner=debug'
 
 test.setTimeout(360000)
 
@@ -43,21 +46,6 @@ interface AcpEvent {
   mode?: string
   marker?: string
   outcome?: string
-}
-
-function getFreePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const server = createServer()
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address()
-      if (!addr || typeof addr === 'string') {
-        server.close(() => reject(new Error('Failed to bind ephemeral port')))
-        return
-      }
-      server.close(() => resolvePort(addr.port))
-    })
-    server.on('error', reject)
-  })
 }
 
 function nextWholeMinute(minLeadMs: number): number {
@@ -224,7 +212,6 @@ async function createDesktopClient(ctx: Awaited<ReturnType<typeof startSharedSel
     app: undefined as ElectronApplication | undefined,
     page: undefined as Page | undefined,
     async launch() {
-      const localHostPort = await getFreePort()
       const env = box.env({
         HOME: homeDir,
         XDG_STATE_HOME: xdgStateDir,
@@ -233,7 +220,7 @@ async function createDesktopClient(ctx: Awaited<ReturnType<typeof startSharedSel
         LODY_CLI_RUNTIME: 'rust-strict',
         LODY_E2E: '1',
         LODY_E2E_SHOW_WINDOW: '1',
-        LODY_E2E_LOCAL_CLI_HOST_PORT: String(localHostPort),
+        ...resolveLocalCliHostEnv(),
         LODY_E2E_SELFHOST_URL: ctx.url,
         LODY_E2EE_DEV_CUSTODY: '1',
         LODY_APP_SERVER_BIN: appServerBin,
@@ -421,15 +408,7 @@ async function createDesktopClient(ctx: Awaited<ReturnType<typeof startSharedSel
 }
 
 async function selectProject(page: Page, projectName: string): Promise<void> {
-  const pick = page.getByRole('button', { name: 'Select a project' })
-  if (await pick.isVisible().catch(() => false)) {
-    await pick.click()
-    await page.getByPlaceholder('Search projects').fill(projectName)
-    await page.getByText(projectName, { exact: true }).first().click({ timeout: 5000 })
-  }
-  await expect(page.getByRole('button', { name: projectName, exact: true })).toBeVisible({
-    timeout: 15000
-  })
+  await selectProjectShared(page, projectName)
 }
 
 async function navigateToSession(
@@ -463,7 +442,7 @@ async function createSessionOfFormat(
     .toMatchObject({ workspaceId: ctx.workspaceId, runtimeReady: true })
   await selectProject(page, projectName)
 
-  const seedToken = `${format}-seed-${randomUUID().slice(0, 8)}`
+  const seedToken = `${format}-seed-${getCaseRng(test.info()).uuid().slice(0, 8)}`
   await page.locator(COMPOSER_SELECTOR).first().fill(`[MARK:${seedToken}]`)
   await expect(page.getByTestId('composer-send')).toBeEnabled({ timeout: 15000 })
   await page.getByTestId('composer-send').click()
@@ -574,12 +553,7 @@ async function createOneTimeSchedule(
       await expect(machinePlaceholder).toBeHidden({ timeout: 15000 })
     }
     if (args.projectName) {
-      const pickProj = dialog.getByRole('button', { name: 'Select a project' }).first()
-      if (await pickProj.isVisible().catch(() => false)) {
-        await pickProj.click()
-        await page.getByPlaceholder('Search projects').fill(args.projectName)
-        await page.getByText(args.projectName, { exact: true }).first().click({ timeout: 5000 })
-      }
+      await selectProjectShared(page, args.projectName, { scope: dialog })
     }
   }
 
@@ -694,7 +668,7 @@ test('plain-cloud desktop schedules and scheduled messages (roost & loro): once 
     const roostSid = await createSessionOfFormat(d, ctx, 'roost', projectName)
     const loroSid = await createSessionOfFormat(d, ctx, 'loro', projectName)
 
-    const id = randomUUID().slice(0, 6)
+    const id = getCaseRng(test.info()).uuid().slice(0, 6)
     // Reload directly onto /schedules with an empty renderer cache and verify the
     // Machine picker loads agent configs, enables, and allows creating a schedule.
     await d.bridge('navigate', `/${ctx.workspaceSlug}/schedules`)

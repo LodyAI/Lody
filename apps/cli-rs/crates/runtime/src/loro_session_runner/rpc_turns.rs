@@ -1349,6 +1349,7 @@ impl LoroSessionRunner {
         input_origin: Option<&str>,
         authority: OfferAuthority,
     ) -> PortResult<String> {
+        let turn_id_for_log = turn.turn_id.clone();
         self.note_known_workspace(workspace_id);
         if self.shutdown_token.is_cancelled() {
             return Ok("not-owned".to_owned());
@@ -1427,6 +1428,15 @@ impl LoroSessionRunner {
         if disposition == "accepted" {
             self.current_tonbo_hold().mark_activity("rpc-user-turn");
         }
+        lody_telemetry::tracing::debug!(
+            target: "lody_diagnostics::pipeline",
+            stage = "runner_offer",
+            session_id = %session_id,
+            input_id = %turn_id_for_log,
+            disposition,
+            input_origin = input_origin.unwrap_or(""),
+            "pipeline stage"
+        );
         Ok(disposition.to_owned())
     }
 

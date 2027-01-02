@@ -1,5 +1,4 @@
 import { execFile } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import {
   appendFile,
@@ -12,7 +11,6 @@ import {
   rm,
   writeFile
 } from 'node:fs/promises'
-import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -24,12 +22,14 @@ import {
   type ElectronApplication,
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
+import { getCaseRng, resolveLocalCliHostEnv } from './lib/host-endpoint.mts'
 
 const execFileAsync = promisify(execFile)
 const executablePath = require('electron') as string
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
-const mainEntry = join(electronDir, 'out/main/index.js')
+const appDir = process.env.LODY_E2E_APP_DIR?.trim() || electronDir
+const mainEntry = join(appDir, 'out/main/index.js')
 const nextSeedScript = 'apps/cli-rs/parity-e2e/next-seed.mts'
 const tsResolveHook = './apps/electron/scripts/node-test-ts-resolve.mjs'
 
@@ -51,7 +51,7 @@ const COMPOSER_SELECTOR = '#chat-prompt, [data-keyboard-nav="composer"]'
 const MAX_RENDERER_BYTES = 128 * 1024 * 1024
 const MAX_ROOST_COLD_CANDIDATES = 48
 const RUST_LOG_FILTER =
-  'warn,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_client::roost_index_client=debug,lody_engine::session_loro::roost=debug'
+  'warn,lody_diagnostics::pipeline=debug,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_client::roost_index_client=debug,lody_engine::session_loro::roost=debug'
 
 const FORBIDDEN_LEGACY_RPC_PATTERNS: RegExp[] = [/^next[A-Z]/, /^roost[A-Z]/]
 
@@ -129,21 +129,6 @@ interface CanonicalReport {
   details: Record<string, unknown>
 }
 
-function getFreePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const server = createServer()
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address()
-      if (!addr || typeof addr === 'string') {
-        server.close(() => reject(new Error('Failed to bind ephemeral port')))
-        return
-      }
-      server.close(() => resolvePort(addr.port))
-    })
-    server.on('error', reject)
-  })
-}
-
 function buildMainDesktopEnv(
   homeDir: string,
   dataDir: string,
@@ -179,7 +164,7 @@ function buildMainDesktopEnv(
 }
 
 function writeAtomic(filePath: string, content: string): Promise<void> {
-  const tmpPath = `${filePath}.${randomUUID()}.tmp`
+  const tmpPath = `${filePath}.${getCaseRng(test.info()).uuid()}.tmp`
   return writeFile(tmpPath, content, 'utf8').then(() => rename(tmpPath, filePath))
 }
 
@@ -457,9 +442,8 @@ async function createSeededContext(seedArgs: string[]): Promise<DesktopFixtureCo
 }
 
 async function launchMainDesktop(ctx: DesktopFixtureContext): Promise<Page> {
-  const localHostPort = await getFreePort()
   const electronEnv = buildMainDesktopEnv(ctx.homeDir, ctx.dataDir, {
-    LODY_E2E_LOCAL_CLI_HOST_PORT: String(localHostPort),
+    ...resolveLocalCliHostEnv(),
     LODY_ELECTRON_USER_DATA_DIR: ctx.profileDir
   })
   expect('LODY_NEXT' in electronEnv).toBe(false)
@@ -1022,7 +1006,7 @@ test('main desktop canonical: send, streaming reply, steer with attachment, queu
     const fileInput = page.locator('input[type="file"][multiple]').first()
 
     // Step A: Send + streaming reply
-    const token = `main-send-${randomUUID()}`
+    const token = `main-send-${getCaseRng(test.info()).uuid()}`
     await composer.fill(`[MARK:${token}]`)
     await expect(sendButton).toBeEnabled({ timeout: 10000 })
     await sendButton.click()
@@ -1045,9 +1029,9 @@ test('main desktop canonical: send, streaming reply, steer with attachment, queu
 
     // Step B: Hold -> Multi-chunk live stream -> Steer WITH attachment delivered to ACP
     await setQueuedMessageBehavior(page, 'guide')
-    const holdBarrier = join(ctx.tmpRoot, `steer-hold-${randomUUID()}`)
-    const holdToken = `main-hold-${randomUUID()}`
-    const steerToken = `main-steer-${randomUUID()}`
+    const holdBarrier = join(ctx.tmpRoot, `steer-hold-${getCaseRng(test.info()).uuid()}`)
+    const holdToken = `main-hold-${getCaseRng(test.info()).uuid()}`
+    const steerToken = `main-steer-${getCaseRng(test.info()).uuid()}`
     const attachmentPath = join(ctx.tmpRoot, 'steer-note.txt')
     await writeFile(attachmentPath, `synthetic steer attachment ${steerToken}\n`, 'utf8')
     const eventsBeforeSteer = (await readAcpEvents(ctx.tmpRoot)).length
@@ -1116,7 +1100,7 @@ test('main desktop canonical: send, streaming reply, steer with attachment, queu
     const afterSteerStageLines = await readDaemonTrace(ctx.dataDir)
     expect(findForbiddenLegacyRpcs(afterSteerStageLines)).toEqual([])
 
-    const releaseToken = `main-rel-${randomUUID()}`
+    const releaseToken = `main-rel-${getCaseRng(test.info()).uuid()}`
     await writeAtomic(join(holdBarrier, 'release'), releaseToken)
     // Chunk 3 completes the held turn after release.
     await expect(
@@ -1138,9 +1122,9 @@ test('main desktop canonical: send, streaming reply, steer with attachment, queu
 
     // Step C: Hold -> Queue -> Stop
     await setQueuedMessageBehavior(page, 'queue')
-    const stopBarrier = join(ctx.tmpRoot, `stop-hold-${randomUUID()}`)
-    const stopToken = `main-stop-${randomUUID()}`
-    const queuedToken = `main-queue-${randomUUID()}`
+    const stopBarrier = join(ctx.tmpRoot, `stop-hold-${getCaseRng(test.info()).uuid()}`)
+    const stopToken = `main-stop-${getCaseRng(test.info()).uuid()}`
+    const queuedToken = `main-queue-${getCaseRng(test.info()).uuid()}`
     const eventsBeforeStopHold = (await readAcpEvents(ctx.tmpRoot)).length
 
     await composer.fill(`[MARK:${stopToken}] [SCRIPTED:HOLD:${stopBarrier}]`)
@@ -1466,7 +1450,7 @@ test('main desktop canonical: legacy historyBackend=loro session opens, sends, r
     // Send a real follow-up message on the legacy Loro session and assert real ACP execution + live reply.
     const composer = page.locator(COMPOSER_SELECTOR).first()
     const sendButton = page.getByTestId('composer-send')
-    const token = `legacy-loro-send-${randomUUID()}`
+    const token = `legacy-loro-send-${getCaseRng(test.info()).uuid()}`
     const eventsBeforeSend = (await readAcpEvents(ctx.tmpRoot)).length
 
     await composer.fill(`[MARK:${token}]`)

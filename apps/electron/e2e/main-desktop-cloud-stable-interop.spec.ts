@@ -1,10 +1,9 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import { channel } from 'node:diagnostics_channel'
 import { existsSync } from 'node:fs'
 import { appendFile, cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createRequire } from 'node:module'
-import { createServer } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import { deflateSync } from 'node:zlib'
 import {
@@ -14,6 +13,11 @@ import {
   type ElectronApplication,
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
+import {
+  getCaseRng,
+  resolveLocalCliHostEnv,
+  selectProject as selectProjectShared
+} from './lib/host-endpoint.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -43,7 +47,7 @@ const scriptedAcpBin =
 
 const COMPOSER_SELECTOR = '#chat-prompt, [data-keyboard-nav="composer"]'
 const RUST_LOG_FILTER =
-  'warn,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_client::roost_index_client=debug,lody_engine::session_loro::roost=debug'
+  'warn,lody_diagnostics::pipeline=debug,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_client::roost_index_client=debug,lody_engine::session_loro::roost=debug'
 
 type SessionFormat = 'roost' | 'loro'
 type DesktopFlavor = 'next' | 'stable'
@@ -61,21 +65,6 @@ interface AcpEvent {
   marker?: string
   outcome?: string
   stop_reason?: string
-}
-
-function getFreePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const server = createServer()
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address()
-      if (!addr || typeof addr === 'string') {
-        server.close(() => reject(new Error('Failed to bind ephemeral port')))
-        return
-      }
-      server.close(() => resolvePort(addr.port))
-    })
-    server.on('error', reject)
-  })
 }
 
 function crc32(buf: Buffer): number {
@@ -119,7 +108,7 @@ function sha256Hex(buf: Buffer): string {
 }
 
 async function writeAtomic(path: string, content: string): Promise<void> {
-  const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`
+  const tmp = `${path}.${process.pid}.${getCaseRng(test.info()).uuid()}.tmp`
   await writeFile(tmp, content, 'utf8')
   const { rename } = await import('node:fs/promises')
   await rename(tmp, path)
@@ -361,14 +350,13 @@ async function createDesktopClient(
     reactErrors: [],
     label,
     async launch() {
-      const localHostPort = await getFreePort()
       const env = box.env({
         HOME: homeDir,
         XDG_STATE_HOME: xdgStateDir,
         LODY_PLATFORM: 'cloud',
         LODY_E2E: '1',
         LODY_E2E_SHOW_WINDOW: '1',
-        LODY_E2E_LOCAL_CLI_HOST_PORT: String(localHostPort),
+        ...resolveLocalCliHostEnv(),
         LODY_E2E_SELFHOST_URL: ctx.url,
         LODY_E2EE_DEV_CUSTODY: '1',
         LODY_SCRIPTED_ACP_BIN: scriptedAcpBin,
@@ -582,26 +570,7 @@ async function createDesktopClient(
 }
 
 async function selectProject(page: Page, projectName: string): Promise<void> {
-  await expect
-    .poll(
-      async () => {
-        const pick = page.getByRole('button', { name: 'Select a project' })
-        if (await pick.isVisible().catch(() => false)) {
-          await pick.click()
-          await page.getByPlaceholder('Search projects').fill(projectName)
-          const item = page.getByText(projectName, { exact: true }).first()
-          if (await item.isVisible({ timeout: 2000 }).catch(() => false)) {
-            await item.click()
-            return true
-          }
-          await page.keyboard.press('Escape')
-          return false
-        }
-        return page.getByRole('button', { name: projectName, exact: true }).isVisible()
-      },
-      { timeout: 40000, intervals: [500, 1000] }
-    )
-    .toBe(true)
+  await selectProjectShared(page, projectName, { timeoutMs: 40000 })
 }
 
 async function navigateToSession(
@@ -639,7 +608,7 @@ async function createSessionOfFormat(
 
   const composer = page.locator(COMPOSER_SELECTOR).first()
   const sendButton = page.getByTestId('composer-send')
-  const seedToken = `${format}-${label}-${randomUUID().slice(0, 8)}`
+  const seedToken = `${format}-${label}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
   await composer.fill(`[MARK:${seedToken}]`)
   await expect(sendButton).toBeEnabled({ timeout: 15000 })
   await sendButton.click()
@@ -781,7 +750,7 @@ async function verifyApprovalsAndAskUser(
   const viewport = page.locator('[data-conversation-scroll-engine]')
 
   // Allow
-  const allowMarker = `${prefix}-allow-${format}-${randomUUID().slice(0, 8)}`
+  const allowMarker = `${prefix}-allow-${format}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
   await composer.fill(`[SCRIPTED:PERMISSION:Approve edit] [MARK:${allowMarker}]`)
   await expect(sendButton).toBeEnabled({ timeout: 15000 })
   await sendButton.click()
@@ -806,7 +775,7 @@ async function verifyApprovalsAndAskUser(
   await expect(stopButton).toHaveCount(0, { timeout: 25000 })
 
   // Reject
-  const rejectMarker = `${prefix}-reject-${format}-${randomUUID().slice(0, 8)}`
+  const rejectMarker = `${prefix}-reject-${format}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
   await composer.fill(`[SCRIPTED:PERMISSION:Reject edit] [MARK:${rejectMarker}]`)
   await expect(sendButton).toBeEnabled({ timeout: 15000 })
   await sendButton.click()
@@ -831,7 +800,7 @@ async function verifyApprovalsAndAskUser(
   await expect(stopButton).toHaveCount(0, { timeout: 25000 })
 
   // AskUserQuestion
-  const askMarker = `${prefix}-ask-${format}-${randomUUID().slice(0, 8)}`
+  const askMarker = `${prefix}-ask-${format}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
   await composer.fill(`[SCRIPTED:ASK_USER:Deploy where?] [MARK:${askMarker}]`)
   await expect(sendButton).toBeEnabled({ timeout: 15000 })
   await sendButton.click()
@@ -892,7 +861,7 @@ for (const format of ['roost', 'loro'] as const) {
       // Note: Stable Node CLI appends LODY_MCP_TOOLS_REMINDER on the first ACP turn,
       // so scripted-acp's `Echo: <last line>` echoes the reminder line on turn 1 while
       // its structured event log still records the exact `[MARK:...]` token.
-      const streamToken = `sn-stream-${format}-${randomUUID().slice(0, 8)}`
+      const streamToken = `sn-stream-${format}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
       await composer.fill(`[MARK:${streamToken}]`)
       await expect(sendButton).toBeEnabled({ timeout: 15000 })
       await sendButton.click()
@@ -918,8 +887,8 @@ for (const format of ['roost', 'loro'] as const) {
       await expect(stopButton).toBeHidden({ timeout: 20000 })
 
       // 1b. Hold + Stop.
-      const holdBarrier = join(d.tmpRoot, `sn-hold-${format}-${randomUUID()}`)
-      const holdToken = `sn-hold-${format}-${randomUUID().slice(0, 8)}`
+      const holdBarrier = join(d.tmpRoot, `sn-hold-${format}-${getCaseRng(test.info()).uuid()}`)
+      const holdToken = `sn-hold-${format}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
       await composer.fill(`[MARK:${holdToken}] [SCRIPTED:HOLD:${holdBarrier}]`)
       await sendButton.click()
       await expect
@@ -945,10 +914,10 @@ for (const format of ['roost', 'loro'] as const) {
       await expect(stopButton).toBeHidden({ timeout: 20000 })
 
       // 1c. Queue + Edit queue -> only edited message executes, exactly once.
-      const qHoldBarrier = join(d.tmpRoot, `sn-qhold-${format}-${randomUUID()}`)
-      const qHoldToken = `sn-qhold-${format}-${randomUUID().slice(0, 8)}`
-      const qOrigToken = `sn-qorig-${format}-${randomUUID().slice(0, 8)}`
-      const qEditToken = `sn-qedit-${format}-${randomUUID().slice(0, 8)}`
+      const qHoldBarrier = join(d.tmpRoot, `sn-qhold-${format}-${getCaseRng(test.info()).uuid()}`)
+      const qHoldToken = `sn-qhold-${format}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
+      const qOrigToken = `sn-qorig-${format}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
+      const qEditToken = `sn-qedit-${format}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
       const queueRows = page.locator('[data-message-queue-row]')
       await composer.fill(`[MARK:${qHoldToken}] [SCRIPTED:HOLD:${qHoldBarrier}]`)
       await sendButton.click()
@@ -986,12 +955,15 @@ for (const format of ['roost', 'loro'] as const) {
       const pngBytes = makeSolidPng(0x22, 0x77, 0xcc)
       const pngSha = sha256Hex(pngBytes)
       const pngPath = join(d.tmpRoot, `sn-${format}.png`)
-      const txtBytes = Buffer.from(`stable node file ${format} ${randomUUID()}\n`, 'utf8')
+      const txtBytes = Buffer.from(
+        `stable node file ${format} ${getCaseRng(test.info()).uuid()}\n`,
+        'utf8'
+      )
       const txtSha = sha256Hex(txtBytes)
       const txtPath = join(d.tmpRoot, `sn-${format}.txt`)
       await writeFile(pngPath, pngBytes)
       await writeFile(txtPath, txtBytes)
-      const attMarker = `sn-att-${format}-${randomUUID().slice(0, 8)}`
+      const attMarker = `sn-att-${format}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
       await page.locator('input[type="file"][multiple]').first().setInputFiles([pngPath, txtPath])
       await composer.fill(`[MARK:${attMarker}] [SCRIPTED:INSPECT_ATTACHMENTS]`)
       await expect(sendButton).toBeEnabled({ timeout: 20000 })
@@ -1012,7 +984,7 @@ for (const format of ['roost', 'loro'] as const) {
 
       // 1f. Remote Stable Node CLI offline -> send -> restart -> delivered exactly once.
       await ctx.server.stopDaemon!()
-      const offlineToken = `sn-offline-${format}-${randomUUID().slice(0, 8)}`
+      const offlineToken = `sn-offline-${format}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
       await page.waitForTimeout(1000)
       await composer.fill(`[MARK:${offlineToken}]`)
       await expect(sendButton).toBeEnabled({ timeout: 15000 })
@@ -1115,7 +1087,7 @@ for (const format of ['roost', 'loro'] as const) {
       await navigateToSession(pageS, stableDesk, ctx.workspaceSlug, sessionId)
 
       // Next sends -> Stable sees reply live.
-      const nToS = `n2s-${format}-${randomUUID().slice(0, 8)}`
+      const nToS = `n2s-${format}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
       await pageN.locator(COMPOSER_SELECTOR).first().fill(`[MARK:${nToS}]`)
       await pageN.getByTestId('composer-send').click()
       await expect(
@@ -1126,7 +1098,7 @@ for (const format of ['roost', 'loro'] as const) {
       ).toBeVisible({ timeout: 35000 })
 
       // Stable sends -> Next sees reply live.
-      const sToN = `s2n-${format}-${randomUUID().slice(0, 8)}`
+      const sToN = `s2n-${format}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
       await pageS.locator(COMPOSER_SELECTOR).first().fill(`[MARK:${sToN}]`)
       await pageS.getByTestId('composer-send').click()
       await expect(
@@ -1137,7 +1109,7 @@ for (const format of ['roost', 'loro'] as const) {
       ).toBeVisible({ timeout: 35000 })
 
       // Rename from Next -> visible on Stable.
-      const renamedByNext = `N-Renamed ${format} ${randomUUID().slice(0, 6)}`
+      const renamedByNext = `N-Renamed ${format} ${getCaseRng(test.info()).uuid().slice(0, 6)}`
       await rowN().click({ button: 'right' })
       await pageN
         .getByRole('menuitem', { name: /^(Rename|重命名)$/u })
@@ -1153,7 +1125,7 @@ for (const format of ['roost', 'loro'] as const) {
       await expect(rowS().getByText(renamedByNext)).toBeVisible({ timeout: 25000 })
 
       // Rename from Stable -> visible on Next.
-      const renamedByStable = `S-Renamed ${format} ${randomUUID().slice(0, 6)}`
+      const renamedByStable = `S-Renamed ${format} ${getCaseRng(test.info()).uuid().slice(0, 6)}`
       await rowS().click({ button: 'right' })
       await pageS
         .getByRole('menuitem', { name: /^(Rename|重命名)$/u })
@@ -1259,8 +1231,8 @@ for (const format of ['roost', 'loro'] as const) {
       const raceRounds = 5
       const raceTokens: Array<{ tokN: string; tokS: string }> = []
       for (let round = 0; round < raceRounds; round += 1) {
-        const tokN = `race-n-${format}-r${round}-${randomUUID().slice(0, 8)}`
-        const tokS = `race-s-${format}-r${round}-${randomUUID().slice(0, 8)}`
+        const tokN = `race-n-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
+        const tokS = `race-s-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
         raceTokens.push({ tokN, tokS })
         await pageN.locator(COMPOSER_SELECTOR).first().fill(`[MARK:${tokN}]`)
         await pageS.locator(COMPOSER_SELECTOR).first().fill(`[MARK:${tokS}]`)
@@ -1378,7 +1350,7 @@ for (const format of ['roost', 'loro'] as const) {
           .getByText(`Echo: [MARK:${nextSeed}]`, { exact: false })
           .first()
       ).toBeVisible({ timeout: 35000 })
-      const stableCont = `cont-by-stable-${format}-${randomUUID().slice(0, 8)}`
+      const stableCont = `cont-by-stable-${format}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
       await pageS.locator(COMPOSER_SELECTOR).first().fill(`[MARK:${stableCont}]`)
       await pageS.getByTestId('composer-send').click()
       await expect(
@@ -1400,7 +1372,7 @@ for (const format of ['roost', 'loro'] as const) {
           .getByText(stableSeed, { exact: false })
           .first()
       ).toBeVisible({ timeout: 35000 })
-      const nextCont = `cont-by-next-${format}-${randomUUID().slice(0, 8)}`
+      const nextCont = `cont-by-next-${format}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
       await pageN.locator(COMPOSER_SELECTOR).first().fill(`[MARK:${nextCont}]`)
       await pageN.getByTestId('composer-send').click()
       await expect
@@ -1551,7 +1523,7 @@ for (const daemonTarget of ['rust', 'node'] as const) {
           ).length
 
         // Create session with an initial completed turn so the format is established.
-        const initTok = `qs-init-${daemonTarget}-${format}-${randomUUID().slice(0, 8)}`
+        const initTok = `qs-init-${daemonTarget}-${format}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
         await composer().fill(`[MARK:${initTok}]`)
         await expect(sendButton()).toBeEnabled({ timeout: 15000 })
         await sendButton().click()
@@ -1563,10 +1535,10 @@ for (const daemonTarget of ['rust', 'node'] as const) {
         await expect(stopButton()).toBeHidden({ timeout: 25000 })
 
         // (A) Queue 2 messages while running -> Stop -> switch session -> cold restart desktop -> restart executor.
-        const hold1Barrier = join(d.tmpRoot, `qs-h1-${randomUUID()}`)
-        const hold1Tok = `qs-h1-${daemonTarget}-${format}-${randomUUID().slice(0, 8)}`
-        const q1Tok = `qs-q1-${daemonTarget}-${format}-${randomUUID().slice(0, 8)}`
-        const q2Tok = `qs-q2-${daemonTarget}-${format}-${randomUUID().slice(0, 8)}`
+        const hold1Barrier = join(d.tmpRoot, `qs-h1-${getCaseRng(test.info()).uuid()}`)
+        const hold1Tok = `qs-h1-${daemonTarget}-${format}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
+        const q1Tok = `qs-q1-${daemonTarget}-${format}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
+        const q2Tok = `qs-q2-${daemonTarget}-${format}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
         await composer().fill(`[MARK:${hold1Tok}] [SCRIPTED:HOLD:${hold1Barrier}]`)
         await sendButton().click()
         await expect
@@ -1650,8 +1622,8 @@ for (const daemonTarget of ['rust', 'node'] as const) {
         console.log(tag, 'A: manual send executed q1 then q2 exactly once')
 
         // (B) Stop -> send a new holding message -> queue while running -> release -> queued auto-executes!
-        const hold2Barrier = join(d.tmpRoot, `qs-h2-${randomUUID()}`)
-        const hold2Tok = `qs-h2-${daemonTarget}-${format}-${randomUUID().slice(0, 8)}`
+        const hold2Barrier = join(d.tmpRoot, `qs-h2-${getCaseRng(test.info()).uuid()}`)
+        const hold2Tok = `qs-h2-${daemonTarget}-${format}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
         await composer().fill(`[MARK:${hold2Tok}] [SCRIPTED:HOLD:${hold2Barrier}]`)
         await sendButton().click()
         await expect
@@ -1671,9 +1643,9 @@ for (const daemonTarget of ['rust', 'node'] as const) {
           .toBe(true)
         await expect(stopButton()).toBeHidden({ timeout: 25000 })
 
-        const hold3Barrier = join(d.tmpRoot, `qs-h3-${randomUUID()}`)
-        const hold3Tok = `qs-h3-${daemonTarget}-${format}-${randomUUID().slice(0, 8)}`
-        const afterStopTok = `qs-after-${daemonTarget}-${format}-${randomUUID().slice(0, 8)}`
+        const hold3Barrier = join(d.tmpRoot, `qs-h3-${getCaseRng(test.info()).uuid()}`)
+        const hold3Tok = `qs-h3-${daemonTarget}-${format}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
+        const afterStopTok = `qs-after-${daemonTarget}-${format}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
         await composer().fill(`[MARK:${hold3Tok}] [SCRIPTED:HOLD:${hold3Barrier}]`)
         await sendButton().click()
         await expect
@@ -1691,9 +1663,9 @@ for (const daemonTarget of ['rust', 'node'] as const) {
         console.log(tag, 'B: send after Stop unpaused queue and auto-executed follow-up OK')
 
         // (C) Queue while machine is offline on a running session -> quit+restart desktop -> restart daemon -> executes once!
-        const hold4Barrier = join(d.tmpRoot, `qs-h4-${randomUUID()}`)
-        const hold4Tok = `qs-h4-${daemonTarget}-${format}-${randomUUID().slice(0, 8)}`
-        const offQTok = `qs-offq-${daemonTarget}-${format}-${randomUUID().slice(0, 8)}`
+        const hold4Barrier = join(d.tmpRoot, `qs-h4-${getCaseRng(test.info()).uuid()}`)
+        const hold4Tok = `qs-h4-${daemonTarget}-${format}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
+        const offQTok = `qs-offq-${daemonTarget}-${format}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
         await composer().fill(`[MARK:${hold4Tok}] [SCRIPTED:HOLD:${hold4Barrier}]`)
         await sendButton().click()
         await expect

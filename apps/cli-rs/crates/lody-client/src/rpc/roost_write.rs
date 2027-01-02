@@ -1803,7 +1803,7 @@ async fn send_bound_roost_turn_inner(
     } else if ctx.target_machine_id.is_empty() {
         None
     } else {
-        best_effort_feature_rpc(
+        let rpc_res = best_effort_feature_rpc(
             ctx.runtime,
             ctx.ws,
             ctx.target_machine_id,
@@ -1817,8 +1817,24 @@ async fn send_bound_roost_turn_inner(
                 ctx.background_task_id.as_deref(),
             ),
         )
-        .await
-        .ok()
+        .await;
+        let accepted = rpc_res
+            .as_ref()
+            .ok()
+            .and_then(|reply| reply.get("accepted").and_then(Value::as_bool))
+            == Some(true);
+        let error_kind = rpc_res.as_ref().err().map(|err| format!("{:?}", err.kind));
+        lody_telemetry::tracing::debug!(
+            target: "lody_diagnostics::pipeline",
+            stage = "dispatch_rpc",
+            session_id = %ctx.sid.0,
+            input_id = %ctx.turn_id,
+            target_machine_id = %ctx.target_machine_id,
+            accepted,
+            error_kind = error_kind.as_deref().unwrap_or(""),
+            "pipeline stage"
+        );
+        rpc_res.ok()
     };
     if let Some(reply) = activation {
         let accepted = reply.get("accepted").and_then(Value::as_bool) == Some(true);
@@ -2162,23 +2178,44 @@ pub(crate) async fn dispatch_roost_initial_turn_rpc(
         ROOST_UPLOAD_ACK_TIMEOUT_MS,
     )
     .await;
+    lody_telemetry::tracing::debug!(
+        target: "lody_diagnostics::pipeline",
+        stage = "sync_meta_upload",
+        session_id = %sid.0,
+        input_id = %turn_id,
+        outcome = ?meta_upload,
+        "pipeline stage"
+    );
     if meta_upload != RoostUploadOutcome::Confirmed {
         return (meta_upload, false);
     }
     let mut accepted = false;
-    if !machine_id.is_empty()
-        && let Ok(reply) = best_effort_feature_rpc(
+    if !machine_id.is_empty() {
+        let rpc_res = best_effort_feature_rpc(
             runtime,
             ws,
             machine_id,
             "session/dispatch-turn",
             build_roost_dispatch_turn_params(&sid.0, turn_id, user_id, iso, input_config, None),
         )
-        .await
-        && reply.get("accepted").and_then(Value::as_bool) == Some(true)
-    {
-        accepted = true;
-        session_coord.mark_rpc_delivered(sid, turn_id.to_string());
+        .await;
+        let error_kind = rpc_res.as_ref().err().map(|err| format!("{:?}", err.kind));
+        if let Ok(reply) = rpc_res
+            && reply.get("accepted").and_then(Value::as_bool) == Some(true)
+        {
+            accepted = true;
+            session_coord.mark_rpc_delivered(sid, turn_id.to_string());
+        }
+        lody_telemetry::tracing::debug!(
+            target: "lody_diagnostics::pipeline",
+            stage = "dispatch_rpc",
+            session_id = %sid.0,
+            input_id = %turn_id,
+            target_machine_id = %machine_id,
+            accepted,
+            error_kind = error_kind.as_deref().unwrap_or(""),
+            "pipeline stage"
+        );
     }
     (RoostUploadOutcome::Confirmed, accepted)
 }

@@ -573,6 +573,7 @@ export interface MobileSelfhostReadyInfo {
   workspaceSlug: string;
   e2eeWorkspaceId: string;
   machineId: string;
+  machineName: string | null;
   localProjectId: string | null;
   agentConfigId: string;
   rateLimitAgentConfigId?: string;
@@ -5376,6 +5377,7 @@ export async function startMobileSelfhostServer(
       workspaceSlug,
       e2eeWorkspaceId,
       machineId,
+      machineName: daemon ? 'Lody Selfhost Dev Machine' : null,
       localProjectId,
       agentConfigId,
       ...(rateLimitAgentConfigId && { rateLimitAgentConfigId }),
