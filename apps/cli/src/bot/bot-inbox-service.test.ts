@@ -1,14 +1,25 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { LoroRepo } from 'loro-repo';
 import {
+  BOT_INBOX_CARD_VERSION,
   WORKSPACE_BOT_VERSION,
+  buildAutoMergeFenceSubjectRef,
+  buildSecretSubjectRef,
+  createAgentInboxCardDoc,
   getBotInboxFlockDocId,
+  getBotStateFlockDocId,
   getSessionRoomId,
   getWorkspaceFlockDocId,
-  writeBotInboxCardToFlock,
-  writeWorkspaceBotToFlock,
+  matchApprovedAutoMergeFence,
   normalizeBotInboxCardDoc,
   verifyWorkspaceBot,
+  writeBotAutoMergeFenceToBotFlock,
+  writeBotInboxCardToFlock,
+  writeWorkspaceBotToFlock,
+  type BotAutoMergeFenceDoc,
   type MachineId,
   type SessionId,
   type SessionMeta,
@@ -18,7 +29,15 @@ import {
 import { SessionDocument, type LoroDocumentManager } from '@/lib/loro/doc';
 import type { Logger } from '@/utils/logger';
 import { composeTestSessionDoc } from '../../tests/session-doc-fixture';
+import { readBotAutoMergeFencesFromRepo } from './bot-catalog';
 import { BotInboxService } from './bot-inbox-service';
+import { BotRecordingService } from './bot-recording-service';
+import {
+  deleteBotSecret,
+  hasBotSecret,
+  listBotSecretMetadata,
+  validateBotSecretRequest,
+} from './bot-secret-store';
 import { isToolAllowedForBotExposure, resolveBotToolsExposureForSession } from './bot-tools-policy';
 import { resolveBotInboxAttachmentInputs } from '@/mcp/bot-tools';
 
@@ -704,14 +723,16 @@ describe('BotInboxService', () => {
     };
     await h.repo.upsertDocMeta(getSessionRoomId(childSessionId), childMeta as never);
 
-    // Policy: Bot child gets 'bot_child' with lody_bot_inbox only (no send_message, stop, memory).
+    // Policy: Bot child gets 'bot_child' with inbox, send_message (to parent), request_secret, and recording (never stop or memory).
     expect(resolveBotToolsExposureForSession(childMeta, verifiedBot, 'alice')).toBe('bot_child');
     expect(resolveBotToolsExposureForSession(childMeta, verifiedBot, 'bob')).toBe('none');
     expect(
       resolveBotToolsExposureForSession(childMeta, { ...verifiedBot, isArchived: true }, 'alice')
     ).toBe('none');
     expect(isToolAllowedForBotExposure('bot_child', 'lody_bot_inbox')).toBe(true);
-    expect(isToolAllowedForBotExposure('bot_child', 'lody_bot_send_message')).toBe(false);
+    expect(isToolAllowedForBotExposure('bot_child', 'lody_bot_send_message')).toBe(true);
+    expect(isToolAllowedForBotExposure('bot_child', 'lody_bot_request_secret')).toBe(true);
+    expect(isToolAllowedForBotExposure('bot_child', 'lody_bot_recording')).toBe(true);
     expect(isToolAllowedForBotExposure('bot_child', 'lody_bot_stop')).toBe(false);
     expect(isToolAllowedForBotExposure('bot_child', 'lody_memory_read')).toBe(false);
 
@@ -760,5 +781,199 @@ describe('BotInboxService', () => {
       operationId: `botInboxResolve:${created.item!.id}`,
       author: { v: 1, kind: 'system' },
     });
+  });
+
+  it('validates secret naming rules, stores submitted secrets off-CRDT, and settles auto-merge fences on owner approval', async () => {
+    expect(() =>
+      validateBotSecretRequest({ variable: 'lowercase_key', purpose: 'deploy' })
+    ).toThrow(/upper snake case/);
+    expect(() =>
+      validateBotSecretRequest({
+        variable: 'LINEAR_TOKEN',
+        purpose: 'linear',
+        mcpServer: 'linear',
+      })
+    ).toThrow(/MCP_/);
+    expect(
+      validateBotSecretRequest({
+        variable: 'MCP_LINEAR_TOKEN',
+        purpose: 'Read Linear issues',
+        mcpServer: 'linear',
+      })
+    ).toMatchObject({ variable: 'MCP_LINEAR_TOKEN', mcpServer: 'linear' });
+
+    const now = { value: 20_000 };
+    const h = await createHarness(now);
+
+    const secretCardId = 'sec-card-1';
+    const secretCard = normalizeBotInboxCardDoc(
+      {
+        v: BOT_INBOX_CARD_VERSION,
+        id: secretCardId,
+        forUserId: 'alice',
+        botId,
+        sourceSessionId: sessionId,
+        kind: 'secret',
+        status: 'active',
+        priority: 8,
+        isBlocking: true,
+        urgency: 'blocking',
+        engagementSource: 'auto',
+        engagedAt: 20_000,
+        title: 'Provide DEPLOY_API_KEY',
+        summary: 'Needed for staging deploy hook',
+        subjectRef: buildSecretSubjectRef(botId, 'DEPLOY_API_KEY'),
+        createdAt: 20_000,
+        updatedAt: 20_000,
+      },
+      secretCardId
+    )!;
+    const inboxFlock = (await h.repo.openFlockDoc(getBotInboxFlockDocId(workspaceId, 'alice')))
+      .flock;
+    writeBotInboxCardToFlock(inboxFlock, secretCard);
+
+    const secretValue = 'super-secret-token-value-999';
+    try {
+      const submitted = await h.service.handleAction(sessionId, {
+        kind: 'submit_secret',
+        cardId: secretCardId,
+        secretValue,
+      });
+      expect(submitted.ok).toBe(true);
+      expect(submitted.card?.status).toBe('resolved');
+      expect(JSON.stringify(submitted.card)).not.toContain(secretValue);
+      const q = await h.readQueue();
+      expect(q).toHaveLength(1);
+      expect(q[0]?.task).toContain('[Secret granted: DEPLOY_API_KEY');
+      expect(q[0]?.task).not.toContain(secretValue);
+      expect(hasBotSecret({ workspaceId, botId, variable: 'DEPLOY_API_KEY' })).toBe(true);
+      const listed = listBotSecretMetadata({ workspaceId, botId });
+      expect(listed.some((item) => item.variable === 'DEPLOY_API_KEY')).toBe(true);
+      expect(JSON.stringify(listed)).not.toContain(secretValue);
+    } finally {
+      deleteBotSecret({ workspaceId, botId, variable: 'DEPLOY_API_KEY' });
+    }
+
+    const fenceId = 'amf_test_1';
+    const fenceDoc: BotAutoMergeFenceDoc = {
+      v: 1,
+      id: fenceId,
+      botId,
+      sourceSessionId: sessionId,
+      repoFullName: 'LodyAI/Lody',
+      baseBranch: 'main',
+      mergeMethod: 'squash',
+      requireChecksPass: true,
+      maxLineCount: 300,
+      status: 'pending',
+      createdAt: 20_000,
+      updatedAt: 20_000,
+    };
+    const stateFlock = (await h.repo.openFlockDoc(getBotStateFlockDocId(workspaceId, botId))).flock;
+    writeBotAutoMergeFenceToBotFlock(stateFlock, fenceDoc);
+    expect(
+      matchApprovedAutoMergeFence([fenceDoc], {
+        repoFullName: 'LodyAI/Lody',
+        baseBranch: 'main',
+        mergeMethod: 'squash',
+        checksPassed: true,
+        lineCount: 40,
+      })
+    ).toBeNull();
+
+    const fenceCard = createAgentInboxCardDoc({
+      id: `fence_${fenceId}`,
+      forUserId: 'alice',
+      botId,
+      sourceSessionId: sessionId,
+      kind: 'approval',
+      title: 'Approve auto-merge: LodyAI/Lody',
+      summary: 'Allow squash auto-merge into main',
+      subjectRef: buildAutoMergeFenceSubjectRef(fenceId),
+      createdAt: 20_000,
+    });
+    writeBotInboxCardToFlock(inboxFlock, fenceCard);
+
+    now.value = 21_000;
+    const approved = await h.service.handleAction(sessionId, {
+      kind: 'resolve',
+      cardId: fenceCard.id,
+    });
+    expect(approved.ok).toBe(true);
+    const storedFences = await readBotAutoMergeFencesFromRepo(h.repo, workspaceId, botId);
+    expect(storedFences[fenceId]?.status).toBe('approved');
+    expect(
+      matchApprovedAutoMergeFence(Object.values(storedFences), {
+        repoFullName: 'LodyAI/Lody',
+        baseBranch: 'main',
+        mergeMethod: 'squash',
+        checksPassed: true,
+        lineCount: 120,
+      })?.id
+    ).toBe(fenceId);
+    expect(
+      matchApprovedAutoMergeFence(Object.values(storedFences), {
+        repoFullName: 'LodyAI/Lody',
+        baseBranch: 'main',
+        mergeMethod: 'squash',
+        checksPassed: true,
+        lineCount: 500,
+      })
+    ).toBeNull();
+  });
+
+  it('tracks chaptered verification recordings with assertion validation and manifest output', async () => {
+    let clock = 100_000;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-bot-rec-test-'));
+    const rec = new BotRecordingService({ now: () => clock, baseTempDir: tmpDir });
+    try {
+      const started = await rec.start({ sessionId, title: 'Settings modal check' });
+      expect(started.mode).toBe('external_video');
+      expect(() =>
+        rec.annotate({
+          sessionId,
+          recordingId: started.recordingId,
+          kind: 'assertion',
+          assertion: 'Too early',
+          testResult: 'passed',
+        })
+      ).toThrow(/test_start/);
+
+      clock = 101_500;
+      rec.annotate({
+        sessionId,
+        recordingId: started.recordingId,
+        kind: 'setup',
+        description: 'Open settings page',
+      });
+      clock = 103_000;
+      rec.annotate({
+        sessionId,
+        recordingId: started.recordingId,
+        kind: 'test_start',
+        test: 'Toggle dark mode',
+      });
+      clock = 104_200;
+      rec.annotate({
+        sessionId,
+        recordingId: started.recordingId,
+        kind: 'assertion',
+        assertion: 'Theme updates immediately',
+        testResult: 'passed',
+      });
+      clock = 105_000;
+      const stopped = await rec.stop({
+        sessionId,
+        recordingId: started.recordingId,
+        summary: 'Verified dark mode toggle',
+      });
+      expect(stopped.durationMs).toBe(5_000);
+      expect(stopped.manifest.counts).toEqual({ passed: 1, failed: 0, untested: 0 });
+      expect(stopped.manifest.chapters).toHaveLength(3);
+      expect(fs.existsSync(stopped.manifestPath)).toBe(true);
+    } finally {
+      await rec.disposeAll();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

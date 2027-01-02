@@ -3,6 +3,7 @@ import {
   DEFAULT_BOT_NAME,
   isGenericInboxSettleAllowed,
   parsePermissionSubjectRef,
+  parseSecretSubjectRef,
   sortBotInboxCards,
   type BotId,
   type BotInboxAttachment,
@@ -744,6 +745,39 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: 8,
   },
+  secretFieldWrap: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+    paddingBlock: 10,
+    paddingInline: 12,
+    borderRadius: 12,
+    backgroundColor: colors.wellBackground,
+  },
+  secretHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[1.5],
+    fontSize: text.captionSize,
+    fontWeight: 600,
+    fontFamily: MONO_FONT,
+    color: colors.label,
+  },
+  secretInput: {
+    width: '100%',
+    boxSizing: 'border-box',
+    paddingBlock: 8,
+    paddingInline: 10,
+    borderRadius: radius.medium,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    backgroundColor: colors.background,
+    color: colors.label,
+    fontFamily: MONO_FONT,
+    fontSize: text.footnoteSize,
+    outline: 'none',
+  },
   secretBox: {
     display: 'flex',
     alignItems: 'center',
@@ -1267,6 +1301,7 @@ export function BotNeedsYouDeck({
   const [holdPeeking, setHoldPeeking] = useState(false);
   const [decisionSelection, setDecisionSelection] = useState<Record<string, string>>({});
   const [mergeMethodByCard, setMergeMethodByCard] = useState<Record<string, GitHubMergeMethod>>({});
+  const [secretInputByCard, setSecretInputByCard] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [retryFn, setRetryFn] = useState<(() => void) | null>(null);
@@ -1396,7 +1431,9 @@ export function BotNeedsYouDeck({
     if (!result.ok) {
       setError(result.error || t('inbox.bot.actionFailed', 'Could not update this card'));
       setRetryFn(() => () => void runAction(card, action));
+      return false;
     }
+    return true;
   };
 
   const runCollab = async (card: BotInboxCardDoc, optionId: string) => {
@@ -1522,6 +1559,8 @@ export function BotNeedsYouDeck({
         ? t('inbox.bot.mergeRebase', 'Rebase and merge')
         : t('inbox.bot.mergeSquash', 'Squash and merge');
   const permissionRef = item ? parsePermissionSubjectRef(item.subjectRef) : null;
+  const secretRef = item ? parseSecretSubjectRef(item.subjectRef) : null;
+  const secretInputValue = item ? (secretInputByCard[item.id] ?? '') : '';
   const collabRequestId = item?.subjectRef?.startsWith('collab_request:')
     ? item.subjectRef.slice('collab_request:'.length)
     : null;
@@ -2086,15 +2125,41 @@ export function BotNeedsYouDeck({
                   ) : null}
 
                   {item.kind === 'secret' ? (
-                    <div {...stylex.props(styles.secretBox)}>
-                      <KeyRound size={15} aria-hidden="true" />
-                      <span>
-                        {t(
-                          'inbox.bot.secretDomain',
-                          'Credentials are managed in the native connector dialog.'
-                        )}
-                      </span>
-                    </div>
+                    secretRef && activeBucket === 'active' ? (
+                      <div {...stylex.props(styles.secretFieldWrap)} data-bot-secret-form="">
+                        <div {...stylex.props(styles.secretHeader)}>
+                          <KeyRound size={14} aria-hidden="true" />
+                          <span>{secretRef.variable}</span>
+                        </div>
+                        <input
+                          type="password"
+                          autoComplete="off"
+                          spellCheck={false}
+                          disabled={busy}
+                          value={secretInputValue}
+                          onChange={(event) => {
+                            const val = event.target.value;
+                            setSecretInputByCard((prev) => ({ ...prev, [item.id]: val }));
+                          }}
+                          placeholder={t('inbox.bot.secretPlaceholder', 'Paste value…')}
+                          aria-label={secretRef.variable}
+                          data-bot-secret-input=""
+                          {...stylex.props(styles.secretInput)}
+                        />
+                      </div>
+                    ) : (
+                      <div {...stylex.props(styles.secretBox)}>
+                        <KeyRound size={15} aria-hidden="true" />
+                        <span>
+                          {secretRef
+                            ? `${secretRef.variable} · ${t('inbox.bot.secretStoredHint', 'Stored locally on the host machine.')}`
+                            : t(
+                                'inbox.bot.secretDomain',
+                                'Credentials are managed in the native connector dialog.'
+                              )}
+                        </span>
+                      </div>
+                    )
                   ) : null}
 
                   {item.kind === 'decision' && activeBucket === 'active' ? (
@@ -2273,6 +2338,53 @@ export function BotNeedsYouDeck({
                       </Menu.Content>
                     </Menu.Root>
                   </div>
+                ) : null}
+
+                {activeBucket === 'active' && item.kind === 'secret' && secretRef ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        setSecretInputByCard((prev) => {
+                          const next = { ...prev };
+                          delete next[item.id];
+                          return next;
+                        });
+                        void runAction(item, {
+                          kind: 'decline_secret',
+                          cardId: item.id,
+                        });
+                      }}
+                      {...stylex.props(styles.secondaryPill)}
+                    >
+                      {t('inbox.bot.decline', 'Decline')}
+                    </button>
+                    <button
+                      ref={primaryRef}
+                      type="button"
+                      disabled={busy || !secretInputValue}
+                      onClick={() => {
+                        const valueToSubmit = secretInputValue;
+                        void runAction(item, {
+                          kind: 'submit_secret',
+                          cardId: item.id,
+                          secretValue: valueToSubmit,
+                        }).then((ok) => {
+                          if (ok) {
+                            setSecretInputByCard((prev) => {
+                              const next = { ...prev };
+                              delete next[item.id];
+                              return next;
+                            });
+                          }
+                        });
+                      }}
+                      {...stylex.props(styles.primaryPill)}
+                    >
+                      {t('inbox.bot.saveSecret', 'Save secret')}
+                    </button>
+                  </>
                 ) : null}
 
                 {activeBucket === 'active' && permissionRef ? (

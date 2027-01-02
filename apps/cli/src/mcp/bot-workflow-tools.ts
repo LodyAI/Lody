@@ -3,8 +3,10 @@ import type { CallToolResult } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import {
   BOT_PROMISE_MAX_RESCHEDULES,
+  buildAutoMergeFenceSubjectRef,
   buildWatchedPrKey,
   closeBotPromise,
+  createAgentInboxCardDoc,
   createBotPromiseDoc,
   createDefaultBoardStatuses,
   createDefaultBotPrWatchGuard,
@@ -14,12 +16,15 @@ import {
   getServerNow,
   getSessionRoomId,
   groupWatchedPrStacks,
+  matchApprovedAutoMergeFence,
+  normalizeBotAutoMergeFenceId,
   normalizeBotBoardEntityId,
   normalizeBotPromiseId,
   normalizeGitHubRepoFullName,
   parseGitHubPrCoordinate,
   readBotBoardsFromBotFlock,
   readBotTicketsFromBotFlock,
+  readSessionBotContextKind,
   readSessionBotId,
   rescheduleBotPromise,
   wouldCreateTicketDependencyCycle,
@@ -27,6 +32,7 @@ import {
   writeBotTicketToBotFlock,
   writeBotWorkItemToBotFlock,
   readBotWorkItemsFromBotFlock,
+  type BotAutoMergeFenceDoc,
   type BotBoardDoc,
   type BotBoardStatusCategory,
   type BotId,
@@ -41,10 +47,13 @@ import {
 import { resolveSessionLinkId } from '@lody/shared/session-link';
 import {
   deleteBotWatchedPrInRepo,
+  readBotAutoMergeFencesFromRepo,
   readBotBoardsFromRepo,
   readBotPromisesFromRepo,
   readBotTicketsFromRepo,
   readBotWatchedPrsFromRepo,
+  upsertBotAutoMergeFenceInRepo,
+  upsertBotInboxCardInRepo,
   upsertBotPromiseInRepo,
   upsertBotWatchedPrInRepo,
   withBotStateFlockWrite,
@@ -419,6 +428,9 @@ const PrToolInputSchema = z
         'review',
         'merge',
         'propose_merge',
+        'list_fences',
+        'propose_fence',
+        'revoke_fence',
         'rerun_workflow',
         'add_labels',
         'remove_labels',
@@ -428,7 +440,7 @@ const PrToolInputSchema = z
         'reopen',
       ])
       .describe(
-        'Manage GitHub PRs and watched-PR babysitting. Use "propose_merge" to open a head-pinned merge gate card when suggesting a merge; use "merge" directly when the owner explicitly asks you to merge a clean PR. Respect 4-layer watch guard pauses (human_takeover, draft_paused, ci_cap, comment_cap) — do not call resume_watch or push over human commits unless asked.'
+        'Manage GitHub PRs, auto-merge fences, and watched-PR babysitting. Use "list_fences" / "propose_fence" / "revoke_fence" to manage owner-approved per-repo auto-merge fences (proposals never merge before approval). Use "propose_merge" to open a head-pinned merge gate card when suggesting a merge; use "merge" when the owner explicitly asked or an approved fence covers the PR with passing CI (pass requireFence=true to auto-fallback to a Needs-you merge gate when no approved fence matches).'
       ),
     prUrl: z
       .string()
@@ -518,6 +530,32 @@ const PrToolInputSchema = z
       .max(50)
       .optional()
       .describe('Allowed bot logins when botCommentPolicy="allowlist".'),
+    fenceId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe('Auto-merge fence ID for action="revoke_fence".'),
+    maxLineCount: z
+      .number()
+      .int()
+      .positive()
+      .max(100_000)
+      .optional()
+      .describe('Optional max added+deleted line count allowed by an auto-merge fence.'),
+    reason: z
+      .string()
+      .trim()
+      .max(400)
+      .optional()
+      .describe('Why this auto-merge fence is being proposed (shown to the owner in Needs you).'),
+    requireFence: z
+      .boolean()
+      .optional()
+      .describe(
+        'When true on action="merge", merge only if an owner-approved auto-merge fence matches and CI passes; otherwise open a head-pinned Needs-you merge gate card.'
+      ),
     maxCiConflictCycles: z
       .number()
       .int()
@@ -1446,6 +1484,105 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
             return jsonTextResult({ ok: true, stacks: groupWatchedPrStacks(watched) });
           }
 
+          if (args.action === 'list_fences') {
+            const filterRepo = args.repo ? normalizeGitHubRepoFullName(args.repo) : undefined;
+            const allFences = Object.values(
+              await readBotAutoMergeFencesFromRepo(
+                context.daemon.manager.repo,
+                context.workspaceId,
+                botId
+              )
+            );
+            const fences = filterRepo
+              ? allFences.filter(
+                  (fence) => fence.repoFullName.toLowerCase() === filterRepo.toLowerCase()
+                )
+              : allFences;
+            return jsonTextResult({ ok: true, fences });
+          }
+
+          if (args.action === 'propose_fence') {
+            if (!args.repo) throw new Error('repo (owner/repo) is required for propose_fence');
+            const cleanRepo = normalizeGitHubRepoFullName(args.repo);
+            if (!cleanRepo) throw new Error(`Invalid GitHub repository slug: ${args.repo}`);
+            const baseBranch = args.base?.trim() || 'main';
+            const mergeMethod = args.mergeMethod ?? 'squash';
+            const fenceId = `amf_${randomUUID().slice(0, 12)}`;
+            const fenceDoc: BotAutoMergeFenceDoc = {
+              v: 1,
+              id: fenceId,
+              botId,
+              sourceSessionId: context.sessionId,
+              repoFullName: cleanRepo,
+              baseBranch,
+              mergeMethod,
+              requireChecksPass: true,
+              ...(args.maxLineCount !== undefined ? { maxLineCount: args.maxLineCount } : {}),
+              ...(args.reason?.trim() ? { reason: args.reason.trim() } : {}),
+              status: 'pending',
+              createdAt: now,
+              updatedAt: now,
+            };
+            await upsertBotAutoMergeFenceInRepo(
+              context.daemon.manager.repo,
+              context.workspaceId,
+              botId,
+              fenceId,
+              () => fenceDoc
+            );
+            const cardId = `fence_${fenceId}`;
+            const budgetNote =
+              fenceDoc.maxLineCount !== undefined ? ` (<= ${fenceDoc.maxLineCount} lines)` : '';
+            const card = createAgentInboxCardDoc({
+              id: cardId,
+              forUserId: context.daemon.userId,
+              botId,
+              sourceSessionId: context.sessionId,
+              kind: 'approval',
+              title: `Approve auto-merge: ${cleanRepo}`,
+              summary: `Allow ${mergeMethod} auto-merge into ${baseBranch}${budgetNote} when CI passes and there are no conflicts.`,
+              ...(fenceDoc.reason ? { details: fenceDoc.reason } : {}),
+              subjectRef: buildAutoMergeFenceSubjectRef(fenceId),
+              isBlocking: false,
+              urgency: 'important',
+              createdAt: now,
+            });
+            await upsertBotInboxCardInRepo(
+              context.daemon.manager.repo,
+              context.workspaceId,
+              context.daemon.userId,
+              cardId,
+              () => card
+            );
+            return jsonTextResult({
+              ok: true,
+              status: 'awaiting_owner_approval',
+              fence: fenceDoc,
+              cardId,
+            });
+          }
+
+          if (args.action === 'revoke_fence') {
+            const fenceId = normalizeBotAutoMergeFenceId(args.fenceId);
+            if (!fenceId) throw new Error('fenceId is required for revoke_fence');
+            const updated = await upsertBotAutoMergeFenceInRepo(
+              context.daemon.manager.repo,
+              context.workspaceId,
+              botId,
+              fenceId,
+              (existing) => {
+                if (!existing) throw new Error(`Auto-merge fence not found: ${fenceId}`);
+                return {
+                  ...existing,
+                  status: 'revoked',
+                  updatedAt: now,
+                  revokedAt: now,
+                };
+              }
+            );
+            return jsonTextResult({ ok: true, fence: updated });
+          }
+
           const coord = args.prUrl
             ? parseGitHubPrCoordinate(args.prUrl)
             : args.repo && args.prNumber
@@ -1709,11 +1846,28 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
               manager: context.daemon.manager,
               logger: getLogger('bot-pr-merge-gate'),
             });
-            if (args.action === 'propose_merge') {
-              const lineCount =
-                typeof details.additions === 'number' && typeof details.deletions === 'number'
-                  ? details.additions + details.deletions
-                  : undefined;
+            const lineCount =
+              typeof details.additions === 'number' && typeof details.deletions === 'number'
+                ? details.additions + details.deletions
+                : undefined;
+            const checksPassed = details.mergeable === true && details.mergeableState === 'clean';
+            const savedFences = Object.values(
+              await readBotAutoMergeFencesFromRepo(
+                context.daemon.manager.repo,
+                context.workspaceId,
+                botId
+              )
+            );
+            const matchedFence = matchApprovedAutoMergeFence(savedFences, {
+              repoFullName: coord.repoFullName,
+              baseBranch: baseRef,
+              mergeMethod,
+              checksPassed,
+              ...(lineCount !== undefined ? { lineCount } : {}),
+            });
+            const mustRequireFence =
+              args.requireFence === true || readSessionBotContextKind(context.meta) !== 'chat';
+            if (args.action === 'propose_merge' || (mustRequireFence && !matchedFence)) {
               const card = await domainCards.proposePrMergeCard({
                 sessionId: context.sessionId,
                 botId,
@@ -1721,7 +1875,9 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
                 title: args.title?.trim() || `Merge ${coord.repoFullName} #${coord.prNumber}`,
                 summary:
                   args.body?.trim() ||
-                  `Approve a ${mergeMethod} merge into ${baseRef} at ${headSha.slice(0, 7)}.`,
+                  (mustRequireFence && !checksPassed
+                    ? `CI checks are not green yet; approve a ${mergeMethod} merge into ${baseRef} at ${headSha.slice(0, 7)} once ready.`
+                    : `Approve a ${mergeMethod} merge into ${baseRef} at ${headSha.slice(0, 7)}.`),
                 headSha,
                 base: baseRef,
                 mergeMethod,
@@ -1730,6 +1886,7 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
               return jsonTextResult({
                 ok: true,
                 status: 'awaiting_human_merge',
+                ...(mustRequireFence ? { fenceRequired: true, checksPassed } : {}),
                 cardId: card.id,
                 headSha,
                 base: baseRef,
@@ -1761,6 +1918,7 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
             return jsonTextResult({
               ok: true,
               status: merged.merged ? 'merged' : 'queued',
+              ...(matchedFence ? { mergedByFence: matchedFence.id } : {}),
               sha: mergedSha,
               message: merged.message,
               base: baseRef,

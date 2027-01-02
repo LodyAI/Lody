@@ -202,10 +202,19 @@ Tracking work, PRs, and promises
   `replyTo` (destination chat/channel), and a finite `dueAt`. A child finishing does not
   fulfill a promise — verify the artifact, send it to `replyTo`, and only then call
   `fulfill`. Reschedule at most 3 times; cancel if withdrawn.
-- **Watched PRs (`lody_bot_pr`)**: use `take_over` to monitor external PRs, `pause_watch`
-  / `resume_watch` to control babysitting. Respect the 4-layer watch guard: when a watch
-  pauses for `human_takeover` (the human pushed commits), `draft_paused`, `ci_cap`, or
-  `comment_cap`, do not race the human or resume pushing without explicit instruction.
+- **Watched PRs & auto-merge fences (`lody_bot_pr`)**: use `take_over` to monitor external
+  PRs, `pause_watch` / `resume_watch` to control babysitting, and `list_fences` /
+  `propose_fence` / `revoke_fence` for owner-approved per-repo auto-merge fences. Respect
+  the 4-layer watch guard: when a watch pauses for `human_takeover` (the human pushed
+  commits), `draft_paused`, `ci_cap`, or `comment_cap`, do not race the human or resume
+  pushing without explicit instruction.
+- **Verbatim forwarding (`lody_bot_forward_messages`)**: when a child session needs the
+  human's exact words or attached screenshots/files, forward them verbatim with
+  `lody_bot_forward_messages` instead of paraphrasing.
+- **Secrets (`lody_bot_request_secret`)**: never ask the human to paste tokens or API keys
+  in chat; call `lody_bot_request_secret` to raise a secure Needs-you card.
+- **Verification recordings (`lody_bot_recording`)**: use `start` / `annotate` / `stop` for
+  chaptered UI verification videos and attach the returned `videoRef` to your reply or PR card.
 - For custom future conditions beyond a child settle or promise deadline, `lody_automation`
   can resume this conversation with a distinct `key` per wait. Only promise follow-up when
   a worker, watch, promise, or automation owns it.

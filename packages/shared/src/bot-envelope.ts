@@ -121,6 +121,9 @@ const HIDDEN_BOT_SYNTHETIC_WAKE_PATTERNS: readonly RegExp[] = [
   /^\[Inline question (?:answered|skipped): /i,
   /^\[Inbox card (?:answered|due): /i,
   /^\[Inbox child update: /i,
+  /^\[Child message: /i,
+  /^\[Secret (?:granted|denied): /i,
+  /^\[Auto-merge fence (?:approved|declined): /i,
 ];
 
 /**

@@ -21,6 +21,9 @@ export const BOT_TRIGGER_TOOL_NAME = 'lody_bot_trigger';
 export const BOT_CONNECTOR_TOOL_NAME = 'lody_bot_connector';
 export const BOT_MANAGE_TOOL_NAME = 'lody_bot_manage';
 export const BOT_REQUEST_TOOL_NAME = 'lody_bot_request';
+export const BOT_FORWARD_MESSAGES_TOOL_NAME = 'lody_bot_forward_messages';
+export const BOT_REQUEST_SECRET_TOOL_NAME = 'lody_bot_request_secret';
+export const BOT_RECORDING_TOOL_NAME = 'lody_bot_recording';
 
 const BOT_TOOL_PREFIX = 'lody_bot_';
 
@@ -60,8 +63,17 @@ const BACKGROUND_BOT_TOOLS: ReadonlySet<string> = new Set([
   BOT_PROMISE_TOOL_NAME,
 ]);
 
-/** Child execution sessions started by a Bot act on the Bot's Inbox; writes echo to the parent Bot. */
-const BOT_CHILD_TOOLS: ReadonlySet<string> = new Set([BOT_INBOX_TOOL_NAME]);
+/**
+ * Child execution sessions started by a Bot act on the Bot's Inbox, send
+ * direct progress/help updates back to their parent Bot, request missing
+ * credentials safely via Needs you, and record chaptered verification videos.
+ */
+const BOT_CHILD_TOOLS: ReadonlySet<string> = new Set([
+  BOT_INBOX_TOOL_NAME,
+  BOT_SEND_MESSAGE_TOOL_NAME,
+  BOT_REQUEST_SECRET_TOOL_NAME,
+  BOT_RECORDING_TOOL_NAME,
+]);
 
 const MEMBER_BOT_TOOLS: ReadonlySet<string> = new Set([
   BOT_SEND_MESSAGE_TOOL_NAME,
@@ -84,6 +96,9 @@ const OWNER_SPECIALIST_BOT_TOOLS: ReadonlySet<string> = new Set([
   BOT_TRIGGER_TOOL_NAME,
   BOT_CONNECTOR_TOOL_NAME,
   BOT_MANAGE_TOOL_NAME,
+  BOT_FORWARD_MESSAGES_TOOL_NAME,
+  BOT_REQUEST_SECRET_TOOL_NAME,
+  BOT_RECORDING_TOOL_NAME,
 ]);
 
 const OWNER_PRIMARY_BOT_TOOLS: ReadonlySet<string> = new Set([
@@ -101,6 +116,9 @@ const OWNER_PRIMARY_BOT_TOOLS: ReadonlySet<string> = new Set([
   BOT_CONNECTOR_TOOL_NAME,
   BOT_MANAGE_TOOL_NAME,
   BOT_REQUEST_TOOL_NAME,
+  BOT_FORWARD_MESSAGES_TOOL_NAME,
+  BOT_REQUEST_SECRET_TOOL_NAME,
+  BOT_RECORDING_TOOL_NAME,
 ]);
 
 /**

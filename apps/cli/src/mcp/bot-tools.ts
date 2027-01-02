@@ -13,6 +13,7 @@ import {
   BOT_CLIENT_COMMANDS,
   BOT_COLLAB_REQUEST_KINDS,
   BOT_COLLAB_REQUEST_PROMPT_MAX_CHARS,
+  BOT_INBOX_CARD_VERSION,
   BOT_LINKED_SESSIONS_MAX_COUNT,
   BOT_SWEEP_DEFAULT_INSTRUCTION,
   BOT_UNPROMPTED_MSG_CAP,
@@ -20,6 +21,7 @@ import {
   BotActionToneSchema,
   BotCardKindSchema,
   botCardActionsToInboxOptions,
+  buildSecretSubjectRef,
   createAgentInboxCardDoc,
   BotInboxAttachmentInputSchema,
   BotInboxAttachmentSchema,
@@ -47,7 +49,10 @@ import {
   getSessionRoomId,
   isBotBackgroundContextSession,
   isBotSession,
+  isHiddenBotSyntheticWakePrompt,
+  isHumanOrLegacyMessageAuthor,
   isOwnedActivePrimaryBot,
+  normalizeBotInboxCardDoc,
   normalizeBotProactiveCard,
   patchSessionBotMarker,
   readMessageAuthor,
@@ -90,17 +95,28 @@ import {
 import { resolveBotOutboundReplyRef } from '@/bot/bot-reply-context';
 import { BotQuestionService } from '@/bot/bot-question-service';
 import { BotInboxService, type BotInboxManageRequest } from '@/bot/bot-inbox-service';
+import { sharedBotRecordingService } from '@/bot/bot-recording-service';
+import {
+  formatBotSecretHandle,
+  hasBotSecret,
+  listBotSecretMetadata,
+  validateBotSecretRequest,
+} from '@/bot/bot-secret-store';
 import {
   BOT_CONNECTOR_TOOL_NAME,
+  BOT_FORWARD_MESSAGES_TOOL_NAME,
   BOT_INBOX_TOOL_NAME,
   BOT_QUESTION_TOOL_NAME,
   BOT_REACT_TOOL_NAME,
+  BOT_RECORDING_TOOL_NAME,
+  BOT_REQUEST_SECRET_TOOL_NAME,
   BOT_REQUEST_TOOL_NAME,
   BOT_SEND_MESSAGE_TOOL_NAME,
   BOT_SET_STATUS_TOOL_NAME,
   BOT_STOP_TOOL_NAME,
   BOT_TRIGGER_TOOL_NAME,
 } from '@/bot/bot-tools-policy';
+import { enqueueBotSessionTurn } from '@/bot/bot-turn-enqueue';
 import { listAliveSessionMetas } from '@/lib/command-runtime';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { getAliveDocMeta } from '@/lib/loro/repo-existence';
@@ -640,6 +656,166 @@ const BotStopInputSchema = z
       .max(500)
       .optional()
       .describe('Optional internal reason for stopping; never shown to the user.'),
+  })
+  .strict();
+
+const BotForwardMessagesInputSchema = z
+  .object({
+    targetSessionId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(200)
+      .describe('Child session ID opened by this Bot to receive the verbatim user messages.'),
+    turnIds: z
+      .array(z.string().trim().min(1).max(200))
+      .min(1)
+      .max(10)
+      .optional()
+      .describe('Optional explicit human user turn IDs from this Bot chat to forward verbatim.'),
+    latestCount: z
+      .number()
+      .int()
+      .min(1)
+      .max(5)
+      .optional()
+      .describe(
+        'When turnIds is omitted, forward the latest N visible human messages (default 1).'
+      ),
+    note: z
+      .string()
+      .trim()
+      .max(1000)
+      .optional()
+      .describe('Optional concise routing note prepended before the verbatim user messages.'),
+  })
+  .strict();
+
+const BotRequestSecretInputSchema = z
+  .object({
+    action: z
+      .enum(['request', 'list'])
+      .optional()
+      .describe(
+        'request (default): ask the owner in Needs you; list: list stored secret metadata without values.'
+      ),
+    variable: z
+      .string()
+      .trim()
+      .min(1)
+      .max(64)
+      .optional()
+      .describe(
+        'Configuration variable name in UPPER_SNAKE_CASE (e.g. DEPLOY_API_KEY or MCP_LINEAR_TOKEN; required for action="request").'
+      ),
+    purpose: z
+      .string()
+      .trim()
+      .min(1)
+      .max(500)
+      .optional()
+      .describe(
+        'Why this credential is needed and what it unlocks; shown to the human before they enter anything (required for action="request").'
+      ),
+    mcpServer: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe(
+        'Optional MCP server name this credential binds to; when set, variable must start with MCP_.'
+      ),
+    scopes: z
+      .array(z.string().trim().min(1).max(128))
+      .max(16)
+      .optional()
+      .describe('Optional upstream permissions the credential needs so the owner can verify them.'),
+  })
+  .strict();
+
+const BotRecordingInputSchema = z
+  .object({
+    action: z
+      .enum(['start', 'annotate', 'stop'])
+      .describe(
+        'start: begin a chaptered recording; annotate: stamp a chapter/assertion; stop: finalize and attach video + chapter manifest.'
+      ),
+    recordingId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe('Recording ID returned by action="start" (required for annotate and stop).'),
+    title: z
+      .string()
+      .trim()
+      .min(1)
+      .max(200)
+      .optional()
+      .describe('Short title of the UI verification recording (required for action="start").'),
+    display: z
+      .string()
+      .trim()
+      .max(32)
+      .optional()
+      .describe('Optional Linux X11 display (e.g. :99) for live ffmpeg capture.'),
+    captureScreen: z
+      .boolean()
+      .optional()
+      .describe('Optional macOS live screen capture via ffmpeg avfoundation.'),
+    fps: z.number().int().min(1).max(30).optional().describe('Capture frame rate (default 10).'),
+    kind: z
+      .enum(['setup', 'test_start', 'assertion'])
+      .optional()
+      .describe('Chapter kind for action="annotate".'),
+    description: z
+      .string()
+      .trim()
+      .max(400)
+      .optional()
+      .describe('Description for kind="setup" (or optional note for kind="test_start").'),
+    test: z
+      .string()
+      .trim()
+      .max(200)
+      .optional()
+      .describe('Test name for kind="test_start" or kind="assertion".'),
+    assertion: z
+      .string()
+      .trim()
+      .max(400)
+      .optional()
+      .describe('Assertion text for kind="assertion".'),
+    testResult: z
+      .enum(['passed', 'failed', 'untested'])
+      .optional()
+      .describe('Outcome for kind="assertion".'),
+    timestampMs: z
+      .number()
+      .int()
+      .min(0)
+      .optional()
+      .describe('Optional explicit timestamp in ms (defaults to elapsed recording time).'),
+    summary: z
+      .string()
+      .trim()
+      .min(1)
+      .max(1000)
+      .optional()
+      .describe(
+        'Brief summary of the verification shown in the recording (required for action="stop").'
+      ),
+    videoPath: z
+      .string()
+      .trim()
+      .min(1)
+      .max(1024)
+      .optional()
+      .describe(
+        'Optional workspace path to a recorded video (.mp4/.webm/.mov) when recorded externally (e.g. Playwright or simulator).'
+      ),
   })
   .strict();
 
@@ -1604,15 +1780,106 @@ export function registerBotTools(deps: BotToolsDeps): void {
     registerSessionTool(
       BOT_SEND_MESSAGE_TOOL_NAME,
       {
-        summary: 'Send a visible Bot message with optional attachments or an interactive card.',
-        title: 'Send message to user',
+        summary:
+          'Send a visible Bot message to the user, or from a child session send an update to the parent Bot.',
+        title: 'Send message to user or parent Bot',
         description:
-          'Send Markdown to the current chat or configured trigger destinations. Plain assistant text stays hidden and cannot end a turn. Set blockOnUser=true when handing the floor back, blockOnUser=false for a non-blocking acknowledgment or progress update while work continues (then call lody_bot_stop when nothing remains), or sleep=true to sleep after delivery. Attach images, videos or documents via "image:<id>", "file:<id>" or workspace paths. Ready to call without lody_help.',
+          'Send Markdown to the current chat or configured trigger destinations. Plain assistant text stays hidden and cannot end a turn. Set blockOnUser=true when handing the floor back, blockOnUser=false for a non-blocking acknowledgment or progress update while work continues (then call lody_bot_stop when nothing remains), or sleep=true to sleep after delivery. When called from a Bot-started child session, delivers a direct update message back to the parent Bot (accepts markdown and optional attachments only). Attach images, videos or documents via "image:<id>", "file:<id>" or workspace paths. Ready to call without lody_help.',
         inputSchema: BotSendMessageInputSchema,
         exemptFromHelp: true,
       },
       async (args) => {
         try {
+          const probeCtx = await resolveBotToolContext({
+            toolName: BOT_SEND_MESSAGE_TOOL_NAME,
+            requireBotSession: true,
+            allowBotChild: true,
+            resolveCallerBot: true,
+          });
+          if (!isBotSession(probeCtx.meta)) {
+            const childMarkdown = args.markdown?.trim();
+            if (!childMarkdown) {
+              throw new Error('markdown is required when sending an update to the parent Bot');
+            }
+            if (
+              args.sleep ||
+              args.card ||
+              args.replaces?.length ||
+              args.inboxItems?.length ||
+              args.userActionRequired?.trim()
+            ) {
+              throw new Error(
+                'a child-to-parent Bot message only accepts markdown, attachments, and optional blockOnUser'
+              );
+            }
+            const parentBot = probeCtx.callerBot;
+            const parentSessionId = parentBot?.activeSessionId;
+            if (!parentBot || !parentSessionId || parentSessionId === probeCtx.sessionId) {
+              throw new Error('Parent Bot active session is unavailable');
+            }
+            const parentMeta = await getAliveDocMeta<SessionMeta>(
+              probeCtx.daemon.manager,
+              getSessionRoomId(parentSessionId)
+            );
+            if (!parentMeta || !isBotSession(parentMeta)) {
+              throw new Error('Parent Bot session metadata is unavailable');
+            }
+            const resolvedAttachments = args.attachments?.length
+              ? await resolveOrPrepareSessionAttachments({
+                  inputs: args.attachments,
+                  cwd: probeCtx.ctx.workdir,
+                  containWithin: probeCtx.ctx.workdir,
+                  workspaceId: probeCtx.workspaceId,
+                  callerSessionId: probeCtx.sessionId,
+                  targetSessionId: parentSessionId,
+                  sourceMachineId: probeCtx.daemon.machineId,
+                  relay: tryCreateCommandAttachmentTransfer(),
+                  readCallerHistory: () =>
+                    readCallerAttachmentHistory(
+                      probeCtx.daemon.manager,
+                      probeCtx.sessionId,
+                      probeCtx.meta
+                    ),
+                  readDelegatedTurn: (targetSessionId, delegatedTurnId) =>
+                    readDelegatedAttachmentTurn(
+                      probeCtx.daemon.manager,
+                      targetSessionId,
+                      delegatedTurnId,
+                      probeCtx.daemon.machineId
+                    ),
+                })
+              : undefined;
+            const now = getServerNow();
+            const childTitle = probeCtx.meta.title?.trim() || 'Child session';
+            const wakePrompt = `[Child message: child "${childTitle}" (${probeCtx.sessionId})]\n${childMarkdown}`;
+            await enqueueBotSessionTurn({
+              manager: probeCtx.daemon.manager,
+              workspaceId: probeCtx.workspaceId,
+              bot: parentBot,
+              sessionId: parentSessionId,
+              machineId: probeCtx.daemon.machineId,
+              meta: parentMeta,
+              userId: probeCtx.daemon.userId,
+              prompt: wakePrompt,
+              ...(resolvedAttachments?.length ? { attachments: resolvedAttachments } : {}),
+              operationId: `botChildMsg:${probeCtx.sessionId}:${now}`,
+              author: { v: 1, kind: 'system' },
+              now,
+              enqueueSessionCheck: probeCtx.daemon.enqueueSessionCheck,
+            });
+            await patchSessionBotMarkerFresh(probeCtx.daemon.manager, parentSessionId, (current) =>
+              current.turnState === 'sleeping' ? { turnState: 'working' } : null
+            );
+            return jsonTextResult({
+              ok: true,
+              deliveredToParentBotId: parentBot.id,
+              parentSessionId,
+              ...(resolvedAttachments?.length
+                ? { attachmentCount: resolvedAttachments.length }
+                : {}),
+            });
+          }
+
           return await applyBotTurnOutput({
             kind: 'message',
             markdown: args.markdown,
@@ -1631,6 +1898,421 @@ export function registerBotTools(deps: BotToolsDeps): void {
         }
       }
     );
+
+    if (isToolAllowed(BOT_FORWARD_MESSAGES_TOOL_NAME)) {
+      registerSessionTool(
+        BOT_FORWARD_MESSAGES_TOOL_NAME,
+        {
+          summary: 'Forward verbatim human messages and their attachments to a child session.',
+          title: 'Forward user messages to child session',
+          description:
+            'Forward exact verbatim human messages (and any attached images/files) from this Bot conversation to a child session opened by this Bot, so nothing is paraphrased or dropped. Pass explicit turnIds or latestCount (default 1). Ready to call directly without lody_help.',
+          inputSchema: BotForwardMessagesInputSchema,
+          exemptFromHelp: true,
+        },
+        async (args) => {
+          try {
+            const context = await resolveBotToolContext({
+              toolName: BOT_FORWARD_MESSAGES_TOOL_NAME,
+              requireBotSession: true,
+              resolveCallerBot: true,
+            });
+            const botId = context.callerBot?.id ?? readSessionBotId(context.meta);
+            const targetSessionId = args.targetSessionId.trim() as SessionId;
+            if (targetSessionId === context.sessionId) {
+              throw new Error(
+                'targetSessionId must be a child session, not the current Bot session'
+              );
+            }
+            const targetMeta = await getAliveDocMeta<SessionMeta>(
+              context.daemon.manager,
+              getSessionRoomId(targetSessionId)
+            );
+            if (!targetMeta) {
+              throw new Error(`Target child session not found: ${targetSessionId}`);
+            }
+            const belongsToBot =
+              (botId && targetMeta.openedByBotId?.trim() === botId) ||
+              targetMeta.openedBySessionId === context.sessionId;
+            if (!belongsToBot) {
+              throw new Error('Target session does not belong to this Bot');
+            }
+            if (targetMeta.userId?.trim() && targetMeta.userId.trim() !== context.daemon.userId) {
+              throw new Error('Target session belongs to another user');
+            }
+
+            const callerDoc = await context.daemon.manager.getOrCreateSessionDoc(context.sessionId);
+            const callerBackend = await createSessionBackend(callerDoc, context.meta);
+            const visibleHumanTurns: Array<{
+              readonly id: string;
+              readonly text: string;
+              readonly attachmentRefs: readonly string[];
+            }> = [];
+
+            const extractTurn = (turn: {
+              readonly id: string;
+              readonly role: string;
+              readonly author?: unknown;
+              readonly items?: readonly unknown[];
+            }) => {
+              if (turn.role !== 'user') return null;
+              if (!isHumanOrLegacyMessageAuthor(readMessageAuthor(turn.author))) return null;
+              const texts: string[] = [];
+              const attachmentRefs: string[] = [];
+              for (const rawItem of turn.items ?? []) {
+                if (!rawItem || typeof rawItem !== 'object') continue;
+                const item = rawItem as Record<string, unknown>;
+                if (item.type === 'text' && typeof item.text === 'string' && item.text.trim()) {
+                  texts.push(item.text);
+                } else if (item.type === 'image' && typeof item.imageId === 'string') {
+                  attachmentRefs.push(`image:${item.imageId}`);
+                } else if (item.type === 'file' && typeof item.fileId === 'string') {
+                  attachmentRefs.push(`file:${item.fileId}`);
+                }
+              }
+              const joined = texts.join('\n').trim();
+              if (isHiddenBotSyntheticWakePrompt(joined)) return null;
+              if (!joined && attachmentRefs.length === 0) return null;
+              return { id: turn.id, text: joined, attachmentRefs };
+            };
+
+            if (args.turnIds?.length) {
+              for (const rawTurnId of args.turnIds) {
+                const read = await callerBackend.history.readTurn(rawTurnId);
+                if (read.state !== 'ready') {
+                  throw new Error(`User turn not found: ${rawTurnId}`);
+                }
+                const extracted = extractTurn(read.turn);
+                if (!extracted) {
+                  throw new Error(`Turn ${rawTurnId} is not a visible human message`);
+                }
+                visibleHumanTurns.push(extracted);
+              }
+            } else {
+              const limit = args.latestCount ?? 1;
+              const total = await callerBackend.history.count();
+              const scanStart = Math.max(0, total - 80);
+              const directory = await callerBackend.history.readDirectory(scanStart, total);
+              const collected: typeof visibleHumanTurns = [];
+              for (let i = directory.length - 1; i >= 0 && collected.length < limit; i -= 1) {
+                const row = directory[i];
+                const turnId = row?.turnId ?? row?.scalars?.id;
+                if (!turnId || row?.scalars?.role !== 'user') continue;
+                const read = await callerBackend.history.readTurn(turnId);
+                if (read.state !== 'ready') continue;
+                const extracted = extractTurn(read.turn);
+                if (extracted) collected.push(extracted);
+              }
+              collected.reverse();
+              visibleHumanTurns.push(...collected);
+            }
+
+            if (visibleHumanTurns.length === 0) {
+              throw new Error('No visible human messages found to forward');
+            }
+
+            const allRefs = Array.from(
+              new Set(visibleHumanTurns.flatMap((entry) => entry.attachmentRefs))
+            ).slice(0, SESSION_FILE_MAX_COUNT);
+            const forwardedAttachments = allRefs.length
+              ? await resolveOrPrepareSessionAttachments({
+                  inputs: allRefs,
+                  cwd: context.ctx.workdir,
+                  containWithin: context.ctx.workdir,
+                  workspaceId: context.workspaceId,
+                  callerSessionId: context.sessionId,
+                  targetSessionId,
+                  sourceMachineId: context.daemon.machineId,
+                  relay: tryCreateCommandAttachmentTransfer(),
+                  readCallerHistory: () =>
+                    readCallerAttachmentHistory(
+                      context.daemon.manager,
+                      context.sessionId,
+                      context.meta
+                    ),
+                  readDelegatedTurn: (sid, delegatedTurnId) =>
+                    readDelegatedAttachmentTurn(
+                      context.daemon.manager,
+                      sid,
+                      delegatedTurnId,
+                      context.daemon.machineId
+                    ),
+                })
+              : undefined;
+
+            const blocks: string[] = [];
+            if (args.note?.trim()) {
+              blocks.push(args.note.trim());
+            }
+            blocks.push(
+              ...visibleHumanTurns.map(
+                (entry) =>
+                  `<forwarded_user_message turn_id="${entry.id}">\n${entry.text || '(attachment only)'}\n</forwarded_user_message>`
+              )
+            );
+            const now = getServerNow();
+            const enqueued = await enqueueBotSessionTurn({
+              manager: context.daemon.manager,
+              workspaceId: context.workspaceId,
+              bot: null,
+              sessionId: targetSessionId,
+              machineId: targetMeta.machineId ?? context.daemon.machineId,
+              meta: targetMeta,
+              userId: context.daemon.userId,
+              prompt: blocks.join('\n\n'),
+              ...(forwardedAttachments?.length ? { attachments: forwardedAttachments } : {}),
+              operationId: `botForward:${targetSessionId}:${now}`,
+              allowChildAgent: true,
+              now,
+              enqueueSessionCheck: context.daemon.enqueueSessionCheck,
+            });
+            return jsonTextResult({
+              ok: true,
+              targetSessionId,
+              forwardedTurnIds: visibleHumanTurns.map((entry) => entry.id),
+              forwardedAttachmentCount: forwardedAttachments?.length ?? 0,
+              userTurnId: enqueued.userTurnId,
+            });
+          } catch (error) {
+            return mcpErrorResult(error);
+          }
+        }
+      );
+    }
+
+    if (isToolAllowed(BOT_REQUEST_SECRET_TOOL_NAME)) {
+      registerSessionTool(
+        BOT_REQUEST_SECRET_TOOL_NAME,
+        {
+          summary:
+            'Request a credential from the owner in Needs you, or list stored secret metadata.',
+          title: 'Request Bot secret',
+          description:
+            'Safely request a secret/token from the Bot owner via a Needs-you secret card without ever putting credential values in chat history, or list already-stored secret metadata (handles only, never values). Variable names must be UPPER_SNAKE_CASE (and start with MCP_ when mcpServer is set). Ready to call directly without lody_help.',
+          inputSchema: BotRequestSecretInputSchema,
+          exemptFromHelp: true,
+        },
+        async (args) => {
+          try {
+            const context = await resolveBotToolContext({
+              toolName: BOT_REQUEST_SECRET_TOOL_NAME,
+              requireBotSession: true,
+              allowBotChild: true,
+              resolveCallerBot: true,
+            });
+            if (context.callerUserId && context.callerUserId !== context.daemon.userId) {
+              throw new Error('lody_bot_request_secret is only available on the Bot owner daemon');
+            }
+            const botId =
+              context.callerBot?.id ??
+              readSessionBotId(context.meta) ??
+              (context.meta.openedByBotId?.trim() as BotId | undefined);
+            if (!botId) {
+              throw new Error(
+                'lody_bot_request_secret requires an active Bot or Bot child session'
+              );
+            }
+
+            if (args.action === 'list') {
+              const secrets = listBotSecretMetadata({
+                workspaceId: context.workspaceId,
+                botId,
+              });
+              return jsonTextResult({ ok: true, secrets });
+            }
+
+            const validated = validateBotSecretRequest({
+              variable: args.variable ?? '',
+              purpose: args.purpose ?? '',
+              mcpServer: args.mcpServer,
+              scopes: args.scopes,
+            });
+            const handle = formatBotSecretHandle(botId, validated.variable);
+            if (
+              hasBotSecret({
+                workspaceId: context.workspaceId,
+                botId,
+                variable: validated.variable,
+              })
+            ) {
+              return jsonTextResult({
+                ok: true,
+                handle,
+                variable: validated.variable,
+                status: 'granted',
+                note: 'Credential is already stored on this host machine.',
+              });
+            }
+
+            const now = getServerNow();
+            const cardId = `sec_${randomUUID().slice(0, 12)}`;
+            const detailsParts: string[] = [];
+            if (validated.mcpServer) detailsParts.push(`MCP server: ${validated.mcpServer}`);
+            if (validated.scopes?.length) {
+              detailsParts.push(`Scopes: ${validated.scopes.join(', ')}`);
+            }
+            const card = normalizeBotInboxCardDoc(
+              {
+                v: BOT_INBOX_CARD_VERSION,
+                id: cardId,
+                forUserId: context.daemon.userId,
+                botId,
+                sourceSessionId: context.sessionId,
+                kind: 'secret',
+                status: 'active',
+                priority: 8,
+                isBlocking: true,
+                urgency: 'blocking',
+                engagementSource: 'auto',
+                engagedAt: now,
+                title: `Provide ${validated.variable}`,
+                summary: validated.purpose,
+                ...(detailsParts.length > 0 ? { details: detailsParts.join('\n') } : {}),
+                subjectRef: buildSecretSubjectRef(botId, validated.variable),
+                createdAt: now,
+                updatedAt: now,
+              },
+              cardId
+            );
+            if (!card) {
+              throw new Error('Failed to create secret request card');
+            }
+            await upsertBotInboxCardInRepo(
+              context.daemon.manager.repo,
+              context.workspaceId,
+              context.daemon.userId,
+              cardId,
+              () => card
+            );
+            return jsonTextResult({
+              ok: true,
+              handle,
+              variable: validated.variable,
+              status: 'awaiting_human',
+              cardId,
+              note: 'The owner received a secure secret request card in Needs you. Do not poll or ask for the secret in chat; you will be woken once granted or declined.',
+            });
+          } catch (error) {
+            return mcpErrorResult(error);
+          }
+        }
+      );
+    }
+
+    if (isToolAllowed(BOT_RECORDING_TOOL_NAME)) {
+      registerSessionTool(
+        BOT_RECORDING_TOOL_NAME,
+        {
+          summary:
+            'Capture and annotate chaptered UI verification recordings (start / annotate / stop).',
+          title: 'Chaptered verification recording',
+          description:
+            'Record chaptered UI verification runs with timestamped setup, test_start, and assertion chapters (passed/failed/untested). Supports live ffmpeg capture (Linux X11 display or macOS captureScreen) or attaching an externally recorded videoPath on stop (e.g. Playwright/simulator). Finalizing uploads the video and chapter manifest as session attachments ready for lody_bot_send_message or lody_bot_inbox. Ready to call directly without lody_help.',
+          inputSchema: BotRecordingInputSchema,
+          exemptFromHelp: true,
+        },
+        async (args) => {
+          try {
+            const context = await resolveBotToolContext({
+              toolName: BOT_RECORDING_TOOL_NAME,
+              requireBotSession: true,
+              allowBotChild: true,
+              resolveCallerBot: true,
+            });
+            if (args.action === 'start') {
+              const started = await sharedBotRecordingService.start({
+                sessionId: context.sessionId,
+                title: args.title ?? '',
+                display: args.display,
+                captureScreen: args.captureScreen,
+                fps: args.fps,
+              });
+              return jsonTextResult({ ok: true, ...started });
+            }
+            if (args.action === 'annotate') {
+              if (!args.recordingId)
+                throw new Error('recordingId is required for action="annotate"');
+              if (!args.kind) throw new Error('kind is required for action="annotate"');
+              const stamped = sharedBotRecordingService.annotate({
+                sessionId: context.sessionId,
+                recordingId: args.recordingId,
+                kind: args.kind,
+                description: args.description,
+                test: args.test,
+                assertion: args.assertion,
+                testResult: args.testResult,
+                timestampMs: args.timestampMs,
+              });
+              return jsonTextResult({ ok: true, ...stamped });
+            }
+
+            if (!args.recordingId) throw new Error('recordingId is required for action="stop"');
+            const stopped = await sharedBotRecordingService.stop({
+              sessionId: context.sessionId,
+              recordingId: args.recordingId,
+              summary: args.summary ?? '',
+              videoPath: args.videoPath,
+            });
+            const attachInputs: string[] = [];
+            if (stopped.videoPath) attachInputs.push(stopped.videoPath);
+            attachInputs.push(stopped.manifestPath);
+            let videoRef: string | undefined;
+            let manifestRef: string | undefined;
+            if (attachInputs.length > 0) {
+              try {
+                const resolved = await resolveOrPrepareSessionAttachments({
+                  inputs: attachInputs,
+                  cwd: context.ctx.workdir,
+                  workspaceId: context.workspaceId,
+                  callerSessionId: context.sessionId,
+                  targetSessionId: context.sessionId,
+                  sourceMachineId: context.daemon.machineId,
+                  relay: tryCreateCommandAttachmentTransfer(),
+                  readCallerHistory: () =>
+                    readCallerAttachmentHistory(
+                      context.daemon.manager,
+                      context.sessionId,
+                      context.meta
+                    ),
+                  readDelegatedTurn: (sid, delegatedTurnId) =>
+                    readDelegatedAttachmentTurn(
+                      context.daemon.manager,
+                      sid,
+                      delegatedTurnId,
+                      context.daemon.machineId
+                    ),
+                });
+                for (const item of resolved) {
+                  if (item.type !== 'file') continue;
+                  if (item.fileName.endsWith('.chapters.json')) {
+                    manifestRef = `file:${item.fileId}`;
+                  } else if (!videoRef) {
+                    videoRef = `file:${item.fileId}`;
+                  }
+                }
+              } catch {
+                // Keep local paths in output even if upload fails on an offline test fixture.
+              }
+            }
+            return jsonTextResult({
+              ok: true,
+              recordingId: stopped.recordingId,
+              title: stopped.title,
+              summary: stopped.summary,
+              durationMs: stopped.durationMs,
+              counts: stopped.manifest.counts,
+              chapters: stopped.manifest.chapters,
+              ...(videoRef ? { videoRef } : {}),
+              ...(manifestRef ? { manifestRef } : {}),
+              ...(stopped.videoPath ? { videoPath: stopped.videoPath } : {}),
+              manifestPath: stopped.manifestPath,
+            });
+          } catch (error) {
+            return mcpErrorResult(error);
+          }
+        }
+      );
+    }
 
     if (isToolAllowed(BOT_STOP_TOOL_NAME)) {
       registerSessionTool(

@@ -47,6 +47,7 @@ export interface EnqueueBotSessionTurnOptions {
     readonly window?: number;
   };
   readonly overrides?: Partial<SessionTurnInputConfig>;
+  readonly allowChildAgent?: boolean;
   readonly isAborted?: () => boolean;
   readonly onEnqueued?: () => void;
   readonly enqueueSessionCheck?: (sessionId: SessionId) => void;
@@ -75,7 +76,7 @@ export async function enqueueBotSessionTurn(
   if (!cliType || !agentType) {
     throw new Error('Bot session runtime configuration is missing cliType or agentType');
   }
-  if (!isBotRuntimeAgentAllowed({ cliType, agentType })) {
+  if (!options.allowChildAgent && !isBotRuntimeAgentAllowed({ cliType, agentType })) {
     throw new Error(
       '[BOT_AGENT_UNSUPPORTED] Bots only run on Lody Agent. Start a new chat or update this Bot to Lody Agent.'
     );

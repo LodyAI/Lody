@@ -46,6 +46,7 @@ export * from './bot-inbox-attention';
 export * from './bot-inbox-domain';
 export * from './bot-inbox-flock';
 export * from './bot-promises';
+export * from './bot-pr-fences';
 export * from './bot-question';
 export * from './bot-watched-prs';
 export * from './bot-work-items';

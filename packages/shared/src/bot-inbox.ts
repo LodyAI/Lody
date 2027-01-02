@@ -363,7 +363,9 @@ export type BotInboxHumanAction =
   | { readonly kind: 'dismiss'; readonly reason?: string; readonly notifyAgent?: boolean }
   | { readonly kind: 'snooze'; readonly until: number }
   | { readonly kind: 'unsnooze' }
-  | { readonly kind: 'approve_merge'; readonly mergeMethod?: 'merge' | 'squash' | 'rebase' };
+  | { readonly kind: 'approve_merge'; readonly mergeMethod?: 'merge' | 'squash' | 'rebase' }
+  | { readonly kind: 'submit_secret'; readonly secretValue: string }
+  | { readonly kind: 'decline_secret'; readonly reason?: string };
 
 export const BotInboxHumanActionSchema = z.discriminatedUnion('kind', [
   z
@@ -402,6 +404,20 @@ export const BotInboxHumanActionSchema = z.discriminatedUnion('kind', [
       kind: z.literal('approve_merge'),
       cardId: z.string().trim().min(1).max(128),
       mergeMethod: z.enum(['merge', 'squash', 'rebase']).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('submit_secret'),
+      cardId: z.string().trim().min(1).max(128),
+      secretValue: z.string().min(1).max(8192),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('decline_secret'),
+      cardId: z.string().trim().min(1).max(128),
+      reason: z.string().trim().max(500).optional(),
     })
     .strict(),
 ]);
@@ -1035,11 +1051,18 @@ export function applyHumanInboxAction(
     action.kind !== 'approve_merge',
     'approve_merge requires GitHub execution via BotInboxService'
   );
+  assertValid(
+    action.kind !== 'submit_secret' && action.kind !== 'decline_secret',
+    'secret actions require BotInboxService'
+  );
   const prGateAllowed =
     existing.kind === 'pr_gate' &&
     (action.kind === 'dismiss' || action.kind === 'snooze' || action.kind === 'unsnooze');
+  const secretAllowed =
+    existing.kind === 'secret' &&
+    (action.kind === 'dismiss' || action.kind === 'snooze' || action.kind === 'unsnooze');
   assertValid(
-    isGenericInboxSettleAllowed(existing) || prGateAllowed,
+    isGenericInboxSettleAllowed(existing) || prGateAllowed || secretAllowed,
     'domain inbox cards require their own settlement path'
   );
   const next: BotInboxCardDoc = { ...existing };

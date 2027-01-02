@@ -8,6 +8,7 @@ import {
   canAccessBotChat,
   canAccessBotSessionForUser,
   canManageWorkspaceBot,
+  deleteBotAutoMergeFenceFromBotFlock,
   deleteBotBoardFromBotFlock,
   deleteBotChatFromFlock,
   deleteBotChildWatchFromBotFlock,
@@ -31,6 +32,7 @@ import {
   normalizeBotInboxCardDoc,
   normalizeBotWorkItemsMap,
   readAllBotRequestsFromFlock,
+  readBotAutoMergeFencesFromBotFlock,
   readBotBoardsFromBotFlock,
   readBotChatsFromFlock,
   readBotChildWatchesFromBotFlock,
@@ -65,6 +67,7 @@ import {
   serializeWorkspaceBotRow,
   toBotProfile,
   verifyWorkspaceBot,
+  writeBotAutoMergeFenceToBotFlock,
   writeBotBoardToBotFlock,
   writeBotChildWatchToBotFlock,
   writeBotInboxCardToFlock,
@@ -74,6 +77,7 @@ import {
   writeBotWatchedPrToBotFlock,
   writeBotWorkItemToBotFlock,
   writeWorkspaceBotToFlock,
+  type BotAutoMergeFenceDoc,
   type BotBoardDoc,
   type BotChildSessionScope,
   type BotChildWatchDoc,
@@ -86,6 +90,7 @@ import {
   type BotProfile,
   type BotPromiseDoc,
   type BotRequestsFlockKey,
+  type BotStateAutoMergeFenceKey,
   type BotStateBoardKey,
   type BotStateChildWatchKey,
   type BotStateCollabKey,
@@ -143,6 +148,7 @@ type BotWritableFlockDoc = BotFlockWritable<BotStateWorkItemKey> &
   BotFlockWritable<BotStateBoardKey> &
   BotFlockWritable<BotStateTicketKey> &
   BotFlockWritable<BotStateWatchedPrKey> &
+  BotFlockWritable<BotStateAutoMergeFenceKey> &
   BotFlockWritable<import('@lody/shared').BotStateTurnDigestKey> &
   BotFlockWritable<import('@lody/shared').BotChatsFlockKey> &
   BotFlockWritable<BotRequestsFlockKey> &
@@ -1334,6 +1340,45 @@ export const deleteBotWatchedPrInRepo = (
     repo,
     getBotStateFlockDocId(workspaceId, botId),
     (flock) => deleteBotWatchedPrFromBotFlock(flock, prKey),
+    { fallback: false, catchErrors: true }
+  );
+
+export const readBotAutoMergeFencesFromRepo = (
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  botId: BotId
+): Promise<Record<string, BotAutoMergeFenceDoc>> =>
+  withFlockDocRead(
+    repo,
+    getBotStateFlockDocId(workspaceId, botId),
+    readBotAutoMergeFencesFromBotFlock,
+    {}
+  );
+
+export const upsertBotAutoMergeFenceInRepo = <T extends BotAutoMergeFenceDoc | null>(
+  repo: WorkspaceFlockWritableRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  botId: BotId,
+  fenceId: string,
+  updater: (existing: BotAutoMergeFenceDoc | undefined) => T
+): Promise<T> =>
+  withFlockDocWrite(repo, getBotStateFlockDocId(workspaceId, botId), (flock) => {
+    const next = updater(readBotAutoMergeFencesFromBotFlock(flock)[fenceId]);
+    if (!next) return null as T;
+    writeBotAutoMergeFenceToBotFlock(flock, next);
+    return next;
+  });
+
+export const deleteBotAutoMergeFenceInRepo = (
+  repo: WorkspaceFlockWritableRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  botId: BotId,
+  fenceId: string
+): Promise<boolean> =>
+  withFlockDocWrite(
+    repo,
+    getBotStateFlockDocId(workspaceId, botId),
+    (flock) => deleteBotAutoMergeFenceFromBotFlock(flock, fenceId),
     { fallback: false, catchErrors: true }
   );
 

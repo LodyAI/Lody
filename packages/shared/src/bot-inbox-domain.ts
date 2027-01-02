@@ -41,13 +41,60 @@ export const isGenericInboxSettleAllowed = (
  */
 export const isPrGateHumanActionAllowed = (
   card: Pick<BotInboxCardDoc, 'kind'>,
-  actionKind: 'resolve' | 'dismiss' | 'snooze' | 'unsnooze' | 'approve_merge'
+  actionKind:
+    | 'resolve'
+    | 'dismiss'
+    | 'snooze'
+    | 'unsnooze'
+    | 'approve_merge'
+    | 'submit_secret'
+    | 'decline_secret'
 ): boolean =>
   card.kind === 'pr_gate' &&
   (actionKind === 'approve_merge' ||
     actionKind === 'dismiss' ||
     actionKind === 'snooze' ||
     actionKind === 'unsnooze');
+
+/**
+ * Secret request cards (`kind: 'secret'`) accept secure secret submission or
+ * decline, plus defer (`snooze`/`unsnooze`), while rejecting generic text
+ * `resolve` so secret values never land in CRDT resolution notes.
+ */
+export const isSecretHumanActionAllowed = (
+  card: Pick<BotInboxCardDoc, 'kind' | 'subjectRef'>,
+  actionKind:
+    | 'resolve'
+    | 'dismiss'
+    | 'snooze'
+    | 'unsnooze'
+    | 'approve_merge'
+    | 'submit_secret'
+    | 'decline_secret'
+): boolean =>
+  card.kind === 'secret' &&
+  parseSecretSubjectRef(card.subjectRef) !== null &&
+  (actionKind === 'submit_secret' ||
+    actionKind === 'decline_secret' ||
+    actionKind === 'dismiss' ||
+    actionKind === 'snooze' ||
+    actionKind === 'unsnooze');
+
+export const buildSecretSubjectRef = (botId: string, variable: string): string =>
+  `secret:${botId}:${variable}`;
+
+export const parseSecretSubjectRef = (
+  subjectRef: string | null | undefined
+): { readonly botId: string; readonly variable: string } | null => {
+  const parsed = parseBotInboxDomainRef(subjectRef);
+  if (!parsed || parsed.kind !== 'secret') return null;
+  const separator = parsed.id.lastIndexOf(':');
+  if (separator <= 0) return null;
+  const botId = parsed.id.slice(0, separator).trim();
+  const variable = parsed.id.slice(separator + 1).trim();
+  if (!botId || !variable || !/^[A-Z][A-Z0-9_]{1,63}$/.test(variable)) return null;
+  return { botId, variable };
+};
 
 export const buildPermissionSubjectRef = (sessionId: string, interactionId: string): string =>
   `interaction:${sessionId}:${interactionId}`;

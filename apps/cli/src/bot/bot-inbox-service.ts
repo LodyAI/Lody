@@ -16,8 +16,11 @@ import {
   isBotSession,
   isGenericInboxSettleAllowed,
   isPrGateHumanActionAllowed,
+  isSecretHumanActionAllowed,
   normalizeBotInboxCardDoc,
+  parseAutoMergeFenceSubjectRef,
   parseGitHubPrCoordinate,
+  parseSecretSubjectRef,
   readBotInboxCardsFromFlock,
   readSessionBotContextKind,
   readSessionBotId,
@@ -50,11 +53,13 @@ import {
   patchSessionBotMarkerFresh,
   readBotInboxCardsFromRepo,
   readVerifiedWorkspaceBotByIdStrict,
+  upsertBotAutoMergeFenceInRepo,
   upsertBotInboxCardInRepo,
   upsertBotWatchedPrInRepo,
   withBotInboxFlockWrite,
 } from './bot-catalog';
 import { botFetchPrDetails, botMergePr, resolveBotGitHubToken } from './bot-pr-actions';
+import { formatBotSecretHandle, setBotSecret } from './bot-secret-store';
 import { enqueueBotSessionTurn } from './bot-turn-enqueue';
 
 const MAX_LIST_ITEMS = 100;
@@ -140,6 +145,10 @@ const toHumanAction = (action: BotInboxHumanActionRequest): BotInboxHumanAction 
         kind: 'approve_merge',
         ...(action.mergeMethod ? { mergeMethod: action.mergeMethod } : {}),
       };
+    case 'submit_secret':
+      return { kind: 'submit_secret', secretValue: action.secretValue };
+    case 'decline_secret':
+      return { kind: 'decline_secret', ...(action.reason ? { reason: action.reason } : {}) };
   }
 };
 
@@ -613,7 +622,8 @@ export class BotInboxService {
       card.kind === 'permission' ||
       card.kind === 'secret' ||
       card.kind === 'pr_gate' ||
-      card.kind === 'question'
+      card.kind === 'question' ||
+      parseAutoMergeFenceSubjectRef(card.subjectRef) !== null
     ) {
       return;
     }
@@ -901,6 +911,159 @@ export class BotInboxService {
     return response(sessionId, { ok: true, cardId: saved.id, card: saved });
   }
 
+  private async handleSecretAction(
+    sessionId: SessionId,
+    existing: BotInboxCardDoc,
+    action: Extract<BotInboxHumanActionRequest, { kind: 'submit_secret' | 'decline_secret' }>
+  ): Promise<SessionBotInboxResponse> {
+    if (existing.status === 'resolved' || existing.status === 'closed') {
+      return response(sessionId, { ok: false, error: 'Secret request card is already settled' });
+    }
+    const parsedRef = parseSecretSubjectRef(existing.subjectRef);
+    if (!parsedRef || parsedRef.botId !== existing.botId) {
+      return response(sessionId, { ok: false, error: 'Invalid secret card subject reference' });
+    }
+    const now = this.now();
+    if (action.kind === 'submit_secret') {
+      const value = action.secretValue;
+      if (!value) {
+        return response(sessionId, { ok: false, error: 'Secret value is required' });
+      }
+      setBotSecret({
+        workspaceId: this.deps.workspaceId,
+        botId: existing.botId as BotId,
+        variable: parsedRef.variable,
+        value,
+        purpose: existing.summary,
+        now,
+      });
+      const handle = formatBotSecretHandle(existing.botId, parsedRef.variable);
+      const saved = await upsertBotInboxCardInRepo(
+        this.deps.manager.repo,
+        this.deps.workspaceId,
+        this.deps.userId,
+        existing.id,
+        (latest) => {
+          if (!latest || latest.status === 'resolved' || latest.status === 'closed') {
+            return latest ?? existing;
+          }
+          return (
+            normalizeBotInboxCardDoc(
+              {
+                ...latest,
+                status: 'resolved',
+                snoozeUntil: undefined,
+                automaticallyHeld: undefined,
+                engagementSource: 'human',
+                engagedAt: now,
+                resolvedAt: now,
+                updatedAt: now,
+                resolution: {
+                  settledBy: 'human',
+                  outcome: 'succeeded',
+                  status: 'granted',
+                  note: `Stored securely as ${parsedRef.variable}.`,
+                  resolvedAt: now,
+                },
+              },
+              latest.id
+            ) ?? latest
+          );
+        }
+      );
+      await this.wakeSessionForCard(
+        saved,
+        [
+          `[Secret granted: ${parsedRef.variable} (handle: ${handle}, card: ${saved.id})]`,
+          'The credential is stored on the host machine and ready for use.',
+        ],
+        `botInboxSecretGrant:${saved.id}`
+      ).catch((error) => {
+        this.deps.logger.debug(
+          `[bot-inbox] secret grant wake skipped: ${formatErrorMessage(error)}`
+        );
+      });
+      return response(sessionId, { ok: true, cardId: saved.id, card: saved });
+    }
+
+    const reason = normalizeNote(action.reason);
+    const saved = await upsertBotInboxCardInRepo(
+      this.deps.manager.repo,
+      this.deps.workspaceId,
+      this.deps.userId,
+      existing.id,
+      (latest) => {
+        if (!latest || latest.status === 'resolved' || latest.status === 'closed') {
+          return latest ?? existing;
+        }
+        return (
+          normalizeBotInboxCardDoc(
+            {
+              ...latest,
+              status: 'closed',
+              snoozeUntil: undefined,
+              automaticallyHeld: undefined,
+              engagementSource: 'human',
+              engagedAt: now,
+              resolvedAt: now,
+              updatedAt: now,
+              resolution: {
+                settledBy: 'human',
+                outcome: 'failed',
+                status: 'denied',
+                ...(reason ? { note: reason } : { note: 'Secret request declined.' }),
+                resolvedAt: now,
+              },
+            },
+            latest.id
+          ) ?? latest
+        );
+      }
+    );
+    await this.wakeSessionForCard(
+      saved,
+      [
+        `[Secret denied: ${parsedRef.variable} (card: ${saved.id})]`,
+        ...(reason ? [`reason: ${reason}`] : []),
+      ],
+      `botInboxSecretDeny:${saved.id}`
+    ).catch((error) => {
+      this.deps.logger.debug(`[bot-inbox] secret deny wake skipped: ${formatErrorMessage(error)}`);
+    });
+    return response(sessionId, { ok: true, cardId: saved.id, card: saved });
+  }
+
+  private async maybeSettleAutoMergeFence(card: BotInboxCardDoc, approved: boolean): Promise<void> {
+    const fenceId = parseAutoMergeFenceSubjectRef(card.subjectRef);
+    if (!fenceId) return;
+    const now = this.now();
+    const updated = await upsertBotAutoMergeFenceInRepo(
+      this.deps.manager.repo,
+      this.deps.workspaceId,
+      card.botId as BotId,
+      fenceId,
+      (existing) => {
+        if (!existing) return null;
+        return {
+          ...existing,
+          status: approved ? 'approved' : 'revoked',
+          updatedAt: now,
+          ...(approved ? { approvedAt: now } : { revokedAt: now }),
+        };
+      }
+    ).catch(() => null);
+    if (!updated) return;
+    await this.wakeSessionForCard(
+      card,
+      [
+        `[Auto-merge fence ${approved ? 'approved' : 'declined'}: ${updated.repoFullName} -> ${updated.baseBranch} (${updated.mergeMethod}, fenceId: ${updated.id})]`,
+      ],
+      `botInboxFence:${updated.id}:${approved ? 'approved' : 'declined'}`
+    ).catch((error) => {
+      this.deps.logger.debug(`[bot-inbox] fence wake skipped: ${formatErrorMessage(error)}`);
+    });
+  }
+
   async handleAction(
     sessionId: SessionId,
     action: BotInboxHumanActionRequest
@@ -922,7 +1085,9 @@ export class BotInboxService {
       return response(sessionId, { ok: false, error: 'Inbox card access denied' });
     }
     const allowed =
-      isGenericInboxSettleAllowed(existing) || isPrGateHumanActionAllowed(existing, action.kind);
+      isGenericInboxSettleAllowed(existing) ||
+      isPrGateHumanActionAllowed(existing, action.kind) ||
+      isSecretHumanActionAllowed(existing, action.kind);
     if (!allowed) {
       return response(sessionId, {
         ok: false,
@@ -931,6 +1096,15 @@ export class BotInboxService {
     }
     if (existing.botId !== sessionBotId) {
       return response(sessionId, { ok: false, error: 'Inbox card belongs to another Bot' });
+    }
+    if (action.kind === 'submit_secret' || action.kind === 'decline_secret') {
+      if (existing.kind !== 'secret') {
+        return response(sessionId, {
+          ok: false,
+          error: `${action.kind} is only valid for secret request cards`,
+        });
+      }
+      return await this.handleSecretAction(sessionId, existing, action);
     }
     if (action.kind === 'approve_merge') {
       if (existing.kind !== 'pr_gate') {
@@ -993,7 +1167,8 @@ export class BotInboxService {
           if (latest.forUserId !== this.deps.userId) throw new Error('Inbox card access denied');
           if (
             !isGenericInboxSettleAllowed(latest) &&
-            !isPrGateHumanActionAllowed(latest, action.kind)
+            !isPrGateHumanActionAllowed(latest, action.kind) &&
+            !isSecretHumanActionAllowed(latest, action.kind)
           ) {
             throw new Error('Domain inbox cards require their own settlement path');
           }
@@ -1026,6 +1201,11 @@ export class BotInboxService {
     } catch (error) {
       this.deps.logger.debug(`[bot-inbox] persist failed: ${formatErrorMessage(error)}`);
       return response(sessionId, { ok: false, error: formatErrorMessage(error) });
+    }
+    if (action.kind === 'resolve' && parseAutoMergeFenceSubjectRef(saved.subjectRef)) {
+      await this.maybeSettleAutoMergeFence(saved, true);
+    } else if (action.kind === 'dismiss' && parseAutoMergeFenceSubjectRef(saved.subjectRef)) {
+      await this.maybeSettleAutoMergeFence(saved, false);
     }
     if (action.kind === 'resolve' && action.notifyAgent !== false) {
       try {
