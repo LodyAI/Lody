@@ -400,7 +400,7 @@ const BotSendMessageCardInputSchema = z
       .max(6)
       .optional()
       .describe(
-        "up to 6 screenshots, chaptered test recordings, or files the user explicitly requested that show the work behind this ask. A report or write-up of findings (yours or a child's) is never an attachment unless the user asked for the file, even when it already exists: put key findings in details and leave CI on the PR status bar. Pass [] on update to clear"
+        "up to 6 screenshots, recordings, or files the user explicitly requested that show the work behind this ask. A report or write-up of findings (yours or a child's) is never an attachment unless the user asked for the file, even when it already exists: put key findings in details and leave CI on the PR status bar"
       ),
   })
   .strict();
@@ -455,13 +455,13 @@ const BotInboxManageInputSchema = z
       .max(6)
       .optional()
       .describe(
-        "up to 6 screenshots, chaptered test recordings, or files the user explicitly requested that show the work behind this ask. A report or write-up of findings (yours or a child's) is never an attachment unless the user asked for the file, even when it already exists: put key findings in details and leave CI on the PR status bar. Pass [] on update to clear"
+        "up to 6 screenshots, recordings, or files the user explicitly requested that show the work behind this ask. A report or write-up of findings (yours or a child's) is never an attachment unless the user asked for the file, even when it already exists: put key findings in details and leave CI on the PR status bar. Pass [] on update to clear"
       ),
     connections: z
       .array(z.string().trim().min(1).max(240))
-      .max(20)
+      .max(8)
       .optional()
-      .describe('related work references; pass [] on update to clear'),
+      .describe('up to 8 related work references; pass [] on update to clear'),
     urgency: z
       .enum(['blocking', 'important', 'low'])
       .optional()
@@ -593,7 +593,7 @@ const BotSendMessageInputSchema = z
       .max(8)
       .optional()
       .describe(
-        'One ID or a list of global sequence IDs of live progress messages in this session to supersede; global sequences must be strings and stale or already-superseded IDs are rejected'
+        'list of bot_message IDs in this turn to supersede; unknown or already-superseded IDs are rejected'
       ),
     blockOnUser: z
       .boolean()
@@ -607,7 +607,7 @@ const BotSendMessageInputSchema = z
       .max(60)
       .optional()
       .describe(
-        'terse sidebar status phrase (<= 60 chars, e.g. Review PR or Pick target) shown while block_on_user is true'
+        'terse sidebar status phrase (<= 60 chars, e.g. Review PR or Pick target) shown while blockOnUser is true'
       ),
     sleep: z
       .boolean()
@@ -1184,9 +1184,10 @@ export function registerBotTools(deps: BotToolsDeps): void {
 
   if (botToolsExposure !== 'none' && botToolsExposure !== 'collab_request') {
     const applyBotTurnOutput = async (output: BotTurnOutputInput): Promise<CallToolResult> => {
-      const { ctx, daemon, workspaceId, sessionId, meta } = await resolveBotToolContext({
-        requireBotSession: true,
-      });
+      const { ctx, daemon, workspaceId, sessionId, meta, callerUserId } =
+        await resolveBotToolContext({
+          requireBotSession: true,
+        });
       const sessionDoc = await daemon.manager.getOrCreateSessionDoc(sessionId);
       const backend = await createSessionBackend(sessionDoc, meta);
       const now = getServerNow();
@@ -1271,10 +1272,14 @@ export function registerBotTools(deps: BotToolsDeps): void {
           );
         }
       }
+      const isOwnerCaller = !callerUserId || callerUserId === daemon.userId;
       const inboxItemIds = output.inboxItems?.length
         ? Array.from(new Set(output.inboxItems.map((id) => id.trim()).filter(Boolean)))
         : undefined;
       if (inboxItemIds?.length) {
+        if (!isOwnerCaller) {
+          throw new Error('inboxItems is only available on the Bot owner daemon');
+        }
         const cards = await readBotInboxCardsFromRepo(
           daemon.manager.repo,
           workspaceId,
@@ -1391,7 +1396,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
       }
 
       let inboxCardId: string | undefined;
-      if (normalizedCard) {
+      if (normalizedCard && isOwnerCaller) {
         const metaBotId = readSessionBotId(meta) ?? (sessionId as unknown as BotId);
         const cardKind = normalizedCard.kind ?? 'next_step';
         const cardId = randomUUID();
@@ -1858,7 +1863,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
           summary: 'Ask a persistent inline clickable-option question',
           title: 'Ask inline question',
           description:
-            'Ask an inline interactive clickable-option question directly in the conversation composer (single-select or multi-select, with optional freeform text reply). At most one inline question may be open per session at a time; use cancel_question if you resolve it autonomously.',
+            'Ask an inline interactive clickable-option question directly in the conversation composer (single-select or multi-select, with optional freeform text reply). At most one inline question may be open per session at a time; use lody_bot_question(action: "cancel") if you resolve it autonomously.',
           inputSchema: BotQuestionToolInputSchema,
           exemptFromHelp: true,
         },

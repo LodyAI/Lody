@@ -1,14 +1,10 @@
-import { randomUUID } from 'node:crypto';
 import {
-  BOT_TURN_DIGEST_MESSAGE_PREFIX,
   botWatchdogTurnId,
-  buildBotTurnEndDigest,
   getServerNow,
   getSessionRoomId,
   isBotBackgroundContextSession,
   isBotSession,
   isFreshLodyPresenceState,
-  readSessionBotId,
   type MachineId,
   type SessionId,
   type SessionInputBlock,
@@ -28,6 +24,7 @@ import {
   resolveBotProjectFactsDelta,
 } from '@/bot/bot-project-delta';
 import { resolveBotMentionsPromptHeader } from '@/bot/bot-mention-context';
+import { resolveGroupChatContextHeader } from '@/bot/bot-group-chat-context';
 import { resolveBotPromptReplyHeader } from '@/bot/bot-reply-context';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { getAliveDocMeta } from '@/lib/loro/repo-existence';
@@ -38,18 +35,13 @@ import type { LodyOperationCoordinator } from '@/orchestration/operation-coordin
 import { createSessionBackend } from '@/session/session-backend';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
-import {
-  isBotRuntimeAgentAllowed,
-  readBotCoordinatorWorkContext,
-  readBotInboxCardsFromRepo,
-  readBotTurnDigestFromRepo,
-  writeBotTurnDigestInRepo,
-} from './bot-catalog';
+import { isBotRuntimeAgentAllowed, readBotCoordinatorWorkContext } from './bot-catalog';
 
 interface BotTurnPromptHeaders {
   readonly replyContextHeader?: string;
   readonly projectFactsDeltaHeader?: string;
   readonly botMentionsHeader?: string;
+  readonly groupChatContextHeader?: string;
 }
 
 interface BotRuntimeServiceDeps {
@@ -77,8 +69,7 @@ export class BotRuntimeService {
   private inboxSweep?: BotInboxSweep;
   private triggerService?: BotTriggerService;
   private collabRequestService?: BotCollabRequestService;
-  private readonly digestLocks = new Map<SessionId, Promise<boolean>>();
-  private readonly lastDigestBySession = new Map<SessionId, { id: string; body: string }>();
+  private readonly groupChatMembersBySession = new Map<SessionId, readonly string[]>();
 
   constructor(deps: BotRuntimeServiceDeps) {
     this.deps = deps;
@@ -208,151 +199,6 @@ export class BotRuntimeService {
     }
   }
 
-  /**
-   * Appends (or replaces) a single compact Needs-you digest bubble on an open
-   * interactive Bot coordinator assistant turn right before turn finalization.
-   * Skips quietly when there are no active/held cards or when the digest text
-   * is unchanged from the latest unreplaced digest bubble.
-   */
-  async maybeAppendTurnEndDigest(args: {
-    sessionId: SessionId;
-    turnId?: string;
-    backend: Awaited<ReturnType<typeof createSessionBackend>>;
-  }): Promise<boolean> {
-    if (!this.deps.userId) return false;
-    const prevLock = this.digestLocks.get(args.sessionId) ?? Promise.resolve(false);
-    const run = prevLock.catch(() => false).then(() => this.runTurnEndDigest(args));
-    this.digestLocks.set(args.sessionId, run);
-    try {
-      return await run;
-    } finally {
-      if (this.digestLocks.get(args.sessionId) === run) {
-        this.digestLocks.delete(args.sessionId);
-      }
-    }
-  }
-
-  private async runTurnEndDigest(args: {
-    sessionId: SessionId;
-    turnId?: string;
-    backend: Awaited<ReturnType<typeof createSessionBackend>>;
-  }): Promise<boolean> {
-    try {
-      const ownMeta = await this.readAliveSessionMeta(args.sessionId);
-      if (!isBotSession(ownMeta) || isBotBackgroundContextSession(ownMeta)) return false;
-      const metaOwner = ownMeta?.userId?.trim();
-      if (metaOwner && metaOwner !== this.deps.userId) return false;
-      const botId = readSessionBotId(ownMeta);
-      if (!botId) return false;
-
-      const allCards = await readBotInboxCardsFromRepo(
-        this.deps.workspaceDocument.repo,
-        this.deps.workspaceId,
-        this.deps.userId
-      );
-      const botCards = Object.values(allCards).filter((card) => card.botId === botId);
-      const digest = buildBotTurnEndDigest(botCards);
-
-      const historyCount = await args.backend.readHistoryCount();
-      const windowStart = Math.max(0, historyCount - 200);
-      const recentTurns =
-        historyCount > 0 ? await args.backend.readHistoryDirectory(windowStart, historyCount) : [];
-      const replacedIds = new Set<string>();
-      const digests: Array<{ id: string; body: string }> = [];
-      for (const row of recentTurns) {
-        if (row.scalars?.role !== 'assistant' || !row.turnId) continue;
-        const turnRead = await args.backend.readTurn(row.turnId).catch(() => null);
-        if (!turnRead || turnRead.state !== 'ready') continue;
-        for (const item of turnRead.turn.items ?? []) {
-          const rec = item as { type?: string; id?: string; body?: string; replaces?: string[] };
-          if (rec.type !== 'bot_message') continue;
-          if (Array.isArray(rec.replaces)) {
-            for (const target of rec.replaces) replacedIds.add(target);
-          }
-          if (typeof rec.id === 'string' && rec.id.startsWith(BOT_TURN_DIGEST_MESSAGE_PREFIX)) {
-            digests.push({ id: rec.id, body: typeof rec.body === 'string' ? rec.body : '' });
-          }
-        }
-      }
-      const cached =
-        this.lastDigestBySession.get(args.sessionId) ??
-        (await readBotTurnDigestFromRepo(
-          this.deps.workspaceDocument.repo,
-          this.deps.workspaceId,
-          botId,
-          args.sessionId
-        ));
-      if (cached) this.lastDigestBySession.set(args.sessionId, cached);
-      const latestDigest =
-        [...digests].reverse().find((d) => !replacedIds.has(d.id)) ??
-        (cached && !replacedIds.has(cached.id) ? cached : undefined);
-
-      // When all cards settle to 0, clear an existing unreplaced digest bubble
-      // rather than leaving a stale "**Needs you (N)**" line in the transcript.
-      const clearedBody = 'All caught up — no open Needs-you items.';
-      if (!digest) {
-        if (!latestDigest || latestDigest.body === clearedBody) return false;
-        const messageId = `${BOT_TURN_DIGEST_MESSAGE_PREFIX}${randomUUID()}`;
-        const result = await args.backend.applyHistoryAction({
-          kind: 'bot-output',
-          ...(args.turnId ? { turnId: args.turnId } : {}),
-          output: {
-            kind: 'message',
-            id: messageId,
-            body: clearedBody,
-            replaces: [latestDigest.id],
-            edited: true,
-            createdAt: getServerNow(),
-          },
-        });
-        if (result.matched) {
-          const pointer = { id: messageId, body: clearedBody };
-          this.lastDigestBySession.set(args.sessionId, pointer);
-          await writeBotTurnDigestInRepo(
-            this.deps.workspaceDocument.repo,
-            this.deps.workspaceId,
-            botId,
-            args.sessionId,
-            pointer
-          );
-        }
-        return Boolean(result.matched);
-      }
-
-      if (latestDigest && latestDigest.body === digest.markdown) return false;
-
-      const messageId = `${BOT_TURN_DIGEST_MESSAGE_PREFIX}${randomUUID()}`;
-      const result = await args.backend.applyHistoryAction({
-        kind: 'bot-output',
-        ...(args.turnId ? { turnId: args.turnId } : {}),
-        output: {
-          kind: 'message',
-          id: messageId,
-          body: digest.markdown,
-          ...(latestDigest ? { replaces: [latestDigest.id], edited: true } : {}),
-          createdAt: getServerNow(),
-        },
-      });
-      if (result.matched) {
-        const pointer = { id: messageId, body: digest.markdown };
-        this.lastDigestBySession.set(args.sessionId, pointer);
-        await writeBotTurnDigestInRepo(
-          this.deps.workspaceDocument.repo,
-          this.deps.workspaceId,
-          botId,
-          args.sessionId,
-          pointer
-        );
-      }
-      return Boolean(result.matched);
-    } catch (error) {
-      this.deps.logger.debug(
-        `[${args.sessionId}] Bot turn-end digest skipped: ${formatErrorMessage(error)}`
-      );
-      return false;
-    }
-  }
-
   readDiagnostics(sessionId: SessionId) {
     return this.deps.operationCoordinator.readBotStoreDiagnostics(sessionId);
   }
@@ -388,28 +234,39 @@ export class BotRuntimeService {
     const hasMentionsInput = Boolean(inputBlocks && inputBlocks.length > 0);
     if (!userTurnId && !hasMentionsInput) return {};
     const ownMeta = await this.readAliveSessionMeta(sessionId);
-    const [replyContextHeader, projectFactsDeltaHeader, botMentionsHeader] = await Promise.all([
-      userTurnId
-        ? this.readReplyContextHeader(workspaceId, sessionId, userTurnId, ownMeta)
-        : undefined,
-      userTurnId
-        ? this.readProjectFactsDeltaHeader(workspaceId, sessionId, userTurnId, ownMeta)
-        : undefined,
-      inputBlocks && hasMentionsInput
-        ? this.readBotMentionsHeader({
-            workspaceId,
-            sessionId,
-            ownMeta,
-            requesterUserId,
-            inputBlocks,
-            authoredInputBlocks,
-          })
-        : undefined,
-    ]);
+    const [replyContextHeader, projectFactsDeltaHeader, botMentionsHeader, groupChatContextHeader] =
+      await Promise.all([
+        userTurnId
+          ? this.readReplyContextHeader(workspaceId, sessionId, userTurnId, ownMeta)
+          : undefined,
+        userTurnId
+          ? this.readProjectFactsDeltaHeader(workspaceId, sessionId, userTurnId, ownMeta)
+          : undefined,
+        inputBlocks && hasMentionsInput
+          ? this.readBotMentionsHeader({
+              workspaceId,
+              sessionId,
+              ownMeta,
+              requesterUserId,
+              inputBlocks,
+              authoredInputBlocks,
+            })
+          : undefined,
+        resolveGroupChatContextHeader({
+          repo: this.deps.workspaceDocument.repo,
+          workspaceId,
+          sessionId,
+          ownMeta,
+          requesterUserId,
+          previousMembersBySession: this.groupChatMembersBySession,
+          resolveUserDisplayName: this.deps.resolveUserDisplayName,
+        }).catch(() => undefined),
+      ]);
     return {
       ...(replyContextHeader ? { replyContextHeader } : {}),
       ...(projectFactsDeltaHeader ? { projectFactsDeltaHeader } : {}),
       ...(botMentionsHeader ? { botMentionsHeader } : {}),
+      ...(groupChatContextHeader ? { groupChatContextHeader } : {}),
     };
   }
 

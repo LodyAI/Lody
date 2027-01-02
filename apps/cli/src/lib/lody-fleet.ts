@@ -2,6 +2,7 @@ import { encryptedGithubTokenPort } from './e2ee/runtime-cloud-port';
 import { BotTriggerService, dispatchBotTriggersAction } from '@/automations/connectors/service';
 import { BotCollabRequestService } from '@/bot/bot-collab-request-service';
 import { BotInboxService } from '@/bot/bot-inbox-service';
+import { resolveBotGitHubToken } from '@/bot/bot-pr-actions';
 import { BotQuestionService } from '@/bot/bot-question-service';
 import { SessionUserResolver } from '@/session/session-user-resolver';
 import { projectConfigStore } from '../plugins/project-config-store';
@@ -1995,6 +1996,16 @@ export class LodyFleet {
           manager: startedLody.documentManager,
           logger: workspaceLogger,
           enqueueSessionCheck: (sessionId) => startedLody.enqueueSessionCheck?.(sessionId),
+          resolveGitHubToken: (repoFullName) =>
+            resolveBotGitHubToken({
+              repoFullName,
+              ...(botTriggers
+                ? {
+                    resolveWorkspaceCredential: (scope) =>
+                      botTriggers.resolveCredential('github', scope),
+                  }
+                : {}),
+            }),
         });
         const botQuestion = new BotQuestionService({
           workspaceId: workspace.id as WorkspaceId,

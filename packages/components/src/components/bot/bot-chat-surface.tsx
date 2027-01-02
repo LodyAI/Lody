@@ -449,6 +449,9 @@ export const BotChatSurface = memo(
       setColleagueTargetId(null);
       setColleagueSendMode('notify');
       setConnectorSetupRequest(null);
+      setInboxReplyCard(null);
+      setPreviewAttachment(null);
+      setDeckState({ expanded: false, peeking: false });
     }, [session.id]);
 
     const {
@@ -1434,6 +1437,7 @@ export const BotChatSurface = memo(
                 headerLeftXstyle={headerLeftXstyle}
                 headerRightXstyle={headerRightXstyle}
                 showWindowDragStrip={showWindowDragStrip}
+                hideIdentityHeader={isMobile}
                 onOpenBotSettings={onOpenBotSettings}
                 onExpandedChange={handleDeckExpandedChange}
                 onScrimWheel={(deltaX, deltaY) => streamRef.current?.scrollBy(deltaX, deltaY)}
@@ -1458,7 +1462,9 @@ export const BotChatSurface = memo(
                 deckState.expanded && !deckState.peeking && styles.messageAreaBlurred
               )}
               style={
-                bot ? ({ '--conversation-top-inset': '96px' } as React.CSSProperties) : undefined
+                bot && !isMobile
+                  ? ({ '--conversation-top-inset': '96px' } as React.CSSProperties)
+                  : undefined
               }
             >
               <ErrorBoundary

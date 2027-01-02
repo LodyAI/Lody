@@ -36,6 +36,7 @@ type SharedFlockRoomEntry<TSnapshot> = {
   retryTimer?: ReturnType<typeof setTimeout>;
   cancelled: boolean;
   loaded: boolean;
+  syncedWithRemote: boolean;
   snapshot: TSnapshot;
   listeners: Set<() => void>;
   teardown: Set<() => void>;
@@ -108,11 +109,13 @@ function createKeyedSharedFlockRoomRegistry<TSnapshot>(spec: SharedFlockRoomSpec
         await subscription.firstSyncedWithRemote;
         if (entry.cancelled) return;
 
+        entry.syncedWithRemote = true;
+        entry.retryDelay = 1_000;
         emit(entry, spec.read(handle.flock));
       } catch (error) {
         if (entry.cancelled) return;
         console.error(`Failed to sync ${spec.label} (${docId})`, error);
-        if (!entry.loaded) {
+        if (!entry.syncedWithRemote) {
           entry.retryTimer = setTimeout(() => start(runtime, docId, entry), entry.retryDelay);
           entry.retryDelay = Math.min(entry.retryDelay * 2, 30_000);
         }
@@ -137,6 +140,7 @@ function createKeyedSharedFlockRoomRegistry<TSnapshot>(spec: SharedFlockRoomSpec
           retryDelay: 1_000,
           cancelled: false,
           loaded: false,
+          syncedWithRemote: false,
           snapshot: spec.empty,
           listeners: new Set(),
           teardown: new Set(),

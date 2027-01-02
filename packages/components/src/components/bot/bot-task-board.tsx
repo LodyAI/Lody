@@ -1075,7 +1075,7 @@ export function BotTaskBoard({
   return (
     <BotTaskBoardView
       board={board}
-      botId={primaryBot?.id}
+      botId={target.bot?.id ?? primaryBot?.id}
       botName={botDisplayName}
       taskContextByKey={taskContextByKey}
       outgoingCollabRequests={outgoingCollabRequests}

@@ -1226,15 +1226,16 @@ export const readBotWatchedPrsFromRepo = (
     {}
   );
 
-export const upsertBotWatchedPrInRepo = (
+export const upsertBotWatchedPrInRepo = <T extends BotWatchedPrDoc | null>(
   repo: WorkspaceFlockWritableRepoLike | null | undefined,
   workspaceId: WorkspaceId,
   botId: BotId,
   prKey: string,
-  updater: (existing: BotWatchedPrDoc | undefined) => BotWatchedPrDoc
-): Promise<BotWatchedPrDoc> =>
+  updater: (existing: BotWatchedPrDoc | undefined) => T
+): Promise<T> =>
   withFlockDocWrite(repo, getBotStateFlockDocId(workspaceId, botId), (flock) => {
     const next = updater(readBotWatchedPrsFromBotFlock(flock)[prKey]);
+    if (!next) return null as T;
     writeBotWatchedPrToBotFlock(flock, next);
     return next;
   });

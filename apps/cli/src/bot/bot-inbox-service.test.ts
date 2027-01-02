@@ -410,4 +410,130 @@ describe('BotInboxService', () => {
       )
     ).rejects.toThrow(/human-snoozed/i);
   });
+
+  it('isolates manage() per Bot, supports update(status=active), and executes head-pinned approve_merge', async () => {
+    const now = { value: 1_000 };
+    const h = await createHarness(now);
+    const otherBotMeta = {
+      ...h.meta,
+      bot: { version: 1, botId: 'bot:specialist:ws-bot-inbox:other' },
+    } as SessionMeta;
+
+    // 1. Cross-Bot isolation on list/update/close.
+    const mine = await h.service.manage(
+      { action: 'create', kind: 'fyi', title: 'Primary card' },
+      { sessionId, meta: h.meta, bot: null }
+    );
+    const otherList = await h.service.manage(
+      { action: 'list', state: 'all' },
+      { sessionId, meta: otherBotMeta, bot: null }
+    );
+    expect(otherList.items).toHaveLength(0);
+    await expect(
+      h.service.manage(
+        { action: 'update', itemId: mine.item!.id, title: 'Hijacked' },
+        { sessionId, meta: otherBotMeta, bot: null }
+      )
+    ).rejects.toThrow(/another Bot/i);
+
+    // 2. Agent snooze -> update(status='active') unsnoozes the card.
+    const snoozed = await h.service.manage(
+      { action: 'snooze', itemId: mine.item!.id, until: 10_000 },
+      { sessionId, meta: h.meta, bot: null }
+    );
+    expect(snoozed.item?.status).toBe('snoozed');
+    const reactivated = await h.service.manage(
+      { action: 'update', itemId: mine.item!.id, status: 'active', summary: 'Ready again' },
+      { sessionId, meta: h.meta, bot: null }
+    );
+    expect(reactivated.item?.status).toBe('active');
+    expect(reactivated.item?.snoozeUntil).toBeUndefined();
+
+    // 3. Human approve_merge verifies exact pinned headSha + base and merges via GitHub API.
+    const { BotDomainCardService } = await import('./bot-domain-card-service');
+    const domain = new BotDomainCardService({
+      workspaceId,
+      machineId,
+      userId: 'alice',
+      manager: h.manager,
+      logger: silentLogger,
+      now: () => now.value,
+    });
+    const gate = await domain.proposePrMergeCard({
+      sessionId,
+      botId: h.bot.id,
+      prUrl: 'https://github.com/LodyAI/Lody/pull/500',
+      title: 'Merge LodyAI/Lody #500',
+      headSha: 'head-500-v1',
+      base: 'main',
+      mergeMethod: 'squash',
+    });
+
+    let liveHead = 'head-500-v2';
+    const mergedCalls: Array<{ method: string; sha?: string }> = [];
+    const mergeService = new BotInboxService({
+      workspaceId,
+      machineId,
+      userId: 'alice',
+      manager: h.manager,
+      logger: silentLogger,
+      now: () => now.value,
+      resolveGitHubToken: async () => 'ghs_test_token',
+      fetchPrDetails: async () => ({
+        number: 500,
+        title: 'PR 500',
+        body: '',
+        state: 'open',
+        draft: false,
+        merged: false,
+        htmlUrl: 'https://github.com/LodyAI/Lody/pull/500',
+        headRef: 'feat/500',
+        headSha: liveHead,
+        baseRef: 'main',
+        mergeable: true,
+        mergeableState: 'clean',
+        additions: 10,
+        deletions: 2,
+        changedFiles: 1,
+        author: 'alice',
+        createdAt: '2027-01-01T00:00:00Z',
+        updatedAt: '2027-01-01T00:00:00Z',
+      }),
+      mergePr: async (_token, _repo, _num, input) => {
+        mergedCalls.push({ method: input.method, sha: input.sha });
+        return { merged: true, sha: 'merged-sha-500', message: 'merged' };
+      },
+    });
+
+    // Stale head SHA is rejected and closes the stale card without calling GitHub merge.
+    const staleResult = await mergeService.handleAction(sessionId, {
+      kind: 'approve_merge',
+      cardId: gate.id,
+      mergeMethod: 'rebase',
+    });
+    expect(staleResult.ok).toBe(false);
+    expect(staleResult.error).toMatch(/head or base branch changed/i);
+    expect(mergedCalls).toHaveLength(0);
+
+    // Fresh merge card with matching head SHA executes GitHub merge and settles as resolved.
+    now.value = 3_000;
+    const gate2 = await domain.proposePrMergeCard({
+      sessionId,
+      botId: h.bot.id,
+      prUrl: 'https://github.com/LodyAI/Lody/pull/500',
+      title: 'Merge LodyAI/Lody #500',
+      headSha: 'head-500-v2',
+      base: 'main',
+      mergeMethod: 'squash',
+    });
+    const okResult = await mergeService.handleAction(sessionId, {
+      kind: 'approve_merge',
+      cardId: gate2.id,
+      mergeMethod: 'rebase',
+    });
+    expect(okResult.ok).toBe(true);
+    expect(okResult.card?.status).toBe('resolved');
+    expect(okResult.card?.resolution?.status).toBe('merged');
+    expect(mergedCalls).toEqual([{ method: 'rebase', sha: 'head-500-v2' }]);
+  });
 });

@@ -5,6 +5,7 @@ import {
   githubMarkPullRequestReadyForReview,
   githubMergePullRequest,
   githubSetPullRequestState,
+  normalizeGitHubRepoFullName,
   type GitHubMergeMethod,
   type GitHubMergeResult,
   type GitHubPullRequestDetails,
@@ -13,6 +14,16 @@ import {
 } from '@lody/shared';
 import { runCommandTextLegacy } from '@lody/shared/node/process';
 import { toShared } from '@/platform/process-options';
+
+const GITHUB_REQUEST_TIMEOUT_MS = 30_000;
+
+function assertValidRepoFullName(repoFullName: string): string {
+  const normalized = normalizeGitHubRepoFullName(repoFullName);
+  if (!normalized) {
+    throw new Error(`Invalid GitHub repository slug: ${repoFullName}`);
+  }
+  return normalized;
+}
 
 /**
  * Resolves a GitHub token for owner-initiated PR maintenance calls:
@@ -57,6 +68,7 @@ export async function resolveBotGitHubToken(options?: {
 async function githubJsonRequest(token: string, url: string, init: RequestInit): Promise<unknown> {
   const response = await fetch(url, {
     ...init,
+    signal: init.signal ?? AbortSignal.timeout(GITHUB_REQUEST_TIMEOUT_MS),
     headers: {
       accept: 'application/vnd.github+json',
       authorization: `Bearer ${token}`,
@@ -77,7 +89,8 @@ export async function botFetchPrDetails(
   repoFullName: string,
   prNumber: number
 ): Promise<GitHubPullRequestDetails> {
-  return await githubFetchPullRequestDetails(token, repoFullName, prNumber);
+  const repo = assertValidRepoFullName(repoFullName);
+  return await githubFetchPullRequestDetails(token, repo, prNumber);
 }
 
 export async function botListRepoPrs(
@@ -85,7 +98,8 @@ export async function botListRepoPrs(
   repoFullName: string,
   state: 'open' | 'closed' | 'all' = 'open'
 ): Promise<readonly RemotePullRequestSummary[]> {
-  return await githubFetchRepoPullRequests(token, repoFullName, { states: state });
+  const repo = assertValidRepoFullName(repoFullName);
+  return await githubFetchRepoPullRequests(token, repo, { states: state });
 }
 
 export async function botUpdatePr(
@@ -94,15 +108,12 @@ export async function botUpdatePr(
   prNumber: number,
   patch: { readonly title?: string; readonly body?: string; readonly base?: string }
 ): Promise<unknown> {
-  return await githubJsonRequest(
-    token,
-    `https://api.github.com/repos/${repoFullName}/pulls/${prNumber}`,
-    {
-      method: 'PATCH',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(patch),
-    }
-  );
+  const repo = assertValidRepoFullName(repoFullName);
+  return await githubJsonRequest(token, `https://api.github.com/repos/${repo}/pulls/${prNumber}`, {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
 }
 
 export async function botCommentOnPr(
@@ -111,7 +122,8 @@ export async function botCommentOnPr(
   prNumber: number,
   body: string
 ): Promise<unknown> {
-  return await githubCreatePRIssueComment(token, repoFullName, prNumber, body);
+  const repo = assertValidRepoFullName(repoFullName);
+  return await githubCreatePRIssueComment(token, repo, prNumber, body);
 }
 
 export async function botUpdatePrComment(
@@ -120,9 +132,10 @@ export async function botUpdatePrComment(
   commentId: number,
   body: string
 ): Promise<unknown> {
+  const repo = assertValidRepoFullName(repoFullName);
   return await githubJsonRequest(
     token,
-    `https://api.github.com/repos/${repoFullName}/issues/comments/${commentId}`,
+    `https://api.github.com/repos/${repo}/issues/comments/${commentId}`,
     {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
@@ -136,9 +149,10 @@ export async function botDeletePrComment(
   repoFullName: string,
   commentId: number
 ): Promise<void> {
+  const repo = assertValidRepoFullName(repoFullName);
   await githubJsonRequest(
     token,
-    `https://api.github.com/repos/${repoFullName}/issues/comments/${commentId}`,
+    `https://api.github.com/repos/${repo}/issues/comments/${commentId}`,
     { method: 'DELETE' }
   );
 }
@@ -153,12 +167,13 @@ export async function botSubmitPrReview(
     readonly commitId?: string;
   }
 ): Promise<unknown> {
+  const repo = assertValidRepoFullName(repoFullName);
   const payload: Record<string, unknown> = { event: input.event };
   if (input.body?.trim()) payload.body = input.body;
   if (input.commitId?.trim()) payload.commit_id = input.commitId.trim();
   return await githubJsonRequest(
     token,
-    `https://api.github.com/repos/${repoFullName}/pulls/${prNumber}/reviews`,
+    `https://api.github.com/repos/${repo}/pulls/${prNumber}/reviews`,
     {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -178,7 +193,8 @@ export async function botMergePr(
     readonly commitMessage?: string;
   }
 ): Promise<GitHubMergeResult> {
-  return await githubMergePullRequest(token, repoFullName, prNumber, input);
+  const repo = assertValidRepoFullName(repoFullName);
+  return await githubMergePullRequest(token, repo, prNumber, input);
 }
 
 export async function botRerunWorkflow(
@@ -187,10 +203,11 @@ export async function botRerunWorkflow(
   runId: number,
   failedOnly = false
 ): Promise<void> {
+  const repo = assertValidRepoFullName(repoFullName);
   const suffix = failedOnly ? 'rerun-failed-jobs' : 'rerun';
   await githubJsonRequest(
     token,
-    `https://api.github.com/repos/${repoFullName}/actions/runs/${runId}/${suffix}`,
+    `https://api.github.com/repos/${repo}/actions/runs/${runId}/${suffix}`,
     { method: 'POST' }
   );
 }
@@ -201,9 +218,10 @@ export async function botAddPrLabels(
   prNumber: number,
   labels: readonly string[]
 ): Promise<unknown> {
+  const repo = assertValidRepoFullName(repoFullName);
   return await githubJsonRequest(
     token,
-    `https://api.github.com/repos/${repoFullName}/issues/${prNumber}/labels`,
+    `https://api.github.com/repos/${repo}/issues/${prNumber}/labels`,
     {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -218,9 +236,10 @@ export async function botRemovePrLabel(
   prNumber: number,
   label: string
 ): Promise<void> {
+  const repo = assertValidRepoFullName(repoFullName);
   await githubJsonRequest(
     token,
-    `https://api.github.com/repos/${repoFullName}/issues/${prNumber}/labels/${encodeURIComponent(label)}`,
+    `https://api.github.com/repos/${repo}/issues/${prNumber}/labels/${encodeURIComponent(label)}`,
     { method: 'DELETE' }
   );
 }
@@ -231,9 +250,10 @@ export async function botRequestPrReviewers(
   prNumber: number,
   reviewers: readonly string[]
 ): Promise<unknown> {
+  const repo = assertValidRepoFullName(repoFullName);
   return await githubJsonRequest(
     token,
-    `https://api.github.com/repos/${repoFullName}/pulls/${prNumber}/requested_reviewers`,
+    `https://api.github.com/repos/${repo}/pulls/${prNumber}/requested_reviewers`,
     {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -248,7 +268,8 @@ export async function botSetPrState(
   prNumber: number,
   state: 'open' | 'closed'
 ): Promise<GitHubPullRequestDetails> {
-  return await githubSetPullRequestState(token, repoFullName, prNumber, state);
+  const repo = assertValidRepoFullName(repoFullName);
+  return await githubSetPullRequestState(token, repo, prNumber, state);
 }
 
 export async function botSetPrDraft(
@@ -257,7 +278,8 @@ export async function botSetPrDraft(
   prNumber: number,
   draft: boolean
 ): Promise<void> {
-  const details = await githubFetchPullRequestDetails(token, repoFullName, prNumber);
+  const repo = assertValidRepoFullName(repoFullName);
+  const details = await githubFetchPullRequestDetails(token, repo, prNumber);
   if (!details.nodeId) {
     throw new Error('Pull request GraphQL node id unavailable');
   }
@@ -267,6 +289,7 @@ export async function botSetPrDraft(
   }
   const response = await fetch('https://api.github.com/graphql', {
     method: 'POST',
+    signal: AbortSignal.timeout(GITHUB_REQUEST_TIMEOUT_MS),
     headers: {
       accept: 'application/vnd.github+json',
       authorization: `Bearer ${token}`,

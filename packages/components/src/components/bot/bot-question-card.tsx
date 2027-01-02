@@ -12,7 +12,7 @@ import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { useAtomValue } from 'jotai';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Check, ChevronLeft, ChevronRight, MessageSquare, X } from 'lucide-react';
-import { useId, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
@@ -310,35 +310,18 @@ export function BotQuestionEyebrow({
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  if (question.status !== 'open' || settledId === question.id) return null;
-
+  const isVisibleOpen = question.status === 'open' && settledId !== question.id;
+  const isMinimized = minimizedId === question.id;
   const questions = question.questions;
   const total = questions.length;
   const safeIdx = total > 0 ? Math.min(Math.max(0, pageIdx), total - 1) : 0;
   const current = questions[safeIdx];
-  if (!current) return null;
 
-  if (minimizedId === question.id) {
-    return (
-      <button
-        type="button"
-        data-bot-question-minimized=""
-        onClick={() => setMinimizedId(null)}
-        {...stylex.props(styles.minimizedBtn)}
-      >
-        <MessageSquare size={12} aria-hidden="true" />
-        <span>
-          {current.header} · {t('bot.question.show', 'Answer question')}
-        </span>
-      </button>
-    );
-  }
-
-  const isMulti = current.multiSelect;
-  const isFreeformOnly = current.options.length === 0;
+  const isMulti = Boolean(current?.multiSelect);
+  const isFreeformOnly = (current?.options.length ?? 0) === 0;
   const isLastPage = safeIdx >= total - 1;
-  const currentSelected = selections[current.id] ?? [];
-  const currentOther = otherDrafts[current.id] ?? '';
+  const currentSelected = current ? (selections[current.id] ?? []) : [];
+  const currentOther = current ? (otherDrafts[current.id] ?? '') : '';
 
   const buildAnswers = (
     overrideId?: string,
@@ -403,7 +386,7 @@ export function BotQuestionEyebrow({
   };
 
   const handleOptionClick = (label: string) => {
-    if (pending) return;
+    if (pending || !current) return;
     setError(null);
     if (isMulti) {
       setSelections((prev) => {
@@ -414,12 +397,63 @@ export function BotQuestionEyebrow({
       return;
     }
     setSelections((prev) => ({ ...prev, [current.id]: [label] }));
+    // Clear any stale custom draft for this single-select question so clicking an
+    // explicit option never gets silently overridden by leftover "Something else…" text.
+    setOtherDrafts((prev) => (prev[current.id] ? { ...prev, [current.id]: '' } : prev));
     if (!isLastPage) {
       setPageIdx(safeIdx + 1);
     } else {
-      submitAll(current.id, [label], currentOther);
+      submitAll(current.id, [label], '');
     }
   };
+
+  useEffect(() => {
+    if (!isVisibleOpen || isMinimized || !current || pending) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target as HTMLElement | null;
+      const inEditable = Boolean(
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+      );
+      if (inEditable) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setMinimizedId(question.id);
+        return;
+      }
+      if (event.key.length === 1 && /^[a-z]$/i.test(event.key)) {
+        const idx = event.key.toUpperCase().charCodeAt(0) - 65;
+        const opt = current.options[idx];
+        if (opt) {
+          event.preventDefault();
+          handleOptionClick(opt.label);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
+
+  if (!isVisibleOpen || !current) return null;
+
+  if (isMinimized) {
+    return (
+      <button
+        type="button"
+        data-bot-question-minimized=""
+        onClick={() => setMinimizedId(null)}
+        {...stylex.props(styles.minimizedBtn)}
+      >
+        <MessageSquare size={12} aria-hidden="true" />
+        <span>
+          {current.header
+            ? `${current.header} · ${t('bot.question.show', 'Answer question')}`
+            : t('bot.question.show', 'Answer question')}
+        </span>
+      </button>
+    );
+  }
 
   const handleAdvanceOrSubmit = () => {
     if (currentSelected.length === 0 && currentOther.trim() === '' && !current.optional) {

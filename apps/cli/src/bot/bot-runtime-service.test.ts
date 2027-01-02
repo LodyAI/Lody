@@ -1,12 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { LoroRepo } from 'loro-repo';
 import {
   DEFAULT_BOT_SOUL_TONE,
   MEMORY_SOUL_MAX_BYTES,
-  buildBotTurnEndDigest,
-  createAgentInboxCardDoc,
-  getSessionRoomId,
   SessionStatusFactory,
+  getSessionRoomId,
   type BotId,
   type MachineId,
   type SessionId,
@@ -15,7 +12,7 @@ import {
 } from '@lody/shared';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import type { Logger } from '@/utils/logger';
-import { resolveEffectiveTurnMemoryBinding, upsertBotInboxCardInRepo } from './bot-catalog';
+import { resolveEffectiveTurnMemoryBinding } from './bot-catalog';
 import { resolveBotSystemPrompt } from './bot-system-prompt';
 import { BotRuntimeService } from './bot-runtime-service';
 
@@ -168,197 +165,5 @@ describe('bot and memory prompt bootstrap', () => {
         defaultMemory: externalMem,
       })
     ).toBeUndefined();
-  });
-});
-
-describe('replaceable turn-end digest', () => {
-  it('builds a compact digest with held-item rollup and replaces previous digest only when changed', async () => {
-    const botId = 'bot:primary:ws-digest:alice' as BotId;
-    const workspaceId = 'ws-digest' as WorkspaceId;
-    const machineId = 'machine-1' as MachineId;
-    const sessionId = 'sess-digest' as SessionId;
-
-    const activeCard = createAgentInboxCardDoc({
-      id: 'c-active',
-      forUserId: 'alice',
-      botId,
-      sourceSessionId: sessionId,
-      kind: 'decision',
-      title: 'Pick rollout window',
-      priority: 10,
-      isBlocking: true,
-      urgency: 'blocking',
-      options: [
-        { id: 'now', label: 'Now', recommended: true },
-        { id: 'later', label: 'Later' },
-      ],
-      createdAt: 1000,
-    });
-    const heldCard = createAgentInboxCardDoc({
-      id: 'c-held',
-      forUserId: 'alice',
-      botId,
-      sourceSessionId: sessionId,
-      kind: 'fyi',
-      title: 'Deferred item',
-      status: 'snoozed',
-      automaticallyHeld: true,
-      createdAt: 1000,
-    });
-
-    expect(buildBotTurnEndDigest([])).toBeNull();
-    const digest = buildBotTurnEndDigest([activeCard, heldCard])!;
-    expect(digest.activeCount).toBe(1);
-    expect(digest.heldCount).toBe(1);
-    expect(digest.markdown).toContain('**Needs you (1)**');
-    expect(digest.markdown).toContain('[blocking] Pick rollout window');
-    expect(digest.markdown).toContain('On hold: 1 item deferred (auto-paced)');
-
-    const repo = await LoroRepo.create({});
-    try {
-      await repo.upsertDocMeta(getSessionRoomId(sessionId), {
-        id: sessionId,
-        machineId,
-        userId: 'alice',
-        bot: { version: 1, botId },
-        status: SessionStatusFactory.idle(),
-        isArchived: false,
-      } as never);
-      await upsertBotInboxCardInRepo(repo, workspaceId, 'alice', activeCard.id, () => activeCard);
-      await upsertBotInboxCardInRepo(repo, workspaceId, 'alice', heldCard.id, () => heldCard);
-
-      const emitted: Array<{ id: string; body: string; replaces?: string[] }> = [];
-      const fakeBackend = {
-        readHistoryCount: async () => 1,
-        readHistoryDirectory: async () => [{ turnId: 'a-1', scalars: { role: 'assistant' } }],
-        readTurn: async () => ({
-          state: 'ready' as const,
-          turn: {
-            items: emitted.map((m) => ({ type: 'bot_message', ...m })),
-          },
-        }),
-        applyHistoryAction: async (action: {
-          output: { id: string; body: string; replaces?: string[] };
-        }) => {
-          emitted.push(action.output);
-          return { matched: true };
-        },
-      };
-
-      const runtime = new BotRuntimeService({
-        machineId,
-        workspaceId,
-        userId: 'alice',
-        workspaceDocument: { repo } as unknown as LoroDocumentManager,
-        operationCoordinator: {} as never,
-        logger: createNoopLogger(),
-        hasLocalActiveTurn: () => false,
-        enqueueSessionCheck: () => {},
-      });
-
-      // First turn appends one digest.
-      expect(
-        await runtime.maybeAppendTurnEndDigest({
-          sessionId,
-          turnId: 'a-1',
-          backend: fakeBackend as never,
-        })
-      ).toBe(true);
-      expect(emitted).toHaveLength(1);
-      expect(emitted[0]?.replaces).toBeUndefined();
-
-      // Unchanged inbox state skips emitting a duplicate digest.
-      expect(
-        await runtime.maybeAppendTurnEndDigest({
-          sessionId,
-          turnId: 'a-1',
-          backend: fakeBackend as never,
-        })
-      ).toBe(false);
-      expect(emitted).toHaveLength(1);
-
-      // New card causes replacement of the previous digest bubble.
-      const secondCard = createAgentInboxCardDoc({
-        id: 'c-active-2',
-        forUserId: 'alice',
-        botId,
-        sourceSessionId: sessionId,
-        kind: 'fyi',
-        title: 'Check staging latency',
-        createdAt: 2000,
-      });
-      await upsertBotInboxCardInRepo(repo, workspaceId, 'alice', secondCard.id, () => secondCard);
-      expect(
-        await runtime.maybeAppendTurnEndDigest({
-          sessionId,
-          turnId: 'a-1',
-          backend: fakeBackend as never,
-        })
-      ).toBe(true);
-      expect(emitted).toHaveLength(2);
-      expect(emitted[1]?.replaces).toEqual([emitted[0]!.id]);
-      expect(emitted[1]?.body).toContain('**Needs you (2)**');
-
-      // Settling all cards replaces the previous digest with a cleared summary.
-      const { deleteBotInboxCardInRepo } = await import('./bot-catalog');
-      await deleteBotInboxCardInRepo(repo, workspaceId, 'alice', activeCard.id);
-      await deleteBotInboxCardInRepo(repo, workspaceId, 'alice', heldCard.id);
-      await deleteBotInboxCardInRepo(repo, workspaceId, 'alice', secondCard.id);
-      expect(
-        await runtime.maybeAppendTurnEndDigest({
-          sessionId,
-          turnId: 'a-1',
-          backend: fakeBackend as never,
-        })
-      ).toBe(true);
-      expect(emitted).toHaveLength(3);
-      expect(emitted[2]?.replaces).toEqual([emitted[1]!.id]);
-      expect(emitted[2]?.body).toContain('All caught up');
-
-      // A fresh BotRuntimeService instance whose 200-turn scan misses older digests
-      // still replaces the persisted Flock digest pointer instead of duplicating it.
-      const restartedRuntime = new BotRuntimeService({
-        machineId,
-        workspaceId,
-        userId: 'alice',
-        workspaceDocument: { repo } as unknown as LoroDocumentManager,
-        operationCoordinator: {} as never,
-        logger: createNoopLogger(),
-        hasLocalActiveTurn: () => false,
-        enqueueSessionCheck: () => {},
-      });
-      const postRestartCard = createAgentInboxCardDoc({
-        id: 'c-active-3',
-        forUserId: 'alice',
-        botId,
-        sourceSessionId: sessionId,
-        kind: 'fyi',
-        title: 'After restart',
-        createdAt: 3000,
-      });
-      await upsertBotInboxCardInRepo(
-        repo,
-        workspaceId,
-        'alice',
-        postRestartCard.id,
-        () => postRestartCard
-      );
-      const emptyWindowBackend = {
-        ...fakeBackend,
-        readHistoryCount: async () => 250,
-        readHistoryDirectory: async () => [],
-      };
-      expect(
-        await restartedRuntime.maybeAppendTurnEndDigest({
-          sessionId,
-          turnId: 'a-250',
-          backend: emptyWindowBackend as never,
-        })
-      ).toBe(true);
-      expect(emitted[3]?.replaces).toEqual([emitted[2]!.id]);
-      expect(emitted[3]?.body).toContain('**Needs you (1)**');
-    } finally {
-      await repo.destroy();
-    }
   });
 });

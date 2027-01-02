@@ -154,7 +154,7 @@ describe('BotDomainCardService', () => {
     expect(card?.urgency).toBe('blocking');
     expect(card?.details).toContain('10% canary');
 
-    const generic = await inbox.handleAction(sessionId, { kind: 'dismiss', cardId: card!.id });
+    const generic = await inbox.handleAction(sessionId, { kind: 'resolve', cardId: card!.id });
     expect(generic.ok).toBe(false);
 
     await expect(
@@ -205,7 +205,8 @@ describe('BotDomainCardService', () => {
       actions: ['approve_pr', 'merge'],
     });
 
-    // Dirty conflict observation originating from child session strips merge & escalates blocking.
+    // Dirty conflict observation on a head-pinned pr_gate withdraws the merge gate (settled: 1)
+    // so a conflicted branch can never be merged.
     now.value = 2_000;
     const conflictRes = await domain.syncPrObservations({
       sessionId: childSessionId,
@@ -215,16 +216,22 @@ describe('BotDomainCardService', () => {
         { url: untrackedUrl, status: 'open', headSha: 'sha99999', mergeState: 'c' },
       ],
     });
-    expect(conflictRes).toEqual({ updated: 1, settled: 0 });
+    expect(conflictRes).toEqual({ updated: 0, settled: 1 });
 
-    // Clean observation restores merge action and clears auto conflict summary.
+    // Proposing a fresh merge card after fixing conflicts creates a new active pr_gate
+    // that withdraws if headSha drifts and settles to resolved when merged on GitHub.
     now.value = 3_000;
-    const cleanRes = await domain.syncPrObservations({
-      sessionId: childSessionId,
+    const proposed = await domain.proposePrMergeCard({
+      sessionId,
       botId,
-      observations: [{ url: trackedUrl, status: 'open', headSha: 'sha22222', mergeState: 'c' }],
+      prUrl: trackedUrl,
+      title: 'Merge PR #77',
+      headSha: 'sha22222',
+      base: 'main',
+      mergeMethod: 'squash',
     });
-    expect(cleanRes).toEqual({ updated: 1, settled: 0 });
+    expect(proposed.status).toBe('active');
+    expect(proposed.subject?.headSha).toBe('sha22222');
 
     // Merged observation settles the coordinator-filed card.
     now.value = 4_000;
@@ -245,34 +252,87 @@ describe('BotDomainCardService', () => {
     expect(noopRes).toEqual({ updated: 0, settled: 0 });
   });
 
-  it('keeps approve_pr-only cards merge-free, clears blocking on behind, and settles merged PRs with newer SHA as github', async () => {
+  it('proposePrMergeCard supersedes open PR review card and syncPrObservations settles non-pr_gate PR cards', async () => {
     const now = { value: 1_000 };
     const { domain, inbox } = await createHarness(now);
-    const approveOnlyUrl = 'https://github.com/LodyAI/Lody/pull/101';
-    const mergeAfterPushUrl = 'https://github.com/LodyAI/Lody/pull/102';
+    const prUrl = 'https://github.com/LodyAI/Lody/pull/205';
+    const meta = {
+      id: sessionId,
+      machineId,
+      userId: 'alice',
+      bot: { version: 1, botId },
+    } as unknown as SessionMeta;
 
-    await domain.syncPrCard({
+    // 1. Agent creates a regular PR review card via lody_bot_inbox.
+    const review = await inbox.manage(
+      {
+        action: 'create',
+        kind: 'freeform',
+        title: 'Review PR #205',
+        summary: 'Please review changes',
+        subject: { kind: 'pr', url: prUrl, actions: ['approve_pr'] },
+      },
+      { sessionId, meta, bot: null }
+    );
+    expect(review.item?.status).toBe('active');
+
+    // 2. Proposing a merge card supersedes the open review card atomically (1 PR = 1 active card).
+    now.value = 2_000;
+    const mergeGate = await domain.proposePrMergeCard({
       sessionId,
       botId,
-      prUrl: approveOnlyUrl,
-      title: 'Approve PR #101',
-      headSha: 'aaa11111',
-      actions: ['approve_pr'],
+      prUrl,
+      title: 'Merge PR #205',
+      headSha: 'abc9999',
+      base: 'main',
+      mergeMethod: 'squash',
     });
-    await domain.syncPrObservations({
+    const allAfterPropose = await inbox.readCards();
+    const supersededReview = allAfterPropose.find((c) => c.id === review.item!.id);
+    expect(supersededReview?.status).toBe('closed');
+    expect(supersededReview?.resolution?.status).toBe('superseded');
+    expect(mergeGate.kind).toBe('pr_gate');
+    expect(mergeGate.status).toBe('active');
+
+    // 3. Head SHA drift withdraws the merge gate so stale commits cannot merge.
+    now.value = 3_000;
+    const driftRes = await domain.syncPrObservations({
       sessionId,
       botId,
-      observations: [{ url: approveOnlyUrl, status: 'open', headSha: 'aaa11111', mergeState: 'd' }],
+      observations: [{ url: prUrl, status: 'open', headSha: 'new8888', mergeState: 'c' }],
     });
-    await domain.syncPrObservations({
+    expect(driftRes).toEqual({ updated: 0, settled: 1 });
+    const afterDrift = (await inbox.readCards()).find((c) => c.id === mergeGate.id);
+    expect(afterDrift?.status).toBe('closed');
+    expect(afterDrift?.resolution?.status).toBe('stale_head');
+
+    // 4. Regular PR review card is also settled automatically when GitHub merges the PR.
+    const reviewUrl2 = 'https://github.com/LodyAI/Lody/pull/206';
+    const review2 = await inbox.manage(
+      {
+        action: 'create',
+        kind: 'freeform',
+        title: 'Review PR #206',
+        subject: { kind: 'pr', url: reviewUrl2, actions: ['approve_pr'] },
+      },
+      { sessionId, meta, bot: null }
+    );
+    now.value = 4_000;
+    const mergedReview = await domain.syncPrObservations({
       sessionId,
       botId,
-      observations: [{ url: approveOnlyUrl, status: 'open', headSha: 'aaa11111', mergeState: 'h' }],
+      observations: [{ url: reviewUrl2, status: 'merged', headSha: 'fin1234', mergeState: 'c' }],
     });
-    let cards = await inbox.readCards();
-    const approveCard = cards.find((c) => c.subject?.url === approveOnlyUrl)!;
-    expect(approveCard.urgency).toBe('important');
-    expect(approveCard.subject?.actions).toEqual(['approve_pr']);
+    expect(mergedReview).toEqual({ updated: 0, settled: 1 });
+    const settledReview2 = (await inbox.readCards()).find((c) => c.id === review2.item!.id);
+    expect(settledReview2?.status).toBe('resolved');
+    expect(settledReview2?.resolution?.settledBy).toBe('github');
+  });
+
+  it('settles merged PRs with newer SHA as github and keeps settled permission/PR cards immutable', async () => {
+    const now = { value: 1_000 };
+    const { domain, inbox } = await createHarness(now);
+    const mergeAfterPushUrl = 'https://github.com/LodyAI/Lody/pull/102';
 
     await domain.syncPrCard({
       sessionId,
@@ -290,11 +350,33 @@ describe('BotDomainCardService', () => {
       ],
     });
     expect(settledRes).toEqual({ updated: 0, settled: 1 });
-    cards = await inbox.readCards();
+    const cards = await inbox.readCards();
     const mergedCard = cards.find((c) => c.subject?.url === mergeAfterPushUrl)!;
     expect(mergedCard.status).toBe('resolved');
     expect(mergedCard.resolution?.settledBy).toBe('github');
     expect(mergedCard.subject?.headSha).toBe('bbb99999');
+
+    // Settled permission cards are immutable: a late cancellation cannot overwrite approval.
+    await domain.syncPermissionRequest({
+      sessionId,
+      botId,
+      interactionId: 'perm-immut-1',
+      title: 'Allow git push',
+    });
+    const approvedPerm = await domain.settlePermissionInteraction({
+      sessionId,
+      interactionId: 'perm-immut-1',
+      outcome: 'approved',
+    });
+    now.value = 2_000;
+    const lateCancel = await domain.settlePermissionInteraction({
+      sessionId,
+      interactionId: 'perm-immut-1',
+      outcome: 'cancelled',
+    });
+    expect(lateCancel?.status).toBe('resolved');
+    expect(lateCancel?.resolution?.status).toBe('approved');
+    expect(lateCancel?.resolvedAt).toBe(approvedPerm?.resolvedAt);
 
     // Settled PR cards are immutable: a later settlePrCard call must not overwrite resolution.
     const conflictUrl = 'https://github.com/LodyAI/Lody/pull/103';

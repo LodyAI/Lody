@@ -32,6 +32,36 @@ export type BotWatchedPrDoc = {
   readonly updatedAt: number;
 };
 
+const GITHUB_REPO_SEGMENT_RE = /^[A-Za-z0-9_.-]+$/;
+
+const isValidGitHubSegment = (segment: string): boolean =>
+  segment.length > 0 &&
+  segment.length <= 100 &&
+  segment !== '.' &&
+  segment !== '..' &&
+  GITHUB_REPO_SEGMENT_RE.test(segment);
+
+/**
+ * Normalizes and strictly validates a GitHub `owner/repo` slug (rejecting path
+ * traversal, query/fragment injection, percent-encoding, and non-repo paths)
+ * before it is interpolated into any GitHub API URL.
+ */
+export const normalizeGitHubRepoFullName = (raw: string): string | null => {
+  const cleaned = raw
+    .trim()
+    .replace(/^https?:\/\/github\.com\//i, '')
+    .replace(/^github\.com\//i, '')
+    .replace(/\/+$/, '')
+    .replace(/\.git$/i, '');
+  const parts = cleaned.split('/');
+  if (parts.length !== 2) return null;
+  const [owner, repo] = parts;
+  if (!owner || !repo || !isValidGitHubSegment(owner) || !isValidGitHubSegment(repo)) {
+    return null;
+  }
+  return `${owner}/${repo}`;
+};
+
 export const buildWatchedPrKey = (repoFullName: string, prNumber: number): string =>
   `${repoFullName.trim().toLowerCase()}#${Math.floor(prNumber)}`;
 
@@ -39,26 +69,21 @@ export const parseGitHubPrCoordinate = (
   input: string | { readonly repo: string; readonly prNumber: number }
 ): { readonly repoFullName: string; readonly prNumber: number; readonly url: string } | null => {
   if (typeof input === 'object') {
-    const cleaned = input.repo
-      .trim()
-      .replace(/^https?:\/\/github\.com\//i, '')
-      .replace(/^github\.com\//i, '')
-      .replace(/\.git$/i, '')
-      .replace(/\/+$/, '');
-    const match = cleaned.match(/^([^/\s]+)\/([^/\s]+)$/);
-    if (!match || !Number.isSafeInteger(input.prNumber) || input.prNumber <= 0) return null;
-    const repoFullName = `${match[1]}/${match[2]}`;
+    const repoFullName = normalizeGitHubRepoFullName(input.repo);
+    if (!repoFullName || !Number.isSafeInteger(input.prNumber) || input.prNumber <= 0) return null;
     return {
       repoFullName,
       prNumber: input.prNumber,
       url: `https://github.com/${repoFullName}/pull/${input.prNumber}`,
     };
   }
-  const match = input.trim().match(/^https?:\/\/github\.com\/([^/\s]+)\/([^/\s]+)\/pull\/(\d+)/i);
+  const match = input
+    .trim()
+    .match(/^https?:\/\/github\.com\/([^/\s?#]+)\/([^/\s?#]+)\/pull\/(\d+)(?:[/?#].*)?$/i);
   if (!match) return null;
+  const repoFullName = normalizeGitHubRepoFullName(`${match[1]}/${match[2]}`);
   const prNumber = Number(match[3]);
-  if (!Number.isSafeInteger(prNumber) || prNumber <= 0) return null;
-  const repoFullName = `${match[1]}/${match[2]}`;
+  if (!repoFullName || !Number.isSafeInteger(prNumber) || prNumber <= 0) return null;
   return {
     repoFullName,
     prNumber,

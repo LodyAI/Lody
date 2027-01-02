@@ -122,12 +122,23 @@ export function BotMessageBody({
   const refLabels = useMemo(() => buildRefDisplayLabels(segments), [segments]);
   const searchBlockId = getBotMessageSearchBlockId(messageId, itemIndex);
 
+  const hasBlockMarkdown = useMemo(
+    () =>
+      segments.some(
+        (s) =>
+          s.kind === 'markdown' &&
+          (/\r?\n/.test(s.text) || /^\s*(?:#|\*|-|\d+\.|>|```)/.test(s.text))
+      ),
+    [segments]
+  );
+
   return (
     <div {...stylex.props(styles.body, xstyle)}>
       {leading}
       {content.body.trim().length > 0 ? (
         segments.some((s) => s.kind === 'ref_file') &&
-        !segments.some((s) => s.kind === 'ref_snippet') ? (
+        !segments.some((s) => s.kind === 'ref_snippet') &&
+        !hasBlockMarkdown ? (
           <div {...stylex.props(styles.inlineFlow)}>
             {segments.map((segment, index) => {
               if (segment.kind === 'markdown') {

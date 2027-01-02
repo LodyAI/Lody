@@ -18,6 +18,7 @@ import {
   hasFailedLatestTurn,
   normalizeBotBoardEntityId,
   normalizeBotPromiseId,
+  normalizeGitHubRepoFullName,
   parseGitHubPrCoordinate,
   readBotBoardsFromBotFlock,
   readBotChildWatchesFromBotFlock,
@@ -50,13 +51,13 @@ import {
   upsertBotWatchedPrInRepo,
   withBotStateFlockWrite,
 } from '@/bot/bot-catalog';
+import { BotDomainCardService } from '@/bot/bot-domain-card-service';
 import {
   botAddPrLabels,
   botCommentOnPr,
   botDeletePrComment,
   botFetchPrDetails,
   botListRepoPrs,
-  botMergePr,
   botRemovePrLabel,
   botRequestPrReviewers,
   botRerunWorkflow,
@@ -77,6 +78,7 @@ import {
 } from '@/bot/bot-tools-policy';
 import { getAliveDocMeta } from '@/lib/loro/repo-existence';
 import type { DaemonWorkspace } from '@/lib/session-command-environment';
+import { getLogger } from '@/utils/logger';
 import type { createSessionToolRegistrar } from './session-tool-router';
 
 interface ResolvedBotContext {
@@ -338,9 +340,13 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
           if (childMeta.userId && childMeta.userId !== ownerUserId) {
             throw new Error('Cannot watch a session owned by another user');
           }
+          const isBlocked =
+            childMeta.status?.type === 'requestPermission' ||
+            childMeta.bot?.turnState === 'blocked';
           const settledReason = hasFailedLatestTurn(childMeta)
             ? 'failed'
-            : childMeta.status?.type === 'idle' &&
+            : !isBlocked &&
+                childMeta.status?.type === 'idle' &&
                 Boolean(childMeta.lastHandledUserMsgId) &&
                 childMeta.lastHandledUserMsgId === childMeta.latestUserMsgId
               ? 'completed'
@@ -981,7 +987,14 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
               }
 
               if (args.action === 'claim' || args.action === 'dispatch') {
-                if (current.dispatchState !== 'idle' || current.sessionId) {
+                const canClaimPendingDispatch =
+                  args.action === 'claim' &&
+                  current.dispatchState === 'pending_child' &&
+                  !current.sessionId;
+                if (
+                  (!canClaimPendingDispatch && current.dispatchState !== 'idle') ||
+                  current.sessionId
+                ) {
                   throw new Error(
                     `Ticket ${ticketId} is already ${current.dispatchState}${current.sessionId ? ` (${current.sessionId})` : ''}`
                   );
@@ -1167,12 +1180,8 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
 
           if (args.action === 'list') {
             if (!args.repo) throw new Error('repo (owner/repo) is required for list');
-            const cleanRepo = args.repo
-              .trim()
-              .replace(/^https?:\/\/github\.com\//i, '')
-              .replace(/^github\.com\//i, '')
-              .replace(/\.git$/i, '')
-              .replace(/\/+$/, '');
+            const cleanRepo = normalizeGitHubRepoFullName(args.repo);
+            if (!cleanRepo) throw new Error(`Invalid GitHub repository slug: ${args.repo}`);
             const token = await resolveBotGitHubToken({
               repoFullName: cleanRepo,
               resolveWorkspaceCredential,
@@ -1183,16 +1192,10 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
 
           if (args.action === 'rerun_workflow') {
             const cleanRepo =
-              coord?.repoFullName ??
-              (args.repo
-                ? args.repo
-                    .trim()
-                    .replace(/^https?:\/\/github\.com\//i, '')
-                    .replace(/^github\.com\//i, '')
-                    .replace(/\.git$/i, '')
-                    .replace(/\/+$/, '')
-                : undefined);
-            if (!cleanRepo) throw new Error('repo or prUrl is required for rerun_workflow');
+              coord?.repoFullName ?? (args.repo ? normalizeGitHubRepoFullName(args.repo) : null);
+            if (!cleanRepo) {
+              throw new Error('valid repo (owner/repo) or prUrl is required for rerun_workflow');
+            }
             if (!args.runId) throw new Error('runId is required for rerun_workflow');
             const rerunToken = await resolveBotGitHubToken({
               repoFullName: cleanRepo,
@@ -1209,16 +1212,10 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
 
           if (args.action === 'update_comment' || args.action === 'delete_comment') {
             const cleanRepo =
-              coord?.repoFullName ??
-              (args.repo
-                ? args.repo
-                    .trim()
-                    .replace(/^https?:\/\/github\.com\//i, '')
-                    .replace(/^github\.com\//i, '')
-                    .replace(/\.git$/i, '')
-                    .replace(/\/+$/, '')
-                : undefined);
-            if (!cleanRepo) throw new Error(`repo or prUrl is required for ${args.action}`);
+              coord?.repoFullName ?? (args.repo ? normalizeGitHubRepoFullName(args.repo) : null);
+            if (!cleanRepo) {
+              throw new Error(`valid repo (owner/repo) or prUrl is required for ${args.action}`);
+            }
             if (!args.commentId) throw new Error(`commentId is required for ${args.action}`);
             const commentToken = await resolveBotGitHubToken({
               repoFullName: cleanRepo,
@@ -1312,32 +1309,75 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
             return jsonTextResult({ ok: true, result });
           }
           if (args.action === 'merge') {
-            const result = await botMergePr(token, coord.repoFullName, coord.prNumber, {
-              method: args.mergeMethod ?? 'squash',
-              ...(args.expectedHeadSha ? { sha: args.expectedHeadSha } : {}),
-              ...(args.commitTitle ? { commitTitle: args.commitTitle } : {}),
-              ...(args.commitMessage ? { commitMessage: args.commitMessage } : {}),
-            });
-            const watched = await readBotWatchedPrsFromRepo(
-              context.daemon.manager.repo,
-              context.workspaceId,
-              botId
-            );
-            if (watched[key] && result.merged) {
-              await upsertBotWatchedPrInRepo(
-                context.daemon.manager.repo,
-                context.workspaceId,
-                botId,
-                key,
-                (latest) => ({
-                  ...(latest ?? watched[key]!),
-                  status: 'merged',
-                  ...(result.sha ? { headSha: result.sha } : {}),
-                  updatedAt: now,
-                })
+            const details = await botFetchPrDetails(token, coord.repoFullName, coord.prNumber);
+            if (details.merged) {
+              return jsonTextResult({
+                ok: true,
+                status: 'already_merged',
+                url: details.htmlUrl || coord.url,
+              });
+            }
+            if (details.state !== 'open') {
+              throw new Error(
+                `Pull request #${coord.prNumber} is ${details.state} and cannot be merged`
               );
             }
-            return jsonTextResult({ ok: true, result });
+            if (details.draft) {
+              throw new Error(
+                `Pull request #${coord.prNumber} is still a draft; mark it ready for review first`
+              );
+            }
+            if (details.mergeable === false || details.mergeableState === 'dirty') {
+              throw new Error(
+                `Pull request #${coord.prNumber} has merge conflicts; resolve conflicts before requesting merge approval`
+              );
+            }
+            const headSha = details.headSha?.trim();
+            const baseRef = details.baseRef?.trim();
+            if (!headSha || !baseRef) {
+              throw new Error(
+                'Could not determine pull request head SHA or base branch from GitHub'
+              );
+            }
+            if (args.expectedHeadSha && args.expectedHeadSha.trim() !== headSha) {
+              throw new Error(
+                `Pull request head changed (expected ${args.expectedHeadSha.trim().slice(0, 7)}, live ${headSha.slice(0, 7)})`
+              );
+            }
+            const mergeMethod = args.mergeMethod ?? 'squash';
+            const lineCount =
+              typeof details.additions === 'number' && typeof details.deletions === 'number'
+                ? details.additions + details.deletions
+                : undefined;
+            const domainCards = new BotDomainCardService({
+              workspaceId: context.workspaceId,
+              machineId: context.daemon.machineId,
+              userId: context.daemon.userId,
+              manager: context.daemon.manager,
+              logger: getLogger('bot-pr-merge-gate'),
+            });
+            const card = await domainCards.proposePrMergeCard({
+              sessionId: context.sessionId,
+              botId,
+              prUrl: details.htmlUrl || coord.url,
+              title: args.title?.trim() || `Merge ${coord.repoFullName} #${coord.prNumber}`,
+              summary:
+                args.body?.trim() ||
+                `Approve a ${mergeMethod} merge into ${baseRef} at ${headSha.slice(0, 7)}.`,
+              headSha,
+              base: baseRef,
+              mergeMethod,
+              ...(lineCount !== undefined ? { lineCount } : {}),
+            });
+            return jsonTextResult({
+              ok: true,
+              status: 'awaiting_human_merge',
+              cardId: card.id,
+              headSha,
+              base: baseRef,
+              mergeMethod,
+              prUrl: details.htmlUrl || coord.url,
+            });
           }
           if (args.action === 'add_labels') {
             if (!args.labels?.length) throw new Error('labels is required');
@@ -1369,46 +1409,38 @@ export function registerBotWorkflowTools(deps: RegisterBotWorkflowToolsDeps): vo
           if (args.action === 'set_draft') {
             if (args.draft === undefined) throw new Error('draft boolean is required');
             await botSetPrDraft(token, coord.repoFullName, coord.prNumber, args.draft);
-            const watched = await readBotWatchedPrsFromRepo(
-              context.daemon.manager.repo,
-              context.workspaceId,
-              botId
-            );
-            if (watched[key]) {
-              await upsertBotWatchedPrInRepo(
-                context.daemon.manager.repo,
-                context.workspaceId,
-                botId,
-                key,
-                (latest) => ({
-                  ...(latest ?? watched[key]!),
-                  status: args.draft ? 'draft' : 'open',
-                  updatedAt: now,
-                })
-              );
-            }
-            return jsonTextResult({ ok: true, draft: args.draft });
-          }
-          const state = args.action === 'close' ? 'closed' : 'open';
-          const result = await botSetPrState(token, coord.repoFullName, coord.prNumber, state);
-          const watched = await readBotWatchedPrsFromRepo(
-            context.daemon.manager.repo,
-            context.workspaceId,
-            botId
-          );
-          if (watched[key]) {
             await upsertBotWatchedPrInRepo(
               context.daemon.manager.repo,
               context.workspaceId,
               botId,
               key,
-              (latest) => ({
-                ...(latest ?? watched[key]!),
+              (latest) => {
+                if (!latest) return null;
+                return {
+                  ...latest,
+                  status: args.draft ? 'draft' : 'open',
+                  updatedAt: now,
+                };
+              }
+            );
+            return jsonTextResult({ ok: true, draft: args.draft });
+          }
+          const state = args.action === 'close' ? 'closed' : 'open';
+          const result = await botSetPrState(token, coord.repoFullName, coord.prNumber, state);
+          await upsertBotWatchedPrInRepo(
+            context.daemon.manager.repo,
+            context.workspaceId,
+            botId,
+            key,
+            (latest) => {
+              if (!latest) return null;
+              return {
+                ...latest,
                 status: deriveWatchedPrStatus(result),
                 updatedAt: now,
-              })
-            );
-          }
+              };
+            }
+          );
           return jsonTextResult({ ok: true, result });
         } catch (error) {
           return mcpErrorResult(error);

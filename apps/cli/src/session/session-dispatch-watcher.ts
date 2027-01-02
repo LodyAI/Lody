@@ -72,6 +72,7 @@ import {
 import { resolveSessionLaunchConfig } from './session-launch-config-resolver';
 import type { SessionAccessPolicyService } from './session-access-policy';
 import { mapWithConcurrency } from '@/lib/bounded-concurrency';
+import { patchSessionBotMarkerFresh } from '@/bot/bot-catalog';
 import { listAliveRoomIds } from '@/lib/loro/repo-existence';
 import {
   createSessionBackend,
@@ -1799,6 +1800,13 @@ export class SessionDispatchWatcher {
         ensureActive();
       }
       this.deps.tonboHold?.markActivity('user-turn');
+      if (freshMeta?.bot && (freshMeta.bot.turnState || freshMeta.bot.userActionRequired)) {
+        await patchSessionBotMarkerFresh(this.deps.workspaceDocument, sessionId, (current) =>
+          current.turnState || current.userActionRequired
+            ? { turnState: 'working', userActionRequired: null }
+            : null
+        ).catch(() => undefined);
+      }
       outcome = `dispatch-prepared-${dispatchAction.mode}-${dispatchSource}`;
       ensureActive();
       await traceAsync(

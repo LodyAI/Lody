@@ -324,4 +324,70 @@ describe('BotInboxSweep', () => {
     expect(afterRecover[dueCard.id]?.status).toBe('active');
     await sweep.stop();
   });
+
+  it('does not falsely fire completed while a watched child Bot remains blocked', async () => {
+    const h = await harness();
+    const botId = 'bot:primary:ws-sweep:alice' as BotId;
+    const { flock } = await h.repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+    const bot: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: botId,
+      kind: 'primary',
+      ownerUserId: 'alice',
+      visibility: 'private',
+      name: 'Alice Bot',
+      activeSessionId: sessionId,
+      machineId,
+      createdAt: 100,
+      updatedAt: 100,
+      revision: 1,
+    };
+    writeWorkspaceBotToFlock(flock, bot);
+    const childId = 'sess-child-blocked' as SessionId;
+    await h.repo.upsertDocMeta(getSessionRoomId(childId), {
+      id: childId,
+      title: 'Blocked child',
+      machineId,
+      userId: 'alice',
+      bot: { version: 1, botId, turnState: 'blocked', userActionRequired: 'Pick option' },
+      status: { type: 'idle' },
+      latestUserMsgId: 'u-1',
+      lastHandledUserMsgId: 'u-1',
+      isArchived: false,
+    } as never);
+    const { createBotChildWatchDoc } = await import('@lody/shared');
+    const { upsertBotChildWatchInRepo } = await import('./bot-catalog');
+    await upsertBotChildWatchInRepo(h.repo, workspaceId, botId, childId, () =>
+      createBotChildWatchDoc({
+        childSessionId: childId,
+        parentSessionId: sessionId,
+        botId,
+        ownerUserId: 'alice',
+        watchId: 'w-blocked-1',
+        now: 1_000,
+      })
+    );
+    const sweep = new BotInboxSweep({
+      workspaceId,
+      machineId,
+      userId: 'alice',
+      manager: h.manager,
+      logger: silentLogger,
+      intervalMs: 60_000,
+    });
+
+    // Sweep 1 notifies 'blocked' and keeps the watch armed.
+    const first = await sweep.scanOnce(2_000);
+    expect(first.childWatchesWoken).toBe(1);
+    let watches = await readBotChildWatchesFromRepo(h.repo, workspaceId, botId);
+    expect(watches[childId]?.status).toBe('armed');
+    expect(watches[childId]?.blockedNotifiedAt).toBe(2_000);
+
+    // Sweep 2 (60s later, child still blocked) MUST NOT falsely report 'completed'.
+    const second = await sweep.scanOnce(62_000);
+    expect(second.childWatchesWoken).toBe(0);
+    watches = await readBotChildWatchesFromRepo(h.repo, workspaceId, botId);
+    expect(watches[childId]?.status).toBe('armed');
+    await sweep.stop();
+  });
 });

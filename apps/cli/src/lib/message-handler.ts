@@ -3610,9 +3610,15 @@ export class MessageHandler {
         authoredInputBlocks: args.authoredInputBlocks,
       }),
     ]);
-    const { replyContextHeader, projectFactsDeltaHeader, botMentionsHeader } = botPromptHeaders;
+    const {
+      replyContextHeader,
+      projectFactsDeltaHeader,
+      botMentionsHeader,
+      groupChatContextHeader,
+    } = botPromptHeaders;
     const prefixParts = [
       ...(senderHeader ? [senderHeader] : []),
+      ...(groupChatContextHeader ? [groupChatContextHeader] : []),
       ...(projectFactsDeltaHeader ? [projectFactsDeltaHeader] : []),
       ...(replyContextHeader ? [replyContextHeader] : []),
       ...(botMentionsHeader ? [botMentionsHeader] : []),
@@ -8285,6 +8291,11 @@ export class MessageHandler {
         turnId,
         backend,
       });
+      // Clear transient 'working' turnState at turn end while preserving explicit
+      // 'blocked' or 'sleeping' states so the sidebar orbit ring does not spin when idle.
+      await patchSessionBotMarkerFresh(this.workspaceDocument, sessionId, (current) =>
+        current.turnState === 'working' ? { turnState: null } : null
+      ).catch(() => undefined);
       const persisted = await backend.applyHistoryAction({
         kind: 'finish-assistant',
         turnId,

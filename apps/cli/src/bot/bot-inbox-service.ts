@@ -5,6 +5,7 @@ import {
   BOT_INBOX_RETENTION_LIMIT,
   applyAgentInboxMutation,
   applyHumanInboxAction,
+  buildWatchedPrKey,
   canonicalInboxPrKey,
   createAgentInboxCardDoc,
   deleteBotInboxCardFromFlock,
@@ -14,12 +15,16 @@ import {
   getSessionRoomId,
   isBotSession,
   isGenericInboxSettleAllowed,
+  isPrGateHumanActionAllowed,
+  normalizeBotInboxCardDoc,
+  parseGitHubPrCoordinate,
   readBotInboxCardsFromFlock,
   readSessionBotContextKind,
   readSessionBotId,
   selectPrunableBotInboxCardIds,
   sortBotInboxCards,
   writeBotInboxCardToFlock,
+  type BotId,
   type BotInboxAttachment,
   type BotInboxCardDoc,
   type BotInboxCardKind,
@@ -29,6 +34,7 @@ import {
   type BotInboxOption,
   type BotInboxSubject,
   type BotInboxUrgency,
+  type GitHubMergeMethod,
   type MachineId,
   type SessionBotInboxResponse,
   type SessionId,
@@ -44,8 +50,10 @@ import {
   patchSessionBotMarkerFresh,
   readBotInboxCardsFromRepo,
   upsertBotInboxCardInRepo,
+  upsertBotWatchedPrInRepo,
   withBotInboxFlockWrite,
 } from './bot-catalog';
+import { botFetchPrDetails, botMergePr, resolveBotGitHubToken } from './bot-pr-actions';
 import { enqueueBotSessionTurn } from './bot-turn-enqueue';
 
 const MAX_LIST_ITEMS = 100;
@@ -89,6 +97,9 @@ export interface BotInboxServiceDeps {
   readonly logger: Logger;
   readonly now?: () => number;
   readonly enqueueSessionCheck?: (sessionId: SessionId) => void;
+  readonly resolveGitHubToken?: (repoFullName: string) => Promise<string>;
+  readonly fetchPrDetails?: typeof botFetchPrDetails;
+  readonly mergePr?: typeof botMergePr;
 }
 
 export interface BotInboxManageContext {
@@ -123,6 +134,11 @@ const toHumanAction = (action: BotInboxHumanActionRequest): BotInboxHumanAction 
       return { kind: 'snooze', until: action.until };
     case 'unsnooze':
       return { kind: 'unsnooze' };
+    case 'approve_merge':
+      return {
+        kind: 'approve_merge',
+        ...(action.mergeMethod ? { mergeMethod: action.mergeMethod } : {}),
+      };
   }
 };
 
@@ -179,10 +195,11 @@ export class BotInboxService {
     context: BotInboxManageContext
   ): Promise<BotInboxManageResult> {
     const now = this.now();
+    const { sourceSessionId, sourceTurnId, botId } = this.resolveContext(context);
     switch (input.action) {
       case 'list': {
         const state = input.state ?? 'open';
-        const all = await this.readCards();
+        const all = (await this.readCards()).filter((card) => card.botId === botId);
         const filtered = all.filter((card) => {
           if (state === 'all') return true;
           if (state === 'open') return card.status === 'active';
@@ -199,7 +216,6 @@ export class BotInboxService {
       case 'create': {
         if (!input.kind) throw new Error('kind is required for create');
         if (!input.title?.trim()) throw new Error('title is required for create');
-        const { sourceSessionId, sourceTurnId, botId } = this.resolveContext(context);
         const cardId = randomUUID();
         const prKey = input.subject ? canonicalInboxPrKey({ subject: input.subject }) : null;
         const saved = await withBotInboxFlockWrite(
@@ -224,10 +240,16 @@ export class BotInboxService {
               const sameIdentity = allCards.find(
                 (card) =>
                   card.forUserId === this.deps.userId &&
+                  card.botId === botId &&
                   (card.status === 'active' || card.status === 'snoozed') &&
                   canonicalInboxPrKey(card) === prKey
               );
               if (sameIdentity) {
+                if (!isGenericInboxSettleAllowed(sameIdentity)) {
+                  throw new Error(
+                    `an open merge gate card already exists for this pull request: ${sameIdentity.id}`
+                  );
+                }
                 const nextEffort = escalateInboxEffort({
                   kind: sameIdentity.kind,
                   effort: input.effort ?? sameIdentity.effort,
@@ -309,6 +331,7 @@ export class BotInboxService {
           itemId,
           (latest) => {
             if (!latest) throw new Error('Inbox card not found');
+            if (latest.botId !== botId) throw new Error('Inbox card belongs to another Bot');
             return applyAgentInboxMutation(
               latest,
               {
@@ -324,6 +347,8 @@ export class BotInboxService {
                 ...(input.isBlocking !== undefined ? { isBlocking: input.isBlocking } : {}),
                 ...(input.urgency !== undefined ? { urgency: input.urgency } : {}),
                 ...(input.effort !== undefined ? { effort: input.effort } : {}),
+                ...(input.status !== undefined ? { status: input.status } : {}),
+                ...(input.until !== undefined ? { snoozeUntil: input.until } : {}),
               },
               now
             );
@@ -348,6 +373,7 @@ export class BotInboxService {
           itemId,
           (latest) => {
             if (!latest) throw new Error('Inbox card not found');
+            if (latest.botId !== botId) throw new Error('Inbox card belongs to another Bot');
             const patch: { priority?: number; engagedAt?: number } = {};
             if (input.priority !== undefined || input.delta !== undefined) {
               const rawPriority =
@@ -386,6 +412,7 @@ export class BotInboxService {
           itemId,
           (latest) => {
             if (!latest) throw new Error('Inbox card not found');
+            if (latest.botId !== botId) throw new Error('Inbox card belongs to another Bot');
             return applyAgentInboxMutation(latest, { status: 'snoozed', snoozeUntil: until }, now);
           }
         );
@@ -403,6 +430,7 @@ export class BotInboxService {
           itemId,
           (latest) => {
             if (!latest) throw new Error('Inbox card not found');
+            if (latest.botId !== botId) throw new Error('Inbox card belongs to another Bot');
             return applyAgentInboxMutation(latest, { close: { reason } }, now);
           }
         );
@@ -417,6 +445,35 @@ export class BotInboxService {
     );
   }
 
+  private async wakeSessionForCard(
+    card: BotInboxCardDoc,
+    promptLines: readonly string[],
+    operationId: string
+  ): Promise<void> {
+    const targetSessionId = card.sourceSessionId as SessionId;
+    const targetMeta = await this.readSessionMeta(targetSessionId);
+    if (!targetMeta) throw new Error('Inbox source session is unavailable');
+    if (!isBotSession(targetMeta)) throw new Error('Inbox source session is not a Bot session');
+    const owner = targetMeta.userId?.trim();
+    if (owner && owner !== this.deps.userId) {
+      throw new Error('Inbox source session belongs to another user');
+    }
+    await enqueueBotSessionTurn({
+      manager: this.deps.manager,
+      workspaceId: this.deps.workspaceId,
+      sessionId: targetSessionId,
+      machineId: this.deps.machineId,
+      meta: targetMeta,
+      userId: this.deps.userId,
+      prompt: promptLines.join('\n'),
+      operationId,
+      enqueueSessionCheck: this.deps.enqueueSessionCheck,
+    });
+    await patchSessionBotMarkerFresh(this.deps.manager, targetSessionId, (current) =>
+      current.turnState === 'sleeping' ? { turnState: 'working' } : null
+    );
+  }
+
   private async maybeWakeForResolution(card: BotInboxCardDoc): Promise<void> {
     if (
       card.kind === 'fyi' ||
@@ -426,14 +483,6 @@ export class BotInboxService {
       card.kind === 'question'
     ) {
       return;
-    }
-    const targetSessionId = card.sourceSessionId as SessionId;
-    const targetMeta = await this.readSessionMeta(targetSessionId);
-    if (!targetMeta) throw new Error('Inbox source session is unavailable');
-    if (!isBotSession(targetMeta)) throw new Error('Inbox source session is not a Bot session');
-    const owner = targetMeta.userId?.trim();
-    if (owner && owner !== this.deps.userId) {
-      throw new Error('Inbox source session belongs to another user');
     }
     const optionId = card.resolution?.optionId;
     const option = optionId
@@ -445,20 +494,278 @@ export class BotInboxService {
     }
     const note = normalizeNote(card.resolution?.note);
     if (note) lines.push(`note: ${note}`);
-    await enqueueBotSessionTurn({
-      manager: this.deps.manager,
-      workspaceId: this.deps.workspaceId,
-      sessionId: targetSessionId,
-      machineId: this.deps.machineId,
-      meta: targetMeta,
-      userId: this.deps.userId,
-      prompt: lines.join('\n'),
-      operationId: `botInboxResolve:${card.id}`,
-      enqueueSessionCheck: this.deps.enqueueSessionCheck,
-    });
-    await patchSessionBotMarkerFresh(this.deps.manager, targetSessionId, (current) =>
-      current.turnState === 'sleeping' ? { turnState: 'working' } : null
+    await this.wakeSessionForCard(card, lines, `botInboxResolve:${card.id}`);
+  }
+
+  private async handlePrMergeApproval(
+    sessionId: SessionId,
+    existing: BotInboxCardDoc,
+    requestedMethod?: GitHubMergeMethod
+  ): Promise<SessionBotInboxResponse> {
+    if (existing.status === 'resolved' || existing.status === 'closed') {
+      if (existing.status === 'resolved' && existing.resolution?.status === 'merged') {
+        return response(sessionId, { ok: true, cardId: existing.id, card: existing });
+      }
+      return response(sessionId, { ok: false, error: 'Merge card is already settled' });
+    }
+    const prUrl = existing.subject?.kind === 'pr' ? existing.subject.url : undefined;
+    const pinnedHeadSha = existing.subject?.headSha?.trim();
+    const pinnedBase = existing.subject?.base?.trim();
+    const coord = prUrl ? parseGitHubPrCoordinate(prUrl) : null;
+    if (!coord || !pinnedHeadSha || !pinnedBase) {
+      return response(sessionId, {
+        ok: false,
+        error: 'Merge card is missing pinned PR head commit or base branch',
+      });
+    }
+    const method: GitHubMergeMethod = requestedMethod ?? existing.subject?.mergeMethod ?? 'squash';
+    const resolveToken =
+      this.deps.resolveGitHubToken ??
+      ((repoFullName: string) => resolveBotGitHubToken({ repoFullName }));
+    const fetchDetails = this.deps.fetchPrDetails ?? botFetchPrDetails;
+    const mergePr = this.deps.mergePr ?? botMergePr;
+    const now = this.now();
+
+    let token: string;
+    try {
+      token = await resolveToken(coord.repoFullName);
+    } catch (error) {
+      return response(sessionId, { ok: false, error: formatErrorMessage(error) });
+    }
+
+    let live;
+    try {
+      live = await fetchDetails(token, coord.repoFullName, coord.prNumber);
+    } catch (error) {
+      return response(sessionId, { ok: false, error: formatErrorMessage(error) });
+    }
+
+    if (live.merged) {
+      const settled = await upsertBotInboxCardInRepo(
+        this.deps.manager.repo,
+        this.deps.workspaceId,
+        this.deps.userId,
+        existing.id,
+        (latest) => {
+          if (!latest || latest.status === 'resolved' || latest.status === 'closed') {
+            return latest ?? existing;
+          }
+          return (
+            normalizeBotInboxCardDoc(
+              {
+                ...latest,
+                status: 'resolved',
+                snoozeUntil: undefined,
+                automaticallyHeld: undefined,
+                resolvedAt: now,
+                updatedAt: now,
+                resolution: {
+                  settledBy: 'github',
+                  outcome: 'succeeded',
+                  status: 'merged',
+                  note: 'Pull request was already merged on GitHub.',
+                  resolvedAt: now,
+                },
+              },
+              latest.id
+            ) ?? latest
+          );
+        }
+      );
+      return response(sessionId, { ok: true, cardId: settled.id, card: settled });
+    }
+
+    if (live.state !== 'open' || live.draft) {
+      const statusReason = live.draft ? 'draft' : 'closed';
+      const note = live.draft
+        ? 'Pull request is currently a draft and cannot be merged.'
+        : 'Pull request is closed on GitHub.';
+      await upsertBotInboxCardInRepo(
+        this.deps.manager.repo,
+        this.deps.workspaceId,
+        this.deps.userId,
+        existing.id,
+        (latest) => {
+          if (!latest || latest.status === 'resolved' || latest.status === 'closed') {
+            return latest ?? existing;
+          }
+          return (
+            normalizeBotInboxCardDoc(
+              {
+                ...latest,
+                status: 'closed',
+                snoozeUntil: undefined,
+                automaticallyHeld: undefined,
+                resolvedAt: now,
+                updatedAt: now,
+                resolution: {
+                  settledBy: 'github',
+                  outcome: 'unknown',
+                  status: statusReason,
+                  note,
+                  resolvedAt: now,
+                },
+              },
+              latest.id
+            ) ?? latest
+          );
+        }
+      ).catch(() => undefined);
+      return response(sessionId, { ok: false, error: note });
+    }
+
+    if (live.mergeable === false || live.mergeableState === 'dirty') {
+      const note = 'Pull request has merge conflicts; resolve conflicts before merging.';
+      await upsertBotInboxCardInRepo(
+        this.deps.manager.repo,
+        this.deps.workspaceId,
+        this.deps.userId,
+        existing.id,
+        (latest) => {
+          if (!latest || latest.status === 'resolved' || latest.status === 'closed') {
+            return latest ?? existing;
+          }
+          return (
+            normalizeBotInboxCardDoc(
+              {
+                ...latest,
+                status: 'closed',
+                snoozeUntil: undefined,
+                automaticallyHeld: undefined,
+                resolvedAt: now,
+                updatedAt: now,
+                resolution: {
+                  settledBy: 'github',
+                  outcome: 'failed',
+                  status: 'conflict',
+                  note,
+                  resolvedAt: now,
+                },
+              },
+              latest.id
+            ) ?? latest
+          );
+        }
+      ).catch(() => undefined);
+      return response(sessionId, { ok: false, error: note });
+    }
+
+    if (live.headSha !== pinnedHeadSha || live.baseRef !== pinnedBase) {
+      const note =
+        'Pull request head or base branch changed after this card was created; ask for merge approval again.';
+      await upsertBotInboxCardInRepo(
+        this.deps.manager.repo,
+        this.deps.workspaceId,
+        this.deps.userId,
+        existing.id,
+        (latest) => {
+          if (!latest || latest.status === 'resolved' || latest.status === 'closed') {
+            return latest ?? existing;
+          }
+          return (
+            normalizeBotInboxCardDoc(
+              {
+                ...latest,
+                status: 'closed',
+                snoozeUntil: undefined,
+                automaticallyHeld: undefined,
+                resolvedAt: now,
+                updatedAt: now,
+                resolution: {
+                  settledBy: 'github',
+                  outcome: 'failed',
+                  status: 'stale_head',
+                  note,
+                  resolvedAt: now,
+                },
+              },
+              latest.id
+            ) ?? latest
+          );
+        }
+      ).catch(() => undefined);
+      return response(sessionId, { ok: false, error: note });
+    }
+
+    let mergeResult;
+    try {
+      mergeResult = await mergePr(token, coord.repoFullName, coord.prNumber, {
+        method,
+        sha: pinnedHeadSha,
+      });
+    } catch (error) {
+      return response(sessionId, { ok: false, error: formatErrorMessage(error) });
+    }
+
+    const mergedSha = mergeResult.merged ? mergeResult.sha : undefined;
+    const resolutionNote = mergeResult.merged
+      ? `Merged via ${method}${mergedSha ? ` (${mergedSha.slice(0, 7)})` : ''}.`
+      : `Queued for merge via ${method}.`;
+    const saved = await upsertBotInboxCardInRepo(
+      this.deps.manager.repo,
+      this.deps.workspaceId,
+      this.deps.userId,
+      existing.id,
+      (latest) => {
+        if (!latest || latest.status === 'resolved' || latest.status === 'closed') {
+          return latest ?? existing;
+        }
+        return (
+          normalizeBotInboxCardDoc(
+            {
+              ...latest,
+              status: 'resolved',
+              snoozeUntil: undefined,
+              automaticallyHeld: undefined,
+              engagementSource: 'human',
+              engagedAt: now,
+              resolvedAt: now,
+              updatedAt: now,
+              subject: latest.subject ? { ...latest.subject, mergeMethod: method } : latest.subject,
+              resolution: {
+                settledBy: 'human',
+                outcome: 'succeeded',
+                status: 'merged',
+                note: resolutionNote,
+                resolvedAt: now,
+              },
+            },
+            latest.id
+          ) ?? latest
+        );
+      }
     );
+
+    const watchedKey = buildWatchedPrKey(coord.repoFullName, coord.prNumber);
+    await upsertBotWatchedPrInRepo(
+      this.deps.manager.repo,
+      this.deps.workspaceId,
+      existing.botId as BotId,
+      watchedKey,
+      (latest) => {
+        if (!latest) return null;
+        return {
+          ...latest,
+          status: mergeResult.merged ? 'merged' : latest.status,
+          ...(mergedSha ? { headSha: mergedSha } : {}),
+          updatedAt: now,
+        };
+      }
+    ).catch(() => undefined);
+
+    await this.wakeSessionForCard(
+      saved,
+      [
+        `[Pull request merged by owner: ${coord.repoFullName}#${coord.prNumber} (card: ${saved.id})]`,
+        `method: ${method}`,
+        `url: ${coord.url}`,
+      ],
+      `botInboxPrMerge:${saved.id}`
+    ).catch((error) => {
+      this.deps.logger.debug(`[bot-inbox] post-merge wake skipped: ${formatErrorMessage(error)}`);
+    });
+
+    return response(sessionId, { ok: true, cardId: saved.id, card: saved });
   }
 
   async handleAction(
@@ -481,7 +788,9 @@ export class BotInboxService {
     if (existing.forUserId !== this.deps.userId) {
       return response(sessionId, { ok: false, error: 'Inbox card access denied' });
     }
-    if (!isGenericInboxSettleAllowed(existing)) {
+    const allowed =
+      isGenericInboxSettleAllowed(existing) || isPrGateHumanActionAllowed(existing, action.kind);
+    if (!allowed) {
       return response(sessionId, {
         ok: false,
         error: 'Domain inbox cards require their own settlement path',
@@ -489,6 +798,15 @@ export class BotInboxService {
     }
     if (sessionBotId && existing.botId !== sessionBotId) {
       return response(sessionId, { ok: false, error: 'Inbox card belongs to another Bot' });
+    }
+    if (action.kind === 'approve_merge') {
+      if (existing.kind !== 'pr_gate') {
+        return response(sessionId, {
+          ok: false,
+          error: 'approve_merge is only valid for PR merge gate cards',
+        });
+      }
+      return await this.handlePrMergeApproval(sessionId, existing, action.mergeMethod);
     }
 
     if (existing.status === 'resolved' || existing.status === 'closed') {
@@ -540,7 +858,10 @@ export class BotInboxService {
         (latest) => {
           if (!latest) throw new Error('Inbox card not found');
           if (latest.forUserId !== this.deps.userId) throw new Error('Inbox card access denied');
-          if (!isGenericInboxSettleAllowed(latest)) {
+          if (
+            !isGenericInboxSettleAllowed(latest) &&
+            !isPrGateHumanActionAllowed(latest, action.kind)
+          ) {
             throw new Error('Domain inbox cards require their own settlement path');
           }
           if (sessionBotId && latest.botId !== sessionBotId) {
@@ -585,6 +906,21 @@ export class BotInboxService {
           card: saved,
         });
       }
+    }
+    if (action.kind === 'dismiss' && saved.kind === 'pr_gate' && action.notifyAgent !== false) {
+      const note = normalizeNote(action.reason);
+      await this.wakeSessionForCard(
+        saved,
+        [
+          `[Merge proposal dismissed by owner: ${saved.title} (card: ${saved.id})]`,
+          ...(note ? [`reason: ${note}`] : []),
+        ],
+        `botInboxPrDismiss:${saved.id}`
+      ).catch((error) => {
+        this.deps.logger.debug(
+          `[bot-inbox] pr_gate dismiss wake skipped: ${formatErrorMessage(error)}`
+        );
+      });
     }
     return response(sessionId, { ok: true, cardId: saved.id, card: saved });
   }

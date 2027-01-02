@@ -251,26 +251,32 @@ export class BotInboxSweep {
       }
 
       // Never resurrect deleted/pruned cards and refuse overwriting concurrent updates.
-      await withBotInboxFlockWrite(
-        this.deps.manager.repo,
-        this.deps.workspaceId,
-        this.deps.userId,
-        (flock) => {
-          const latest = readBotInboxCardsFromFlock(flock)[card.id];
-          if (
-            !latest ||
-            latest.status === 'resolved' ||
-            latest.status === 'closed' ||
-            (expectedUpdatedAt !== undefined && latest.updatedAt !== expectedUpdatedAt) ||
-            (snoozeAt !== undefined &&
-              (latest.status !== 'snoozed' || latest.snoozeUntil !== snoozeAt))
-          ) {
-            return false;
+      try {
+        await withBotInboxFlockWrite(
+          this.deps.manager.repo,
+          this.deps.workspaceId,
+          this.deps.userId,
+          (flock) => {
+            const latest = readBotInboxCardsFromFlock(flock)[card.id];
+            if (
+              !latest ||
+              latest.status === 'resolved' ||
+              latest.status === 'closed' ||
+              (expectedUpdatedAt !== undefined && latest.updatedAt !== expectedUpdatedAt) ||
+              (snoozeAt !== undefined &&
+                (latest.status !== 'snoozed' || latest.snoozeUntil !== snoozeAt))
+            ) {
+              return false;
+            }
+            writeBotInboxCardToFlock(flock, card);
+            return true;
           }
-          writeBotInboxCardToFlock(flock, card);
-          return true;
-        }
-      );
+        );
+      } catch (error) {
+        this.deps.logger.debug(
+          `[bot-inbox-sweep] persist failed for ${card.id}: ${formatErrorMessage(error)}`
+        );
+      }
     }
 
     const outcome = {
@@ -415,7 +421,8 @@ export class BotInboxSweep {
               ? 'blocked'
               : hasFailedLatestTurn(childMeta)
                 ? 'failed'
-                : childMeta.status?.type === 'idle' &&
+                : !isBlocked &&
+                    childMeta.status?.type === 'idle' &&
                     Boolean(childMeta.lastHandledUserMsgId) &&
                     childMeta.lastHandledUserMsgId === childMeta.latestUserMsgId
                   ? 'completed'
