@@ -161,60 +161,71 @@ pub(crate) async fn scan_flock_room_all(
     scan_flock_room_prefix(repo_client, workspace_id, room, None).await
 }
 
-/// Checks whether `room` contains at least one live row using a single-row
-/// `FlockScanPage` RPC without scanning the entire room.
+/// Checks whether `room` contains at least one live row using bounded
+/// `FlockScanPage` RPCs without scanning the entire room. Restarts from
+/// scratch on `PreconditionFailed` so concurrent writes between pages do not
+/// fail the check.
 pub(crate) async fn flock_room_non_empty(
     repo_client: &RepoClient,
     workspace_id: &WorkspaceId,
     room: RoomKey,
 ) -> PortResult<bool> {
-    let mut cursor = None;
-    let mut page_size = 1usize;
-    loop {
-        match repo_client
-            .raw_call(ClientRequest::FlockScanPage {
-                namespace: workspace_id.0.clone(),
-                room: room.clone(),
-                query: FlockScanQuery {
-                    limit: Some(page_size),
-                    ..FlockScanQuery::default()
-                },
-                budget: FlockReadBudget {
-                    max_rows: page_size,
-                    max_bytes: FLOCK_SCAN_MAX_BYTES,
-                },
-                cursor: cursor.clone(),
-            })
-            .await
-        {
-            Ok(RpcResult::FlockPage { page, .. }) => {
-                if page.entries.iter().any(|e| !e.deleted) {
-                    return Ok(true);
+    'retry: for _attempt in 0..MAX_FLOCK_SCAN_RETRIES {
+        let mut cursor = None;
+        let mut page_size = 1usize;
+        loop {
+            match repo_client
+                .raw_call(ClientRequest::FlockScanPage {
+                    namespace: workspace_id.0.clone(),
+                    room: room.clone(),
+                    query: FlockScanQuery {
+                        limit: Some(page_size),
+                        ..FlockScanQuery::default()
+                    },
+                    budget: FlockReadBudget {
+                        max_rows: page_size,
+                        max_bytes: FLOCK_SCAN_MAX_BYTES,
+                    },
+                    cursor: cursor.clone(),
+                })
+                .await
+            {
+                Ok(RpcResult::FlockPage { page, .. }) => {
+                    if page.entries.iter().any(|e| !e.deleted) {
+                        return Ok(true);
+                    }
+                    if page.eof {
+                        return Ok(false);
+                    }
+                    let next_cursor = page.cursor;
+                    if next_cursor.is_none() || next_cursor == cursor {
+                        return Err(PortError::new(
+                            PortErrorKind::Internal,
+                            "flock non-empty scan stopped advancing before eof",
+                        ));
+                    }
+                    // `FlockReadBudget::max_rows` counts tombstones, so advance past
+                    // leading deleted rows instead of treating a tombstone as an empty room.
+                    cursor = next_cursor;
+                    page_size = 64;
                 }
-                if page.eof {
-                    return Ok(false);
-                }
-                let next_cursor = page.cursor;
-                if next_cursor.is_none() || next_cursor == cursor {
+                Ok(other) => {
                     return Err(PortError::new(
                         PortErrorKind::Internal,
-                        "flock non-empty scan stopped advancing before eof",
+                        format!("expected flock_page from non-empty check, got {other:?}"),
                     ));
                 }
-                // `FlockReadBudget::max_rows` counts tombstones, so advance past
-                // leading deleted rows instead of treating a tombstone as an empty room.
-                cursor = next_cursor;
-                page_size = 64;
+                Err(err) if is_precondition_failed(&err) => {
+                    continue 'retry;
+                }
+                Err(err) => return Err(map_client_err(err)),
             }
-            Ok(other) => {
-                return Err(PortError::new(
-                    PortErrorKind::Internal,
-                    format!("expected flock_page from non-empty check, got {other:?}"),
-                ));
-            }
-            Err(err) => return Err(map_client_err(err)),
         }
     }
+    Err(PortError::retryable(
+        "flock_non_empty_cas_retry_exhausted",
+        None,
+    ))
 }
 
 pub(crate) fn map_to_flock_rows(rows: &FlockRowMap) -> Vec<FlockRow> {
@@ -1924,11 +1935,11 @@ impl WorkspaceCatalogCoordinator {
             loop {
                 ticker.tick().await;
                 let now_check_ms = sweep_coord.clock.now_epoch_ms().as_u64();
-                let probe_due = sweep_coord.remote_configured.load(Ordering::Acquire) && {
-                    let data = sweep_coord.data.lock();
-                    data.last_presence_activity_ms
-                        .is_none_or(|t| now_check_ms.saturating_sub(t) >= PRESENCE_PROBE_IDLE_MS)
-                };
+                let remote_cfg = sweep_coord.remote_configured.load(Ordering::Acquire);
+                let last_act = sweep_coord.data.lock().last_presence_activity_ms;
+                let probe_due = remote_cfg
+                    && last_act
+                        .is_none_or(|t| now_check_ms.saturating_sub(t) >= PRESENCE_PROBE_IDLE_MS);
                 if probe_due {
                     let ns = sweep_coord.namespace();
                     let probe = tokio::time::timeout(
