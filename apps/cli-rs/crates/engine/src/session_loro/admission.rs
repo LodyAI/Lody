@@ -1,72 +1,52 @@
 use super::{
-    LoroEngineHub, PortResult, RoostRpcTurnLookup, SessionRows, WorkspaceId,
-    read_loro_session_rows, read_session_meta_fields, roost_read_raw_entries,
-    roost_read_rpc_turn_lookup,
+    LoroEngineHub, PortResult, RoostPendingDelta, RoostRpcTurnLookup, SessionRows, WorkspaceId,
+    read_loro_session_rows, read_session_meta_fields, roost_read_pending_delta,
+    roost_read_raw_entries, roost_read_rpc_turn_lookup,
 };
 use lody_ports::{LoroPendingUserTurn, RpcTurnState};
 use loro_repo_engine::EncryptionPolicy;
 use parking_lot::Mutex;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const MAX_ROOST_EMPTY_PENDING_ENTRIES: usize = 512;
+const ROOST_PENDING_DELTA_MAX_EVENTS: usize = 256;
 
+#[derive(Clone)]
 struct RoostEmptyPendingStamp {
     event_cursor: u64,
     meta_snapshot: Value,
     control_vv: Vec<u8>,
+    last_empty: bool,
+    candidate_ids: BTreeSet<String>,
 }
 
-/// Bounded in-memory cache of Roost sessions whose last `filter_pending` scan
-/// returned empty for a specific `(event_cursor, meta_snapshot, control_vv)`.
-/// Any new Roost event (including a user turn written before `:meta`), any
-/// `:meta` update, any control-doc edit, or a process restart misses the cache
-/// and triggers a fresh scan.
+/// Bounded in-memory cache of plaintext Roost sessions' last observed pending
+/// scan state at `(event_cursor, meta_snapshot, control_vv)`.
+/// Unchanged idle polls skip all I/O when `last_empty` is true. When
+/// `event_cursor`, `:meta`, or `control_vv` changes, the cached `candidate_ids`
+/// set is updated incrementally from contiguous Roost event deltas and checked
+/// via indexed point lookups rather than rescanning the full room history.
 #[derive(Default)]
 pub(crate) struct RoostEmptyPendingCache {
     entries: Mutex<BTreeMap<(WorkspaceId, String), RoostEmptyPendingStamp>>,
 }
 
 impl RoostEmptyPendingCache {
-    fn matches(
-        &self,
-        workspace_id: &WorkspaceId,
-        session_id: &str,
-        event_cursor: u64,
-        meta: &Value,
-        control_vv: &[u8],
-    ) -> bool {
-        let guard = self.entries.lock();
-        guard
+    fn get(&self, workspace_id: &WorkspaceId, session_id: &str) -> Option<RoostEmptyPendingStamp> {
+        self.entries
+            .lock()
             .get(&(workspace_id.clone(), session_id.to_owned()))
-            .is_some_and(|stamp| {
-                stamp.event_cursor == event_cursor
-                    && stamp.control_vv == control_vv
-                    && stamp.meta_snapshot == *meta
-            })
+            .cloned()
     }
 
-    fn insert(
-        &self,
-        workspace_id: &WorkspaceId,
-        session_id: &str,
-        event_cursor: u64,
-        meta: Value,
-        control_vv: Vec<u8>,
-    ) {
+    fn insert(&self, workspace_id: &WorkspaceId, session_id: &str, stamp: RoostEmptyPendingStamp) {
         let mut guard = self.entries.lock();
         let key = (workspace_id.clone(), session_id.to_owned());
         if !guard.contains_key(&key) && guard.len() >= MAX_ROOST_EMPTY_PENDING_ENTRIES {
             guard.pop_first();
         }
-        guard.insert(
-            key,
-            RoostEmptyPendingStamp {
-                event_cursor,
-                meta_snapshot: meta,
-                control_vv,
-            },
-        );
+        guard.insert(key, stamp);
     }
 
     fn remove(&self, workspace_id: &WorkspaceId, session_id: &str) {
@@ -79,6 +59,58 @@ impl RoostEmptyPendingCache {
     pub(crate) fn len(&self) -> usize {
         self.entries.lock().len()
     }
+}
+
+fn is_candidate_user_entry(entry: &Value) -> bool {
+    if entry["role"].as_str() != Some("user") {
+        return false;
+    }
+    if entry["queueRevisionId"].is_string() {
+        return matches!(entry["status"].as_str(), Some("prepared" | "pending_apply"));
+    }
+    match entry["status"].as_str() {
+        Some("pending" | "seen" | "prepared" | "pending_apply") => true,
+        None => entry["read"].as_bool() == Some(false),
+        _ => false,
+    }
+}
+
+fn collect_candidates_from_history(history: &[Value]) -> BTreeSet<String> {
+    let completed: HashSet<&str> = completed_input_ids(history).collect();
+    let mut last_entries: HashMap<&str, &Value> = HashMap::new();
+    for entry in history {
+        if let Some(id) = entry["id"].as_str() {
+            last_entries.insert(id, entry);
+        }
+    }
+    last_entries
+        .into_iter()
+        .filter(|(id, entry)| !completed.contains(id) && is_candidate_user_entry(entry))
+        .map(|(id, _)| id.to_owned())
+        .collect()
+}
+
+fn meta_referenced_turn_ids(meta: &Value) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    if let Some(id) = meta["processingUserMsgId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    {
+        ids.insert(id.to_owned());
+    }
+    if let Some(id) = meta["latestUserMsgId"].as_str().filter(|s| !s.is_empty())
+        && meta["lastHandledUserMsgId"].as_str() != Some(id)
+    {
+        ids.insert(id.to_owned());
+    }
+    if let Some(steers) = meta["steerTurnStatuses"].as_object() {
+        for (id, status) in steers {
+            if !id.is_empty() && status.as_str() == Some("pending") {
+                ids.insert(id.clone());
+            }
+        }
+    }
+    ids
 }
 
 pub(super) fn owned_marker(meta: &Value, id: &str) -> bool {
@@ -401,7 +433,7 @@ pub(crate) fn read_pending_loro_session_turns(
         Value::Object(read_session_meta_fields(hub, workspace_id, session_id)?.unwrap_or_default());
     if meta["historyBackend"].as_str() == Some("roost") {
         // An encrypted turn can become verified without a new event, so an
-        // empty result there is never reusable.
+        // incremental or cached result there is never reusable.
         let cacheable = hub.encryption_policy(workspace_id) == EncryptionPolicy::Plaintext;
         let cursor_before = if cacheable {
             super::roost_read_event_cursor(hub, workspace_id, session_id)?
@@ -410,12 +442,108 @@ pub(crate) fn read_pending_loro_session_turns(
         };
         let control = super::load_session_doc(hub, workspace_id, session_id)?.1;
         let control_vv = control.oplog_vv().encode();
-        if let Some(c) = cursor_before
-            && hub
-                .roost_empty_pending
-                .matches(workspace_id, session_id, c, &meta, &control_vv)
-        {
-            return Ok(Vec::new());
+        let prev_stamp = if cacheable {
+            hub.roost_empty_pending.get(workspace_id, session_id)
+        } else {
+            None
+        };
+        if let (Some(c_now), Some(stamp)) = (cursor_before, prev_stamp.as_ref()) {
+            if stamp.last_empty
+                && stamp.event_cursor == c_now
+                && stamp.control_vv == control_vv
+                && stamp.meta_snapshot == meta
+            {
+                return Ok(Vec::new());
+            }
+            if stamp.event_cursor <= c_now
+                && let Some((target_cursor, mut next_candidates, touched_user_biz_ids)) =
+                    (if stamp.event_cursor == c_now {
+                        Some((c_now, stamp.candidate_ids.clone(), Vec::new()))
+                    } else {
+                        match roost_read_pending_delta(
+                            hub,
+                            workspace_id,
+                            session_id,
+                            stamp.event_cursor,
+                            ROOST_PENDING_DELTA_MAX_EVENTS,
+                            &stamp.candidate_ids,
+                        )? {
+                            RoostPendingDelta::Unchanged => {
+                                Some((stamp.event_cursor, stamp.candidate_ids.clone(), Vec::new()))
+                            }
+                            RoostPendingDelta::Applied {
+                                next_cursor,
+                                touched_user_biz_ids,
+                            } => Some((
+                                next_cursor,
+                                stamp.candidate_ids.clone(),
+                                touched_user_biz_ids,
+                            )),
+                            RoostPendingDelta::NeedFullScan => None,
+                        }
+                    })
+            {
+                let mut eval_ids: BTreeSet<String> = next_candidates.clone();
+                eval_ids.extend(touched_user_biz_ids);
+                eval_ids.extend(meta_referenced_turn_ids(&meta));
+
+                let mut pending = Vec::new();
+                let mut fallback = false;
+                for id in eval_ids {
+                    match roost_read_rpc_turn_lookup(hub, workspace_id, session_id, &id)? {
+                        RoostRpcTurnLookup::Completed | RoostRpcTurnLookup::Missing => {
+                            next_candidates.remove(&id);
+                        }
+                        RoostRpcTurnLookup::Found(entry) => {
+                            if is_candidate_user_entry(&entry) {
+                                next_candidates.insert(id.clone());
+                            } else {
+                                next_candidates.remove(&id);
+                            }
+                            if let Some(turn) = super::input_queue::filter_pending_entry(
+                                hub,
+                                workspace_id,
+                                session_id,
+                                &control,
+                                &meta,
+                                &entry,
+                                &id,
+                            ) {
+                                pending.push(turn);
+                                if pending.len() > 1 {
+                                    // Preserve exact room order from `matching_inputs`.
+                                    fallback = true;
+                                    break;
+                                }
+                            }
+                        }
+                        RoostRpcTurnLookup::Fallback => {
+                            fallback = true;
+                            break;
+                        }
+                    }
+                }
+                if !fallback {
+                    if super::roost_read_event_cursor(hub, workspace_id, session_id)?
+                        == Some(target_cursor)
+                    {
+                        hub.roost_empty_pending.insert(
+                            workspace_id,
+                            session_id,
+                            RoostEmptyPendingStamp {
+                                event_cursor: target_cursor,
+                                meta_snapshot: meta,
+                                control_vv,
+                                last_empty: pending.is_empty(),
+                                candidate_ids: next_candidates,
+                            },
+                        );
+                    } else {
+                        hub.roost_empty_pending.remove(workspace_id, session_id);
+                    }
+                    return Ok(pending);
+                }
+            }
         }
         let rows = SessionRows {
             history: roost_read_raw_entries(hub, workspace_id, session_id)?,
@@ -424,12 +552,21 @@ pub(crate) fn read_pending_loro_session_turns(
         };
         let pending =
             super::input_queue::filter_pending(hub, workspace_id, session_id, &rows, &meta);
-        if pending.is_empty()
-            && let Some(c) = cursor_before
+        if let Some(c) = cursor_before
             && super::roost_read_event_cursor(hub, workspace_id, session_id)? == Some(c)
         {
-            hub.roost_empty_pending
-                .insert(workspace_id, session_id, c, meta, control_vv);
+            let candidate_ids = collect_candidates_from_history(&rows.history);
+            hub.roost_empty_pending.insert(
+                workspace_id,
+                session_id,
+                RoostEmptyPendingStamp {
+                    event_cursor: c,
+                    meta_snapshot: meta,
+                    control_vv,
+                    last_empty: pending.is_empty(),
+                    candidate_ids,
+                },
+            );
         } else {
             hub.roost_empty_pending.remove(workspace_id, session_id);
         }

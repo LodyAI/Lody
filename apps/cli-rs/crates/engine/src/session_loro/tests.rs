@@ -2263,8 +2263,8 @@ mod cases {
                 .collect::<Vec<_>>(),
             vec!["u-before-meta"]
         );
-        assert_eq!(roost_test_take_projection_count(), 1);
-        assert_eq!(hub.roost_empty_pending.len(), 0);
+        assert_eq!(roost_test_take_projection_count(), 0);
+        assert_eq!(hub.roost_empty_pending.len(), 1);
 
         // 4. Completing that turn re-caches empty; repeating stays empty and never duplicates.
         roost_upsert_raw_entry(
@@ -2285,7 +2285,7 @@ mod cases {
                 .expect("re-scan after completion")
                 .is_empty()
         );
-        assert_eq!(roost_test_take_projection_count(), 1);
+        assert_eq!(roost_test_take_projection_count(), 0);
         assert!(
             read_pending_loro_session_turns(&hub, &ws, sid)
                 .expect("idle after completion")
@@ -2311,7 +2311,7 @@ mod cases {
                 .expect("rescan after meta update")
                 .is_empty()
         );
-        assert_eq!(roost_test_take_projection_count(), 1);
+        assert_eq!(roost_test_take_projection_count(), 0);
 
         // 6. Updating control doc invalidates the cached stamp even with unchanged Roost cursor and meta.
         let (room, control) = load_session_doc(&hub, &ws, sid).expect("load control");
@@ -2326,7 +2326,7 @@ mod cases {
                 .expect("rescan after control edit")
                 .is_empty()
         );
-        assert_eq!(roost_test_take_projection_count(), 1);
+        assert_eq!(roost_test_take_projection_count(), 0);
 
         // 7. Reopening the hub (process restart) starts with an empty cache and scans on first call.
         drop(hub);
@@ -2371,6 +2371,179 @@ mod cases {
             );
         }
         assert_eq!(reopened.roost_empty_pending.len(), 512);
+    }
+
+    #[test]
+    fn roost_pending_scan_uses_incremental_delta_across_cursor_advances() {
+        let hub = LoroEngineHub::in_memory(MachineId("m-roost-inc".to_string()));
+        let ws = WorkspaceId("ws-roost-inc".to_string());
+        let sid = "s-roost-inc";
+        let set_meta = |latest: &str, handled: &str| {
+            write_session_meta_entry(
+                &hub,
+                &ws,
+                sid,
+                true,
+                &BTreeMap::from([
+                    ("historyBackend".to_string(), json!("roost")),
+                    ("latestUserMsgId".to_string(), json!(latest)),
+                    ("lastHandledUserMsgId".to_string(), json!(handled)),
+                ]),
+            )
+            .expect("write meta");
+        };
+        set_meta("u-seed-19", "u-seed-19");
+        for i in 0..20 {
+            roost_append_raw_entry_with_seal(
+                &hub,
+                &ws,
+                sid,
+                &json!({
+                    "id": format!("u-seed-{i}"),
+                    "role": "user",
+                    "status": "handled",
+                    "read": true,
+                    "inputConfig": {"prompt": format!("seed {i}")}
+                }),
+                true,
+            )
+            .expect("seed user");
+        }
+        // Seed one read=true, status=None user turn to verify meta-only wake.
+        roost_append_raw_entry_with_seal(
+            &hub,
+            &ws,
+            sid,
+            &json!({
+                "id": "u-read-no-status",
+                "role": "user",
+                "read": true,
+                "inputConfig": {"prompt": "read no status"}
+            }),
+            true,
+        )
+        .expect("seed u-read-no-status");
+        // Seed an assistant turn that already completed a late-arriving user turn.
+        roost_append_raw_entry_with_seal(
+            &hub,
+            &ws,
+            sid,
+            &json!({
+                "id": "a-early",
+                "role": "assistant",
+                "userTurnId": "u-late-after-reply",
+                "finished": true
+            }),
+            true,
+        )
+        .expect("seed early assistant");
+
+        let pending_ids = || {
+            read_pending_loro_session_turns(&hub, &ws, sid)
+                .expect("read pending")
+                .into_iter()
+                .map(|t| t.turn_id)
+                .collect::<Vec<_>>()
+        };
+
+        // Cold scan performs exactly 1 full projection and seeds incremental state.
+        roost_test_take_projection_count();
+        assert!(pending_ids().is_empty());
+        assert_eq!(roost_test_take_projection_count(), 1);
+
+        // 1. New pending user turn arrives before :meta -> returned with 0 full projections.
+        roost_append_raw_entry_with_seal(
+            &hub,
+            &ws,
+            sid,
+            &json!({
+                "id": "u-new",
+                "role": "user",
+                "status": "pending",
+                "inputConfig": {"prompt": "hello"}
+            }),
+            true,
+        )
+        .expect("append u-new");
+        assert_eq!(pending_ids(), vec!["u-new"]);
+        assert_eq!(
+            roost_test_take_projection_count(),
+            0,
+            "new user turn must use incremental delta instead of full projection"
+        );
+
+        // 2. Streaming assistant reply (unfinished) keeps u-new pending with 0 full projections.
+        roost_append_raw_entry_with_seal(
+            &hub,
+            &ws,
+            sid,
+            &json!({
+                "id": "a-new",
+                "role": "assistant",
+                "userTurnId": "u-new",
+                "finished": false,
+                "items": [{"type": "text", "text": "partial"}]
+            }),
+            true,
+        )
+        .expect("append streaming assistant");
+        assert_eq!(pending_ids(), vec!["u-new"]);
+        assert_eq!(
+            roost_test_take_projection_count(),
+            0,
+            "streaming assistant append must not trigger full projection"
+        );
+
+        // 3. State segment marks assistant finished -> u-new retired with 0 full projections.
+        roost_upsert_raw_entry(
+            &hub,
+            &ws,
+            sid,
+            &json!({
+                "id": "a-new",
+                "role": "assistant",
+                "userTurnId": "u-new",
+                "finished": true,
+                "items": [{"type": "text", "text": "done"}]
+            }),
+        )
+        .expect("finish assistant via upsert");
+        assert!(pending_ids().is_empty());
+        assert_eq!(
+            roost_test_take_projection_count(),
+            0,
+            "assistant finish state segment must not trigger full projection"
+        );
+
+        // 4. Late-arriving user turn already completed by a-early -> empty, 0 full projections.
+        roost_append_raw_entry_with_seal(
+            &hub,
+            &ws,
+            sid,
+            &json!({
+                "id": "u-late-after-reply",
+                "role": "user",
+                "status": "pending",
+                "inputConfig": {"prompt": "late"}
+            }),
+            true,
+        )
+        .expect("append late user turn");
+        assert!(pending_ids().is_empty());
+        assert_eq!(
+            roost_test_take_projection_count(),
+            0,
+            "late user turn already completed must not trigger full projection"
+        );
+
+        // 5. :meta-only wake referencing an existing status=None, read=true user turn.
+        set_meta("u-read-no-status", "u-seed-19");
+        assert_eq!(pending_ids(), vec!["u-read-no-status"]);
+        assert_eq!(
+            roost_test_take_projection_count(),
+            0,
+            "meta-only wake must point-read target turn instead of full projection"
+        );
     }
 }
 

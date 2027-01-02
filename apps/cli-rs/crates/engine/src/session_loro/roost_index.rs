@@ -1362,6 +1362,166 @@ pub(super) enum IndexedRpcTurnLookup {
 /// `entry_id` has `finished == true` or numeric `endedAt`, else `Found`/`Missing`
 /// for `entry_id`, falling back to full scan when `lody_rs_reply_v1` is absent or
 /// behind `meta.event_cursor` or any edge case leaves exactness uncertain.
+pub(in crate::session_loro) enum RoostPendingDelta {
+    Unchanged,
+    Applied {
+        next_cursor: u64,
+        touched_user_biz_ids: Vec<String>,
+    },
+    NeedFullScan,
+}
+
+/// Reads contiguous Roost events after `after_cursor` (up to `max_events`) and
+/// collects every business ID whose user-turn candidacy may have changed.
+/// Falls back to `NeedFullScan` on gaps, supersessions, parse errors, or
+/// out-of-order `state:*` segments whose primary has not arrived yet.
+pub(super) fn read_pending_delta(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    after_cursor: u64,
+    max_events: usize,
+    existing_candidates: &std::collections::BTreeSet<String>,
+) -> PortResult<RoostPendingDelta> {
+    let page_limit = max_events.max(1);
+    let Some(ev_val) = roost_read_query(
+        hub,
+        workspace_id,
+        room,
+        RoostQuery::Events {
+            after: after_cursor.to_string(),
+            limit: page_limit,
+        },
+    )?
+    else {
+        return Ok(RoostPendingDelta::Unchanged);
+    };
+    let Some(events) = ev_val.get("events").and_then(Value::as_array) else {
+        return Ok(RoostPendingDelta::NeedFullScan);
+    };
+    let Some(next_cursor) = ev_val
+        .get("next_cursor")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<u64>().ok())
+    else {
+        return Ok(RoostPendingDelta::NeedFullScan);
+    };
+    let has_more = ev_val
+        .get("has_more")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if has_more || !events_page_contiguous(events, after_cursor, next_cursor, has_more, page_limit)
+    {
+        return Ok(RoostPendingDelta::NeedFullScan);
+    }
+    if events.is_empty() {
+        return Ok(RoostPendingDelta::Unchanged);
+    }
+
+    let mut unique_turn_ids = Vec::new();
+    let mut seen_turn_ids = HashSet::new();
+    for item in events {
+        if let Some(change) = item.get("change")
+            && change.get("kind").and_then(Value::as_str) == Some("changed")
+            && let Some(tid) = change.get("turn_id").and_then(Value::as_str)
+            && seen_turn_ids.insert(tid.to_string())
+        {
+            unique_turn_ids.push(tid.to_string());
+        }
+    }
+    if unique_turn_ids.is_empty() {
+        return Ok(RoostPendingDelta::Applied {
+            next_cursor,
+            touched_user_biz_ids: Vec::new(),
+        });
+    }
+
+    let mut raw_turns = Vec::with_capacity(unique_turn_ids.len());
+    read_raw_turn_batch(hub, workspace_id, room, &unique_turn_ids, &mut raw_turns)?;
+    if raw_turns.len() != unique_turn_ids.len() {
+        return Ok(RoostPendingDelta::NeedFullScan);
+    }
+
+    let mut touched_user_biz_ids: Vec<String> = Vec::new();
+    let mut seen_biz: HashSet<String> = HashSet::new();
+    let mut record_biz = |biz_id: &str, role: Option<&str>| {
+        if (role != Some("assistant") || existing_candidates.contains(biz_id))
+            && seen_biz.insert(biz_id.to_string())
+        {
+            touched_user_biz_ids.push(biz_id.to_string());
+        }
+    };
+    let mut state_primary_ids: HashSet<String> = HashSet::new();
+
+    for turn in raw_turns {
+        match parse_lody_envelope(&turn) {
+            Ok(Some(ParsedEnvelope::Supersession { .. })) | Err(_) => {
+                return Ok(RoostPendingDelta::NeedFullScan);
+            }
+            Ok(Some(ParsedEnvelope::PermissionResponse { .. })) => {}
+            Ok(Some(ParsedEnvelope::Message {
+                business_id,
+                segment_id,
+                content,
+            })) => {
+                if is_primary_segment_id(&segment_id) && content.is_object() {
+                    record_biz(&business_id, content.get("role").and_then(Value::as_str));
+                } else if let Some((primary_hex, _, _)) = parse_state_segment_id(&segment_id) {
+                    state_primary_ids.insert(primary_hex.to_string());
+                }
+            }
+            Ok(None) => match classify_non_envelope_primary(turn, false) {
+                Ok(Some(cand)) => {
+                    if let Some(biz_id) = cand.business_id.as_deref() {
+                        record_biz(
+                            biz_id,
+                            cand.primary_entry.get("role").and_then(Value::as_str),
+                        );
+                    }
+                }
+                Ok(None) | Err(_) => return Ok(RoostPendingDelta::NeedFullScan),
+            },
+        }
+    }
+
+    if !state_primary_ids.is_empty() {
+        let primary_list: Vec<String> = state_primary_ids.into_iter().collect();
+        let mut primaries = Vec::with_capacity(primary_list.len());
+        read_raw_turn_batch(hub, workspace_id, room, &primary_list, &mut primaries)?;
+        if primaries.len() != primary_list.len() {
+            return Ok(RoostPendingDelta::NeedFullScan);
+        }
+        for primary in primaries {
+            match parse_lody_envelope(&primary) {
+                Ok(Some(ParsedEnvelope::Message {
+                    business_id,
+                    segment_id,
+                    content,
+                })) if is_primary_segment_id(&segment_id) && content.is_object() => {
+                    record_biz(&business_id, content.get("role").and_then(Value::as_str));
+                }
+                Ok(None) => match classify_non_envelope_primary(primary, false) {
+                    Ok(Some(cand)) => {
+                        if let Some(biz_id) = cand.business_id.as_deref() {
+                            record_biz(
+                                biz_id,
+                                cand.primary_entry.get("role").and_then(Value::as_str),
+                            );
+                        }
+                    }
+                    Ok(None) | Err(_) => return Ok(RoostPendingDelta::NeedFullScan),
+                },
+                _ => return Ok(RoostPendingDelta::NeedFullScan),
+            }
+        }
+    }
+
+    Ok(RoostPendingDelta::Applied {
+        next_cursor,
+        touched_user_biz_ids,
+    })
+}
+
 pub(super) fn read_rpc_turn_lookup_indexed(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
@@ -1369,7 +1529,9 @@ pub(super) fn read_rpc_turn_lookup_indexed(
     entry_id: &str,
 ) -> PortResult<IndexedRpcTurnLookup> {
     let uid_key = sha256_bytes(entry_id.as_bytes());
-    for _attempt in 0..MAX_POINT_READ_RETRIES {
+    let mut inline_backfill_attempted = false;
+    let mut attempts = 0usize;
+    while attempts < MAX_POINT_READ_RETRIES {
         let IndexCatchupOutcome::Ready {
             meta,
             expected_meta_bytes,
@@ -1383,11 +1545,30 @@ pub(super) fn read_rpc_turn_lookup_indexed(
             None => meta.event_cursor == 0,
         };
         if !reply_in_sync {
+            let reply_cursor = reply_meta.as_ref().map_or(0, |rm| rm.event_cursor);
+            if !inline_backfill_attempted
+                && reply_cursor < meta.event_cursor
+                && meta.event_cursor - reply_cursor <= EVENTS_PAGE_LIMIT as u64
+            {
+                inline_backfill_attempted = true;
+                match backfill_reply_index_step_with_engine(
+                    hub.engine(),
+                    workspace_id,
+                    room,
+                    EVENTS_PAGE_LIMIT,
+                )? {
+                    BackfillStepOutcome::Progressed
+                    | BackfillStepOutcome::Complete
+                    | BackfillStepOutcome::Retry => continue,
+                    BackfillStepOutcome::Stopped => {}
+                }
+            }
             if meta.event_cursor > 0 {
                 spawn_reply_index_backfill(hub, workspace_id, room);
             }
             return Ok(IndexedRpcTurnLookup::Fallback);
         }
+        attempts += 1;
         let reply_bytes = index_read_batch(
             hub,
             workspace_id,

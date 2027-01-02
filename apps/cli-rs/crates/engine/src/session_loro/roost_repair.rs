@@ -37,6 +37,27 @@ pub(in crate::session_loro) fn roost_test_take_projection_count() -> usize {
     ROOST_PROJECTION_CALLS.with(|c| c.replace(0))
 }
 
+pub(in crate::session_loro) use roost_index::RoostPendingDelta;
+
+pub(in crate::session_loro) fn roost_read_pending_delta(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    after_cursor: u64,
+    max_events: usize,
+    existing_candidates: &std::collections::BTreeSet<String>,
+) -> PortResult<RoostPendingDelta> {
+    let room = canonical_roost_room(workspace_id, session_id)?;
+    roost_index::read_pending_delta(
+        hub,
+        workspace_id,
+        &room,
+        after_cursor,
+        max_events,
+        existing_candidates,
+    )
+}
+
 pub(in crate::session_loro) fn roost_read_event_cursor(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
