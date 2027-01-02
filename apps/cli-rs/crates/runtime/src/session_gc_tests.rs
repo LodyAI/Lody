@@ -134,12 +134,12 @@ impl MemoryPressureProbe for SequenceProbe {
     }
 }
 
-fn build_runner(clock: Arc<ManualClock>) -> LoroSessionRunner {
+fn build_runner_with_clock(clock: Arc<dyn ClockPort>) -> LoroSessionRunner {
     let mid = MachineId("m1".to_string());
     let attachments = Arc::new(crate::attachments::LocalSessionAttachmentStore::new(
         mid.0.clone(),
         std::env::temp_dir().join("lody-test-gc-attachments"),
-        Arc::clone(&clock) as Arc<dyn ClockPort>,
+        Arc::clone(&clock),
         Arc::new(SystemIdGenerator::new()),
     ));
     let deps = Arc::new(DaemonDependencies {
@@ -234,7 +234,7 @@ async fn make_running_turn(runner: &LoroSessionRunner, ws: &WorkspaceId, sid: &s
 async fn idle_sweep_closes_only_eligible_idle_sessions_and_allows_clean_resume() {
     let start_ms = 100_000_000u64;
     let clock = ManualClock::new(start_ms);
-    let runner = build_runner(Arc::clone(&clock));
+    let runner = build_runner_with_clock(Arc::clone(&clock) as Arc<dyn ClockPort>);
     runner.set_gc_config_for_test(SessionGcConfig {
         enabled: true,
         idle_timeout_ms: 20 * 60 * 1_000,
@@ -491,7 +491,7 @@ fn evaluate_memory_pressure_matches_platform_rules() {
 async fn memory_pressure_evicts_purely_idle_before_background_respects_cap_and_exclude() {
     let now = 50_000_000u64;
     let clock = ManualClock::new(now);
-    let runner = build_runner(Arc::clone(&clock));
+    let runner = build_runner_with_clock(Arc::clone(&clock) as Arc<dyn ClockPort>);
     let gib = 1024 * 1024 * 1024u64;
     runner.set_gc_config_for_test(SessionGcConfig {
         enabled: true,
@@ -653,7 +653,7 @@ async fn idle_eviction_keeps_slot_in_map_when_turn_arms_drain_active_during_term
 
     let now = 100_000_000u64;
     let clock = ManualClock::new(now);
-    let runner = build_runner(Arc::clone(&clock));
+    let runner = build_runner_with_clock(Arc::clone(&clock) as Arc<dyn ClockPort>);
     runner.set_gc_config_for_test(SessionGcConfig {
         enabled: true,
         idle_timeout_ms: 20 * 60 * 1_000,
@@ -856,7 +856,7 @@ async fn idle_sweep_spares_busy_child_processes_up_to_two_hour_cap_and_batches_p
 
     let start_ms = 200_000_000u64;
     let clock = ManualClock::new(start_ms);
-    let runner = build_runner(Arc::clone(&clock));
+    let runner = build_runner_with_clock(Arc::clone(&clock) as Arc<dyn ClockPort>);
     runner.set_gc_config_for_test(SessionGcConfig {
         enabled: true,
         idle_timeout_ms: 20 * 60 * 1_000,
@@ -990,4 +990,67 @@ async fn idle_sweep_spares_busy_child_processes_up_to_two_hour_cap_and_batches_p
         scans_before_cap,
         "sessions past the 2-hour cap must not trigger a ps scan"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn item56_idle_gc_loop_restarts_after_panic_and_stops_on_shutdown() {
+    struct PanicOnceGcClock {
+        calls: AtomicUsize,
+        now_ms: AtomicU64,
+    }
+    impl ClockPort for PanicOnceGcClock {
+        fn now_epoch_ms(&self) -> EpochMs {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                panic!("synthetic idle gc panic");
+            }
+            EpochMs(self.now_ms.load(Ordering::SeqCst))
+        }
+        fn now_monotonic_ms(&self) -> MonotonicMs {
+            MonotonicMs(self.now_ms.load(Ordering::SeqCst))
+        }
+        fn now_iso_utc(&self) -> String {
+            "2027-01-02T00:00:00.000Z".to_string()
+        }
+    }
+
+    let clock = Arc::new(PanicOnceGcClock {
+        calls: AtomicUsize::new(0),
+        now_ms: AtomicU64::new(200_000_000),
+    });
+    let runner = build_runner_with_clock(Arc::clone(&clock) as Arc<dyn ClockPort>);
+    runner.set_gc_config_for_test(SessionGcConfig {
+        enabled: true,
+        idle_timeout_ms: 1_000,
+        sweep_interval_ms: 1_000,
+        native_background_max_idle_ms: 24 * 60 * 60 * 1_000,
+        active_child_process_max_idle_ms: 2 * 60 * 60 * 1_000,
+        memory_threshold_bytes: 1024 * 1024 * 1024,
+        max_evictions_per_call: 3,
+        pressure_recheck_attempts: 0,
+        pressure_recheck_delay_ms: 0,
+        platform: MemoryPressurePlatform::Linux,
+    });
+
+    runner.start_idle_gc_loop(&tokio::runtime::Handle::current());
+    for _ in 0..20 {
+        tokio::time::advance(Duration::from_millis(500)).await;
+        tokio::task::yield_now().await;
+        if clock.calls.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+    }
+    assert!(
+        clock.calls.load(Ordering::SeqCst) >= 2,
+        "idle GC loop must restart after panic and keep sweeping, got {} calls",
+        clock.calls.load(Ordering::SeqCst)
+    );
+
+    runner.shutdown().await;
+    let calls_after_shutdown = clock.calls.load(Ordering::SeqCst);
+    for _ in 0..5 {
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(clock.calls.load(Ordering::SeqCst), calls_after_shutdown);
 }

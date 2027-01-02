@@ -879,3 +879,69 @@ async fn sweep_removes_offline_archived_and_deleted_with_backup_and_retains_deta
     assert!(show_del.status.success());
     assert_eq!(String::from_utf8_lossy(&show_del.stdout), "saved-del\n");
 }
+
+#[tokio::test(start_paused = true)]
+async fn item56_worktree_archive_sweep_loop_and_tracked_service_restart_and_stop_on_shutdown() {
+    let h = Harness::new();
+    let handle = tokio::runtime::Handle::current();
+
+    let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let runs_task = Arc::clone(&runs);
+    h.runner
+        .spawn_tracked_service(&handle, "test.worktree_service", move |cancel| {
+            let runs = Arc::clone(&runs_task);
+            async move {
+                let n = runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if n == 1 {
+                    panic!("simulated worktree sweep panic");
+                }
+                if n == 2 {
+                    return;
+                }
+                cancel.cancelled().await;
+            }
+        });
+
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // First restart after initial 100ms backoff.
+    tokio::time::advance(Duration::from_millis(120)).await;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    // Second restart after doubled 200ms backoff.
+    tokio::time::advance(Duration::from_millis(220)).await;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+    // Starting the actual periodic worktree archive sweep loop registers inside background_tasks
+    // and exits cleanly when the runner shuts down.
+    h.runner.start_worktree_archive_sweep_loop(&handle);
+    assert!(
+        h.runner.background_task_count() >= 2,
+        "supervised sweep loop must be tracked"
+    );
+
+    h.runner.shutdown().await;
+    assert_eq!(
+        h.runner.background_task_count(),
+        0,
+        "shutdown must stop and drain supervised worktree services"
+    );
+    tokio::time::advance(Duration::from_secs(60)).await;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        runs.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "shutdown must not restart supervised services"
+    );
+}

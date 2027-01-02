@@ -120,34 +120,56 @@ impl DaemonRuntime {
         let cancel = self.root_cancel.clone();
         let clock: Arc<dyn ClockPort> = Arc::clone(&self.deps.clock);
         let watch_tonbo = cfg!(target_os = "linux") && lody_env::is_managed_cloud_host();
+        let spawner = self
+            .root_scope
+            .lock()
+            .as_ref()
+            .map(lody_task_scope::TaskScope::spawner);
 
-        handle.spawn(async move {
-            let mut sleep_detector = SleepWakeDetector::new(DEFAULT_SLEEP_JUMP_THRESHOLD_MS);
-            let _init = sleep_detector.observe(clock.now_epoch_ms().as_u64());
-            let mut tonbo_tracker =
-                watch_tonbo.then(|| TonboResumeTracker::new(PathBuf::from(TONBO_RESUME_MARKER)));
+        let make_loop = move |cancel: tokio_util::sync::CancellationToken| {
+            let workspaces = Arc::clone(&workspaces);
+            let tonbo_hold = Arc::clone(&tonbo_hold);
+            let clock = Arc::clone(&clock);
+            async move {
+                let mut sleep_detector = SleepWakeDetector::new(DEFAULT_SLEEP_JUMP_THRESHOLD_MS);
+                let _init = sleep_detector.observe(clock.now_epoch_ms().as_u64());
+                let mut tonbo_tracker = watch_tonbo
+                    .then(|| TonboResumeTracker::new(PathBuf::from(TONBO_RESUME_MARKER)));
 
-            let mut interval =
-                tokio::time::interval(Duration::from_millis(DEFAULT_WAKE_POLL_INTERVAL_MS));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            interval.tick().await;
+                let mut interval =
+                    tokio::time::interval(Duration::from_millis(DEFAULT_WAKE_POLL_INTERVAL_MS));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                interval.tick().await;
 
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    _ = interval.tick() => {
-                        let mut woke = sleep_detector.observe(clock.now_epoch_ms().as_u64());
-                        if let Some(tracker) = tonbo_tracker.as_mut()
-                            && tracker.poll()
-                        {
-                            woke = true;
-                        }
-                        if woke {
-                            trigger_wake_reconnect(&workspaces, &tonbo_hold);
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = interval.tick() => {
+                            let mut woke = sleep_detector.observe(clock.now_epoch_ms().as_u64());
+                            if let Some(tracker) = tonbo_tracker.as_mut()
+                                && tracker.poll()
+                            {
+                                woke = true;
+                            }
+                            if woke {
+                                trigger_wake_reconnect(&workspaces, &tonbo_hold);
+                            }
                         }
                     }
                 }
             }
-        });
+        };
+
+        if let Some(spawner) = spawner {
+            let _enter = handle.enter();
+            drop(spawner.spawn_service("runtime.wake_resume_monitor", make_loop));
+        } else {
+            drop(lody_task_scope::spawn_service_on(
+                handle,
+                "runtime.wake_resume_monitor",
+                cancel,
+                make_loop,
+            ));
+        }
     }
 }

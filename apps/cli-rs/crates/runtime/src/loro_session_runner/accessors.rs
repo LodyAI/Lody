@@ -1707,6 +1707,50 @@ impl LoroSessionRunner {
         map.insert(task_id, join);
     }
 
+    pub(crate) fn spawn_tracked_service<F, Fut>(
+        &self,
+        handle: &tokio::runtime::Handle,
+        name: &'static str,
+        make_future: F,
+    ) where
+        F: FnMut(tokio_util::sync::CancellationToken) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let task_id = self.next_background_task_id.fetch_add(1, Ordering::Relaxed);
+        let tasks = Arc::clone(&self.background_tasks);
+        let mut map = self.background_tasks.lock();
+        if self.shutdown_token.is_cancelled() {
+            return;
+        }
+        let cancel = self.shutdown_token.clone();
+        let _enter = handle.enter();
+        let join = lody_task_scope::spawn_tracked_named(name, async move {
+            struct TaskCleanup {
+                tasks: Arc<Mutex<BTreeMap<u64, tokio::task::JoinHandle<()>>>>,
+                task_id: u64,
+            }
+            impl Drop for TaskCleanup {
+                fn drop(&mut self) {
+                    self.tasks.lock().remove(&self.task_id);
+                }
+            }
+            let _cleanup = TaskCleanup { tasks, task_id };
+            lody_task_scope::run_service_loop(
+                name,
+                cancel,
+                lody_task_scope::ServiceBackoff::default(),
+                make_future,
+            )
+            .await;
+        });
+        map.insert(task_id, join);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn background_task_count(&self) -> usize {
+        self.background_tasks.lock().len()
+    }
+
     pub(crate) async fn shutdown(&self) {
         self.shutdown_token.cancel();
         self.diff_stats.cancel_all();

@@ -107,6 +107,196 @@ where
     })
 }
 
+/// Default initial backoff before restarting a supervised service that exited unexpectedly.
+pub const SERVICE_BACKOFF_INITIAL: Duration = Duration::from_millis(100);
+/// Default maximum backoff between unexpected service restarts.
+pub const SERVICE_BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// Minimum healthy runtime before resetting a service's restart backoff back to `initial`.
+pub const SERVICE_HEALTHY_RESET: Duration = Duration::from_secs(30);
+
+/// Backoff policy for [`spawn_service`] and [`TaskSpawner::spawn_service`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServiceBackoff {
+    pub initial: Duration,
+    pub max: Duration,
+    pub healthy_reset: Duration,
+}
+
+impl Default for ServiceBackoff {
+    fn default() -> Self {
+        Self {
+            initial: SERVICE_BACKOFF_INITIAL,
+            max: SERVICE_BACKOFF_MAX,
+            healthy_reset: SERVICE_HEALTHY_RESET,
+        }
+    }
+}
+
+struct CatchPanic<F> {
+    inner: Pin<Box<F>>,
+}
+
+impl<F> Future for CatchPanic<F>
+where
+    F: Future,
+{
+    type Output = Result<F::Output, String>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match catch_unwind(AssertUnwindSafe(|| self.inner.as_mut().poll(cx))) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(val)) => Poll::Ready(Ok(val)),
+            Err(payload) => Poll::Ready(Err(panic_payload_summary(payload.as_ref()).to_owned())),
+        }
+    }
+}
+
+/// Runs a long-lived cooperative service loop until `cancel` is triggered.
+///
+/// If an iteration exits normally or panics without `cancel` being cancelled, it is logged and
+/// rebuilt with capped exponential backoff. Backoff resets after an iteration runs for at least
+/// `backoff.healthy_reset`.
+pub async fn run_service_loop<F, Fut>(
+    name: &'static str,
+    cancel: CancellationToken,
+    backoff: ServiceBackoff,
+    mut make_future: F,
+) where
+    F: FnMut(CancellationToken) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let initial = backoff.initial.max(Duration::from_millis(1));
+    let max = backoff.max.max(initial);
+    let mut next_delay = initial;
+    let mut restarts = 0u64;
+
+    loop {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let mut healthy = backoff.healthy_reset.is_zero();
+        let outcome = match catch_unwind(AssertUnwindSafe(|| make_future(cancel.clone()))) {
+            Ok(fut) => {
+                let mut caught = Box::pin(CatchPanic {
+                    inner: Box::pin(fut),
+                });
+                if healthy {
+                    caught.await
+                } else {
+                    let healthy_sleep = tokio::time::sleep(backoff.healthy_reset);
+                    tokio::pin!(healthy_sleep);
+                    tokio::select! {
+                        res = &mut caught => res,
+                        () = &mut healthy_sleep => {
+                            healthy = true;
+                            caught.await
+                        }
+                    }
+                }
+            }
+            Err(payload) => Err(panic_payload_summary(payload.as_ref()).to_owned()),
+        };
+
+        if cancel.is_cancelled() {
+            if let Err(reason) = outcome {
+                lody_telemetry::tracing::error!(
+                    task = name,
+                    panic = %reason,
+                    "service panicked during cancellation"
+                );
+            }
+            return;
+        }
+
+        if healthy {
+            next_delay = initial;
+        }
+        restarts = restarts.saturating_add(1);
+        let delay = next_delay;
+        next_delay = next_delay.saturating_mul(2).min(max);
+
+        match outcome {
+            Ok(()) => {
+                lody_telemetry::tracing::warn!(
+                    task = name,
+                    restarts,
+                    delay_ms = delay.as_millis() as u64,
+                    "long-running service exited without cancellation; restarting with backoff"
+                );
+            }
+            Err(reason) => {
+                lody_telemetry::tracing::error!(
+                    task = name,
+                    restarts,
+                    panic = %reason,
+                    delay_ms = delay.as_millis() as u64,
+                    "long-running service panicked; restarting with backoff"
+                );
+            }
+        }
+
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return,
+            () = tokio::time::sleep(delay) => {}
+        }
+    }
+}
+
+/// Spawns a supervised long-running service on the current Tokio runtime that restarts with
+/// capped exponential backoff unless `cancel` is triggered.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unified supervised service spawn entry that catches panics and restarts"
+)]
+pub fn spawn_service<F, Fut>(
+    name: &'static str,
+    cancel: CancellationToken,
+    make_future: F,
+) -> JoinHandle<()>
+where
+    F: FnMut(CancellationToken) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(run_service_loop(
+        name,
+        cancel,
+        ServiceBackoff::default(),
+        make_future,
+    ))
+}
+
+/// Spawns a supervised long-running service on an explicit Tokio runtime handle with default
+/// capped backoff.
+pub fn spawn_service_on<F, Fut>(
+    handle: &tokio::runtime::Handle,
+    name: &'static str,
+    cancel: CancellationToken,
+    make_future: F,
+) -> JoinHandle<()>
+where
+    F: FnMut(CancellationToken) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    spawn_service_with_backoff(handle, name, cancel, ServiceBackoff::default(), make_future)
+}
+
+/// Spawns a supervised long-running service on an explicit Tokio runtime handle with custom
+/// capped backoff bounds.
+pub fn spawn_service_with_backoff<F, Fut>(
+    handle: &tokio::runtime::Handle,
+    name: &'static str,
+    cancel: CancellationToken,
+    backoff: ServiceBackoff,
+    make_future: F,
+) -> JoinHandle<()>
+where
+    F: FnMut(CancellationToken) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    handle.spawn(run_service_loop(name, cancel, backoff, make_future))
+}
+
 /// Outcome returned by [`TaskScope::shutdown`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShutdownReport {
@@ -197,6 +387,32 @@ impl TaskSpawner {
             name,
             inner: Box::pin(fut),
         })
+    }
+
+    /// Spawns a supervised long-running service tracked inside this scope that restarts with
+    /// capped exponential backoff if it exits or panics before the scope is cancelled.
+    pub fn spawn_service<F, Fut>(&self, name: &'static str, make_future: F) -> JoinHandle<()>
+    where
+        F: FnMut(CancellationToken) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.spawn_service_with_backoff(name, ServiceBackoff::default(), make_future)
+    }
+
+    /// Spawns a supervised long-running service tracked inside this scope with custom backoff.
+    pub fn spawn_service_with_backoff<F, Fut>(
+        &self,
+        name: &'static str,
+        backoff: ServiceBackoff,
+        make_future: F,
+    ) -> JoinHandle<()>
+    where
+        F: FnMut(CancellationToken) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let token = self.cancel.clone();
+        self.tracker
+            .spawn(run_service_loop(name, token, backoff, make_future))
     }
 
     /// Returns the level-triggered cancellation token for this scope.
@@ -303,6 +519,31 @@ impl TaskScope {
         Fut: Future<Output = ()> + Send + 'static,
     {
         self.spawner().spawn_cooperative_named(name, make_future)
+    }
+
+    /// Spawns a supervised long-running service tracked inside this scope that restarts with
+    /// capped exponential backoff if it exits or panics before cancellation.
+    pub fn spawn_service<F, Fut>(&self, name: &'static str, make_future: F) -> JoinHandle<()>
+    where
+        F: FnMut(CancellationToken) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.spawner().spawn_service(name, make_future)
+    }
+
+    /// Spawns a supervised long-running service tracked inside this scope with custom backoff.
+    pub fn spawn_service_with_backoff<F, Fut>(
+        &self,
+        name: &'static str,
+        backoff: ServiceBackoff,
+        make_future: F,
+    ) -> JoinHandle<()>
+    where
+        F: FnMut(CancellationToken) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        self.spawner()
+            .spawn_service_with_backoff(name, backoff, make_future)
     }
 
     /// Returns the level-triggered cancellation token for this scope.
@@ -429,5 +670,86 @@ mod tests {
 
     fn unreachable_panic(msg: &'static str) -> &'static str {
         std::panic::panic_any(msg);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spawn_service_restarts_on_unexpected_exit_and_panic_with_capped_backoff_and_stops_on_cancel()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let logs = CaptureLogs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = lody_telemetry::tracing::subscriber::set_default(subscriber);
+
+        let scope = TaskScope::root("service_scope");
+        let starts = Arc::new(AtomicUsize::new(0));
+        let starts_task = Arc::clone(&starts);
+        let backoff = ServiceBackoff {
+            initial: Duration::from_millis(50),
+            max: Duration::from_millis(100),
+            healthy_reset: Duration::from_secs(5),
+        };
+        scope.spawn_service_with_backoff("test.service", backoff, move |cancel| {
+            let attempt = starts_task.fetch_add(1, Ordering::SeqCst);
+            async move {
+                match attempt {
+                    0 => {} // Unexpected normal exit without cancellation.
+                    1 => {
+                        let _ = unreachable_panic("service boom");
+                    }
+                    2 => {
+                        // Healthy run >= healthy_reset resets backoff back to initial (50ms).
+                        tokio::time::sleep(Duration::from_secs(6)).await;
+                    }
+                    _ => {
+                        cancel.cancelled().await;
+                    }
+                }
+            }
+        });
+
+        tokio::task::yield_now().await;
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+
+        // First restart after 50ms initial backoff -> panics on attempt 1.
+        tokio::time::advance(Duration::from_millis(49)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        tokio::time::advance(Duration::from_millis(2)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+
+        // Second restart capped at 100ms -> runs attempt 2 for 6s (>= healthy_reset).
+        tokio::time::advance(Duration::from_millis(99)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+        tokio::time::advance(Duration::from_millis(2)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(starts.load(Ordering::SeqCst), 3);
+
+        // Attempt 2 runs 6s then exits; because run >= 5s healthy_reset, backoff resets to 50ms.
+        tokio::time::advance(Duration::from_secs(6)).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(51)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(starts.load(Ordering::SeqCst), 4);
+
+        // Shutting down scope cancels attempt 3 cleanly with no further restarts.
+        let report = scope.shutdown(Duration::from_secs(1)).await;
+        assert!(report.completed);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(starts.load(Ordering::SeqCst), 4);
+
+        let joined = logs.0.lock().map(|g| g.join("")).unwrap_or_default();
+        assert!(
+            joined.contains("test.service") && joined.contains("service boom"),
+            "expected service name and panic detail in logs, got: {joined}"
+        );
     }
 }

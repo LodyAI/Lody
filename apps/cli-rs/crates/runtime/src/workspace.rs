@@ -528,93 +528,101 @@ pub(crate) fn spawn_workspace_supervisor(
     } = res;
     let supervisor_spawner = spawner.clone();
     spawner
-        .spawn_cooperative(move |cancel| async move {
-            let mut startup_reconciled = false;
-            let mut startup_loro_notified = false;
-            let pr_bg = PrPollBgRunner::default();
-            loop {
-                if cancel.is_cancelled() {
-                    break;
-                }
-                if !startup_loro_notified {
-                    startup_loro_notified = true;
-                    rt_clone.notify_data_plane_room_changed(
-                        &ws_clone,
-                        &lody_ports::DataPlaneRoom::Meta,
-                    );
-                }
-                let now_ms = rt_clone.deps.clock.now_epoch_ms().as_i64();
-                if is_cloud_workspace_removed(&rt_clone, &ws_clone) {
-                    spawn_detach_cloud_workspace(&rt_clone, &ws_clone);
-                }
-                let inbox_next = match rt_clone.deliver_operation_receipts(&ws_clone).await {
-                    Ok(next) => next,
-                    Err(err) => {
-                        Err::<(), _>(err).log_warn_if_err("inbox.deliver_operation_receipts");
-                        None
+        .spawn_service("runtime.workspace_supervisor", move |cancel| {
+            let rt_clone = rt_clone.clone();
+            let ws_clone = ws_clone.clone();
+            let supervisor_spawner = supervisor_spawner.clone();
+            let managed_runs = Arc::clone(&managed_runs);
+            let active_checks = Arc::clone(&active_checks);
+            let wake_notify = Arc::clone(&wake_notify);
+            async move {
+                let mut startup_reconciled = false;
+                let mut startup_loro_notified = false;
+                let pr_bg = PrPollBgRunner::default();
+                loop {
+                    if cancel.is_cancelled() {
+                        break;
                     }
-                };
-                let sched_next = tick_workspace_schedules(&rt_clone, &ws_clone, now_ms)
-                    .await
-                    .ok()
-                    .flatten();
-                if cancel.is_cancelled() {
-                    break;
-                }
-                let auto_next = match tick_workspace_automations(
-                    &rt_clone,
-                    &ws_clone,
-                    &supervisor_spawner,
-                    &managed_runs,
-                    &active_checks,
-                    &wake_notify,
-                    &mut startup_reconciled,
-                    now_ms,
-                )
-                .await
-                {
-                    Ok(next) => next,
-                    Err(err) if err.kind == PortErrorKind::Unavailable => None,
-                    Err(err) => {
-                        Err::<(), _>(err).log_warn_if_err("workspace.tick_automations");
-                        None
+                    if !startup_loro_notified {
+                        startup_loro_notified = true;
+                        rt_clone.notify_data_plane_room_changed(
+                            &ws_clone,
+                            &lody_ports::DataPlaneRoom::Meta,
+                        );
                     }
-                };
-                if cancel.is_cancelled() {
-                    break;
-                }
-                let pr_next = pr_bg
-                    .maybe_start(
+                    let now_ms = rt_clone.deps.clock.now_epoch_ms().as_i64();
+                    if is_cloud_workspace_removed(&rt_clone, &ws_clone) {
+                        spawn_detach_cloud_workspace(&rt_clone, &ws_clone);
+                    }
+                    let inbox_next = match rt_clone.deliver_operation_receipts(&ws_clone).await {
+                        Ok(next) => next,
+                        Err(err) => {
+                            Err::<(), _>(err).log_warn_if_err("inbox.deliver_operation_receipts");
+                            None
+                        }
+                    };
+                    let sched_next = tick_workspace_schedules(&rt_clone, &ws_clone, now_ms)
+                        .await
+                        .ok()
+                        .flatten();
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    let auto_next = match tick_workspace_automations(
                         &rt_clone,
                         &ws_clone,
                         &supervisor_spawner,
+                        &managed_runs,
+                        &active_checks,
                         &wake_notify,
+                        &mut startup_reconciled,
                         now_ms,
                     )
-                    .await;
-                if cancel.is_cancelled() {
-                    break;
-                }
-                let delivery_next = advance_workspace_delivery(&rt_clone, &ws_clone, now_ms)
                     .await
-                    .ok()
-                    .flatten();
-                if cancel.is_cancelled() {
-                    break;
-                }
-                let combined = [inbox_next, sched_next, auto_next, pr_next, delivery_next]
-                    .into_iter()
-                    .flatten()
-                    .min();
-                let after_ms = rt_clone.deps.clock.now_epoch_ms().as_i64();
-                let deadline_ms = next_supervisor_wake_deadline_ms(after_ms, combined);
-                let sleep_dur = Duration::from_millis((deadline_ms - after_ms).max(10) as u64);
+                    {
+                        Ok(next) => next,
+                        Err(err) if err.kind == PortErrorKind::Unavailable => None,
+                        Err(err) => {
+                            Err::<(), _>(err).log_warn_if_err("workspace.tick_automations");
+                            None
+                        }
+                    };
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    let pr_next = pr_bg
+                        .maybe_start(
+                            &rt_clone,
+                            &ws_clone,
+                            &supervisor_spawner,
+                            &wake_notify,
+                            now_ms,
+                        )
+                        .await;
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    let delivery_next = advance_workspace_delivery(&rt_clone, &ws_clone, now_ms)
+                        .await
+                        .ok()
+                        .flatten();
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    let combined = [inbox_next, sched_next, auto_next, pr_next, delivery_next]
+                        .into_iter()
+                        .flatten()
+                        .min();
+                    let after_ms = rt_clone.deps.clock.now_epoch_ms().as_i64();
+                    let deadline_ms = next_supervisor_wake_deadline_ms(after_ms, combined);
+                    let sleep_dur = Duration::from_millis((deadline_ms - after_ms).max(10) as u64);
 
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => break,
-                    _ = wake_notify.notified() => {}
-                    _ = tokio::time::sleep(sleep_dur) => {}
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        _ = wake_notify.notified() => {}
+                        _ = tokio::time::sleep(sleep_dur) => {}
+                    }
                 }
             }
         })

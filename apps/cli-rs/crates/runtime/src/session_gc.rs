@@ -554,16 +554,19 @@ impl LoroSessionRunner {
         }
         let runner = self.clone();
         let interval_ms = cfg.sweep_interval_ms.max(1_000);
-        self.spawn_tracked_task(handle, async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(interval_ms));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // Skip immediate tick at startup.
-            interval.tick().await;
-            loop {
-                tokio::select! {
-                    _ = runner.shutdown_token.cancelled() => break,
-                    _ = interval.tick() => {
-                        drop(runner.sweep_idle_sessions().await);
+        self.spawn_tracked_service(handle, "runtime.session_idle_gc", move |cancel| {
+            let runner = runner.clone();
+            async move {
+                let mut interval = tokio::time::interval(Duration::from_millis(interval_ms));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                // Skip immediate tick at startup.
+                interval.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = interval.tick() => {
+                            drop(runner.sweep_idle_sessions().await);
+                        }
                     }
                 }
             }

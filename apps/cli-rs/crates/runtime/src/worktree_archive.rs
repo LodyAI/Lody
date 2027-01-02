@@ -801,27 +801,30 @@ impl LoroSessionRunner {
             return;
         }
         let runner = self.clone();
-        self.spawn_tracked_task(handle, async move {
-            let mut interval = tokio::time::interval(WORKTREE_SWEEP_INTERVAL);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // Skip immediate startup tick; initial full Meta sync triggers the first sweep.
-            interval.tick().await;
-            loop {
-                tokio::select! {
-                    _ = runner.shutdown_token.cancelled() => break,
-                    _ = interval.tick() => {
-                        let workspaces: Vec<String> = runner
-                            .worktree_archive
-                            .initial_meta_sync_done
-                            .lock()
-                            .iter()
-                            .cloned()
-                            .collect();
-                        for ws_id in workspaces {
-                            if runner.shutdown_token.is_cancelled() {
-                                break;
+        self.spawn_tracked_service(handle, "runtime.worktree_archive_sweep", move |cancel| {
+            let runner = runner.clone();
+            async move {
+                let mut interval = tokio::time::interval(WORKTREE_SWEEP_INTERVAL);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                // Skip immediate startup tick; initial full Meta sync triggers the first sweep.
+                interval.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = interval.tick() => {
+                            let workspaces: Vec<String> = runner
+                                .worktree_archive
+                                .initial_meta_sync_done
+                                .lock()
+                                .iter()
+                                .cloned()
+                                .collect();
+                            for ws_id in workspaces {
+                                if cancel.is_cancelled() {
+                                    break;
+                                }
+                                runner.schedule_worktree_archive_sweep(&WorkspaceId(ws_id));
                             }
-                            runner.schedule_worktree_archive_sweep(&WorkspaceId(ws_id));
                         }
                     }
                 }
