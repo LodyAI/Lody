@@ -130,6 +130,10 @@ describe('in-app settings and schedules action links', () => {
       machineId: 'mac_1',
       create: { kind: 'builtin', agentType: 'codex' },
     });
+    expect(parseAppActionLink('lody://settings/agents?create=omp')).toMatchObject({
+      tab: 'agents',
+      create: { kind: 'builtin', agentType: 'omp' },
+    });
     expect(
       parseAppActionLink('ai.lody.nightly://settings/agents?create=glm-over-claude-code')
     ).toEqual({

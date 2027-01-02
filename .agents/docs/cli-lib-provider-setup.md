@@ -2,14 +2,14 @@
 
 How the CLI creates a verified builtin agent config as durable, cancellable workspace
 state instead of an in-memory wizard. Managed builtins use the queue to check that this machine can run them and, when their
-runtime is already here, that it works; Bub, Dimcode, MiniMax Code and Lody Agent (`sorbet`) use it to verify their ACP process
+runtime is already here, that it works; Bub, Dimcode, Oh My Pi, MiniMax Code and Lody Agent (`sorbet`) use it to verify their ACP process
 before publication.
 [`apps/cli/src/lib/AGENTS.md`](../../apps/cli/src/lib/AGENTS.md) requires this page to
 be read before `provider-setup-manager.ts` is changed, because the rules below bind it.
 
 ## Rows and ownership
 
-`provider-setup-manager.ts` owns durable builtin creation for managed runtimes, Bub, Dimcode, MiniMax Code, and Lody Agent. The
+`provider-setup-manager.ts` owns durable builtin creation for managed runtimes, Bub, Dimcode, Oh My Pi, MiniMax Code, and Lody Agent. The
 in-progress config lives in the machine's `MachineAgentStore` under `['providerSetup', configId]` while
 runtime, auth, and live-probe work is incomplete, and only the target CLI may publish
 it — by writing `agentConfig` and deleting `providerSetup` in one commit. Setup rows
@@ -22,12 +22,15 @@ run downloads it. A config bound to its own account still waits for sign-in firs
 which local logins add an Agent automatically is recorded in
 [credential detection](../notes/implemented/bug-fix/2026-10-28-builtin-agent-credentials.md).
 Bub and Dimcode use
-user-installed commands, while MiniMax Code and Lody Agent launch adapters bundled with the CLI,
+user-installed commands, while Oh My Pi, MiniMax Code and Lody Agent launch adapters bundled with the CLI,
 so their queued setup advances directly to the live ACP probe.
 Missing-executable or missing-ACP support leaves a failed, retryable setup row with
 `runtime-unavailable` and never publishes an `agentConfig`. The UI offers the Bub ACP
 preset installer or a copyable `npm install -g dimcode` command. Other startup/protocol failures
-remain `verification-failed`. Dimcode versions belong to the user; its builtin launch
+remain `verification-failed`. When `omp` is missing, the setup row links to the
+official installation guide. Retry checks the execution machine's PATH again and
+starts the [bundled adapter](../../apps/cli/src/agent/README.md#builtin-omp).
+Dimcode versions belong to the user; its builtin launch
 disables upstream auto-update, and a manual refresh re-probes capabilities after upgrades.
 
 Bub's configuration dialog can explicitly start this queue with Test and observe

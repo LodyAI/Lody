@@ -8,6 +8,7 @@ use crate::extensions::{
     lody_meta_keys, parse_goal_actions, parse_lody_extension_capabilities,
     read_lody_extension_meta,
 };
+use crate::launch::env_pipeline::{is_bare_command, resolve_command_from_path};
 use crate::protocol::ProtocolVersionCache;
 use crate::quirks::OpenPreference;
 use lody_ports::{
@@ -537,7 +538,7 @@ fn build_mcp_servers_and_bridges(
                     } else {
                         let raw = command.to_string_lossy();
                         let trimmed = raw.trim();
-                        let is_bare = is_bare_mcp_command(trimmed);
+                        let is_bare = is_bare_command(trimmed);
                         let path_override = spec
                             .env
                             .iter()
@@ -1047,13 +1048,6 @@ pub(crate) fn source_version_hint(spec: &AcpSpawnSpec) -> String {
     format!("{}:{}", spec.command.display(), spec.args.join(" "))
 }
 
-fn is_bare_mcp_command(command: &str) -> bool {
-    !command.is_empty()
-        && !command.contains('\0')
-        && !command.contains('/')
-        && !command.contains('\\')
-}
-
 fn format_unresolvable_stdio_mcp_message(name: &str, command: &str, is_bare: bool) -> String {
     if is_bare {
         format!(
@@ -1064,40 +1058,6 @@ fn format_unresolvable_stdio_mcp_message(name: &str, command: &str, is_bare: boo
             "MCP server “{name}” was not started because “{command}” is not an absolute executable path. Install it or set an absolute executable path in Settings → MCP."
         )
     }
-}
-
-/// Resolves a bare command name through absolute `PATH` entries only, matching TS
-/// `packages/shared/src/node/process.ts:163-187`.
-fn resolve_command_from_path(
-    command: &str,
-    path_override: Option<&str>,
-) -> Option<std::path::PathBuf> {
-    if !is_bare_mcp_command(command) {
-        return None;
-    }
-    let path_value = path_override?;
-    for entry in std::env::split_paths(path_value) {
-        if entry.as_os_str().is_empty() || !entry.is_absolute() {
-            continue;
-        }
-        let candidate = entry.join(command);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-#[cfg(unix)]
-fn is_executable_file(path: &std::path::Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-}
-
-#[cfg(not(unix))]
-fn is_executable_file(path: &std::path::Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
 #[cfg(test)]

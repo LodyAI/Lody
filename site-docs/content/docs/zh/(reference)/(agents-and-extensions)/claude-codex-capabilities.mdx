@@ -44,7 +44,7 @@ Lody 会在会话初始化时自动探测当前运行时的能力声明，并把
 **Goal 模式** 会在会话顶部固定展示一个跨轮次的持久目标横幅，持续追踪已用时间与 Token 预算，帮助 Agent 围绕清晰目标多轮推进：
 
 - 随时在横幅上点击 **暂停（Pause）**、**继续（Resume）** 或 **清除（Clear）** 控制目标状态。
-- 支持 Claude Code、Codex、DeepSeek Harness、Dimcode 与 MiniMax Code。
+- 支持 Claude Code、Codex、DeepSeek Harness、Oh My Pi、Dimcode 与 MiniMax Code。
 - 使用 **Codex** 时，如本机尚未开启 Goals 功能，请先在终端启用：
 
 ```bash
@@ -61,8 +61,8 @@ Lody 会根据各 Provider 在 ACP 中声明的任务类型，在对话中展示
 
 | 面板类型 | 支持的 Provider | 界面展示内容 |
 | --- | --- | --- |
-| **后台任务（Background tasks）** | Claude Code、Codex、Kimi Code、DeepSeek Harness | 对话内展开面板（`Waiting on N background tasks`），列出运行中的子 Agent 或后台 Shell 命令、当前工具；完成后折叠为摘要，可展开查看各任务的 Token 与工具调用统计。 |
-| **定时任务（Scheduled tasks）** | Grok | 输入框上方横幅（`Session will continue · N scheduled tasks pending`），展示倒计时、**Wakeup** / **Scheduled** / **Recurring** 徽章及任务摘要。 |
+| **后台任务（Background tasks）** | Claude Code、Codex、Kimi Code、DeepSeek Harness、Oh My Pi | 对话内展开面板（`Waiting on N background tasks`），列出运行中的子 Agent 或后台 Shell 命令、当前工具；完成后折叠为摘要，可展开查看各任务的 Token 与工具调用统计。 |
+| **定时任务（Scheduled tasks）** | Grok、Oh My Pi | 输入框上方横幅（`Session will continue · N scheduled tasks pending`），展示倒计时、**Wakeup** / **Scheduled** / **Recurring** 徽章及任务摘要。 |
 
 这两个面板均为只读进度视图，不提供单个子任务的取消操作。
 

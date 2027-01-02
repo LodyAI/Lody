@@ -710,7 +710,12 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
           this.config.memory
         );
         const startupEnv = await prepareAcpProcessEnvironmentLegacy(
-          { command: callbacks.command, args: spawnArgs, env: callbacks.env },
+          {
+            command: callbacks.command,
+            requiredUserCli: callbacks.requiredUserCli,
+            args: spawnArgs,
+            env: callbacks.env,
+          },
           spawnEnv,
           { logger: this.logger, signal: callbacks.abortSignal, cwd: this.getWorkdir() }
         );

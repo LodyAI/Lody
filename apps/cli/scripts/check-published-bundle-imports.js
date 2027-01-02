@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -119,6 +120,7 @@ checkSorbetOAuthFlowRegistration();
 runDeepSeekAdapterBundleSmoke();
 runGrokAdapterBundleSmoke();
 runDevinAdapterBundleSmoke();
+runOmpAdapterBundleSmoke();
 runPublishedRuntimeSmoke();
 runPublishedInternalCommandSmoke();
 runWorkspaceWatchWorkerSmoke();
@@ -405,6 +407,53 @@ function runDevinAdapterBundleSmoke() {
   if (result.stdout) console.error(result.stdout);
   if (result.stderr) console.error(result.stderr);
   process.exit(1);
+}
+
+function runOmpAdapterBundleSmoke() {
+  // A workspace-wide Zod override can silently break OMP history parsing even
+  // when initialize succeeds. Both release builds bundle this dependency.
+  const fromOmp = createRequire(
+    path.resolve(cliRoot, '../../packages/acp-extension-omp/package.json')
+  );
+  const expectedZod = fromOmp('./package.json').dependencies.zod;
+  const installedZod = fromOmp('zod/package.json').version;
+  if (installedZod !== expectedZod) {
+    throw new Error(`OMP history needs the adapter's Zod ${expectedZod}, resolved ${installedZod}`);
+  }
+
+  const catalog = JSON.parse(
+    fs.readFileSync(
+      path.resolve(cliRoot, '../../packages/shared/src/acp/builtin-acp-launch.json'),
+      'utf8'
+    )
+  );
+  const spec = catalog.builtins.find((entry) => entry.agentType === 'omp');
+  // Initialization is self-contained. Only opening a session needs the user's OMP.
+  const result = spawnSync(process.execPath, [path.join(distDir, spec.adapterFile)], {
+    cwd: cliRoot,
+    encoding: 'utf8',
+    env: { PATH: '', SystemRoot: process.env.SystemRoot },
+    input:
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: 1, clientCapabilities: {} },
+      }) + '\n',
+    timeout: 10_000,
+  });
+  if (result.error) throw result.error;
+  const reply = result.status === 0 && result.stdout.trim() ? JSON.parse(result.stdout) : null;
+  if (
+    reply?.id !== 1 ||
+    reply.result?.protocolVersion !== 1 ||
+    reply.result.agentInfo?.name !== 'omp-rpc' ||
+    reply.result.agentInfo.version !== spec.packageVersion
+  ) {
+    throw new Error(
+      `Published OMP adapter initialization failed. ${result.stderr || result.stdout}`
+    );
+  }
 }
 
 function runPublishedRuntimeSmoke() {

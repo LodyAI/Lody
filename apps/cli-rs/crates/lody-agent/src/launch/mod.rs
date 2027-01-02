@@ -390,18 +390,25 @@ pub fn resolve(req: &LaunchRequest<'_>) -> Result<ResolvedLaunch, AcpFailure> {
         && (command == Path::new("node")
             || command == Path::new("npx")
             || req.config.agent_type == "kimi");
-    let node = if needs_shared_node_runtime {
-        let exe = crate::node_runtime::ensure(req.install_root, req.source, req.proxy_url)
-            .map_err(|e| AcpFailure::LaunchConfig {
+    let ensure_node = || {
+        crate::node_runtime::ensure(req.install_root, req.source, req.proxy_url).map_err(|e| {
+            AcpFailure::LaunchConfig {
                 agent_type: req.config.agent_type.clone(),
                 detail: e.message,
-            })?;
-        if req.config.agent_type == "deepseek" && command == Path::new("npx") {
-            launch_env.insert(
-                deepseek::DSH_NODE_EXECUTABLE_ENV.to_owned(),
-                exe.to_string_lossy().into_owned(),
-            );
-        }
+            }
+        })
+    };
+    // Only DSH needs Node during environment composition. Other adapters first
+    // check the user's CLI so a missing command cannot trigger a Node download.
+    let dsh_node = if needs_shared_node_runtime
+        && req.config.agent_type == "deepseek"
+        && command == Path::new("npx")
+    {
+        let exe = ensure_node()?;
+        launch_env.insert(
+            deepseek::DSH_NODE_EXECUTABLE_ENV.to_owned(),
+            exe.to_string_lossy().into_owned(),
+        );
         Some(exe)
     } else {
         None
@@ -426,8 +433,24 @@ pub fn resolve(req: &LaunchRequest<'_>) -> Result<ResolvedLaunch, AcpFailure> {
         dsh_node_resolver: req.dsh_node_resolver,
     })?;
 
+    if req.config.cli_type == "builtin"
+        && let Some(cli) = builtin::find_builtin_spec(&req.config.agent_type)
+            .filter(|spec| spec.kind == "bundled-adapter-node")
+            .and_then(|spec| spec.command.as_deref())
+        && !env_pipeline::has_user_cli(&env, cli)
+    {
+        return Err(AcpFailure::RuntimeMissing(MissingRuntime::UserCli {
+            command: cli.to_owned(),
+            agent_type: req.config.agent_type.clone(),
+        }));
+    }
+
     let mut args = args;
-    let command = if let Some(exe) = node {
+    let command = if needs_shared_node_runtime {
+        let exe = match dsh_node {
+            Some(exe) => exe,
+            None => ensure_node()?,
+        };
         let replace_command = command == Path::new("node") || command == Path::new("npx");
         if command == Path::new("npx") {
             args.insert(
@@ -573,9 +596,9 @@ mod tests {
     }
 
     #[test]
-    fn all_12_builtins_resolve_from_shared_json() {
+    fn all_builtins_resolve_from_shared_json() {
         let specs = builtin::builtin_launch_specs();
-        assert_eq!(specs.len(), 12, "expected 12 builtin specs in shared JSON");
+        assert_eq!(specs.len(), 13, "expected 13 builtin specs in shared JSON");
 
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
@@ -623,6 +646,28 @@ mod tests {
             req.bundled_dist_dir = Some(&dist_dir);
             req.dsh_node_resolver = Some(&dsh_node);
 
+            let user_bin = home.join("omp tools");
+            let login_env =
+                BTreeMap::from([("PATH".to_owned(), user_bin.to_string_lossy().into_owned())]);
+            if spec.agent_type == "omp" {
+                req.login_shell_env = Some(&login_env);
+                req.install_root = &home; // No cached Node and downloads disabled.
+                assert!(matches!(
+                    resolve(&req),
+                    Err(AcpFailure::RuntimeMissing(MissingRuntime::UserCli { command, agent_type }))
+                        if command == "omp" && agent_type == "omp"
+                ));
+                req.install_root = &data_dir;
+                fs::create_dir_all(&user_bin).unwrap();
+                let cli = user_bin.join(format!("omp{}", std::env::consts::EXE_SUFFIX));
+                fs::write(&cli, "#!/bin/sh\n").unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+                }
+            }
+
             let resolved = resolve(&req)
                 .unwrap_or_else(|e| panic!("builtin '{}' failed: {e}", spec.agent_type));
             if crate::node_runtime::EMBEDDED
@@ -665,6 +710,12 @@ mod tests {
                 }
             }
             match spec.agent_type.as_str() {
+                "omp" => {
+                    assert_eq!(resolved.args.len(), 1);
+                    assert_eq!(Path::new(&resolved.args[0]), dist_dir.join("omp-acp.js"));
+                    assert_eq!(resolved.source_version, "builtin-omp-acp:0.1.0+local-omp");
+                    assert_eq!(resolved.handshake_timeout, ACP_INIT_TIMEOUT);
+                }
                 "claude" => {
                     assert_eq!(
                         resolved

@@ -33,6 +33,7 @@ import {
   terminateTree,
   waitUntilGone,
   runCommandOk,
+  resolveCommandFromPath,
   runPromiseSquashedLegacy,
   startProcessLegacy,
   terminateChildTreeLegacy,
@@ -691,12 +692,22 @@ export async function setLocalAcpSessionArchived(
   }
 }
 
-/** Complete builtin DSH runtime selection after each caller's environment merge. */
+/** Resolve local prerequisites against the same environment the adapter will inherit. */
 export async function prepareAcpProcessEnvironmentLegacy(
   launch: Omit<ResolvedACPProcessLaunch, 'env'> & { env?: NodeJS.ProcessEnv },
   env: NodeJS.ProcessEnv,
   options: { logger?: Logger; signal?: AbortSignal; cwd?: string } = {}
 ): Promise<NodeJS.ProcessEnv> {
+  if (launch.requiredUserCli) {
+    const executable =
+      process.platform === 'win32' ? `${launch.requiredUserCli}.exe` : launch.requiredUserCli;
+    const resolved = resolveCommandFromPath(executable, { env });
+    if (!resolved || (process.platform === 'win32' && !resolved.toLowerCase().endsWith('.exe'))) {
+      throw new Error(
+        `Required CLI '${launch.requiredUserCli}' is not installed on PATH. Install it on the execution machine and retry.`
+      );
+    }
+  }
   if (!launch.env?.LODY_DSH_NODE_ARGS) return env;
   return runPromiseSquashedLegacy(
     prepareDeepSeekNodeEnvironment(env, options.cwd).pipe(

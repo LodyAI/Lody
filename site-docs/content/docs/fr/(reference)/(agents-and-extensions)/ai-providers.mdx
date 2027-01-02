@@ -1,6 +1,6 @@
 ---
 title: Fournisseurs d'IA
-description: "Configurez 11 fournisseurs IA intégrés, 3 préréglages Claude, profils multi-comptes isolés, ACP Registry et commandes ACP personnalisées."
+description: "Configurez 12 fournisseurs IA intégrés, 3 préréglages Claude, profils multi-comptes isolés, ACP Registry et commandes ACP personnalisées."
 ---
 
 # Fournisseurs d'IA
@@ -9,9 +9,9 @@ Ouvrez **Paramètres → Fournisseurs d'IA** et sélectionnez une machine pour c
 
 <CliRuntimePreview locale="fr" />
 
-## Fournisseurs intégrés (11)
+## Fournisseurs intégrés (12)
 
-Lody propose une prise en charge de premier plan pour 11 fournisseurs intégrés répartis selon deux modèles d'exécution :
+Lody propose une prise en charge de premier plan pour 12 fournisseurs intégrés répartis selon deux modèles d'exécution :
 
 | Fournisseur | Gestion du runtime | Remarques |
 | --- | --- | --- |
@@ -25,6 +25,7 @@ Lody propose une prise en charge de premier plan pour 11 fournisseurs intégrés
 | **DeepSeek Harness** | Embarqué / local (`lody dsh`) | S'exécute via `lody dsh` ; enregistré automatiquement lorsque `DEEPSEEK_API_KEY` ou `($DSH_HOME \|\| ~/.dsh)/settings.yaml` est détecté (prend aussi en charge `lody start --cli-types deepseek`) ; gérez les plugins avec [`lody dsh plugin`](/fr/docs/cli-automation/#lody-dsh) |
 | **Bub** | CLI locale (`bub acp`) | Utilise la CLI `bub` et le plugin ACP installés sur la machine hôte |
 | **Dimcode** | CLI locale (`dimcode acp`) | Utilise le binaire `dimcode` installé sur la machine hôte |
+| **Oh My Pi (OMP)** | CLI locale (`omp`) | Lody fournit et met à jour l’adaptateur. [Installez Oh My Pi](https://github.com/can1357/oh-my-pi#install) sur la machine d’exécution, ajoutez `omp` au PATH et configurez un modèle dans OMP. |
 | **MiniMax Code** | CLI locale (`mcode`) | Utilise la CLI `mcode` installée par l'utilisateur derrière le proxy de compatibilité Lody ; prend en charge les profils isolés |
 
 Pour l'installation bureau de DeepSeek Harness, le jumelage QR sur Tailscale avec `dsh web`, le comparatif avec Liveshare et le partage en équipe, consultez [DeepSeek Harness sur bureau, mobile et hôtes partagés](/fr/blog/guides/deepseek-harness-desktop-mobile-remote/).

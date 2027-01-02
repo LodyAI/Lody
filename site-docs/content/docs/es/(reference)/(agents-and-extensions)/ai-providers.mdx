@@ -1,6 +1,6 @@
 ---
 title: "Proveedores de IA"
-description: "Configura los 11 proveedores integrados, 3 preajustes de Claude, perfiles multicuenta aislados, ACP Registry y comandos ACP personalizados."
+description: "Configura los 12 proveedores integrados, 3 preajustes de Claude, perfiles multicuenta aislados, ACP Registry y comandos ACP personalizados."
 ---
 
 # Proveedores de IA
@@ -9,9 +9,9 @@ Abre **Configuración → Proveedores de IA** y selecciona una máquina para con
 
 <CliRuntimePreview locale="es" />
 
-## Proveedores integrados (11)
+## Proveedores integrados (12)
 
-Lody ofrece soporte de primera clase para 11 proveedores integrados bajo dos modelos de ejecución:
+Lody ofrece soporte de primera clase para 12 proveedores integrados bajo dos modelos de ejecución:
 
 | Proveedor | Gestión del entorno | Notas |
 | --- | --- | --- |
@@ -25,6 +25,7 @@ Lody ofrece soporte de primera clase para 11 proveedores integrados bajo dos mod
 | **DeepSeek Harness** | Integrado / local (`lody dsh`) | Se ejecuta mediante `lody dsh`; se registra automáticamente al detectar `DEEPSEEK_API_KEY` o `($DSH_HOME \|\| ~/.dsh)/settings.yaml` (también admite `lody start --cli-types deepseek`); gestiona plugins con [`lody dsh plugin`](/es/docs/cli-automation/#lody-dsh) |
 | **Bub** | CLI local (`bub acp`) | Usa la CLI `bub` y el plugin ACP instalados en la máquina anfitriona |
 | **Dimcode** | CLI local (`dimcode acp`) | Usa el binario `dimcode` instalado en la máquina anfitriona |
+| **Oh My Pi (OMP)** | CLI local (`omp`) | Lody incluye y actualiza el adaptador. [Instala Oh My Pi](https://github.com/can1357/oh-my-pi#install) en el equipo de ejecución, añade `omp` al PATH y configura un modelo en OMP. |
 | **MiniMax Code** | CLI local (`mcode`) | Usa la CLI `mcode` instalada por el usuario detrás del proxy de compatibilidad de Lody; admite perfiles aislados |
 
 Para la instalación de escritorio de DeepSeek Harness, el emparejamiento por QR con Tailscale y `dsh web`, la comparativa con Liveshare y el uso compartido en equipo, consulta [DeepSeek Harness en escritorio, móvil y hosts compartidos](/es/blog/guides/deepseek-harness-desktop-mobile-remote/).

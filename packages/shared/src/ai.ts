@@ -61,6 +61,7 @@ export const BUILTIN_AGENTS = [
   { agentType: 'bub', displayName: 'Bub' },
   { agentType: 'dimcode', displayName: 'Dimcode' },
   { agentType: 'minimax', displayName: 'MiniMax Code' },
+  { agentType: 'omp', displayName: 'Oh My Pi (OMP)' },
   { agentType: 'sorbet', displayName: 'Lody Agent' },
 ] as const;
 
@@ -107,6 +108,7 @@ const BUILTIN_ACP_TITLE_OWNERSHIP: Record<BuiltinAgentType, 'none' | 'untagged'>
   bub: 'none',
   dimcode: 'none',
   minimax: 'none',
+  omp: 'none',
   sorbet: 'none',
 };
 
@@ -1072,18 +1074,16 @@ export const isAutoRegisteredBuiltinAgentType = (
 ): agentType is AutoRegisteredBuiltinAgentType =>
   isManagedBuiltinAgentType(agentType) || agentType === 'deepseek';
 
-/**
- * Builtins that may be created through the durable provider-setup queue.
- * Managed runtimes use it for download + verification; Bub uses the same queue
- * only to keep its user-installed command unpublished until a live probe passes.
- * Dimcode uses the same verification path with its npx-managed package.
- */
-export const supportsBuiltinProviderSetup = (agentType: string): agentType is BuiltinAgentType =>
-  isManagedBuiltinAgentType(agentType) ||
+/** These builtins use the setup queue for live verification only, without a runtime download. */
+export const requiresBuiltinSetupProbe = (agentType: string): boolean =>
   agentType === 'bub' ||
   agentType === 'dimcode' ||
   agentType === 'minimax' ||
+  agentType === 'omp' ||
   agentType === 'sorbet';
+
+export const supportsBuiltinProviderSetup = (agentType: string): agentType is BuiltinAgentType =>
+  isManagedBuiltinAgentType(agentType) || requiresBuiltinSetupProbe(agentType);
 
 export const getManagedBuiltinRuntimeByAgentType = (
   agentType: string

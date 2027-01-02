@@ -7,7 +7,7 @@ description: Compare standard ACP capabilities and Lody extension features acros
 
 Lody is an [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) client. When a session starts, Lody launches the provider's ACP adapter, negotiates capabilities during `initialize`, and adapts the conversation UI to exactly what that runtime supports.
 
-Every built-in provider shares the same **ACP baseline**: text prompts, streaming updates, tool calls, interactive permission requests, cancellation, and Lody's filesystem and terminal callbacks. Optional ACP features and Lody extensions vary by provider.
+All built-in providers support the **ACP baseline** of text prompts, streaming updates, tool calls, interactive permission requests and cancellation. Oh My Pi uses its own file and terminal tools. Optional ACP features and Lody extensions vary by provider.
 
 ## Interactive capability comparison
 
@@ -15,10 +15,10 @@ Select any combination of providers below and filter between **ACP** standard fe
 
 <AcpSupportMatrixPreview locale="en" />
 
-### All 11 built-in providers & adapter repositories
+### All 12 built-in providers & adapter repositories
 
-- **In the matrix above (10 providers):**
-  - Lody-maintained adapters & compatibility proxies: [Claude Code](https://github.com/LodyAI/acp-extension-claude), [Codex](https://github.com/LodyAI/acp-extension-codex), [Grok](https://github.com/LodyAI/acp-extension-grok), [Kimi Code](https://github.com/LodyAI/acp-extension-kimi), [Devin](https://github.com/LodyAI/acp-extension-devin), [Pi](https://github.com/LodyAI/acp-extension-pi), [DeepSeek Harness](https://github.com/LodyAI/acp-extension-dsh), and [MiniMax Code](https://github.com/LodyAI/acp-extension-minimax-code) (wraps the local `mcode` CLI).
+- **In the matrix above (11 providers):**
+  - Lody-maintained adapters & compatibility proxies: [Claude Code](https://github.com/LodyAI/acp-extension-claude), [Codex](https://github.com/LodyAI/acp-extension-codex), [Grok](https://github.com/LodyAI/acp-extension-grok), [Kimi Code](https://github.com/LodyAI/acp-extension-kimi), [Devin](https://github.com/LodyAI/acp-extension-devin), [Oh My Pi](https://github.com/LodyAI/acp-extension-omp), [Pi](https://github.com/LodyAI/acp-extension-pi), [DeepSeek Harness](https://github.com/LodyAI/acp-extension-dsh), and [MiniMax Code](https://github.com/LodyAI/acp-extension-minimax-code) (wraps the local `mcode` CLI).
   - External ACP servers launched by Lody: [Bub](https://github.com/bubbuild/bub) and [Dimcode](https://github.com/arcships/dimcode).
 - **Additional built-in provider (1 provider):**
   - **Antigravity**: Lody-managed runtime whose capabilities (including image input, context, and subscription quotas) are negotiated dynamically at `initialize`.
@@ -27,11 +27,12 @@ For an independent, versioned comparison of standard ACP implementations across 
 
 ## Capability notes
 
-- **Background vs. scheduled tasks:** **Claude Code, Codex, Kimi Code, and DeepSeek Harness** declare **background tasks**; **Grok** declares **scheduled tasks**. No built-in provider declares both. See [Advanced Session Capabilities](/docs/claude-codex-capabilities#background-tasks--follow-up-suggestions).
-- **Subagent controls (`◐`):** **Claude Code** and **Codex** report subagent lifecycle events only, without list, cancel, or output queries. **Kimi Code**, **Pi**, **DeepSeek Harness**, **Dimcode**, and **MiniMax Code** expose full subagent controls.
+- **Background vs. scheduled tasks:** **Claude Code, Codex, Kimi Code, and DeepSeek Harness** declare **background tasks**; **Grok** declares **scheduled tasks**. **Oh My Pi** declares both. See [Advanced Session Capabilities](/docs/claude-codex-capabilities#background-tasks--follow-up-suggestions).
+- **Subagent controls (`◐`):** **Claude Code** and **Codex** report subagent lifecycle events only, without list, cancel, or output queries. **Kimi Code**, **Pi**, **DeepSeek Harness**, **Oh My Pi**, **Dimcode**, and **MiniMax Code** expose full subagent controls.
+- An OMP session held by another process can fork only from the latest completed turn.
 - **Kimi Code session titles:** Advertised only when the installed Kimi engine supports native title generation; otherwise Lody generates the session title itself.
 - **DeepSeek Harness image input (`◐`):** Model-dependent—enabled automatically only when the selected model declares image input support. For a walkthrough of DeepSeek Harness ACP behavior alongside Claude Code and Codex across desktop, mobile, and shared hosts, see [DeepSeek Harness on Desktop, Mobile, and Shared Hosts](/blog/guides/deepseek-harness-desktop-mobile-remote/).
-- **MCP transports:** `stdio` MCP is part of the standard ACP baseline for every provider except **Dimcode**, which advertises Streamable HTTP and SSE while reporting `stdio` MCP as unsupported. For custom servers configured in Lody itself, see [MCP Servers](/docs/mcp).
+- Oh My Pi exposes host tools over ACP when MCP Apps v1 is negotiated. It ignores `stdio`, HTTP and SSE server settings. Dimcode supports HTTP and SSE only. See [MCP Servers](/docs/mcp).
 - **Proxy vs. external servers:** For **Devin**, **Grok**, and **MiniMax Code**, standard ACP capabilities reflect their upstream runtimes while Lody extension rows reflect what Lody's compatibility proxy adds. **Bub** and **Dimcode** implement their declared Lody extensions directly.
 
 Because Lody reads the negotiated capability response on every session start, upgrading a provider runtime can unlock new UI features immediately without waiting for a docs update.

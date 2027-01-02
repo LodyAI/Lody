@@ -487,6 +487,19 @@ describe('resolveBuiltinACPSetting', () => {
     expect(() => resolveBuiltinACPSetting('dimcode')).toThrow(/resolveACPProcessLaunchAsync/);
   });
 
+  it('starts only the bundled OMP adapter and leaves the local CLI and sign-in to the user', async () => {
+    const input = { cliType: 'builtin' as const, agentType: 'omp' };
+    const launch = await resolveACPProcessLaunchAsync(input);
+    expect(launch.command).toBe(process.execPath);
+    expect(launch.args).toEqual([expect.stringMatching(/[/\\]omp-acp\.js$/u)]);
+    expect(launch.requiredUserCli).toBe('omp');
+    expect(launch.capabilitySourceVersion).toBe('builtin-omp-acp:0.1.0+local-omp');
+    expect(launch.capabilitySourceVersion).toBe(getAcpCapabilitySourceVersion(input));
+    await expect(
+      resolveBuiltinAuthenticationProcessLaunch({ ...input, action: 'login' })
+    ).rejects.toThrow('Unsupported builtin authentication type: omp');
+  });
+
   it('launches MiniMax Code through the bundled compatibility adapter without managed downloads', async () => {
     for (const extraArgs of [undefined, ['--profile', 'work']]) {
       const input = { cliType: 'builtin' as const, agentType: 'minimax', extraArgs };

@@ -7,7 +7,7 @@ description: "Интерактивное сравнение стандартны
 
 Lody — это клиент [Agent Client Protocol (ACP)](https://agentclientprotocol.com/). При запуске сессии Lody стартует ACP-адаптер провайдера, согласовывает возможности на этапе `initialize` и автоматически адаптирует интерфейс диалога ровно под те функции, которые поддерживает выбранная среда.
 
-Все встроенные провайдеры разделяют единый **базовый стандарт ACP**: текстовые промпты, потоковые обновления, вызовы инструментов, интерактивные запросы прав, отмена и обратные вызовы файловой системы и терминала Lody. Опциональные функции ACP и расширения Lody различаются от провайдера к провайдеру.
+**Базовые функции ACP** у всех встроенных провайдеров включают текстовые запросы, потоковые обновления, вызовы инструментов, интерактивные запросы разрешений и отмену. Oh My Pi использует собственные инструменты для работы с файлами и терминалом. Дополнительные функции ACP и расширения Lody зависят от провайдера.
 
 ## Интерактивное сравнение возможностей
 
@@ -15,10 +15,10 @@ Lody — это клиент [Agent Client Protocol (ACP)](https://agentclientpr
 
 <AcpSupportMatrixPreview locale="ru" />
 
-### Все 11 встроенных провайдеров и репозитории адаптеров
+### Все 12 встроенных провайдеров и репозитории адаптеров
 
-- **В матрице выше (10 провайдеров):**
-  - Адаптеры и прокси совместимости, поддерживаемые Lody: [Claude Code](https://github.com/LodyAI/acp-extension-claude), [Codex](https://github.com/LodyAI/acp-extension-codex), [Grok](https://github.com/LodyAI/acp-extension-grok), [Kimi Code](https://github.com/LodyAI/acp-extension-kimi), [Devin](https://github.com/LodyAI/acp-extension-devin), [Pi](https://github.com/LodyAI/acp-extension-pi), [DeepSeek Harness](https://github.com/LodyAI/acp-extension-dsh) и [MiniMax Code](https://github.com/LodyAI/acp-extension-minimax-code) (оборачивает локальный CLI `mcode`).
+- **В матрице выше (11 провайдеров):**
+  - Адаптеры и прокси совместимости, поддерживаемые Lody: [Claude Code](https://github.com/LodyAI/acp-extension-claude), [Codex](https://github.com/LodyAI/acp-extension-codex), [Grok](https://github.com/LodyAI/acp-extension-grok), [Kimi Code](https://github.com/LodyAI/acp-extension-kimi), [Devin](https://github.com/LodyAI/acp-extension-devin), [Oh My Pi](https://github.com/LodyAI/acp-extension-omp), [Pi](https://github.com/LodyAI/acp-extension-pi), [DeepSeek Harness](https://github.com/LodyAI/acp-extension-dsh) и [MiniMax Code](https://github.com/LodyAI/acp-extension-minimax-code) (оборачивает локальный CLI `mcode`).
   - Внешние ACP-серверы, запускаемые Lody: [Bub](https://github.com/bubbuild/bub) и [Dimcode](https://github.com/arcships/dimcode).
 - **Дополнительный встроенный провайдер (1 провайдер):**
   - **Antigravity:** управляемая Lody среда, чьи возможности (включая ввод изображений, контекст и квоты подписки) согласуются динамически на этапе `initialize`.
@@ -27,11 +27,12 @@ Lody — это клиент [Agent Client Protocol (ACP)](https://agentclientpr
 
 ## Примечания по возможностям
 
-- **Фоновые vs запланированные задачи:** **Claude Code, Codex, Kimi Code и DeepSeek Harness** объявляют **фоновые задачи**; **Grok** объявляет **запланированные задачи**. Ни один встроенный провайдер не объявляет обе панели сразу. См. [Расширенные возможности сессий](/ru/docs/claude-codex-capabilities#фоновые-задачи-и-подсказки-для-продолжения).
-- **Управление субагентами (`◐`):** **Claude Code** и **Codex** передают только события жизненного цикла субагентов без запросов списка, отмены или вывода. **Kimi Code**, **Pi**, **DeepSeek Harness**, **Dimcode** и **MiniMax Code** предоставляют полное управление субагентами.
+- **Фоновые vs запланированные задачи:** **Claude Code, Codex, Kimi Code и DeepSeek Harness** объявляют **фоновые задачи**; **Grok** объявляет **запланированные задачи**. **Oh My Pi** объявляет оба типа задач. См. [Расширенные возможности сессий](/ru/docs/claude-codex-capabilities#фоновые-задачи-и-подсказки-для-продолжения).
+- **Управление субагентами (`◐`):** **Claude Code** и **Codex** передают только события жизненного цикла субагентов без запросов списка, отмены или вывода. **Kimi Code**, **Pi**, **DeepSeek Harness**, **Oh My Pi**, **Dimcode** и **MiniMax Code** предоставляют полное управление субагентами.
+- Если сеанс OMP занят другим процессом, создать ветку можно только от последнего завершённого хода.
 - **Заголовки сессий Kimi Code:** объявляются только тогда, когда установленный движок Kimi поддерживает нативную генерацию заголовков; в противном случае Lody генерирует заголовок сессии самостоятельно.
 - **Ввод изображений в DeepSeek Harness (`◐`):** зависит от модели — включается автоматически, только если выбранная модель объявляет поддержку изображений. Разбор поведения DeepSeek Harness по ACP рядом с Claude Code и Codex на десктопе, мобильных устройствах и общих хостах смотрите в руководстве [DeepSeek Harness на десктопе, мобильных и общих хостах](/ru/blog/guides/deepseek-harness-desktop-mobile-remote/).
-- **Транспорты MCP:** `stdio` MCP входит в стандартный базис ACP для всех провайдеров, кроме **Dimcode**, который объявляет Streamable HTTP и SSE и помечает `stdio` MCP как неподдерживаемый. О пользовательских серверах, настраиваемых в самом Lody, см. [MCP-серверы](/ru/docs/mcp).
+- После согласования MCP Apps v1 Oh My Pi обращается к инструментам хоста через ACP и игнорирует настройки серверов `stdio`, HTTP и SSE. Dimcode поддерживает только HTTP и SSE. См. [MCP-серверы](/ru/docs/mcp).
 - **Прокси vs внешние серверы:** для **Devin**, **Grok** и **MiniMax Code** стандартные возможности ACP отражают их upstream-среды, а строки расширений Lody показывают то, что добавляет прокси совместимости Lody. **Bub** и **Dimcode** реализуют заявленные расширения Lody напрямую.
 
 Поскольку Lody читает согласованный ответ о возможностях при каждом запуске сессии, обновление среды провайдера может сразу открыть новые элементы интерфейса, не дожидаясь обновления документации.

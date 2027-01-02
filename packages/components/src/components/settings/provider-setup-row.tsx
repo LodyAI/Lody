@@ -140,7 +140,16 @@ export function ProviderSetupRow({
   const isBubSetup = config.cliType === 'builtin' && config.agentType === 'bub';
   const isDimcodeSetup = config.cliType === 'builtin' && config.agentType === 'dimcode';
   const isMinimaxSetup = config.cliType === 'builtin' && config.agentType === 'minimax';
-  const installDocsUrl = isBubSetup ? BUB_ACP_INSTALL_DOCS_URL : undefined;
+  const ompMissing =
+    config.cliType === 'builtin' &&
+    config.agentType === 'omp' &&
+    setup.status === 'failed' &&
+    setup.failureCode === 'runtime-unavailable';
+  const installDocsUrl = isBubSetup
+    ? BUB_ACP_INSTALL_DOCS_URL
+    : ompMissing
+      ? 'https://github.com/can1357/oh-my-pi#install'
+      : undefined;
   const showDimcodeInstallCommand =
     isDimcodeSetup && setup.status === 'failed' && setup.failureCode === 'runtime-unavailable';
   const showMinimaxInstallCommand =
@@ -202,6 +211,12 @@ export function ProviderSetupRow({
         return t('settings.agent.setup.awaitingAuth', 'Sign in to finish this provider setup.');
       case 'failed':
         if (setup.failureCode === 'runtime-unavailable') {
+          if (ompMissing) {
+            return t(
+              'settings.agent.setup.ompInstallRequired',
+              'Install Oh My Pi on the target machine, make sure omp is on PATH, then retry.'
+            );
+          }
           if (isBubSetup) {
             return t(
               'settings.agent.setup.bubInstallRequired',
@@ -381,7 +396,7 @@ export function ProviderSetupRow({
         ) : (
           <p {...stylex.props(styles.status, setup.status === 'failed' && styles.statusFailed)}>
             {statusText}
-            {setup.status === 'failed' && setup.failureDetail ? (
+            {setup.status === 'failed' && setup.failureDetail && !ompMissing ? (
               <span
                 style={{
                   display: 'block',

@@ -1112,7 +1112,7 @@ describe('AgentConfigDialog', () => {
     expect(getSelectedOption()?.textContent).toContain('Codex');
     expect(
       getOptionButtons()
-        .slice(0, 11)
+        .slice(0, 12)
         .map((option) => option.textContent)
     ).toEqual([
       expect.stringContaining('Codex'),
@@ -1125,6 +1125,7 @@ describe('AgentConfigDialog', () => {
       expect.stringContaining('Devin'),
       expect.stringContaining('Bub'),
       expect.stringContaining('Dimcode'),
+      expect.stringContaining('Oh My Pi (OMP)'),
       expect.stringContaining('MiniMax Code'),
     ]);
     expect(getOptionButtons().some((option) => option.textContent?.includes('Lody Agent'))).toBe(
@@ -1133,7 +1134,7 @@ describe('AgentConfigDialog', () => {
     expect(
       getOptionButtons().some((option) => option.textContent?.includes('DeepSeek over Claude Code'))
     ).toBe(false);
-    expect(getOptionButtons()[11]?.textContent).toContain('Custom command');
+    expect(getOptionButtons()[12]?.textContent).toContain('Custom command');
     expect(
       listAddableProviders(i18next.t).some(
         (provider) =>
@@ -1425,7 +1426,7 @@ describe('AgentConfigDialog', () => {
     expect(onSubmit).not.toHaveBeenCalled();
   });
 
-  it.each(['bub', 'dimcode', 'sorbet'])('%s setup retry and refresh', async (agentType) => {
+  it.each(['bub', 'dimcode', 'omp', 'sorbet'])('%s setup retry and refresh', async (agentType) => {
     const workspaceId = 'workspace-bub-test' as WorkspaceId;
     const workspaceSlug = 'workspace-bub-test';
     const agents = createAgentStore();
@@ -1509,6 +1510,10 @@ describe('AgentConfigDialog', () => {
         'curl -fsSL https://bub.build/install.sh | bash -- --preset acp'
       );
       expect(document.body.textContent).toContain('Open install guide');
+    } else if (agentType === 'omp') {
+      expect(document.body.textContent).toContain('Install Oh My Pi on the target machine');
+      expect(document.body.textContent).toContain('Open install guide');
+      expect(document.body.textContent).not.toContain('npm install');
     } else if (agentType === 'dimcode') {
       expect(document.body.textContent).toContain('npm install -g dimcode');
       expect(document.body.textContent).not.toContain('Open install guide');

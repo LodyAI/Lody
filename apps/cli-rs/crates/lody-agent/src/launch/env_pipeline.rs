@@ -179,6 +179,52 @@ fn path_env_key(env: &BTreeMap<String, String>) -> String {
         .unwrap_or_else(|| "Path".to_string())
 }
 
+pub(crate) fn is_bare_command(command: &str) -> bool {
+    !command.is_empty()
+        && !command.contains('\0')
+        && !command.contains('/')
+        && !command.contains('\\')
+}
+
+/// Resolves a bare command through absolute PATH entries only, matching the TS host.
+pub(crate) fn resolve_command_from_path(
+    command: &str,
+    path_override: Option<&str>,
+) -> Option<PathBuf> {
+    if !is_bare_command(command) {
+        return None;
+    }
+    let path_value = path_override?;
+    for entry in std::env::split_paths(path_value) {
+        if entry.as_os_str().is_empty() || !entry.is_absolute() {
+            continue;
+        }
+        let candidate = entry.join(command);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
+pub(super) fn has_user_cli(env: &BTreeMap<String, String>, command: &str) -> bool {
+    let executable = format!("{command}{}", std::env::consts::EXE_SUFFIX);
+    resolve_command_from_path(&executable, env.get(&path_env_key(env)).map(String::as_str))
+        .is_some()
+}
+
 fn normalize_path_entry(entry: &str) -> String {
     let trimmed = entry.trim();
     if trimmed.len() > 1 {

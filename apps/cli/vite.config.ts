@@ -122,6 +122,7 @@ const adapterEntries = {
   'devin-acp': path.resolve(__dirname, 'src/devin-acp-entry.ts'),
   'grok-acp': path.resolve(__dirname, 'src/grok-acp-entry.ts'),
   'minimax-acp': path.resolve(__dirname, 'src/minimax-acp-entry.ts'),
+  'omp-acp': path.resolve(__dirname, 'src/omp-acp-entry.ts'),
 };
 
 export default defineConfig(({ mode }) => ({

@@ -1772,7 +1772,7 @@ pub struct AgentProvidersResult {
     pub review: Option<Value>,
 }
 
-const BUILTIN_PROVIDER_NAMES: [(&str, &str); 10] = [
+const BUILTIN_PROVIDER_NAMES: [(&str, &str); 11] = [
     ("deepseek", "DeepSeek Harness"),
     ("sorbet", "Lody Agent"),
     ("claude", "Claude Code"),
@@ -1783,6 +1783,7 @@ const BUILTIN_PROVIDER_NAMES: [(&str, &str); 10] = [
     ("pi", "Pi"),
     ("bub", "Bub"),
     ("dimcode", "Dimcode"),
+    ("omp", "Oh My Pi (OMP)"),
 ];
 
 pub fn build_agent_providers_list(

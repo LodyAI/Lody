@@ -7,7 +7,7 @@ description: 組み込みプロバイダーごとの標準 ACP 機能と Lody �
 
 Lody は [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) クライアントです。セッション開始時にプロバイダーの ACP アダプターを起動し、`initialize` 中にサポート機能をネゴシエーションして、そのランタイムが対応する機能に合わせて会話 UI を最適化します。
 
-すべての組み込みプロバイダーは共通の **ACP ベースライン**（テキストプロンプト、ストリーミング更新、ツール呼び出し、対話的な権限確認、キャンセル、Lody のファイルシステムおよびターミナルコールバック）を備えています。オプションの ACP 機能と Lody 拡張はプロバイダーによって異なります。
+すべての組み込みプロバイダーは、テキストプロンプト、ストリーミング更新、ツール呼び出し、対話的な権限確認、キャンセルという共通の **ACP 基本機能** を備えています。Oh My Pi は独自のファイル操作・ターミナルツールを使用します。オプションの ACP 機能と Lody 拡張はプロバイダーによって異なります。
 
 ## インタラクティブ機能比較
 
@@ -15,10 +15,10 @@ Lody は [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) クラ�
 
 <AcpSupportMatrixPreview locale="ja" />
 
-### 全 11 組み込みプロバイダーとアダプターリポジトリ
+### 全 12 組み込みプロバイダーとアダプターリポジトリ
 
-- **上のマトリクスに含まれる 10 プロバイダー：**
-  - Lody 管理のアダプターと互換プロキシ：[Claude Code](https://github.com/LodyAI/acp-extension-claude)、[Codex](https://github.com/LodyAI/acp-extension-codex)、[Grok](https://github.com/LodyAI/acp-extension-grok)、[Kimi Code](https://github.com/LodyAI/acp-extension-kimi)、[Devin](https://github.com/LodyAI/acp-extension-devin)、[Pi](https://github.com/LodyAI/acp-extension-pi)、[DeepSeek Harness](https://github.com/LodyAI/acp-extension-dsh)、[MiniMax Code](https://github.com/LodyAI/acp-extension-minimax-code)（ローカルの `mcode` CLI をラップ）。
+- **上のマトリクスに含まれる 11 プロバイダー：**
+  - Lody 管理のアダプターと互換プロキシ：[Claude Code](https://github.com/LodyAI/acp-extension-claude)、[Codex](https://github.com/LodyAI/acp-extension-codex)、[Grok](https://github.com/LodyAI/acp-extension-grok)、[Kimi Code](https://github.com/LodyAI/acp-extension-kimi)、[Devin](https://github.com/LodyAI/acp-extension-devin)、[Oh My Pi](https://github.com/LodyAI/acp-extension-omp)、[Pi](https://github.com/LodyAI/acp-extension-pi)、[DeepSeek Harness](https://github.com/LodyAI/acp-extension-dsh)、[MiniMax Code](https://github.com/LodyAI/acp-extension-minimax-code)（ローカルの `mcode` CLI をラップ）。
   - Lody が起動する外部 ACP サーバー：[Bub](https://github.com/bubbuild/bub) および [Dimcode](https://github.com/arcships/dimcode)。
 - **その他の組み込みプロバイダー（1 種類）：**
   - **Antigravity：** Lody 管理ランタイム。画像入力、コンテキスト、サブスクリプションクォータなどの機能は `initialize` 時に動的にネゴシエーションされます。
@@ -27,11 +27,12 @@ Lody は [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) クラ�
 
 ## 機能ごとの補足
 
-- **バックグラウンドタスク vs スケジュールタスク：** **Claude Code、Codex、Kimi Code、DeepSeek Harness** は**バックグラウンドタスク**を宣言し、**Grok** は**スケジュールタスク**を宣言します。両方を宣言する組み込みプロバイダーはありません。詳しくは[高度なセッション機能](/ja/docs/claude-codex-capabilities#バックグラウンドタスクとフォローアップ提案)をご覧ください。
-- **サブエージェント制御（`◐`）：** **Claude Code** と **Codex** はサブエージェントのライフサイクルイベントのみを報告し、一覧取得・キャンセル・出力照会には対応していません。**Kimi Code**、**Pi**、**DeepSeek Harness**、**Dimcode**、**MiniMax Code** は完全なサブエージェント制御を公開しています。
+- **バックグラウンドタスク vs スケジュールタスク：** **Claude Code、Codex、Kimi Code、DeepSeek Harness** は**バックグラウンドタスク**を宣言し、**Grok** は**スケジュールタスク**を宣言します。**Oh My Pi** は両方を宣言します。詳しくは[高度なセッション機能](/ja/docs/claude-codex-capabilities#バックグラウンドタスクとフォローアップ提案)をご覧ください。
+- **サブエージェント制御（`◐`）：** **Claude Code** と **Codex** はサブエージェントのライフサイクルイベントのみを報告し、一覧取得・キャンセル・出力照会には対応していません。**Kimi Code**、**Pi**、**DeepSeek Harness**、**Oh My Pi**、**Dimcode**、**MiniMax Code** は完全なサブエージェント制御を公開しています。
+- 他のプロセスが OMP セッションを保持している場合、直近の完了済みターンからのみ分岐できます。
 - **Kimi Code のセッションタイトル：** インストールされている Kimi エンジンがネイティブのタイトル生成に対応している場合にのみ広告されます。非対応の場合は Lody 側でタイトルを生成します。
 - **DeepSeek Harness の画像入力（`◐`）：** モデル依存です。選択したモデルが画像入力対応を宣言している場合にのみ自動で有効になります。デスクトップ・モバイル・共有ホストをまたいだ DeepSeek Harness の ACP 挙動と Claude Code・Codex との比較については、[DeepSeek Harness をデスクトップ・モバイル・共有ホストで使う](/ja/blog/guides/deepseek-harness-desktop-mobile-remote/)をご覧ください。
-- **MCP トランスポート：** `stdio` MCP は、Streamable HTTP と SSE を広告しつつ `stdio` MCP を非対応と報告する **Dimcode** を除くすべてのプロバイダーで標準 ACP ベースラインに含まれます。Lody 側で構成するカスタムサーバーについては [MCP サーバー](/ja/docs/mcp)をご覧ください。
+- Oh My Pi は MCP Apps v1 のネゴシエーション後に ACP 経由でホストのツールを使用し、`stdio`、HTTP、SSE のサーバー設定を無視します。Dimcode は HTTP と SSE のみに対応します。詳しくは[MCP サーバー](/ja/docs/mcp)をご覧ください。
 - **プロキシと外部サーバー：** **Devin**、**Grok**、**MiniMax Code** では、標準 ACP 機能がアップストリームランタイムを反映し、Lody 拡張行が Lody 互換プロキシによる追加機能を反映します。**Bub** と **Dimcode** は宣言している Lody 拡張を直接実装しています。
 
 Lody はセッション開始のたびにネゴシエーション応答を読み取るため、プロバイダーランタイムをアップグレードするとドキュメントの更新を待たずに新しい UI 機能が即座に有効になることがあります。

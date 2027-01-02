@@ -115,6 +115,18 @@ its first output or exit.
   retained failure. [Decision](../../../../.agents/notes/implemented/architecture/2026-10-10-effect-login-shell-probe.md).
 - `fixtures/` — synthetic test fixtures.
 
+## Builtin OMP
+
+The `omp` Provider launches the bundled `omp-acp.js` entry. The adapter owns the
+stdio RPC child and negotiates the Core extensions. The execution machine supplies
+`omp` (`omp.exe` on Windows), its model settings and credentials. The CLI and Rust
+launcher both check the final PATH before opening a session. Missing OMP leaves a
+retryable setup row. After updating OMP, refresh the Provider to rediscover models
+and capabilities. The adapter version in the launch catalog tracks the packaged
+adapter, independently of the user's CLI version.
+
+[Adapter ownership and history compatibility](../../../../.agents/notes/implemented/architecture/2027-01-02-builtin-omp.md)
+
 ## Background
 
 ### ACP file errors

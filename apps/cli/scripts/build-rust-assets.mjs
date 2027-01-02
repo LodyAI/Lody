@@ -15,7 +15,7 @@ export const RUST_ASSET_ENTRIES = {
   'cloudflared-worker.js': 'src/preview/cloudflared-worker.ts',
   'sorbet-control.js': 'src/sorbet-control-entry.ts',
   ...Object.fromEntries(
-    ['codex', 'claude', 'grok', 'deepseek', 'devin', 'minimax'].map((name) => [
+    ['codex', 'claude', 'grok', 'deepseek', 'devin', 'minimax', 'omp'].map((name) => [
       `${name}-acp.js`,
       `src/${name}-acp-entry.ts`,
     ])

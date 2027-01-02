@@ -22,6 +22,7 @@ import { REGISTRY_AGENT_ICON_SVGS } from './registry-agent-icons';
 import { ICON_GLYPH_BOX_CLASS, iconSurface } from './surface';
 import bubSvg from '@/assets/bub.svg?raw';
 import dimcodeSvg from '@/assets/dimcode.svg?raw';
+import ompSvg from '@/assets/omp.svg?raw';
 import mcodeLogoSvg from '@/assets/mcode-logo.svg?raw';
 import lodyAgentMarkSvg from '@/assets/lody-agent.svg?raw';
 
@@ -144,6 +145,9 @@ export function AgentIcon({
           className={inlineGlyphClass}
         />
       );
+    }
+    if (resolvedAgentType === 'omp') {
+      return <InlineSvg fillParent raw={ompSvg} className={inlineGlyphClass} />;
     }
     if (resolvedAgentType === 'grok') {
       const grokRaw = REGISTRY_AGENT_ICON_SVGS['grok-build'];

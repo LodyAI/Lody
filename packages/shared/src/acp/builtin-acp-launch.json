@@ -127,6 +127,19 @@
       "authArgs": null
     },
     {
+      "agentType": "omp",
+      "kind": "bundled-adapter-node",
+      "adapterFile": "omp-acp.js",
+      "command": "omp",
+      "packageVersion": "0.1.0",
+      "runtimeName": null,
+      "overrideKey": null,
+      "exeEnvKey": null,
+      "defaultArgs": [],
+      "staticEnv": {},
+      "authArgs": null
+    },
+    {
       "agentType": "sorbet",
       "kind": "sorbet-connector",
       "adapterFile": "stdio-cli.js",

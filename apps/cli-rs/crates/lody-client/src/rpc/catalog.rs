@@ -1596,8 +1596,8 @@ pub(super) async fn handle_agent_provider_operation(
 // `runtime/provider-detail.ts`, `runtime/provider-rpc.ts`).
 // ---------------------------------------------------------------------------
 
-const BUILTIN_AGENT_TYPES: [&str; 10] = [
-    "deepseek", "sorbet", "claude", "codex", "kimi", "grok", "devin", "pi", "bub", "dimcode",
+const BUILTIN_AGENT_TYPES: [&str; 11] = [
+    "deepseek", "sorbet", "claude", "codex", "kimi", "grok", "devin", "pi", "bub", "dimcode", "omp",
 ];
 const PROVIDER_OVERRIDE_KEYS: [&str; 7] = [
     "codexPath",

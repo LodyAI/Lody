@@ -468,7 +468,12 @@ pub(crate) fn resolve_builtin_raw(
                 command: PathBuf::from(if is_npx { "npx" } else { "node" }),
                 args,
                 env,
-                source_version: format!("builtin-{}:bundled", spec.agent_type),
+                source_version: match (&spec.package_version, &spec.command) {
+                    (Some(version), Some(cli)) => {
+                        format!("builtin-{}-acp:{version}+local-{cli}", spec.agent_type)
+                    }
+                    _ => format!("builtin-{}:bundled", spec.agent_type),
+                },
                 is_npx,
             }
         }

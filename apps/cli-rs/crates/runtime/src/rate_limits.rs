@@ -28,6 +28,7 @@ const BUILTIN_RATE_LIMIT_CLI_TYPES: &[&str] = &[
     "devin",
     "bub",
     "dimcode",
+    "omp",
     "minimax",
 ];
 
