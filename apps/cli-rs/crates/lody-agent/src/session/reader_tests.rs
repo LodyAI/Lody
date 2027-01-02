@@ -2141,3 +2141,181 @@ fn external_mcp_redaction_preserves_session_and_auth_failures() {
     assert_eq!(open("session/load", auth.clone()), redacted);
     assert_eq!(open("session/resume", auth), redacted);
 }
+
+#[test]
+fn antigravity_silent_compact_emits_compaction_tool_call_only_when_checkpoint_appends() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let script = temp.path().join("agy-compact-agent.js");
+    let brain_dir = temp.path().join("agy-home").join("agy-data").join("brain");
+    let transcript_path = brain_dir
+        .join("agy-c1")
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    std::fs::write(
+        &script,
+        r#"
+const fs = require('node:fs');
+const path = require('node:path');
+const readline = require('node:readline');
+const transcriptPath = process.argv[2];
+const rl = readline.createInterface({ input: process.stdin });
+const send = (msg) => process.stdout.write(JSON.stringify(msg) + '\n');
+let promptCount = 0;
+
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.6.1' },
+        agentCapabilities: {},
+      },
+    });
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-c1' } });
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'agy-c1',
+        update: {
+          sessionUpdate: 'available_commands_update',
+          availableCommands: [{ name: 'compact', description: 'Compact now' }],
+        },
+      },
+    });
+  } else if (msg.method === 'session/prompt') {
+    promptCount += 1;
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'agy-c1',
+        update: { sessionUpdate: 'usage_update', used: 1000, size: 100000 },
+      },
+    });
+    if (promptCount === 2) {
+      fs.mkdirSync(path.dirname(transcriptPath), { recursive: true });
+      fs.appendFileSync(
+        transcriptPath,
+        JSON.stringify({ step_index: 1, type: 'CHECKPOINT', summary: 'private summary' }) + '\n',
+        'utf8'
+      );
+    }
+    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+  } else if (msg.method === 'session/close') {
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+  }
+});
+"#,
+    )
+    .expect("write script");
+
+    struct CaptureSink {
+        events: parking_lot::Mutex<Vec<AcpInboundEvent>>,
+        done_tx: std::sync::mpsc::Sender<()>,
+    }
+    impl AcpEventSink for CaptureSink {
+        fn on_acp_event(&self, event: AcpInboundEvent) {
+            let is_done = matches!(event, AcpInboundEvent::PromptFinished { .. });
+            self.events.lock().push(event);
+            if is_done {
+                self.done_tx.send(()).log_warn_if_err("agy_compact.done");
+            }
+        }
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sink = Arc::new(CaptureSink {
+        events: parking_lot::Mutex::new(Vec::new()),
+        done_tx: tx,
+    });
+    let session = crate::session::StdioAcpSession::spawn(
+        &lody_ports::AcpSpawnSpec {
+            adapter_id: "builtin:antigravity".to_string(),
+            command: std::path::PathBuf::from("node"),
+            args: vec![
+                script.to_string_lossy().into_owned(),
+                transcript_path.to_string_lossy().into_owned(),
+                "--gemini-dir".to_string(),
+                temp.path().join("agy-home").to_string_lossy().into_owned(),
+                "--app-data-dir".to_string(),
+                "agy-data".to_string(),
+            ],
+            cwd: temp.path().to_path_buf(),
+            env: std::collections::BTreeMap::new(),
+            mcp_mounts: vec![],
+            resume_session_id: None,
+            session_config: None,
+        },
+        Arc::clone(&sink) as Arc<dyn AcpEventSink>,
+        Duration::from_secs(10),
+    )
+    .expect("spawn session");
+
+    // Wait until available_commands_update lands so native /compact is known.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !session
+        .rpc
+        .state
+        .lock()
+        .router_obs
+        .available_commands
+        .iter()
+        .any(|c| c.get("name").and_then(Value::as_str) == Some("compact"))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for commands"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // Turn 1: no CHECKPOINT written -> no compaction ToolCallDetail.
+    lody_ports::AcpSessionPort::send_prompt(&session, "/compact").expect("send turn 1");
+    rx.recv_timeout(std::time::Duration::from_secs(5))
+        .expect("turn 1 done");
+    {
+        let evs = sink.events.lock();
+        assert!(
+            !evs.iter()
+                .any(|e| matches!(e, AcpInboundEvent::ToolCallDetail { .. }))
+        );
+    }
+    sink.events.lock().clear();
+
+    // Turn 2: CHECKPOINT appended -> completed context_compaction emitted before PromptFinished.
+    lody_ports::AcpSessionPort::send_prompt(&session, "/compact").expect("send turn 2");
+    rx.recv_timeout(std::time::Duration::from_secs(5))
+        .expect("turn 2 done");
+    let evs = sink.events.lock().clone();
+    let tc_idx = evs
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                AcpInboundEvent::ToolCallDetail {
+                    tool_call_id,
+                    status,
+                    meta,
+                    ..
+                } if tool_call_id.starts_with("antigravity-compaction:")
+                    && status == "completed"
+                    && meta.as_ref().and_then(|m| m.pointer("/lody/activity/kind"))
+                        == Some(&json!("context_compaction"))
+            )
+        })
+        .expect("expected synthetic context_compaction ToolCallDetail");
+    let done_idx = evs
+        .iter()
+        .position(|e| matches!(e, AcpInboundEvent::PromptFinished { stop_reason } if stop_reason == "end_turn"))
+        .expect("expected PromptFinished");
+    assert!(tc_idx < done_idx);
+    assert!(!format!("{evs:?}").contains("private summary"));
+
+    session.rpc.shutdown();
+}
