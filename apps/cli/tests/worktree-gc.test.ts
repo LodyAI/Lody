@@ -986,6 +986,126 @@ describe('WorktreeGarbageCollector', () => {
       }
     });
 
+    it('skips artifact dirs inside uninitialized or deinitialized submodules without error while still cleaning initialized submodules', async () => {
+      const sessionId = 'gc-submodule-artifacts' as SessionId;
+      const { worktree } = await createLocalWorktree(sessionId);
+      const root = worktree.hostPath;
+      const allowFile = ['-c', 'protocol.file.allow=always'];
+
+      const { remoteBareDir: deinitRemote } = createRemoteRepo(
+        path.join(testDir, 'artifact-sub-deinit'),
+        'main'
+      );
+      const { remoteBareDir: initRemote, sourceDir: initSeed } = createRemoteRepo(
+        path.join(testDir, 'artifact-sub-init'),
+        'main'
+      );
+      const { remoteBareDir: nestedRemote } = createRemoteRepo(
+        path.join(testDir, 'artifact-sub-nested'),
+        'main'
+      );
+      fs.writeFileSync(path.join(initSeed, '.gitignore'), 'dist/\n');
+      runGit(initSeed, ['add', '.gitignore']);
+      gitCommit(initSeed, 'ignore dist');
+      runGit(initSeed, [
+        ...allowFile,
+        'submodule',
+        'add',
+        '-b',
+        'main',
+        toFileUrl(nestedRemote),
+        'nested/uninit',
+      ]);
+      gitCommit(initSeed, 'add nested submodule');
+      runGit(initSeed, ['push', 'origin', 'HEAD:main']);
+
+      fs.writeFileSync(path.join(root, '.gitignore'), 'dist/\nnode_modules/\nbuild/\n');
+      runGit(root, ['add', '.gitignore']);
+      runGit(root, [
+        ...allowFile,
+        'submodule',
+        'add',
+        '-b',
+        'main',
+        toFileUrl(deinitRemote),
+        'vendor/deinit-sub',
+      ]);
+      runGit(root, [
+        ...allowFile,
+        'submodule',
+        'add',
+        '-b',
+        'main',
+        toFileUrl(initRemote),
+        'vendor/init-sub',
+      ]);
+      gitCommit(root, 'add submodules');
+      runGit(root, ['submodule', 'deinit', '-q', '-f', 'vendor/deinit-sub']);
+
+      // Leftover artifact dirs inside the deinitialized submodule (no .git inside).
+      fs.mkdirSync(path.join(root, 'vendor', 'deinit-sub', 'dist'), { recursive: true });
+      fs.writeFileSync(path.join(root, 'vendor', 'deinit-sub', 'dist', 'bundle.js'), 'keep');
+      fs.mkdirSync(path.join(root, 'vendor', 'deinit-sub', 'node_modules', 'pkg'), {
+        recursive: true,
+      });
+      fs.writeFileSync(
+        path.join(root, 'vendor', 'deinit-sub', 'node_modules', 'pkg', 'index.js'),
+        'keep'
+      );
+
+      // Leftover artifact dir inside an uninitialized nested submodule of an initialized submodule.
+      fs.mkdirSync(path.join(root, 'vendor', 'init-sub', 'nested', 'uninit', 'build'), {
+        recursive: true,
+      });
+      fs.writeFileSync(
+        path.join(root, 'vendor', 'init-sub', 'nested', 'uninit', 'build', 'out.o'),
+        'keep'
+      );
+
+      // Cleanable artifact dirs: root dist, sibling sharing prefix with submodule, and initialized submodule dist.
+      fs.mkdirSync(path.join(root, 'dist'), { recursive: true });
+      fs.writeFileSync(path.join(root, 'dist', 'root.js'), 'clean');
+      fs.mkdirSync(path.join(root, 'vendor', 'deinit-sub-extra', 'dist'), { recursive: true });
+      fs.writeFileSync(path.join(root, 'vendor', 'deinit-sub-extra', 'dist', 'extra.js'), 'clean');
+      fs.mkdirSync(path.join(root, 'vendor', 'init-sub', 'dist'), { recursive: true });
+      fs.writeFileSync(path.join(root, 'vendor', 'init-sub', 'dist', 'sub.js'), 'clean');
+
+      const result = await cleanWorktreeArtifacts(root);
+      expect(result.errors).toEqual([]);
+      expect(result.aborted).toBe(false);
+      expect(result.deletedPaths.sort()).toEqual(
+        [
+          path.join(root, 'dist'),
+          path.join(root, 'vendor', 'deinit-sub-extra', 'dist'),
+          path.join(root, 'vendor', 'init-sub', 'dist'),
+        ].sort()
+      );
+      expect(fs.existsSync(path.join(root, 'vendor', 'deinit-sub', 'dist', 'bundle.js'))).toBe(
+        true
+      );
+      expect(
+        fs.existsSync(path.join(root, 'vendor', 'deinit-sub', 'node_modules', 'pkg', 'index.js'))
+      ).toBe(true);
+      expect(
+        fs.existsSync(path.join(root, 'vendor', 'init-sub', 'nested', 'uninit', 'build', 'out.o'))
+      ).toBe(true);
+
+      // GC sweep must mark the worktree clean and not enter a retry loop.
+      const settledAt = 1_000_000;
+      const { gc } = createGc(
+        {
+          [sessionId]: {
+            kind: 'settled',
+            meta: sessionMeta(sessionId, { settledAt }),
+            settledSinceMs: settledAt,
+          },
+        },
+        { now: () => settledAt + SETTLED_ARTIFACT_CLEANUP_GRACE_MS }
+      );
+      const sweep = await gc.sweep();
+      expect(sweep.failed).toEqual([]);
+    });
+
     it('records an artifact-cleaned marker on cleanup, aborts if owner leaves settled mid-sweep, and honors grace after unpinning', async () => {
       const sessionId = 'gc-marker-and-unpin' as SessionId;
       const { worktree } = await createLocalWorktree(sessionId);

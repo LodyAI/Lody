@@ -1031,8 +1031,9 @@ describe('spawnAcpProcess ELECTRON_RUN_AS_NODE handling', () => {
     vi.unstubAllEnvs();
   });
 
-  it('preserves ELECTRON_RUN_AS_NODE when spawning process.execPath and strips it for other commands', () => {
+  it('preserves ELECTRON_RUN_AS_NODE and ELECTRON_NO_ASAR when spawning process.execPath and strips them for other commands', () => {
     vi.stubEnv('ELECTRON_RUN_AS_NODE', '1');
+    vi.stubEnv('ELECTRON_NO_ASAR', '1');
     const captured: Array<{ command: string; env: NodeJS.ProcessEnv | undefined }> = [];
     const spawnImpl = ((
       command: string,
@@ -1056,7 +1057,7 @@ describe('spawnAcpProcess ELECTRON_RUN_AS_NODE handling', () => {
       cliType: 'builtin',
       agentType: 'antigravity',
       workdir: os.tmpdir(),
-      env: { ELECTRON_RUN_AS_NODE: '1' },
+      env: { ELECTRON_RUN_AS_NODE: '1', ELECTRON_NO_ASAR: '1' },
       command: '/selected/agy',
       args: ['acp'],
       spawnImpl,
@@ -1064,6 +1065,8 @@ describe('spawnAcpProcess ELECTRON_RUN_AS_NODE handling', () => {
 
     expect(captured).toHaveLength(2);
     expect(captured[0]?.env?.ELECTRON_RUN_AS_NODE).toBe('1');
+    expect(captured[0]?.env?.ELECTRON_NO_ASAR).toBe('1');
     expect(captured[1]?.env?.ELECTRON_RUN_AS_NODE).toBeUndefined();
+    expect(captured[1]?.env?.ELECTRON_NO_ASAR).toBeUndefined();
   });
 });

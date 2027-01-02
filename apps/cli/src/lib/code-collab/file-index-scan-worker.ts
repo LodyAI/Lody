@@ -1,3 +1,4 @@
+import '@/utils/disable-electron-asar';
 import type { MessagePort } from 'node:worker_threads';
 import { opendir } from 'node:fs/promises';
 import path from 'node:path';

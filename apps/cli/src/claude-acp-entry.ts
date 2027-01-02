@@ -1,3 +1,4 @@
+import './utils/disable-electron-asar';
 import { resolveSettings } from '@anthropic-ai/claude-agent-sdk';
 import { serveAcp, type AcpProtocols } from 'acp-extension-claude';
 import { homedir } from 'node:os';
@@ -5,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { installAcpAdapterHttpProxySupport } from './utils/acp-http-proxy';
 
 delete process.env.ELECTRON_RUN_AS_NODE;
+delete process.env.ELECTRON_NO_ASAR;
 
 function normalizeClaudeConfigDirEnv(raw: string | undefined): void {
   if (raw === undefined) return;

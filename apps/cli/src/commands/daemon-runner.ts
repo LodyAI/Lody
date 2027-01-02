@@ -156,6 +156,7 @@ function launchLodyStart(
   };
   delete env.LODY_ELECTRON_BOOTSTRAP;
   delete env.ELECTRON_RUN_AS_NODE;
+  delete env.ELECTRON_NO_ASAR;
   delete env[DAEMON_RUNNER_READY_FD_ENV];
   // The Worker stays in the watchdog's process group: the Supervisor owns its
   // shutdown through `requestShutdown` and signals to the exact child.

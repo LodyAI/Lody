@@ -1,3 +1,4 @@
+import './utils/disable-electron-asar';
 import * as addon from '@loro-dev/loro-repo-engine';
 import { runNativeRepoHost } from '@lody/shared/node/native-repo-host';
 

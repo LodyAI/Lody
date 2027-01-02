@@ -329,6 +329,36 @@ export async function readGit(cwd: string, args: string[]): Promise<string> {
   );
 }
 
+const parseSubmodulePathsFromStage = (output: string): string[] => {
+  const paths: string[] = [];
+  for (const line of output.split('\0')) {
+    if (!line.startsWith('160000 ')) continue;
+    const tabIndex = line.indexOf('\t');
+    if (tabIndex === -1) continue;
+    const rawPath = line.slice(tabIndex + 1).replace(/\/+$/u, '');
+    if (rawPath) paths.push(rawPath);
+  }
+  return Array.from(new Set(paths));
+};
+
+export async function listGitSubmodulePaths(repoRoot: string): Promise<string[]> {
+  const output = await readGit(path.resolve(repoRoot), ['ls-files', '-z', '--stage']);
+  return parseSubmodulePathsFromStage(output);
+}
+
+const isPathInSubmodule = (
+  repoRoot: string,
+  targetPath: string,
+  submodulePaths: readonly string[]
+): boolean => {
+  if (submodulePaths.length === 0) return false;
+  const rel = path
+    .relative(path.resolve(repoRoot), path.resolve(targetPath))
+    .split(path.sep)
+    .join('/');
+  return submodulePaths.some((submodule) => rel === submodule || rel.startsWith(`${submodule}/`));
+};
+
 export async function isGitIgnored(repoRoot: string, targetPath: string): Promise<boolean> {
   const resolvedRoot = path.resolve(repoRoot);
   const resolvedTarget = path.resolve(targetPath);
@@ -410,6 +440,20 @@ export async function cleanWorktreeArtifacts(
     planned.push(candidate);
   }
   result.scannedDirs = planned.length;
+  const submodulePathsByRepo = new Map<string, readonly string[]>();
+  const getSubmodulePaths = async (repoRoot: string): Promise<readonly string[] | null> => {
+    if (options.isGitIgnored) return null;
+    const cached = submodulePathsByRepo.get(repoRoot);
+    if (cached !== undefined) return cached;
+    try {
+      const paths = await listGitSubmodulePaths(repoRoot);
+      submodulePathsByRepo.set(repoRoot, paths);
+      return paths;
+    } catch {
+      // Fall through to `checkIgnored` so genuine Git repository errors still surface.
+      return null;
+    }
+  };
 
   for (const targetPath of planned) {
     if (await shouldAbort?.()) {
@@ -435,6 +479,15 @@ export async function cleanWorktreeArtifacts(
 
     const repoRoot = await findGitRootWithinBoundary(path.dirname(targetPath), resolvedRoot);
     if (!repoRoot) {
+      result.skippedPaths += 1;
+      continue;
+    }
+
+    // An uninitialized or deinitialized submodule has no `.git`, so `findGitRootWithinBoundary`
+    // resolves to its parent repository where `git check-ignore` rejects submodule pathspecs
+    // with exit 128 and without the submodule's own ignore rules we cannot prove safety.
+    const submodulePaths = await getSubmodulePaths(repoRoot);
+    if (submodulePaths && isPathInSubmodule(repoRoot, targetPath, submodulePaths)) {
       result.skippedPaths += 1;
       continue;
     }

@@ -321,6 +321,7 @@ void test('default environment never selects bundled Rust CLI even when Rust bin
   assert.equal(spawned[0].command, process.execPath)
   assert.deepEqual([...spawned[0].args], [fixture.nodeDistEntry, '--version'])
   assert.equal(spawned[0].options.env.ELECTRON_RUN_AS_NODE, '1')
+  assert.equal(spawned[0].options.env.ELECTRON_NO_ASAR, '1')
 })
 
 void test('the embedded CLI is launched with the resolved Rust Engine flags and this process keeps its own environment', async (t) => {
@@ -426,6 +427,7 @@ void test('LODY_CLI_RUNTIME=rust selects bundled Rust CLI binary in precedence o
   assert.equal(spawned[0].command, fixture.rustPackagedBin)
   assert.deepEqual([...spawned[0].args], ['--version'])
   assert.equal(spawned[0].options.env.ELECTRON_RUN_AS_NODE, undefined)
+  assert.equal(spawned[0].options.env.ELECTRON_NO_ASAR, undefined)
 })
 
 void test('LODY_CLI_RUNTIME=node forces Node CLI even when Rust binary and LODY_RUST_CLI_BIN exist', async (t) => {
@@ -473,6 +475,7 @@ void test('LODY_CLI_RUNTIME=node forces Node CLI even when Rust binary and LODY_
   assert.equal(spawned[0].command, process.execPath)
   assert.deepEqual([...spawned[0].args], [fixture.nodeStagedEntry, '--version'])
   assert.equal(spawned[0].options.env.ELECTRON_RUN_AS_NODE, '1')
+  assert.equal(spawned[0].options.env.ELECTRON_NO_ASAR, '1')
 })
 
 void test('LODY_CLI_RUNTIME=rust falls back to Node CLI when no Rust binary exists on disk', async (t) => {

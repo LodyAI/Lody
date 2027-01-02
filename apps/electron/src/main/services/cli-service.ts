@@ -1111,7 +1111,11 @@ interface EmbeddedEngine {
 export async function bundledNativeRepoHostLauncher(): Promise<NativeRepoHostLauncher> {
   const entry = resolveBundledCliEntry()
   if (!entry) throw new Error(`Bundled CLI not found (${BUNDLED_CLI_ENTRY_FILE})`)
-  const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    ELECTRON_RUN_AS_NODE: '1',
+    ELECTRON_NO_ASAR: '1'
+  }
   const proxyEnv = hasProxyEnv(env)
     ? {}
     : await resolveSystemProxyEnvCached(buildSystemProxyProbeUrls())
@@ -2519,7 +2523,7 @@ export class CliService {
       ...nativeEngineDaemonEnv(),
       ...appServerCutoverChildEnv(),
       ...(options?.envOverrides ?? {}),
-      ...(target.kind === 'node' ? { ELECTRON_RUN_AS_NODE: '1' } : {})
+      ...(target.kind === 'node' ? { ELECTRON_RUN_AS_NODE: '1', ELECTRON_NO_ASAR: '1' } : {})
     }
     if (shellEnv !== null && env.LODY_DISABLE_SHELL_ENV === undefined) {
       // Electron already resolved and merged the user's login-shell environment;

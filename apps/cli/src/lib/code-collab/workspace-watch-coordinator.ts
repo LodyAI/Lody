@@ -91,8 +91,9 @@ const MINIMAL_ENV_NAMES = [
   'LANG',
   'LC_ALL',
   // The packaged Electron CLI runs through Lody Helper as a Node runtime.
-  // Dropping this flag turns the watch worker spawn into a second GUI app launch.
+  // Dropping these flags either launches a second GUI app or re-enables ASAR fs wrapping.
   'ELECTRON_RUN_AS_NODE',
+  'ELECTRON_NO_ASAR',
   'SystemRoot',
   'WINDIR',
   'ComSpec',

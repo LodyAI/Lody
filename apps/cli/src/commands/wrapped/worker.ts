@@ -1,3 +1,4 @@
+import '@/utils/disable-electron-asar';
 import { parentPort, workerData } from 'node:worker_threads';
 import type { WorkerJob, WorkerMessage, WorkerTaskResult } from './scan';
 import { readAll } from './scan';

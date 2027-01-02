@@ -26,9 +26,10 @@ export function withoutElectronBootstrapCredentials(env: NodeJS.ProcessEnv): Nod
 
 /**
  * Desktop launches the embedded CLI via the Electron binary with
- * `ELECTRON_RUN_AS_NODE=1`. Non-Electron children must not inherit it, while
- * children spawned through `process.execPath` must keep it so packaged macOS
- * Electron Helpers run as Node instead of exiting with code 64.
+ * `ELECTRON_RUN_AS_NODE=1` and `ELECTRON_NO_ASAR=1`. Non-Electron children must
+ * not inherit either flag, while children spawned through `process.execPath`
+ * must keep them so packaged macOS Electron Helpers run as plain Node without
+ * ASAR `fs` hijacking instead of exiting with code 64.
  */
 export function resolveElectronRunAsNodeEnv(
   command: string,
@@ -38,8 +39,15 @@ export function resolveElectronRunAsNodeEnv(
   const flag = process.env.ELECTRON_RUN_AS_NODE;
   if (flag && command === process.execPath) {
     childEnv.ELECTRON_RUN_AS_NODE = flag;
+    const noAsar = process.env.ELECTRON_NO_ASAR;
+    if (noAsar) {
+      childEnv.ELECTRON_NO_ASAR = noAsar;
+    } else {
+      delete childEnv.ELECTRON_NO_ASAR;
+    }
   } else {
     delete childEnv.ELECTRON_RUN_AS_NODE;
+    delete childEnv.ELECTRON_NO_ASAR;
   }
   return childEnv;
 }

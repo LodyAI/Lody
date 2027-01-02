@@ -531,6 +531,7 @@ export async function queryLocalAcpRateLimits(options: StartLocalAcpAgentOptions
     );
     const quotaArgs = ['--print', '/usage', '--output-format', 'json'];
     delete env.ELECTRON_RUN_AS_NODE;
+    delete env.ELECTRON_NO_ASAR;
     let quotaChild: ChildProcess | undefined;
     const output = await runPromiseSquashedLegacy(
       runCommandOk({
@@ -804,8 +805,9 @@ async function startLocalAcpProtocol<T>(
     logger: options.logger,
     signal: options.signal,
   });
-  /** Desktop launches the CLI under ELECTRON_RUN_AS_NODE; probed/spawned agents are normal Node processes and must not inherit it. */
+  /** Desktop launches the CLI under ELECTRON_RUN_AS_NODE / ELECTRON_NO_ASAR; probed/spawned agents are normal Node processes and must not inherit them. */
   delete mergedStartupEnv.ELECTRON_RUN_AS_NODE;
+  delete mergedStartupEnv.ELECTRON_NO_ASAR;
   const envWithAcpStartup = isTitleAgentCodexRun
     ? withTitleAgentCodexConfig(mergedStartupEnv)
     : mergedStartupEnv;
