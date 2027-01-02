@@ -33,6 +33,33 @@ export const Available: Story = {
     ),
   },
 };
+export const StandardSelected: Story = {
+  args: {
+    creationOptions: (
+      <E2eeWorkspaceCreationOption
+        selected={false}
+        supported
+        disabled={false}
+        paidRequired={false}
+        onChange={fn()}
+      />
+    ),
+  },
+};
+export const Creating: Story = {
+  args: {
+    creating: true,
+    creationOptions: (
+      <E2eeWorkspaceCreationOption
+        selected
+        supported
+        disabled
+        paidRequired={false}
+        onChange={fn()}
+      />
+    ),
+  },
+};
 export const UnsupportedHost: Story = {
   args: {
     creationOptions: (
