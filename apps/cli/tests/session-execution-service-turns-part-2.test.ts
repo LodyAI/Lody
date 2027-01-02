@@ -32,7 +32,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { AcpAuthenticationManager } from '../src/agent/acp-authentication';
-import { AcpAuthenticationRequiredError } from '../src/agent/agent-client';
+import { AcpAuthenticationRequiredError, AgentClient } from '../src/agent/agent-client';
 import * as codexProfiles from '../src/agent/codex-profile-store';
 import { dispatchQuotaSchedule } from '../src/automations/compat/quota-schedule';
 import {
@@ -4850,6 +4850,94 @@ describe('Operation Inbox execution boundary', () => {
         })
       );
     } finally {
+      await f.close();
+    }
+  });
+
+  it('projects pre-send disconnected AgentClient prompts on Inbox batches as not_submitted instead of silent agent_no_output or unknown', async () => {
+    const f = inboxExecutionFixture(async () => ({ stopReason: 'end_turn' }));
+    const outcomes: TurnOutcomeFact[] = [];
+    const batchStatuses: string[] = [];
+    const finalBatchStatusRecorded = createDeferred<void>();
+    const apply = f.doc.sessionData.commands.applyHistoryAction.bind(f.doc.sessionData.commands);
+    vi.spyOn(f.doc.sessionData.commands, 'applyHistoryAction').mockImplementation(
+      async (action) => {
+        if (action.kind === 'operation-batch-status') {
+          batchStatuses.push(action.status);
+          if (action.status !== 'submitted') finalBatchStatusRecorded.resolve();
+        }
+        return await apply(action);
+      }
+    );
+    f.deps.turnFinalization.onTurnOutcome = async (fact) => {
+      outcomes.push(fact);
+    };
+    const silentLogger = {
+      debug: () => {},
+      info: () => {},
+      warn: () => {},
+      error: () => {},
+      trace: () => {},
+    };
+    const realClient = new AgentClient({
+      sessionId: f.message.sessionId,
+      logger: silentLogger as never,
+      onUpdateMessage: () => {},
+      onPermissionRequest: async () => ({ outcome: { outcome: 'cancelled' } }) as never,
+    });
+    (realClient as unknown as { acpSessionId: string }).acpSessionId = f.session.acpSessionId!;
+    (realClient as unknown as { transport: unknown }).transport = {
+      kind: 'v2',
+      connection: { protocolVersion: 2, close: () => {} },
+      ports: {},
+      capabilities: { protocolVersion: 2 },
+      supportsResume: true,
+      supportsClose: false,
+      supportsFork: false,
+      supportsForkAtTurn: false,
+      supportsAdditionalDirectories: false,
+    };
+    realClient.getSessionRuntime().setActiveWireSessionSync(f.session.acpSessionId as never);
+    const origBuildBlocks = f.deps.buildAcpPromptBlocks;
+    f.deps.buildAcpPromptBlocks = async (args) => {
+      realClient.handleUnexpectedProcessExit(1, null);
+      return await origBuildBlocks(args);
+    };
+    Object.assign(f.session, { agentClient: realClient });
+
+    try {
+      f.add('disconnect-before-send-batch', 0, ['human-input']);
+      await f.accept();
+      await f.service.continueSession(f.message, {
+        notificationAudience: { kind: 'user' },
+      });
+      await finalBatchStatusRecorded.promise;
+
+      expect(batchStatuses).toEqual(['submitted', 'not_submitted']);
+      const failureNotices = (await (await createSessionBackend(f.doc)).readHistory())
+        .filter((entry) => entry.role === 'system')
+        .flatMap((entry) => entry.items ?? []);
+      expect(failureNotices).toContainEqual(
+        expect.objectContaining({
+          type: 'system_notice',
+          name: 'chat_failed',
+          meta: expect.objectContaining({ reason: 'agent_disconnected' }),
+        })
+      );
+      expect(failureNotices).not.toContainEqual(
+        expect.objectContaining({
+          type: 'system_notice',
+          name: 'chat_failed',
+          meta: expect.objectContaining({ reason: 'agent_no_output' }),
+        })
+      );
+      expect(outcomes).toContainEqual(
+        expect.objectContaining({
+          outcome: { kind: 'failed', code: 'agent_disconnected' },
+        })
+      );
+    } finally {
+      await realClient.shutdownRuntime();
       await f.close();
     }
   });

@@ -164,6 +164,7 @@ import {
 } from './drivers/v2/v2-legacy-compat';
 import { registerOutOfProcessLodyMcpOverAcp } from './drivers/v2/mcp-over-acp-bridge';
 import {
+  AgentPromptDisconnectedBeforeSendError,
   AgentPromptRejectedBeforeInsertError,
   AgentPromptTransportAmbiguousError,
 } from './runtime/session-runtime';
@@ -3598,8 +3599,10 @@ export class AgentClient {
       this.ensureSessionMatch(sessionId);
       const transport = this.transport;
       if (transport.kind === 'disconnected') {
-        span.end({ outcome: 'undefined-promise' });
-        return undefined;
+        throw new AgentPromptDisconnectedBeforeSendError({
+          sessionId: String(sessionId),
+          message: 'ACP connection closed: transport disconnected before prompt submission',
+        });
       }
       const abortSignal = options?.signal;
       if (abortSignal?.aborted) {
@@ -3701,8 +3704,10 @@ export class AgentClient {
         this.logger.error(
           `[${this.options.sessionId}] connection.prompt returned undefined - connection may be closed`
         );
-        span.end({ outcome: 'undefined-promise' });
-        return undefined;
+        throw new AgentPromptDisconnectedBeforeSendError({
+          sessionId: String(sessionId),
+          message: 'ACP connection closed: connection.prompt returned undefined',
+        });
       }
 
       const trackedPromptPromise = this.sessionRuntime.runRawExecution(

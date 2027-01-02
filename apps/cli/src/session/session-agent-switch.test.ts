@@ -24,6 +24,7 @@ import {
 import { asAgentWireSessionId, type SubmissionOutcome } from '@lody/shared/agent-domain';
 import type { HistoryQueryRow, SessionTurnRead } from '@lody/shared/session-data';
 import {
+  AgentPromptDisconnectedBeforeSendError,
   AgentPromptRejectedBeforeInsertError,
   AgentPromptTransportAmbiguousError,
 } from '@/agent/runtime/session-runtime';
@@ -638,6 +639,31 @@ describe('session-agent-switch', () => {
         const noticeMeta = rejectedHarness.notices.get('agent-switched:u-2')?.items[0]
           ?.meta as AgentSwitchedMeta;
         expect(noticeMeta.notSubmittedAcpSessionIds).toEqual([acpId]);
+
+        const preSendDisconnectHarness = makeCommitHarness();
+        const preSendDisconnectExit = yield* Effect.exit(
+          runPromptWithHandover({
+            plan: makeSwitchPlan(),
+            acpSessionId: acpId,
+            promptState: {
+              hasPromptStarted: () => true,
+              getSubmissionOutcome: () => undefined,
+            },
+            ports: preSendDisconnectHarness.ports,
+            runPrompt: Effect.fail(
+              new AgentPromptDisconnectedBeforeSendError({
+                sessionId: acpId,
+                message: 'ACP connection closed: transport disconnected before prompt submission',
+              })
+            ),
+          })
+        );
+        expect(Exit.isFailure(preSendDisconnectExit)).toBe(true);
+        expect(preSendDisconnectHarness.currentHandover?.stage).toBe('committed');
+        expect(preSendDisconnectHarness.persistScopes).toEqual(['meta', 'doc', 'meta', 'all']);
+        const preSendNoticeMeta = preSendDisconnectHarness.notices.get('agent-switched:u-2')
+          ?.items[0]?.meta as AgentSwitchedMeta;
+        expect(preSendNoticeMeta.notSubmittedAcpSessionIds).toEqual([acpId]);
 
         for (const scenario of [
           {

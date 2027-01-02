@@ -1,4 +1,5 @@
 import { nativeSessionCredentials } from '@/session/session-credentials';
+import { AgentClient } from '../src/agent/agent-client';
 import { type ContentBlock } from '@agentclientprotocol/sdk';
 import {
   buildSessionTurnInputConfig,
@@ -2665,6 +2666,442 @@ describe('SessionExecutionService', () => {
         'acp_not_ready',
         'Agent session was not ready. Please try again.'
       );
+    });
+  });
+
+  describe('pre-submit disconnect recovery and undelivered turn replay', () => {
+    const createRealDisconnectedClient = (sessionId: SessionId, acpSessionId: ACPSessionId) => {
+      const client = new AgentClient({
+        sessionId,
+        logger: createSilentLogger() as never,
+        onUpdateMessage: () => {},
+        onPermissionRequest: async () => ({ outcome: { outcome: 'cancelled' } }) as never,
+      });
+      (client as unknown as { acpSessionId: string }).acpSessionId = acpSessionId;
+      (client as unknown as { transport: unknown }).transport = {
+        kind: 'v2',
+        connection: { protocolVersion: 2, close: () => {} },
+        ports: {},
+        capabilities: { protocolVersion: 2 },
+        supportsResume: true,
+        supportsClose: false,
+        supportsFork: false,
+        supportsForkAtTurn: false,
+        supportsAdditionalDirectories: false,
+      };
+      client.getSessionRuntime().setActiveWireSessionSync(acpSessionId as never);
+      return client;
+    };
+
+    const makeManagedSession = (
+      sessionId: SessionId,
+      acpSessionId: ACPSessionId,
+      agentClient: unknown
+    ) => ({
+      sessionId,
+      acpSessionId,
+      agentClient,
+      terminalManager: {} as unknown,
+      getWorkdir: () => '/tmp',
+      getGitHubCredentials: () => nativeSessionCredentials,
+      getHostWorkdir: () => '/tmp',
+      getParentSessionId: () => undefined,
+      exec: vi.fn(async () => ''),
+      terminate: vi.fn(async () => {}),
+      updateGitIdentity: vi.fn(),
+      createAgent: vi.fn(async () => acpSessionId),
+      applyExecutionPlaneLimits: vi.fn(async () => {}),
+    });
+
+    const createReplayTestHarness = (args: {
+      sessionId: SessionId;
+      history: SessionHistoryInput[];
+      meta: Partial<SessionMeta>;
+      mounted?: unknown;
+      createSession?: (config: SessionConfig) => Promise<unknown>;
+      retireSessionForReconfiguration?: (target: unknown) => Promise<void>;
+      buildAcpPromptBlocks?: (blockArgs: { replayPromptText?: string }) => Promise<ContentBlock[]>;
+      observePromptContentForTurn?: () => Promise<boolean>;
+      hasPromptEventsForTurn?: () => boolean;
+      failHistoryFold?: boolean;
+    }) => {
+      let metaState: Partial<SessionMeta> = { ...args.meta };
+      let mounted: unknown = args.mounted ?? null;
+      const sessionDoc = withHistoryPort({
+        getMetaState: vi.fn(async () => metaState as SessionMeta),
+        getHistory: vi.fn(() => args.history),
+        updateHistory: vi.fn(
+          async (updater: (prev: SessionHistoryInput[]) => SessionHistoryInput[]) => {
+            const next = updater(args.history);
+            args.history.splice(0, args.history.length, ...next);
+          }
+        ),
+        setStatus: vi.fn(async (_status, patch) => {
+          if (patch) metaState = { ...metaState, ...patch };
+        }),
+        setProject: vi.fn(async () => {}),
+        setBaseBranch: vi.fn(async () => {}),
+        setACPSessionId: vi.fn(async (id: ACPSessionId) => {
+          metaState = { ...metaState, acpSessionId: id };
+        }),
+        roomId: `session-${args.sessionId}`,
+      });
+      if (args.failHistoryFold) {
+        sessionDoc.sessionData.writer.forEachStored = () => {
+          throw new Error('storage unavailable');
+        };
+      }
+      const createSession = vi.fn(args.createSession ?? (async () => mounted));
+      const retireSessionForReconfiguration = vi.fn(
+        args.retireSessionForReconfiguration ??
+          (async (target: unknown) => {
+            if (mounted === target) mounted = null;
+          })
+      );
+      const deps = createBaseDeps({
+        observePromptContentForTurn: vi.fn(args.observePromptContentForTurn ?? (async () => true)),
+        hasPromptEventsForTurn: vi.fn(args.hasPromptEventsForTurn ?? (() => true)),
+        sessionManager: {
+          getSession: vi.fn(() => mounted),
+          getPendingSession: vi.fn(() => null),
+          createSession,
+          retireSessionForReconfiguration,
+          setSessionError: vi.fn(),
+          terminateSession: vi.fn(),
+          validateSessionCredentials: vi.fn(async () => 'valid'),
+        } as unknown as SessionManager,
+        workspaceDocument: {
+          repo: {
+            upsertDocMeta: vi.fn(async (_roomId: string, patch: Partial<SessionMeta>) => {
+              metaState = { ...metaState, ...patch };
+            }),
+            getDocMeta: vi.fn(async () => ({ meta: metaState })),
+          },
+          getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
+          updateAcpCapabilities: vi.fn(async () => {}),
+        } as unknown as LoroDocumentManager,
+        ...(args.buildAcpPromptBlocks
+          ? { buildAcpPromptBlocks: vi.fn(args.buildAcpPromptBlocks) }
+          : {}),
+      });
+      return {
+        deps,
+        service: new SessionExecutionService(deps),
+        createSession,
+        getMeta: () => metaState,
+        setMeta: (patch: Partial<SessionMeta>) => {
+          metaState = { ...metaState, ...patch };
+        },
+        setMounted: (next: unknown) => {
+          mounted = next;
+        },
+      };
+    };
+
+    const userEntry = (
+      id: string,
+      text: string,
+      status: 'pending' | 'handled' | 'failed'
+    ): SessionHistoryInput => ({
+      id,
+      role: 'user',
+      timestamp: '2026-12-30T13:56:00.000Z',
+      status,
+      fileDiff: [],
+      items: [{ type: 'text', text }],
+    });
+
+    const failureNoticeEntry = (
+      id: string,
+      reason: string,
+      message: string
+    ): SessionHistoryInput => ({
+      id,
+      role: 'system',
+      timestamp: '2026-12-30T13:56:02.000Z',
+      fileDiff: [],
+      items: [{ type: 'system_notice', name: 'chat_failed', meta: { reason, message } }],
+    });
+
+    const continueInput = (sessionId: SessionId, userTurnId: string, prompt = 'continue') => ({
+      type: 'session/chat' as const,
+      sessionId,
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1' as WorkspaceId,
+      acpSessionConfig: { prompt, cliType: 'custom' as const, agentType: 'sorbet' },
+      userTurnId,
+      userId: 'user-1',
+      userName: 'User',
+      userEmail: 'user@example.com',
+    });
+
+    it('recovers Turn 1 in place when the ACP process exits during buildAcpPromptBlocks instead of reporting agent_no_output', async () => {
+      const sessionId = 'session-turn1-preprompt-exit' as SessionId;
+      const client1 = createRealDisconnectedClient(sessionId, 'acp-sorbet-1' as ACPSessionId);
+      const deliveredPrompts: Array<{ acpSessionId: string; blocks: unknown[] }> = [];
+      const client2 = {
+        isCreated: vi.fn(() => true),
+        cancel: vi.fn(async () => {}),
+        prompt: vi.fn(async (id: string, blocks: unknown[]) => {
+          deliveredPrompts.push({ acpSessionId: id, blocks });
+          return { stopReason: 'end_turn' as const };
+        }),
+        currentModel: undefined,
+      };
+      const session1 = makeManagedSession(sessionId, 'acp-sorbet-1' as ACPSessionId, client1);
+      const session2 = makeManagedSession(sessionId, 'acp-sorbet-2' as ACPSessionId, client2);
+      const events: string[] = [];
+
+      const harness = createReplayTestHarness({
+        sessionId,
+        history: [userEntry('turn-1', '[Image #1: image.png] Why did Lody do this?', 'pending')],
+        meta: {
+          id: sessionId,
+          machineId: 'machine-1' as MachineId,
+          userId: 'user-1',
+          createdAt: '2026-12-30T13:56:00.000Z',
+          cliType: 'custom',
+          agentType: 'sorbet',
+        },
+        observePromptContentForTurn: async () => deliveredPrompts.length > 0,
+        hasPromptEventsForTurn: () => deliveredPrompts.length > 0,
+        createSession: async (config: SessionConfig) => {
+          const idx = harness.createSession.mock.calls.length;
+          events.push(`create-${idx}:resume=${Boolean(config.resume)}`);
+          const next = idx === 1 ? session1 : session2;
+          harness.setMounted(next);
+          harness.setMeta({ acpSessionId: next.acpSessionId });
+          return next;
+        },
+        retireSessionForReconfiguration: async () => {
+          events.push('retire');
+          harness.setMounted(null);
+        },
+        buildAcpPromptBlocks: async () => {
+          // Simulate sorbet-acp-connector service_updated_versions exit while building image blocks
+          if (harness.createSession.mock.calls.length === 1) {
+            client1.handleUnexpectedProcessExit(1, null);
+          }
+          return [{ type: 'text' as const, text: 'image + question' }];
+        },
+      });
+
+      try {
+        await harness.service.startSession({
+          type: 'session/create',
+          sessionId,
+          machineId: 'machine-1',
+          workspaceId: 'workspace-1' as WorkspaceId,
+          project: { kind: 'github', repoFullName: 'owner/repo', branch: 'main' },
+          acpSessionConfig: {
+            prompt: '[Image #1: image.png] Why did Lody do this?',
+            cliType: 'custom',
+            agentType: 'sorbet',
+          },
+          userTurnId: 'turn-1',
+          userId: 'user-1',
+          userName: 'User',
+          userEmail: 'user@example.com',
+        });
+
+        expect(events).toEqual(['create-1:resume=false', 'retire', 'create-2:resume=true']);
+        expect(deliveredPrompts).toEqual([
+          {
+            acpSessionId: 'acp-sorbet-2',
+            blocks: [{ type: 'text', text: 'image + question' }],
+          },
+        ]);
+        expect(harness.deps.recordChatFailure).not.toHaveBeenCalled();
+        expect(harness.getMeta().lastHandledUserMsgId).toBe('turn-1');
+        expect(harness.getMeta().lastFailedUserMsgId).toBeUndefined();
+      } finally {
+        await client1.shutdownRuntime();
+      }
+    });
+
+    it('replays undelivered Turn 1 when Turn 2 continues into an empty resumed or still-mounted ACP session, and replays only missed Turn 2 delta on Turn 3', async () => {
+      const sessionId = 'session-undelivered-replay' as SessionId;
+      const history: SessionHistoryInput[] = [
+        userEntry('turn-1', 'Turn 1 original question with image', 'failed'),
+        {
+          id: 'assistant:turn-1',
+          role: 'assistant',
+          userTurnId: 'turn-1',
+          timestamp: '2026-12-30T13:56:01.000Z',
+          finished: true,
+          fileDiff: [],
+          items: [],
+        },
+        failureNoticeEntry('notice-1', 'acp_quota_exhausted', 'Quota temporarily exhausted'),
+        userEntry('turn-2', 'continue', 'pending'),
+      ];
+      const replayArgsSeen: Array<string | undefined> = [];
+      const liveSession = makeManagedSession(sessionId, 'acp-empty-1' as ACPSessionId, {
+        isCreated: vi.fn(() => true),
+        cancel: vi.fn(async () => {}),
+        prompt: vi.fn(async () => ({ stopReason: 'end_turn' as const })),
+        currentModel: undefined,
+      });
+
+      const harness = createReplayTestHarness({
+        sessionId,
+        history,
+        meta: {
+          id: sessionId,
+          machineId: 'machine-1' as MachineId,
+          userId: 'user-1',
+          createdAt: '2026-12-30T13:56:00.000Z',
+          cliType: 'custom',
+          agentType: 'sorbet',
+          acpSessionId: 'acp-empty-1' as ACPSessionId,
+          latestUserMsgId: 'turn-2',
+          lastHandledUserMsgId: 'turn-1',
+          lastFailedUserMsgId: 'turn-1',
+        },
+        mounted: liveSession,
+        buildAcpPromptBlocks: async (args) => {
+          replayArgsSeen.push(args.replayPromptText);
+          return [{ type: 'text' as const, text: args.replayPromptText ?? 'no-replay' }];
+        },
+      });
+
+      // 1. Still-mounted empty ACP session: Turn 2 ("continue") replays Turn 1.
+      await harness.service.continueSession(continueInput(sessionId, 'turn-2'));
+      expect(replayArgsSeen[0]).toContain('Turn 1 original question with image');
+
+      // 2. After Turn 2 succeeds and Turn 3 fails before send, resuming Turn 4 replays only Turn 3 delta.
+      const turn2Entry = history.find((e) => e.id === 'turn-2');
+      if (turn2Entry) turn2Entry.status = 'handled';
+      history.push(
+        {
+          id: 'assistant:turn-2',
+          role: 'assistant',
+          userTurnId: 'turn-2',
+          timestamp: '2026-12-30T13:56:35.000Z',
+          finished: true,
+          fileDiff: [],
+          items: [{ type: 'text', text: 'Here is the answer to Turn 1.' }],
+        },
+        userEntry('turn-3', 'Turn 3 follow-up with second screenshot', 'failed'),
+        {
+          id: 'assistant:turn-3',
+          role: 'assistant',
+          userTurnId: 'turn-3',
+          timestamp: '2026-12-30T13:57:01.000Z',
+          finished: true,
+          fileDiff: [],
+          items: [],
+        },
+        failureNoticeEntry('notice-3', 'agent_disconnected', 'Disconnected before send'),
+        userEntry('turn-4', 'continue', 'pending')
+      );
+      harness.setMeta({
+        latestUserMsgId: 'turn-4',
+        lastHandledUserMsgId: 'turn-3',
+        lastFailedUserMsgId: 'turn-3',
+      });
+      harness.setMounted(null);
+      harness.createSession.mockImplementationOnce(async () => {
+        harness.setMounted(liveSession);
+        return liveSession;
+      });
+
+      await harness.service.continueSession(continueInput(sessionId, 'turn-4'));
+      expect(replayArgsSeen[1]).toContain('Turn 3 follow-up with second screenshot');
+      expect(replayArgsSeen[1]).not.toContain('Turn 1 original question with image');
+      expect(replayArgsSeen[1]).not.toContain('Here is the answer to Turn 1.');
+
+      // 3. Once Turn 4 succeeds, Turn 5 does not replay Turn 3 again.
+      const turn4Entry = history.find((e) => e.id === 'turn-4');
+      if (turn4Entry) turn4Entry.status = 'handled';
+      history.push(
+        {
+          id: 'assistant:turn-4',
+          role: 'assistant',
+          userTurnId: 'turn-4',
+          timestamp: '2026-12-30T13:57:25.000Z',
+          finished: true,
+          fileDiff: [],
+          items: [{ type: 'text', text: 'Answered Turn 3.' }],
+        },
+        userEntry('turn-5', 'Next normal question', 'pending')
+      );
+      harness.setMeta({
+        latestUserMsgId: 'turn-5',
+        lastHandledUserMsgId: 'turn-4',
+      });
+
+      await harness.service.continueSession(
+        continueInput(sessionId, 'turn-5', 'Next normal question')
+      );
+      expect(replayArgsSeen[2]).toBeUndefined();
+    });
+
+    it('resets delivery evidence on agent_switched, treats agent_no_output as delivered, and degrades cleanly on history read errors', async () => {
+      const sessionId = 'session-replay-edges' as SessionId;
+      const liveSession = makeManagedSession(sessionId, 'acp-edge-1' as ACPSessionId, {
+        isCreated: vi.fn(() => true),
+        cancel: vi.fn(async () => {}),
+        prompt: vi.fn(async () => ({ stopReason: 'end_turn' as const })),
+        currentModel: undefined,
+      });
+
+      const replaySeen = async (history: SessionHistoryInput[], throwOnRead = false) => {
+        const seen: Array<string | undefined> = [];
+        const harness = createReplayTestHarness({
+          sessionId,
+          history,
+          meta: {
+            id: sessionId,
+            machineId: 'machine-1' as MachineId,
+            userId: 'user-1',
+            createdAt: '2026-12-30T13:56:00.000Z',
+            cliType: 'custom',
+            agentType: 'sorbet',
+            acpSessionId: 'acp-edge-1' as ACPSessionId,
+            latestUserMsgId: 'turn-3',
+            lastHandledUserMsgId: 'turn-2',
+            lastFailedUserMsgId: 'turn-2',
+          },
+          mounted: liveSession,
+          failHistoryFold: throwOnRead,
+          buildAcpPromptBlocks: async (args) => {
+            seen.push(args.replayPromptText);
+            return [{ type: 'text' as const, text: args.replayPromptText ?? 'no-replay' }];
+          },
+        });
+        await harness.service.continueSession(continueInput(sessionId, 'turn-3'));
+        return seen[0];
+      };
+
+      // agent_switched clears prior agent delivery state; post-switch failure triggers replay.
+      const switchedReplay = await replaySeen([
+        userEntry('turn-1', 'Before switch handled question', 'handled'),
+        {
+          id: 'switch-1',
+          role: 'system',
+          timestamp: '2026-12-30T13:56:05.000Z',
+          fileDiff: [],
+          items: [{ type: 'system_notice', name: 'agent_switched', meta: {} }],
+        },
+        userEntry('turn-2', 'After switch failed question', 'failed'),
+        failureNoticeEntry('notice-2', 'agent_disconnected', 'Disconnected before send'),
+        userEntry('turn-3', 'continue', 'pending'),
+      ]);
+      expect(switchedReplay).toContain('After switch failed question');
+      // Full replay runs post-switch because sawDeliveredTurn reset; read-error path logs and skips replay.
+
+      // agent_no_output marks the prior turn delivered, so no replay is emitted for it.
+      const silentReplay = await replaySeen([
+        userEntry('turn-2', 'Silent upstream turn', 'failed'),
+        failureNoticeEntry('notice-2', 'agent_no_output', 'No output returned'),
+        userEntry('turn-3', 'continue', 'pending'),
+      ]);
+      expect(silentReplay).toBeUndefined();
+
+      // History read failure logs and continues without replay rather than failing the turn.
+      const errorReplay = await replaySeen([userEntry('turn-3', 'continue', 'pending')], true);
+      expect(errorReplay).toBeUndefined();
     });
   });
 });

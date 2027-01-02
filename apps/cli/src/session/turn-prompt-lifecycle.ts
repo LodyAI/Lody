@@ -14,7 +14,10 @@
 
 import type { TurnStopReason } from '@lody/plugin-sdk';
 import type { SubmissionOutcome } from '@lody/shared/agent-domain';
-import { getSubmissionOutcomeFromError } from '@/agent/runtime/session-runtime';
+import {
+  getSubmissionOutcomeFromError,
+  isDisconnectedBeforeSendError,
+} from '@/agent/runtime/session-runtime';
 import { isAgentDisconnectedError } from './acp-error-classification';
 import { Cause, Deferred, Duration, Effect, Exit } from 'effect';
 
@@ -54,6 +57,14 @@ export const classifyTurnSubmissionFailure = (
       isAmbiguousTransport: true,
     };
   }
+  if (!verdict && isDisconnectedBeforeSendError(error)) {
+    return {
+      disconnectedTransport: true,
+      provablyNotInserted: true,
+      isAuthRequired: false,
+      isAmbiguousTransport: false,
+    };
+  }
   const disconnected = isAgentDisconnectedError(error);
   return {
     ...(verdict ? { outcome: verdict } : {}),
@@ -70,8 +81,13 @@ export const resolveOperationBatchDeliveryStatus = (args: {
   readonly promptFailed: boolean;
   readonly outcome: string;
   readonly submissionOutcome?: SubmissionOutcome;
+  readonly provablyNotInserted?: boolean;
 }): 'not_submitted' | 'settled' | 'unknown' => {
-  if (!args.promptStarted || args.submissionOutcome?.status === 'rejected_before_insert') {
+  if (
+    !args.promptStarted ||
+    args.provablyNotInserted === true ||
+    args.submissionOutcome?.status === 'rejected_before_insert'
+  ) {
     return 'not_submitted';
   }
   if (args.outcome === 'completed' && !args.promptFailed) {
