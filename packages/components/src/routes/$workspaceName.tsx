@@ -319,6 +319,7 @@ function CloudWorkspaceGuardRoute() {
         preferredWorkspaceSlug={preferredWorkspaceSlug}
         hasLocalToken={true}
         serverAccessConfirmed={access?.status === 'member'}
+        serverAccessPending={access === undefined || access.status === 'unauthenticated'}
       />
     );
   }
@@ -376,6 +377,7 @@ function CloudWorkspaceGuardRoute() {
       preferredWorkspaceSlug={preferredWorkspaceSlug}
       hasLocalToken={false}
       serverAccessConfirmed={access.status === 'member'}
+      serverAccessPending={false}
     />
   );
 }
@@ -397,6 +399,7 @@ function PlaintextWorkspaceAuthedRoute({
   preferredWorkspaceSlug,
   hasLocalToken,
   serverAccessConfirmed,
+  serverAccessPending = false,
 }: {
   workspaceName: string;
   organizations: ReturnType<typeof useOrganization>['organizations'];
@@ -406,6 +409,7 @@ function PlaintextWorkspaceAuthedRoute({
   preferredWorkspaceSlug: string | null;
   hasLocalToken: boolean;
   serverAccessConfirmed: boolean;
+  serverAccessPending?: boolean;
 }) {
   const { t } = useTranslation();
   const [orgSettled, setOrgSettled] = useState(!organizationsLoading);
@@ -427,7 +431,19 @@ function PlaintextWorkspaceAuthedRoute({
       activeOrganization,
       error: organizationsError,
       serverAccessConfirmed: accessConfirmed,
+      serverAccessPending,
     });
+
+    if (optimisticGuard === 'wait-for-access') {
+      return (
+        <BlockingWaitPlaceholder
+          gate="workspace_access_loading"
+          variant="boot"
+          title={t('workspace.route.accessLoadingTitle')}
+          description={t('workspace.route.accessLoadingDescription')}
+        />
+      );
+    }
 
     if (optimisticGuard === 'redirect') {
       const preferredSlug = getPreferredWorkspaceSlug(
