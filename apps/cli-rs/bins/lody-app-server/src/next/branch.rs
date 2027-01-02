@@ -309,10 +309,10 @@ fn validate_create_tab(
 }
 
 fn map_tab_port_error(err: PortError) -> Error {
-    match err.kind {
-        PortErrorKind::NotFound | PortErrorKind::Conflict => Error::Stale,
-        _ => port(err),
-    }
+    use crate::router_helpers::next_wire::{
+        DomainConflictPolicy::StaleOnNotFound, OpAccess::Write, port_op,
+    };
+    port_op("branch.tab", Write, StaleOnNotFound, err)
 }
 
 fn confirmed_tab_closed(meta: &Map<String, Value>) -> Option<bool> {

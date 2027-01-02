@@ -42,9 +42,17 @@ pub(crate) fn map_v2_err(err: RepoError) -> PortError {
             format!("protection blocked ({kind:?}): {message}"),
         ),
         RepoError::CryptoAuthFailed(msg) => PortError::new(PortErrorKind::Forbidden, msg),
-        RepoError::InvalidPatch(msg) | RepoError::InvalidQuery(msg) => {
-            PortError::new(PortErrorKind::InvalidInput, msg)
+        RepoError::InvalidPatch(msg) => {
+            if msg.starts_with("roost:stale:")
+                || msg == "roost:conflict"
+                || msg.starts_with("roost:sealed:")
+            {
+                PortError::with_code(lody_ports::ErrorCode::RoostPatchConflict, msg)
+            } else {
+                PortError::new(PortErrorKind::InvalidInput, msg)
+            }
         }
+        RepoError::InvalidQuery(msg) => PortError::new(PortErrorKind::InvalidInput, msg),
         RepoError::PreconditionFailed { expected, actual } => PortError::new(
             PortErrorKind::Conflict,
             format!(

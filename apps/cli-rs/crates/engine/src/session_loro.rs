@@ -559,11 +559,6 @@ pub(crate) use roost::{
     roost_read_raw_entry_records, roost_read_rpc_turn_lookup, roost_read_stored_entries,
     roost_replace_raw_entries, roost_upsert_raw_entry, roost_upsert_raw_entry_with_seal,
 };
-use roost::{
-    retry_roost_locked_write, roost_append_raw_entry_locked, roost_find_queued_turn_status,
-    roost_promote_pending_apply_user_turn_locked, roost_replace_tail_locked,
-    roost_update_entry_by_id_locked, roost_upsert_raw_entry_locked,
-};
 #[cfg(test)]
 pub(in crate::session_loro) use roost::{
     canonical_roost_room, roost_append_raw_entry_with_seal,
@@ -571,6 +566,11 @@ pub(in crate::session_loro) use roost::{
     roost_test_edit_turn_at_seq, roost_test_repair_with_after_read_hook,
     roost_test_repair_with_conditional_write_override, roost_test_take_projection_count,
     roost_test_turn_next_seq, roost_test_turn_sealed, roost_test_update_entry_with_after_read_hook,
+};
+use roost::{
+    retry_roost_locked_write, roost_append_raw_entry_locked, roost_find_queued_turn_status,
+    roost_promote_pending_apply_user_turn_locked, roost_replace_tail_locked,
+    roost_update_entry_by_id_locked, roost_upsert_raw_entry_locked,
 };
 
 mod admission;
@@ -1709,8 +1709,8 @@ fn mutate_roost_session_entries_locked(
                                 == Some(id)
                         }) {
                             if prepared_entry_conflicts(prior, entry) {
-                                return Err(PortError::new(
-                                    PortErrorKind::Conflict,
+                                return Err(PortError::with_code(
+                                    lody_ports::ErrorCode::RoostIdentityConflict,
                                     "Prepared Session Turn identity conflict",
                                 ));
                             }
@@ -2603,8 +2603,8 @@ pub(crate) fn mutate_loro_session_doc(
                 if let Some(existing) = find_history_entry_map(&history, id) {
                     let stored = loro_to_json(&existing.get_deep_value());
                     if prepared_entry_conflicts(&stored, entry) {
-                        return Err(PortError::new(
-                            PortErrorKind::Conflict,
+                        return Err(PortError::with_code(
+                            lody_ports::ErrorCode::RoostIdentityConflict,
                             "Prepared Session Turn identity conflict",
                         ));
                     }

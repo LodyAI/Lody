@@ -1817,7 +1817,7 @@ mod tests {
         let first = Sources::with(dir, &pending, &scope, 11, |store, snapshot| {
             store.freeze_cloud(snapshot, &input, config.clone(), &uploader, 11)
         });
-        assert!(matches!(first, Err(Error::Busy)));
+        assert!(matches!(first, Err(Error::Unconfirmed)));
         assert_eq!(uploader.image_calls.load(Ordering::SeqCst), 1);
         assert_eq!(uploader.file_calls.load(Ordering::SeqCst), 1);
         assert!(

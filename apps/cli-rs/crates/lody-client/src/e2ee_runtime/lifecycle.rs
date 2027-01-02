@@ -1633,9 +1633,10 @@ pub(super) fn map_runtime_err(err: &RuntimeError) -> PortError {
             PortErrorKind::Forbidden,
             format!("{E2EE_REASON_PENDING_WIPE}{}", reason.as_str()),
         ),
-        RuntimeError::Locked => {
-            PortError::new(PortErrorKind::Unavailable, "e2ee workspace is locked")
-        }
+        RuntimeError::Locked => PortError::with_code(
+            lody_ports::ErrorCode::E2eeWorkspaceLocked,
+            "e2ee workspace is locked",
+        ),
         RuntimeError::NotInitialized => {
             PortError::new(PortErrorKind::NotFound, "e2ee workspace is not initialized")
         }

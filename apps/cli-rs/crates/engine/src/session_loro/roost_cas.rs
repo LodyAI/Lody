@@ -436,24 +436,13 @@ where
 }
 
 pub(super) fn is_retryable_roost_port_err(err: &PortError) -> bool {
-    if err.kind == PortErrorKind::Conflict {
-        let msg = err.message();
+    match err.code() {
         // Never retry semantic identity conflicts where the same turn id already
         // exists with different content.
-        if msg.contains("already exists with different content")
-            || msg.contains("identity conflict")
-        {
-            return false;
-        }
-        return true;
+        lody_ports::ErrorCode::RoostIdentityConflict => false,
+        lody_ports::ErrorCode::RoostPatchConflict => true,
+        _ => err.kind == PortErrorKind::Conflict,
     }
-    if err.kind == PortErrorKind::InvalidInput {
-        let msg = err.message();
-        return msg.starts_with("roost:stale:")
-            || msg == "roost:conflict"
-            || msg.starts_with("roost:sealed:");
-    }
-    false
 }
 
 #[cfg(test)]

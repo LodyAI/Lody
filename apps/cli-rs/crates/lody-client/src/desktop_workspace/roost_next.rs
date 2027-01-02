@@ -237,9 +237,11 @@ async fn catch_up_local_bounded(
         CatchUpErr::Exit(CatchUpExit::Closed) => {
             PortError::new(PortErrorKind::Unavailable, "desktop window closed").into()
         }
-        CatchUpErr::Exit(CatchUpExit::CatchingUp) => {
-            PortError::new(PortErrorKind::Unavailable, "next_roost_catching_up").into()
-        }
+        CatchUpErr::Exit(CatchUpExit::CatchingUp) => PortError::with_code(
+            lody_ports::ErrorCode::RoostCatchingUp,
+            "next_roost_catching_up",
+        )
+        .into(),
         CatchUpErr::Exit(CatchUpExit::Busy) => {
             PortError::new(PortErrorKind::Unavailable, "next_roost_index_busy").into()
         }

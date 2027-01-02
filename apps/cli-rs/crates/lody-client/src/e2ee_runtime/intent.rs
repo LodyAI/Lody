@@ -401,8 +401,8 @@ impl LoroE2eeRuntimeEngine {
         })?;
         let captured_gen = self.logout_gen.load(Ordering::SeqCst);
         if self.logout_in_progress.load(Ordering::SeqCst) > 0 {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
+            return Err(PortError::with_code(
+                lody_ports::ErrorCode::E2eeWorkspaceLocked,
                 "e2ee_workspace_locked",
             ));
         }
@@ -411,8 +411,8 @@ impl LoroE2eeRuntimeEngine {
         if self.logout_in_progress.load(Ordering::SeqCst) > 0
             || self.logout_gen.load(Ordering::SeqCst) != captured_gen
         {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
+            return Err(PortError::with_code(
+                lody_ports::ErrorCode::E2eeWorkspaceLocked,
                 "e2ee_workspace_locked",
             ));
         }

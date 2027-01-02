@@ -73,20 +73,45 @@ pub fn project_control_error_code(err: &PortError) -> (&'static str, String) {
         ErrorCode::Unauthorized
         | ErrorCode::AuthExpired
         | ErrorCode::Forbidden
+        | ErrorCode::E2eeDeviceRevoked
+        | ErrorCode::E2eeMemberRemoved
+        | ErrorCode::E2eeWorkspaceLocked
+        | ErrorCode::E2eeNotEncrypted
+        | ErrorCode::PeerDenied
         | ErrorCode::EntitlementReadOnly => "access_denied",
         ErrorCode::NotFound
         | ErrorCode::SessionNotFound
         | ErrorCode::TerminalNotFound
-        | ErrorCode::SessionDeleted => "local_project_not_found",
+        | ErrorCode::SessionDeleted
+        | ErrorCode::E2eeMissingBinding
+        | ErrorCode::E2eeNotPinned
+        | ErrorCode::E2eeCustodyNotInitialized
+        | ErrorCode::E2eeCustodyEmpty => "local_project_not_found",
         ErrorCode::Conflict
         | ErrorCode::SessionArchived
         | ErrorCode::MachineIdMismatch
-        | ErrorCode::TerminalLimitExceeded => "already_exists",
+        | ErrorCode::TerminalLimitExceeded
+        | ErrorCode::E2eeUpgradeRequired
+        | ErrorCode::E2eeMachineBindingConflict
+        | ErrorCode::E2eeMachineIdentityLost
+        | ErrorCode::RoostIdentityConflict
+        | ErrorCode::RoostPatchConflict => "already_exists",
         ErrorCode::UpstreamUnavailable
+        | ErrorCode::RpcUnavailable
+        | ErrorCode::MachineUnavailable
+        | ErrorCode::MachineOffline
+        | ErrorCode::RoostCatchingUp
+        | ErrorCode::HistoryBudgetExceeded
+        | ErrorCode::SessionActorClosed
+        | ErrorCode::E2eeNotOpen
+        | ErrorCode::E2eeRpcClosed
+        | ErrorCode::E2eeLocalAgentPending
+        | ErrorCode::E2eePeerMissing
         | ErrorCode::CapabilityUnavailable
         | ErrorCode::WorkdirUnavailable
         | ErrorCode::MachineSigningUnavailable
         | ErrorCode::Timeout
+        | ErrorCode::RpcPreSendTimeout
         | ErrorCode::RateLimited => "daemon_unavailable",
         ErrorCode::Internal => "execution_failed",
     };
@@ -108,21 +133,46 @@ pub fn mcp_jsonrpc_error(id: Value, err: &PortError) -> Value {
         ErrorCode::NotFound
         | ErrorCode::SessionNotFound
         | ErrorCode::TerminalNotFound
-        | ErrorCode::SessionDeleted => -32601,
+        | ErrorCode::SessionDeleted
+        | ErrorCode::E2eeMissingBinding
+        | ErrorCode::E2eeNotPinned
+        | ErrorCode::E2eeCustodyNotInitialized
+        | ErrorCode::E2eeCustodyEmpty => -32601,
         ErrorCode::Unauthorized
         | ErrorCode::AuthExpired
         | ErrorCode::Forbidden
+        | ErrorCode::E2eeDeviceRevoked
+        | ErrorCode::E2eeMemberRemoved
+        | ErrorCode::E2eeWorkspaceLocked
+        | ErrorCode::E2eeNotEncrypted
+        | ErrorCode::PeerDenied
         | ErrorCode::EntitlementReadOnly => -32001,
         ErrorCode::Conflict
         | ErrorCode::SessionArchived
         | ErrorCode::MachineIdMismatch
-        | ErrorCode::TerminalLimitExceeded => -32009,
+        | ErrorCode::TerminalLimitExceeded
+        | ErrorCode::E2eeUpgradeRequired
+        | ErrorCode::E2eeMachineBindingConflict
+        | ErrorCode::E2eeMachineIdentityLost
+        | ErrorCode::RoostIdentityConflict
+        | ErrorCode::RoostPatchConflict => -32009,
         ErrorCode::RateLimited => -32029,
         ErrorCode::Timeout
+        | ErrorCode::RpcPreSendTimeout
         | ErrorCode::CapabilityUnavailable
         | ErrorCode::WorkdirUnavailable
         | ErrorCode::MachineSigningUnavailable
-        | ErrorCode::UpstreamUnavailable => -32003,
+        | ErrorCode::UpstreamUnavailable
+        | ErrorCode::RpcUnavailable
+        | ErrorCode::MachineUnavailable
+        | ErrorCode::MachineOffline
+        | ErrorCode::RoostCatchingUp
+        | ErrorCode::HistoryBudgetExceeded
+        | ErrorCode::SessionActorClosed
+        | ErrorCode::E2eeNotOpen
+        | ErrorCode::E2eeRpcClosed
+        | ErrorCode::E2eeLocalAgentPending
+        | ErrorCode::E2eePeerMissing => -32003,
         ErrorCode::Internal => -32603,
     };
     let mut data = serde_json::Map::new();

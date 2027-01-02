@@ -309,22 +309,21 @@ fn validate_title(raw: &Value) -> Result<Value, Error> {
 }
 
 fn pref_port(err: PortError) -> Error {
-    if matches!(err.kind, PortErrorKind::Conflict | PortErrorKind::NotFound) {
-        return Error::Stale;
-    }
-    port(err)
+    use crate::router_helpers::next_wire::{
+        DomainConflictPolicy::StaleOnNotFound, OpAccess::Write, port_op,
+    };
+    port_op("preferences", Write, StaleOnNotFound, err)
 }
-
 fn project_query_error(err: PortError) -> Error {
-    match err.kind {
-        PortErrorKind::Unauthorized
-        | PortErrorKind::Forbidden
-        | PortErrorKind::NotFound
-        | PortErrorKind::EntitlementReadOnly => Error::Unauthorized,
-        PortErrorKind::InvalidInput => Error::InvalidRequest,
-        PortErrorKind::Unavailable | PortErrorKind::Conflict => Error::Busy,
-        _ => Error::Unconfirmed,
-    }
+    use crate::router_helpers::next_wire::{
+        DomainConflictPolicy::HideNotFoundAsUnauthorized, OpAccess::Read, port_op,
+    };
+    port_op(
+        "preferences.project_query",
+        Read,
+        HideNotFoundAsUnauthorized,
+        err,
+    )
 }
 
 fn verify_local_namespace_loaded(hub: &LoroEngineHub, ws: &WorkspaceId) -> Result<(), Error> {
@@ -796,7 +795,7 @@ fn scan_workspace_mcp_servers_bounded(
     ) {
         Ok(rows) => rows,
         Err(err) if err.kind == PortErrorKind::NotFound => Vec::new(),
-        Err(err) => return Err(port(err)),
+        Err(err) => return Err(crate::router_helpers::next_wire::port_read(err)),
     };
     let mut available = BTreeSet::new();
     let mut enabled_by_default = Vec::new();

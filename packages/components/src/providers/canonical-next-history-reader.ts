@@ -1094,20 +1094,23 @@ export function createCanonicalNextHistoryReader(
 
   const isUnauthorizedError = (error: unknown): { unauthorized: boolean; reason?: string } => {
     if (!error || typeof error !== 'object') {
-      return typeof error === 'string' && isUnauthorizedReason(error)
-        ? { unauthorized: true, reason: error }
-        : { unauthorized: false };
+      return { unauthorized: false };
     }
-    const rec = error as { code?: unknown; message?: unknown };
-    const message = typeof rec.message === 'string' ? rec.message : undefined;
-    if (
-      rec.code === 'unauthorized' ||
-      rec.code === 'forbidden' ||
-      rec.code === -32006 ||
-      rec.code === -32002 ||
-      isUnauthorizedReason(message)
-    ) {
-      return { unauthorized: true, reason: message ?? String(rec.code) };
+    const rec = error as { code?: unknown; data?: unknown };
+    const dataCode =
+      rec.data && typeof rec.data === 'object'
+        ? (rec.data as { code?: unknown }).code
+        : undefined;
+    const code =
+      rec.code === 'unauthorized' || rec.code === 'forbidden'
+        ? rec.code
+        : dataCode === 'unauthorized' || dataCode === 'forbidden'
+          ? dataCode
+          : rec.code === -32006 || rec.code === -32002
+            ? rec.code
+            : undefined;
+    if (code !== undefined) {
+      return { unauthorized: true, reason: String(code) };
     }
     return { unauthorized: false };
   };
@@ -1555,12 +1558,12 @@ export function createCanonicalNextHistoryReader(
 
   const isStaleRangeError = (error: unknown): boolean => {
     if (!error || typeof error !== 'object') return false;
-    const rec = error as { code?: unknown; message?: unknown };
-    return (
-      rec.code === 'stale' ||
-      rec.code === -32004 ||
-      (typeof rec.message === 'string' && rec.message.toLowerCase().includes('stale'))
-    );
+    const rec = error as { code?: unknown; data?: unknown };
+    const dataCode =
+      rec.data && typeof rec.data === 'object'
+        ? (rec.data as { code?: unknown }).code
+        : undefined;
+    return rec.code === 'stale' || rec.code === -32004 || dataCode === 'stale';
   };
 
   const readBoundedFieldText = async (

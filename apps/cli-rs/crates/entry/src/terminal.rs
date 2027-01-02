@@ -169,8 +169,33 @@ fn classify_terminal_error(err: &PortError) -> (&'static str, String) {
         | ErrorCode::MachineSigningUnavailable
         | ErrorCode::EntitlementReadOnly
         | ErrorCode::Timeout
+        | ErrorCode::RpcPreSendTimeout
         | ErrorCode::UpstreamUnavailable
+        | ErrorCode::RpcUnavailable
+        | ErrorCode::MachineUnavailable
+        | ErrorCode::MachineOffline
+        | ErrorCode::RoostCatchingUp
+        | ErrorCode::HistoryBudgetExceeded
+        | ErrorCode::SessionActorClosed
         | ErrorCode::RateLimited
+        | ErrorCode::E2eeDeviceRevoked
+        | ErrorCode::E2eeMemberRemoved
+        | ErrorCode::E2eeNotOpen
+        | ErrorCode::E2eeWorkspaceLocked
+        | ErrorCode::E2eeRpcClosed
+        | ErrorCode::E2eeUpgradeRequired
+        | ErrorCode::E2eeMissingBinding
+        | ErrorCode::E2eeNotEncrypted
+        | ErrorCode::E2eeNotPinned
+        | ErrorCode::E2eeCustodyNotInitialized
+        | ErrorCode::E2eeCustodyEmpty
+        | ErrorCode::E2eeMachineBindingConflict
+        | ErrorCode::E2eeMachineIdentityLost
+        | ErrorCode::E2eeLocalAgentPending
+        | ErrorCode::E2eePeerMissing
+        | ErrorCode::RoostIdentityConflict
+        | ErrorCode::RoostPatchConflict
+        | ErrorCode::PeerDenied
         | ErrorCode::Internal => "terminal_error",
     };
     (code, err.message().to_string())

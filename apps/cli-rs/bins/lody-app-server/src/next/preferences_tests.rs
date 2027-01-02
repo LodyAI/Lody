@@ -514,15 +514,15 @@ fn project_query_error_isolates_auth_and_inactive_workspace_errors() {
     );
     assert_eq!(
         project_query_error(PortError::new(PortErrorKind::Conflict, "conflict")),
-        Error::Busy
+        Error::Stale
     );
     assert_eq!(
         project_query_error(PortError::new(PortErrorKind::Internal, "boom")),
-        Error::Unconfirmed
+        Error::Internal
     );
     assert_eq!(
         project_query_error(PortError::new(PortErrorKind::Timeout, "timeout")),
-        Error::Unconfirmed
+        Error::Busy
     );
 }
 

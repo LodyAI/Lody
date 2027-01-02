@@ -23,6 +23,15 @@ const REOPEN_RETRY_MS = 2_000
 const BUSY_RETRY_DELAYS_MS = [50, 100, 200, 400] as const
 const REOBSERVE_CONCURRENCY = 16
 
+class AppServerDisconnectedError extends Error {
+  readonly code = 'app_server_disconnected' as const
+
+  constructor(options?: { cause?: unknown }) {
+    super('app_server_disconnected', options)
+    this.name = 'AppServerDisconnectedError'
+  }
+}
+
 /** Sent once: when the connection drops mid-request, the page decides what an unknown outcome means. */
 const SEND_ONCE = new Set([
   'commit',
@@ -287,7 +296,7 @@ export function createAppServerWorkspace(options: {
       }
       const timer = setTimeout(() => {
         waiting.delete(done)
-        reject(new Error('app_server_disconnected'))
+        reject(new AppServerDisconnectedError())
       }, CONNECT_TIMEOUT_MS)
       waiting.add(done)
     })
@@ -331,12 +340,12 @@ export function createAppServerWorkspace(options: {
       } catch (error) {
         if (isDisconnect(error)) {
           if (sentOn === connection) disconnected()
-          if (SEND_ONCE.has(method)) throw new Error('app_server_disconnected', { cause: error })
+          if (SEND_ONCE.has(method)) throw new AppServerDisconnectedError({ cause: error })
           continue
         }
         if (isRetryableBusyError(method, error) && busyAttempt < busyRetryDelays.length) {
           if (sentOn !== connection || !connected) {
-            if (SEND_ONCE.has(method)) throw new Error('app_server_disconnected', { cause: error })
+            if (SEND_ONCE.has(method)) throw new AppServerDisconnectedError({ cause: error })
             continue
           }
           if (
@@ -354,7 +363,7 @@ export function createAppServerWorkspace(options: {
             connectionEpoch: sentOn
           })
           if (outcome === 'disconnect' || sentOn !== connection || !connected) {
-            if (SEND_ONCE.has(method)) throw new Error('app_server_disconnected', { cause: error })
+            if (SEND_ONCE.has(method)) throw new AppServerDisconnectedError({ cause: error })
             continue
           }
           if (outcome === 'forgotten') {
@@ -553,9 +562,8 @@ export function createAppServerWorkspace(options: {
         if (observationId && observations.get(observationId) === observation) {
           observations.delete(observationId)
         }
-        const message = String((error as Error | undefined)?.message ?? error)
-        if (method.startsWith('roost') && message === 'app_server_disconnected') {
-          throw new Error(`native_roost_transport_unavailable: ${message}`, { cause: error })
+        if (method.startsWith('roost') && error instanceof AppServerDisconnectedError) {
+          throw new Error(`native_roost_transport_unavailable: ${error.message}`, { cause: error })
         }
         throw error
       }

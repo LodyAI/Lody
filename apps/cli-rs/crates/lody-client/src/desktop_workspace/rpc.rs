@@ -241,39 +241,32 @@ fn is_transient_err(err: &PortError) -> bool {
     )
 }
 
-fn is_access_loss_reason(reason: &str) -> bool {
+fn is_access_loss_code(code: lody_ports::ErrorCode) -> bool {
     matches!(
-        reason,
-        "e2ee_device_revoked"
-            | "e2ee_member_removed"
-            | "revoked:device_revoked"
-            | "revoked:member_removed"
-            | "pending_wipe:device_revoked"
-            | "pending_wipe:member_removed"
+        code,
+        lody_ports::ErrorCode::E2eeDeviceRevoked | lody_ports::ErrorCode::E2eeMemberRemoved
     )
 }
 
 fn is_access_loss_err(err: &PortError) -> bool {
-    is_access_loss_reason(err.message.as_str())
+    is_access_loss_code(err.code())
 }
 
 fn is_terminal_reader_token_err(err: &PortError) -> bool {
-    is_access_loss_err(err)
-        || matches!(
-            err.message.as_str(),
-            "e2ee_not_open"
-                | "e2ee_workspace_locked"
-                | "e2ee_rpc_closed"
-                | "e2ee_upgrade-required"
-                | "upgrade_required:workspace upgrade required"
-                | "e2ee_missing-binding"
-                | "e2ee workspace is locked; unlock before accessing device credential"
-                | "e2ee workspace is locked"
-                | "e2ee workspace is not in encrypted mode"
-                | "e2ee workspace is not pinned yet"
-                | "e2ee workspace custody not initialized"
-                | "e2ee workspace custody blob is empty"
-        )
+    matches!(
+        err.code(),
+        lody_ports::ErrorCode::E2eeDeviceRevoked
+            | lody_ports::ErrorCode::E2eeMemberRemoved
+            | lody_ports::ErrorCode::E2eeNotOpen
+            | lody_ports::ErrorCode::E2eeWorkspaceLocked
+            | lody_ports::ErrorCode::E2eeRpcClosed
+            | lody_ports::ErrorCode::E2eeUpgradeRequired
+            | lody_ports::ErrorCode::E2eeMissingBinding
+            | lody_ports::ErrorCode::E2eeNotEncrypted
+            | lody_ports::ErrorCode::E2eeNotPinned
+            | lody_ports::ErrorCode::E2eeCustodyNotInitialized
+            | lody_ports::ErrorCode::E2eeCustodyEmpty
+    )
 }
 
 async fn e2ee_json(
@@ -295,8 +288,8 @@ async fn e2ee_json(
 async fn check_upgrade_halt(runtime: &Arc<LodyClientRuntime>, ws: &WorkspaceId) -> PortResult<()> {
     let halt = e2ee_json(runtime, ws, "desktop_upgrade_halt", json!({})).await?;
     if !halt.get("upgradeRequiredAt").is_none_or(Value::is_null) {
-        return Err(PortError::new(
-            PortErrorKind::Conflict,
+        return Err(PortError::with_code(
+            lody_ports::ErrorCode::E2eeUpgradeRequired,
             "e2ee_upgrade-required",
         ));
     }
@@ -346,15 +339,15 @@ struct EncryptedRpcChannel {
     pending: Mutex<HashMap<String, (u64, mpsc::Sender<String>)>>,
     next_pending_id: AtomicU64,
     cancel: CancellationToken,
-    dead_reason: Mutex<Option<String>>,
+    dead_reason: Mutex<Option<(lody_ports::ErrorCode, String)>>,
 }
 
 impl EncryptedRpcChannel {
-    fn kill(&self, reason: &str) {
+    fn kill(&self, code: lody_ports::ErrorCode, reason: &str) {
         {
             let mut dead = self.dead_reason.lock();
             if dead.is_none() {
-                *dead = Some(reason.to_owned());
+                *dead = Some((code, reason.to_owned()));
             }
         }
         self.cancel.cancel();
@@ -369,25 +362,16 @@ impl EncryptedRpcChannel {
     }
 
     fn dead_error(&self) -> Option<PortError> {
-        self.dead_reason.lock().as_deref().map(|reason| {
-            let kind = if is_access_loss_reason(reason)
-                || matches!(
-                    reason,
-                    "e2ee_upgrade-required" | "upgrade_required:workspace upgrade required"
-                ) {
-                PortErrorKind::Forbidden
-            } else {
-                PortErrorKind::Unavailable
-            };
-            PortError::new(kind, reason)
-        })
+        self.dead_reason
+            .lock()
+            .as_ref()
+            .map(|(code, reason)| PortError::with_code(*code, reason.clone()))
     }
 
     async fn get_token(&self, rejected_token: Option<&str>) -> PortResult<CachedToken> {
-        let runtime = self
-            .runtime
-            .upgrade()
-            .ok_or_else(|| PortError::new(PortErrorKind::Unavailable, "e2ee_rpc_closed"))?;
+        let runtime = self.runtime.upgrade().ok_or_else(|| {
+            PortError::with_code(lody_ports::ErrorCode::E2eeRpcClosed, "e2ee_rpc_closed")
+        })?;
         let now_ms = runtime.clock_ref().now_epoch_ms().as_u64();
         let mut guard = self.token.lock().await;
         if let Some(ref cached) = *guard
@@ -411,7 +395,7 @@ impl EncryptedRpcChannel {
             Ok(v) => v,
             Err(err) => {
                 if is_access_loss_err(&err) {
-                    self.kill(&err.message);
+                    self.kill(err.code(), &err.message);
                 }
                 return Err(err);
             }
@@ -643,7 +627,7 @@ impl EncryptedRpcChannel {
         // Subscribe before HTTP setup so a close event during ensure/tail cannot be missed.
         let (event_rx, readers_closed_rx) = {
             let Some(runtime) = self.runtime.upgrade() else {
-                self.kill("e2ee_rpc_closed");
+                self.kill(lody_ports::ErrorCode::E2eeRpcClosed, "e2ee_rpc_closed");
                 return Err(self.dead_error().unwrap_or_else(|| {
                     PortError::new(PortErrorKind::Unavailable, "e2ee_rpc_closed")
                 }));
@@ -662,7 +646,7 @@ impl EncryptedRpcChannel {
             .await?
             .unwrap_or_else(default_offset);
         if self.cancel.is_cancelled() || !self.is_runtime_live() {
-            self.kill("e2ee_rpc_closed");
+            self.kill(lody_ports::ErrorCode::E2eeRpcClosed, "e2ee_rpc_closed");
             return Err(self
                 .dead_error()
                 .unwrap_or_else(|| PortError::new(PortErrorKind::Unavailable, "e2ee_rpc_closed")));
@@ -703,25 +687,25 @@ impl EncryptedRpcChannel {
                                     E2eeState::Locked { workspace_id }
                                     | E2eeState::PinRejected { workspace_id, .. },
                                 ) if workspace_id == channel.workspace_id => {
-                                    channel.kill("e2ee_rpc_closed");
+                                    channel.kill(lody_ports::ErrorCode::E2eeRpcClosed, "e2ee_rpc_closed");
                                     return;
                                 }
                                 ClientEventKind::Catalog(CatalogEvent::WorkspaceDetached {
                                     workspace_id,
                                 }) if workspace_id == channel.workspace_id => {
-                                    channel.kill("e2ee_rpc_closed");
+                                    channel.kill(lody_ports::ErrorCode::E2eeRpcClosed, "e2ee_rpc_closed");
                                     return;
                                 }
                                 _ => {}
                             },
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                 if !channel.is_runtime_live() {
-                                    channel.kill("e2ee_rpc_closed");
+                                    channel.kill(lody_ports::ErrorCode::E2eeRpcClosed, "e2ee_rpc_closed");
                                     return;
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                                channel.kill("e2ee_rpc_closed");
+                                channel.kill(lody_ports::ErrorCode::E2eeRpcClosed, "e2ee_rpc_closed");
                                 return;
                             }
                         }
@@ -739,7 +723,7 @@ impl EncryptedRpcChannel {
                                         .has_open_desktop_reader(&channel.workspace_id)
                                 });
                                 if !still_open {
-                                    channel.kill("e2ee_rpc_closed");
+                                    channel.kill(lody_ports::ErrorCode::E2eeRpcClosed, "e2ee_rpc_closed");
                                     return;
                                 }
                             }
@@ -750,7 +734,7 @@ impl EncryptedRpcChannel {
                                         .has_open_desktop_reader(&channel.workspace_id)
                                 });
                                 if !still_open {
-                                    channel.kill("e2ee_rpc_closed");
+                                    channel.kill(lody_ports::ErrorCode::E2eeRpcClosed, "e2ee_rpc_closed");
                                     return;
                                 }
                             }
@@ -781,7 +765,7 @@ impl EncryptedRpcChannel {
                 {
                     Ok(g) => g,
                     Err(err) if is_terminal_reader_token_err(&err) => {
-                        channel.kill(&err.message);
+                        channel.kill(err.code(), &err.message);
                         return;
                     }
                     Err(_) => {

@@ -209,10 +209,16 @@ fn invalid_input(msg: &str) -> PortError {
     PortError::new(PortErrorKind::InvalidInput, msg)
 }
 
-fn wipe_code(reason: WipeReason) -> &'static str {
+fn wipe_err(reason: WipeReason) -> PortError {
     match reason {
-        WipeReason::MemberRemoved => "e2ee_member_removed",
-        WipeReason::DeviceRevoked => "e2ee_device_revoked",
+        WipeReason::MemberRemoved => PortError::with_code(
+            lody_ports::ErrorCode::E2eeMemberRemoved,
+            "e2ee_member_removed",
+        ),
+        WipeReason::DeviceRevoked => PortError::with_code(
+            lody_ports::ErrorCode::E2eeDeviceRevoked,
+            "e2ee_device_revoked",
+        ),
     }
 }
 
@@ -369,12 +375,14 @@ fn parse_content_room_and_purpose(
 
 fn map_rpc_auth_rejection(err: RpcAuthRejection) -> PortError {
     match err {
-        RpcAuthRejection::DeviceRevoked => {
-            PortError::new(PortErrorKind::Forbidden, "e2ee_device_revoked")
-        }
-        RpcAuthRejection::MemberRemoved => {
-            PortError::new(PortErrorKind::Forbidden, "e2ee_member_removed")
-        }
+        RpcAuthRejection::DeviceRevoked => PortError::with_code(
+            lody_ports::ErrorCode::E2eeDeviceRevoked,
+            "e2ee_device_revoked",
+        ),
+        RpcAuthRejection::MemberRemoved => PortError::with_code(
+            lody_ports::ErrorCode::E2eeMemberRemoved,
+            "e2ee_member_removed",
+        ),
         RpcAuthRejection::GuestDenied => {
             PortError::new(PortErrorKind::Forbidden, "e2ee_rpc_denied")
         }
@@ -405,20 +413,24 @@ fn require_non_guest_member(
     ledger: &LedgerStateSnapshot,
     device_id: &[u8; 32],
 ) -> PortResult<Role> {
-    let dev = ledger
-        .devices
-        .get(device_id)
-        .ok_or_else(|| PortError::new(PortErrorKind::Forbidden, "e2ee_device_revoked"))?;
+    let dev = ledger.devices.get(device_id).ok_or_else(|| {
+        PortError::with_code(
+            lody_ports::ErrorCode::E2eeDeviceRevoked,
+            "e2ee_device_revoked",
+        )
+    })?;
     if !matches!(dev.kind, DeviceKind::Personal | DeviceKind::Machine) {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
             "e2ee_unauthorized",
         ));
     }
-    let member = ledger
-        .members
-        .get(&dev.membership_id)
-        .ok_or_else(|| PortError::new(PortErrorKind::Forbidden, "e2ee_member_removed"))?;
+    let member = ledger.members.get(&dev.membership_id).ok_or_else(|| {
+        PortError::with_code(
+            lody_ports::ErrorCode::E2eeMemberRemoved,
+            "e2ee_member_removed",
+        )
+    })?;
     if member.role == Role::Guest {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
@@ -530,9 +542,12 @@ impl LoroE2eeRuntimeEngine {
             && let Ok(Some(stored)) = self.store.load(&self.custody_scope(gid)).await
             && let Some(wipe) = stored.safety_flags.effective_wipe_reason()
         {
-            return Err(PortError::new(PortErrorKind::Forbidden, wipe_code(wipe)));
+            return Err(wipe_err(wipe));
         }
-        Err(PortError::new(PortErrorKind::Forbidden, "e2ee_not_open"))
+        Err(PortError::with_code(
+            lody_ports::ErrorCode::E2eeNotOpen,
+            "e2ee_not_open",
+        ))
     }
 
     pub(super) async fn load_verified_ledger_for_desktop(
@@ -548,11 +563,11 @@ impl LoroE2eeRuntimeEngine {
             .await
             .map_err(|e| map_desktop_runtime_err(&e))?;
         if let Some(wipe) = status.wiped_reason.or(status.pending_wipe) {
-            return Err(PortError::new(PortErrorKind::Forbidden, wipe_code(wipe)));
+            return Err(wipe_err(wipe));
         }
         if status.upgrade_required.is_some() {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
+            return Err(PortError::with_code(
+                lody_ports::ErrorCode::E2eeUpgradeRequired,
                 "e2ee_upgrade-required",
             ));
         }
@@ -566,13 +581,18 @@ impl LoroE2eeRuntimeEngine {
             .load(&scope)
             .await
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
-            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "e2ee_missing-binding"))?;
+            .ok_or_else(|| {
+                PortError::with_code(
+                    lody_ports::ErrorCode::E2eeMissingBinding,
+                    "e2ee_missing-binding",
+                )
+            })?;
         if let Some(wipe) = stored.safety_flags.effective_wipe_reason() {
-            return Err(PortError::new(PortErrorKind::Forbidden, wipe_code(wipe)));
+            return Err(wipe_err(wipe));
         }
         if stored.upgrade_required || !stored.safety_flags.upgrade_halts.is_empty() {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
+            return Err(PortError::with_code(
+                lody_ports::ErrorCode::E2eeUpgradeRequired,
                 "e2ee_upgrade-required",
             ));
         }
@@ -600,11 +620,11 @@ impl LoroE2eeRuntimeEngine {
             .await
             .map_err(|e| map_desktop_runtime_err(&e))?;
         if let Some(wipe) = status.wiped_reason.or(status.pending_wipe) {
-            return Err(PortError::new(PortErrorKind::Forbidden, wipe_code(wipe)));
+            return Err(wipe_err(wipe));
         }
         if status.upgrade_required.is_some() {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
+            return Err(PortError::with_code(
+                lody_ports::ErrorCode::E2eeUpgradeRequired,
                 "e2ee_upgrade-required",
             ));
         }
@@ -618,13 +638,18 @@ impl LoroE2eeRuntimeEngine {
             .load(&scope)
             .await
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
-            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "e2ee_missing-binding"))?;
+            .ok_or_else(|| {
+                PortError::with_code(
+                    lody_ports::ErrorCode::E2eeMissingBinding,
+                    "e2ee_missing-binding",
+                )
+            })?;
         if let Some(wipe) = stored.safety_flags.effective_wipe_reason() {
-            return Err(PortError::new(PortErrorKind::Forbidden, wipe_code(wipe)));
+            return Err(wipe_err(wipe));
         }
         if stored.upgrade_required || !stored.safety_flags.upgrade_halts.is_empty() {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
+            return Err(PortError::with_code(
+                lody_ports::ErrorCode::E2eeUpgradeRequired,
                 "e2ee_upgrade-required",
             ));
         }

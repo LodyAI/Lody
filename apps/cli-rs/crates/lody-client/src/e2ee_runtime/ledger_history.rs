@@ -530,7 +530,12 @@ pub(super) async fn s5_ledger_history(
         .load(&scope)
         .await
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
-        .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "e2ee_missing-binding"))?;
+        .ok_or_else(|| {
+            PortError::with_code(
+                lody_ports::ErrorCode::E2eeMissingBinding,
+                "e2ee_missing-binding",
+            )
+        })?;
     let ckpt = loro_e2ee::LedgerCheckpointPayload::decode(&stored.ledger_checkpoint_cbor)
         .map_err(|e| map_runtime_err(&e))?;
     if ckpt.length == 0 {

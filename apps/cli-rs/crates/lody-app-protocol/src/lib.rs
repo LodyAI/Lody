@@ -15,6 +15,7 @@ pub mod jsonrpc;
 pub mod methods;
 pub mod navigation;
 pub mod next;
+pub mod next_error_map;
 pub mod session_commands;
 pub mod workspace_commands;
 pub use frame::{

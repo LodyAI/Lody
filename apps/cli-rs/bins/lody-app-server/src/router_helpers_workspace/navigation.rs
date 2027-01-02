@@ -4,7 +4,7 @@
 //! plus shared `pinSection` Flock loading reused by `next/navigation_source.rs`.
 
 use super::plan::{parse_validated, require_ws, to_value};
-use super::views::{map_flock_err, scan_room_prefixes};
+use super::views::scan_room_prefixes;
 use crate::next::Host;
 use crate::next::source::{Frame, ListIndex, nav_row};
 use lody_app::local_roost;
@@ -215,7 +215,7 @@ pub(super) async fn execute_move_section(
         let updated_val = Value::Object(updated_obj);
         let room = RoomKey::flock(format!("{}:wf:workspace", ws.0));
         hub.flock_put(&ws, &room, &["pinSection", &p.section_id], &updated_val)
-            .map_err(|e| map_flock_err(e.kind))?;
+            .map_err(crate::router_helpers::next_wire::port_write)?;
 
         raw_map.insert(p.section_id.clone(), updated_val);
         sections = raw_map

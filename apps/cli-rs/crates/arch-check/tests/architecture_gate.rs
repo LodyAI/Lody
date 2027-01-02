@@ -1250,9 +1250,25 @@ fn count_i6_error_message_matches(code_without_tests_or_comments: &str) -> usize
         ".message.contains(",
         ".message.starts_with(",
         ".message.strip_prefix(",
+        ".message.ends_with(",
         ".message().contains(",
         ".message().starts_with(",
         ".message().strip_prefix(",
+        ".message().ends_with(",
+    ];
+    patterns
+        .iter()
+        .map(|pat| compacted.matches(pat).count())
+        .sum()
+}
+
+fn count_i6_error_message_eq_literals(code_without_tests_or_comments: &str) -> usize {
+    let compacted = compact_code_for_pattern_matching(code_without_tests_or_comments);
+    let patterns = [
+        ".message==\"",
+        ".message!=\"",
+        ".message()==\"",
+        ".message()!=\"",
     ];
     patterns
         .iter()
@@ -1915,20 +1931,50 @@ fn i5_kernel_session_step_is_only_driven_by_actor_and_loro_session_runner() {
 #[test]
 fn i6_error_message_string_matching_ratchet_never_regresses() {
     let root = workspace_root();
+    let required_crates = ["runtime", "lody-app-server", "lody-client", "engine"];
+    let mut scanned_crates: BTreeSet<String> = BTreeSet::new();
     let mut counts_by_crate: BTreeMap<String, usize> = BTreeMap::new();
 
+    let mut eq_counts_by_crate: BTreeMap<String, usize> = BTreeMap::new();
+
     for (crate_name, file) in production_src_files(&root) {
+        scanned_crates.insert(crate_name.clone());
         let content = fs::read_to_string(&file).expect("read rs file");
         let prod = strip_comments_preserve_newlines(&strip_cfg_test_items(&content));
         let count = count_i6_error_message_matches(&prod);
         if count > 0 {
-            *counts_by_crate.entry(crate_name).or_insert(0) += count;
+            *counts_by_crate.entry(crate_name.clone()).or_insert(0) += count;
         }
+        if required_crates.contains(&crate_name.as_str()) {
+            let eq_count = count_i6_error_message_eq_literals(&prod);
+            if eq_count > 0 {
+                *eq_counts_by_crate.entry(crate_name).or_insert(0) += eq_count;
+            }
+        }
+    }
+
+    for crate_name in required_crates {
+        assert!(
+            scanned_crates.contains(crate_name),
+            "I-6 gate must cover crate '{crate_name}' (scanned: {scanned_crates:?})"
+        );
     }
 
     assert!(
         counts_by_crate.is_empty(),
         "I-6 violation: production code must have {MAX_RUNTIME_MESSAGE_MATCHING} .message string matches, found: {counts_by_crate:?}"
+    );
+    assert!(
+        eq_counts_by_crate.is_empty(),
+        "I-6 violation: {required_crates:?} production code must have 0 .message == \"...\" matches, found: {eq_counts_by_crate:?}"
+    );
+    assert_eq!(
+        count_i6_error_message_eq_literals("if err.message == \"boom\" {}"),
+        1
+    );
+    assert_eq!(
+        count_i6_error_message_matches("if err.message().ends_with(\"boom\") {}"),
+        1
     );
 }
 

@@ -39,18 +39,46 @@ impl ErrorCode {
             | Self::SessionParentCycle
             | Self::SessionAmbiguous => 400,
             Self::Unauthorized | Self::AuthExpired => 401,
-            Self::Forbidden | Self::EntitlementReadOnly | Self::MachineIdMismatch => 403,
+            Self::Forbidden
+            | Self::EntitlementReadOnly
+            | Self::MachineIdMismatch
+            | Self::E2eeDeviceRevoked
+            | Self::E2eeMemberRemoved
+            | Self::E2eeWorkspaceLocked
+            | Self::E2eeNotEncrypted
+            | Self::PeerDenied => 403,
             Self::NotFound
             | Self::SessionNotFound
             | Self::TerminalNotFound
-            | Self::SessionDeleted => 404,
-            Self::Conflict | Self::SessionArchived | Self::TerminalLimitExceeded => 409,
+            | Self::SessionDeleted
+            | Self::E2eeMissingBinding
+            | Self::E2eeNotPinned
+            | Self::E2eeCustodyNotInitialized
+            | Self::E2eeCustodyEmpty => 404,
+            Self::Conflict
+            | Self::SessionArchived
+            | Self::TerminalLimitExceeded
+            | Self::E2eeUpgradeRequired
+            | Self::E2eeMachineBindingConflict
+            | Self::E2eeMachineIdentityLost
+            | Self::RoostIdentityConflict
+            | Self::RoostPatchConflict => 409,
+            Self::HistoryBudgetExceeded => 413,
             Self::RateLimited => 429,
             Self::CapabilityUnavailable
             | Self::WorkdirUnavailable
             | Self::MachineSigningUnavailable
-            | Self::UpstreamUnavailable => 503,
-            Self::Timeout => 504,
+            | Self::UpstreamUnavailable
+            | Self::RpcUnavailable
+            | Self::MachineUnavailable
+            | Self::MachineOffline
+            | Self::RoostCatchingUp
+            | Self::SessionActorClosed
+            | Self::E2eeNotOpen
+            | Self::E2eeRpcClosed
+            | Self::E2eeLocalAgentPending
+            | Self::E2eePeerMissing => 503,
+            Self::Timeout | Self::RpcPreSendTimeout => 504,
             Self::Internal => 500,
         }
     }
@@ -62,22 +90,48 @@ impl ErrorCode {
             | Self::PathInvalid
             | Self::SessionParentCycle
             | Self::SessionAmbiguous => APP_RPC_INVALID_PARAMS,
-            Self::Unauthorized | Self::AuthExpired => APP_RPC_UNAUTHORIZED,
-            Self::Forbidden | Self::EntitlementReadOnly => APP_RPC_FORBIDDEN,
+            Self::Unauthorized
+            | Self::AuthExpired
+            | Self::E2eeDeviceRevoked
+            | Self::E2eeMemberRemoved => APP_RPC_UNAUTHORIZED,
+            Self::Forbidden
+            | Self::EntitlementReadOnly
+            | Self::E2eeWorkspaceLocked
+            | Self::E2eeNotEncrypted
+            | Self::PeerDenied => APP_RPC_FORBIDDEN,
             Self::NotFound
             | Self::SessionNotFound
             | Self::TerminalNotFound
-            | Self::SessionDeleted => APP_RPC_NOT_FOUND,
+            | Self::SessionDeleted
+            | Self::E2eeMissingBinding
+            | Self::E2eeNotPinned
+            | Self::E2eeCustodyNotInitialized
+            | Self::E2eeCustodyEmpty => APP_RPC_NOT_FOUND,
             Self::MachineIdMismatch
             | Self::Conflict
             | Self::SessionArchived
-            | Self::TerminalLimitExceeded => APP_RPC_CONFLICT,
+            | Self::TerminalLimitExceeded
+            | Self::E2eeUpgradeRequired
+            | Self::E2eeMachineBindingConflict
+            | Self::E2eeMachineIdentityLost
+            | Self::RoostIdentityConflict
+            | Self::RoostPatchConflict => APP_RPC_CONFLICT,
             Self::CapabilityUnavailable
             | Self::WorkdirUnavailable
             | Self::MachineSigningUnavailable
-            | Self::UpstreamUnavailable => APP_RPC_UNAVAILABLE,
+            | Self::UpstreamUnavailable
+            | Self::RpcUnavailable
+            | Self::MachineUnavailable
+            | Self::MachineOffline
+            | Self::RoostCatchingUp
+            | Self::HistoryBudgetExceeded
+            | Self::SessionActorClosed
+            | Self::E2eeNotOpen
+            | Self::E2eeRpcClosed
+            | Self::E2eeLocalAgentPending
+            | Self::E2eePeerMissing => APP_RPC_UNAVAILABLE,
             Self::RateLimited => APP_RPC_BUSY,
-            Self::Timeout => APP_RPC_TIMEOUT,
+            Self::Timeout | Self::RpcPreSendTimeout => APP_RPC_TIMEOUT,
             Self::Internal => APP_RPC_INTERNAL_ERROR,
         }
     }
@@ -86,8 +140,15 @@ impl ErrorCode {
     pub const fn log_class(self) -> ErrorClass {
         match self {
             Self::Timeout
+            | Self::RpcPreSendTimeout
             | Self::UpstreamUnavailable
+            | Self::RpcUnavailable
+            | Self::MachineUnavailable
+            | Self::MachineOffline
+            | Self::RoostCatchingUp
             | Self::RateLimited
+            | Self::E2eeLocalAgentPending
+            | Self::E2eePeerMissing
             | Self::MachineSigningUnavailable => ErrorClass::Retryable,
             Self::Internal => ErrorClass::Invariant,
             Self::InvalidInput
@@ -107,6 +168,24 @@ impl ErrorCode {
             | Self::TerminalLimitExceeded
             | Self::CapabilityUnavailable
             | Self::WorkdirUnavailable
+            | Self::HistoryBudgetExceeded
+            | Self::SessionActorClosed
+            | Self::E2eeDeviceRevoked
+            | Self::E2eeMemberRemoved
+            | Self::E2eeNotOpen
+            | Self::E2eeWorkspaceLocked
+            | Self::E2eeRpcClosed
+            | Self::E2eeUpgradeRequired
+            | Self::E2eeMissingBinding
+            | Self::E2eeNotEncrypted
+            | Self::E2eeNotPinned
+            | Self::E2eeCustodyNotInitialized
+            | Self::E2eeCustodyEmpty
+            | Self::E2eeMachineBindingConflict
+            | Self::E2eeMachineIdentityLost
+            | Self::RoostIdentityConflict
+            | Self::RoostPatchConflict
+            | Self::PeerDenied
             | Self::EntitlementReadOnly => ErrorClass::Actionable,
         }
     }
@@ -121,11 +200,28 @@ impl ErrorCode {
             Self::Unauthorized
             | Self::AuthExpired
             | Self::Forbidden
+            | Self::E2eeDeviceRevoked
+            | Self::E2eeMemberRemoved
+            | Self::E2eeWorkspaceLocked
+            | Self::E2eeNotEncrypted
+            | Self::PeerDenied
             | Self::EntitlementReadOnly => 77,
-            Self::CapabilityUnavailable | Self::WorkdirUnavailable => 69,
+            Self::CapabilityUnavailable
+            | Self::WorkdirUnavailable
+            | Self::HistoryBudgetExceeded
+            | Self::SessionActorClosed
+            | Self::E2eeNotOpen
+            | Self::E2eeRpcClosed => 69,
             Self::Timeout
+            | Self::RpcPreSendTimeout
             | Self::UpstreamUnavailable
+            | Self::RpcUnavailable
+            | Self::MachineUnavailable
+            | Self::MachineOffline
+            | Self::RoostCatchingUp
             | Self::RateLimited
+            | Self::E2eeLocalAgentPending
+            | Self::E2eePeerMissing
             | Self::MachineSigningUnavailable => 75,
             Self::MachineIdMismatch
             | Self::NotFound
@@ -135,6 +231,15 @@ impl ErrorCode {
             | Self::SessionArchived
             | Self::SessionDeleted
             | Self::TerminalLimitExceeded
+            | Self::E2eeUpgradeRequired
+            | Self::E2eeMissingBinding
+            | Self::E2eeNotPinned
+            | Self::E2eeCustodyNotInitialized
+            | Self::E2eeCustodyEmpty
+            | Self::E2eeMachineBindingConflict
+            | Self::E2eeMachineIdentityLost
+            | Self::RoostIdentityConflict
+            | Self::RoostPatchConflict
             | Self::Internal => 1,
         }
     }
@@ -162,8 +267,33 @@ impl ErrorCode {
             Self::MachineSigningUnavailable => "MACHINE_SIGNING_UNAVAILABLE",
             Self::EntitlementReadOnly => "ENTITLEMENT_READ_ONLY",
             Self::Timeout => "TIMEOUT",
+            Self::RpcPreSendTimeout => "RPC_PRE_SEND_TIMEOUT",
             Self::UpstreamUnavailable => "UNAVAILABLE",
+            Self::RpcUnavailable => "RPC_UNAVAILABLE",
+            Self::MachineUnavailable => "MACHINE_UNAVAILABLE",
+            Self::MachineOffline => "MACHINE_OFFLINE",
+            Self::RoostCatchingUp => "ROOST_CATCHING_UP",
+            Self::HistoryBudgetExceeded => "HISTORY_BUDGET_EXCEEDED",
+            Self::SessionActorClosed => "SESSION_ACTOR_CLOSED",
             Self::RateLimited => "RATE_LIMITED",
+            Self::E2eeDeviceRevoked => "E2EE_DEVICE_REVOKED",
+            Self::E2eeMemberRemoved => "E2EE_MEMBER_REMOVED",
+            Self::E2eeNotOpen => "E2EE_NOT_OPEN",
+            Self::E2eeWorkspaceLocked => "E2EE_WORKSPACE_LOCKED",
+            Self::E2eeRpcClosed => "E2EE_RPC_CLOSED",
+            Self::E2eeUpgradeRequired => "E2EE_UPGRADE_REQUIRED",
+            Self::E2eeMissingBinding => "E2EE_MISSING_BINDING",
+            Self::E2eeNotEncrypted => "E2EE_NOT_ENCRYPTED",
+            Self::E2eeNotPinned => "E2EE_NOT_PINNED",
+            Self::E2eeCustodyNotInitialized => "E2EE_CUSTODY_NOT_INITIALIZED",
+            Self::E2eeCustodyEmpty => "E2EE_CUSTODY_EMPTY",
+            Self::E2eeMachineBindingConflict => "E2EE_MACHINE_BINDING_CONFLICT",
+            Self::E2eeMachineIdentityLost => "E2EE_MACHINE_IDENTITY_LOST",
+            Self::E2eeLocalAgentPending => "E2EE_LOCAL_AGENT_PENDING",
+            Self::E2eePeerMissing => "E2EE_PEER_MISSING",
+            Self::RoostIdentityConflict => "ROOST_IDENTITY_CONFLICT",
+            Self::RoostPatchConflict => "ROOST_PATCH_CONFLICT",
+            Self::PeerDenied => "PEER_DENIED",
             Self::Internal => "INTERNAL",
         }
     }
@@ -200,6 +330,31 @@ mod tests {
             ErrorCode::UpstreamUnavailable => 20,
             ErrorCode::RateLimited => 21,
             ErrorCode::Internal => 22,
+            ErrorCode::RpcPreSendTimeout => 23,
+            ErrorCode::RpcUnavailable => 24,
+            ErrorCode::MachineUnavailable => 25,
+            ErrorCode::MachineOffline => 26,
+            ErrorCode::RoostCatchingUp => 27,
+            ErrorCode::HistoryBudgetExceeded => 28,
+            ErrorCode::SessionActorClosed => 29,
+            ErrorCode::E2eeDeviceRevoked => 30,
+            ErrorCode::E2eeMemberRemoved => 31,
+            ErrorCode::E2eeNotOpen => 32,
+            ErrorCode::E2eeWorkspaceLocked => 33,
+            ErrorCode::E2eeRpcClosed => 34,
+            ErrorCode::E2eeUpgradeRequired => 35,
+            ErrorCode::E2eeMissingBinding => 36,
+            ErrorCode::E2eeNotEncrypted => 37,
+            ErrorCode::E2eeNotPinned => 38,
+            ErrorCode::E2eeCustodyNotInitialized => 39,
+            ErrorCode::E2eeCustodyEmpty => 40,
+            ErrorCode::E2eeMachineBindingConflict => 41,
+            ErrorCode::E2eeMachineIdentityLost => 42,
+            ErrorCode::E2eeLocalAgentPending => 43,
+            ErrorCode::E2eePeerMissing => 44,
+            ErrorCode::RoostIdentityConflict => 45,
+            ErrorCode::RoostPatchConflict => 46,
+            ErrorCode::PeerDenied => 47,
         }
     }
 

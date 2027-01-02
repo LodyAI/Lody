@@ -6,7 +6,7 @@ pub(super) mod cloud_projection;
 
 #[cfg(test)]
 use super::message;
-use super::{Host, Owner, list, port};
+use super::{Host, Owner, list, port_read as port};
 use lody_app_protocol::next::*;
 use lody_app_service::{Access, Authority, IndexedMessage, LocalHistory, LocalRead, LocalWindow};
 use lody_client::desktop_workspace::{
@@ -949,7 +949,7 @@ where
 }
 
 fn is_loro_budget_exceeded(e: &PortError) -> bool {
-    e.kind == PortErrorKind::Unavailable && e.message == "next_loro_history_budget_exceeded"
+    e.code() == lody_ports::ErrorCode::HistoryBudgetExceeded
 }
 
 fn loro_page_error(has_known_revision: bool, e: PortError) -> Error {
@@ -1246,12 +1246,14 @@ where
 }
 
 fn history_page_error(has_boundary: bool, e: PortError) -> Error {
-    if has_boundary && e.kind == PortErrorKind::Unavailable && e.message == "next_roost_catching_up"
-    {
-        Error::CatchingUp
-    } else {
-        port(e)
+    if e.code() == lody_ports::ErrorCode::RoostCatchingUp {
+        return if has_boundary {
+            Error::CatchingUp
+        } else {
+            Error::Busy
+        };
     }
+    port(e)
 }
 
 #[cfg(feature = "connected")]

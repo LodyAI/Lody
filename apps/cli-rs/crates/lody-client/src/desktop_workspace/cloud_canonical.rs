@@ -216,19 +216,25 @@ async fn machine_supports_session_queue_operations(
 }
 
 fn map_queue_enqueue_rpc_error(input_id: &str, err: PortError) -> PortResult<SendTurnResult> {
-    match err.kind {
-        PortErrorKind::Forbidden | PortErrorKind::InvalidInput => Err(err),
-        PortErrorKind::Timeout if err.message == "rpc_pre_send_timeout" => {
-            Err(PortError::new(PortErrorKind::Unavailable, err.message))
-        }
-        PortErrorKind::Unavailable
-            if matches!(
-                err.message.as_str(),
-                "rpc_unavailable" | "machine_unavailable" | "machine_offline"
-            ) =>
-        {
-            Err(err)
-        }
+    match err.code() {
+        lody_ports::ErrorCode::Forbidden
+        | lody_ports::ErrorCode::E2eeWorkspaceLocked
+        | lody_ports::ErrorCode::E2eeDeviceRevoked
+        | lody_ports::ErrorCode::E2eeMemberRemoved
+        | lody_ports::ErrorCode::E2eeNotEncrypted
+        | lody_ports::ErrorCode::PeerDenied
+        | lody_ports::ErrorCode::InvalidInput
+        | lody_ports::ErrorCode::PathInvalid
+        | lody_ports::ErrorCode::SessionParentCycle
+        | lody_ports::ErrorCode::SessionAmbiguous => Err(err),
+        lody_ports::ErrorCode::RpcPreSendTimeout => Err(PortError::with_code(
+            lody_ports::ErrorCode::RpcUnavailable,
+            err.message.clone(),
+        )
+        .with_source(err)),
+        lody_ports::ErrorCode::RpcUnavailable
+        | lody_ports::ErrorCode::MachineUnavailable
+        | lody_ports::ErrorCode::MachineOffline => Err(err),
         _ => Ok(SendTurnResult::Unknown {
             id: input_id.to_owned(),
             reason: Some("queue_operation_unconfirmed".to_owned()),
@@ -2246,15 +2252,33 @@ mod tests {
     fn queue_enqueue_rpc_error_retries_only_pre_send_and_rejects_forbidden() {
         // Pre-send failures (`append_started == false`) map to Unavailable -> Error::Busy (-32001).
         for err in [
-            PortError::new(PortErrorKind::Timeout, "rpc_pre_send_timeout"),
-            PortError::new(PortErrorKind::Unavailable, "rpc_unavailable"),
-            PortError::new(PortErrorKind::Unavailable, "machine_unavailable"),
-            PortError::new(PortErrorKind::Unavailable, "machine_offline"),
+            PortError::with_code(
+                lody_ports::ErrorCode::RpcPreSendTimeout,
+                "rpc_pre_send_timeout",
+            ),
+            PortError::with_code(lody_ports::ErrorCode::RpcUnavailable, "rpc_unavailable"),
+            PortError::with_code(
+                lody_ports::ErrorCode::MachineUnavailable,
+                "machine_unavailable",
+            ),
+            PortError::with_code(lody_ports::ErrorCode::MachineOffline, "machine_offline"),
         ] {
             let mapped = super::map_queue_enqueue_rpc_error("in-1", err.clone())
                 .expect_err("pre-send failure must be retryable");
             assert_eq!(mapped.kind, PortErrorKind::Unavailable, "for {err:?}");
             assert_eq!(mapped.message, err.message);
+        }
+
+        // Untyped errors that only mimic pre-send text must remain Unknown (fail safe).
+        for err in [
+            PortError::new(PortErrorKind::Timeout, "rpc_pre_send_timeout"),
+            PortError::new(PortErrorKind::Unavailable, "rpc_unavailable"),
+            PortError::new(PortErrorKind::Unavailable, "machine_unavailable"),
+            PortError::new(PortErrorKind::Unavailable, "machine_offline"),
+        ] {
+            let mapped = super::map_queue_enqueue_rpc_error("in-1", err)
+                .expect("untyped text must stay Unknown");
+            assert!(matches!(mapped, SendTurnResult::Unknown { .. }));
         }
 
         // Permission/auth refusals fail closed and are never retried.

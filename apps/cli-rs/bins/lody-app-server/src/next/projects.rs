@@ -166,11 +166,21 @@ fn parse_request(data: Value) -> Result<ProjectRequest, Error> {
     Ok(req)
 }
 
+fn project_port_read(e: PortError) -> Error {
+    use crate::router_helpers::next_wire::{
+        DomainConflictPolicy::StaleOnNotFound, OpAccess::Read, port_op,
+    };
+    port_op("projects.read", Read, StaleOnNotFound, e)
+}
+fn project_port_write(e: PortError) -> Error {
+    use crate::router_helpers::next_wire::{
+        DomainConflictPolicy::StaleOnNotFound, OpAccess::Write, port_op,
+    };
+    port_op("projects.write", Write, StaleOnNotFound, e)
+}
+#[cfg(test)]
 fn project_port(e: PortError) -> Error {
-    if matches!(e.kind, PortErrorKind::NotFound | PortErrorKind::Conflict) {
-        return Error::Stale;
-    }
-    port(e)
+    project_port_read(e)
 }
 
 fn capabilities() -> Value {
@@ -210,7 +220,7 @@ impl Host {
             if cancel.is_cancelled() {
                 return Err(Error::Closed);
             }
-            op(&runtime, &caller, &machine, &ws).map_err(project_port)
+            op(&runtime, &caller, &machine, &ws).map_err(project_port_write)
         })
         .await
         .map_err(|_| Error::Unconfirmed)??;
@@ -235,7 +245,7 @@ impl Host {
                 let status = runtime
                     .query_async(&self.caller(), AppQuery::DaemonStatus)
                     .await
-                    .map_err(project_port)?;
+                    .map_err(project_port_read)?;
                 let AppResponse::DaemonStatus(view) = status else {
                     return Err(Error::Unconfirmed);
                 };

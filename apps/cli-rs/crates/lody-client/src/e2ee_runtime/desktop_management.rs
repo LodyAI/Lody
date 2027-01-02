@@ -137,7 +137,12 @@ impl LoroE2eeRuntimeEngine {
             .load(&self.custody_scope(gid))
             .await
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
-            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "e2ee_missing-binding"))?;
+            .ok_or_else(|| {
+                PortError::with_code(
+                    lody_ports::ErrorCode::E2eeMissingBinding,
+                    "e2ee_missing-binding",
+                )
+            })?;
         if let Some(wipe) = stored.safety_flags.effective_wipe_reason() {
             let code = match wipe {
                 WipeReason::MemberRemoved => "e2ee_member_removed",
@@ -263,10 +268,12 @@ impl LoroE2eeRuntimeEngine {
         let target_dev = snap.devices.get(&target_id).ok_or_else(|| {
             PortError::new(PortErrorKind::Forbidden, "e2ee_management_unauthorized")
         })?;
-        let own_dev = snap
-            .devices
-            .get(&custody.device_id)
-            .ok_or_else(|| PortError::new(PortErrorKind::Forbidden, "e2ee_device_revoked"))?;
+        let own_dev = snap.devices.get(&custody.device_id).ok_or_else(|| {
+            PortError::with_code(
+                lody_ports::ErrorCode::E2eeDeviceRevoked,
+                "e2ee_device_revoked",
+            )
+        })?;
         let personal_count = snap
             .devices
             .values()

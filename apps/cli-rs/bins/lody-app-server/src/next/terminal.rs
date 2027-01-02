@@ -1051,10 +1051,10 @@ fn project_snapshot(snap: TerminalSnapshot, attached: bool) -> Value {
 }
 
 fn map_terminal_err(err: lody_ports::PortError) -> Error {
-    match err.kind {
-        PortErrorKind::NotFound => Error::Stale,
-        _ => port(err),
-    }
+    use crate::router_helpers::next_wire::{
+        DomainConflictPolicy::StaleOnNotFound, OpAccess::Write, port_op,
+    };
+    port_op("terminal", Write, StaleOnNotFound, err)
 }
 
 impl Host {

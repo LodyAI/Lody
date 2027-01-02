@@ -95,23 +95,56 @@ fn validate_pairing_session_hex(raw: &str) -> PortResult<[u8; 16]> {
 }
 
 fn map_local_agent_err(err: PortError) -> PortError {
-    let msg = err.message.as_str();
-    if msg.contains("e2ee_binding_conflict") {
-        return PortError::new(PortErrorKind::Conflict, "e2ee_machine_binding_conflict");
+    match err.code() {
+        lody_ports::ErrorCode::E2eeMachineBindingConflict => {
+            PortError::with_code(err.code(), "e2ee_machine_binding_conflict").with_source(err)
+        }
+        lody_ports::ErrorCode::E2eeMachineIdentityLost => {
+            PortError::with_code(err.code(), "e2ee_machine_identity-lost").with_source(err)
+        }
+        lody_ports::ErrorCode::E2eeMemberRemoved => {
+            PortError::with_code(err.code(), "e2ee_member_removed").with_source(err)
+        }
+        lody_ports::ErrorCode::E2eeLocalAgentPending => {
+            PortError::with_code(err.code(), "e2ee_local_agent_pending").with_source(err)
+        }
+        _ => {
+            let msg = err.message.as_str();
+            if msg.contains("e2ee_binding_conflict") {
+                return PortError::with_code(
+                    lody_ports::ErrorCode::E2eeMachineBindingConflict,
+                    "e2ee_machine_binding_conflict",
+                )
+                .with_source(err);
+            }
+            if msg.contains("e2ee_identity_lost") || msg.contains("e2ee_identity-lost") {
+                return PortError::with_code(
+                    lody_ports::ErrorCode::E2eeMachineIdentityLost,
+                    "e2ee_machine_identity-lost",
+                )
+                .with_source(err);
+            }
+            if msg.contains("e2ee_member_removed") {
+                return PortError::with_code(
+                    lody_ports::ErrorCode::E2eeMemberRemoved,
+                    "e2ee_member_removed",
+                )
+                .with_source(err);
+            }
+            if msg.contains("e2ee_local_agent_pending") {
+                return PortError::with_code(
+                    lody_ports::ErrorCode::E2eeLocalAgentPending,
+                    "e2ee_local_agent_pending",
+                )
+                .with_source(err);
+            }
+            if msg.starts_with("e2ee_") {
+                return err;
+            }
+            PortError::new(PortErrorKind::Unavailable, "e2ee_local_agent_unavailable")
+                .with_source(err)
+        }
     }
-    if msg.contains("e2ee_identity_lost") || msg.contains("e2ee_identity-lost") {
-        return PortError::new(PortErrorKind::Conflict, "e2ee_machine_identity-lost");
-    }
-    if msg.contains("e2ee_member_removed") {
-        return PortError::new(PortErrorKind::Conflict, "e2ee_member_removed");
-    }
-    if msg.contains("e2ee_local_agent_pending") {
-        return PortError::new(PortErrorKind::Unavailable, "e2ee_local_agent_pending");
-    }
-    if msg.starts_with("e2ee_") {
-        return err;
-    }
-    PortError::new(PortErrorKind::Unavailable, "e2ee_local_agent_unavailable")
 }
 
 fn verify_prepared_material(
@@ -228,10 +261,12 @@ impl LoroE2eeRuntimeEngine {
                 .await
                 .map_err(|e| map_desktop_runtime_err(&e))?,
         };
-        let own_dev = view
-            .devices
-            .get(&custody.device_id)
-            .ok_or_else(|| PortError::new(PortErrorKind::Forbidden, "e2ee_device_revoked"))?;
+        let own_dev = view.devices.get(&custody.device_id).ok_or_else(|| {
+            PortError::with_code(
+                lody_ports::ErrorCode::E2eeDeviceRevoked,
+                "e2ee_device_revoked",
+            )
+        })?;
         if own_dev.kind != DeviceKind::Personal {
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
@@ -384,7 +419,12 @@ impl LoroE2eeRuntimeEngine {
                 .load(&custody.scope)
                 .await
                 .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
-                .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "e2ee_missing-binding"))?;
+                .ok_or_else(|| {
+                    PortError::with_code(
+                        lody_ports::ErrorCode::E2eeMissingBinding,
+                        "e2ee_missing-binding",
+                    )
+                })?;
             let ckpt = LedgerCheckpointPayload::decode(&stored.ledger_checkpoint_cbor)
                 .map_err(|e| map_desktop_runtime_err(&e))?;
             let op = if ckpt.length == 1 {
@@ -539,10 +579,12 @@ impl LoroE2eeRuntimeEngine {
         .await?;
 
         // Activate the embedded daemon so it installs keys, joins Streams, and starts RPC handling.
-        let own_dev = view
-            .devices
-            .get(&custody.device_id)
-            .ok_or_else(|| PortError::new(PortErrorKind::Forbidden, "e2ee_device_revoked"))?;
+        let own_dev = view.devices.get(&custody.device_id).ok_or_else(|| {
+            PortError::with_code(
+                lody_ports::ErrorCode::E2eeDeviceRevoked,
+                "e2ee_device_revoked",
+            )
+        })?;
         let approver_signing_pk: [u8; 97] = own_dev
             .key_bundle
             .signing_public_key()

@@ -279,8 +279,8 @@ fn workspace_encrypted(runtime: &LodyClientRuntime, ws: &WorkspaceId) -> PortRes
     match runtime.e2ee_engine().workspace_security_mode(ws) {
         WorkspaceSecurityMode::Plaintext => Ok(false),
         WorkspaceSecurityMode::Encrypted { .. } => Ok(true),
-        WorkspaceSecurityMode::Unknown => Err(PortError::new(
-            PortErrorKind::Forbidden,
+        WorkspaceSecurityMode::Unknown => Err(PortError::with_code(
+            lody_ports::ErrorCode::E2eeWorkspaceLocked,
             "e2ee_workspace_locked",
         )),
     }

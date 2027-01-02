@@ -89,7 +89,7 @@ use tokio_util::sync::CancellationToken;
 pub(crate) use self::source::ListRegistry;
 use self::source::{Cursors, HistoryBackend};
 use crate::router::AppServerState;
-use crate::router_helpers::next_wire::{parse, port, wire};
+use crate::router_helpers::next_wire::{parse, port, port_read, wire};
 use crate::router_helpers::{
     CanonicalNextSink, loro_facts_request, merge_around_roost_pages, optional_anchor_key,
     resolve_workspace_user_id, validate_workspace_id,
@@ -325,7 +325,10 @@ impl Connection {
             }
             let ws = requested_ws.ok_or(Error::InvalidRequest)?;
             validate_workspace_id(ws)?;
-            let user = window.next_plaintext_cloud_open(ws).await.map_err(port)?;
+            let user = window
+                .next_plaintext_cloud_open(ws)
+                .await
+                .map_err(port_read)?;
             let machine = MachineId(
                 server
                     .agent_subsystem
@@ -348,10 +351,10 @@ impl Connection {
             window
                 .execute("available", json!({"workspaceId": owner.ws}))
                 .await
-                .map_err(port)?;
+                .map_err(port_read)?;
             (owner, explicit_workspace, ScopeKind::Local)
         };
-        let meta = window.next_meta(&owner.ws).await.map_err(port)?;
+        let meta = window.next_meta(&owner.ws).await.map_err(port_read)?;
         let lists = server
             .next_lists
             .acquire(&owner, &meta, kind == ScopeKind::PlaintextCloud);
@@ -568,7 +571,7 @@ impl Host {
                 .window
                 .next_plaintext_cloud_verify(&self.owner.ws, &self.owner.user)
                 .await
-                .map_err(port);
+                .map_err(port_read);
             if self.cancel.is_cancelled() {
                 return Err(Error::Closed);
             }
@@ -591,7 +594,7 @@ impl Host {
             self.window
                 .execute("available", json!({"workspaceId": self.owner.ws}))
                 .await
-                .map_err(port)?;
+                .map_err(port_read)?;
         }
         if self.cancel.is_cancelled() {
             return Err(Error::Closed);
@@ -619,7 +622,7 @@ impl Host {
         id: &SessionId,
         allow: fn(&str, &serde_json::Map<String, Value>, &str, &str) -> bool,
     ) -> Result<(u64, serde_json::Map<String, Value>), Error> {
-        let (revision, meta) = self.meta.session(&id.0).map_err(port)?;
+        let (revision, meta) = self.meta.session(&id.0).map_err(port_read)?;
         let meta = meta.ok_or(Error::Unauthorized)?;
         if !allow(&id.0, &meta, &self.owner.user.0, &self.owner.machine.0) {
             return Err(Error::Unauthorized);
@@ -632,7 +635,7 @@ impl Host {
         id: &SessionId,
     ) -> Result<(u64, serde_json::Map<String, Value>), Error> {
         if self.is_cloud() {
-            let (revision, meta) = self.meta.session(&id.0).map_err(port)?;
+            let (revision, meta) = self.meta.session(&id.0).map_err(port_read)?;
             let meta = meta.ok_or(Error::Unauthorized)?;
             if !list::visible_cloud_roost(&id.0, &meta, &self.owner.user.0) {
                 return Err(Error::Unauthorized);
@@ -647,7 +650,7 @@ impl Host {
         id: &SessionId,
     ) -> Result<(u64, serde_json::Map<String, Value>), Error> {
         if self.is_cloud() {
-            let (revision, meta) = self.meta.session(&id.0).map_err(port)?;
+            let (revision, meta) = self.meta.session(&id.0).map_err(port_read)?;
             let meta = meta.ok_or(Error::Unauthorized)?;
             if !list::visible_cloud_history(&id.0, &meta, &self.owner.user.0) {
                 return Err(Error::Unauthorized);
@@ -777,7 +780,7 @@ impl Host {
     ) -> Result<source::Frame, Error> {
         let Some(anchor_key) = optional_anchor_key(
             self.window.next_roost_anchor(ws, sid, target_id).await,
-            port,
+            port_read,
         )?
         else {
             return Ok(source::empty_around_frame(false));
@@ -794,13 +797,13 @@ impl Host {
                 older_cap,
             )
             .await
-            .map_err(port)?;
+            .map_err(port_read)?;
         let newer = if newer_cap > 0 {
             Some(
                 self.window
                     .next_roost_page(ws, sid, false, Some(&anchor_key), newer_cap)
                     .await
-                    .map_err(port)?,
+                    .map_err(port_read)?,
             )
         } else {
             None
@@ -866,10 +869,14 @@ impl Host {
         let backend =
             source::history_backend_for(self.is_cloud(), &self.view_session_header(sid)?.1)?;
         let res = if backend == HistoryBackend::Roost {
-            let lk =
-                optional_anchor_key(self.window.next_roost_anchor(ws, sid, &left.0).await, port)?;
-            let rk =
-                optional_anchor_key(self.window.next_roost_anchor(ws, sid, &right.0).await, port)?;
+            let lk = optional_anchor_key(
+                self.window.next_roost_anchor(ws, sid, &left.0).await,
+                port_read,
+            )?;
+            let rk = optional_anchor_key(
+                self.window.next_roost_anchor(ws, sid, &right.0).await,
+                port_read,
+            )?;
             compare_roost_keys(lk.as_deref(), rk.as_deref())
         } else {
             TurnOrderResult {
@@ -902,7 +909,7 @@ impl Host {
                     .window
                     .next_roost_page(ws, sid, true, None, SCAN_LIMIT)
                     .await
-                    .map_err(port)?;
+                    .map_err(port_read)?;
                 (
                     p.entries
                         .into_iter()
@@ -917,7 +924,7 @@ impl Host {
                     .window
                     .next_loro_history_window(ws, sid, loro_facts_request(SCAN_LIMIT))
                     .await
-                    .map_err(port)?;
+                    .map_err(port_read)?;
                 (w.rows, false, w.start > 0 || w.truncated)
             }
         };
