@@ -15,6 +15,7 @@ import {
   type SpawnSyncReturns,
 } from 'node:child_process';
 import { accessSync, constants, readdirSync, readFileSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -48,6 +49,28 @@ const formatErrorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
 // ---- node-process ---------------------------------------------
+
+/**
+ * A kill-on-close Windows Job Object owned by one spawned tree. Calls are
+ * synchronous because they run inside the synchronous spawn/exit boundary.
+ */
+export interface WindowsJobHandle {
+  /** Live processes the OS still accounts to the job. 0 proves it is empty. */
+  readonly activeProcesses: () => number;
+  /** Force every process in the job to exit. */
+  readonly terminate: () => void;
+  /** Release the job handle after the tree is proven gone. */
+  readonly close: () => void;
+}
+
+/**
+ * Creates kill-on-close Job Objects for Windows process trees. `attach`
+ * assigns a freshly spawned root; it returns `undefined` when that root has
+ * already exited, and throws when the OS refuses ownership while it is live.
+ */
+export interface WindowsJobOwner {
+  readonly attach: (pid: number) => WindowsJobHandle | undefined;
+}
 
 /**
  * The only door from the process layer to the operating system.
@@ -85,6 +108,12 @@ export interface NodeProcessApi {
   ) => readonly ProcessGroupMember[] | null | Promise<readonly ProcessGroupMember[] | null>;
   /** Optional `/proc` reader override for deterministic Linux process-table tests. */
   readonly readProcFile?: (filePath: string) => string | null;
+  /**
+   * Windows only: kill-on-close Job Object ownership for spawned trees. The
+   * CLI composes it from the native binding; absent means the bounded
+   * `taskkill` tree remains the only termination path.
+   */
+  readonly windowsJob?: WindowsJobOwner;
 }
 
 export interface ProcessGroupMember {
@@ -346,6 +375,289 @@ export const nodeProcessLive: NodeProcessApi = {
 };
 
 export const NodeProcessLive = Layer.succeed(NodeProcess, nodeProcessLive);
+
+// ---- windows-job -----------------------------------------------
+
+type KoffiCall = (...args: readonly unknown[]) => unknown;
+
+interface KoffiLibrary {
+  func(definition: string): KoffiCall;
+}
+
+interface KoffiTypeObject {
+  readonly size: number;
+}
+
+interface KoffiModule {
+  readonly load: (library: string) => KoffiLibrary;
+  readonly struct: (name: string, fields: Record<string, unknown>) => KoffiTypeObject;
+  readonly pointer: (name: string, ref: unknown) => unknown;
+  readonly opaque: () => unknown;
+}
+
+const parseKoffi = (loaded: unknown): KoffiModule => {
+  if (!loaded || typeof loaded !== 'object') throw new Error('koffi module is unavailable');
+  const candidate = loaded as Record<string, unknown>;
+  if (
+    typeof candidate.load !== 'function' ||
+    typeof candidate.struct !== 'function' ||
+    typeof candidate.pointer !== 'function' ||
+    typeof candidate.opaque !== 'function'
+  ) {
+    throw new Error('koffi module is missing expected FFI helpers');
+  }
+  return candidate as unknown as KoffiModule;
+};
+
+const defaultLoadKoffi = (): unknown => {
+  const loadModule = createRequire(import.meta.url) as (id: string) => unknown;
+  return loadModule('koffi');
+};
+
+const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1;
+const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9;
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
+const PROCESS_TERMINATE = 0x0001;
+const PROCESS_SET_QUOTA = 0x0100;
+const SYNCHRONIZE = 0x00100000;
+const WAIT_OBJECT_0 = 0;
+const WAIT_TIMEOUT = 0x102;
+
+const succeeded = (value: unknown): boolean =>
+  typeof value === 'number' ? value !== 0 : value === true;
+
+const jobHandleValue = (value: unknown): bigint | null => {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'bigint') return value;
+  if (typeof value === 'number' && Number.isSafeInteger(value)) return BigInt(value);
+  throw new Error('Windows Job Object call returned an invalid handle');
+};
+
+interface Kernel32JobApi {
+  readonly extendedLimitSize: number;
+  readonly createJobObject: () => bigint | null;
+  readonly setKillOnClose: (job: bigint) => boolean;
+  readonly openProcess: (pid: number) => bigint | null;
+  readonly processExited: (process: bigint) => boolean;
+  readonly assignProcess: (job: bigint, process: bigint) => boolean;
+  readonly terminateJob: (job: bigint) => boolean;
+  readonly activeProcesses: (job: bigint) => number;
+  readonly closeHandle: (handle: bigint) => boolean;
+}
+
+const createKernel32JobApi = (koffi: KoffiModule): Kernel32JobApi => {
+  koffi.pointer('LODY_JOB_HANDLE', koffi.opaque());
+  const basicLimits = koffi.struct('LODY_JOBOBJECT_BASIC_LIMIT_INFORMATION', {
+    PerProcessUserTimeLimit: 'int64',
+    PerJobUserTimeLimit: 'int64',
+    LimitFlags: 'uint32',
+    MinimumWorkingSetSize: 'uintptr',
+    MaximumWorkingSetSize: 'uintptr',
+    ActiveProcessLimit: 'uint32',
+    Affinity: 'uintptr',
+    PriorityClass: 'uint32',
+    SchedulingClass: 'uint32',
+  });
+  const ioCounters = koffi.struct('LODY_IO_COUNTERS', {
+    ReadOperationCount: 'uint64',
+    WriteOperationCount: 'uint64',
+    OtherOperationCount: 'uint64',
+    ReadTransferCount: 'uint64',
+    WriteTransferCount: 'uint64',
+    OtherTransferCount: 'uint64',
+  });
+  const extendedLimits = koffi.struct('LODY_JOBOBJECT_EXTENDED_LIMIT_INFORMATION', {
+    BasicLimitInformation: basicLimits,
+    IoInfo: ioCounters,
+    ProcessMemoryLimit: 'uintptr',
+    JobMemoryLimit: 'uintptr',
+    PeakProcessMemoryUsed: 'uintptr',
+    PeakJobMemoryUsed: 'uintptr',
+  });
+  const accounting = koffi.struct('LODY_JOBOBJECT_BASIC_ACCOUNTING_INFORMATION', {
+    TotalUserTime: 'int64',
+    TotalKernelTime: 'int64',
+    ThisPeriodTotalUserTime: 'int64',
+    ThisPeriodTotalKernelTime: 'int64',
+    TotalPageFaultCount: 'uint32',
+    TotalProcesses: 'uint32',
+    ActiveProcesses: 'uint32',
+    TotalTerminatedProcesses: 'uint32',
+  });
+
+  const library = koffi.load('kernel32.dll');
+  const CreateJobObjectW = library.func(
+    'LODY_JOB_HANDLE __stdcall CreateJobObjectW(void *lpJobAttributes, void *lpName)'
+  );
+  const SetInformationJobObject = library.func(
+    'int __stdcall SetInformationJobObject(LODY_JOB_HANDLE hJob, int infoClass, const LODY_JOBOBJECT_EXTENDED_LIMIT_INFORMATION *info, uint32_t length)'
+  );
+  const OpenProcess = library.func(
+    'LODY_JOB_HANDLE __stdcall OpenProcess(uint32_t access, int inherit, uint32_t pid)'
+  );
+  const AssignProcessToJobObject = library.func(
+    'int __stdcall AssignProcessToJobObject(LODY_JOB_HANDLE job, LODY_JOB_HANDLE process)'
+  );
+  const TerminateJobObject = library.func(
+    'int __stdcall TerminateJobObject(LODY_JOB_HANDLE job, uint32_t exitCode)'
+  );
+  const QueryInformationJobObject = library.func(
+    'int __stdcall QueryInformationJobObject(LODY_JOB_HANDLE job, int infoClass, _Out_ LODY_JOBOBJECT_BASIC_ACCOUNTING_INFORMATION *info, uint32_t length, void *returnLength)'
+  );
+  const WaitForSingleObject = library.func(
+    'uint32_t __stdcall WaitForSingleObject(LODY_JOB_HANDLE handle, uint32_t milliseconds)'
+  );
+  const CloseHandle = library.func('int __stdcall CloseHandle(LODY_JOB_HANDLE handle)');
+
+  const limitInfo = () => ({
+    BasicLimitInformation: {
+      PerProcessUserTimeLimit: 0,
+      PerJobUserTimeLimit: 0,
+      LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+      MinimumWorkingSetSize: 0,
+      MaximumWorkingSetSize: 0,
+      ActiveProcessLimit: 0,
+      Affinity: 0,
+      PriorityClass: 0,
+      SchedulingClass: 0,
+    },
+    IoInfo: {
+      ReadOperationCount: 0,
+      WriteOperationCount: 0,
+      OtherOperationCount: 0,
+      ReadTransferCount: 0,
+      WriteTransferCount: 0,
+      OtherTransferCount: 0,
+    },
+    ProcessMemoryLimit: 0,
+    JobMemoryLimit: 0,
+    PeakProcessMemoryUsed: 0,
+    PeakJobMemoryUsed: 0,
+  });
+
+  return {
+    extendedLimitSize: extendedLimits.size,
+    createJobObject: () => jobHandleValue(CreateJobObjectW(null, null)),
+    setKillOnClose: (job) =>
+      succeeded(
+        SetInformationJobObject(
+          job,
+          JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+          limitInfo(),
+          extendedLimits.size
+        )
+      ),
+    openProcess: (pid) =>
+      jobHandleValue(OpenProcess(PROCESS_TERMINATE | PROCESS_SET_QUOTA | SYNCHRONIZE, 0, pid)),
+    processExited: (process) => {
+      const result = WaitForSingleObject(process, 0);
+      if (result === WAIT_OBJECT_0) return true;
+      if (result === WAIT_TIMEOUT) return false;
+      throw new Error(`Windows WaitForSingleObject failed with status ${String(result)}`);
+    },
+    assignProcess: (job, process) => succeeded(AssignProcessToJobObject(job, process)),
+    terminateJob: (job) => succeeded(TerminateJobObject(job, 1)),
+    activeProcesses: (job) => {
+      const info: Record<string, unknown> = {};
+      if (
+        !succeeded(
+          QueryInformationJobObject(
+            job,
+            JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
+            info,
+            accounting.size,
+            null
+          )
+        )
+      ) {
+        throw new Error('Windows QueryInformationJobObject failed');
+      }
+      const active = info.ActiveProcesses;
+      if (typeof active !== 'number' || !Number.isInteger(active) || active < 0) {
+        throw new Error('Windows QueryInformationJobObject returned an invalid active count');
+      }
+      return active;
+    },
+    closeHandle: (handle) => succeeded(CloseHandle(handle)),
+  };
+};
+
+const createWindowsJobHandle = (api: Kernel32JobApi, job: bigint): WindowsJobHandle => {
+  let closed = false;
+  return {
+    activeProcesses: () => {
+      if (closed) throw new Error('Windows Job Object handle is closed');
+      return api.activeProcesses(job);
+    },
+    terminate: () => {
+      if (closed) throw new Error('Windows Job Object handle is closed');
+      if (!api.terminateJob(job)) throw new Error('Windows TerminateJobObject failed');
+    },
+    close: () => {
+      if (closed) return;
+      closed = true;
+      if (!api.closeHandle(job)) throw new Error('Windows CloseHandle failed for Job Object');
+    },
+  };
+};
+
+/**
+ * A kill-on-close Windows Job Object owner backed by `kernel32.dll` through
+ * koffi. The binding loads lazily on the first attach and is cached for this
+ * owner; `loadKoffi` is the test seam, so no test needs the native module.
+ */
+export const createWindowsJobOwner = (
+  loadKoffi: () => unknown = defaultLoadKoffi
+): WindowsJobOwner => {
+  let api: Kernel32JobApi | undefined;
+  const kernel32 = (): Kernel32JobApi => (api ??= createKernel32JobApi(parseKoffi(loadKoffi())));
+  return {
+    attach: (pid) => {
+      if (!Number.isSafeInteger(pid) || pid <= 0) {
+        throw new Error(`Invalid Windows process id ${String(pid)}`);
+      }
+      const kernel = kernel32();
+      const job = kernel.createJobObject();
+      if (job === null) throw new Error('Windows CreateJobObjectW failed');
+      let owned = false;
+      try {
+        if (!kernel.setKillOnClose(job)) throw new Error('Windows SetInformationJobObject failed');
+        const process = kernel.openProcess(pid);
+        if (process === null) throw new Error('Windows OpenProcess failed');
+        try {
+          if (kernel.processExited(process)) return undefined;
+          if (!kernel.assignProcess(job, process)) {
+            throw new Error('Windows AssignProcessToJobObject failed');
+          }
+          if (!kernel.closeHandle(process)) {
+            throw new Error('Windows CloseHandle failed for process handle');
+          }
+          owned = true;
+          return createWindowsJobHandle(kernel, job);
+        } finally {
+          if (!owned) {
+            try {
+              kernel.closeHandle(process);
+            } catch {
+              // The original attach failure stays the visible one.
+            }
+          }
+        }
+      } finally {
+        if (!owned) {
+          try {
+            kernel.closeHandle(job);
+          } catch {
+            // Closing a rejected job handle cannot change the attach outcome.
+          }
+        }
+      }
+    },
+  };
+};
+
+/** Process-wide owner the CLI injects on Windows; loads koffi only on first use. */
+export const windowsJobOwner: WindowsJobOwner = createWindowsJobOwner();
 
 export const errnoCode = (error: unknown): string | undefined => {
   if (!error || typeof error !== 'object' || !('code' in error)) {
@@ -726,6 +1038,156 @@ export const windowsTree = (
   };
 };
 
+interface WindowsJobTree extends ProcessTree {
+  readonly handleRootExit: () => void;
+}
+
+/**
+ * Some legacy callers keep only the raw `ChildProcess` and terminate by
+ * `terminateChildTreeLegacy`. Carrying the job tree on that child keeps the
+ * path on the same job instead of rebuilding a pid-only windowsTree that
+ * cannot see the job.
+ */
+const WINDOWS_JOB_TREE = Symbol('lody/windowsJobTree');
+type WindowsJobOwnedChild = ChildProcess & { [WINDOWS_JOB_TREE]?: WindowsJobTree };
+const attachWindowsJobTree = (child: ChildProcess, tree: WindowsJobTree): void => {
+  (child as WindowsJobOwnedChild)[WINDOWS_JOB_TREE] = tree;
+};
+const ownedWindowsJobTree = (child: ChildProcess): WindowsJobTree | undefined =>
+  (child as WindowsJobOwnedChild)[WINDOWS_JOB_TREE];
+
+/**
+ * A Windows tree owned by a kill-on-close Job Object.
+ *
+ * `activeProcesses` remains the source of truth after the root exits: a
+ * `taskkill /T` rooted at an exited pid is refused, while the job still
+ * accounts for the descendants it owns. SIGKILL terminates the job (including
+ * descendants of an exited root) and keeps the bounded taskkill `/F` as the
+ * live-root fallback; SIGTERM stays the graceful `taskkill /T`.
+ */
+const windowsJobTree = (
+  np: NodeProcessApi,
+  root: ChildProcess & { readonly pid: number },
+  job: WindowsJobHandle
+): WindowsJobTree => {
+  const description = `process tree ${root.pid}`;
+  let closed = false;
+  let rootExitFailure: unknown;
+  let reportedRootExitFailure = false;
+
+  const closeJob = (): Effect.Effect<void, TerminationFailed> =>
+    Effect.try({
+      try: () => {
+        if (closed) return;
+        closed = true;
+        job.close();
+      },
+      catch: (cause) => signalFailed(description, 0, cause),
+    });
+  const closeQuietly = (): Effect.Effect<void> =>
+    closeJob().pipe(Effect.catch((error) => Effect.logWarning(error.message)));
+  const readActive = (): Effect.Effect<number, TerminationFailed> =>
+    Effect.try({
+      try: () => (closed ? 0 : job.activeProcesses()),
+      catch: (cause) => signalFailed(description, 0, cause),
+    });
+  const reportRootExitFailure = (): Effect.Effect<void> =>
+    Effect.suspend(() => {
+      if (rootExitFailure === undefined || reportedRootExitFailure) return Effect.void;
+      reportedRootExitFailure = true;
+      return Effect.logWarning(
+        `Windows job termination after root exit failed for ${description}: ${formatErrorMessage(rootExitFailure)}`
+      );
+    });
+
+  const isAlive: ProcessTree['isAlive'] = Effect.gen(function* () {
+    yield* reportRootExitFailure();
+    const active = yield* readActive();
+    if (active > 0) return true;
+    yield* closeQuietly();
+    return false;
+  });
+
+  const signal = (treeSignal: TreeSignal): Effect.Effect<SignalOutcome, TerminationFailed> =>
+    Effect.gen(function* () {
+      yield* reportRootExitFailure();
+      const active = yield* readActive();
+      if (active === 0) {
+        yield* closeQuietly();
+        return 'gone' as const;
+      }
+      if (treeSignal !== 'SIGKILL') {
+        if (hasExited(root)) {
+          return yield* Effect.fail(
+            signalFailed(
+              description,
+              treeSignal,
+              new Error(
+                `root process ${root.pid} already exited; only force termination reaches its job`
+              )
+            )
+          );
+        }
+        const outcome = yield* windowsTree(np, root).signal(treeSignal);
+        if (outcome === 'gone') {
+          const remaining = yield* readActive();
+          if (remaining > 0) {
+            return yield* Effect.fail(
+              signalFailed(
+                description,
+                treeSignal,
+                new Error(
+                  `root process ${root.pid} exited before its job descendants could be signalled`
+                )
+              )
+            );
+          }
+          yield* closeQuietly();
+        }
+        return outcome;
+      }
+
+      // Terminate every process in the job first: this reaches descendants of
+      // an exited root and is immune to pid reuse. The live-root taskkill /F
+      // stays as the fallback for any descendant outside the job.
+      const jobTermination = yield* Effect.result(
+        Effect.try({
+          try: () => job.terminate(),
+          catch: (cause) => signalFailed(description, 'SIGKILL', cause),
+        })
+      );
+      const taskkill = yield* Effect.result(
+        hasExited(root)
+          ? Effect.succeed<SignalOutcome>('gone')
+          : windowsTree(np, root).signal('SIGKILL')
+      );
+      if (Result.isFailure(jobTermination)) {
+        if (Result.isFailure(taskkill)) {
+          yield* Effect.logDebug(
+            `taskkill fallback also failed for ${description}: ${taskkill.failure.message}`
+          );
+        }
+        return yield* Effect.fail(jobTermination.failure);
+      }
+      if (Result.isFailure(taskkill)) {
+        yield* Effect.logDebug(
+          `taskkill could not reach an out-of-job process for ${description}: ${taskkill.failure.message}`
+        );
+      }
+      return 'delivered' as const;
+    });
+
+  const handleRootExit = (): void => {
+    if (closed) return;
+    try {
+      if (job.activeProcesses() > 0) job.terminate();
+    } catch (cause) {
+      rootExitFailure = cause;
+    }
+  };
+
+  return { description, isAlive, signal, handleRootExit };
+};
 /**
  * The tree a spawned child heads. `processGroup` must match how the child was
  * spawned: only a `detached` POSIX spawn leads its own group.
@@ -735,6 +1197,8 @@ export const childProcessTree = (
   options: { readonly processGroup: boolean; readonly singleProcessOnly?: boolean }
 ): Effect.Effect<ProcessTree, never, NodeProcess> =>
   Effect.map(NodeProcess, (np) => {
+    const jobTree = ownedWindowsJobTree(child);
+    if (jobTree) return jobTree;
     if (!hasPid(child) || options.singleProcessOnly === true) return childTree(child);
     if (np.platform === 'win32') return windowsTree(np, child);
     return options.processGroup ? posixGroupTree(np, child.pid) : childTree(child);
@@ -854,6 +1318,12 @@ export interface SpawnSpec {
    */
   readonly windowsDetached?: boolean;
   /**
+   * A successful root exit deliberately leaves children behind (for example a
+   * git fsmonitor). Such a tree is not placed in a kill-on-close Windows Job
+   * Object because the caller never owned that leftover tree.
+   */
+  readonly preserveDescendantsOnSuccess?: boolean;
+  /**
    * Runs synchronously right after the OS call, before any asynchronous
    * post-spawn step. Anything that must observe the child's first stdio or
    * lifecycle event (output capture, event replay) attaches here.
@@ -965,6 +1435,13 @@ export const squashProcessFailure = <E>(cause: Cause.Cause<E>): unknown => {
     : new ProcessCleanupFailed(primary, releases);
 };
 
+/** Report a live-root Job Object setup failure and its bounded fallback. */
+const warnWindowsJobFallback = (child: ChildProcess, failure: unknown): Effect.Effect<void> => {
+  const reason = formatErrorMessage(failure);
+  const message = `Windows Job Object ownership is unavailable for process ${String(child.pid ?? '(not started)')} (${reason}); using the bounded taskkill tree instead`;
+  return hasExited(child) ? Effect.logDebug(message) : Effect.logWarning(message);
+};
+
 /**
  * Acquire the raw process for the scoped service and legacy manually owned entry point.
  */
@@ -983,6 +1460,8 @@ const acquireProcess = Effect.fnUntraced(function* (
       cause,
     });
   let setupFailure: SpawnFailed | undefined;
+  let jobTree: WindowsJobTree | undefined;
+  let jobFailure: unknown;
   const child = yield* Effect.try({
     try: () => {
       const spawned = np.spawn(spec.command, spec.args, {
@@ -1016,6 +1495,33 @@ const acquireProcess = Effect.fnUntraced(function* (
           Deferred.doneUnsafe(closed, Effect.succeed({ code: null, signal: null }));
         }
       });
+      if (
+        np.platform === 'win32' &&
+        np.windowsJob !== undefined &&
+        typeof spawned.pid === 'number' &&
+        spawned.pid > 0 &&
+        spec.singleProcessOnly !== true &&
+        spec.windowsDetached !== true &&
+        spec.preserveDescendantsOnSuccess !== true
+      ) {
+        try {
+          const job = np.windowsJob.attach(spawned.pid);
+          if (job) {
+            const owned = windowsJobTree(
+              np,
+              spawned as ChildProcess & { readonly pid: number },
+              job
+            );
+            jobTree = owned;
+            attachWindowsJobTree(spawned, owned);
+            // The root exiting is the failure mode taskkill /T cannot close:
+            // kill the job's remaining descendants while the handle is live.
+            spawned.once('exit', () => owned.handleRootExit());
+          }
+        } catch (cause) {
+          jobFailure = cause;
+        }
+      }
       try {
         spec.onSpawned?.(spawned);
       } catch (cause) {
@@ -1025,10 +1531,15 @@ const acquireProcess = Effect.fnUntraced(function* (
     },
     catch: spawnFailed,
   });
-  const tree = yield* childProcessTree(child, {
-    processGroup,
-    singleProcessOnly: spec.singleProcessOnly,
-  });
+  if (jobFailure !== undefined) {
+    yield* warnWindowsJobFallback(child, jobFailure);
+  }
+  const tree =
+    jobTree ??
+    (yield* childProcessTree(child, {
+      processGroup,
+      singleProcessOnly: spec.singleProcessOnly,
+    }));
   try {
     np.observeTree?.(tree);
   } catch (cause) {
@@ -1299,21 +1810,25 @@ const processCommand = (
   releasePolicy: TerminationPolicy,
   preserveOnSuccess = false
 ): Command.Command => {
-  const stdio = Array.isArray(spec.options.stdio)
-    ? spec.options.stdio
-    : [spec.options.stdio, spec.options.stdio, spec.options.stdio];
+  const jobSpec: SpawnSpec = preserveOnSuccess
+    ? { ...spec, preserveDescendantsOnSuccess: true }
+    : spec;
+  const stdio = Array.isArray(jobSpec.options.stdio)
+    ? jobSpec.options.stdio
+    : [jobSpec.options.stdio, jobSpec.options.stdio, jobSpec.options.stdio];
   const io = (value: unknown): 'ignore' | 'pipe' | 'inherit' | undefined =>
     value === 'ignore' || value === 'pipe' || value === 'inherit' ? value : undefined;
   const options: Command.CommandOptions = {
     cwd:
-      typeof spec.options.cwd === 'string' || spec.options.cwd === undefined
-        ? spec.options.cwd
-        : fileURLToPath(spec.options.cwd),
-    env: spec.options.env,
+      typeof jobSpec.options.cwd === 'string' || jobSpec.options.cwd === undefined
+        ? jobSpec.options.cwd
+        : fileURLToPath(jobSpec.options.cwd),
+    env: jobSpec.options.env,
     extendEnv: false,
-    shell: spec.options.shell,
-    windowsHide: spec.options.windowsHide,
-    detached: process.platform === 'win32' ? spec.windowsDetached === true : spec.processGroup,
+    shell: jobSpec.options.shell,
+    windowsHide: jobSpec.options.windowsHide,
+    detached:
+      process.platform === 'win32' ? jobSpec.windowsDetached === true : jobSpec.processGroup,
     stdin: io(stdio[0]),
     stdout: io(stdio[1]),
     stderr: io(stdio[2]),
@@ -1323,8 +1838,8 @@ const processCommand = (
         ? 'SIGKILL'
         : (releasePolicy.gracefulSignal as Command.Signal | undefined),
   };
-  return Object.assign(Command.make(spec.command, spec.args, options), {
-    [spawnDetails]: { spec, releasePolicy, preserveOnSuccess },
+  return Object.assign(Command.make(jobSpec.command, jobSpec.args, options), {
+    [spawnDetails]: { spec: jobSpec, releasePolicy, preserveOnSuccess },
   });
 };
 

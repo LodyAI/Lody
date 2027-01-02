@@ -27,6 +27,7 @@ import {
   stageLoroRuntimePackage,
   stageSorbetRuntimePackage,
   installSorbetTargetBinaries,
+  installEmbeddedKoffiBinding,
   stageEsbuildBinary
 } from './cli-native-deps.mjs'
 import { probeRoostRuntime } from './roost-runtime-probe.mjs'
@@ -1301,6 +1302,156 @@ test('Sorbet target binary staging swaps connector, sandbox-runtime vendor asset
   } finally {
     await rm(root, { recursive: true, force: true })
   }
+})
+
+test('CLI koffi staging pins the runtime, swaps target binaries, and removes it off Windows', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'lody-cli-koffi-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const version = '3.3.7'
+  const sourceRoot = path.join(root, 'cli')
+  const koffiSrcDir = path.join(sourceRoot, 'node_modules', 'koffi')
+  const runtimeFiles = [
+    'index.js',
+    'index.cjs',
+    'indirect.js',
+    'indirect.cjs',
+    'src/koffi/index.js',
+    'src/koffi/index.cjs',
+    'src/koffi/indirect.js',
+    'src/koffi/indirect.cjs',
+    'src/koffi/src/static.js',
+    'src/koffi/src/static.cjs'
+  ]
+  await mkdir(koffiSrcDir, { recursive: true })
+  await writeFile(
+    path.join(sourceRoot, 'package.json'),
+    JSON.stringify({ name: 'lody', dependencies: { koffi: version } })
+  )
+  await writeFile(
+    path.join(koffiSrcDir, 'package.json'),
+    JSON.stringify({
+      name: 'koffi',
+      version,
+      optionalDependencies: {
+        '@koromix/koffi-win32-x64': version,
+        '@koromix/koffi-win32-arm64': version
+      }
+    })
+  )
+  await writeFile(path.join(koffiSrcDir, 'LICENSE.txt'), 'MIT')
+  for (const relPath of runtimeFiles) {
+    const fullPath = path.join(koffiSrcDir, relPath)
+    await mkdir(path.dirname(fullPath), { recursive: true })
+    await writeFile(fullPath, relPath)
+  }
+  const installedBin = path.join(sourceRoot, 'node_modules', '@koromix', 'koffi-win32-x64')
+  await mkdir(path.join(installedBin, 'win32_x64'), { recursive: true })
+  await writeFile(
+    path.join(installedBin, 'package.json'),
+    JSON.stringify({ name: '@koromix/koffi-win32-x64', version, main: './index.js' })
+  )
+  await writeFile(
+    path.join(installedBin, 'index.js'),
+    "module.exports = require('./win32_x64/koffi.node');\n"
+  )
+  await writeFile(path.join(installedBin, 'win32_x64', 'koffi.node'), 'win32-x64')
+
+  const destinationNodeModulesDir = path.join(root, 'staged', 'node_modules')
+  const listRelativeFiles = (dir, base = dir) => {
+    const out = []
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) out.push(...listRelativeFiles(full, base))
+      else out.push(path.relative(base, full).replaceAll('\\', '/'))
+    }
+    return out.sort()
+  }
+  const fetched = []
+  const fetchPackage = (name, packageVersion) => {
+    fetched.push(`${name}@${packageVersion}`)
+    const dlRoot = fs.mkdtempSync(path.join(root, 'koffi-dl-'))
+    const pkgDir = path.join(dlRoot, 'pkg')
+    const arch = name.slice('@koromix/koffi-win32-'.length)
+    fs.mkdirSync(path.join(pkgDir, `win32_${arch}`), { recursive: true })
+    fs.writeFileSync(
+      path.join(pkgDir, 'package.json'),
+      JSON.stringify({ name, version: packageVersion, main: './index.js' })
+    )
+    fs.writeFileSync(path.join(pkgDir, 'index.js'), "module.exports = require('./koffi.node');\n")
+    fs.writeFileSync(path.join(pkgDir, `win32_${arch}`, 'koffi.node'), `synthetic-${arch}`)
+    return {
+      packageDir: pkgDir,
+      cleanup() {
+        fs.rmSync(dlRoot, { recursive: true, force: true })
+      }
+    }
+  }
+  installEmbeddedKoffiBinding(
+    { platform: 'win32', arch: 'x64' },
+    { destinationNodeModulesDir, sourceRoot, fetchPackage }
+  )
+  assert.deepEqual(fetched, [])
+  assert.deepEqual(
+    listRelativeFiles(path.join(destinationNodeModulesDir, 'koffi')),
+    ['LICENSE.txt', 'package.json', ...runtimeFiles].sort()
+  )
+  assert.deepEqual(await readdir(path.join(destinationNodeModulesDir, '@koromix')), [
+    'koffi-win32-x64'
+  ])
+  assert.equal(
+    await readFile(
+      path.join(
+        destinationNodeModulesDir,
+        '@koromix',
+        'koffi-win32-x64',
+        'win32_x64',
+        'koffi.node'
+      ),
+      'utf8'
+    ),
+    'win32-x64'
+  )
+  installEmbeddedKoffiBinding(
+    { platform: 'win32', arch: 'arm64' },
+    { destinationNodeModulesDir, sourceRoot, fetchPackage }
+  )
+  assert.deepEqual(fetched, [`@koromix/koffi-win32-arm64@${version}`])
+  assert.deepEqual(await readdir(path.join(destinationNodeModulesDir, '@koromix')), [
+    'koffi-win32-arm64'
+  ])
+  assert.equal(
+    await readFile(
+      path.join(
+        destinationNodeModulesDir,
+        '@koromix',
+        'koffi-win32-arm64',
+        'win32_arm64',
+        'koffi.node'
+      ),
+      'utf8'
+    ),
+    'synthetic-arm64'
+  )
+
+  installEmbeddedKoffiBinding(
+    { platform: 'darwin', arch: 'arm64' },
+    { destinationNodeModulesDir, sourceRoot }
+  )
+  assert.equal(fs.existsSync(path.join(destinationNodeModulesDir, 'koffi')), false)
+  assert.equal(fs.existsSync(path.join(destinationNodeModulesDir, '@koromix')), false)
+
+  await writeFile(
+    path.join(sourceRoot, 'package.json'),
+    JSON.stringify({ name: 'lody', dependencies: { koffi: '^3.3.7' } })
+  )
+  assert.throws(
+    () =>
+      installEmbeddedKoffiBinding(
+        { platform: 'win32', arch: 'x64' },
+        { destinationNodeModulesDir, sourceRoot }
+      ),
+    /exact koffi version/
+  )
 })
 
 test('repacking the embedded compiler selects only the requested esbuild executable and rejects mismatched packages', async (t) => {

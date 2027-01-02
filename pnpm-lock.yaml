@@ -320,6 +320,9 @@ importers:
       ignore:
         specifier: 7.0.5
         version: 7.0.5
+      koffi:
+        specifier: 3.3.7
+        version: 3.3.7
       loro-crdt:
         specifier: 1.21.1
         version: 1.21.1

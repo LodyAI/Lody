@@ -10,7 +10,7 @@ PR: https://github.com/LodyAI/Lody/pull/1065
 
 各处独立的进程关停循环可能卡住、留下后代进程，或者把失败当成成功。现在进程核心直接建在 shared，
 用 Effect v4 的服务、作用域和有上限的终止过程管理生命周期。ACP agent 与会话容器使用同一实现，
-其余调用方在后续层迁移。Windows 的孤儿后代仍需要 Job Object；真实 Windows 与 cgroup 主机尚未验证。
+其余调用方在后续层迁移。Windows 的孤儿后代由 CLI 的 kill-on-close Job Object 持有；真实 Windows 与 cgroup 主机尚未验证。
 
 本文的进程接口与 container 所有权已由
 [官方进程服务决定](2026-10-09-effect-official-process-service.zh.md)进一步完善。
@@ -35,6 +35,13 @@ ProcessTree 区分发信号与整棵树是否存活。POSIX 进程组在首进�
 TerminationFailed。finalizer 中用 Clock 控制轮询上限，因为不可中断清理不能靠中断型 timeout 限时。
 Windows taskkill 单独限时、检查退出码，根进程已退出时不再发信号。
 
+CLI 在 NodeProcessApi.windowsJob 上组合 windowsJobOwner：符合条件的 Windows 进程树在 spawn 后
+加入 kill-on-close Job Object，因此根进程退出或所有者死亡时，taskkill /T 已无法触达的后代也会结束。
+SIGKILL 终止整个 job，并保留对存活根的 taskkill /F 回退；SIGTERM 仍走 taskkill /T。
+singleProcessOnly（共享 Sorbet connector）、windowsDetached 守护进程与
+preserveDescendantsOnSuccess 命令树不进入 job。job 建立失败会告警并回退到有界 taskkill 树；
+关闭句柄前以 job 的活跃进程数证明进程树已空。
+
 spawn 失败没有可用 pid，绝不能向 pid 0 发信号。Windows 裸命令只从绝对 PATH 条目解析，不从仓库
 cwd 查找。正常退出保留命令故意留下的后台进程；超时、中断或输出溢出则终止其进程树。
 持锁命令保留 SIGTERM 宽限，让 git 清掉 index.lock；只读探测可以选强制策略。终止告警进入真实日志。
@@ -55,12 +62,12 @@ daemon 级运行时留给后续会话资源阶段。此 stack 不引入 v3 进�
 ## 验证
 
 重排后的每层分别执行 pnpm check、格式与文档检查。TestClock 与注入的进程表覆盖升级、强制取消、
-仍存活的进程树和 finalizer 上限。真实隔离子进程测试通过明确的 readiness 信号等待，并清理整组，
+仍存活的进程树和 finalizer 上限。真实隔离子进程测试以明确的 readiness 信号等待，并清理整组，
 包括 spawn 失败安全性与 unref 子进程不阻止父进程退出。
 
 这些是本地证据；未验证真实 Windows、Linux cgroup 或签名安装包。taskkill 无法保留 Windows
-父进程已退出后的后代身份，因此 [#429](https://github.com/LodyAI/Lody/issues/429) 仍待单独的
-Job Object 工作补齐。
+父进程已退出后的后代身份；CLI 的 Job Object 所有权覆盖这条路径（伪进程表与桩 FFI 绑定覆盖
+attach、根退出清理、回退与豁免），但真实 Windows kernel32 行为在此仍未验证。
 
 ## 其余 CLI 调用方（#1069）
 

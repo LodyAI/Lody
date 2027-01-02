@@ -81,6 +81,7 @@ const createProcessTableSandbox = async (table: FakeProcessTable): Promise<Sessi
     deps: {
       platform: table.platform,
       spawnProcess: table.api.spawn as unknown as typeof realSpawn,
+      windowsJob: table.api.windowsJob,
       configureExecutionProcess: vi.fn(async () => {}),
       killPid: table.api.kill,
     },

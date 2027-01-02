@@ -11,6 +11,7 @@ import { platformLayer } from '@/platform/process-options';
 import { unwrapSpawnFailure } from '@lody/shared/node/process';
 import {
   nodeProcessLive,
+  windowsJobOwner,
   type NodeProcessApi,
   type TerminationPolicy,
 } from '@lody/shared/node/process';
@@ -136,6 +137,7 @@ interface SessionSandboxDeps {
   killPid: (pid: number, signal?: NodeJS.Signals | 0) => void;
   /** Must describe the same process table as `killPid`. */
   listProcessGroup?: NodeProcessApi['listProcessGroup'];
+  windowsJob?: NodeProcessApi['windowsJob'];
   terminationPolicy?: (force: boolean) => TerminationPolicy;
 }
 
@@ -171,6 +173,7 @@ const defaultSandboxDeps = (): SessionSandboxDeps => ({
   killPid: (pid: number, signal?: NodeJS.Signals | 0) =>
     nodeProcessLive.kill(pid, signal ?? 'SIGTERM'),
   listProcessGroup: nodeProcessLive.listProcessGroup,
+  windowsJob: windowsJobOwner,
 });
 
 const toNodeProcess = (deps: SessionSandboxDeps): NodeProcessApi => ({
@@ -180,6 +183,7 @@ const toNodeProcess = (deps: SessionSandboxDeps): NodeProcessApi => ({
   spawnSync: nodeProcessLive.spawnSync,
   kill: (pid, signal) => deps.killPid(pid, signal),
   ...(deps.listProcessGroup ? { listProcessGroup: deps.listProcessGroup } : {}),
+  ...(deps.windowsJob ? { windowsJob: deps.windowsJob } : {}),
 });
 
 const configureProcessBestEffort =

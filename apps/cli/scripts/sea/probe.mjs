@@ -36,6 +36,9 @@ try {
   const sorbetRoot = path.dirname(sorbetManifestPath);
   const sorbetKoffiDir = path.join(sorbetRoot, 'node_modules', 'koffi');
   const sorbetKoromixDir = path.join(sorbetRoot, 'node_modules', '@koromix');
+  const stagingRoot = path.dirname(fileURLToPath(import.meta.url));
+  const cliKoffiDir = path.join(stagingRoot, 'node_modules', 'koffi');
+  const cliKoromixDir = path.join(stagingRoot, 'node_modules', '@koromix');
   const nodeExecutable = globalThis[Symbol.for('lody.sea.context')]?.nodePath ?? process.execPath;
   if (process.platform === 'win32') {
     if (process.arch !== 'ia32') {
@@ -64,9 +67,30 @@ try {
       if (koffiProbe !== 'ok') {
         throw new Error(`Sorbet Windows koffi probe failed: ${koffiProbe}`);
       }
+      await fs.access(path.join(cliKoffiDir, 'index.js'));
+      await fs.access(
+        path.join(cliKoromixDir, `koffi-win32-${process.arch}`, `win32_${process.arch}`, 'koffi.node')
+      );
+      const cliKoffiProbe = execFileSync(
+        nodeExecutable,
+        [
+          '--input-type=module',
+          '-e',
+          `import { createRequire } from 'node:module';
+           const req = createRequire(${JSON.stringify(path.join(stagingRoot, 'package.json'))});
+           const koffi = req('koffi');
+           if (typeof koffi.load !== 'function') throw new Error('koffi CJS load missing');
+           koffi.load('kernel32.dll');
+           process.stdout.write('ok');`,
+        ],
+        { encoding: 'utf8', timeout: 20000 }
+      ).trim();
+      if (cliKoffiProbe !== 'ok') {
+        throw new Error(`CLI Windows koffi probe failed: ${cliKoffiProbe}`);
+      }
     }
   } else {
-    for (const unexpected of [sorbetKoffiDir, sorbetKoromixDir]) {
+    for (const unexpected of [sorbetKoffiDir, sorbetKoromixDir, cliKoffiDir, cliKoromixDir]) {
       const exists = await fs
         .access(unexpected)
         .then(() => true)

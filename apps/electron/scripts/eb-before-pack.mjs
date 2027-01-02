@@ -6,6 +6,7 @@ import {
   installEmbeddedEsbuildBinary,
   installEmbeddedNativeRepoEngineBinding,
   installEmbeddedRoostBinding,
+  installEmbeddedKoffiBinding,
   installEmbeddedNodePtyBinding,
   installEmbeddedSqliteBinding,
   sqlitePrebuildFileName
@@ -70,6 +71,7 @@ export default async function beforePack(context) {
   selectMainSqlitePrebuild(context.packager.config, { platform, arch: archName })
   installEmbeddedSqliteBinding({ platform, arch: archName })
   installEmbeddedNodePtyBinding({ platform, arch: archName })
+  installEmbeddedKoffiBinding({ platform, arch: archName })
   installEmbeddedEsbuildBinary({ platform, arch: archName })
   installEmbeddedNativeRepoEngineBinding({ platform, arch: archName })
   installEmbeddedRoostBinding({ platform, arch: archName })

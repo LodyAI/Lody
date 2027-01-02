@@ -18,6 +18,9 @@ import {
   parseLinuxProcStatStarttime,
   readProcessStartIdentity,
   readProcessStartIdentityLegacy,
+  TerminationFailed,
+  createWindowsJobOwner,
+  terminateChildTreeLegacy,
 } from '../src/node/process';
 import {
   posixGroupTree,
@@ -495,4 +498,288 @@ describe('readProcessStartIdentity', () => {
         expect(table.isAlive(descendantPid)).toBe(false);
       })
   );
+});
+
+describe('Windows Job Object ownership', () => {
+  const waitForMicrotasks = Effect.promise(
+    () => new Promise<void>((resolve) => setImmediate(resolve))
+  );
+  const jobSpec = (overrides: Partial<SpawnSpec> = {}): SpawnSpec => ({
+    command: 'agent',
+    args: [],
+    options: { stdio: 'ignore' },
+    processGroup: true,
+    ...overrides,
+  });
+
+  it.effect(
+    'kills job descendants when the root exits and closes the job after termination',
+    () => {
+      const table = new FakeProcessTable('win32', { windowsJob: true });
+      return Effect.gen(function* () {
+        const managed = yield* spawnProcess(jobSpec());
+        const root = yield* managed.started;
+        const descendant = table.addDescendant(root);
+        expect(table.windowsJobs).toHaveLength(1);
+
+        table.exitOnItsOwn(root);
+        yield* waitForMicrotasks;
+
+        expect(table.isAlive(root)).toBe(false);
+        expect(table.isAlive(descendant)).toBe(false);
+        expect(table.windowsJobs[0]?.terminated).toBe(true);
+
+        yield* managed.terminate(FORCED);
+        expect(table.windowsJobs[0]?.closed).toBe(true);
+      }).pipe(Effect.scoped, Effect.provide(processLayer({ nodeProcess: table.api })));
+    }
+  );
+
+  it.effect('surfaces a job termination failure for descendants of an exited root', () => {
+    const table = new FakeProcessTable('win32', { windowsJob: true });
+    return Effect.gen(function* () {
+      const managed = yield* spawnProcess(jobSpec());
+      const root = yield* managed.started;
+      const descendant = table.addDescendant(root);
+      table.windowsJobTerminateError = new Error('Access is denied');
+      table.exitOnItsOwn(root);
+      yield* waitForMicrotasks;
+      expect(table.isAlive(descendant)).toBe(true);
+
+      const exit = yield* Effect.exit(managed.terminate({ graceMs: 0, killWaitMs: 0 }));
+
+      expect(failureOf(exit)).toBeInstanceOf(TerminationFailed);
+      expect(table.isAlive(descendant)).toBe(true);
+      table.windowsJobTerminateError = undefined;
+      table.exitOnItsOwn(descendant);
+      yield* waitForMicrotasks;
+    }).pipe(Effect.scoped, Effect.provide(processLayer({ nodeProcess: table.api })));
+  });
+
+  it.effect('falls back to the bounded taskkill tree when Job ownership is refused', () => {
+    const table = new FakeProcessTable('win32', { windowsJob: true });
+    return Effect.gen(function* () {
+      table.windowsJobAttachError = new Error('Access is denied');
+      const managed = yield* spawnProcess(jobSpec());
+      const root = yield* managed.started;
+      const descendant = table.addDescendant(root);
+
+      yield* managed.terminate(FORCED);
+
+      expect(table.windowsJobs).toHaveLength(0);
+      expect(table.isAlive(root)).toBe(false);
+      expect(table.isAlive(descendant)).toBe(false);
+      expect(
+        table.spawned.filter((call) => call.command === 'taskkill').map((call) => call.args)
+      ).toEqual([['/PID', String(root), '/T', '/F']]);
+    }).pipe(Effect.scoped, Effect.provide(processLayer({ nodeProcess: table.api })));
+  });
+
+  it.effect('reuses the attached job when a legacy caller terminates the raw child', () => {
+    const table = new FakeProcessTable('win32', { windowsJob: true });
+    return Effect.gen(function* () {
+      const managed = yield* spawnProcess(jobSpec());
+      const root = yield* managed.started;
+      const descendant = table.addDescendant(root);
+      table.windowsJobTerminateError = new Error('Access is denied');
+      table.exitOnItsOwn(root);
+      yield* waitForMicrotasks;
+      expect(table.isAlive(descendant)).toBe(true);
+      table.windowsJobTerminateError = undefined;
+
+      yield* Effect.promise(() =>
+        terminateChildTreeLegacy(managed.child, FORCED, { nodeProcess: table.api })
+      );
+
+      expect(table.isAlive(descendant)).toBe(false);
+      expect(table.windowsJobs[0]?.closed).toBe(true);
+    }).pipe(Effect.scoped, Effect.provide(processLayer({ nodeProcess: table.api })));
+  });
+
+  it.effect('keeps deliberate exclusions outside Job ownership', () =>
+    Effect.gen(function* () {
+      const table = new FakeProcessTable('win32', { windowsJob: true });
+      const layer = processLayer({ nodeProcess: table.api });
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* spawnProcess(jobSpec({ preserveDescendantsOnSuccess: true })).pipe(
+            Effect.provide(layer)
+          );
+          yield* spawnProcess(jobSpec({ windowsDetached: true })).pipe(Effect.provide(layer));
+          yield* spawnProcess(jobSpec({ singleProcessOnly: true })).pipe(Effect.provide(layer));
+        })
+      );
+      expect(table.windowsJobs).toHaveLength(0);
+    })
+  );
+
+  it.effect('keeps runCommand preserve-on-success trees outside a kill-on-close job', () =>
+    Effect.gen(function* () {
+      const table = new FakeProcessTable('win32', { windowsJob: true });
+      const layer = processLayer({
+        nodeProcess: {
+          ...table.api,
+          spawn: (command, args, options) => {
+            const child = table.api.spawn(command, args, options);
+            if (child.pid !== undefined) table.exitOnItsOwn(child.pid);
+            return child;
+          },
+        },
+      });
+      const output = yield* runCommand({
+        command: 'git',
+        args: ['status'],
+        timeout: 1_000,
+      }).pipe(Effect.provide(layer));
+      expect(output.code).toBe(0);
+      expect(table.windowsJobs).toHaveLength(0);
+    })
+  );
+});
+
+type FakeKernel32Call = { readonly name: string; readonly args: readonly unknown[] };
+type FakeKernel32Handler = (...args: readonly unknown[]) => unknown;
+type FakeKernel32Responses = Record<string, FakeKernel32Handler>;
+
+const fakeKoffiModule = (responses: FakeKernel32Responses) => {
+  const calls: FakeKernel32Call[] = [];
+  let loads = 0;
+  const module = {
+    pointer: () => ({}),
+    opaque: () => ({}),
+    struct: (name: string) => ({ size: name.includes('ACCOUNTING') ? 48 : 144 }),
+    load: () => {
+      loads += 1;
+      return {
+        func: (definition: string) => {
+          const name = /__stdcall\s+([A-Za-z0-9_]+)\s*\(/u.exec(definition)?.[1];
+          if (!name) throw new Error(`missing __stdcall function name in ${definition}`);
+          return (...args: readonly unknown[]) => {
+            calls.push({ name, args });
+            const handler = responses[name];
+            return handler ? handler(...args) : 0;
+          };
+        },
+      };
+    },
+  };
+  return { module, calls, loads: () => loads };
+};
+
+const successfulKernel32 = (overrides: FakeKernel32Responses = {}) =>
+  fakeKoffiModule({
+    CreateJobObjectW: () => 10n,
+    SetInformationJobObject: () => 1,
+    OpenProcess: () => 20n,
+    WaitForSingleObject: () => 0x102,
+    AssignProcessToJobObject: () => 1,
+    TerminateJobObject: () => 1,
+    QueryInformationJobObject: (...args: readonly unknown[]) => {
+      const info = args[2];
+      if (info && typeof info === 'object') {
+        (info as { ActiveProcesses?: number }).ActiveProcesses = 2;
+      }
+      return 1;
+    },
+    CloseHandle: () => 1,
+    ...overrides,
+  });
+
+describe('Windows Job Object FFI owner', () => {
+  it('creates a kill-on-close job, assigns the root, and exposes liveness/termination/close', () => {
+    const fake = successfulKernel32();
+    const owner = createWindowsJobOwner(() => fake.module);
+    const handle = owner.attach(1234);
+    expect(handle).toBeDefined();
+    if (!handle) return;
+
+    const create = fake.calls.find((call) => call.name === 'CreateJobObjectW');
+    expect(create?.args).toEqual([null, null]);
+    const setInfo = fake.calls.find((call) => call.name === 'SetInformationJobObject');
+    expect(setInfo?.args[1]).toBe(9);
+    expect(
+      (setInfo?.args[2] as { BasicLimitInformation?: { LimitFlags?: number } })
+        .BasicLimitInformation?.LimitFlags
+    ).toBe(0x2000);
+    expect(setInfo?.args[3]).toBe(144);
+    const open = fake.calls.find((call) => call.name === 'OpenProcess');
+    expect(open?.args).toEqual([0x100101, 0, 1234]);
+    expect(fake.calls.find((call) => call.name === 'WaitForSingleObject')?.args).toEqual([20n, 0]);
+    expect(fake.calls.find((call) => call.name === 'AssignProcessToJobObject')?.args).toEqual([
+      10n,
+      20n,
+    ]);
+    expect(
+      fake.calls.filter((call) => call.name === 'CloseHandle').map((call) => call.args)
+    ).toEqual([[20n]]);
+
+    expect(handle.activeProcesses()).toBe(2);
+    handle.terminate();
+    expect(fake.calls.find((call) => call.name === 'TerminateJobObject')?.args).toEqual([10n, 1]);
+    handle.close();
+    handle.close();
+    expect(
+      fake.calls.filter((call) => call.name === 'CloseHandle').map((call) => call.args)
+    ).toEqual([[20n], [10n]]);
+    expect(() => handle.activeProcesses()).toThrow(/closed/);
+    expect(() => handle.terminate()).toThrow(/closed/);
+  });
+
+  it('returns undefined and closes both handles when the root already exited', () => {
+    const fake = successfulKernel32({ WaitForSingleObject: () => 0 });
+    const owner = createWindowsJobOwner(() => fake.module);
+    expect(owner.attach(1234)).toBeUndefined();
+    expect(fake.calls.some((call) => call.name === 'AssignProcessToJobObject')).toBe(false);
+    expect(
+      fake.calls.filter((call) => call.name === 'CloseHandle').map((call) => call.args)
+    ).toEqual([[20n], [10n]]);
+  });
+
+  it('closes the job and process handles when assignment fails', () => {
+    const fake = successfulKernel32({ AssignProcessToJobObject: () => 0 });
+    const owner = createWindowsJobOwner(() => fake.module);
+    expect(() => owner.attach(1234)).toThrow(/AssignProcessToJobObject/);
+    expect(
+      fake.calls.filter((call) => call.name === 'CloseHandle').map((call) => call.args)
+    ).toEqual([[20n], [10n]]);
+  });
+
+  it('closes the job handle when job creation setup or process opening fails', () => {
+    const createFailed = successfulKernel32({ CreateJobObjectW: () => null });
+    expect(() => createWindowsJobOwner(() => createFailed.module).attach(1)).toThrow(
+      /CreateJobObjectW/
+    );
+    expect(createFailed.calls.some((call) => call.name === 'CloseHandle')).toBe(false);
+
+    const setInfoFailed = successfulKernel32({ SetInformationJobObject: () => 0 });
+    expect(() => createWindowsJobOwner(() => setInfoFailed.module).attach(1)).toThrow(
+      /SetInformationJobObject/
+    );
+    expect(
+      setInfoFailed.calls.filter((call) => call.name === 'CloseHandle').map((call) => call.args)
+    ).toEqual([[10n]]);
+
+    const openFailed = successfulKernel32({ OpenProcess: () => null });
+    expect(() => createWindowsJobOwner(() => openFailed.module).attach(1)).toThrow(/OpenProcess/);
+    expect(
+      openFailed.calls.filter((call) => call.name === 'CloseHandle').map((call) => call.args)
+    ).toEqual([[10n]]);
+  });
+
+  it('rejects invalid active counts and reports a missing koffi module without caching the failure', () => {
+    const fake = successfulKernel32({
+      QueryInformationJobObject: () => 1,
+    });
+    const handle = createWindowsJobOwner(() => fake.module).attach(1234);
+    expect(() => handle?.activeProcesses()).toThrow(/invalid active count/);
+
+    let attempts = 0;
+    const owner = createWindowsJobOwner(() => {
+      attempts += 1;
+      throw new Error('Cannot find module koffi');
+    });
+    expect(() => owner.attach(1234)).toThrow(/Cannot find module koffi/);
+    expect(() => owner.attach(1234)).toThrow(/Cannot find module koffi/);
+    expect(attempts).toBe(2);
+  });
 });

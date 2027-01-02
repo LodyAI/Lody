@@ -4,6 +4,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import {
+  installEmbeddedKoffiBinding,
   installEmbeddedNodePtyBinding,
   installEmbeddedEsbuildBinary,
   installEmbeddedNativeRepoEngineBinding,
@@ -139,6 +140,7 @@ if (!reuseNative) {
   installSorbetTargetBinaries({ platform: process.platform, arch: process.arch })
   installEmbeddedSqliteBinding({ platform: process.platform, arch: process.arch })
   installEmbeddedNodePtyBinding({ platform: process.platform, arch: process.arch })
+  installEmbeddedKoffiBinding({ platform: process.platform, arch: process.arch })
   installEmbeddedEsbuildBinary({ platform: process.platform, arch: process.arch })
   installEmbeddedNativeRepoEngineBinding({ platform: process.platform, arch: process.arch })
   installEmbeddedRoostBinding({ platform: process.platform, arch: process.arch })

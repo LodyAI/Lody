@@ -11,18 +11,18 @@ import {
   type IosSimulatorDeviceControl,
 } from '@lody/shared';
 import {
-  processLayer,
   runCommand,
   runCommandOk,
   startProcessLegacy,
   terminateChildTreeLegacy,
 } from '@lody/shared/node/process';
+import { platformLayer } from '@/platform/process-options';
 
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const runProc = (o: Parameters<typeof runCommand>[0], signal?: AbortSignal) =>
-  Effect.runPromise(Effect.provide(runCommand(o), processLayer({})), { signal });
+  Effect.runPromise(Effect.provide(runCommand(o), platformLayer({})), { signal });
 export const runProcOk = (o: Parameters<typeof runCommandOk>[0], signal?: AbortSignal) =>
-  Effect.runPromise(Effect.provide(runCommandOk(o), processLayer({})), { signal });
+  Effect.runPromise(Effect.provide(runCommandOk(o), platformLayer({})), { signal });
 
 export type SimulatorHostControl =
   | Extract<IosSimulatorDeviceControl, { kind: 'text' | 'appearance' | 'open-url' | 'shake' }>

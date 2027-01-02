@@ -54,6 +54,10 @@ jobs:
       - name: Build OSS desktop and bundled CLI for E2E
         run: pnpm --dir apps/electron build:e2e
 
+      - name: Run Windows Job Object process tests
+        if: runner.os == 'Windows'
+        run: pnpm --dir apps/cli exec tsx tests/windows-job-object.acceptance.ts
+
       - name: Run desktop journeys (Linux under Xvfb)
         if: runner.os == 'Linux'
         shell: bash
