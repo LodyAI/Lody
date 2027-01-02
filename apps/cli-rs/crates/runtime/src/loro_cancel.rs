@@ -366,7 +366,9 @@ pub(crate) fn precheck_slot_cancel(
     guard.state.last_observed_clock_ms = ctx.now_ms;
     let has_live = guard.state.is_busy() || guard.state.has_live_out_of_turn_work(ctx.now_ms);
     if !has_live {
-        if let Some(inflight_tid) = guard.in_flight_turn_id.clone() {
+        if !guard.in_flight_turn_settled
+            && let Some(inflight_tid) = guard.in_flight_turn_id.clone()
+        {
             drop(record_cancel_marker_seen(seen, ctx.session_id, ctx.marker));
             let matches = ctx
                 .target_turn_id

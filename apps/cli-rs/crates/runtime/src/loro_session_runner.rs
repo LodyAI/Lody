@@ -1216,6 +1216,7 @@ impl LoroSessionRunner {
         {
             let mut guard = slot.lock();
             guard.in_flight_turn_id = Some(turn_id.clone());
+            guard.in_flight_turn_settled = false;
             guard.pre_submit_canceled_turn_id = None;
             guard.absorbed_turn_ids.clear();
             guard.absorbed_turn_ids.push(turn_id.clone());

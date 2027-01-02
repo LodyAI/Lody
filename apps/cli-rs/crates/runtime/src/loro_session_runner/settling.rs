@@ -281,6 +281,7 @@ impl LoroSessionRunner {
                         &mut guard.state,
                         KernelEvent::SettlingCompleted { generation },
                     );
+                    guard.in_flight_turn_settled = true;
                     for action in actions {
                         if let KernelAction::RetireAgent { agent_instance_id } = action {
                             retire_ids.lock().push(agent_instance_id);
