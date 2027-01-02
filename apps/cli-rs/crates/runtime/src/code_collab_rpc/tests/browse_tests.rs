@@ -574,3 +574,124 @@ fn v3_cursor_and_if_revision_reject_rebound_root_without_leaking() {
         CodeCollabV3EntryOrTooLarge::Entry(e) if e.name.starts_with("beta_")
     ));
 }
+
+#[test]
+fn remote_dir_and_search_build_sensitive_matcher_once_per_request() {
+    use lody_app::{
+        CodeCollabV3CommonParams, CodeCollabV3ContextRequest, CodeCollabV3ContextResponse,
+        CodeCollabV3MessageBudget, CodeCollabV3QueryKind, CodeCollabV3QueryRequest,
+        CodeCollabV3QueryResponse,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    let decoy_home = temp.path().join("home");
+    let repo_dir = decoy_home.join(".lody/repos/demo");
+    std::fs::create_dir_all(&data_dir).expect("mkdir data");
+    std::fs::create_dir_all(repo_dir.join("items")).expect("mkdir items");
+    for i in 0..80usize {
+        std::fs::write(repo_dir.join(format!("items/f_{i:03}.txt")), "x").expect("write");
+    }
+
+    let projects = Arc::new(ScopedMemoryProjects::new());
+    projects.insert(
+        "ws_a",
+        LocalProjectRecord {
+            project_id: LocalProjectId("proj-once".to_string()),
+            name: "demo".to_string(),
+            root_path: repo_dir,
+            git_summary: None,
+        },
+    );
+    let dp = Arc::new(TestDataPlane::default());
+    dp.metas.lock().insert(
+        ("ws_a".to_string(), "s_main".to_string()),
+        meta_map(vec![
+            ("machineId", json!("m_here")),
+            (
+                "project",
+                json!({ "kind": "local", "localProjectId": "proj-once", "useWorktree": false }),
+            ),
+        ]),
+    );
+    let runtime = build_code_collab_test_runtime(data_dir, decoy_home, projects, dp);
+    let rpc = RuntimeCodeCollabRpc::new(runtime);
+    let local_caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(100),
+        account_id: None,
+    };
+    let ws_a = WorkspaceId("ws_a".to_string());
+    let local_ctx = CodeCollabCallContext {
+        caller: &local_caller,
+        workspace_id: &ws_a,
+        owner_session_id_hint: Some("s_main"),
+    };
+    let ctx_ok = match rpc
+        .v3_context(
+            local_ctx,
+            &CodeCollabV3ContextRequest {
+                session_id: "s_main".to_string(),
+            },
+        )
+        .unwrap()
+    {
+        CodeCollabV3ContextResponse::Ok(ok) => ok,
+        CodeCollabV3ContextResponse::Error(err) => panic!("unexpected context err: {err:?}"),
+    };
+    let guest = lody_app::CodeCollabV3VerifiedStreamsCaller {
+        workspace_id: ws_a.clone(),
+        machine_id: "m_here".to_string(),
+        session_id: "s_main".to_string(),
+        owner_session_id: "s_main".to_string(),
+        subject_user_id: lody_app::UserId("u_member".to_string()),
+        caller_device_id: "dev_member".to_string(),
+        auth_generation: "gen1".to_string(),
+        scope: lody_app::CodeCollabV3StreamsAuthKind::SessionRead,
+        expires_at_ms: u64::MAX,
+    };
+
+    let make_req = |kind: CodeCollabV3QueryKind| CodeCollabV3QueryRequest {
+        common: CodeCollabV3CommonParams {
+            session_id: "s_main".to_string(),
+            root_id: "main".to_string(),
+            host_instance: ctx_ok.host_instance.clone(),
+            capability_generation: ctx_ok.capability_generation,
+            limit: Some(200),
+            cursor: None,
+            if_revision: None,
+        },
+        kind,
+    };
+
+    super::remote_sensitive_path::reset_matcher_build_count();
+    let dir_resp = rpc
+        .v3_streams_query(
+            &guest,
+            &make_req(CodeCollabV3QueryKind::Dir {
+                path: "items".to_string(),
+            }),
+            CodeCollabV3MessageBudget::plain_streams(64 * 1024),
+        )
+        .unwrap();
+    match dir_resp {
+        CodeCollabV3QueryResponse::Dir(page) => assert_eq!(page.entries.len(), 80),
+        other => panic!("expected dir page, got {other:?}"),
+    }
+    assert_eq!(super::remote_sensitive_path::matcher_build_count(), 1);
+
+    super::remote_sensitive_path::reset_matcher_build_count();
+    let search_resp = rpc
+        .v3_streams_query(
+            &guest,
+            &make_req(CodeCollabV3QueryKind::Search {
+                q: "f_".to_string(),
+            }),
+            CodeCollabV3MessageBudget::plain_streams(64 * 1024),
+        )
+        .unwrap();
+    match search_resp {
+        CodeCollabV3QueryResponse::Search(page) => assert_eq!(page.entries.len(), 80),
+        other => panic!("expected search page, got {other:?}"),
+    }
+    assert_eq!(super::remote_sensitive_path::matcher_build_count(), 1);
+}

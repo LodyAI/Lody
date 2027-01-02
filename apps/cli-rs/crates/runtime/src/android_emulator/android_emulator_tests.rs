@@ -774,6 +774,10 @@ fn find_android_tool_follows_ts_sdk_precedence_and_checks_path_without_spawning(
 
 #[cfg(unix)]
 #[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "bounds a real wait for another process to release the script"
+)]
 async fn run_stdout_timeout_aborts_and_kills_hanging_adb_child() {
     use std::os::unix::fs::PermissionsExt as _;
 

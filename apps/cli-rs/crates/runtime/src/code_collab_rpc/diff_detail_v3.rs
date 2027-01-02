@@ -581,10 +581,9 @@ fn is_path_sensitive_for_remote(
     if !resolved.is_remote {
         return false;
     }
-    super::remote_sensitive_path::is_remote_sensitive_path(&resolved.root, path)
-        || previous_path.is_some_and(|prev| {
-            super::remote_sensitive_path::is_remote_sensitive_path(&resolved.root, prev)
-        })
+    let sensitive = super::remote_sensitive_path::RemoteSensitiveMatcher::for_root(&resolved.root);
+    sensitive.is_sensitive_rel(&resolved.root, path)
+        || previous_path.is_some_and(|prev| sensitive.is_sensitive_rel(&resolved.root, prev))
 }
 
 fn is_member_sensitive_for_remote(resolved: &ResolvedV3Session, member: &MemberRecord) -> bool {
@@ -607,11 +606,17 @@ fn is_handle_sensitive_for_remote(resolved: &ResolvedV3Session, entry: &DiffHand
     if !resolved.is_remote {
         return false;
     }
-    if is_path_sensitive_for_remote(resolved, &entry.path, entry.previous_path.as_deref()) {
+    let sensitive = super::remote_sensitive_path::RemoteSensitiveMatcher::for_root(&resolved.root);
+    if sensitive.is_sensitive_rel(&resolved.root, &entry.path)
+        || entry
+            .previous_path
+            .as_deref()
+            .is_some_and(|prev| sensitive.is_sensitive_rel(&resolved.root, prev))
+    {
         return true;
     }
     if let DiffHandleSource::Disk { rel_path, .. } = &entry.source
-        && super::remote_sensitive_path::is_remote_sensitive_path(&resolved.root, rel_path)
+        && sensitive.is_sensitive_rel(&resolved.root, rel_path)
     {
         return true;
     }
