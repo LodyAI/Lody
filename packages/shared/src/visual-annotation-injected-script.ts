@@ -6,10 +6,13 @@ export const VISUAL_ANNOTATION_INSPECTOR_BROWSER_SCRIPT = String.raw`
 
   var SET_MODE = "SET_ANNOTATION_MODE";
   var TARGET = "VISUAL_ANNOTATION_TARGET";
+  var INSPECT_POINT = "VISUAL_ANNOTATION_INSPECT_POINT";
   var RESOLVE = "RESOLVE_VISUAL_ANNOTATION_ANCHORS";
   var RESOLVED = "VISUAL_ANNOTATION_ANCHORS_RESOLVED";
   var BROWSER_COMMAND = "LODY_MANAGED_BROWSER_COMMAND";
   var BROWSER_STATE = "LODY_MANAGED_BROWSER_STATE";
+  var BROWSER_VIEWPORT = "LODY_MANAGED_BROWSER_VIEWPORT";
+  var BROWSER_SCROLL = "LODY_MANAGED_BROWSER_SCROLL";
   var BROWSER_READY = "LODY_MANAGED_BROWSER_READY";
   var BROWSER_NAVIGATION_REQUEST = "LODY_MANAGED_BROWSER_NAVIGATION_REQUEST";
   var BROWSER_DOCUMENT_UNLOAD = "LODY_MANAGED_BROWSER_DOCUMENT_UNLOAD";
@@ -89,6 +92,7 @@ export const VISUAL_ANNOTATION_INSPECTOR_BROWSER_SCRIPT = String.raw`
   var pendingNavigationRequest = null;
   var suppressNextClick = false;
   var browserStateFrame = 0;
+  var viewportSyncFrame = 0;
   var pendingStaticDocumentFragmentClick = null;
 
   function normalizeOrigin(value) {
@@ -1030,6 +1034,35 @@ export const VISUAL_ANNOTATION_INSPECTOR_BROWSER_SCRIPT = String.raw`
     postToParent({ type: BROWSER_EXIT_FOCUS });
   }
 
+  function postViewportMetrics() {
+    if (destroyed || !parentOrigin) {
+      return;
+    }
+    var docEl = document.documentElement;
+    var body = document.body;
+    postToParent({
+      type: BROWSER_VIEWPORT,
+      payload: {
+        scrollX: round(window.scrollX || 0),
+        scrollY: round(window.scrollY || 0),
+        viewportWidth: round(window.innerWidth || 0),
+        viewportHeight: round(window.innerHeight || 0),
+        documentWidth: round(Math.max(docEl ? docEl.scrollWidth : 0, body ? body.scrollWidth : 0, window.innerWidth || 0)),
+        documentHeight: round(Math.max(docEl ? docEl.scrollHeight : 0, body ? body.scrollHeight : 0, window.innerHeight || 0))
+      }
+    });
+  }
+
+  function scheduleViewportSync() {
+    if (destroyed || !parentOrigin || viewportSyncFrame) {
+      return;
+    }
+    viewportSyncFrame = window.requestAnimationFrame(function () {
+      viewportSyncFrame = 0;
+      postViewportMetrics();
+    });
+  }
+
   function handleMessage(event) {
     if (event.source !== window.parent) {
       return;
@@ -1040,13 +1073,22 @@ export const VISUAL_ANNOTATION_INSPECTOR_BROWSER_SCRIPT = String.raw`
     }
     var isSetMode = data.type === SET_MODE && typeof data.enabled === "boolean";
     var isResolve = data.type === RESOLVE && data.payload && Array.isArray(data.payload.anchors);
+    var isInspectPoint =
+      data.type === INSPECT_POINT &&
+      typeof data.requestId === "string" &&
+      typeof data.clientX === "number" &&
+      typeof data.clientY === "number";
+    var isBrowserScroll =
+      data.type === BROWSER_SCROLL &&
+      typeof data.deltaX === "number" &&
+      typeof data.deltaY === "number";
     var isBrowserCommand =
       data.type === BROWSER_COMMAND &&
       (data.command === "back" ||
         data.command === "forward" ||
         data.command === "reload" ||
         data.command === "stop");
-    if (!isSetMode && !isResolve && !isBrowserCommand) {
+    if (!isSetMode && !isResolve && !isInspectPoint && !isBrowserScroll && !isBrowserCommand) {
       return;
     }
     if (!learnOrValidateParentOrigin(event)) {
@@ -1063,10 +1105,33 @@ export const VISUAL_ANNOTATION_INSPECTOR_BROWSER_SCRIPT = String.raw`
       }
       setEnabled(data.enabled);
       scheduleBrowserState();
+      postViewportMetrics();
       return;
     }
     if (isResolve) {
       setTrackedAnchors(data.payload.anchors);
+      return;
+    }
+    if (isInspectPoint) {
+      var synthetic = {
+        clientX: data.clientX,
+        clientY: data.clientY,
+        pageX: data.clientX + (window.scrollX || 0),
+        pageY: data.clientY + (window.scrollY || 0)
+      };
+      var element = getElementAtPoint(synthetic);
+      if (element) {
+        postToParent({
+          type: TARGET,
+          requestId: data.requestId,
+          payload: buildPayload(element, synthetic)
+        });
+      }
+      return;
+    }
+    if (isBrowserScroll) {
+      window.scrollBy(data.deltaX, data.deltaY);
+      scheduleViewportSync();
       return;
     }
     if (isBrowserCommand) {
@@ -1088,6 +1153,8 @@ export const VISUAL_ANNOTATION_INSPECTOR_BROWSER_SCRIPT = String.raw`
     pendingNavigationRequest = null;
     clearPendingStaticDocumentFragmentClick(pendingStaticDocumentFragmentClick);
     window.removeEventListener("message", handleMessage);
+    window.removeEventListener("scroll", scheduleViewportSync, true);
+    window.removeEventListener("resize", scheduleViewportSync);
     window.removeEventListener("popstate", scheduleBrowserState);
     window.removeEventListener("hashchange", scheduleBrowserState);
     window.removeEventListener("load", scheduleBrowserState);
@@ -1105,6 +1172,10 @@ export const VISUAL_ANNOTATION_INSPECTOR_BROWSER_SCRIPT = String.raw`
     if (browserStateFrame) {
       window.cancelAnimationFrame(browserStateFrame);
       browserStateFrame = 0;
+    }
+    if (viewportSyncFrame) {
+      window.cancelAnimationFrame(viewportSyncFrame);
+      viewportSyncFrame = 0;
     }
     detachTrackedAnchorListeners();
     trackedAnchors = [];
@@ -1129,6 +1200,8 @@ export const VISUAL_ANNOTATION_INSPECTOR_BROWSER_SCRIPT = String.raw`
     destroy: destroy
   };
   window.addEventListener("message", handleMessage);
+  window.addEventListener("scroll", scheduleViewportSync, { capture: true, passive: true });
+  window.addEventListener("resize", scheduleViewportSync, { passive: true });
   window.addEventListener("popstate", scheduleBrowserState);
   window.addEventListener("hashchange", scheduleBrowserState);
   window.addEventListener("load", scheduleBrowserState);

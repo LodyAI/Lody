@@ -1,11 +1,15 @@
 export const SET_ANNOTATION_MODE_MESSAGE_TYPE = 'SET_ANNOTATION_MODE' as const;
 export const VISUAL_ANNOTATION_TARGET_MESSAGE_TYPE = 'VISUAL_ANNOTATION_TARGET' as const;
+export const VISUAL_ANNOTATION_INSPECT_POINT_MESSAGE_TYPE =
+  'VISUAL_ANNOTATION_INSPECT_POINT' as const;
 export const RESOLVE_VISUAL_ANNOTATION_ANCHORS_MESSAGE_TYPE =
   'RESOLVE_VISUAL_ANNOTATION_ANCHORS' as const;
 export const VISUAL_ANNOTATION_ANCHORS_RESOLVED_MESSAGE_TYPE =
   'VISUAL_ANNOTATION_ANCHORS_RESOLVED' as const;
 export const MANAGED_BROWSER_COMMAND_MESSAGE_TYPE = 'LODY_MANAGED_BROWSER_COMMAND' as const;
 export const MANAGED_BROWSER_STATE_MESSAGE_TYPE = 'LODY_MANAGED_BROWSER_STATE' as const;
+export const MANAGED_BROWSER_VIEWPORT_MESSAGE_TYPE = 'LODY_MANAGED_BROWSER_VIEWPORT' as const;
+export const MANAGED_BROWSER_SCROLL_MESSAGE_TYPE = 'LODY_MANAGED_BROWSER_SCROLL' as const;
 export const MANAGED_BROWSER_READY_MESSAGE_TYPE = 'LODY_MANAGED_BROWSER_READY' as const;
 export const MANAGED_BROWSER_NAVIGATION_REQUEST_MESSAGE_TYPE =
   'LODY_MANAGED_BROWSER_NAVIGATION_REQUEST' as const;
@@ -51,7 +55,33 @@ export type SetAnnotationModeMessage = {
 
 export type VisualAnnotationTargetMessage = {
   type: typeof VISUAL_ANNOTATION_TARGET_MESSAGE_TYPE;
+  requestId?: string;
   payload: VisualAnnotationInspectPayload;
+};
+
+export type VisualAnnotationInspectPointMessage = {
+  type: typeof VISUAL_ANNOTATION_INSPECT_POINT_MESSAGE_TYPE;
+  requestId: string;
+  clientX: number;
+  clientY: number;
+};
+
+export type ManagedBrowserViewportMessage = {
+  type: typeof MANAGED_BROWSER_VIEWPORT_MESSAGE_TYPE;
+  payload: {
+    scrollX: number;
+    scrollY: number;
+    viewportWidth: number;
+    viewportHeight: number;
+    documentWidth: number;
+    documentHeight: number;
+  };
+};
+
+export type ManagedBrowserScrollMessage = {
+  type: typeof MANAGED_BROWSER_SCROLL_MESSAGE_TYPE;
+  deltaX: number;
+  deltaY: number;
 };
 
 export type ResolveVisualAnnotationAnchorsMessage = {

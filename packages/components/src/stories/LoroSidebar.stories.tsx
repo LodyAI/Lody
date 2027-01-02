@@ -18,6 +18,7 @@ import todayDayStreamMeta, {
 const TodayDayStreamDemo = todayDayStreamMeta.component!;
 import { E2eeOfflineSummaryText } from '@/components/e2ee-offline-window';
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 import { createStore, Provider, useAtom } from 'jotai';
 import { FolderPlus } from 'lucide-react';
 import { Button } from '@lody/ui/button';
@@ -1006,9 +1007,19 @@ function CollapsedPage() {
 
 /** The navigation rail beside the list; the discs stand where macOS draws the window buttons. */
 function WithNavigationRail({ collapsed, ...args }: LoroSidebarProps & { collapsed?: boolean }) {
+  const { t } = useTranslation();
   const [container, setContainer] = useState<HTMLDivElement | null>(null);
   const [workspaceId, setWorkspaceId] = useState(args.currentWorkspaceId);
   const workspace = args.workspaces.find((ws) => ws.id === workspaceId);
+  const labels = useMemo(
+    () => ({
+      ...args.labels,
+      home: args.labels?.home ?? t('sidebar.home', 'New chat'),
+      inviteMembers:
+        args.labels?.inviteMembers ?? t('organization.inviteMembers', 'Invite members'),
+    }),
+    [args.labels, t]
+  );
   return (
     <div
       {...stylex.props(navigationRailChromeStyles.surface)}
@@ -1020,6 +1031,7 @@ function WithNavigationRail({ collapsed, ...args }: LoroSidebarProps & { collaps
           <div style={{ display: collapsed ? 'none' : 'contents' }}>
             <LoroSidebar
               {...args}
+              labels={labels}
               currentWorkspaceId={workspaceId}
               workspaceName={workspace?.name ?? args.workspaceName}
               onWorkspaceSelected={setWorkspaceId}
@@ -1067,7 +1079,11 @@ export const NavigationRailCollapsedOnMacOS: Story = {
 };
 
 export const NavigationRailOnMacOS: Story = {
-  render: (args) => <WithNavigationRail {...args} />,
+  render: (args) => (
+    <WithDesktopCommands>
+      <WithNavigationRail {...args} />
+    </WithDesktopCommands>
+  ),
   args: { ...Default.args!, isElectron: true, isElectronMacOS: true },
 };
 

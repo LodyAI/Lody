@@ -107,11 +107,16 @@ test(
     await expect(botNav).toBeVisible({ timeout: 10_000 });
 
     // The rail keeps both lists one click away; without a Bot its list leads to creating one.
+    const sessionNewChatButton = desktop.page
+      .locator('[data-rail-list="session"]')
+      .getByRole('button', { name: 'New chat', exact: true });
     await botNav.click();
     await expect(desktop.page).toHaveURL(/#\/local\/bots\/new(?:\?.*)?$/u, { timeout: 15_000 });
     await expect(desktop.page.locator('[data-bot-navigation-empty]')).toBeVisible();
+    await expect(sessionNewChatButton).toHaveCount(0);
     await expect(createButton).toBeVisible();
     await navigationSection(desktop.page, 'session').click();
+    await expect(sessionNewChatButton).toBeVisible({ timeout: 10_000 });
     await createButton.click();
     await expect(desktop.page.getByRole('menuitem', { name: 'New chat' })).toBeVisible();
     await desktop.page.keyboard.press('Escape');

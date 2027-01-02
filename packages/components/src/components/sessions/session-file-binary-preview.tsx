@@ -49,12 +49,10 @@ export const SessionFileBinaryPreview = memo(function SessionFileBinaryPreview(
   props: SessionFileBinaryPreviewProps
 ) {
   const { path, bytes, url, active = true, onAddSelectionToChat } = props;
-  const selectable =
-    isPdfFilePath(path) || getOfficePreviewKind(path) || getImageMimeTypeForPath(path);
+  const selectable = isPdfFilePath(path) || Boolean(getOfficePreviewKind(path));
   const preview = <BinaryPreviewContent {...props} />;
   return selectable && onAddSelectionToChat ? (
     <DocumentSelectionSurface
-      standaloneCapture={Boolean(getImageMimeTypeForPath(path))}
       path={path}
       source={url ?? bytes}
       active={active}
@@ -73,6 +71,7 @@ function BinaryPreviewContent({
   url,
   fileActions,
   active = true,
+  onAddSelectionToChat,
 }: SessionFileBinaryPreviewProps) {
   const { t } = useTranslation();
   const officeKind = getOfficePreviewKind(path);
@@ -87,6 +86,7 @@ function BinaryPreviewContent({
         source={source}
         active={active}
         fileActions={fileActions}
+        onAddSelectionToChat={onAddSelectionToChat}
       />
     );
   }
@@ -103,16 +103,25 @@ function BinaryPreviewContent({
       >
         <LazySessionFilePdfPreview
           key={url ?? `${path}:${bytes?.byteLength ?? 0}`}
+          path={path}
           bytes={bytes}
           url={url}
           fileActions={fileActions}
+          onAddSelectionToChat={onAddSelectionToChat}
         />
       </Suspense>
     );
   }
 
   if (getImageMimeTypeForPath(path) && (url || (bytes && bytes.byteLength > 0))) {
-    return <SessionFileImagePreview path={path} bytes={bytes} url={url} />;
+    return (
+      <SessionFileImagePreview
+        path={path}
+        bytes={bytes}
+        url={url}
+        onAddSelectionToChat={onAddSelectionToChat}
+      />
+    );
   }
 
   if (officeKind && (url || bytes !== undefined)) {
