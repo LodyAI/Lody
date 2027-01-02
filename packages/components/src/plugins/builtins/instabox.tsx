@@ -50,6 +50,7 @@ import {
 } from '@lody/shared/plugins/instabox';
 import { activeWorkspaceRuntimeAtom, authTokenAtom } from '@/atoms/runtime';
 import { createMachinePairing } from '@/lib/cli-api-key';
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { AlertDialog } from '@/ui/dialog';
 import { CompactRow, CompactSection } from '../../components/settings/compact-layout';
 import { pluginMachineInstallations, usePluginTargetMachine } from './plugin-machines';
@@ -1098,7 +1099,7 @@ function InstaboxMachinePanel({
         <AlertDialog.Root
           open={confirmDeleteOpen}
           onOpenChange={(open) => {
-            if (!open && !destroy.pending) setConfirmDeleteOpen(false);
+            if (!open) setConfirmDeleteOpen(false);
           }}
         >
           <AlertDialog.Content>
@@ -1122,13 +1123,22 @@ function InstaboxMachinePanel({
                 disabled={destroy.pending}
                 onClick={() => {
                   setConfirmDeleteOpen(false);
-                  run(async () => {
-                    pendingFollowAfterCreateRef.current = false;
-                    setFollowingBootstrap(false);
-                    const next = await destroy.mutate({});
-                    setInstallOutput(null);
-                    setLastReadyStatus(next);
-                  });
+                  setFailure(null);
+                  void runConfirmedAction(
+                    t,
+                    async () => {
+                      pendingFollowAfterCreateRef.current = false;
+                      setFollowingBootstrap(false);
+                      try {
+                        const next = await destroy.mutate({});
+                        setInstallOutput(null);
+                        setLastReadyStatus(next);
+                      } finally {
+                        statusRefreshRef.current?.();
+                      }
+                    },
+                    { offerRetry: false }
+                  );
                 }}
               >
                 {t('extensions.instabox.deleteConfirmAction', 'Delete sandbox')}
@@ -1271,7 +1281,7 @@ export default defineClientPlugin((lody) => {
   });
   lody.settings.pages.add({
     id: 'instabox',
-    title: i18next.t('extensions.instabox.settingsTitle', 'InstaBox sandbox'),
+    title: () => i18next.t('extensions.instabox.settingsTitle', 'InstaBox sandbox'),
     binding: 'workspace',
     Component: InstaboxSettingsPage,
   });

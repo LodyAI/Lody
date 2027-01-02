@@ -104,7 +104,16 @@ void test('test config retains main externalization, native probes and renderer 
     profile.renderer.build.rollupOptions.input,
     release.renderer.build.rollupOptions.input
   )
-  for (const id of ['react', '/node_modules/mermaid/dist/mermaid.js', '/app.tsx']) {
+  assert.equal(
+    release.renderer.build.rollupOptions.output.manualChunks('\0__vite-browser-external'),
+    'browser-external'
+  )
+  for (const id of [
+    'react',
+    '/node_modules/mermaid/dist/mermaid.js',
+    '/app.tsx',
+    '\0__vite-browser-external'
+  ]) {
     assert.equal(
       profile.renderer.build.rollupOptions.output.manualChunks(id),
       release.renderer.build.rollupOptions.output.manualChunks(id)
@@ -283,7 +292,8 @@ void test('renderer StyleX plugin injects into entry main CSS instead of a lazy 
         "import * as stylex from '@stylexjs/stylex'",
         "import './main.css'",
         'const styles = stylex.create({ root: { display: "flex" } })',
-        'globalThis.__attrs = stylex.props(styles.root)',
+        "const readNodeOnly = async () => (await import('node:fs/promises')).readFile",
+        'globalThis.__attrs = [stylex.props(styles.root), readNodeOnly]',
         "if (globalThis.__loadLazy) void import('./lazy/index.js')"
       ].join('\n')
     )
@@ -309,7 +319,8 @@ void test('renderer StyleX plugin injects into entry main CSS instead of a lazy 
           input: {
             index: join(root, 'index.html'),
             devbar: join(root, 'devbar.html')
-          }
+          },
+          output: loaded.config.renderer.build.rollupOptions.output
         }
       }
     })
@@ -321,6 +332,11 @@ void test('renderer StyleX plugin injects into entry main CSS instead of a lazy 
     assert.match(mainCss, /display:\s*flex/)
     const assetDir = await import('node:fs/promises').then((fs) =>
       fs.readdir(join(outDir, 'assets'))
+    )
+    assert.equal(
+      assetDir.some((name) => name.includes('__vite-browser-external') && name.endsWith('.css')),
+      false,
+      `Expected no __vite-browser-external-*.css asset, got: ${assetDir.join(', ')}`
     )
     const lazyCssName = assetDir.find((name) => /^index-[^/]+\.css$/.test(name))
     assert.ok(lazyCssName, `Expected lazy index-*.css asset, got: ${assetDir.join(', ')}`)

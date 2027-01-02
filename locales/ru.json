@@ -11279,5 +11279,12 @@
   "sessions.annotation.tool.cover": "Скрыть (замазать)",
   "sessions.annotation.tool.eraser": "Ластик",
   "sessions.videoPreview.frameLocation": "Кадр {{time}}",
-  "sessions.videoPreview.annotateFrame": "Аннотировать текущий кадр"
+  "sessions.videoPreview.annotateFrame": "Аннотировать текущий кадр",
+  "settings.plugins.setUpAction": "Настроить",
+  "settings.plugins.completeSetup": "Завершить настройку",
+  "settings.plugins.workflowActiveGrant": "Активно: {{operations}} · Проекты: {{projects}} · Роли: {{roles}}",
+  "extensions.worktrees.detached": "(отсоединена)",
+  "extensions.worktrees.lockState.unknown": "неизвестно",
+  "extensions.worktrees.lockState.locked": "заблокировано",
+  "extensions.worktrees.lockState.unlocked": "разблокировано"
 }

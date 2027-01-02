@@ -11104,5 +11104,12 @@
   "sessions.annotation.tool.cover": "遮挡（隐藏内容）",
   "sessions.annotation.tool.eraser": "橡皮擦",
   "sessions.videoPreview.frameLocation": "第 {{time}} 帧",
-  "sessions.videoPreview.annotateFrame": "标注当前暂停帧"
+  "sessions.videoPreview.annotateFrame": "标注当前暂停帧",
+  "settings.plugins.setUpAction": "设置",
+  "settings.plugins.completeSetup": "完成设置",
+  "settings.plugins.workflowActiveGrant": "当前生效：{{operations}} · 项目：{{projects}} · 角色：{{roles}}",
+  "extensions.worktrees.detached": "（游离 HEAD）",
+  "extensions.worktrees.lockState.unknown": "未知",
+  "extensions.worktrees.lockState.locked": "已锁定",
+  "extensions.worktrees.lockState.unlocked": "未锁定"
 }

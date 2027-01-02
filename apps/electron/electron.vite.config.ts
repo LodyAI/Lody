@@ -191,6 +191,9 @@ export default defineConfig((context) => {
           output: {
             onlyExplicitManualChunks: true,
             manualChunks(id) {
+              if (id.includes('__vite-browser-external')) {
+                return 'browser-external'
+              }
               if (id.replaceAll('\\', '/').includes('/node_modules/decimal.js-light/')) {
                 return 'decimal'
               }

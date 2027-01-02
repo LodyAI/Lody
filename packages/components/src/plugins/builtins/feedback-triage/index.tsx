@@ -150,7 +150,8 @@ export default defineClientPlugin((lody) => {
 
   lody.settings.pages.add({
     id: 'feedback-triage',
-    title: i18next.t('extensions.feedbackTriage.title', 'Feedback Triage') || 'Feedback Triage',
+    title: () =>
+      i18next.t('extensions.feedbackTriage.title', 'Feedback Triage') || 'Feedback Triage',
     binding: 'workspace',
     Component: FeedbackTriageSettingsPage,
   });

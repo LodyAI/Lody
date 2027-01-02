@@ -263,6 +263,7 @@ export class WorkspaceClientPlugins {
   private visibleSessions = new Map<SessionId, SessionMeta>();
   private visibleMachineIds: ReadonlySet<MachineId> = new Set();
   private navigationScopeReady = false;
+  private readonly activeGenerations = new Map<string, string>();
   private boundQueryClient: QueryClient | null = null;
   private readonly fallbackQueryClient = createLodyQueryClient({ gcTime: Infinity });
   private readonly eventsController = new AbortController();
@@ -768,11 +769,20 @@ export class WorkspaceClientPlugins {
           (entry) =>
             !next.some((n) => n.pluginId === entry.pluginId && n.sourceKey === entry.sourceKey)
         )
-        .map((entry) => ({ entry, promise: this.host.reconcile(entry.identity, null) })),
-      ...next.map((entry) => ({
-        entry,
-        promise: this.host.reconcile(
-          entry.identity,
+        .map((entry) => {
+          const slotId = `${entry.sourceKey}\0${entry.pluginId}`;
+          this.activeGenerations.delete(slotId);
+          this.store.diagnostics.clear(entry);
+          return {
+            entry,
+            slotId,
+            generationKey: null as string | null,
+            promise: this.host.reconcile(entry.identity, null),
+          };
+        }),
+      ...next.map((entry) => {
+        const slotId = `${entry.sourceKey}\0${entry.pluginId}`;
+        const activeTarget =
           entry.enabled && (entry.definition || entry.sourceKey === 'workspace')
             ? {
                 workspaceId: entry.workspaceId,
@@ -797,18 +807,44 @@ export class WorkspaceClientPlugins {
                     .sort((a, b) => String(a[0]).localeCompare(String(b[0])))
                 ),
               }
-            : null
-        ),
-      })),
+            : null;
+        if (!activeTarget) {
+          this.activeGenerations.delete(slotId);
+          this.store.diagnostics.clear(entry);
+          return {
+            entry,
+            slotId,
+            generationKey: null as string | null,
+            promise: this.host.reconcile(entry.identity, null),
+          };
+        }
+        const generationKey = canonicalJsonKey([
+          entry.sourceKey,
+          entry.pluginId,
+          entry.digest,
+          entry.configurationKey,
+          entry.admissionKey ?? null,
+        ]);
+        if (this.activeGenerations.get(slotId) !== generationKey) {
+          this.activeGenerations.delete(slotId);
+          this.store.diagnostics.clear(entry);
+        }
+        return {
+          entry,
+          slotId,
+          generationKey,
+          promise: this.host.reconcile(entry.identity, activeTarget),
+        };
+      }),
     ];
     const results = await Promise.allSettled(tasks.map((task) => task.promise));
     results.forEach((result, index) => {
+      const task = tasks[index]!;
       if (result.status === 'rejected') {
-        this.store.diagnostics.report(
-          tasks[index]!.entry,
-          'registration_failed',
-          String(result.reason)
-        );
+        this.activeGenerations.delete(task.slotId);
+        this.store.diagnostics.report(task.entry, 'registration_failed', String(result.reason));
+      } else if (task.generationKey !== null) {
+        this.activeGenerations.set(task.slotId, task.generationKey);
       }
     });
     if (!this.disposed) this.publish();
@@ -820,6 +856,7 @@ export class WorkspaceClientPlugins {
     this.clearVisibleNavigationScope();
     const entries = this.catalog;
     this.catalog = [];
+    this.activeGenerations.clear();
     entries.forEach((entry) => this.store.diagnostics.clear(entry));
     if (activeOwners.get(this.workspaceId) === this) {
       activeOwners.delete(this.workspaceId);

@@ -1553,7 +1553,7 @@ it('renders plugin cards with author/stage badges, toggles host switch, and open
     });
     expect(inlineCard?.getAttribute('data-plugin-enabled')).toBe('false');
 
-    // Toggle the host-level master Switch back ON, then open the detail dialog
+    // Toggle the host-level master Switch back ON, then drill down in-pane (no stacked modal Dialog)
     await act(async () => {
       hostSwitch?.click();
     });
@@ -1564,21 +1564,23 @@ it('renders plugin cards with author/stage badges, toggles host switch, and open
       mainButton?.click();
     });
 
-    const dialog = document.body.querySelector('[data-lody-dialog-content]');
-    expect(dialog).not.toBeNull();
+    expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
     expect(
-      dialog?.querySelector('[data-plugin-detail-host-switch="inline-attachments"]')
+      container.querySelector('[data-plugin-detail-host-switch="inline-attachments"]')
     ).not.toBeNull();
     // Single host switch + declarative workspace preferences (no redundant inner enable switch or daemon inspector)
-    expect(dialog?.textContent).toContain('Enabled in workspace');
-    expect(dialog?.textContent).toContain('Auto-insert at cursor');
-    expect(dialog?.textContent).not.toContain('Enable inline attachment');
-    expect(dialog?.querySelector('[data-phase]')).toBeNull();
+    expect(container.textContent).toContain('Enabled in workspace');
+    expect(container.textContent).toContain('Auto-insert at cursor');
+    expect(container.textContent).not.toContain('Enable inline attachment');
+    expect(container.querySelector('[data-phase]')).toBeNull();
 
-    // Close dialog and verify filter + search + Clear filter recovery
-    const closeDialog = dialog?.querySelector<HTMLButtonElement>('button[aria-label="Close"]');
+    // Navigate Back to the catalog list and verify filter + search + Clear filter recovery
+    const backButton = [...container.querySelectorAll<HTMLButtonElement>('button')].find((btn) =>
+      btn.textContent?.includes('Back')
+    );
+    expect(backButton).toBeDefined();
     await act(async () => {
-      closeDialog?.click();
+      backButton?.click();
     });
 
     const enabledFilter = [...container.querySelectorAll<HTMLButtonElement>('button')].find((btn) =>
@@ -1615,6 +1617,863 @@ it('renders plugin cards with author/stage badges, toggles host switch, and open
     expect(container.querySelector('[data-plugin-card="pulse"]')).not.toBeNull();
   } finally {
     setBuiltinClientPluginEnabled(workspace, 'inline-attachments', false);
+    await act(async () => root.unmount());
+    container.remove();
+    await owner.close();
+  }
+});
+
+it('renders machine plugins in pending_configuration, start_failed, and faulted as ON, dispatches disable on toggle off, and writes secrets before enable on Set up', async () => {
+  await import('../src/i18n');
+  const { Provider, createStore } = await import('jotai');
+  const { Toast } = await import('@lody/ui');
+  const { pluginManifestSchema } = await import('@lody/shared/plugins/manifest-schema');
+  const { developerModeEnabledAtom, internalExtensionsBetaEnabledAtom } =
+    await import('../src/atoms/settings');
+  const { PluginsSettings } = await import('../src/components/settings/plugin-inspector');
+  const { toast, toastManager } = await import('../src/lib/toast');
+  const { AuthenticatedConvexContext } = await import('../src/hooks/use-authenticated-convex');
+  const { WorkspaceClientPlugins, WorkspaceClientPluginsContext } =
+    await import('../src/plugins/client-host-provider');
+  const { SettingsStoryProviders } = await import('../src/stories/settings-story-shell');
+
+  const convexAuth = {
+    authSessionId: 'violation-10a-session',
+    isAuthenticated: false,
+    isLoading: false,
+    isRecovering: false,
+    confirmedUnauthenticated: false,
+    claimAutomaticCommand: () => false,
+    requestAuthRecovery: () => {},
+  };
+
+  const workspace = 'ws-violation-10a-test';
+  const store = createStore();
+  store.set(developerModeEnabledAtom, true);
+  store.set(internalExtensionsBetaEnabledAtom, true);
+  const owner = new WorkspaceClientPlugins(workspace, 'violation-10a');
+
+  const calls: Array<
+    | { kind: 'control'; pluginId: string; action: string; changes?: Record<string, unknown> }
+    | { kind: 'secret'; pluginId: string; key: string; value: string }
+  > = [];
+
+  const makeMachineEntry = (
+    id: string,
+    title: string,
+    phase: 'pending_configuration' | 'start_failed' | 'faulted',
+    options?: { failDisable?: boolean }
+  ) => {
+    const manifest = pluginManifestSchema.parse({
+      id,
+      sdk: '^1.0.0',
+      version: '1.0.0',
+      title,
+      machine: 'internal',
+      config: {
+        apiKey: { type: 'secret', label: 'API Key', scope: 'machine', required: true },
+        endpoint: { type: 'string', label: 'Endpoint URL', scope: 'both', required: true },
+      },
+    });
+    const baseInspection = {
+      lifecycle: phase === 'pending_configuration' ? 'PendingConfiguration' : 'Faulted',
+      phase,
+      registrations: [] as readonly string[],
+      diagnostics: [] as readonly string[],
+      logs: [] as readonly string[],
+      preferences: phase === 'pending_configuration' ? {} : { endpoint: 'https://broken.test' },
+      configured: phase === 'pending_configuration' ? [] : ['apiKey', 'endpoint'],
+    };
+    return {
+      workspaceId: workspace,
+      machineId: 'm-1',
+      sourceKey: 'machine:m-1' as const,
+      pluginId: id,
+      digest: 'v1',
+      // Mirrors plugin-registry.ts wire `enabled: item.enabled && !item.pendingConfiguration`.
+      enabled: phase !== 'pending_configuration',
+      dev: {
+        workspaceId: workspace,
+        machineId: 'm-1',
+        owner: true,
+        manifest,
+      },
+      inspection: baseInspection,
+      registry: () => ({}) as never,
+      setSecret: async (fieldKey: string, value: string) => {
+        calls.push({ kind: 'secret', pluginId: id, key: fieldKey, value });
+        return {
+          ...baseInspection,
+          configured: [...new Set([...baseInspection.configured, fieldKey])],
+        };
+      },
+      control: async (action: string, changes?: Record<string, unknown>) => {
+        calls.push({ kind: 'control', pluginId: id, action, changes });
+        if (action === 'disable' && options?.failDisable) {
+          throw new Error('Daemon transport unreachable');
+        }
+        if (action === 'disable') {
+          return { ...baseInspection, lifecycle: 'Disabled', phase: 'disabled' as const };
+        }
+        if (action === 'enable') {
+          return {
+            ...baseInspection,
+            lifecycle: 'Running',
+            phase: 'running' as const,
+            preferences: { ...baseInspection.preferences, ...(changes as Record<string, string>) },
+            configured: ['apiKey', 'endpoint'],
+          };
+        }
+        return baseInspection;
+      },
+    };
+  };
+
+  await owner.update([
+    makeMachineEntry('ext-pending', 'Pending Setup Ext', 'pending_configuration'),
+    makeMachineEntry('ext-start-failed', 'Start Failed Ext', 'start_failed'),
+    makeMachineEntry('ext-faulted', 'Faulted Ext', 'faulted', { failDisable: true }),
+  ]);
+
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+
+  try {
+    await act(async () =>
+      root.render(
+        <SettingsStoryProviders>
+          <AuthenticatedConvexContext.Provider value={convexAuth}>
+            <Provider store={store}>
+              <Toast.Provider manager={toastManager}>
+                <WorkspaceClientPluginsContext.Provider value={owner}>
+                  <PluginsSettings machineId="m-1" />
+                </WorkspaceClientPluginsContext.Provider>
+              </Toast.Provider>
+            </Provider>
+          </AuthenticatedConvexContext.Provider>
+        </SettingsStoryProviders>
+      )
+    );
+
+    // 1. All three non-disabled phases render host switches as ON (`data-plugin-enabled="true"`).
+    for (const id of ['ext-pending', 'ext-start-failed', 'ext-faulted']) {
+      const card = container.querySelector<HTMLElement>(`[data-plugin-card="${id}"]`);
+      expect(card?.getAttribute('data-plugin-enabled')).toBe('true');
+    }
+
+    // 2. Clicking the switch on `start_failed` dispatches `disable` (not `enable`).
+    await act(async () => {
+      container
+        .querySelector<HTMLElement>('[data-plugin-host-switch="ext-start-failed"]')
+        ?.click();
+    });
+    expect(calls).toEqual([
+      { kind: 'control', pluginId: 'ext-start-failed', action: 'disable', changes: undefined },
+    ]);
+    expect(
+      container
+        .querySelector<HTMLElement>('[data-plugin-card="ext-start-failed"]')
+        ?.getAttribute('data-plugin-enabled')
+    ).toBe('false');
+
+    // 3. Clicking the switch on `faulted` when disable fails refreshes inspection and reports a toast without opening a modal.
+    calls.length = 0;
+    await act(async () => {
+      container.querySelector<HTMLElement>('[data-plugin-host-switch="ext-faulted"]')?.click();
+    });
+    expect(calls).toEqual([
+      { kind: 'control', pluginId: 'ext-faulted', action: 'disable', changes: undefined },
+      { kind: 'control', pluginId: 'ext-faulted', action: 'inspect', changes: undefined },
+    ]);
+    expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
+    expect(document.body.textContent).toContain('Daemon transport unreachable');
+
+    // 4. Clicking the switch on `pending_configuration` dispatches `disable`; re-seed it to test "Set up".
+    calls.length = 0;
+    await act(async () => {
+      container.querySelector<HTMLElement>('[data-plugin-host-switch="ext-pending"]')?.click();
+    });
+    expect(calls).toEqual([
+      { kind: 'control', pluginId: 'ext-pending', action: 'disable', changes: undefined },
+    ]);
+
+    calls.length = 0;
+    await act(async () => {
+      await owner.update([
+        makeMachineEntry('ext-pending', 'Pending Setup Ext', 'pending_configuration'),
+      ]);
+    });
+
+    const pendingCard = container.querySelector<HTMLElement>('[data-plugin-card="ext-pending"]')!;
+    const setUpBtn = [...pendingCard.querySelectorAll<HTMLButtonElement>('button')].find(
+      (btn) => btn.textContent?.trim() === 'Set up'
+    );
+    expect(setUpBtn).toBeDefined();
+    await act(async () => {
+      setUpBtn?.click();
+    });
+
+    // Drills down in-pane with inline setup form expanded and no redundant "Enable" button.
+    expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
+    const buttonLabels = [...container.querySelectorAll<HTMLButtonElement>('button')].map((b) =>
+      b.textContent?.trim()
+    );
+    expect(buttonLabels).toContain('Complete setup');
+    expect(buttonLabels).not.toContain('Enable');
+
+    const apiKeyInput = container.querySelector<HTMLInputElement>('input[id="plugin-setup-apiKey"]')!;
+    const endpointInput = container.querySelector<HTMLInputElement>(
+      'input[id="plugin-setup-endpoint"]'
+    )!;
+    expect(apiKeyInput).not.toBeNull();
+    expect(endpointInput).not.toBeNull();
+
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setValue.call(apiKeyInput, 'ibk_live_secret');
+      apiKeyInput.dispatchEvent(new Event('input', { bubbles: true }));
+      setValue.call(endpointInput, 'https://api.example.test');
+      endpointInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    const form = container.querySelector('form')!;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+
+    // Secret is written via `setSecret` BEFORE `control('enable')`, and never leaked into `changes`.
+    expect(calls).toEqual([
+      { kind: 'secret', pluginId: 'ext-pending', key: 'apiKey', value: 'ibk_live_secret' },
+      {
+        kind: 'control',
+        pluginId: 'ext-pending',
+        action: 'enable',
+        changes: { endpoint: 'https://api.example.test' },
+      },
+    ]);
+
+    // Opening Configure afterwards edits secrets via dedicated `setSecret` row, never `control('configure')`.
+    calls.length = 0;
+    const configureBtn = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
+      (btn) => btn.textContent?.trim() === 'Configure'
+    )!;
+    await act(async () => {
+      configureBtn.click();
+    });
+    const configureSecretInput = container.querySelector<HTMLInputElement>(
+      'input[id="plugin-setup-apiKey"]'
+    )!;
+    await act(async () => {
+      setValue.call(configureSecretInput, 'ibk_rotated_secret');
+      configureSecretInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const configureForm = container.querySelector('form')!;
+    await act(async () => {
+      configureForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    // Form submit only ran `configure` with non-secret changes (empty `{}`), never `apiKey`.
+    expect(calls).toEqual([
+      { kind: 'control', pluginId: 'ext-pending', action: 'configure', changes: {} },
+    ]);
+
+    // Clicking the dedicated secret row's Save button routes exclusively through `setSecret`.
+    calls.length = 0;
+    await act(async () => {
+      configureBtn.click();
+    });
+    const reopenedSecretInput = container.querySelector<HTMLInputElement>(
+      'input[id="plugin-setup-apiKey"]'
+    )!;
+    await act(async () => {
+      setValue.call(reopenedSecretInput, 'ibk_rotated_secret');
+      reopenedSecretInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const secretSaveBtn = [
+      ...container.querySelectorAll<HTMLButtonElement>('form button[type="button"]'),
+    ].find((btn) => btn.textContent?.trim() === 'Save')!;
+    expect(secretSaveBtn).toBeDefined();
+    await act(async () => {
+      secretSaveBtn.click();
+    });
+    expect(calls).toEqual([
+      { kind: 'secret', pluginId: 'ext-pending', key: 'apiKey', value: 'ibk_rotated_secret' },
+    ]);
+  } finally {
+    act(() => toast.dismiss());
+    await act(async () => root.unmount());
+    container.remove();
+    await owner.close();
+  }
+});
+
+it('drills down via SettingsPageBreadcrumb preserving filter/search on Back and preserves parent machine breadcrumbs in MachinePluginSettings', async () => {
+  await import('../src/i18n');
+  const { useState } = await import('react');
+  const { Provider, createStore } = await import('jotai');
+  const { developerModeEnabledAtom, internalExtensionsBetaEnabledAtom } =
+    await import('../src/atoms/settings');
+  const { MachinePluginSettings, PluginsSettings } =
+    await import('../src/components/settings/plugin-inspector');
+  const { SettingsPageBreadcrumb, SettingsPaneHeaderProvider } =
+    await import('../src/components/settings/settings-page-header');
+  const { builtinClientCatalog, setBuiltinClientPluginEnabled } =
+    await import('../src/plugins/builtins/catalog');
+  const { WorkspaceClientPlugins, WorkspaceClientPluginsContext } =
+    await import('../src/plugins/client-host-provider');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+  const { createWorkspacePluginRegistry } =
+    await import('../src/plugins/workspace-plugin-registry');
+  const { SettingsStoryProviders } = await import('../src/stories/settings-story-shell');
+
+  const workspace = 'ws-drilldown-breadcrumb-test';
+  setBuiltinClientPluginEnabled(workspace, 'inline-attachments', true);
+  setBuiltinClientPluginEnabled(workspace, 'worktrees', true);
+  const store = createStore();
+  store.set(developerModeEnabledAtom, true);
+  store.set(internalExtensionsBetaEnabledAtom, true);
+
+  const owner = new WorkspaceClientPlugins(workspace, 'breadcrumb-test');
+  const reads = new WorkspacePluginReads(workspace);
+  await owner.update(
+    builtinClientCatalog(workspace, 'm-1', (entry) =>
+      createWorkspacePluginRegistry(entry, reads, owner)
+    )
+  );
+
+  function SettingsPaneShell({
+    parentLabel,
+    children,
+  }: {
+    parentLabel: string;
+    children: import('react').ReactNode;
+  }) {
+    const [breadcrumbEl, setBreadcrumbEl] = useState<HTMLElement | null>(null);
+    const [actionsEl, setActionsEl] = useState<HTMLElement | null>(null);
+    const [leadEl, setLeadEl] = useState<HTMLElement | null>(null);
+    const [paneEl, setPaneEl] = useState<HTMLElement | null>(null);
+    return (
+      <div ref={setPaneEl}>
+        <header>
+          <div data-testid="pane-breadcrumb-slot" ref={setBreadcrumbEl} />
+          <div ref={setActionsEl} />
+          <p ref={setLeadEl} />
+        </header>
+        <SettingsPaneHeaderProvider
+          value={{
+            breadcrumb: breadcrumbEl,
+            actions: actionsEl,
+            lead: leadEl,
+            pane: paneEl,
+            parentLabel,
+          }}
+        >
+          {children}
+        </SettingsPaneHeaderProvider>
+      </div>
+    );
+  }
+
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+
+  try {
+    // 1. Desktop Plugins tab (`!machineId` + `inSettingsPane`): portals breadcrumb & retains filter/search on Back.
+    await act(async () =>
+      root.render(
+        <SettingsStoryProviders>
+          <Provider store={store}>
+            <WorkspaceClientPluginsContext.Provider value={owner}>
+              <SettingsPaneShell parentLabel="Plugins">
+                <PluginsSettings />
+              </SettingsPaneShell>
+            </WorkspaceClientPluginsContext.Provider>
+          </Provider>
+        </SettingsStoryProviders>
+      )
+    );
+
+    const enabledPill = [...container.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes('Enabled')
+    )!;
+    await act(async () => {
+      enabledPill.click();
+    });
+    const searchInput = container.querySelector<HTMLInputElement>('input[type="search"]')!;
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setValue.call(searchInput, 'Inline');
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(container.querySelector('[data-plugin-card="inline-attachments"]')).not.toBeNull();
+    expect(container.querySelector('[data-plugin-card="worktrees"]')).toBeNull();
+
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-plugin-card="inline-attachments"] button')
+        ?.click();
+    });
+    expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
+    const breadcrumbSlot = container.querySelector<HTMLElement>(
+      '[data-testid="pane-breadcrumb-slot"]'
+    )!;
+    expect(breadcrumbSlot.textContent).toContain('Plugins');
+    expect(breadcrumbSlot.textContent).toContain('Inline Attachments');
+
+    // Click the breadcrumb parent button ("Plugins") to return to the filtered list.
+    const breadcrumbBack = breadcrumbSlot.querySelector<HTMLButtonElement>('button')!;
+    await act(async () => {
+      breadcrumbBack.click();
+    });
+
+    const restoredSearch = container.querySelector<HTMLInputElement>('input[type="search"]')!;
+    expect(restoredSearch.value).toBe('Inline');
+    const restoredEnabledPill = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
+      (b) => b.textContent?.includes('Enabled')
+    )!;
+    expect(restoredEnabledPill.getAttribute('aria-pressed')).toBe('true');
+    expect(container.querySelector('[data-plugin-card="inline-attachments"]')).not.toBeNull();
+    expect(container.querySelector('[data-plugin-card="worktrees"]')).toBeNull();
+
+    // 2. MachinePluginSettings inside MachineDetailPane (`machineId` set): never clobbers parent breadcrumb.
+    let parentBackCount = 0;
+    await act(async () =>
+      root.render(
+        <SettingsStoryProviders>
+          <Provider store={store}>
+            <WorkspaceClientPluginsContext.Provider value={owner}>
+              <SettingsPaneShell parentLabel="Machines">
+                <SettingsPageBreadcrumb
+                  label="Mac Studio"
+                  onBack={() => {
+                    parentBackCount += 1;
+                  }}
+                />
+                <MachinePluginSettings machineId="m-1" />
+              </SettingsPaneShell>
+            </WorkspaceClientPluginsContext.Provider>
+          </Provider>
+        </SettingsStoryProviders>
+      )
+    );
+
+    const machineBreadcrumb = container.querySelector<HTMLElement>(
+      '[data-testid="pane-breadcrumb-slot"]'
+    )!;
+    expect(machineBreadcrumb.textContent).toContain('Mac Studio');
+
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-plugin-card="inline-attachments"] button')
+        ?.click();
+    });
+    expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
+    // Parent breadcrumb remains single ("Machines > Mac Studio"), while inline Back navigates within machine plugins.
+    expect(machineBreadcrumb.textContent).toContain('Mac Studio');
+    expect(machineBreadcrumb.textContent).not.toContain('Inline Attachments');
+    const inlineBack = [...container.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes('Back')
+    )!;
+    expect(inlineBack).toBeDefined();
+    await act(async () => {
+      inlineBack.click();
+    });
+    expect(parentBackCount).toBe(0);
+    expect(container.querySelector('[data-plugin-card="inline-attachments"]')).not.toBeNull();
+  } finally {
+    setBuiltinClientPluginEnabled(workspace, 'inline-attachments', false);
+    setBuiltinClientPluginEnabled(workspace, 'worktrees', false);
+    await act(async () => root.unmount());
+    container.remove();
+    await owner.close();
+  }
+});
+
+it('surfaces workspace clientDiagnostics and clears them on disable, renders multi-machine badges and localized workflow grants, and live-updates surface titles on language switch', async () => {
+  const i18nextModule = await import('i18next');
+  const i18next = i18nextModule.default;
+  await import('../src/i18n');
+  const { Provider, createStore } = await import('jotai');
+  const { pluginManifestSchema } = await import('@lody/shared/plugins/manifest-schema');
+  const { developerModeEnabledAtom, internalExtensionsBetaEnabledAtom } =
+    await import('../src/atoms/settings');
+  const { PluginsSettings } = await import('../src/components/settings/plugin-inspector');
+  const { AuthenticatedConvexContext } = await import('../src/hooks/use-authenticated-convex');
+  const { builtinClientCatalog, setBuiltinClientPluginEnabled } =
+    await import('../src/plugins/builtins/catalog');
+  const { clientDiagnostics } = await import('../src/plugins/client-diagnostics');
+  const { WorkspaceClientPlugins, WorkspaceClientPluginsContext } =
+    await import('../src/plugins/client-host-provider');
+  const { PluginInstallationSettings, RoutedSurface } =
+    await import('../src/plugins/shell-surfaces');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+  const { createWorkspacePluginRegistry } =
+    await import('../src/plugins/workspace-plugin-registry');
+  const { SettingsStoryProviders } = await import('../src/stories/settings-story-shell');
+
+  const workspace = 'ws-diagnostics-multimachine';
+  setBuiltinClientPluginEnabled(workspace, 'worktrees', true);
+  setBuiltinClientPluginEnabled(workspace, 'feedback-triage', true);
+  mockedVisibleMachines.machines.set('m-mac', { id: 'm-mac', name: 'Mac Studio' });
+  mockedVisibleMachines.machines.set('m-cloud', { id: 'm-cloud', name: 'Cloud Box' });
+
+  const store = createStore();
+  store.set(developerModeEnabledAtom, true);
+  store.set(internalExtensionsBetaEnabledAtom, true);
+
+  const owner = new WorkspaceClientPlugins(workspace, 'diag-multi');
+  const reads = new WorkspacePluginReads(workspace);
+  const builtins = builtinClientCatalog(workspace, 'm-mac', (entry) =>
+    createWorkspacePluginRegistry(entry, reads, owner)
+  );
+
+  const workflowManifest = pluginManifestSchema.parse({
+    id: 'sorbet-review',
+    sdk: '^1.0.0',
+    version: '1.2.0',
+    title: 'Sorbet Reviewer',
+    machine: 'internal',
+    permissions: ['sessions.write', 'workflow.autonomous'],
+    agentRoles: [{ id: 'reviewer', name: 'Code Reviewer', promptPath: 'roles/reviewer.md' }],
+  });
+
+  const makeMachineWorkflow = (machineId: 'm-mac' | 'm-cloud') => ({
+    workspaceId: workspace,
+    machineId,
+    sourceKey: `machine:${machineId}` as const,
+    pluginId: 'sorbet-review',
+    digest: `digest-${machineId}`,
+    enabled: true,
+    dev: {
+      workspaceId: workspace,
+      machineId,
+      owner: true,
+      manifest: workflowManifest,
+    },
+    inspection: {
+      lifecycle: 'Running',
+      phase: 'running' as const,
+      registrations: ['event: session.turn.completed'],
+      diagnostics: [],
+      logs: [],
+      preferences: {},
+      configured: [],
+    },
+    workflowBinding: `binding-${machineId}`,
+    declaredGrant: {
+      machineDigest: 'a'.repeat(64),
+      targetDevice: 'b'.repeat(64),
+      grant_id: '00000000-0000-4000-8000-000000000001',
+      workspace_id: workspace,
+      machine_id: machineId,
+      issued_by_user_id: 'u-owner',
+      issued_at_ms: 1_700_000_000_000,
+      allowed_ops: ['sessions.create' as const],
+      allowed_project_ids: '*' as const,
+      allowed_role_ids: ['plugin:sorbet-review:reviewer'],
+    },
+    workflowApproval: async () => {},
+    control: async () => ({
+      lifecycle: 'Running',
+      phase: 'running' as const,
+      registrations: [],
+      diagnostics: [],
+      logs: [],
+      preferences: {},
+      configured: [],
+    }),
+    registry: () => ({}) as never,
+  });
+
+  await owner.update([
+    ...builtins,
+    makeMachineWorkflow('m-mac'),
+    makeMachineWorkflow('m-cloud'),
+  ]);
+
+  const worktreesEntry = owner.findInstallation('workspace', 'worktrees')!;
+  clientDiagnostics.report(
+    worktreesEntry,
+    'surface_render_crashed',
+    'TypeError: worktree row render exploded'
+  );
+
+  const convexAuth = {
+    authSessionId: 'diag-session',
+    isAuthenticated: false,
+    isLoading: false,
+    isRecovering: false,
+    confirmedUnauthenticated: false,
+    claimAutomaticCommand: () => false,
+    requestAuthRecovery: () => {},
+  };
+
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  const previousLanguage = i18next.language;
+
+  try {
+    await act(async () =>
+      root.render(
+        <SettingsStoryProviders>
+          <AuthenticatedConvexContext.Provider value={convexAuth}>
+            <Provider store={store}>
+              <WorkspaceClientPluginsContext.Provider value={owner}>
+                <PluginsSettings />
+              </WorkspaceClientPluginsContext.Provider>
+            </Provider>
+          </AuthenticatedConvexContext.Provider>
+        </SettingsStoryProviders>
+      )
+    );
+
+    // 1. Multi-machine workflow cards show distinct machine badges ("Mac Studio" and "Cloud Box").
+    expect(container.querySelector('[data-plugin-machine-badge="m-mac"]')?.textContent).toBe(
+      'Mac Studio'
+    );
+    expect(container.querySelector('[data-plugin-machine-badge="m-cloud"]')?.textContent).toBe(
+      'Cloud Box'
+    );
+
+    // Open the Mac Studio workflow card and verify localized WorkflowApproval summary (no JSON.stringify).
+    const sorbetCards = [...container.querySelectorAll<HTMLElement>('[data-plugin-card="sorbet-review"]')];
+    expect(sorbetCards).toHaveLength(2);
+    await act(async () => {
+      sorbetCards[0]?.querySelector('button')?.click();
+    });
+    expect(container.textContent).toContain(
+      'Active: sessions.create · Projects: All projects · Roles: Code Reviewer'
+    );
+    expect(container.textContent).not.toContain('["plugin:sorbet-review:reviewer"]');
+
+    // Navigate Back and open Worktrees to verify workspace `clientDiagnostics` alert.
+    const backFromSorbet = [...container.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes('Back')
+    )!;
+    await act(async () => {
+      backFromSorbet.click();
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-plugin-card="worktrees"] button')?.click();
+    });
+    const diagAlert = container.querySelector('[data-testid="plugin-client-diagnostics"]');
+    expect(diagAlert).not.toBeNull();
+    expect(diagAlert?.textContent).toContain(
+      'surface_render_crashed: TypeError: worktree row render exploded'
+    );
+
+    // Disabling and re-enabling Worktrees clears stale clientDiagnostics.
+    await act(async () => {
+      container.querySelector<HTMLElement>('[data-plugin-detail-host-switch="worktrees"]')?.click();
+    });
+    expect(clientDiagnostics.read(worktreesEntry)).toEqual([]);
+    expect(container.querySelector('[data-testid="plugin-client-diagnostics"]')).toBeNull();
+
+    await act(async () => {
+      container.querySelector<HTMLElement>('[data-plugin-detail-host-switch="worktrees"]')?.click();
+    });
+    expect(clientDiagnostics.read(worktreesEntry)).toEqual([]);
+
+    // 2. Live language switch updates lazy `() => i18next.t(...)` titles on registered project & settings surfaces.
+    const triageEntry = owner.findInstallation('workspace', 'feedback-triage')!;
+    await act(async () =>
+      root.render(
+        <SettingsStoryProviders>
+          <AuthenticatedConvexContext.Provider value={convexAuth}>
+            <Provider store={store}>
+              <WorkspaceClientPluginsContext.Provider value={owner}>
+                <RoutedSurface
+                  workspaceId={workspace}
+                  pluginId="worktrees"
+                  id="worktrees"
+                  kind="project"
+                  params={{}}
+                  target={{ project: { workspaceId: workspace, machineId: 'm-mac', projectId: 'proj-1' } }}
+                />
+                <PluginInstallationSettings entry={triageEntry} />
+              </WorkspaceClientPluginsContext.Provider>
+            </Provider>
+          </AuthenticatedConvexContext.Provider>
+        </SettingsStoryProviders>
+      )
+    );
+    expect(container.querySelector('header')?.textContent).toContain('Worktrees');
+    expect(container.querySelector('h3')?.textContent).toBe('Feedback Triage');
+
+    await act(async () => {
+      await i18next.changeLanguage('zh_CN');
+    });
+    expect(container.querySelector('header')?.textContent).not.toBe('');
+    expect(container.querySelector('h3')?.textContent).toBe(
+      i18next.t('extensions.feedbackTriage.title')
+    );
+    expect(container.querySelector('header')?.textContent).toContain(
+      i18next.t('extensions.worktrees.title')
+    );
+  } finally {
+    mockedVisibleMachines.machines.delete('m-mac');
+    mockedVisibleMachines.machines.delete('m-cloud');
+    await i18next.changeLanguage(previousLanguage || 'en');
+    setBuiltinClientPluginEnabled(workspace, 'worktrees', false);
+    setBuiltinClientPluginEnabled(workspace, 'feedback-triage', false);
+    await act(async () => root.unmount());
+    container.remove();
+    await owner.close();
+  }
+});
+
+it('closes the InstaBox Delete sandbox confirmation synchronously and reports async rejection via toast without duplicate inline alerts', async () => {
+  await import('../src/i18n');
+  const { Toast } = await import('@lody/ui');
+  const { toast, toastManager } = await import('../src/lib/toast');
+  const { builtinClientCatalog, setBuiltinClientPluginEnabled } =
+    await import('../src/plugins/builtins/catalog');
+  const { WorkspaceClientPlugins } = await import('../src/plugins/client-host-provider');
+  const { PluginInstallationSettings } = await import('../src/plugins/shell-surfaces');
+  const { WorkspacePluginReads } = await import('../src/plugins/workspace-client');
+  const { createWorkspacePluginRegistry } =
+    await import('../src/plugins/workspace-plugin-registry');
+  const { createTestI18n, withTestI18n } = await import('./test-i18n');
+
+  const workspace = 'ws-instabox-delete-confirmed';
+  setBuiltinClientPluginEnabled(workspace, 'instabox', true);
+  const owner = new WorkspaceClientPlugins(workspace, 'instabox-delete');
+  const reads = new WorkspacePluginReads(workspace);
+  const i18n = createTestI18n();
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+
+  const destroyDeferred = Promise.withResolvers<never>();
+  destroyDeferred.promise.catch(() => {});
+  let destroyCalls = 0;
+
+  try {
+    const builtins = builtinClientCatalog(workspace, 'm-online', (entry) =>
+      createWorkspacePluginRegistry(entry, reads, owner)
+    );
+    const instaboxManifest = builtins.find((item) => item.pluginId === 'instabox')!.dev.manifest;
+    const onlineMachineHalf = {
+      workspaceId: workspace,
+      sourceKey: 'machine:m-online' as const,
+      machineId: 'm-online',
+      pluginId: 'instabox',
+      digest: '',
+      enabled: true,
+      inspection: { preferences: { templateId: 'agent-browser' }, configured: ['apiKey'] },
+      setSecret: async () => {},
+      control: async () => {},
+      machinePort: {
+        call: async (_method: string, descriptorId: string) => {
+          if (descriptorId === 'templates') {
+            return {
+              configured: true,
+              configuredTemplateId: 'agent-browser',
+              templates: [{ id: 'agent-browser', creatable: true, default: true }],
+            };
+          }
+          if (descriptorId === 'destroy') {
+            destroyCalls += 1;
+            return destroyDeferred.promise;
+          }
+          return {
+            configured: true,
+            sandbox: {
+              sandboxId: 'm_delete_target_01',
+              name: 'lody-del01',
+              state: 'running' as const,
+            },
+          };
+        },
+      },
+      dev: {
+        workspaceId: workspace,
+        machineId: 'm-online',
+        owner: true,
+        manifest: instaboxManifest,
+      },
+      registry: () => ({}) as never,
+    };
+    owner.setOnlineMachines(['m-online']);
+    await owner.update([...builtins, onlineMachineHalf as never]);
+    reads.publish({
+      machines: [
+        {
+          machine: { workspaceId: workspace, machineId: 'm-online' } as never,
+          name: 'DESKTOP-ONLINE',
+          presence: 'online',
+          agentConfigs: [],
+        },
+      ],
+      plugins: [
+        {
+          pluginId: 'instabox',
+          title: 'InstaBox sandboxes',
+          version: '0.1.1',
+          enabled: true,
+          state: 'running',
+          clientDigest: '',
+          machine: { workspaceId: workspace, machineId: 'm-online' } as never,
+        },
+      ],
+    });
+
+    const entry = owner
+      .installations()
+      .find((item) => item.pluginId === 'instabox' && item.sourceKey === 'workspace')!;
+    await act(async () =>
+      root.render(
+        withTestI18n(
+          <Toast.Provider manager={toastManager}>
+            <PluginInstallationSettings entry={entry} />
+          </Toast.Provider>,
+          i18n
+        )
+      )
+    );
+
+    const menuTrigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="lody-del01"]'
+    )!;
+    expect(menuTrigger).not.toBeNull();
+    await act(async () => {
+      menuTrigger.click();
+    });
+    const deleteItem = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+      (el) => el.textContent?.trim() === 'Delete'
+    )!;
+    await act(async () => {
+      deleteItem.click();
+    });
+    expect(document.body.textContent).toContain('Delete sandbox lody-del01?');
+
+    const confirmDeleteBtn = [...document.querySelectorAll<HTMLButtonElement>('button')].find(
+      (btn) => btn.textContent?.trim() === 'Delete sandbox'
+    )!;
+    expect(confirmDeleteBtn).toBeDefined();
+
+    // Clicking "Delete sandbox" closes the AlertDialog immediately while the RPC is still pending.
+    await act(async () => {
+      confirmDeleteBtn.click();
+    });
+    expect(destroyCalls).toBe(1);
+    expect(document.body.textContent).not.toContain('Delete sandbox lody-del01?');
+
+    // When the in-flight RPC rejects, it reports via non-modal toast (without Retry or duplicate inline alert).
+    await act(async () => {
+      destroyDeferred.reject(new Error('Sandbox deletion timed out'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(document.body.textContent).toContain('Sandbox deletion timed out');
+    const retryToastButtons = [...document.body.querySelectorAll<HTMLButtonElement>('button')].filter(
+      (btn) => btn.textContent?.trim() === 'Retry'
+    );
+    expect(retryToastButtons).toHaveLength(0);
+  } finally {
+    destroyDeferred.reject(new Error('cleanup'));
+    act(() => toast.dismiss());
+    setBuiltinClientPluginEnabled(workspace, 'instabox', false);
     await act(async () => root.unmount());
     container.remove();
     await owner.close();

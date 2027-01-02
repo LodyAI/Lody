@@ -11111,5 +11111,12 @@
   "sessions.annotation.tool.cover": "Cubrir (ocultar)",
   "sessions.annotation.tool.eraser": "Borrador",
   "sessions.videoPreview.frameLocation": "Fotograma {{time}}",
-  "sessions.videoPreview.annotateFrame": "Anotar fotograma en pausa"
+  "sessions.videoPreview.annotateFrame": "Anotar fotograma en pausa",
+  "settings.plugins.setUpAction": "Configurar",
+  "settings.plugins.completeSetup": "Completar configuración",
+  "settings.plugins.workflowActiveGrant": "Activo: {{operations}} · Proyectos: {{projects}} · Roles: {{roles}}",
+  "extensions.worktrees.detached": "(desacoplada)",
+  "extensions.worktrees.lockState.unknown": "desconocido",
+  "extensions.worktrees.lockState.locked": "bloqueado",
+  "extensions.worktrees.lockState.unlocked": "desbloqueado"
 }

@@ -1,4 +1,13 @@
 import type { TFunction } from 'i18next';
+import {
+  Blocks,
+  Cpu,
+  GitBranch,
+  Palette,
+  Paperclip,
+  type LucideIcon,
+} from 'lucide-react';
+import type { PluginManifest } from '@lody/shared/plugins/manifest-schema';
 import type { ClientCatalogInstallation } from '../client-host-provider';
 
 /** The digest the built-in catalog gives each entry it creates. */
@@ -8,10 +17,18 @@ export const builtinDigest = (pluginId: string) => `builtin:${pluginId}:1`;
 export const isBuiltinClientDigest = (digest: string | undefined): boolean =>
   Boolean(digest?.startsWith('builtin:'));
 
+export type PluginTileTone = 'accent' | 'emerald' | 'amber';
+
+export interface PluginTileArchetype {
+  readonly tone: PluginTileTone;
+  readonly Icon: LucideIcon;
+}
+
 type BuiltinManifest = ClientCatalogInstallation['dev']['manifest'];
 
 type BuiltinManifestText = {
   readonly title?: string;
+  readonly description?: string;
   readonly config?: Readonly<
     Record<
       string,
@@ -25,6 +42,27 @@ type BuiltinManifestText = {
   readonly themes?: Readonly<Record<string, string>>;
 };
 
+const BUILTIN_TILE_ARCHETYPES: Readonly<Record<string, PluginTileArchetype>> = {
+  'inline-attachments': { tone: 'accent', Icon: Paperclip },
+  worktrees: { tone: 'emerald', Icon: GitBranch },
+};
+
+/**
+ * Resolves the tile icon and tint archetype for a plugin manifest, keeping
+ * first-party extension mappings colocated with built-in manifest metadata.
+ */
+export function resolvePluginTileArchetype(
+  manifest: Pick<PluginManifest, 'id' | 'themes' | 'machine'>
+): PluginTileArchetype {
+  const builtin = Object.hasOwn(BUILTIN_TILE_ARCHETYPES, manifest.id)
+    ? BUILTIN_TILE_ARCHETYPES[manifest.id]
+    : undefined;
+  if (builtin) return builtin;
+  if (manifest.themes?.length) return { tone: 'accent', Icon: Palette };
+  if (manifest.machine) return { tone: 'amber', Icon: Cpu };
+  return { tone: 'accent', Icon: Blocks };
+}
+
 /**
  * Built-in manifests are declared in English like any plugin's; this is their
  * text in the product language. Product names (Aqua, Pulse) stay as written.
@@ -32,6 +70,10 @@ type BuiltinManifestText = {
 const BUILTIN_MANIFEST_TEXT: Readonly<Record<string, (t: TFunction) => BuiltinManifestText>> = {
   instabox: (t) => ({
     title: t('extensions.instabox.title', 'InstaBox sandboxes'),
+    description: t(
+      'extensions.instabox.cardDescription',
+      'Create, wake, and manage InstaBox cloud sandboxes for running Lody Sessions.'
+    ),
     config: {
       apiKey: {
         label: t('extensions.instabox.field.apiKey', 'InstaBox API key'),
@@ -70,9 +112,19 @@ const BUILTIN_MANIFEST_TEXT: Readonly<Record<string, (t: TFunction) => BuiltinMa
       },
     },
   }),
-  worktrees: (t) => ({ title: t('extensions.worktrees.title', 'Worktrees') }),
+  worktrees: (t) => ({
+    title: t('extensions.worktrees.title', 'Worktrees'),
+    description: t(
+      'extensions.worktrees.cardDescription',
+      'Inspect and manage Git worktrees attached to visible Sessions across your projects.'
+    ),
+  }),
   'inline-attachments': (t) => ({
     title: t('extensions.inlineAttachments.title', 'Inline Attachments'),
+    description: t(
+      'extensions.inlineAttachments.description',
+      'Position attached images and files inline inside composer paragraphs and interleave them at those positions for the agent.'
+    ),
     config: {
       autoInsert: {
         label: t('extensions.inlineAttachments.autoInsertLabel', 'Auto-insert at cursor'),
@@ -122,6 +174,10 @@ const BUILTIN_MANIFEST_TEXT: Readonly<Record<string, (t: TFunction) => BuiltinMa
     },
   }),
   pulse: (t) => ({
+    description: t(
+      'extensions.pulse.description',
+      'Local execution trace waterfalls, live delegation fleet view, and weekly setup diagnostics.'
+    ),
     config: {
       showSidebarEntry: {
         label: t('extensions.pulse.sidebarEntry', 'Show Pulse in sidebar'),
@@ -143,11 +199,36 @@ const BUILTIN_MANIFEST_TEXT: Readonly<Record<string, (t: TFunction) => BuiltinMa
       },
     },
   }),
-  aqua: (t) => ({ themes: { classic: t('extensions.aqua.themeClassic', 'Aqua Classic') } }),
+  aqua: (t) => ({
+    description: t(
+      'extensions.aqua.cardDescription',
+      'Classic macOS Aqua light appearance preview adapted for the current window.'
+    ),
+    themes: { classic: t('extensions.aqua.themeClassic', 'Aqua Classic') },
+  }),
   'feedback-triage': (t) => ({
     title: t('extensions.feedbackTriage.title', 'Feedback Triage'),
+    description: t(
+      'extensions.feedbackTriage.cardDescription',
+      'Swipeable triage deck for Agent-analyzed GitHub issues, pull requests, and user feedback, with injected MCP card tools and customizable Agent actions.'
+    ),
   }),
 };
+
+/**
+ * Resolves a localized card/detail description for first-party extensions
+ * (including daemon halves of built-in internal extensions), falling back to
+ * `manifest.description`.
+ */
+export function resolveLocalizedPluginDescription(
+  manifest: Pick<PluginManifest, 'id' | 'description'>,
+  t: TFunction
+): string | undefined {
+  const builtin = Object.hasOwn(BUILTIN_MANIFEST_TEXT, manifest.id)
+    ? BUILTIN_MANIFEST_TEXT[manifest.id]
+    : undefined;
+  return builtin?.(t).description ?? manifest.description;
+}
 
 /**
  * A catalog entry's manifest with built-in text in the product language. Only
@@ -162,10 +243,11 @@ export function localizeBuiltinClientManifest(
   const text =
     entry.digest === builtinDigest(manifest.id) ? BUILTIN_MANIFEST_TEXT[manifest.id] : undefined;
   if (!text) return manifest;
-  const { title, config, themes } = text(t);
+  const { title, description, config, themes } = text(t);
   return {
     ...manifest,
     ...(title ? { title } : {}),
+    ...(description ? { description } : {}),
     ...(config && manifest.config
       ? {
           config: Object.fromEntries(

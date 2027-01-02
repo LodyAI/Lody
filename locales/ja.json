@@ -11109,5 +11109,12 @@
   "sessions.annotation.tool.cover": "隠す（墨消し）",
   "sessions.annotation.tool.eraser": "消しゴム",
   "sessions.videoPreview.frameLocation": "フレーム {{time}}",
-  "sessions.videoPreview.annotateFrame": "一時停止中のフレームに注釈を付ける"
+  "sessions.videoPreview.annotateFrame": "一時停止中のフレームに注釈を付ける",
+  "settings.plugins.setUpAction": "セットアップ",
+  "settings.plugins.completeSetup": "セットアップを完了",
+  "settings.plugins.workflowActiveGrant": "有効: {{operations}} · プロジェクト: {{projects}} · ロール: {{roles}}",
+  "extensions.worktrees.detached": "(detached)",
+  "extensions.worktrees.lockState.unknown": "不明",
+  "extensions.worktrees.lockState.locked": "ロック中",
+  "extensions.worktrees.lockState.unlocked": "ロック解除"
 }
