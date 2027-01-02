@@ -49,4 +49,12 @@ export function assertMagpieImportMachine(machine: MachineMeta, request: MagpieI
       'This machine does not support builtin Pi; update it or select --targets without pi.'
     );
   }
+  if (
+    request.targets.includes('sorbet') &&
+    !machineSupportsProtocolCapability(machine, 'sorbetProviders', 5)
+  ) {
+    throw new Error(
+      'Update and restart this machine’s Lody daemon to import Magpie into Lody Agent (sorbet), or select --targets without sorbet.'
+    );
+  }
 }

@@ -390,14 +390,19 @@ export function pickScheduleAgent({
   agents,
   machines,
 }: {
-  landing: { agentId?: string | null; machineId?: string | null } | null;
+  landing: {
+    agentId?: string | null;
+    machineId?: string | null;
+    ordinaryAgentId?: string | null;
+    ordinaryMachineId?: string | null;
+  } | null;
   agents: AgentConfigMeta[];
   /** Machines the schedule may run on (the person's own). */
   machines: Map<string, MachineViewMeta>;
 }): AgentConfigMeta | undefined {
   const selection = resolvePreferredChatLandingAgentSelection({
-    preferredAgentId: landing?.agentId,
-    preferredMachineId: landing?.machineId,
+    preferredAgentId: landing?.ordinaryAgentId ?? landing?.agentId,
+    preferredMachineId: landing?.ordinaryMachineId ?? landing?.machineId,
     executorConfigs: agents.filter((config) => machines.has(config.machineId)),
     machines,
   });

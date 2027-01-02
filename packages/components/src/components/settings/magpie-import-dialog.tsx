@@ -368,7 +368,7 @@ export function MagpieImportDialog({
                 const provider = providerFor(option.id, gatewayUrl);
                 const subtitle =
                   option.disabledReason ||
-                  (['kimi', 'grok', 'bub'].includes(option.id)
+                  (['sorbet', 'kimi', 'grok', 'bub'].includes(option.id)
                     ? t('settings.magpieImport.independentConfig')
                     : provider
                       ? formatEnv(provider.env)

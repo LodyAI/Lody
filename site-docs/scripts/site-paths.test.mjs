@@ -745,8 +745,8 @@ await test('public docs exclude Developer mode and Beta-gated features across al
     },
     { label: 'Beta features switch', regex: /\bBeta features\b|Beta 功能|ベータ機能|베타 기능/iu },
     {
-      label: 'Gated Lody Agent docs/references',
-      regex: /\/docs\/lody-agent\b|\bLody Agent\b/u,
+      label: 'Unpublished /docs/lody-agent route',
+      regex: /\/docs\/lody-agent\b/u,
     },
     {
       label: 'Gated Cloud Machine docs/references',

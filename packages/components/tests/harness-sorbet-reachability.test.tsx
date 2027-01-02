@@ -3763,4 +3763,190 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
       mounted.availableModels = prevModels;
     }
   });
+
+  it('resumes an awaiting-auth first-time setup and unlocks Open chat when a keyless local gateway discovers models', async () => {
+    harness.reset();
+    const prevCreate = mounted.create;
+    const prevRetry = mounted.retry;
+    const prevConfigs = mounted.configs;
+    const prevModels = mounted.availableModels;
+    const setupsAtom = getAllProviderSetupsAtom as unknown as PrimitiveAtom<ProviderSetupTask[]>;
+    try {
+      mounted.configs = [];
+      mounted.availableModels = [];
+      mounted.machine = machine({
+        id: machineId,
+        name: 'MyMac',
+        protocolCapabilities: {
+          ...PLAINTEXT_DAEMON,
+          sorbetProviders: 5,
+          sorbetLocalProviders: 1,
+          providerSetup: 1,
+        },
+      });
+      const agentsMod = (await import('../src/atoms/agents')) as unknown as {
+        __bumpConfigsAtom: PrimitiveAtom<unknown>;
+      };
+      const pendingId = 'sorbet-keyless-setup' as AgentConfigId;
+      let retriedSetupId: string | null = null;
+      const discoveredModels = [
+        {
+          selector: 'ollama-local/qwen3-coder:30b',
+          providerId: 'ollama-local',
+          modelId: 'qwen3-coder:30b',
+          displayName: 'Qwen3 Coder 30B',
+        },
+      ];
+      let liveModels: typeof discoveredModels = [];
+      const customProviders: Array<{
+        id: string;
+        name: string;
+        protocol: string;
+        baseUrl: string;
+        authMode?: string;
+        kind?: string;
+        presetId?: string;
+        models: Array<{ id: string; name?: string }>;
+      }> = [];
+
+      store.set(setupsAtom, [
+        {
+          id: pendingId,
+          machineId,
+          status: 'awaiting-auth',
+          attempt: 1,
+          updatedAt: 1,
+          config: {
+            id: pendingId,
+            machineId,
+            name: 'Lody Agent',
+            cliType: 'builtin',
+            agentType: 'sorbet',
+            env: {},
+          },
+        } as ProviderSetupTask,
+      ]);
+      mounted.retry = async (id: string) => {
+        retriedSetupId = id;
+        const published: AgentConfigMeta = {
+          id: pendingId,
+          machineId,
+          name: 'Lody Agent',
+          cliType: 'builtin',
+          agentType: 'sorbet',
+          env: {},
+        };
+        mounted.configs = [published];
+        mounted.availableModels = discoveredModels.map((entry) => ({ id: entry.selector }));
+        store.set(setupsAtom, []);
+        store.set(agentsMod.__bumpConfigsAtom, undefined);
+      };
+
+      store.set(localMachineIdAtom, machineId);
+      store.set(machineMetaCacheAtom, { [getMachineRoomId(machineId)]: mounted.machine } as never);
+      store.set(activeWorkspaceRuntimeAtom, {
+        ...runtime,
+        workspaceId: 'keyless-local-workspace',
+        requestLocalSorbetCredentials: async () => ({
+          type: 'sorbet/credentials-list',
+          credentials: [],
+          authenticationMethods,
+        }),
+        requestLocalSorbetProviders: async (
+          _id: string,
+          req: { method: string; params?: Record<string, unknown> }
+        ) => {
+          if (req.method === 'sorbet/local-providers-probe') {
+            return {
+              type: 'sorbet/local-providers-probe',
+              results: [
+                {
+                  presetId: 'ollama',
+                  name: 'Ollama',
+                  category: 'local',
+                  status: 'ready',
+                  defaultProtocol: 'openai-completions',
+                  defaultBaseUrl: 'http://127.0.0.1:11434/v1',
+                  protocolOptions: [
+                    {
+                      protocol: 'openai-completions',
+                      baseUrl: 'http://127.0.0.1:11434/v1',
+                    },
+                  ],
+                  defaultAuthMode: 'none',
+                  models: [{ id: 'qwen3-coder:30b', name: 'Qwen3 Coder 30B' }],
+                },
+              ],
+            };
+          }
+          if (req.method === 'sorbet/providers-create') {
+            const created = {
+              id: 'ollama-local',
+              ...(req.params?.provider as Omit<(typeof customProviders)[number], 'id'>),
+              models: [{ id: 'qwen3-coder:30b', name: 'Qwen3 Coder 30B' }],
+            };
+            customProviders.push(created);
+            return { type: 'sorbet/providers-create', provider: created };
+          }
+          if (req.method === 'sorbet/providers-refresh') {
+            liveModels = discoveredModels;
+            return { type: 'sorbet/providers-refresh' };
+          }
+          if (req.method === 'sorbet/providers-list') {
+            return { type: 'sorbet/providers-list', providers: [...customProviders] };
+          }
+          if (req.method === 'sorbet/models-list') {
+            return { type: 'sorbet/models-list', models: [...liveModels] };
+          }
+          return { type: 'sorbet/providers-list', providers: [] };
+        },
+      } as never);
+
+      const renderWizard = () =>
+        root.render(
+          <QueryClientProvider client={queryClient}>
+            <Provider store={store}>
+              <Harness onFinish={() => {}} />
+            </Provider>
+          </QueryClientProvider>
+        );
+
+      await act(async () => renderWizard());
+      for (let turn = 0; turn < 15; turn += 1) {
+        await act(async () => {
+          await Promise.resolve();
+        });
+      }
+
+      const connectBtn = Array.from(container.querySelectorAll('button')).find(
+        (button) => button.textContent?.trim() === 'Connect'
+      );
+      expect(connectBtn).toBeDefined();
+      await act(async () => connectBtn!.click());
+      for (let turn = 0; turn < 20; turn += 1) {
+        await act(async () => {
+          await Promise.resolve();
+        });
+      }
+      await act(async () => renderWizard());
+      for (let turn = 0; turn < 15; turn += 1) {
+        await act(async () => {
+          await Promise.resolve();
+        });
+      }
+
+      expect(retriedSetupId).toBe(pendingId);
+      const openChatButton = Array.from(container.querySelectorAll('button')).find(
+        (button) => button.textContent?.trim() === 'Open chat'
+      );
+      expect(openChatButton).toBeDefined();
+      expect(openChatButton?.disabled).toBe(false);
+    } finally {
+      store.set(setupsAtom, []);
+      mounted.create = prevCreate;
+      mounted.retry = prevRetry;
+      mounted.configs = prevConfigs;
+      mounted.availableModels = prevModels;
+    }
+  });
 });

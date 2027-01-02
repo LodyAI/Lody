@@ -961,7 +961,7 @@ const agentConfigImportMagpieCommand = new Command('import-magpie')
   .option('--link <url>', 'Import a Magpie lody://provider/import link instead of a gateway')
   .option(
     '--targets <types>',
-    'Comma-separated claude,codex,pi,dsh,kimi,grok,bub (default: all offered)'
+    'Comma-separated sorbet,claude,codex,pi,dsh,kimi,grok,bub (default: all offered)'
   )
   .option('--json', 'Print JSON output')
   .option('--debug', 'Enable debug output')
@@ -1003,9 +1003,9 @@ const agentConfigImportMagpieCommand = new Command('import-magpie')
                 sorbetAuthModeSupported: machineSupportsProtocolCapability(
                   machine,
                   'sorbetProviders',
-                  3
+                  5
                 ),
-                ...(machineSupportsProtocolCapability(machine, 'sorbetProviders')
+                ...(machineSupportsProtocolCapability(machine, 'sorbetProviders', 5)
                   ? {
                       sorbetProviders: async (sorbetRequest) =>
                         SorbetProvidersResultSchema.parse(

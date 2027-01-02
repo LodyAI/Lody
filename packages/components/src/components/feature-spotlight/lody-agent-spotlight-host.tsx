@@ -1,5 +1,6 @@
 import { lazy, Suspense, useContext, useEffect, useMemo, useState } from 'react';
 import { useAtom, useAtomValue } from 'jotai';
+import { machineSupportsProviderSetupProtocol } from '@lody/shared';
 import {
   activeWorkspaceRuntimeAtom,
   currentWorkspaceSlugAtom,
@@ -11,6 +12,7 @@ import {
 } from '@/atoms';
 import { docMetaCacheReadyAtom } from '@/atoms/doc-meta';
 import { localMachineIdAtom, localProbeAttemptedAtom } from '@/atoms/local-probe';
+import { useOptionalAuthenticatedConvex } from '@/hooks/use-authenticated-convex';
 import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-flock-agent-configs';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { WorkspaceWindowOwnerContext } from '@/lib/desktop-window';
@@ -33,23 +35,25 @@ export function LodyAgentSpotlightHost() {
   const localMachineId = useAtomValue(localMachineIdAtom);
   const localProbeAttempted = useAtomValue(localProbeAttemptedAtom);
   const currentAccountId = useWorkspaceLocalAccountId();
+  const convexAuth = useOptionalAuthenticatedConvex();
   const { openSettings } = useOpenSettings();
 
+  const allMachineIds = useMemo(() => [...machines.keys()], [machines]);
   const manageableMachineIds = useMemo(
     () =>
       [...machines.values()]
         .filter(
           (machine) =>
-            machine.id === localMachineId ||
-            !currentAccountId ||
-            !machine.ownerUserId ||
-            machine.ownerUserId === currentAccountId
+            machineSupportsProviderSetupProtocol(machine) &&
+            (machine.id === localMachineId ||
+              (Boolean(currentAccountId) &&
+                (!machine.ownerUserId || machine.ownerUserId === currentAccountId)))
         )
         .map((machine) => machine.id),
     [currentAccountId, localMachineId, machines]
   );
 
-  const flockState = useMachineFlockAgentConfigsForMachineIds(manageableMachineIds);
+  const flockState = useMachineFlockAgentConfigsForMachineIds(allMachineIds);
   const configs = useAtomValue(getAllAgentConfigAtom);
   const setups = useAtomValue(getAllProviderSetupsAtom);
 
@@ -61,14 +65,14 @@ export function LodyAgentSpotlightHost() {
   const hasManageableMachine = manageableMachineIds.length > 0;
   const isElectron = typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true;
   const localProbeReady = !isElectron || localProbeAttempted;
-  const metaReady = !runtime || docMetaCacheReady;
+  const authReady = convexAuth?.isLoading !== true;
+  const metaReady = authReady && (!runtime || docMetaCacheReady);
   const flockHydrated =
     !runtime?.repo?.openFlockDoc ||
-    manageableMachineIds.every(
+    allMachineIds.every(
       (machineId) =>
-        flockState.localLoadedMachineIds.has(machineId) ||
-        flockState.localFailedMachineIds.has(machineId) ||
-        flockState.remoteSyncedMachineIds.has(machineId)
+        flockState.remoteSyncedMachineIds.has(machineId) ||
+        flockState.localFailedMachineIds.has(machineId)
     );
   const hydrated = metaReady && localProbeReady && flockHydrated;
   const isE2e = typeof window !== 'undefined' && window.__LODY_E2E__ === true;

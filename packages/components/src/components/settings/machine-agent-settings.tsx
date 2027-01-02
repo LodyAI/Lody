@@ -19,6 +19,7 @@ import { cloudOperations } from '@/lib/cloud-api-operations';
 import {
   MACHINE_PROTOCOL_CAPABILITIES,
   machineSupportsProtocolCapability,
+  machineSupportsProviderSetupProtocol,
   type AcpSessionMonitorSnapshot,
   type AgentConfigId,
   type AgentConfigMeta,
@@ -2709,6 +2710,7 @@ function MachineAgentSettingsView({
   const canOfferLodyAgentSetup = Boolean(
     lodyAgentEnabled &&
     resolvedSelectedMachine &&
+    machineSupportsProviderSetupProtocol(resolvedSelectedMachine) &&
     selectedCanManageResources &&
     !selectedHasSorbet &&
     !providerUnavailableReason &&

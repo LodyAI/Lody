@@ -355,6 +355,25 @@ impl DaemonRuntime {
                         json!({"type":"machine/acp-capabilities-refresh_response","machineId":mid,"configId":id,"cliType":"builtin","agentType":cfg.agent_type,"success":signed_in,"authRequired":!signed_in}),
                     );
                 }
+                // Skip spawning a cold Sorbet ACP subprocess on initial setup when 0 models exist:
+                // transition immediately to `awaiting-auth` and probe once after sign-in or gateway add.
+                if p["providerSetup"] == true
+                    && cfg.cli_type == "builtin"
+                    && cfg.agent_type == "sorbet"
+                    && saved.env.is_empty()
+                    && let Ok(lody_agent::SorbetControlResult::ModelsList { models }) = self
+                        .block_on_sync(
+                            "tokio runtime unavailable for Sorbet control",
+                            self.e2ee_gateway.sorbet_control().execute(
+                                lody_agent::SorbetControlCommand::ModelsList { provider_id: None },
+                            ),
+                        )
+                    && models.is_empty()
+                {
+                    return Ok(
+                        json!({"type":"machine/acp-capabilities-refresh_response","machineId":mid,"configId":id,"cliType":"builtin","agentType":cfg.agent_type,"success":false,"authRequired":true}),
+                    );
+                }
                 let req = AcpCapabilityRefreshRequest {
                     workspace_id: ws.clone(),
                     config_id: id.to_owned(),

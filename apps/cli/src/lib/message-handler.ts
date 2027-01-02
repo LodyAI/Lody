@@ -10699,6 +10699,16 @@ export class MessageHandler {
               providers: await this.sorbetCredentials.listProviders(configId, signal),
             });
           }
+          const resumeAwaitingSorbetSetupIfReady = async () => {
+            const models = await this.sorbetCredentials
+              ?.listModels(configId, undefined, signal)
+              .catch(() => []);
+            if (models && models.length > 0) {
+              await this.providerSetupManager
+                .resumeAfterAuthentication(configId as AgentConfigId)
+                .catch(() => undefined);
+            }
+          };
           if (request.method === 'sorbet/providers-create') {
             const created = await this.sorbetCredentials.createProvider(
               configId,
@@ -10706,6 +10716,7 @@ export class MessageHandler {
               signal
             );
             this.mirrorSorbetStoreAfterWrite();
+            await resumeAwaitingSorbetSetupIfReady();
             return SorbetProvidersResultSchema.parse({
               type: 'sorbet/providers-create',
               provider: created,
@@ -10719,6 +10730,7 @@ export class MessageHandler {
               signal
             );
             this.mirrorSorbetStoreAfterWrite();
+            await resumeAwaitingSorbetSetupIfReady();
             return SorbetProvidersResultSchema.parse({
               type: 'sorbet/providers-update',
               provider: updated,
@@ -10739,6 +10751,7 @@ export class MessageHandler {
             signal
           );
           this.mirrorSorbetStoreAfterWrite();
+          await resumeAwaitingSorbetSetupIfReady();
           return { type: 'sorbet/providers-refresh' };
         } catch {
           throw new Error('Sorbet provider operation failed');

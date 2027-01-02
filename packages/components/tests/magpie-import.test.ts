@@ -90,7 +90,12 @@ function fixture() {
     [getMachineRoomId(machineId)]: {
       id: machineId,
       name: 'Local',
-      protocolCapabilities: { magpieImport: 1, providerSetup: 1, builtinPi: 1 },
+      protocolCapabilities: {
+        magpieImport: 1,
+        providerSetup: 1,
+        builtinPi: 1,
+        sorbetProviders: 5,
+      },
     } as MachineMeta,
   });
   return {
@@ -251,6 +256,38 @@ describe('confirmed local Magpie import', () => {
     );
 
     f.store.set(receiveMagpieImportAtom, sorbetLink);
+    f.store.set(machineMetaCacheAtom, {
+      [getMachineRoomId(machineId)]: {
+        id: machineId,
+        name: 'Local',
+        protocolCapabilities: {
+          magpieImport: 1,
+          providerSetup: 1,
+          builtinPi: 1,
+          sorbetProviders: 4,
+        },
+      } as MachineMeta,
+    });
+    await expect(
+      f.store.set(importMagpieProvidersAtom, {
+        requestId: f.store.get(pendingMagpieImportAtom)!.id,
+        targets: ['sorbet'],
+      })
+    ).rejects.toThrow('Lody Agent');
+    expect(f.saved).toEqual([]);
+
+    f.store.set(machineMetaCacheAtom, {
+      [getMachineRoomId(machineId)]: {
+        id: machineId,
+        name: 'Local',
+        protocolCapabilities: {
+          magpieImport: 1,
+          providerSetup: 1,
+          builtinPi: 1,
+          sorbetProviders: 5,
+        },
+      } as MachineMeta,
+    });
     await f.store.set(importMagpieProvidersAtom, {
       requestId: f.store.get(pendingMagpieImportAtom)!.id,
       targets: ['sorbet'],

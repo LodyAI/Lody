@@ -47,6 +47,7 @@ import type { SorbetHostSettings, SorbetHostSettingsUpdate } from '@lody/shared/
 
 import {
   cmdPatchAgentConfigAtom,
+  cmdRetryProviderSetupAtom,
   getAgentConfigsByMachineAtomFamily,
   getAllAgentConfigAtom,
   getAllProviderSetupsAtom,
@@ -685,6 +686,7 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
   const allConfigs = useAtomValue(getAllAgentConfigAtom);
   const setups = useAtomValue(getAllProviderSetupsAtom);
   const patchAgentConfig = useSetAtom(cmdPatchAgentConfigAtom);
+  const retryProviderSetup = useSetAtom(cmdRetryProviderSetupAtom);
   const mirrorRows = useMachineFlockRows(machineId, { families: ['sorbetStore'] });
   const mirror = useMemo(() => getMachineFlockSorbetStore(mirrorRows), [mirrorRows]);
   const mirrored = useMemo(() => mirroredStore(mirror), [mirror]);
@@ -1005,6 +1007,32 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
   const publishedTargetRef = useRef(publishedTarget);
   publishedTargetRef.current = publishedTarget;
   const alignedConfigsRef = useRef(new Set<string>());
+  const retriedPendingSetupsRef = useRef(new Set<string>());
+
+  useEffect(() => {
+    if (
+      publishedTarget ||
+      !pendingSetup ||
+      pendingSetup.status !== 'awaiting-auth' ||
+      sorbetState.status !== 'ready' ||
+      sorbetState.models.length === 0
+    ) {
+      return;
+    }
+    const retryKey = `${workspaceScope}:${pendingSetup.id}:${pendingSetup.attempt}`;
+    if (retriedPendingSetupsRef.current.has(retryKey)) return;
+    retriedPendingSetupsRef.current.add(retryKey);
+    void Promise.resolve(retryProviderSetup(pendingSetup.id)).catch(() => {
+      retriedPendingSetupsRef.current.delete(retryKey);
+    });
+  }, [
+    pendingSetup,
+    publishedTarget,
+    retryProviderSetup,
+    sorbetState.models.length,
+    sorbetState.status,
+    workspaceScope,
+  ]);
 
   useEffect(() => {
     if (!publishedTarget || sorbetState.status !== 'ready' || sorbetState.models.length === 0) {
@@ -1031,6 +1059,7 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
     const alignedSelector = selectInitialSorbetDefaultModel({
       models: sorbetState.models,
       previousAgentType,
+      connectedProviderIds: Object.keys(sorbetState.credentials),
     });
     if (!alignedSelector) return;
 
@@ -1057,6 +1086,7 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
     allConfigs,
     patchAgentConfig,
     publishedTarget,
+    sorbetState.credentials,
     sorbetState.models,
     sorbetState.status,
     workspaceScope,

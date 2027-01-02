@@ -65,6 +65,20 @@ describe('a new schedule starts from the chat landing’s choices', () => {
         machines: new Map([['macbook', machines.get('macbook')!]]),
       })?.id
     ).toBe('reviewer');
+    // When an AgentRole pinned `agentId` on the composer while `ordinaryAgentId` recorded
+    // Lody Agent as the workspace's ordinary default, new un-roled schedules use `ordinaryAgentId`.
+    expect(
+      pickScheduleAgent({
+        landing: {
+          agentId: 'reviewer',
+          machineId: 'macbook',
+          ordinaryAgentId: 'writer',
+          ordinaryMachineId: 'studio',
+        },
+        agents,
+        machines,
+      })?.id
+    ).toBe('writer');
   });
 
   it('fills the remembered model and permission, and drops credentials', () => {

@@ -532,9 +532,9 @@ export const botModeFeatureEnabledAtom = atom(
 );
 
 /**
- * The spotlight follows the feature: whoever can use Lody Agent is told about it
- * once. While Lody Agent is a Beta that means its opt-in testers; opening the
- * feature to everyone introduces it to everyone who has not set it up.
+ * The spotlight follows `lodyAgentFeatureEnabledAtom`: anyone in a workspace
+ * with a manageable machine that has not yet configured Lody Agent sees the
+ * one-time welcome dialog after Machine Flock hydration completes.
  */
 export const lodyAgentSpotlightEnabledAtom = atom((get) => get(lodyAgentFeatureEnabledAtom));
 

@@ -170,6 +170,7 @@ export class Lody {
   private pendingBuiltinAgentConfigRetryCliTypes = new Set<AutoRegisteredBuiltinAgentType>();
   private builtinAgentConfigRetryAttempt = 0;
   private builtinAgentRegistrationStarted = false;
+  private sorbetStoreClaimPending = false;
   /** Publishes this machine's Sorbet store to its Machine Flock; see `sorbet-store-mirror.ts`. */
   private readonly sorbetStoreMirror: SorbetStoreMirrorLoop;
 
@@ -484,6 +485,10 @@ export class Lody {
       machineId: this.machineId,
       logger: this.logger,
       onClaimableStore: () => {
+        this.sorbetStoreClaimPending = true;
+        if (!this.builtinAgentRegistrationStarted || this.cleanedUp) {
+          return;
+        }
         void this.registerAgent(['sorbet']).catch((error: unknown) => {
           this.logger.debug(
             `[agent-config] Claiming existing Sorbet store failed: ${formatErrorMessage(error)}`
@@ -896,7 +901,13 @@ export class Lody {
     }
 
     if (agentStore && !agentStore.migrated) {
-      const kept = await this.documentManager.migrateMachineAgents(cliTypes);
+      const migrationCliTypes = Array.from(
+        new Set<AutoRegisteredBuiltinAgentType>([
+          ...(this.options.builtinAgentConfigCliTypes ?? []),
+          ...cliTypes,
+        ])
+      );
+      const kept = await this.documentManager.migrateMachineAgents(migrationCliTypes);
       void this.refreshMigratedAgents(kept);
     }
 
@@ -1242,14 +1253,20 @@ export class Lody {
       return;
     }
     this.builtinAgentRegistrationStarted = true;
+    const initialCliTypes: AutoRegisteredBuiltinAgentType[] = [
+      ...(this.options.builtinAgentConfigCliTypes ?? []),
+    ];
+    if (this.sorbetStoreClaimPending && !initialCliTypes.includes('sorbet')) {
+      initialCliTypes.push('sorbet');
+    }
     void traceAsync(
       this.logger,
       'startup.agent_registration',
       { workspaceId: this.workspaceId },
-      async () => await this.registerAgent(this.options.builtinAgentConfigCliTypes ?? [])
+      async () => await this.registerAgent(initialCliTypes)
     ).catch((error: unknown) => {
       this.builtinAgentRegistrationStarted = false;
-      this.scheduleBuiltinAgentConfigRetry(this.options.builtinAgentConfigCliTypes ?? []);
+      this.scheduleBuiltinAgentConfigRetry(initialCliTypes);
       this.logger.debug(
         `[agent-config] Background builtin agent registration failed for workspace ${this.workspaceId}: ${formatErrorMessage(
           error

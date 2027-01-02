@@ -272,6 +272,11 @@ describe('Magpie provider imports', () => {
     });
     expect(() => assertMagpieImportMachine(withoutPi, request)).toThrow('builtin Pi');
     expect(() => assertMagpieImportMachine(createMachine(), request)).toThrow('daemon');
+    const sorbetRequest = resolveMagpieImport({ targets: 'sorbet' });
+    const oldSorbetDaemon = createMachine({
+      protocolCapabilities: { magpieImport: 1, providerSetup: 1, sorbetProviders: 4 },
+    });
+    expect(() => assertMagpieImportMachine(oldSorbetDaemon, sorbetRequest)).toThrow('Lody Agent');
   });
 
   it('completes a partial import without overwriting a published provider', async () => {

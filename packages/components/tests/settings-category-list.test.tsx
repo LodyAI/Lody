@@ -26,6 +26,7 @@ import {
   runtimeAtom,
   settingsActiveTabAtom,
   settingsDialogOpenAtom,
+  userAtom,
 } from '../src/atoms';
 import { docMetaCacheReadyAtom } from '../src/atoms/doc-meta';
 import { localProbeAttemptedAtom, localProbeResultAtom } from '../src/atoms/local-probe';
@@ -486,6 +487,7 @@ describe('SettingsCategoryList', () => {
           id: machineId,
           name: 'Local Mac',
           ownerUserId: 'account',
+          protocolCapabilities: { providerSetup: 1 },
         } as never,
       });
     });
@@ -526,6 +528,7 @@ describe('SettingsCategoryList', () => {
         id: machineId,
         name: 'Local Mac',
         ownerUserId: 'account',
+        protocolCapabilities: { providerSetup: 1 },
       } as never,
     });
     store.set(agentConfigMetaCacheAtom, {
@@ -572,6 +575,7 @@ describe('SettingsCategoryList', () => {
         id: machineId,
         name: 'Local Mac',
         ownerUserId: 'account',
+        protocolCapabilities: { providerSetup: 1 },
       } as never,
     });
 
@@ -630,6 +634,7 @@ describe('SettingsCategoryList', () => {
         id: machineId,
         name: 'Local Mac',
         ownerUserId: 'account',
+        protocolCapabilities: { providerSetup: 1 },
       } as never,
     });
     freshStore.set(runtimeAtom, {
@@ -697,6 +702,147 @@ describe('SettingsCategoryList', () => {
     } finally {
       window.__LODY_ELECTRON__ = prevElectron;
     }
+  });
+
+  it('waits for remote Machine Flock sync across workspace machines, ignores non-owned teammate machines, and requires providerSetup protocol support', async () => {
+    const freshStore = createStore();
+    const ownMachineId = 'machine-own' as MachineId;
+    const remoteMachineId = 'machine-remote' as MachineId;
+
+    let remoteConfigs: Array<Record<string, unknown>> = [];
+    let finishRemoteSync!: () => void;
+    const remoteSyncGate = new Promise<void>((resolve) => {
+      finishRemoteSync = resolve;
+    });
+
+    freshStore.set(currentWorkspaceIdAtom, 'ws-remote-sync' as never);
+    freshStore.set(currentWorkspaceSlugAtom, 'acme');
+    freshStore.set(lodyAgentSpotlightSeenAtom, false);
+    freshStore.set(docMetaCacheReadyAtom, true);
+    freshStore.set(localProbeAttemptedAtom, true);
+    freshStore.set(localProbeResultAtom, { ok: false } as never);
+    // First: non-owned teammate machine or old daemon without providerSetup must NOT open Spotlight.
+    freshStore.set(machineMetaCacheAtom, {
+      [getMachineRoomId(remoteMachineId)]: {
+        id: remoteMachineId,
+        name: 'Teammate Linux',
+        ownerUserId: 'teammate-user',
+        protocolCapabilities: { providerSetup: 1 },
+      } as never,
+      [getMachineRoomId(ownMachineId)]: {
+        id: ownMachineId,
+        name: 'Old Own Daemon',
+        ownerUserId: 'account',
+        protocolCapabilities: {},
+      } as never,
+    });
+    freshStore.set(runtimeAtom, {
+      workspaceId: 'ws-remote-sync',
+      workspaceSlug: 'acme',
+      repo: {
+        openFlockDoc: vi.fn(async () => ({
+          flock: {
+            scan: () => [],
+            subscribe: () => () => {},
+          },
+          joinRoom: async () => ({ unsubscribe: () => {} }),
+        })),
+      },
+    } as never);
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(
+        <TestCloudPlatformProvider>
+          <Provider store={freshStore}>
+            <LodyAgentSpotlightHost />
+          </Provider>
+        </TestCloudPlatformProvider>
+      );
+      await vi.dynamicImportSettled();
+    });
+    // Neither teammate's machine nor own machine without providerSetup may open Spotlight.
+    expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
+
+    // Now simulate Web / second device: local IndexedDB Flock doc loads empty immediately,
+    // while remote Flock sync (`firstSyncedWithRemote`) is still in flight for an online machine that already has Sorbet!
+    const subscribers = new Set<(batch: { events: unknown[] }) => void>();
+    await act(async () => {
+      freshStore.set(userAtom, { id: 'account' } as never);
+      freshStore.set(machineMetaCacheAtom, {
+        [getMachineRoomId(ownMachineId)]: {
+          id: ownMachineId,
+          name: 'Own Mac',
+          ownerUserId: 'account',
+          protocolCapabilities: { providerSetup: 1 },
+        } as never,
+        [getMachineRoomId(remoteMachineId)]: {
+          id: remoteMachineId,
+          name: 'Workspace Server',
+          ownerUserId: 'teammate-user',
+          protocolCapabilities: { providerSetup: 1 },
+        } as never,
+      });
+      freshStore.set(runtimeAtom, {
+        workspaceId: 'ws-remote-sync',
+        workspaceSlug: 'acme',
+        repo: {
+          openFlockDoc: vi.fn(async (roomId: string) => ({
+            flock: {
+              scan: () =>
+                roomId.includes(remoteMachineId)
+                  ? remoteConfigs.map((value) => ({
+                      key: ['agentConfig', String(value.id)],
+                      value,
+                    }))
+                  : [],
+              subscribe: (cb: (batch: { events: unknown[] }) => void) => {
+                subscribers.add(cb);
+                return () => subscribers.delete(cb);
+              },
+            },
+            joinRoom: async () => ({
+              unsubscribe: () => {},
+              firstSyncedWithRemote: remoteSyncGate,
+            }),
+          })),
+        },
+      } as never);
+      await vi.dynamicImportSettled();
+    });
+
+    // Even though localLoadedMachineIds settled with 0 configs, remote sync is pending -> NO FLASH!
+    expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
+
+    // Remote sync finishes and delivers builtin/sorbet on remoteMachineId -> Spotlight never opens.
+    await act(async () => {
+      remoteConfigs = [
+        {
+          id: 'sorbet-on-workspace-server',
+          machineId: remoteMachineId,
+          name: 'Lody Agent',
+          cliType: 'builtin',
+          agentType: 'sorbet',
+          env: {},
+        },
+      ];
+      for (const notify of subscribers) {
+        notify({
+          events: [
+            {
+              key: ['agentConfig', 'sorbet-on-workspace-server'],
+              value: remoteConfigs[0],
+            },
+          ],
+        });
+      }
+      finishRemoteSync();
+      await vi.dynamicImportSettled();
+    });
+    expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
   });
 
   function getButton(name: string): HTMLButtonElement {

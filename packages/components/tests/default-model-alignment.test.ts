@@ -100,10 +100,68 @@ describe('selectInitialSorbetDefaultModel', () => {
 
     const bedrockOnly = [
       model('amazon-bedrock', 'amazon.nova-2-lite-v1:0'),
+      model('amazon-bedrock', 'apac.anthropic.claude-sonnet-4-20250514-v1:0'),
       model('amazon-bedrock', 'anthropic.claude-sonnet-4-6-v1:0'),
+      model('amazon-bedrock', 'global.anthropic.claude-sonnet-5-5'),
     ];
     expect(selectInitialSorbetDefaultModel({ models: bedrockOnly })).toBe(
-      'amazon-bedrock/anthropic.claude-sonnet-4-6-v1:0'
+      'amazon-bedrock/global.anthropic.claude-sonnet-5-5'
     );
+  });
+
+  it('strips 8-digit snapshot dates, ranks stable Gemini & Flash over computer-use/customtools, supports GPT-6+, and honors explicitly stored Bedrock credentials', () => {
+    // 8-digit date suffixes must not inflate minor version bonuses over newer releases.
+    expect(
+      selectInitialSorbetDefaultModel({
+        models: [
+          model('anthropic', 'claude-sonnet-4-20250514'),
+          model('anthropic', 'claude-sonnet-4-6'),
+          model('anthropic', 'claude-sonnet-5-5'),
+        ],
+        previousAgentType: 'claude',
+      })
+    ).toBe('anthropic/claude-sonnet-5-5');
+
+    // Gemini Flash beats specialized computer-use preview; stable Gemini 4 / 2.5 Pro beat customtools preview.
+    expect(
+      selectInitialSorbetDefaultModel({
+        models: [
+          model('google', 'gemini-2.5-computer-use-preview-10-2025'),
+          model('google', 'gemini-2.5-flash'),
+        ],
+        previousAgentType: 'gemini',
+      })
+    ).toBe('google/gemini-2.5-flash');
+    expect(
+      selectInitialSorbetDefaultModel({
+        models: [
+          model('google', 'gemini-3.1-pro-preview-customtools'),
+          model('google', 'gemini-3.1-pro-preview'),
+          model('google', 'gemini-2.5-pro'),
+          model('google', 'gemini-4-argon'),
+        ],
+        previousAgentType: 'gemini',
+      })
+    ).toBe('google/gemini-4-argon');
+
+    // Custom gateway Codex affinity includes GPT-6+ families ahead of legacy GPT-4.1.
+    expect(
+      selectInitialSorbetDefaultModel({
+        models: [model('magpie', 'gpt-4.1'), model('magpie', 'gpt-6.2-sol')],
+        previousAgentType: 'codex',
+      })
+    ).toBe('magpie/gpt-6.2-sol');
+
+    // Explicitly stored Bedrock credentials in credentials.json are NOT demoted as ambient IAM.
+    expect(
+      selectInitialSorbetDefaultModel({
+        models: [
+          model('amazon-bedrock', 'global.anthropic.claude-sonnet-5-5'),
+          model('openai', 'gpt-5.2'),
+        ],
+        previousAgentType: 'claude',
+        connectedProviderIds: ['amazon-bedrock'],
+      })
+    ).toBe('amazon-bedrock/global.anthropic.claude-sonnet-5-5');
   });
 });

@@ -1196,6 +1196,93 @@ it('persists setup target as ordinary default while respecting an active AgentRo
     ordinaryAgentId: agentId,
     ordinaryMachineId: machineId,
   });
+
+  // Leaving the Role (Role -> None) must NOT overwrite ordinaryAgentId back to the Role's old agent,
+  // and must switch the composer to the newly configured ordinary default (Lody Agent).
+  await act(async () => {
+    store.set(updateChatLandingRunConfigDraftAtom, {
+      type: 'clear-role',
+      draftKey: PAGE_DRAFT_KEY,
+    });
+  });
+  expect(container.querySelector('textarea')?.placeholder).toBe('Configured Lody Agent');
+  expect(readChatLandingDefaults(TOUR_WORKSPACE_ID)).toMatchObject({
+    agentId,
+    machineId,
+    ordinaryAgentId: agentId,
+    ordinaryMachineId: machineId,
+    agentRoleId: null,
+  });
+});
+
+it('preserves ordinaryAgentId when Open chat fires while a conflicting local project scope is selected', async () => {
+  const agentId = 'configured-sorbet' as AgentConfigId;
+  const machineId = 'configured-machine' as typeof TOUR_MACHINE_ID;
+  const projectId = 'proj-on-tour-machine';
+  const { store } = await renderLanding(
+    (store) => {
+      store.set(localProbeResultAtom, {
+        ok: true,
+        machineId: TOUR_MACHINE_ID,
+        workspaceId: TOUR_WORKSPACE_ID,
+      });
+      const original = buildTourAgentConfig(DEFAULT_TOUR_IDENTITY);
+      store.set(agentConfigMetaCacheAtom, {
+        ...store.get(agentConfigMetaCacheAtom),
+        [getAgentConfigRoomId(agentId)]: {
+          ...original,
+          machineId,
+          id: agentId,
+          name: 'Configured Lody Agent',
+          agentType: 'sorbet',
+        },
+      });
+      store.set(machineMetaCacheAtom, {
+        [getMachineRoomId(machineId)]: {
+          ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+          id: machineId,
+          ownerUserId: TOUR_USER_ID,
+        },
+        [getMachineRoomId(TOUR_MACHINE_ID)]: {
+          ...buildTourMachine(DEFAULT_TOUR_IDENTITY),
+          ownerUserId: TOUR_USER_ID,
+          localProjects: {
+            [projectId]: {
+              id: projectId,
+              name: 'Tour Repo',
+              path: '/tmp/tour-repo',
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          },
+        },
+      });
+      writeChatLandingDefaults(TOUR_WORKSPACE_ID, {
+        contextType: 'local',
+        machineId: TOUR_MACHINE_ID,
+        agentId: TOUR_AGENT_CONFIG_ID,
+        localMachineId: TOUR_MACHINE_ID,
+        localProjectId: projectId,
+      });
+    },
+    'local',
+    <RemountableComposer />
+  );
+
+  await act(async () =>
+    store.set(firstChatIntentAtom, {
+      workspaceId: TOUR_WORKSPACE_ID,
+      machineId,
+      agentId,
+    })
+  );
+  // Trigger a remount / persist pass while still in the conflicting local project scope:
+  // ordinaryAgentId MUST stay pinned to Lody Agent instead of being overwritten by TOUR_AGENT_CONFIG_ID.
+  await act(async () => container.querySelector<HTMLButtonElement>('[data-remount]')!.click());
+  expect(readChatLandingDefaults(TOUR_WORKSPACE_ID)).toMatchObject({
+    ordinaryAgentId: agentId,
+    ordinaryMachineId: machineId,
+  });
 });
 
 it('a setup-target draft in the local context selects a project on the configured machine', async () => {

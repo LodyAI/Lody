@@ -100,6 +100,7 @@ export function useChatLandingDefaults({
 }: UseChatLandingDefaultsArgs) {
   const initializedRef = useRef(false);
   const automaticFallbackRef = useRef<AutomaticFallback | null>(null);
+  const explicitOrdinarySelectionRef = useRef<AgentSelection | null>(null);
   const startupLivenessSettledRef = useRef(false);
   const initializedWorkspaceIdRef = useRef<string | null>(null);
   /* The contextType restore is a RENDER-PHASE state adjustment ("adjusting
@@ -134,6 +135,7 @@ export function useChatLandingDefaults({
     initializedWorkspaceIdRef.current = workspaceId;
     initializedRef.current = false;
     automaticFallbackRef.current = null;
+    explicitOrdinarySelectionRef.current = null;
     startupLivenessSettledRef.current = false;
     setCanPersist(false);
     setRepoDefaultsReady(false);
@@ -288,15 +290,31 @@ export function useChatLandingDefaults({
       selectedAgentRoleId === undefined ? (previous?.agentRoleId ?? null) : selectedAgentRoleId;
     const nextAgentId = persistedAgent?.agentId ?? previous?.agentId ?? null;
     const nextMachineId = persistedAgent?.machineId ?? previous?.machineId ?? null;
+    const currentRequiredMachineId =
+      pinnedMachineId ??
+      (contextType === 'local'
+        ? (selectedLocalProject?.machineId ?? selectedMachineId ?? null)
+        : null);
+    const isExplicitOrdinarySelection =
+      Boolean(persistedAgent) &&
+      isSameSelection(persistedAgent, explicitOrdinarySelectionRef.current);
+    const preserveStoredOrdinary =
+      Boolean(effectiveRoleId) ||
+      (!isExplicitOrdinarySelection &&
+        Boolean(previous?.ordinaryAgentId) &&
+        (Boolean(previous?.agentRoleId) ||
+          (currentRequiredMachineId !== null &&
+            Boolean(previous?.ordinaryMachineId) &&
+            previous?.ordinaryMachineId !== currentRequiredMachineId)));
     writeChatLandingDefaults(workspaceId, {
       lastUsedProject: previous?.lastUsedProject,
       contextType,
       agentId: nextAgentId,
       machineId: nextMachineId,
-      ordinaryAgentId: effectiveRoleId
+      ordinaryAgentId: preserveStoredOrdinary
         ? (previous?.ordinaryAgentId ?? previous?.agentId ?? nextAgentId)
         : nextAgentId,
-      ordinaryMachineId: effectiveRoleId
+      ordinaryMachineId: preserveStoredOrdinary
         ? (previous?.ordinaryMachineId ?? previous?.machineId ?? nextMachineId)
         : nextMachineId,
       repoFullName: selectedRepo ?? null,
@@ -316,6 +334,8 @@ export function useChatLandingDefaults({
     selectedBranch,
     selectedLocalProject,
     selectedLocalBranch,
+    selectedMachineId,
+    pinnedMachineId,
     selectedAgentRoleId,
   ]);
 
@@ -444,8 +464,11 @@ export function useChatLandingDefaults({
     workspaceId,
   ]);
 
-  const clearAutomaticFallback = useCallback(() => {
+  const clearAutomaticFallback = useCallback((explicitOrdinary?: AgentSelection | null) => {
     automaticFallbackRef.current = null;
+    if (explicitOrdinary !== undefined) {
+      explicitOrdinarySelectionRef.current = explicitOrdinary;
+    }
   }, []);
 
   return { defaultsReady: canPersist, repoDefaultsReady, clearAutomaticFallback };
