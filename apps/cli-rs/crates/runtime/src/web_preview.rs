@@ -836,7 +836,9 @@ impl Supervisor {
         let done = Arc::new((Mutex::new(false), Condvar::new()));
 
         let stderr_tail_reader = Arc::clone(&stderr_tail);
+        let (stderr_done, stderr_drained) = std::sync::mpsc::channel::<()>();
         let stderr_thread = std::thread::spawn(move || {
+            let _done = stderr_done;
             let mut reader = BufReader::new(stderr);
             let mut buf = [0u8; 1024];
             loop {
@@ -955,6 +957,8 @@ impl Supervisor {
                 .and_then(|mut c| c.wait().ok());
             *stdin_for_reader.lock() = None;
 
+            // Stdout can close first. Bounded because a descendant may keep stderr open.
+            drop(stderr_drained.recv_timeout(Duration::from_secs(1)));
             let was_idle = idle_for_reader.load(Ordering::SeqCst);
             let exit_msg = {
                 let tail = stderr_for_reader.lock().trim().to_owned();
