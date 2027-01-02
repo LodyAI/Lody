@@ -6684,6 +6684,7 @@
   "sharing.error.content": "无法将此对话整理为分享内容。请重新加载应用后重试；若仍失败，请反馈此问题。",
   "sharing.error.captureTimeout": "加载对话和图片超时。请检查网络并等待对话同步完成，再重试或减少所选子对话。",
   "sharing.error.attachment": "无法加载分享所需的图片。请确认原对话中的图片可以打开，并检查网络后重试。",
+  "sharing.error.localAttachment": "此对话包含仅保存在本机的附件，暂时无法分享。请先移除或传输这些附件后再试；等待同步无法解决此问题。",
   "sharing.error.capture": "无法读取要分享的对话。请检查网络，等待对话同步完成后重试。",
   "sharing.error.prepare": "无法开始分享。请检查网络后重试；若仍失败，请关闭并重新打开分享窗口。",
   "sharing.error.upload": "分享内容未能上传完成。请检查网络，并在当前窗口重试，继续上传同一份内容。",

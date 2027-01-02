@@ -6396,6 +6396,7 @@
   "sharing.error.content": "No se pudo preparar la conversación para compartir. Recarga la aplicación e inténtalo de nuevo. Si sigue fallando, informa del problema.",
   "sharing.error.captureTimeout": "La carga de las conversaciones e imágenes tardó demasiado. Comprueba tu conexión y espera a que las conversaciones terminen de sincronizarse; luego vuelve a intentarlo o selecciona menos subconversaciones.",
   "sharing.error.attachment": "No se pudo cargar una imagen para compartir. Comprueba que las imágenes se abran en la conversación original y que tu conexión funcione, y vuelve a intentarlo.",
+  "sharing.error.localAttachment": "Esta conversación contiene archivos adjuntos almacenados solo en este dispositivo, por lo que aún no se puede compartir. Elimina o transfiere esos archivos adjuntos antes de volver a intentarlo; esperar a la sincronización no resolverá el problema.",
   "sharing.error.capture": "No se pudieron cargar las conversaciones para compartir. Comprueba tu conexión, espera a que se sincronicen e inténtalo de nuevo.",
   "sharing.error.prepare": "No se pudo empezar a compartir. Comprueba tu conexión e inténtalo de nuevo. Si sigue fallando, cierra y vuelve a abrir la opción de compartir.",
   "sharing.error.upload": "No se completó la subida del contenido compartido. Comprueba tu conexión y vuelve a intentarlo en esta ventana para continuar con el mismo contenido.",

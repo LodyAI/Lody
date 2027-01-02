@@ -6685,6 +6685,7 @@
   "sharing.error.content": "The conversation could not be prepared for sharing. Reload the app and try again. If it keeps failing, report the issue.",
   "sharing.error.captureTimeout": "Loading the conversations and images took too long. Check your connection and let the conversations finish syncing, then retry or select fewer sub-conversations.",
   "sharing.error.attachment": "An image could not be loaded for sharing. Check that the images open in the original conversation and that your connection is working, then retry.",
+  "sharing.error.localAttachment": "This conversation contains attachments stored only on this device, so it cannot be shared yet. Remove or transfer those attachments before retrying; waiting for sync will not resolve this.",
   "sharing.error.capture": "Could not load the conversations for sharing. Check your connection, wait for the conversations to sync, and try again.",
   "sharing.error.prepare": "Could not start sharing. Check your connection and try again. If it keeps failing, close and reopen sharing.",
   "sharing.error.upload": "The share upload did not finish. Check your connection and retry in this window to continue with the same content.",
