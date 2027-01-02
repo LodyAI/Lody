@@ -69,6 +69,7 @@ import { useScheduleDocument, useSchedules } from '@/hooks/use-schedules';
 import { useMachineMcpDefault } from '@/hooks/use-scoped-mcp-defaults';
 import { useScheduledMessageContents } from './use-scheduled-message-content';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
+import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-flock-agent-configs';
 import { useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines';
 import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
@@ -1239,6 +1240,8 @@ function ScheduleEditor({
   const user = useAtomValue(userAtom);
   const agents = useAtomValue(getAllAgentConfigAtom) as AgentConfigMeta[];
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: true });
+  const machineIds = useMemo(() => [...machines.keys()], [machines]);
+  useMachineFlockAgentConfigsForMachineIds(machineIds);
   const realOnlineMachineIds = useRealOnlineMachineIds();
   const { machinesById: cloudMachinesById, wakingMachineIds: wakingCloudMachineIds } =
     useWorkspaceCloudMachines();

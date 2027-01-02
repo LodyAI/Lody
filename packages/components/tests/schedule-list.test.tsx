@@ -12,10 +12,12 @@ import {
   CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
   getAcpCapabilityCacheKey,
   getAgentConfigRoomId,
+  getMachineFlockDocId,
   getScheduleRegistryFlockDocId,
   getServerNow,
   getSessionRoomId,
   scheduleOwnSessionId,
+  writeAgentConfigToFlock,
   type AgentConfigMeta,
   type MachineId,
   type MachineViewMeta,
@@ -2915,6 +2917,35 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
         params: { workspaceName: 'ws-slug', scheduleId: 'new' },
       },
     ]);
+  });
+
+  it('loads Machine Flock agentConfig rows when ScheduleEditor mounts with an empty agent cache and enables the Machine picker', async () => {
+    store.set(agentConfigMetaCacheAtom, {});
+    const machineFlockHandle = await repo.openFlockDoc(
+      getMachineFlockDocId(workspaceId, machineId)
+    );
+    const wrote = writeAgentConfigToFlock(
+      machineFlockHandle.flock,
+      {
+        id: 'agent-flock-1',
+        name: 'Claude Code',
+        cliType: 'builtin',
+        agentType: 'claude',
+        machineId,
+        env: {},
+      } as AgentConfigMeta,
+      NOW
+    );
+    expect(wrote).toBe(true);
+
+    await mountWorkspace('new');
+    const machineTrigger = () =>
+      document.body.querySelector<HTMLButtonElement>('[data-testid="chat-machine-trigger"]');
+    await vi.waitFor(async () => {
+      await flushUi();
+      expect(machineTrigger()?.disabled).toBe(false);
+    });
+    expect(machineTrigger()!.textContent).toContain('MacBook Pro');
   });
 });
 
