@@ -1,0 +1,178 @@
+---
+title: 'Hi, Lody Agent — Born from Consensus, Built for Everything'
+date: 2026-12-24
+author: Lody Team
+authorLink: https://lody.ai
+description: Lody Agent leaves beta and is now open to everyone, alongside the MIT open-source release of its underlying Agent Harness framework, Sorbet 0.1.0.
+tag: Announcement
+sidebar: false
+aside: false
+---
+
+Today, **Lody Agent** leaves beta and becomes available to everyone, and **Sorbet `0.1.0`**, the Agent Harness framework that runs underneath it, is now open source under the **MIT license** ([GitHub](https://github.com/LodyAI/Sorbet)).
+
+**An agent harness for work that outlives one conversation.**
+
+For the past six months it has been running our own daily development. The longest single task ran continuously for over 15 hours. Short tasks feel easy, but once work stretches to several hours across multiple devices and agents, what matters is no longer model capability: the model cannot see what you do outside the conversation, features and plugins each follow their own rules, and switching devices means starting over.
+
+**Sorbet** makes all three work together, and today it opens up alongside **Lody Agent** for every developer to use directly.
+
+<img
+  src="/_docs-assets/sorbet/01-harness-overview-en.png"
+  alt="Sorbet overview separating the UI from the core loop, bringing together Named State, unified plugins, safety limits, local diagnostics, and flexible collaboration shapes"
+/>
+
+---
+
+## 1. Beyond the conversation: no more blind spots
+
+Existing agent harnesses share a blind spot: the model can only see conversation messages. You switch a branch in your editor, change a config, enable a new tool. All of this happens outside the conversation loop, and the model knows nothing about it.
+
+The common workaround is rewriting the latest state into the system prompt before each request, but any single change invalidates the provider's prefix cache, increasing latency and cost. Scattering state across regular messages doesn't work either: it disappears when long conversations are summarized.
+
+Sorbet solves this with a mechanism called **Named State**: the model sees the full external environment before every response, no matter how many turns have passed or how many times the conversation has been compacted.
+
+<img
+  src="/_docs-assets/sorbet/03b-named-state-en.png"
+  alt="Three-region context structure in Sorbet and how Named State keeps live workspace changes visible across turns and summaries"
+/>
+
+Across our own 70,000 real API calls, 95% of requests still hit the previous turn's cache when external state changed (the traditional approach: 5%). After 80 conversation compactions, every piece of external state survived with zero loss and zero rollback. Extensions can register their own Named State entries with the same guarantees. Technical details are in the [design docs](https://github.com/LodyAI/Sorbet).
+
+---
+
+## 2. Plugins are features, features are plugins
+
+As a coding assistant grows from a single chat into a daily tool, teams naturally want richer workflows: drafting a plan before editing files, checking progress after each turn, batching tool calls inside a script, loading community **Pi** plugins.
+
+**Sorbet** follows one principle: extensions can come from anywhere and all run inside the same main flow, with the core handling dispatch, permissions, and records.
+
+<img
+  src="/_docs-assets/sorbet/08-extension-boundary-en.png"
+  alt="Sorbet unified plugin structure bringing built-in features, custom extensions, and Pi plugins into one main flow through shared interfaces"
+/>
+
+Our own four core features (plan mode, goal continuation, scripted tool calls, team channel) are built entirely on the same public interfaces. Your plugins can do everything ours can.
+
+Swapping or disabling a plugin mid-session is seamless: in-flight requests finish, new requests pick up the updated version immediately.
+
+We also embrace the existing open-source plugin ecosystem. Community **Pi** plugins run inside Sorbet without rewriting, mapped onto the same public interfaces as ordinary extensions with identical dispatch, permissions, and context guarantees. 16 community Pi plugins are already adapted and ready to use, and we are steadily expanding compatibility.
+
+---
+
+## What it's like to build with Sorbet
+
+Mechanisms only go so far. Here's what real work looks like.
+
+During a cross-package architecture refactor, a single Sorbet session worked continuously for over 7 hours: it drafted a plan and waited for my confirmation, then modified packages one by one, running tests after each batch. In between, I switched branches twice to handle other things, checked progress on my phone, and enabled a new MCP tool when I got back to my desk. The assistant was aware of every change and picked up right where it left off without asking "what did you just do?" The final PR passed all checks: 53 files, one commit.
+
+Another time, five sub-agents worked in parallel on different modules of the same feature. Each had its own history and permissions, committed independently, and the main agent ran integration tests at the end. No manual context synchronization at any point.
+
+This isn't a carefully prepared demo. It's how we work every day.
+
+---
+
+## 3. One framework, any topology
+
+One assistant in a terminal window? Enough. Five agents pushing forward on the same feature? Enough. Ten machines across three time zones, seamless switching between desktop and phone, colleagues joining the same session at any time? Also enough.
+
+In **Sorbet**, the running session and the interface displaying it are separate. There is no fixed shape forced onto your workflow:
+
+- **Local single session**: runs lightly inside your editor or terminal for everyday development work.
+- **Sub-tasks and agent clusters**: split a complex task into sub-tasks with independent histories, permissions, and cost tracking. One person driving several agents, or a whole team collaborating.
+- **Remote execution**: keep reasoning and conversation records on your own machine while editing files and running tests on remote servers or cloud environments.
+- **Lody multi-device and team collaboration**: active conversations, live file diffs, and isolated Git worktrees stay synchronized across desktop, mobile, web, and CLI. Reconnecting from a phone catches up automatically, every instruction carries a unique identifier to avoid duplicate execution, and colleagues can join the same session directly.
+
+<img
+  src="/_docs-assets/sorbet/05-deployment-topologies-en.png"
+  alt="Four collaboration shapes supported by Sorbet: local single session, sub-tasks with agent clusters, remote execution, and Lody multi-device sync"
+/>
+
+How those nodes connect is completely up to your workflow. **Sorbet** keeps each individual session steady and dependable.
+
+---
+
+## 4. Safe local execution with full visibility
+
+On your own machine, two things need to be reliable: it must not overstep, and when something goes wrong you need to see clearly what happened. When agents are exploring automatically in cloud clusters with several tasks running in parallel, these two things matter even more.
+
+Directory read/write boundaries and human approval stand in front of every file edit and command. Closing or losing the main process cleanly shuts down its child commands as well.
+
+When responses slow down or errors appear, open the built-in read-only **Observatory** to see every tool call's timing and result, step through exact turn contexts in **Session Explorer**, run `/doctor` in the terminal for latency, retries, cache hits, and token attribution, or export standard **OTLP** telemetry to your existing monitoring stack.
+
+---
+
+## 5. Three ways to start today
+
+<img
+  src="/_docs-assets/sorbet/09-three-ways-to-start-en.png"
+  alt="One Sorbet framework powering the Lody multi-device app, any ACP editor, and the Node.js SDK"
+/>
+
+### 1. Download Lody Agent
+
+Download **Lody** for macOS, Windows, Linux, iOS, and Android to use the built-in **Sorbet** framework directly, and connect existing coding assistants on your machine such as Claude Code, Codex, and OpenCode over **ACP** inside one workspace with multi-device sync, live file diffs, isolated worktrees, and team collaboration.
+
+### 2. Connect your editor or terminal with one command
+
+**Sorbet** implements the **Agent Client Protocol (ACP)** natively with a lightweight connector and shared background service, allowing any ACP-compatible editor, IDE, or terminal on Node.js 22.22+ to start immediately with a single command.
+
+```bash
+npx @sorbetai/acp
+```
+
+### 3. Embed it in your own product with the Node.js SDK
+
+Import **`@sorbetai/node-agent`** to bring **Sorbet**'s context organization, **Named State**, unified extension system, and workspace directory limits into your own software in a few lines of code.
+
+```ts
+import { createNodeAgent } from '@sorbetai/node-agent';
+
+const agent = await createNodeAgent();
+try {
+  const session = await agent.createSession({
+    providerId: 'anthropic',
+    modelId: 'claude-sonnet-4-5',
+    workspace: { root: process.cwd() },
+  });
+
+  const run = await session.start({
+    prompt: 'Check repository architecture boundaries and fix failing tests.',
+    executionPolicy: { sandbox: 'workspace-write' },
+  });
+
+  const result = await run.result();
+  console.log('Run outcome:', result.kind);
+} finally {
+  await agent.close();
+}
+```
+
+---
+
+## What's not perfect yet
+
+Sorbet `0.1.0` is not perfect. In very long sessions the model occasionally forgets constraints given early on; summary quality after conversation compaction depends on the model's own capabilities; plugin hot-swap has a handful of edge cases we are still fixing. Named State currently works only within a single session, and cross-session state continuity is not yet implemented.
+
+We chose to ship with these known issues rather than wait until they were all resolved. Six months of daily development have shown that it is reliable in the vast majority of scenarios, and each remaining issue has a clear path to resolution.
+
+---
+
+## What's next
+
+`0.1.0` addresses long-running work within a single conversation. Next we are tackling continuity across conversations: can the judgments an assistant made last time, and the evidence behind them, carry over into new work instead of vanishing when the conversation ends? When the problem itself changes, the assistant should also recognize that its earlier approach needs adjusting.
+
+Design documents are already public in the [Sorbet repository](https://github.com/LodyAI/Sorbet).
+
+---
+
+## Closing
+
+We have used **Lody Agent** and **Sorbet** every day for the past six months to build our own software, and starting today they are open to everyone.
+
+**Sorbet `0.1.0`** is publicly available under the **MIT license** together with its design docs. We welcome you to explore the source, share feedback or issues, and build your own applications on top of it.
+
+- **Sorbet source repository & design docs**: [`https://github.com/LodyAI/Sorbet`](https://github.com/LodyAI/Sorbet)
+- **Lody website & multi-platform downloads**: [`https://lody.ai`](https://lody.ai/)
+
+Questions, ideas, or found a bug? Open a [GitHub Issue](https://github.com/LodyAI/Sorbet/issues) or join us on [Discord](https://discord.gg/lody).
