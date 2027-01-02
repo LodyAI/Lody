@@ -1104,7 +1104,8 @@ describe('desktop onboarding flow', () => {
   });
 
   it('keeps Set up Lody Agent CTA visible alongside auto-detected CLIs and advances through ProjectsScreen before completing into Settings -> Lody Agent', async () => {
-    store.set(developerModeEnabledAtom, false);
+    store.set(developerModeEnabledAtom, true);
+    store.set(lodyAgentBetaEnabledAtom, true);
     store.set(lodyAgentSpotlightSeenAtom, false);
     store.set(desktopOnboardingPhaseAtom, 'providers');
     store.set(localProbeResultAtom, { ok: true, machineId } as never);
@@ -1207,7 +1208,8 @@ describe('desktop onboarding flow', () => {
         send: () => {},
       },
     });
-    store.set(developerModeEnabledAtom, false);
+    store.set(developerModeEnabledAtom, true);
+    store.set(lodyAgentBetaEnabledAtom, true);
     store.set(lodyAgentSpotlightSeenAtom, false);
     store.set(desktopOnboardingPhaseAtom, 'providers');
     store.set(localProbeResultAtom, { ok: true, machineId } as never);
@@ -1294,8 +1296,9 @@ describe('desktop onboarding flow', () => {
     }
   });
 
-  it('marks Lody Agent spotlight seen on onboarding completion by default', async () => {
+  it('marks Lody Agent spotlight seen on onboarding completion only when Beta spotlight is enabled', async () => {
     store.set(developerModeEnabledAtom, false);
+    store.set(lodyAgentBetaEnabledAtom, false);
     store.set(lodyAgentSpotlightSeenAtom, false);
     store.set(desktopOnboardingPhaseAtom, 'summary');
     const onCompleted = vi.fn().mockResolvedValue(true);
@@ -1308,6 +1311,20 @@ describe('desktop onboarding flow', () => {
           </Provider>
         </TestCloudPlatformProvider>
       );
+    });
+
+    await act(async () => {
+      findButton(container, 'Enter Lody').click();
+    });
+
+    expect(onCompleted).toHaveBeenCalledOnce();
+    expect(store.get(lodyAgentSpotlightSeenAtom)).toBe(false);
+
+    // When both Developer mode and Lody Agent Beta are opted in, onboarding marks spotlight seen.
+    onCompleted.mockClear();
+    await act(async () => {
+      store.set(developerModeEnabledAtom, true);
+      store.set(lodyAgentBetaEnabledAtom, true);
     });
 
     await act(async () => {

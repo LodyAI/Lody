@@ -510,8 +510,9 @@ export const lodyAgentBetaEnabledAtom = atomWithStorage<boolean>(
   { getOnInit: true }
 );
 
-/** Graduated to GA: Lody Agent is enabled by default for all users. */
-export const lodyAgentFeatureEnabledAtom = atom(() => true);
+export const lodyAgentFeatureEnabledAtom = atom(
+  (get) => get(developerModeEnabledAtom) && get(lodyAgentBetaEnabledAtom)
+);
 
 export const BOT_MODE_BETA_STORAGE_KEY = 'lody-bot-mode-beta-enabled';
 
@@ -532,9 +533,9 @@ export const botModeFeatureEnabledAtom = atom(
 );
 
 /**
- * The spotlight follows `lodyAgentFeatureEnabledAtom`: anyone in a workspace
- * with a manageable machine that has not yet configured Lody Agent sees the
- * one-time welcome dialog after Machine Flock hydration completes.
+ * The spotlight follows the feature: whoever can use Lody Agent is told about it
+ * once. While Lody Agent is a Beta that means its opt-in testers; opening the
+ * feature to everyone introduces it to everyone who has not set it up.
  */
 export const lodyAgentSpotlightEnabledAtom = atom((get) => get(lodyAgentFeatureEnabledAtom));
 
