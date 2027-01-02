@@ -118,6 +118,13 @@ export interface FeedbackTriageCopy {
     readonly intakeSection: string;
     readonly intakeRole: string;
     readonly intakePrompt: string;
+    readonly scheduledIntakeSection: string;
+    readonly schedulePaused: string;
+    readonly scheduleNextRun: (when: string) => string;
+    readonly exportAuthorLabel: string;
+    readonly exportAuthorPlaceholder: string;
+    readonly exportWorkflowRow: string;
+    readonly exportWorkflowButton: string;
     readonly resetDefaults: string;
     readonly cancel: string;
     readonly save: string;
@@ -244,6 +251,13 @@ const EN_COPY: FeedbackTriageCopy = {
     intakeSection: 'Card intake Agent',
     intakeRole: 'Intake Agent Role',
     intakePrompt: 'Intake prompt ({{repo}})',
+    scheduledIntakeSection: 'Scheduled Intake',
+    schedulePaused: 'Paused',
+    scheduleNextRun: (when) => `Next run: ${when}`,
+    exportAuthorLabel: 'Public export author',
+    exportAuthorPlaceholder: 'Author or team name',
+    exportWorkflowRow: 'Shareable workflow recipe',
+    exportWorkflowButton: 'Export workflow (.zip)',
     resetDefaults: 'Reset defaults',
     cancel: 'Cancel',
     save: 'Save',
@@ -373,6 +387,13 @@ const ZH_COPY: FeedbackTriageCopy = {
     intakeSection: '卡片采集 Agent',
     intakeRole: '采集用 Agent Role',
     intakePrompt: '采集提示词（可用 {{repo}}）',
+    scheduledIntakeSection: '定时采集',
+    schedulePaused: '已暂停',
+    scheduleNextRun: (when) => `下次运行：${when}`,
+    exportAuthorLabel: '公开导出作者',
+    exportAuthorPlaceholder: '作者或团队名称',
+    exportWorkflowRow: '可分享工作流配方',
+    exportWorkflowButton: '导出工作流 (.zip)',
     resetDefaults: '恢复默认',
     cancel: '取消',
     save: '保存',

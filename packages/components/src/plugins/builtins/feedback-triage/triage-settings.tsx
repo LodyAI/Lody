@@ -1,10 +1,13 @@
-import { useId, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
+import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { ChevronRight, Plus, RotateCcw, Trash2 } from 'lucide-react';
 import {
+  lodyCommands,
   lodyQueries,
   useLody,
+  useLodyCommand,
   useLodyQuery,
   useMutation,
   useQuery,
@@ -12,6 +15,8 @@ import {
   type MachineRef,
   type MachineSettingsProps,
   type ProjectSummary,
+  type ScheduleSummary,
+  type WorkspaceRef,
 } from '@lody/plugin-sdk/client';
 import { Alert } from '@lody/ui/alert';
 import { Badge } from '@lody/ui/badge';
@@ -19,6 +24,7 @@ import { Button } from '@lody/ui/button';
 import { Collapsible } from '@lody/ui/collapsible';
 import { Input } from '@lody/ui/input';
 import { Select } from '@lody/ui/select';
+import { Switch } from '@lody/ui/switch';
 import { Textarea } from '@lody/ui/textarea';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { duration, ease, space, text } from '@lody/ui/tokens/scales.stylex';
@@ -27,13 +33,22 @@ import {
   FEEDBACK_TRIAGE_DESCRIPTORS,
   FEEDBACK_TRIAGE_PLUGIN_ID,
   normalizeTriageSettings,
+  triageIntakeNeedsRepo,
   type TriageActionPreset,
   type TriageSettings,
   type TriageSortBy,
 } from '@lody/shared/plugins/feedback-triage';
+import { userAtom } from '../../../atoms';
+import { activeWorkspaceRuntimeAtom } from '../../../atoms/runtime';
 import { CompactRow, CompactSection } from '../../../components/settings/compact-layout';
+import { usePlaintextCopy } from '../../../hooks/use-plaintext-copy';
+import { useWorkspaceLocalAccountId } from '../../../lib/e2ee-account';
 import { usePluginTargetMachine } from '../plugin-machines';
 import { getTriageSortOptions, useFeedbackTriageCopy, type FeedbackTriageCopy } from './copy';
+import {
+  buildFeedbackTriageRecipeZip,
+  matchesFeedbackTriageIntakeSchedule,
+} from './workflow-recipe';
 
 const UNSET_VALUE = '__none__';
 
@@ -145,6 +160,17 @@ const styles = stylex.create({
 
 function formatRoleLabel(role: AgentRoleSummary): string {
   return role.emoji ? `${role.emoji} ${role.name}` : role.name;
+}
+
+function formatScheduleRunAt(timestamp: number, locale: string): string {
+  try {
+    return new Intl.DateTimeFormat(locale, {
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    }).format(new Date(timestamp));
+  } catch {
+    return new Date(timestamp).toISOString();
+  }
 }
 
 export function makePresetId(label: string, existing: readonly TriageActionPreset[]): string {
@@ -273,13 +299,15 @@ function ActionPresetRow({
   );
 }
 
-function MachineTriageSettingsForm({
+export function MachineTriageSettingsForm({
+  workspace,
   machine,
   machineName,
   roles,
   projects,
   copy,
 }: {
+  workspace?: WorkspaceRef;
   machine: MachineRef;
   machineName: string;
   roles: readonly AgentRoleSummary[];
@@ -288,8 +316,22 @@ function MachineTriageSettingsForm({
 }) {
   const { t } = useTranslation();
   const lody = useLody();
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const currentUser = useAtomValue(userAtom);
+  const accountId = useWorkspaceLocalAccountId();
+  const plaintextCopy = usePlaintextCopy(
+    runtime,
+    runtime ? `${runtime.workspaceId}:${machine.machineId}` : null
+  );
+  const resolvedWorkspace = useMemo(
+    () => workspace ?? ({ workspaceId: machine.workspaceId } as WorkspaceRef),
+    [workspace, machine.workspaceId]
+  );
   const settingsQuery = useQuery(machine, FEEDBACK_TRIAGE_DESCRIPTORS.getSettings, {});
   const saveSettings = useMutation(machine, FEEDBACK_TRIAGE_DESCRIPTORS.saveSettings);
+  const schedulesQuery = useLodyQuery(machine, lodyQueries.schedules);
+  const setScheduleEnabled = useLodyCommand(machine, lodyCommands.scheduleSetEnabled);
+  const membersQuery = useLodyQuery(resolvedWorkspace, lodyQueries.members);
 
   // `draft` stays null while pristine so background refreshes flow straight into the form.
   const [draft, setDraft] = useState<TriageSettings | null>(null);
@@ -300,6 +342,45 @@ function MachineTriageSettingsForm({
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [openPresets, setOpenPresets] = useState<ReadonlySet<string>>(() => new Set());
+  const [authorDraft, setAuthorDraft] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [scheduleOverrides, setScheduleOverrides] = useState<Readonly<Record<string, boolean>>>(
+    {}
+  );
+  const [pendingScheduleIds, setPendingScheduleIds] = useState<ReadonlySet<string>>(
+    () => new Set()
+  );
+
+  const schedulesItems = schedulesQuery.status === 'ready' ? schedulesQuery.data.items : [];
+  useEffect(() => {
+    if (schedulesQuery.status !== 'ready') return;
+    setScheduleOverrides((prev) => {
+      let changed = false;
+      const next: Record<string, boolean> = {};
+      for (const [scheduleId, targetEnabled] of Object.entries(prev)) {
+        const live = schedulesItems.find((item) => item.scheduleId === scheduleId);
+        if (live && live.enabled !== targetEnabled) {
+          next[scheduleId] = targetEnabled;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [schedulesItems, schedulesQuery.status]);
+
+  const defaultAuthor = useMemo(() => {
+    const currentUserId = accountId ?? currentUser?.id ?? null;
+    const memberItems = membersQuery.status === 'ready' ? membersQuery.data.items : [];
+    const matchedMember = currentUserId
+      ? memberItems.find((item) => item.userId === currentUserId)
+      : memberItems.length === 1
+        ? memberItems[0]
+        : undefined;
+    return matchedMember?.displayName?.trim() || currentUser?.name?.trim() || '';
+  }, [accountId, currentUser?.id, currentUser?.name, membersQuery]);
+
+  const author = authorDraft ?? defaultAuthor;
 
   const setPresetOpen = (key: string, open: boolean) => {
     setOpenPresets((prev) => {
@@ -364,6 +445,81 @@ function MachineTriageSettingsForm({
     committed?.forServer === settingsQuery.data ? committed.value : settingsQuery.data;
   const current = draft ?? baseline;
   const dirty = draft !== null && JSON.stringify(draft) !== JSON.stringify(baseline);
+
+  const matchingSchedules = schedulesItems.filter(
+    (item) =>
+      (!item.machine || item.machine.machineId === machine.machineId) &&
+      matchesFeedbackTriageIntakeSchedule(item, current)
+  );
+  const selectedProjectRepo = current.targetProjectId
+    ? projects.find(
+        (item) =>
+          item.project.machineId === machine.machineId &&
+          item.project.projectId === current.targetProjectId
+      )?.repository
+    : undefined;
+  const exportNeedsRepo = triageIntakeNeedsRepo({
+    ...current,
+    defaultRepo: current.defaultRepo?.trim() || selectedProjectRepo?.trim() || '',
+  });
+
+  const handleToggleSchedule = async (schedule: ScheduleSummary, next: boolean) => {
+    setError(null);
+    setScheduleOverrides((prev) => ({
+      ...prev,
+      [schedule.scheduleId]: next,
+    }));
+    setPendingScheduleIds((prev) => new Set(prev).add(schedule.scheduleId));
+    try {
+      await setScheduleEnabled.mutate({
+        scheduleId: schedule.scheduleId,
+        enabled: next,
+      });
+    } catch (err) {
+      setScheduleOverrides((prev) => {
+        const { [schedule.scheduleId]: _removed, ...rest } = prev;
+        return rest;
+      });
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPendingScheduleIds((prev) => {
+        const nextSet = new Set(prev);
+        nextSet.delete(schedule.scheduleId);
+        return nextSet;
+      });
+    }
+  };
+
+  const handleExportRecipe = async () => {
+    setError(null);
+    const trimmedAuthor = author.trim();
+    if (!trimmedAuthor || exportNeedsRepo || exporting) return;
+    setExporting(true);
+    try {
+      await plaintextCopy.run(async (assertCurrent, admitOutput) => {
+        assertCurrent();
+        const { zipBytes } = buildFeedbackTriageRecipeZip({
+          author: trimmedAuthor,
+          settings: current,
+          projectRepo: selectedProjectRepo,
+        });
+        assertCurrent();
+        await admitOutput();
+        const url = URL.createObjectURL(
+          new Blob([new Uint8Array(zipBytes)], { type: 'application/zip' })
+        );
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = 'feedback-triage-workflow.zip';
+        anchor.click();
+        URL.revokeObjectURL(url);
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setExporting(false);
+    }
+  };
 
   const updateDraft = (fn: (prev: TriageSettings) => TriageSettings) => {
     setDraft((prev) => fn(prev ?? baseline));
@@ -614,6 +770,54 @@ function MachineTriageSettingsForm({
         </div>
       </CompactSection>
 
+      <CompactSection boxed title={copy.settings.scheduledIntakeSection}>
+        {matchingSchedules.map((schedule) => {
+          const enabled = scheduleOverrides[schedule.scheduleId] ?? schedule.enabled;
+          const helper = !enabled
+            ? copy.settings.schedulePaused
+            : typeof schedule.nextRunAt === 'number'
+              ? copy.settings.scheduleNextRun(
+                  formatScheduleRunAt(schedule.nextRunAt, copy.locale)
+                )
+              : undefined;
+          return (
+            <CompactRow key={schedule.scheduleId} label={schedule.title} helper={helper}>
+              <Switch
+                aria-label={schedule.title}
+                checked={enabled}
+                disabled={pendingScheduleIds.has(schedule.scheduleId)}
+                onCheckedChange={(next) => void handleToggleSchedule(schedule, next)}
+              />
+            </CompactRow>
+          );
+        })}
+
+        <CompactRow label={copy.settings.exportAuthorLabel}>
+          <div {...stylex.props(styles.field)}>
+            <Input
+              aria-label={copy.settings.exportAuthorLabel}
+              placeholder={copy.settings.exportAuthorPlaceholder}
+              value={author}
+              onChange={(event) => setAuthorDraft(event.currentTarget.value)}
+            />
+          </div>
+        </CompactRow>
+
+        <CompactRow
+          label={copy.settings.exportWorkflowRow}
+          helper={exportNeedsRepo ? copy.status.intakeNeedsRepo : undefined}
+        >
+          <Button
+            size="small"
+            variant="secondary"
+            disabled={exporting || exportNeedsRepo || !author.trim()}
+            onClick={() => void handleExportRecipe()}
+          >
+            {copy.settings.exportWorkflowButton}
+          </Button>
+        </CompactRow>
+      </CompactSection>
+
       <div {...stylex.props(styles.footerRow)}>
         <Button
           size="small"
@@ -703,6 +907,7 @@ export function FeedbackTriageSettingsPage({ workspace }: Omit<MachineSettingsPr
       ) : (
         <MachineTriageSettingsForm
           key={targetRow.machine.machineId}
+          workspace={workspace}
           machine={targetRow.machine}
           machineName={targetRow.name}
           roles={roles.status === 'ready' ? roles.data.items : []}
