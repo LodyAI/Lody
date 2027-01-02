@@ -480,6 +480,16 @@ export function PluginCatalogSubscriber() {
     });
   }, [owner, revision]);
 
+  const scheduleRowsWithNextRunAt = useMemo(
+    () =>
+      schedule.rows.map((r) => {
+        const nextRunAt = schedule.runtimes.find((v) => v.scheduleId === r.scheduleId)
+          ?.nextScheduledAt;
+        return nextRunAt !== undefined ? { ...r, nextRunAt } : r;
+      }),
+    [schedule.rows, schedule.runtimes]
+  );
+
   const schedulesSlice = useMemo(
     () =>
       !workspaceId
@@ -610,7 +620,7 @@ export function PluginCatalogSubscriber() {
             archivedSessions,
             projects,
             roles,
-            schedule.rows,
+            scheduleRowsWithNextRunAt,
             {
               machines: visibleMachines,
               rateLimits: (key: string) => {
@@ -632,7 +642,7 @@ export function PluginCatalogSubscriber() {
       archivedSessions,
       projects,
       roles,
-      schedule.rows,
+      scheduleRowsWithNextRunAt,
       visibleMachines,
       workspaceFlock,
     ]

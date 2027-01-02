@@ -1752,3 +1752,633 @@ it('evicts oldest unsubscribed idle entries in PluginQueryRegistry while retaini
   unsubPinned();
   owner.abort();
 });
+
+it('pools IndexedDB handles per namespace, uses readonly for get, guards late commit aborts, evicts failed opens, and closes storageNamespace on WorkspaceClientPlugins.close', async () => {
+  await import('fake-indexeddb/auto');
+  const { vi } = await import('vitest');
+  const { clientStorage, closeClientPluginStorage } = await import('../src/plugins/client-storage');
+  const { WorkspaceClientPlugins: FreshWorkspaceClientPlugins } =
+    await import('../src/plugins/client-host-provider');
+
+  await closeClientPluginStorage();
+
+  const realOpen = globalThis.indexedDB.open.bind(globalThis.indexedDB);
+  const openCallsByDb = new Map<string, number>();
+  const txModesByDb = new Map<string, Array<IDBTransactionMode | undefined>>();
+  const closeCallsByDb = new Map<string, number>();
+  let failFirstPooledOpen = true;
+  let failNextTransactionClosed = false;
+  let onCommitStageReady: (() => void) | null = null;
+
+  const openSpy = vi
+    .spyOn(globalThis.indexedDB, 'open')
+    .mockImplementation(((name: string, version?: number) => {
+      openCallsByDb.set(name, (openCallsByDb.get(name) ?? 0) + 1);
+      if (name === 'lody-plugin-storage:ns-pooled' && failFirstPooledOpen) {
+        failFirstPooledOpen = false;
+        const fakeReq = {
+          error: new Error('transient IDB open failure'),
+          onsuccess: null as ((ev: Event) => unknown) | null,
+          onerror: null as ((ev: Event) => unknown) | null,
+          onupgradeneeded: null as ((ev: IDBVersionChangeEvent) => unknown) | null,
+          onblocked: null as ((ev: Event) => unknown) | null,
+        } as unknown as IDBOpenDBRequest;
+        queueMicrotask(() => {
+          fakeReq.onerror?.(new Event('error'));
+        });
+        return fakeReq;
+      }
+
+      const req = realOpen(name, version);
+      req.addEventListener('success', () => {
+        const db = req.result;
+        const realTx = db.transaction.bind(db);
+        db.transaction = ((
+          storeNames: string | Iterable<string>,
+          mode?: IDBTransactionMode,
+          options?: IDBTransactionOptions
+        ) => {
+          if (failNextTransactionClosed) {
+            failNextTransactionClosed = false;
+            throw new DOMException('The database connection is closing.', 'InvalidStateError');
+          }
+          const list = txModesByDb.get(name) ?? [];
+          list.push(mode);
+          txModesByDb.set(name, list);
+          const tx = realTx(storeNames, mode, options);
+          if (onCommitStageReady) {
+            const triggerLateAbort = onCommitStageReady;
+            onCommitStageReady = null;
+            tx.abort = () => {
+              throw new DOMException('The transaction has finished.', 'InvalidStateError');
+            };
+            const realObjectStore = tx.objectStore.bind(tx);
+            tx.objectStore = ((storeName: string) => {
+              const storeObj = realObjectStore(storeName);
+              const realPut = storeObj.put.bind(storeObj);
+              storeObj.put = ((value: unknown, key?: IDBValidKey) => {
+                const putReq = realPut(value, key);
+                triggerLateAbort();
+                return putReq;
+              }) as typeof storeObj.put;
+              return storeObj;
+            }) as typeof tx.objectStore;
+          }
+          return tx;
+        }) as typeof db.transaction;
+
+        const realClose = db.close.bind(db);
+        db.close = () => {
+          closeCallsByDb.set(name, (closeCallsByDb.get(name) ?? 0) + 1);
+          realClose();
+        };
+      });
+      return req;
+    }) as typeof globalThis.indexedDB.open);
+
+  const life = new AbortController();
+  try {
+    const store = clientStorage('ns-pooled', 'plugin-a', life.signal);
+
+    // Initial open failure is evicted from the pool so the next call retries and succeeds.
+    await expect(store.get('k1')).rejects.toThrow('transient IDB open failure');
+    expect(openCallsByDb.get('lody-plugin-storage:ns-pooled')).toBe(1);
+
+    // 5 sequential + concurrent operations reuse the single pooled connection.
+    await store.set('k1', { count: 1 });
+    const [readDuringBatch, casUpdated, _setSecond] = await Promise.all([
+      store.get('k1'),
+      store.update('k1', { count: 1 }, { count: 2 }),
+      store.set('k2', 'hello'),
+    ]);
+    const finalK1 = await store.get('k1');
+
+    expect(readDuringBatch).toEqual({ count: 1 });
+    expect(casUpdated).toBe(true);
+    expect(finalK1).toEqual({ count: 2 });
+    expect(openCallsByDb.get('lody-plugin-storage:ns-pooled')).toBe(2);
+    expect(txModesByDb.get('lody-plugin-storage:ns-pooled')).toEqual([
+      'readwrite',
+      'readonly',
+      'readwrite',
+      'readwrite',
+      'readonly',
+    ]);
+
+    // Late signal abort while IndexedDB has already entered commit never throws an uncaught DOMException.
+    const lateController = new AbortController();
+    let lateAbortTriggered = false;
+    onCommitStageReady = () => {
+      lateAbortTriggered = true;
+      lateController.abort();
+    };
+    const lateStore = clientStorage('ns-pooled', 'plugin-a', lateController.signal);
+    const commitWrite = lateStore.set('k-late', 'committed');
+    await expect(commitWrite).resolves.toBeUndefined();
+    expect(lateAbortTriggered).toBe(true);
+    expect(await store.get('k-late')).toBe('committed');
+
+    // Unexpectedly closed handle throwing InvalidStateError on db.transaction evicts and reopens once.
+    failNextTransactionClosed = true;
+    expect(await store.get('k2')).toBe('hello');
+    expect(openCallsByDb.get('lody-plugin-storage:ns-pooled')).toBe(3);
+
+    // closeClientPluginStorage(namespace) closes that namespace's pooled handle cleanly.
+    await closeClientPluginStorage('ns-pooled');
+    expect(closeCallsByDb.get('lody-plugin-storage:ns-pooled')).toBe(1);
+    expect(await store.get('k2')).toBe('hello');
+    expect(openCallsByDb.get('lody-plugin-storage:ns-pooled')).toBe(4);
+
+    // WorkspaceClientPlugins.close() closes this.storageNamespace (not this.workspaceId).
+    const e2eeOwner = new FreshWorkspaceClientPlugins('ws-logical-id', 'e2ee-encrypted-ns');
+    await clientStorage('e2ee-encrypted-ns', 'plugin-a', life.signal).set('secretKey', 'ok');
+    expect(openCallsByDb.get('lody-plugin-storage:e2ee-encrypted-ns')).toBe(1);
+    await e2eeOwner.close();
+    expect(closeCallsByDb.get('lody-plugin-storage:e2ee-encrypted-ns')).toBe(1);
+  } finally {
+    onCommitStageReady = null;
+    life.abort();
+    openSpy.mockRestore();
+    await closeClientPluginStorage();
+  }
+});
+
+it('dispatches ClientPluginEvents per workspace without cloning unsubscribed payloads and preserves turn stopReason across events and sessionDetail', async () => {
+  const { ClientPluginEvents, acquireWorkspacePluginEvents, releaseWorkspacePluginEvents } =
+    await import('../src/plugins/client-events');
+  const { PluginTurnTransitions } = await import('../src/plugins/session-events');
+  const { readPluginHistory } = await import('../src/plugins/workspace-history');
+  const { createLoroSessionData } = await import('@lody/shared/session-data');
+  const { buildSessionDoc } = await import('./conversation-view-fixtures');
+
+  const directBus = new ClientPluginEvents();
+  const subLife = new AbortController();
+  const errors: unknown[] = [];
+  const receivedWs1: string[] = [];
+
+  try {
+    const unsub = directBus
+      .subscribe('ws-1', subLife.signal, (e) => errors.push(e))
+      .on('ui.message.submitted', (e) => {
+        receivedWs1.push(e.session.sessionId);
+      });
+
+    // Uncloneable payload published to ws-2 must neither clone nor wake ws-1 listeners.
+    directBus.publish('ui.message.submitted', {
+      workspace: { workspaceId: 'ws-2' } as never,
+      session: { workspaceId: 'ws-2', machineId: 'm-2', sessionId: 's-2' } as never,
+      project: (() => {}) as never,
+    });
+    // Unsubscribed event type on ws-1 also skips cloning completely.
+    directBus.publish('ui.command.invoked', {
+      workspace: { workspaceId: 'ws-1' } as never,
+      commandId: 'noop',
+      session: (() => {}) as never,
+    });
+    directBus.publish('ui.message.submitted', {
+      workspace: { workspaceId: 'ws-1' } as never,
+      session: { workspaceId: 'ws-1', machineId: 'm-1', sessionId: 's-1' } as never,
+    });
+    await Promise.resolve();
+    expect(receivedWs1).toEqual(['s-1']);
+    expect(errors).toEqual([]);
+
+    // Unsubscribing cleans up the workspace/type listener maps so subsequent publishes do not clone.
+    unsub();
+    directBus.publish('ui.message.submitted', {
+      workspace: { workspaceId: 'ws-1' } as never,
+      session: (() => {}) as never,
+    });
+    await Promise.resolve();
+    expect(receivedWs1).toEqual(['s-1']);
+    expect(errors).toEqual([]);
+  } finally {
+    subLife.abort();
+    directBus.dispose();
+  }
+
+  // Verify session.turn.completed emits end_turn, cancelled, error, and forwards agentRoleId.
+  const ownerToken = {};
+  const wsBus = acquireWorkspacePluginEvents('ws-turn-reasons', ownerToken);
+  const turnLife = new AbortController();
+  const completedEvents: Array<import('@lody/plugin-sdk').ClientHostEventMap['session.turn.completed']> =
+    [];
+  try {
+    wsBus
+      .subscribe('ws-turn-reasons', turnLife.signal, (e) => {
+        throw e;
+      })
+      .on('session.turn.completed', (event) => {
+        completedEvents.push(event);
+      });
+
+    const sessionMeta = {
+      id: 's-turns',
+      machineId: 'm-1',
+      agentRoleId: 'role-reviewer',
+    } as import('../src/plugins/session-events').SessionIdentity;
+    const transitions = new PluginTurnTransitions();
+    const baseTurn = {
+      role: 'assistant' as const,
+      timestamp: '2026-12-10T00:00:00.000Z',
+      fileDiff: [],
+    };
+    transitions.observe('ws-turn-reasons', sessionMeta, []);
+    transitions.observe('ws-turn-reasons', sessionMeta, [
+      { ...baseTurn, id: 'a-ok', userTurnId: 'u-1', startedAt: 1_000 },
+      { ...baseTurn, id: 'a-cancel', userTurnId: 'u-2' },
+      { ...baseTurn, id: 'a-fail', userTurnId: 'u-3' },
+    ]);
+    transitions.observe('ws-turn-reasons', sessionMeta, [
+      { ...baseTurn, id: 'a-ok', userTurnId: 'u-1', startedAt: 1_000, endedAt: 2_250, finished: true },
+      { ...baseTurn, id: 'a-cancel', userTurnId: 'u-2', status: 'canceled', finished: true },
+      { ...baseTurn, id: 'a-fail', userTurnId: 'u-3', status: 'failed', finished: true },
+    ]);
+    await Promise.resolve();
+
+    expect(completedEvents).toMatchObject([
+      {
+        turnId: 'a-ok',
+        userTurnId: 'u-1',
+        agentRoleId: 'role-reviewer',
+        stopReason: 'end_turn',
+        durationMs: 1_250,
+      },
+      {
+        turnId: 'a-cancel',
+        userTurnId: 'u-2',
+        agentRoleId: 'role-reviewer',
+        stopReason: 'cancelled',
+      },
+      {
+        turnId: 'a-fail',
+        userTurnId: 'u-3',
+        agentRoleId: 'role-reviewer',
+        stopReason: 'error',
+      },
+    ]);
+  } finally {
+    turnLife.abort();
+    releaseWorkspacePluginEvents('ws-turn-reasons', wsBus);
+  }
+
+  // Verify readPluginHistory ('sessionDetail') preserves stopReason on recentTurns.
+  const sessionId = 's-detail-stop-reason' as import('@lody/shared').SessionId;
+  const doc = buildSessionDoc([
+    {
+      id: 'u-1',
+      role: 'user',
+      timestamp: '2026-12-10T00:00:00.000Z',
+      items: [{ type: 'text', text: 'Run checks' }],
+      fileDiff: [],
+    },
+    {
+      id: 'a-1',
+      role: 'assistant',
+      userTurnId: 'u-1',
+      timestamp: '2026-12-10T00:00:05.000Z',
+      finished: true,
+      items: [{ type: 'text', text: 'All green' }],
+      fileDiff: [],
+    },
+    {
+      id: 'a-2',
+      role: 'assistant',
+      userTurnId: 'u-1',
+      timestamp: '2026-12-10T00:00:10.000Z',
+      status: 'failed',
+      finished: true,
+      items: [{ type: 'text', text: ' crashed' }],
+      fileDiff: [],
+    },
+  ]);
+  const sessionData = createLoroSessionData({ sessionId, doc });
+  let storeLeases = 0;
+  const runtime = {
+    async acquireSessionStore() {
+      storeLeases++;
+      return {
+        sessionData,
+        getState: () => ({ mq: [] }),
+      };
+    },
+    releaseSessionStoreRef() {
+      storeLeases--;
+    },
+  };
+  try {
+    const detail = (await readPluginHistory(
+      runtime as never,
+      {
+        session: { workspaceId: 'w', machineId: 'm-1', sessionId },
+        title: 'Stop reason check',
+      } as never,
+      'sessionDetail',
+      { recentTurnLimit: 10 },
+      new AbortController().signal
+    )) as import('@lody/plugin-sdk').SessionDetail;
+
+    expect(detail.recentTurns).toMatchObject([
+      { turnId: 'u-1', role: 'user', finished: true },
+      { turnId: 'a-1', role: 'assistant', finished: true, stopReason: 'end_turn' },
+      { turnId: 'a-2', role: 'assistant', finished: true, stopReason: 'error' },
+    ]);
+    expect('stopReason' in detail.recentTurns[0]!).toBe(false);
+    expect(storeLeases).toBe(0);
+  } finally {
+    sessionData.dispose();
+  }
+});
+
+it('hardens readWorkspaceResource PR URLs, HTTP fetch status, and AbortSignal lease release, and projects nextRunAt in schedules snapshots', async () => {
+  const { vi } = await import('vitest');
+  const { readWorkspaceResource } = await import('../src/plugins/workspace-resources');
+  const { installGitHubTokenPort } = await import('../src/lib/github-token-port');
+  const { invalidateGitHubTokensForWorkspace } = await import('../src/lib/github-token');
+  const { workspaceSnapshotSource } = await import('../src/plugins/workspace-snapshot-source');
+  const { snapshotBindings } = await import('../src/plugins/raw-snapshots');
+
+  const workspaceId = 'ws-resource-hardening';
+  const machineId = 'm-1' as import('@lody/shared').MachineId;
+  const projectRef = {
+    workspaceId,
+    machineId,
+    projectId: 'proj-1',
+  } as import('@lody/plugin-sdk').ProjectRef;
+  const sessionRef = {
+    workspaceId,
+    machineId,
+    sessionId: 'sess-1',
+    projectId: 'proj-1',
+  } as import('@lody/plugin-sdk').SessionRef;
+
+  const projects = new Map([
+    [
+      `${machineId}:proj-1`,
+      {
+        key: `${machineId}:proj-1`,
+        machineId,
+        project: {
+          id: 'proj-1',
+          name: 'Repo',
+          machineId,
+          githubRepoFullName: 'Org/Repo',
+        },
+      },
+    ],
+  ]);
+  const sessions = [
+    {
+      id: 'sess-1',
+      machineId,
+      project: { kind: 'local', localProjectId: 'proj-1' },
+    },
+  ] as unknown as readonly import('@lody/shared').SessionMeta[];
+
+  const uninstallGitHub = installGitHubTokenPort({
+    async getRepoToken() {
+      return {
+        success: true,
+        token: 'ghs_test_token',
+        expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      };
+    },
+    async getOperationToken() {
+      return {
+        success: true,
+        token: 'ghs_test_token',
+        tokenSource: 'app',
+      };
+    },
+  });
+
+  let previewHttpStatus = 200;
+  let previewBody = 'export const ok = true;\n';
+  const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url === 'https://api.github.com/repos/Org/Repo/pulls/42') {
+      return new Response(
+        JSON.stringify({
+          number: 42,
+          node_id: 'PR_kwDO123',
+          title: 'Harden plugin boundaries',
+          body: '',
+          state: 'closed',
+          merged: true,
+          draft: false,
+          html_url: 'https://github.com/Org/Repo/pull/42',
+          base: { ref: 'main', sha: '1111111' },
+          head: { ref: 'fix/plugins', sha: '2222222' },
+          user: null,
+          created_at: '2026-12-10T00:00:00Z',
+          updated_at: '2026-12-10T01:00:00Z',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    }
+    if (url.startsWith('https://files.example.test/preview')) {
+      return new Response(previewBody, { status: previewHttpStatus });
+    }
+    throw new Error(`Unexpected fetch URL: ${url}`);
+  }) as typeof fetch);
+
+  let diffReady = Promise.withResolvers<void>();
+  let storeLeases = 0;
+  const runtime = {
+    workspaceId,
+    async requestFilePreview() {
+      return {
+        status: 'resource' as const,
+        kind: 'text' as const,
+        path: 'src/index.ts',
+        sizeBytes: 32,
+        url: 'https://files.example.test/preview',
+        external: false,
+      };
+    },
+    async acquireSessionStore() {
+      storeLeases++;
+      return {
+        history: {
+          ready: diffReady.promise,
+          indexOf: () => 0,
+          acquireRange: () => ({ ready: Promise.resolve(), release: () => {} }),
+          turn: () => ({ fileDiff: [] }),
+        },
+      };
+    },
+    releaseSessionStoreRef() {
+      storeLeases--;
+    },
+  };
+
+  try {
+    const signal = new AbortController().signal;
+
+    // 1. GitHub PR URL parsing accepts subpaths, hashes, query params, and trailing slashes on github.com,
+    // while rejecting foreign hosts, non-https, mismatched repos, and mismatched number+url.
+    const pr = await readWorkspaceResource(
+      runtime as never,
+      'user-1',
+      new Set([machineId]),
+      projects as never,
+      sessions,
+      undefined,
+      projectRef,
+      'pullRequests',
+      { url: 'https://github.com/org/repo/pull/42/files?diff=split#issuecomment-1' },
+      signal
+    );
+    expect(pr).toEqual({
+      number: 42,
+      url: 'https://github.com/Org/Repo/pull/42',
+      headSha: '2222222',
+      state: 'merged',
+      draft: false,
+      ciStatus: 'unknown',
+    });
+
+    for (const badInput of [
+      { url: 'https://evil.example/org/repo/pull/42' },
+      { url: 'http://github.com/org/repo/pull/42' },
+      { url: 'https://github.com/other/repo/pull/42' },
+      { url: 'https://github.com/org/repo/issues/42' },
+      { number: 99, url: 'https://github.com/org/repo/pull/42' },
+    ]) {
+      await expect(
+        readWorkspaceResource(
+          runtime as never,
+          'user-1',
+          new Set([machineId]),
+          projects as never,
+          sessions,
+          undefined,
+          projectRef,
+          'pullRequests',
+          badInput,
+          signal
+        )
+      ).rejects.toThrow('Invalid pull request');
+    }
+
+    // 2. filePreview checks res.ok and rejects HTTP 404 / 500 instead of returning error body text.
+    previewHttpStatus = 404;
+    previewBody = '404 Not Found';
+    await expect(
+      readWorkspaceResource(
+        runtime as never,
+        'user-1',
+        new Set([machineId]),
+        projects as never,
+        sessions,
+        undefined,
+        sessionRef,
+        'filePreview',
+        { path: 'src/index.ts' },
+        signal
+      )
+    ).rejects.toThrow('File unavailable');
+
+    previewHttpStatus = 500;
+    previewBody = 'Internal Server Error';
+    await expect(
+      readWorkspaceResource(
+        runtime as never,
+        'user-1',
+        new Set([machineId]),
+        projects as never,
+        sessions,
+        undefined,
+        sessionRef,
+        'filePreview',
+        { path: 'src/index.ts' },
+        signal
+      )
+    ).rejects.toThrow('File unavailable');
+
+    previewHttpStatus = 200;
+    previewBody = 'export const ok = true;\n';
+    await expect(
+      readWorkspaceResource(
+        runtime as never,
+        'user-1',
+        new Set([machineId]),
+        projects as never,
+        sessions,
+        undefined,
+        sessionRef,
+        'filePreview',
+        { path: 'src/index.ts' },
+        signal
+      )
+    ).resolves.toEqual({
+      path: 'src/index.ts',
+      kind: 'file',
+      content: 'export const ok = true;\n',
+      truncated: false,
+    });
+
+    // 3. Aborting signal during sessionDiff turn lookup rejects and still releases the session store lease.
+    const abortDiff = new AbortController();
+    const pendingDiff = readWorkspaceResource(
+      runtime as never,
+      'user-1',
+      new Set([machineId]),
+      projects as never,
+      sessions,
+      undefined,
+      sessionRef,
+      'sessionDiff',
+      { turnId: 't-1' },
+      abortDiff.signal
+    );
+    await Promise.resolve();
+    expect(storeLeases).toBe(1);
+    abortDiff.abort();
+    diffReady.resolve();
+    await expect(pendingDiff).rejects.toThrow();
+    expect(storeLeases).toBe(0);
+
+    // 4. Tier-2 schedules snapshot preserves nextRunAt when joined with schedule runtimes.
+    const src = workspaceSnapshotSource(
+      runtime as never,
+      'user-1',
+      sessions,
+      [],
+      projects as never,
+      [],
+      [
+        {
+          scheduleId: 'sched-nightly',
+          title: 'Nightly Regression',
+          enabled: true,
+          machineId,
+          nextRunAt: 1_766_000_000_000,
+        } as never,
+      ]
+    );
+    const snapPort = snapshotBindings(
+      workspaceId,
+      'probe',
+      new AbortController().signal,
+      () => src,
+      () => () => {}
+    );
+    const scheduleSnap = await snapPort.unstable.readSnapshot({
+      kind: 'workspace-state',
+      workspace: { workspaceId } as import('@lody/plugin-sdk').WorkspaceRef,
+      path: ['schedules', 'sched-nightly'],
+    });
+    expect(scheduleSnap.doc).toEqual({
+      scheduleId: 'sched-nightly',
+      title: 'Nightly Regression',
+      enabled: true,
+      machineId,
+      nextRunAt: 1_766_000_000_000,
+    });
+  } finally {
+    fetchSpy.mockRestore();
+    invalidateGitHubTokensForWorkspace(workspaceId);
+    uninstallGitHub();
+  }
+});
