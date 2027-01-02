@@ -876,7 +876,7 @@ fn should_prefer_machine_identity(
 ) -> bool {
     // Local workspace sessions run only for the local machine user, even when signed in.
     // Never extend local-host/local:* trust to cloud workspaces.
-    if workspace_id.0 == "local" {
+    if lody_ports::names_local_workspace(&workspace_id.0) {
         return true;
     }
     let Some(requester) = requester.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -1477,23 +1477,51 @@ mod tests {
             }
         );
 
-        // 2. Local workspace while signed in always uses machine identity,
-        //    whereas cloud workspace with requester "local-host" does NOT.
-        assert!(should_prefer_machine_identity(
-            &WorkspaceId("local".to_string()),
-            Some(&backend),
-            Some("local-host"),
-        ));
-        assert!(should_prefer_machine_identity(
-            &WorkspaceId("local".to_string()),
-            Some(&backend),
-            Some("local:machine-1"),
-        ));
-        assert!(should_prefer_machine_identity(
-            &WorkspaceId("local".to_string()),
+        // 2. Local workspaces ("local" and real "lw_*") while signed in always use machine
+        //    identity without querying the server, whereas cloud workspaces with "local-host"
+        //    or "local:*" requesters do NOT.
+        for local_ws in [
+            WorkspaceId("local".to_string()),
+            WorkspaceId("lw_local_demo_1".to_string()),
+        ] {
+            assert!(
+                should_prefer_machine_identity(&local_ws, Some(&backend), Some("local-host")),
+                "local workspace {} must prefer machine identity for local-host",
+                local_ws.0
+            );
+            assert!(
+                should_prefer_machine_identity(&local_ws, Some(&backend), Some("local:machine-1")),
+                "local workspace {} must prefer machine identity for local:*",
+                local_ws.0
+            );
+            assert!(
+                should_prefer_machine_identity(&local_ws, Some(&backend), None),
+                "local workspace {} must prefer machine identity when requester is None",
+                local_ws.0
+            );
+        }
+        let lw_patch = resolve_session_git_identity_patch(
+            &cache,
+            &clock,
+            &dp,
             Some(&backend),
             None,
-        ));
+            &WorkspaceId("lw_local_demo_1".to_string()),
+            Some("local:machine-1"),
+            false,
+            Some(&repo),
+        )
+        .await;
+        assert_eq!(auth_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(profile_calls.load(Ordering::SeqCst), 0);
+        assert_ne!(
+            lw_patch,
+            GitIdentityEnvPatch::Export {
+                name: DEFAULT_AI_GIT_AUTHOR_NAME.to_string(),
+                email: DEFAULT_AI_GIT_AUTHOR_EMAIL.to_string(),
+            },
+            "lw_* local workspace must use machine Git identity instead of LodyAI fallback"
+        );
         assert!(!should_prefer_machine_identity(
             &WorkspaceId("ws_cloud".to_string()),
             Some(&backend),
