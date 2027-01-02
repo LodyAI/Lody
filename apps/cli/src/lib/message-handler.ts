@@ -301,9 +301,8 @@ import {
   SESSION_FILE_MAX_COUNT,
   type AcpConfigOptionSummary,
   SESSION_IMAGE_MAX_COUNT,
-  isAskUserQuestionPermissionRequest,
   isAsyncAskUserQuestionPermissionRequest,
-  getAskUserQuestionPermissionDisplayTitle,
+  getAskUserQuestionDisplayTitle,
   parseAskUserQuestionPermissionMeta,
   stripAskUserQuestionAutoResolveMeta,
   isLoroRepoDocDeleted,
@@ -14139,8 +14138,8 @@ export class MessageHandler {
   /**
    * Handle permission request from ACP agent.
    *
-   * This method writes the permission request to LoroDoc and subscribes to wait for a Web client outcome.
-   * Includes a timeout mechanism to prevent indefinite waiting.
+   * This method writes the permission request to LoroDoc and subscribes to wait for a client outcome.
+   * Pending requests never time out; they close only on user response, Stop, agent withdrawal, or turn end.
    *
    * Flow:
    * 1. Machine writes permissionRequest to LoroDoc history
@@ -14180,7 +14179,10 @@ export class MessageHandler {
     };
     const initialOwner = readPermissionOwner();
     const permissionAssistantEntryId = initialOwner.historyTarget?.assistantEntryId;
-    const isAskUserQuestionRequest = isAskUserQuestionPermissionRequest(request);
+    const askUserQuestionMeta = parseAskUserQuestionPermissionMeta(
+      (request as { _meta?: unknown })._meta
+    );
+    const isAskUserQuestionRequest = askUserQuestionMeta !== null;
     const isAsyncAskUserQuestion = isAsyncAskUserQuestionPermissionRequest(request);
     // An adapter can finish the cancelled prompt without cancelling its permission RPC.
     // A late background request belongs to the finalized entry, never to its successor.
@@ -14194,17 +14196,8 @@ export class MessageHandler {
       stopSignal && agentSignal
         ? AbortSignal.any([stopSignal, agentSignal])
         : (stopSignal ?? agentSignal);
-    const askUserQuestionMeta = isAskUserQuestionRequest
-      ? parseAskUserQuestionPermissionMeta(request._meta)
-      : null;
-    const permissionTimeoutMs =
-      typeof askUserQuestionMeta?.autoResolveAt === 'number'
-        ? Math.max(0, askUserQuestionMeta.autoResolveAt - getServerNow())
-        : undefined;
     const requestKind = isAskUserQuestionRequest ? 'ask_user_question' : 'permission';
-    const questionTitle = isAskUserQuestionRequest
-      ? getAskUserQuestionPermissionDisplayTitle(request)
-      : undefined;
+    const questionTitle = getAskUserQuestionDisplayTitle(askUserQuestionMeta);
     const toolTitle =
       typeof request.toolCall.title === 'string' ? request.toolCall.title.trim() : undefined;
     const toolKind =
@@ -14481,7 +14474,6 @@ export class MessageHandler {
     return new Promise<RequestPermissionResponse>((resolve) => {
       let unsubscribe: (() => void) | null = null;
       let unsubscribeConfig: (() => void) | undefined;
-      let timeoutId: NodeJS.Timeout | null = null;
       let resolving = false;
       const onSignalAbort = () => {
         if (resolved) return;
@@ -14500,10 +14492,6 @@ export class MessageHandler {
         if (unsubscribe) {
           unsubscribe();
           unsubscribe = null;
-        }
-        if (timeoutId) {
-          clearTimeout(timeoutId);
-          timeoutId = null;
         }
       };
 
@@ -14853,10 +14841,6 @@ export class MessageHandler {
         },
         hold: () => {
           if (resolved || signal?.aborted) return false;
-          if (timeoutId) {
-            clearTimeout(timeoutId);
-            timeoutId = null;
-          }
           const pr = wait.interaction.toolCall.permissionRequest;
           const stripped = stripAskUserQuestionAutoResolveMeta(
             pr._meta as Record<string, unknown> | undefined
@@ -14978,44 +14962,6 @@ export class MessageHandler {
       } else {
         signal?.addEventListener('abort', onSignalAbort, { once: true });
         void checkAutomaticOutcome(false);
-      }
-
-      if (permissionTimeoutMs !== undefined) {
-        timeoutId = setTimeout(() => {
-          void (async () => {
-            if (resolved) return;
-
-            this.logger.debug(
-              `[${sessionId}] Provider auto-resolved permission request ${requestId} after ${permissionTimeoutMs}ms`
-            );
-
-            if (
-              !(
-                backend.kind === 'roost' &&
-                backend.adoptPermissionOutcome &&
-                this.workspaceDocument.isEncryptedWorkspace?.()
-              )
-            ) {
-              try {
-                await updatePermissionOutcomeInHistory(
-                  doc,
-                  requestId,
-                  { outcome: 'cancelled' },
-                  this.logger,
-                  backend
-                );
-              } catch (error) {
-                this.logger.error(
-                  `[${sessionId}] Failed to update permission timeout in history: ${formatErrorMessage(
-                    error
-                  )}`
-                );
-              }
-            }
-
-            void resolveWithOutcome({ outcome: 'cancelled' });
-          })();
-        }, permissionTimeoutMs);
       }
     });
   }

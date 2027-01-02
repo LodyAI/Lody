@@ -917,13 +917,11 @@ fn handle_elicitation_request(rpc: &RpcChannel, raw_id: Value, params: Value, ra
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| raw_id.to_string());
     let property_order = super::elicitation::extract_requested_schema_property_order(raw_line);
-    // Wall-clock deadline is computed in runtime using injected ClockPort.
     drop(rpc.apply_and_run(ConnEvent::ElicitationRequested {
         request_id,
         raw_id,
         params,
         property_order,
-        now_ms: 0,
     }));
 }
 

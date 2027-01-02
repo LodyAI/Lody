@@ -1,11 +1,14 @@
 import { useState } from 'react';
 import type { Meta, StoryObj } from '@storybook/react';
-import type { AskUserQuestionAnswers, AskUserQuestionPermissionMeta } from '@lody/shared';
-import { AskUserQuestionCard } from '@/components/sessions/ask-user-question-card';
+import type { AskUserQuestionAnswers } from '@lody/shared';
+import {
+  AskUserQuestionCard,
+  type AskUserQuestionCardProps,
+} from '@/components/sessions/ask-user-question-card';
 
-const questionMeta: AskUserQuestionPermissionMeta = {
-  source: 'lody',
-  version: 1,
+type CardMeta = AskUserQuestionCardProps['meta'];
+
+const questionMeta: CardMeta = {
   allowCustomAnswer: false,
   questions: [
     {
@@ -23,7 +26,7 @@ const questionMeta: AskUserQuestionPermissionMeta = {
   ],
 };
 
-function Interactive({ meta }: { meta: AskUserQuestionPermissionMeta }) {
+function Interactive({ meta }: { meta: CardMeta }) {
   const [answers, setAnswers] = useState<AskUserQuestionAnswers>();
   const [cancelled, setCancelled] = useState(false);
   return (
@@ -36,8 +39,6 @@ function Interactive({ meta }: { meta: AskUserQuestionPermissionMeta }) {
               kind: 'interactive',
               isReady: true,
               disabled: cancelled,
-              isPendingSubmit: false,
-              isPendingCancel: false,
               onSubmit: setAnswers,
               onCancel: () => setCancelled(true),
             }
@@ -66,8 +67,6 @@ export const PlanReview: Story = {
   render: (args) => <Interactive meta={args.meta} />,
   args: {
     meta: {
-      source: 'lody',
-      version: 1,
       allowCustomAnswer: false,
       questions: [
         {

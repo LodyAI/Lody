@@ -7,7 +7,7 @@
 
 use crate::quirks::ProviderId;
 use crate::quirks::claude::build_question_elicitation_meta;
-use lody_ports::AcpProtocolVersion;
+use lody_ports::{AcpInboundEvent, AcpProtocolVersion};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 
@@ -24,7 +24,6 @@ pub(crate) struct AskUserQuestionElicitation {
     pub(crate) field_keys: Vec<String>,
     pub(crate) custom_field_keys: Vec<Option<String>>,
     pub(crate) mapped_fields: Option<(Vec<ElicitationChoiceField>, bool)>,
-    pub(crate) auto_resolution_ms: Option<i64>,
     pub(crate) is_async: bool,
 }
 
@@ -330,7 +329,6 @@ fn parse_droid_elicitation(
         field_keys,
         custom_field_keys: Vec::new(),
         mapped_fields: Some((fields, true)),
-        auto_resolution_ms: None,
         is_async: false,
     })
 }
@@ -432,7 +430,6 @@ fn parse_antigravity_elicitation(
         field_keys,
         custom_field_keys: Vec::new(),
         mapped_fields: Some((fields, false)),
-        auto_resolution_ms: None,
         is_async: false,
     })
 }
@@ -633,15 +630,6 @@ pub(crate) fn parse_ask_user_question_elicitation(
     if questions.is_empty() {
         return None;
     }
-    let auto_resolution_ms = if is_lody_form {
-        request_meta
-            .and_then(|m| m.get("autoResolveAfterSeconds"))
-            .and_then(|v| v.as_f64())
-            .filter(|s| s.is_finite())
-            .map(|s| (s.max(0.0) * 1000.0) as i64)
-    } else {
-        None
-    };
     let is_async = params
         .pointer("/_meta/codex/delivery")
         .and_then(Value::as_str)
@@ -660,24 +648,22 @@ pub(crate) fn parse_ask_user_question_elicitation(
             Vec::new()
         },
         mapped_fields: None,
-        auto_resolution_ms,
         is_async,
     })
 }
 
-pub(crate) fn build_bridged_permission_fields(
-    request_id: &str,
+pub(crate) fn build_bridged_permission_event(
+    request_id: String,
     params: &Value,
     elicitation: &AskUserQuestionElicitation,
     protocol_version: AcpProtocolVersion,
     provider: ProviderId,
-    now_ms: u64,
-) -> (String, String, Vec<Value>, Value) {
+) -> AcpInboundEvent {
     let tool_call_id = params
         .get("toolCallId")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .unwrap_or(request_id)
+        .unwrap_or(&request_id)
         .to_owned();
     let title = elicitation
         .meta
@@ -690,10 +676,6 @@ pub(crate) fn build_bridged_permission_fields(
         json!({ "kind": "allow_once", "name": "Submit answers", "optionId": "answer" }),
         json!({ "kind": "reject_once", "name": "Cancel", "optionId": "cancel" }),
     ];
-    let auto_resolve_at_ms = elicitation
-        .auto_resolution_ms
-        .filter(|_| now_ms > 0)
-        .map(|ms| now_ms.saturating_add(ms.max(0) as u64));
     let questions = elicitation
         .meta
         .get("questions")
@@ -704,21 +686,8 @@ pub(crate) fn build_bridged_permission_fields(
         .get("allowCustomAnswer")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let mut meta = build_question_elicitation_meta(
-        protocol_version,
-        provider,
-        &questions,
-        allow_custom,
-        auto_resolve_at_ms,
-    );
-    if auto_resolve_at_ms.is_none()
-        && let Some(ms) = elicitation.auto_resolution_ms.filter(|&ms| ms >= 0)
-        && let Some(lody_elic) = meta
-            .pointer_mut("/lody/elicitation")
-            .and_then(Value::as_object_mut)
-    {
-        lody_elic.insert("autoResolveAfterSeconds".to_owned(), json!(ms / 1_000));
-    }
+    let mut meta =
+        build_question_elicitation_meta(protocol_version, provider, &questions, allow_custom);
     if elicitation.is_async
         && let Some(meta_obj) = meta.as_object_mut()
     {
@@ -729,7 +698,13 @@ pub(crate) fn build_bridged_permission_fields(
             codex_obj.insert("delivery".to_owned(), json!("async"));
         }
     }
-    (tool_call_id, title, options, meta)
+    AcpInboundEvent::PermissionRequest {
+        request_id,
+        tool_call_id,
+        title,
+        options,
+        meta: Some(meta),
+    }
 }
 
 fn question_answer_key(questions: &[Value], index: usize, include_id: bool) -> String {
@@ -1000,22 +975,35 @@ mod tests {
         });
         let elic = parse_ask_user_question_elicitation(&params, ProviderId::Claude, &[])
             .expect("core form must parse");
-        assert_eq!(elic.auto_resolution_ms, Some(120_000));
-        let (tc_id, title, options, meta) = build_bridged_permission_fields(
-            "req-1",
+        let AcpInboundEvent::PermissionRequest {
+            tool_call_id: tc_id,
+            title,
+            options,
+            meta: Some(meta),
+            ..
+        } = build_bridged_permission_event(
+            "req-1".to_owned(),
             &params,
             &elic,
             AcpProtocolVersion::V2,
             ProviderId::Claude,
-            1_000_000,
-        );
+        )
+        else {
+            panic!("expected PermissionRequest event");
+        };
         assert_eq!(tc_id, "tc-q1");
         assert_eq!(title, "Which mode?");
         assert_eq!(options[0]["optionId"], "answer");
         assert_eq!(options[1]["optionId"], "cancel");
-        assert_eq!(
-            meta["ai.lody/elicitation"]["autoResolveAtEpochSeconds"],
-            1120
+        assert!(
+            meta["ai.lody/elicitation"]
+                .get("autoResolveAtEpochSeconds")
+                .is_none()
+        );
+        assert!(
+            meta["lody"]["elicitation"]
+                .get("autoResolveAfterSeconds")
+                .is_none()
         );
 
         // Custom answer + note route to customAnswerFor and noteFor schema keys.

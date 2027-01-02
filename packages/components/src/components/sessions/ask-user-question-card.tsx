@@ -1,5 +1,3 @@
-import { useCallback } from 'react';
-import { getServerNow } from '@lody/shared';
 import {
   AskUserQuestionCard as PureAskUserQuestionCard,
   type AskUserQuestionCardMode,
@@ -17,18 +15,14 @@ export type AskUserQuestionCardProps = Pick<
   'meta' | 'mode' | 'className'
 >;
 
-export function AskUserQuestionCard(props: AskUserQuestionCardProps) {
-  const renderQuestionMarkdown = useCallback(
-    (text: string, className: string | undefined) => (
-      <MarkdownRenderer text={text} size="sm" className={className} allowImages={false} />
-    ),
-    []
-  );
+const renderQuestionMarkdown = (text: string, className: string | undefined) => (
+  <MarkdownRenderer text={text} size="sm" className={className} allowImages={false} />
+);
 
+export function AskUserQuestionCard(props: AskUserQuestionCardProps) {
   return (
     <PureAskUserQuestionCard
       {...props}
-      now={getServerNow}
       renderQuestionMarkdown={renderQuestionMarkdown}
       Dialog={Dialog}
       Tooltip={Tooltip}

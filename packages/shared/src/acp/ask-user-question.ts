@@ -19,13 +19,16 @@ export type AskUserQuestionSource = 'lody' | 'claude' | 'codex';
 
 export type AskUserQuestion = LodyElicitationQuestion;
 
+/**
+ * Normalized question metadata for AskUserQuestion permission prompts.
+ * Legacy provider deadline fields (`autoResolveAfterSeconds`, `autoResolveAt`)
+ * are intentionally ignored: human waits never auto-resolve on a timer.
+ */
 export type AskUserQuestionPermissionMeta = {
   source: AskUserQuestionSource;
   version: number;
   allowCustomAnswer: boolean;
   questions: AskUserQuestion[];
-  /** Absolute server-aligned time when the provider will continue without an answer. */
-  autoResolveAt?: number;
   /** Non-blocking question that remains answerable across normal turn completion. */
   delivery?: 'async';
 };
@@ -42,32 +45,44 @@ const getBooleanField = (
   snakeCaseKey: string
 ): boolean => value[camelCaseKey] === true || value[snakeCaseKey] === true;
 
-const getClaudeCodeMeta = (meta: unknown): Record<string, unknown> | null => {
-  if (!isRecord(meta)) return null;
-  const claudeCode = meta.claudeCode;
-  return isRecord(claudeCode) ? claudeCode : null;
+const getNestedRecord = (
+  root: unknown,
+  ...keys: readonly string[]
+): Record<string, unknown> | null => {
+  let current: unknown = root;
+  for (const key of keys) {
+    if (!isRecord(current)) return null;
+    current = current[key];
+  }
+  return isRecord(current) ? current : null;
 };
 
-const getCodexMeta = (meta: unknown): Record<string, unknown> | null => {
-  if (!isRecord(meta)) return null;
-  const codex = meta.codex;
-  return isRecord(codex) ? codex : null;
-};
-
-const getLodyMeta = (meta: unknown): Record<string, unknown> | null => {
-  if (!isRecord(meta)) return null;
-  const lody = meta.lody;
-  return isRecord(lody) ? lody : null;
+const parseOptionList = (
+  rawOptions: unknown,
+  allowPreview: boolean
+): AskUserQuestionOption[] | null => {
+  if (!Array.isArray(rawOptions)) return null;
+  const options: AskUserQuestionOption[] = [];
+  for (const rawOption of rawOptions) {
+    if (!isRecord(rawOption) || typeof rawOption.label !== 'string') return null;
+    options.push({
+      label: rawOption.label,
+      ...(typeof rawOption.description === 'string' ? { description: rawOption.description } : {}),
+      ...(allowPreview && typeof rawOption.preview === 'string'
+        ? { preview: rawOption.preview }
+        : {}),
+    });
+  }
+  return options;
 };
 
 export const getLodyElicitationMeta = (meta: unknown): Record<string, unknown> | null => {
-  const lody = getLodyMeta(meta);
-  const elicitation = lody?.elicitation;
-  return isRecord(elicitation) && elicitation.version === 1 ? elicitation : null;
+  const elicitation = getNestedRecord(meta, 'lody', 'elicitation');
+  return elicitation?.version === 1 ? elicitation : null;
 };
 
 export function isAsyncAskUserQuestionPermissionMeta(meta: unknown): boolean {
-  return getCodexMeta(meta)?.delivery === 'async';
+  return getNestedRecord(meta, 'codex')?.delivery === 'async';
 }
 
 export function isAsyncAskUserQuestionPermissionRequest(
@@ -115,7 +130,7 @@ export function stripAskUserQuestionAutoResolveMeta(
     'autoResolveAfterSeconds',
   ] as const;
 
-  const lody = getLodyMeta(next);
+  const lody = getNestedRecord(next, 'lody');
   if (lody && isRecord(lody.elicitation)) {
     const stripped = stripKeys(lody.elicitation, deadlineKeys);
     if (stripped !== lody.elicitation) {
@@ -131,7 +146,7 @@ export function stripAskUserQuestionAutoResolveMeta(
       next['ai.lody/elicitation'] = stripped;
     }
   }
-  const codex = getCodexMeta(next);
+  const codex = getNestedRecord(next, 'codex');
   if (codex && isRecord(codex.requestUserInput)) {
     const stripped = stripKeys(codex.requestUserInput, deadlineKeys);
     if (stripped !== codex.requestUserInput) {
@@ -152,19 +167,19 @@ export function parseAskUserQuestionPermissionMeta(
       ? { ...parsed, delivery: 'async' }
       : parsed;
 
-  const lody = getLodyMeta(meta);
+  const lody = getNestedRecord(meta, 'lody');
   if (lody) {
     const parsed = parseLodyElicitationPermissionMeta(lody);
     if (parsed) return withDelivery(parsed);
     if (isRecord(lody.elicitation) && lody.elicitation.version === 1) return null;
   }
 
-  const claudeCode = getClaudeCodeMeta(meta);
+  const claudeCode = getNestedRecord(meta, 'claudeCode');
   if (claudeCode) {
     return withDelivery(parseClaudeAskUserQuestionPermissionMeta(claudeCode));
   }
 
-  const codex = getCodexMeta(meta);
+  const codex = getNestedRecord(meta, 'codex');
   if (codex) {
     return withDelivery(parseCodexRequestUserInputPermissionMeta(codex));
   }
@@ -184,13 +199,6 @@ function parseLodyElicitationPermissionMeta(
     version: 1,
     allowCustomAnswer: questions.some((question) => question.allowCustomAnswer === true),
     questions,
-    ...(typeof raw.autoResolveAtEpochSeconds === 'number' &&
-    Number.isFinite(raw.autoResolveAtEpochSeconds)
-      ? { autoResolveAt: raw.autoResolveAtEpochSeconds * 1000 }
-      : // One-release compatibility for the pre-Core millisecond field.
-        typeof raw.autoResolveAt === 'number' && Number.isFinite(raw.autoResolveAt)
-        ? { autoResolveAt: raw.autoResolveAt }
-        : {}),
   };
 }
 
@@ -214,17 +222,8 @@ function parsePermissionQuestions(rawQuestions: unknown[]): AskUserQuestion[] | 
         (note.isSecret !== undefined && typeof note.isSecret !== 'boolean'))
     )
       return null;
-    const options: AskUserQuestionOption[] = [];
-    for (const rawOption of rawQuestion.options) {
-      if (!isRecord(rawOption) || typeof rawOption.label !== 'string') return null;
-      options.push({
-        label: rawOption.label,
-        ...(typeof rawOption.description === 'string'
-          ? { description: rawOption.description }
-          : {}),
-        ...(typeof rawOption.preview === 'string' ? { preview: rawOption.preview } : {}),
-      });
-    }
+    const options = parseOptionList(rawQuestion.options, true);
+    if (!options) return null;
     questions.push({
       ...(typeof rawQuestion.id === 'string' ? { id: rawQuestion.id } : {}),
       question: rawQuestion.question,
@@ -280,20 +279,8 @@ function parseClaudeAskUserQuestionPermissionMeta(
     if (!isRecord(rawQuestion)) return null;
     if (typeof rawQuestion.question !== 'string') return null;
     if (typeof rawQuestion.header !== 'string') return null;
-    if (!Array.isArray(rawQuestion.options)) return null;
-
-    const options: AskUserQuestionOption[] = [];
-    for (const rawOption of rawQuestion.options) {
-      if (!isRecord(rawOption)) return null;
-      if (typeof rawOption.label !== 'string') return null;
-      options.push({
-        label: rawOption.label,
-        ...(typeof rawOption.description === 'string'
-          ? { description: rawOption.description }
-          : {}),
-        ...(typeof rawOption.preview === 'string' ? { preview: rawOption.preview } : {}),
-      });
-    }
+    const options = parseOptionList(rawQuestion.options, true);
+    if (!options) return null;
 
     questions.push({
       question: rawQuestion.question,
@@ -328,20 +315,8 @@ function parseCodexRequestUserInputPermissionMeta(
     if (typeof rawQuestion.header !== 'string') return null;
 
     const rawOptions = rawQuestion.options;
-    const options: AskUserQuestionOption[] = [];
-    if (rawOptions !== undefined) {
-      if (!Array.isArray(rawOptions)) return null;
-      for (const rawOption of rawOptions) {
-        if (!isRecord(rawOption)) return null;
-        if (typeof rawOption.label !== 'string') return null;
-        options.push({
-          label: rawOption.label,
-          ...(typeof rawOption.description === 'string'
-            ? { description: rawOption.description }
-            : {}),
-        });
-      }
-    }
+    const options = rawOptions === undefined ? [] : parseOptionList(rawOptions, false);
+    if (!options) return null;
 
     questions.push({
       id: rawQuestion.id,
@@ -361,9 +336,6 @@ function parseCodexRequestUserInputPermissionMeta(
     version: 1,
     allowCustomAnswer: questions.some((question) => question.allowCustomAnswer === true),
     questions,
-    ...(typeof raw.autoResolveAt === 'number' && Number.isFinite(raw.autoResolveAt)
-      ? { autoResolveAt: raw.autoResolveAt }
-      : {}),
   };
 }
 
@@ -371,25 +343,16 @@ export function isAskUserQuestionPermissionMeta(meta: unknown): boolean {
   return parseAskUserQuestionPermissionMeta(meta) !== null;
 }
 
-export function isAskUserQuestionPermissionRequest(request: RequestPermissionRequest): boolean {
-  return isAskUserQuestionPermissionMeta((request as { _meta?: unknown })._meta);
-}
+export function getAskUserQuestionDisplayTitle(
+  meta: AskUserQuestionPermissionMeta | null | undefined
+): string | undefined {
+  if (!meta) return undefined;
 
-export function getAskUserQuestionDisplayTitle(meta: unknown): string | undefined {
-  const parsed = parseAskUserQuestionPermissionMeta(meta);
-  if (!parsed) return undefined;
-
-  for (const question of parsed.questions) {
+  for (const question of meta.questions) {
     const title = question.question.trim() || question.header.trim();
     if (title) return title;
   }
   return undefined;
-}
-
-export function getAskUserQuestionPermissionDisplayTitle(
-  request: RequestPermissionRequest
-): string | undefined {
-  return getAskUserQuestionDisplayTitle((request as { _meta?: unknown })._meta);
 }
 
 const isUniqueNonEmptyQuestionField = (
@@ -425,26 +388,6 @@ export function getAskUserQuestionAnswerKey(
   return String(index);
 }
 
-const getCodexOutcomeAnswers = (outcomeMeta: unknown): Record<string, unknown> | null => {
-  const codex = getCodexMeta(outcomeMeta);
-  const requestUserInput =
-    codex && isRecord(codex.requestUserInput) ? codex.requestUserInput : null;
-  return requestUserInput && isRecord(requestUserInput.answers) ? requestUserInput.answers : null;
-};
-
-const getClaudeOutcomeAnswers = (outcomeMeta: unknown): Record<string, unknown> | null => {
-  const claudeCode = getClaudeCodeMeta(outcomeMeta);
-  const askUserQuestion =
-    claudeCode && isRecord(claudeCode.askUserQuestion) ? claudeCode.askUserQuestion : null;
-  return askUserQuestion && isRecord(askUserQuestion.answers) ? askUserQuestion.answers : null;
-};
-
-const getLodyOutcomeAnswers = (outcomeMeta: unknown): Record<string, unknown> | null => {
-  const lody = getLodyMeta(outcomeMeta);
-  const elicitation = lody && isRecord(lody.elicitation) ? lody.elicitation : null;
-  return elicitation && isRecord(elicitation.answers) ? elicitation.answers : null;
-};
-
 export function extractAskUserQuestionAnswersFromOutcome(
   meta: AskUserQuestionPermissionMeta,
   outcome: { _meta?: Record<string, unknown> | null } | null | undefined
@@ -456,9 +399,15 @@ export function extractAskUserQuestionAnswersFromOutcome(
   // accept either provider-specific compatibility shape regardless of which
   // namespace the request itself used.
   const answerSources = [
-    { source: 'lody' as const, answers: getLodyOutcomeAnswers(outcome._meta) },
-    { source: 'codex' as const, answers: getCodexOutcomeAnswers(outcome._meta) },
-    { source: 'claude' as const, answers: getClaudeOutcomeAnswers(outcome._meta) },
+    { source: 'lody' as const, answers: getNestedRecord(outcome._meta, 'lody', 'elicitation', 'answers') },
+    {
+      source: 'codex' as const,
+      answers: getNestedRecord(outcome._meta, 'codex', 'requestUserInput', 'answers'),
+    },
+    {
+      source: 'claude' as const,
+      answers: getNestedRecord(outcome._meta, 'claudeCode', 'askUserQuestion', 'answers'),
+    },
   ];
   const answerSource = answerSources.find(({ answers }) => answers !== null);
   if (!answerSource?.answers) return null;
@@ -568,21 +517,27 @@ type ElicitationChoiceField = {
   multiSelect: boolean;
 };
 
+type ElicitationResponseMapping =
+  | {
+      readonly kind: 'direct';
+      readonly fieldKeys: readonly string[];
+      readonly customFieldKeys?: readonly (string | undefined)[];
+    }
+  | {
+      readonly kind: 'mapped';
+      readonly fields: readonly ElicitationChoiceField[];
+      readonly includeOtherOption: boolean;
+    };
+
 /**
  * Parsed questions retain their schema keys and private choice mappings so
  * readable permission answers can be translated back into the original form.
  */
 export type AskUserQuestionElicitation = {
-  meta: AskUserQuestionPermissionMeta;
-  fieldKeys: string[];
-  customFieldKeys?: Array<string | undefined>;
-  /** Droid's wire values are private to the active request, not displayed labels. */
-  droidFields?: ElicitationChoiceField[];
-  /** Native agy also uses private IDs, but custom answers omit the selected field. */
-  antigravityFields?: ElicitationChoiceField[];
-  autoResolutionMs?: number | null;
+  readonly meta: AskUserQuestionPermissionMeta;
+  readonly responseMapping: ElicitationResponseMapping;
   /** Non-blocking question that remains answerable across normal turn completion. */
-  delivery?: 'async';
+  readonly delivery?: 'async';
 };
 
 type EnumOptionLike = {
@@ -669,7 +624,7 @@ function parseDroidElicitation(schema: Record<string, unknown>): AskUserQuestion
   if (entries.some(([key]) => !required.includes(key))) return null;
   const consumed = new Set<string>();
   const questions: AskUserQuestion[] = [];
-  const fields: NonNullable<AskUserQuestionElicitation['droidFields']> = [];
+  const fields: ElicitationChoiceField[] = [];
   for (const [key, prop] of entries) {
     if (
       !isRecord(prop) ||
@@ -734,14 +689,13 @@ function parseDroidElicitation(schema: Record<string, unknown>): AskUserQuestion
   if (Object.keys(properties).some((key) => !consumed.has(key))) return null;
   return {
     meta: { source: 'lody', version: 1, allowCustomAnswer: true, questions },
-    fieldKeys: fields.map((field) => field.key),
-    droidFields: fields,
+    responseMapping: { kind: 'mapped', fields, includeOtherOption: true },
   };
 }
 
 /** Keep private wire IDs out of permission history and map them only on reply. */
 function buildMappedElicitationResponse(
-  fields: ElicitationChoiceField[],
+  fields: readonly ElicitationChoiceField[],
   answers: AskUserQuestionAnswers,
   includeOtherOption: boolean
 ): CreateElicitationResponse {
@@ -829,8 +783,7 @@ function parseAntigravityElicitation(
   if (Object.keys(properties).some((key) => !consumed.has(key))) return null;
   return {
     meta: { source: 'lody', version: 1, allowCustomAnswer: true, questions },
-    fieldKeys: fields.map((field) => field.key),
-    antigravityFields: fields,
+    responseMapping: { kind: 'mapped', fields, includeOtherOption: false },
   };
 }
 
@@ -862,7 +815,7 @@ export function parseAskUserQuestionElicitationRequest(
   const associatedFields = new Set<string>();
   for (const [key, prop] of entries) {
     if (!isRecord(prop)) continue;
-    const rawMeta = getLodyMeta(prop._meta)?.elicitation;
+    const rawMeta = getNestedRecord(prop._meta, 'lody')?.elicitation;
     if (isRecord(rawMeta) && rawMeta.noteFor !== undefined && rawMeta.version !== 1) return null;
     const meta = getLodyElicitationMeta(prop._meta);
     if (!meta || (meta.noteFor === undefined && meta.customAnswerFor === undefined)) continue;
@@ -971,19 +924,12 @@ export function parseAskUserQuestionElicitationRequest(
       questions,
       ...(isAsync ? { delivery: 'async' as const } : {}),
     },
-    fieldKeys,
-    ...(isLodyForm ? { customFieldKeys } : {}),
     ...(isAsync ? { delivery: 'async' as const } : {}),
-    ...(isLodyForm &&
-    (typeof requestMeta?.autoResolveAfterSeconds === 'number' ||
-      requestMeta?.autoResolveAfterSeconds === null)
-      ? {
-          autoResolutionMs:
-            requestMeta.autoResolveAfterSeconds === null
-              ? null
-              : requestMeta.autoResolveAfterSeconds * 1000,
-        }
-      : {}),
+    responseMapping: {
+      kind: 'direct',
+      fieldKeys,
+      ...(isLodyForm ? { customFieldKeys } : {}),
+    },
   };
 }
 
@@ -1006,15 +952,13 @@ export function buildAskUserQuestionElicitationResponse(
   const answers = extractAskUserQuestionAnswersFromOutcome(elicitation.meta, {
     _meta: isRecord(outcome._meta) ? outcome._meta : null,
   });
+  const mapping = elicitation.responseMapping;
   if (!answers) {
-    return elicitation.droidFields || elicitation.antigravityFields
-      ? { action: 'cancel' }
-      : { action: 'accept', content: {} };
+    return mapping.kind === 'mapped' ? { action: 'cancel' } : { action: 'accept', content: {} };
   }
-  if (elicitation.droidFields)
-    return buildMappedElicitationResponse(elicitation.droidFields, answers, true);
-  if (elicitation.antigravityFields)
-    return buildMappedElicitationResponse(elicitation.antigravityFields, answers, false);
+  if (mapping.kind === 'mapped') {
+    return buildMappedElicitationResponse(mapping.fields, answers, mapping.includeOtherOption);
+  }
 
   const content: Record<string, AskUserQuestionAnswerValue> = Object.create(null);
   elicitation.meta.questions.forEach((question, index) => {
@@ -1022,11 +966,11 @@ export function buildAskUserQuestionElicitationResponse(
       const note = answers[question.note.fieldId];
       if (typeof note === 'string') content[question.note.fieldId] = note;
     }
-    const fieldKey = elicitation.fieldKeys[index];
+    const fieldKey = mapping.fieldKeys[index];
     if (!fieldKey) return;
     const value = answers[getAskUserQuestionAnswerKey(elicitation.meta.questions, index)];
     if (value === undefined) return;
-    const customFieldKey = elicitation.customFieldKeys?.[index];
+    const customFieldKey = mapping.customFieldKeys?.[index];
     const isCustomValue =
       typeof value === 'string' &&
       question.options.length > 0 &&

@@ -1842,7 +1842,7 @@ async fn switching_providers_on_existing_session_slot_succeeds() {
     });
     let dp: Arc<dyn DataPlaneSyncPort> = hub;
     let slot = Arc::new(Mutex::new(crate::kernel_action_exec::SessionSlot::new(
-        "s-switch", false, 30_000,
+        "s-switch", false,
     )));
     let sink = crate::session_history_sink::LoroHistorySink {
         data_plane: Arc::clone(&dp),

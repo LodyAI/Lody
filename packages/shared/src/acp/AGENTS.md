@@ -24,3 +24,6 @@ Parent shared source contracts also apply.
   one or a second import creates conflicts. A change to what a replay becomes also
   changes `apps/cli-rs/crates/runtime/src/history_import` and re-records the fixtures both
   sides test against (`apps/cli/tests/history-import-goldens.test.ts`).
+- AskUserQuestion and elicitation parsers ignore any legacy provider deadline fields
+  (`autoResolveAfterSeconds`, `autoResolveAt`); human waits never auto-resolve or
+  auto-cancel on a timer ([contract](../../../../specs/permission-requests.md)).

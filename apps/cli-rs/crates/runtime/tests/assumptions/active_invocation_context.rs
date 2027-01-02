@@ -33,7 +33,6 @@ async fn active_invocation_context_enforces_encrypted_principal_and_cancel_bound
         },
         Duration::from_millis(80),
     )
-    .with_permission_timeout(Duration::from_secs(5))
     .with_e2ee_trust(Arc::clone(&trust) as Arc<dyn lody_runtime::E2eeWorkspaceTrustPort>);
 
     runtime

@@ -112,7 +112,6 @@ fn make_runner(
         Arc::new(RwLock::new(None)),
         None,
         Duration::from_secs(5),
-        Duration::from_secs(60),
         Duration::from_secs(5),
     )
     .with_data_dir(Some(data_dir.to_path_buf()))

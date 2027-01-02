@@ -1,6 +1,5 @@
 import {
   useCallback,
-  useEffect,
   useMemo,
   useRef,
   useState,
@@ -51,8 +50,6 @@ export type AskUserQuestionOption = {
   preview?: string;
 };
 
-export type AskUserQuestionSource = 'lody' | 'claude' | 'codex';
-
 export type AskUserQuestionNote = {
   fieldId: string;
   title?: string;
@@ -72,11 +69,8 @@ export type AskUserQuestion = {
 };
 
 export type AskUserQuestionPermissionMeta = {
-  source: AskUserQuestionSource;
-  version: number;
   allowCustomAnswer: boolean;
   questions: AskUserQuestion[];
-  autoResolveAt?: number;
 };
 
 export type AskUserQuestionAnswerValue = string | string[];
@@ -90,10 +84,9 @@ const isUniqueNonEmptyQuestionField = (
   value.trim().length > 0 &&
   questions.filter((question) => getValue(question) === value).length === 1;
 
-export function getAskUserQuestionAnswerKey(
-  questions: readonly AskUserQuestion[],
-  index: number
-): string {
+// Parity contract: keep key derivation identical to `packages/shared/src/acp/ask-user-question.ts`
+// (`@lody/views` stays decoupled from `@lody/shared`).
+function getAskUserQuestionAnswerKey(questions: readonly AskUserQuestion[], index: number): string {
   const question = questions[index];
   if (!question) return String(index);
 
@@ -206,16 +199,6 @@ const styles = stylex.create({
     fontVariantNumeric: 'tabular-nums',
     color: colors.tertiaryLabel,
   },
-  countdown: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: space[1],
-    fontSize: text.captionSize,
-    lineHeight: text.captionLeading,
-    fontVariantNumeric: 'tabular-nums',
-    color: colors.tertiaryLabel,
-  },
-  glyph12: { display: 'block', flexShrink: 0, width: '12px', height: '12px' },
   glyph14: { display: 'block', flexShrink: 0, width: '14px', height: '14px' },
   glyph16: { display: 'block', flexShrink: 0, width: '16px', height: '16px' },
   glyphFill: { display: 'block', width: '100%', height: '100%' },
@@ -398,14 +381,6 @@ export type AskUserQuestionDraft = {
   note?: string;
 };
 
-const hasAnyDraftActivity = (drafts: readonly AskUserQuestionDraft[]): boolean =>
-  drafts.some(
-    (entry) =>
-      entry.selectedLabels.length > 0 ||
-      entry.customAnswer.trim().length > 0 ||
-      (entry.note?.trim().length ?? 0) > 0
-  );
-
 const cloneDrafts = (drafts: readonly AskUserQuestionDraft[]): AskUserQuestionDraft[] =>
   drafts.map((entry) => ({
     selectedLabels: [...entry.selectedLabels],
@@ -448,13 +423,11 @@ const releasePointerCapture = (target: HTMLDivElement, pointerId: number) => {
 type AskUserQuestionInteractiveMode = {
   kind: 'interactive';
   isReady: boolean;
-  isPendingSubmit: boolean;
-  isPendingCancel: boolean;
-  disabled: boolean;
+  pendingAction?: 'submit' | 'cancel' | null;
+  disabled?: boolean;
   error?: string | null;
   initialDrafts?: readonly AskUserQuestionDraft[];
   initialPageIndex?: number;
-  autoResolvePaused?: boolean;
   onDraftsChange?: (drafts: readonly AskUserQuestionDraft[], pageIndex: number) => void;
   onUserActivity?: () => void;
   onSubmit: (answers: AskUserQuestionAnswers) => void;
@@ -479,7 +452,6 @@ export interface AskUserQuestionCardProps {
   meta: AskUserQuestionPermissionMeta;
   mode: AskUserQuestionCardMode;
   className?: string;
-  now?: () => number;
   renderQuestionMarkdown?: (content: string, className: string | undefined) => ReactNode;
   Dialog?: AskUserQuestionDialogPrimitives;
   Tooltip?: AskUserQuestionTooltipPrimitives;
@@ -545,19 +517,6 @@ const buildAnswers = (
   return answers;
 };
 
-const findFirstIncompleteIndex = (
-  meta: AskUserQuestionPermissionMeta,
-  drafts: AskUserQuestionDraft[]
-): number => {
-  for (let i = 0; i < meta.questions.length; i += 1) {
-    const question = meta.questions[i];
-    const draft = drafts[i];
-    if (!question || !draft) return i;
-    if (!isDraftComplete(question, draft)) return i;
-  }
-  return Math.max(0, meta.questions.length - 1);
-};
-
 // Card-level swipe keeps the gesture usable over option buttons. Editable
 // fields opt out because stealing horizontal drags there breaks cursor
 // placement and text selection.
@@ -565,13 +524,10 @@ const isEditableSwipeTarget = (target: EventTarget | null): boolean =>
   target instanceof Element &&
   Boolean(target.closest('input, textarea, select, [contenteditable="true"]'));
 
-const defaultNow = () => Date.now();
-
 export function AskUserQuestionCard({
   meta,
   mode,
   className,
-  now = defaultNow,
   renderQuestionMarkdown,
   Dialog = UiDialog,
   Tooltip = UiTooltip,
@@ -590,47 +546,29 @@ export function AskUserQuestionCard({
       : buildDraftsFromAnswers(meta, readonlyAnswers)
   );
   const [pageIndex, setPageIndex] = useState<number>(() => {
-    if (!isInteractive) return 0;
-    const maxIndex = Math.max(0, meta.questions.length - 1);
     if (
       mode.kind === 'interactive' &&
       typeof mode.initialPageIndex === 'number' &&
       Number.isFinite(mode.initialPageIndex)
     ) {
-      return Math.min(Math.max(0, Math.trunc(mode.initialPageIndex)), maxIndex);
+      return Math.min(
+        Math.max(0, Math.trunc(mode.initialPageIndex)),
+        Math.max(0, meta.questions.length - 1)
+      );
     }
-    return findFirstIncompleteIndex(meta, buildDraftsFromAnswers(meta, undefined));
+    return 0;
   });
   const draftsRef = useRef<AskUserQuestionDraft[]>(drafts);
   draftsRef.current = drafts;
   const pageIndexRef = useRef<number>(pageIndex);
   pageIndexRef.current = pageIndex;
-  const [userInteracted, setUserInteracted] = useState<boolean>(
-    () =>
-      mode.kind === 'interactive' &&
-      Boolean(mode.initialDrafts && hasAnyDraftActivity(mode.initialDrafts))
-  );
   // Description + preview live behind this modal so option rows stay one line.
   // Tracking the option object (not just an id) makes the dialog content
   // stable while it animates out after `null` is set.
   const [infoModalOption, setInfoModalOption] = useState<AskUserQuestionOption | null>(null);
-  const [autoResolveNow, setAutoResolveNow] = useState(() => now());
-
-  const isAutoResolvePaused =
-    mode.kind === 'interactive' && (mode.autoResolvePaused === true || userInteracted);
-
-  useEffect(() => {
-    if (!isInteractive || meta.autoResolveAt === undefined || isAutoResolvePaused) {
-      return undefined;
-    }
-    setAutoResolveNow(now());
-    const interval = window.setInterval(() => setAutoResolveNow(now()), 250);
-    return () => window.clearInterval(interval);
-  }, [isAutoResolvePaused, isInteractive, meta.autoResolveAt, now]);
 
   const markUserActivity = useCallback(() => {
     if (mode.kind !== 'interactive') return;
-    setUserInteracted(true);
     mode.onUserActivity?.();
   }, [mode]);
 
@@ -648,29 +586,22 @@ export function AskUserQuestionCard({
   const question = meta.questions[currentIndex];
   const draft = effectiveDrafts[currentIndex] ?? { selectedLabels: [], customAnswer: '' };
 
-  const canSubmit = useMemo(() => {
-    if (meta.questions.length === 0) return false;
-    for (let i = 0; i < meta.questions.length; i += 1) {
-      const q = meta.questions[i];
-      const d = effectiveDrafts[i];
-      if (!q || !d) return false;
-      if (!isDraftComplete(q, d)) return false;
-    }
-    return true;
-  }, [meta, effectiveDrafts]);
+  const canSubmit = useMemo(
+    () =>
+      meta.questions.length > 0 &&
+      meta.questions.every((q, i) => {
+        const d = effectiveDrafts[i];
+        return d !== undefined && isDraftComplete(q, d);
+      }),
+    [meta, effectiveDrafts]
+  );
 
-  const autoResolveSeconds =
-    meta.autoResolveAt === undefined || isAutoResolvePaused
-      ? null
-      : Math.max(0, Math.ceil((meta.autoResolveAt - autoResolveNow) / 1000));
-  const isAutoResolveExpired = autoResolveSeconds === 0;
+  const pendingAction = mode.kind === 'interactive' ? (mode.pendingAction ?? null) : null;
   const disabled =
     mode.kind !== 'interactive' ||
-    mode.disabled ||
-    mode.isPendingSubmit ||
-    mode.isPendingCancel ||
-    !mode.isReady ||
-    isAutoResolveExpired;
+    Boolean(mode.disabled) ||
+    pendingAction !== null ||
+    !mode.isReady;
   const isLast = currentIndex === total - 1;
   const isFirst = currentIndex === 0;
   const isCurrentComplete = question ? isDraftComplete(question, draft) : false;
@@ -832,12 +763,8 @@ export function AskUserQuestionCard({
       draftsRef.current = next;
       setDrafts(next);
 
-      // Single-select: auto-advance to the next unanswered question for
-      // convenience, but never auto-submit. The user must click Submit
-      // explicitly so the CRDT write (and downstream sync) happens only
-      // after they have reviewed the full set of answers — rejected:
-      // auto-submitting on the last click writes the full answer set
-      // through to the CRDT before the user can revisit earlier answers.
+      // Single-select: auto-advance to the next question for convenience, but
+      // never auto-submit so the user reviews the full set before submitting.
       const shouldAdvance =
         !question.multiSelect &&
         !question.note &&
@@ -846,7 +773,7 @@ export function AskUserQuestionCard({
       const nextPageIndex = shouldAdvance ? currentIndex + 1 : currentIndex;
       if (shouldAdvance) {
         pageIndexRef.current = nextPageIndex;
-        queueMicrotask(() => setPageIndex(nextPageIndex));
+        setPageIndex(nextPageIndex);
       }
       if (mode.kind === 'interactive') {
         markUserActivity();
@@ -968,12 +895,22 @@ export function AskUserQuestionCard({
       </div>
     ) : null;
 
-  const submitIcon =
-    mode.kind === 'interactive' && mode.isPendingSubmit ? (
-      <Spinner size="small" label={null} />
-    ) : (
-      <ArrowUp {...stylex.props(styles.glyph16)} />
-    );
+  const submitButton = (
+    <Button
+      type="button"
+      variant="secondary"
+      size="small"
+      disabled={disabled || !canSubmit}
+      onClick={() => submit(drafts)}
+    >
+      {pendingAction === 'submit' ? (
+        <Spinner size="small" label={null} />
+      ) : (
+        <ArrowUp {...stylex.props(styles.glyph16)} />
+      )}
+      {t('sessions.askQuestion.submit', 'Submit')}
+    </Button>
+  );
 
   return (
     <div
@@ -1008,20 +945,6 @@ export function AskUserQuestionCard({
               {currentIndex + 1}/{total}
             </span>
           ) : null}
-          {!isReadonly && autoResolveSeconds !== null ? (
-            <span {...stylex.props(styles.countdown)}>
-              {isAutoResolveExpired ? (
-                <Spinner size="small" label={null} />
-              ) : (
-                <Clock3 {...stylex.props(styles.glyph12)} />
-              )}
-              {isAutoResolveExpired
-                ? t('sessions.askQuestion.continuing', 'Continuing')
-                : t('sessions.askQuestion.autoContinueIn', 'Continues in {{seconds}}s', {
-                    seconds: autoResolveSeconds,
-                  })}
-            </span>
-          ) : null}
           {isReadonly ? (
             isPendingReadonly ? (
               <Badge tone="warning" icon={<Clock3 {...stylex.props(styles.glyphFill)} />}>
@@ -1033,18 +956,18 @@ export function AskUserQuestionCard({
               </Badge>
             )
           ) : null}
-          {!isReadonly && mode.kind === 'interactive' ? (
+          {mode.kind === 'interactive' ? (
             <Button
               type="button"
               variant="ghost"
               size="mini"
               icon
-              disabled={disabled && !mode.isPendingCancel}
+              disabled={disabled && pendingAction !== 'cancel'}
               onClick={mode.onCancel}
               aria-label={t('sessions.cancel', 'Cancel')}
               {...stylex.props(styles.lineButton)}
             >
-              {mode.isPendingCancel ? (
+              {pendingAction === 'cancel' ? (
                 <Spinner size="small" label={null} />
               ) : (
                 <X {...stylex.props(styles.glyphFill)} />
@@ -1200,19 +1123,8 @@ export function AskUserQuestionCard({
       {/* Custom answer is an inline option row in the list above; Submit is a
           small button (bottom-left), a discrete action rather than a full bar.
           The pager below only renders for multi-question flows. */}
-      {!isReadonly && mode.kind === 'interactive' && total === 1 ? (
-        <div {...stylex.props(styles.submitRow)}>
-          <Button
-            type="button"
-            variant="secondary"
-            size="small"
-            disabled={disabled || !canSubmit}
-            onClick={() => mode.kind === 'interactive' && submit(drafts)}
-          >
-            {submitIcon}
-            {t('sessions.askQuestion.submit', 'Submit')}
-          </Button>
-        </div>
+      {isInteractive && total === 1 ? (
+        <div {...stylex.props(styles.submitRow)}>{submitButton}</div>
       ) : null}
 
       {total > 1 ? (
@@ -1224,28 +1136,14 @@ export function AskUserQuestionCard({
 
           {PaginationDots}
 
-          {isReadonly ? (
-            <Button type="button" variant="ghost" size="small" disabled={isLast} onClick={goNext}>
-              {t('sessions.askQuestion.next', 'Next')}
-              <ChevronRight {...stylex.props(styles.glyph16)} />
-            </Button>
-          ) : isLast ? (
-            <Button
-              type="button"
-              variant="secondary"
-              size="small"
-              disabled={disabled || !canSubmit}
-              onClick={() => mode.kind === 'interactive' && submit(drafts)}
-            >
-              {submitIcon}
-              {t('sessions.askQuestion.submit', 'Submit')}
-            </Button>
+          {isInteractive && isLast ? (
+            submitButton
           ) : (
             <Button
               type="button"
               variant="ghost"
               size="small"
-              disabled={!canGoNext}
+              disabled={isReadonly ? isLast : !canGoNext}
               onClick={goNext}
             >
               {t('sessions.askQuestion.next', 'Next')}

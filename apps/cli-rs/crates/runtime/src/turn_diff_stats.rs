@@ -1856,7 +1856,6 @@ mod tests {
             None,
             Duration::from_millis(50),
             Duration::from_millis(50),
-            Duration::from_millis(50),
         );
         let sid = "s-runner";
         drop(

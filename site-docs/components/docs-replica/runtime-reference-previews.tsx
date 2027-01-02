@@ -705,8 +705,6 @@ function AskQuestionDemoCard({
   resetLabel: string;
 }) {
   const meta: AskUserQuestionPermissionMeta = {
-    source: 'lody',
-    version: 1,
     allowCustomAnswer: Boolean(question.customPlaceholder),
     questions: [
       {
@@ -741,9 +739,6 @@ function AskQuestionDemoCard({
             : {
                 kind: 'interactive',
                 isReady: true,
-                isPendingSubmit: false,
-                isPendingCancel: false,
-                disabled: false,
                 onSubmit: (answers) => setSubmittedAnswers(answers),
                 onCancel: () => {},
               }

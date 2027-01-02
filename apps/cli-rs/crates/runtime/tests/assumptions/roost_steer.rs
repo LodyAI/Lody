@@ -72,12 +72,8 @@ async fn d17_roost_steer_boundaries_exited_acp_stale_turn_restart_and_loro_uncha
     .expect("seed roost and loro sessions");
 
     let acp = Arc::new(RecordingAcpState::default());
-    let (runtime_base, _, _) = build_recording_runtime(
-        Arc::clone(&acp),
-        Arc::new(MemoryHistory::default()),
-        vec![],
-        Duration::from_secs(60),
-    );
+    let (runtime_base, _, _) =
+        build_recording_runtime(Arc::clone(&acp), Arc::new(MemoryHistory::default()), vec![]);
     let runtime = runtime_base.with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
     let rpc = runtime.session_history_rpc().expect("roost rpc");
     let caller = VerifiedPrincipal::LocalHost {
@@ -398,7 +394,6 @@ async fn d17_roost_steer_boundaries_exited_acp_stale_turn_restart_and_loro_uncha
         Arc::clone(&acp2),
         Arc::new(MemoryHistory::default()),
         vec![],
-        Duration::from_secs(60),
     );
     let rt2 = rt2_base.with_data_plane(Arc::clone(&hub2) as Arc<dyn DataPlaneSyncPort>);
     let p_restart = acp2.prompt_notify.subscribe_next();
@@ -434,7 +429,6 @@ async fn d17_roost_steer_boundaries_exited_acp_stale_turn_restart_and_loro_uncha
         Arc::clone(&acp3),
         Arc::new(MemoryHistory::default()),
         vec![],
-        Duration::from_secs(60),
     );
     let rt3 = rt3_base.with_data_plane(Arc::clone(&hub3) as Arc<dyn DataPlaneSyncPort>);
     rt3.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);

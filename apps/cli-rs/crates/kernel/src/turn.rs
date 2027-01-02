@@ -6,13 +6,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Pending user approval or AskUserQuestion prompt.
+///
+/// Invariant (`specs/permission-requests.md`): waiting for a person never times
+/// out and never auto-resolves; pending requests close only on user reply,
+/// explicit stop/cancellation, agent withdrawal, or turn completion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingPermissionRequest {
     pub request_id: String,
     pub tool_call_id: String,
     pub requested_at_ms: u64,
-    #[serde(default)]
-    pub deadline_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

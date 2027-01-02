@@ -4,9 +4,7 @@ use crate::inbox::{InboxAdmitOutcome, InboxState};
 use crate::session::dispatch::QueuePromotionAllocator;
 use crate::session::finalize::{FinalizationContext, TurnOutcome};
 use crate::session::output::{AcpOutputObservation, is_visible_acp_update, is_visible_text};
-use crate::session::policy::{
-    DEFAULT_PERMISSION_TIMEOUT_MS, can_accept_steer, effective_permission_timeout_ms,
-};
+use crate::session::policy::can_accept_steer;
 use crate::turn::{
     BufferedTurnOutput, ChildDelegationState, ChildRejectReason, PendingPermissionRequest,
     RunningTurnState, SteerFlightState,
@@ -71,8 +69,6 @@ impl SessionPhase {
 pub struct SessionState {
     pub session_id: String,
     pub workspace_encrypted: bool,
-    #[serde(default)]
-    pub permission_timeout_ms: Option<u64>,
     pub has_worktree_or_project: bool,
     pub is_delegated_child: bool,
     pub default_requester_user_id: String,
@@ -95,7 +91,6 @@ impl SessionState {
         Self {
             session_id: session_id.into(),
             workspace_encrypted,
-            permission_timeout_ms: DEFAULT_PERMISSION_TIMEOUT_MS,
             has_worktree_or_project: false,
             is_delegated_child: depth > 0,
             default_requester_user_id: String::new(),
@@ -234,16 +229,6 @@ impl SessionState {
             SessionPhase::Running(r) => r.pending_permissions.contains_key(request_id),
             _ => false,
         }
-    }
-
-    pub fn earliest_permission_deadline_ms(&self) -> Option<u64> {
-        let SessionPhase::Running(r) = &self.phase else {
-            return None;
-        };
-        r.pending_permissions
-            .values()
-            .filter_map(|p| p.deadline_ms)
-            .min()
     }
 
     pub fn live_snapshot(&self) -> SessionLiveSnapshot {
@@ -402,6 +387,7 @@ pub enum KernelEvent {
         generation: Generation,
         config_options: Value,
     },
+    /// Advances idle late-activity timers; never expires pending permissions.
     AdvanceClock {
         now_ms: u64,
     },
@@ -410,15 +396,11 @@ pub enum KernelEvent {
         request_id: String,
         tool_call_id: String,
         requested_at_ms: u64,
-        auto_resolve_at_ms: Option<u64>,
     },
     UserRepliedPermission {
         request_id: String,
         selected_option_id: Option<String>,
         cancelled: bool,
-    },
-    HoldPendingPermission {
-        request_id: String,
     },
     RequestSteer {
         invocation: FrozenTurnInvocation,
@@ -533,8 +515,6 @@ pub enum KernelAction {
         turn_id: String,
         request_id: String,
         tool_call_id: String,
-        #[serde(default)]
-        deadline_ms: Option<u64>,
     },
     ForwardPermissionReply {
         generation: Generation,
@@ -1410,33 +1390,6 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
         KernelEvent::AdvanceClock { now_ms } => {
             state.last_observed_clock_ms = state.last_observed_clock_ms.max(now_ms);
 
-            if let SessionPhase::Running(running) = &mut state.phase {
-                let expired_ids: Vec<String> = running
-                    .pending_permissions
-                    .iter()
-                    .filter(|(_, req)| req.deadline_ms.is_some_and(|dl| now_ms >= dl))
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                if !expired_ids.is_empty() {
-                    let turn_id = running.invocation.turn_id.clone();
-                    let generation = running.generation;
-                    for req_id in expired_ids {
-                        running.pending_permissions.remove(&req_id);
-                        actions.push(KernelAction::CancelPendingPermission {
-                            turn_id: turn_id.clone(),
-                            request_id: req_id,
-                            generation,
-                        });
-                    }
-                    if running.pending_permissions.is_empty() && !running.cancelling {
-                        running.current_action = Some("running".to_string());
-                        actions.push(KernelAction::PublishRunningPresence {
-                            reason: PresencePublishReason::TurnStarted,
-                        });
-                    }
-                }
-            }
-
             let mut expired_late = false;
             if let SessionPhase::Idle {
                 retained_turn: Some(retained),
@@ -1646,14 +1599,8 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
             request_id,
             tool_call_id,
             requested_at_ms,
-            auto_resolve_at_ms,
         } => {
             state.last_observed_clock_ms = state.last_observed_clock_ms.max(requested_at_ms);
-            let timeout_ms = effective_permission_timeout_ms(
-                state.permission_timeout_ms,
-                auto_resolve_at_ms,
-                requested_at_ms,
-            );
             if let SessionPhase::Running(running) = &mut state.phase
                 && running.generation == generation
             {
@@ -1668,14 +1615,12 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                     });
                     return actions;
                 }
-                let deadline_ms = timeout_ms.map(|ms| requested_at_ms.saturating_add(ms));
                 running.pending_permissions.insert(
                     request_id.clone(),
                     PendingPermissionRequest {
                         request_id: request_id.clone(),
                         tool_call_id: tool_call_id.clone(),
                         requested_at_ms,
-                        deadline_ms,
                     },
                 );
                 running.current_action = Some("waiting_permission".to_string());
@@ -1683,18 +1628,10 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                     turn_id: running.invocation.turn_id.clone(),
                     request_id,
                     tool_call_id,
-                    deadline_ms,
                 });
                 actions.push(KernelAction::PublishRunningPresence {
                     reason: PresencePublishReason::WaitingPermission,
                 });
-            }
-        }
-        KernelEvent::HoldPendingPermission { request_id } => {
-            if let SessionPhase::Running(running) = &mut state.phase
-                && let Some(req) = running.pending_permissions.get_mut(&request_id)
-            {
-                req.deadline_ms = None;
             }
         }
         KernelEvent::UserRepliedPermission {

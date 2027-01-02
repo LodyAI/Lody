@@ -981,11 +981,9 @@ export function LiveChildAttentionCard({
           mode={{
             kind: 'interactive',
             isReady,
-            disabled: false,
             error: questionError,
             initialDrafts: storedDraft?.drafts,
             initialPageIndex: storedDraft?.pageIndex,
-            autoResolvePaused: storedDraft?.engaged,
             onDraftsChange: (drafts, pageIndex) => {
               setAskUserQuestionDraft(childSessionId, activePermission.permission.requestId, {
                 sessionId: childSessionId,
@@ -1003,10 +1001,14 @@ export function LiveChildAttentionCard({
                 meta
               );
             },
-            isPendingSubmit:
-              questionSendingOptionId !== null && questionSendingOptionId === answerOptionId,
-            isPendingCancel:
-              questionSendingOptionId !== null && questionSendingOptionId === cancelOptionId,
+            pendingAction:
+              questionSendingOptionId === null
+                ? null
+                : questionSendingOptionId === answerOptionId
+                  ? 'submit'
+                  : questionSendingOptionId === cancelOptionId
+                    ? 'cancel'
+                    : null,
             onSubmit: (answers: AskUserQuestionAnswers) => {
               if (!answerOptionId) return;
               setQuestionError(null);

@@ -987,7 +987,6 @@ fn build_recording_runtime(
     acp_state: Arc<RecordingAcpState>,
     history: Arc<MemoryHistory>,
     encrypted_ws: Vec<WorkspaceId>,
-    perm_timeout: Duration,
 ) -> (DaemonRuntime, Arc<RecordingInbox>, Arc<ConfigurableEngine>) {
     let mid = MachineId("m_rec".to_string());
     let engine = Arc::new(ConfigurableEngine::new(encrypted_ws));
@@ -1005,8 +1004,7 @@ fn build_recording_runtime(
             ..crate::support::noop_deps(mid.clone())
         },
         Duration::from_millis(80),
-    )
-    .with_permission_timeout(perm_timeout);
+    );
     (runtime, inbox, engine)
 }
 
@@ -1040,7 +1038,6 @@ async fn both_execution_paths_mount_only_the_current_turns_selected_mcp_servers(
         Arc::clone(&acp),
         Arc::new(MemoryHistory::default()),
         Vec::new(),
-        Duration::from_secs(60),
     );
     let runtime = runtime
         .with_data_plane(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>)
@@ -1301,12 +1298,8 @@ async fn active_session(is_roost: bool) -> ActiveSession {
     )
     .unwrap();
     let acp = Arc::new(RecordingAcpState::default());
-    let (runtime, _, _) = build_recording_runtime(
-        Arc::clone(&acp),
-        Arc::new(MemoryHistory::default()),
-        vec![],
-        Duration::from_secs(60),
-    );
+    let (runtime, _, _) =
+        build_recording_runtime(Arc::clone(&acp), Arc::new(MemoryHistory::default()), vec![]);
     let runtime = runtime.with_data_plane(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>);
     runtime.set_offered_message_wait(std::time::Duration::ZERO);
     let changes = Arc::new(SessionChanges(WatchSignal::default()));
@@ -1696,12 +1689,8 @@ async fn permission_replies_stay_on_the_original_turn_and_tool_across_replay_and
 async fn cancel_replies_permission_cancelled_strictly_before_cancel_turn() {
     let acp_state = Arc::new(RecordingAcpState::default());
     let history = Arc::new(MemoryHistory::default());
-    let (runtime, _, _) = build_recording_runtime(
-        Arc::clone(&acp_state),
-        Arc::clone(&history),
-        Vec::new(),
-        Duration::from_secs(60),
-    );
+    let (runtime, _, _) =
+        build_recording_runtime(Arc::clone(&acp_state), Arc::clone(&history), Vec::new());
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: Some(1),
         account_id: None,
@@ -1811,88 +1800,11 @@ async fn cancel_replies_permission_cancelled_strictly_before_cancel_turn() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn permission_timeout_auto_cancels_via_configured_deadline_and_auto_resolve_at() {
-    let acp_state = Arc::new(RecordingAcpState::default());
-    let history = Arc::new(MemoryHistory::default());
-    let (runtime, _, _) = build_recording_runtime(
-        Arc::clone(&acp_state),
-        Arc::clone(&history),
-        Vec::new(),
-        Duration::from_secs(60),
-    );
-    let caller = VerifiedPrincipal::LocalHost {
-        caller_pid: Some(1),
-        account_id: None,
-    };
-    let ws = WorkspaceId("ws_perm_to".to_string());
-    let sid = SessionId("s_perm_to".to_string());
-
-    runtime
-        .execute_async(
-            &caller,
-            AppCommand::CreateSession {
-                mcp_server_ids: Vec::new(),
-                workspace_id: ws.clone(),
-                session_id: sid.clone(),
-                turn_id: TurnId("t_perm_to".to_string()),
-                local_project_id: None,
-                base_branch: None,
-                new_branch: None,
-                use_worktree: false,
-                adapter_id: "ok".to_string(),
-                custom_acp: None,
-                prompt: "ask".to_string(),
-                title: None,
-                mode_id: None,
-                model_id: None,
-            },
-        )
-        .await
-        .expect("create");
-
-    let handle = runtime.session_handle(&ws, &sid).expect("actor");
-    wait_for_running_or_idle(&handle, true).await;
-    let acp_sink = wait_for_acp_sink(&acp_state).await;
-
-    // autoResolveAt already in the past relative to wall clock -> fires immediately without waiting 60s.
-    let notified = acp_state.reply_notify.subscribe_next();
-    acp_sink.on_acp_event(AcpInboundEvent::PermissionRequest {
-        request_id: "perm_auto".to_string(),
-        tool_call_id: "tc_auto".to_string(),
-        title: "Confirm?".to_string(),
-        options: vec![json!({
-            "optionId": "allow_once",
-            "autoResolveAt": 1,
-        })],
-        meta: None,
-    });
-    tokio::time::timeout(Duration::from_secs(2), notified)
-        .await
-        .expect("autoResolveAt permission timeout fired quickly");
-
-    let actions = acp_state.actions.lock().expect("actions").clone();
-    assert!(actions.contains(&"reply_permission:perm_auto:cancelled".to_string()));
-
-    acp_sink.on_acp_event(AcpInboundEvent::MessageChunk {
-        text: "continued after timeout".to_string(),
-    });
-    acp_sink.on_acp_event(AcpInboundEvent::PromptFinished {
-        stop_reason: "end_turn".to_string(),
-    });
-    wait_for_running_or_idle(&handle, false).await;
-    runtime.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn silent_no_output_records_failed_with_agent_no_output_notice() {
     let acp_state = Arc::new(RecordingAcpState::default());
     let history = Arc::new(MemoryHistory::default());
-    let (runtime, _, _) = build_recording_runtime(
-        Arc::clone(&acp_state),
-        Arc::clone(&history),
-        Vec::new(),
-        Duration::from_secs(60),
-    );
+    let (runtime, _, _) =
+        build_recording_runtime(Arc::clone(&acp_state), Arc::clone(&history), Vec::new());
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: Some(1),
         account_id: None,
@@ -1974,7 +1886,6 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
         Arc::clone(&acp_state),
         Arc::clone(&history),
         vec![ws_enc.clone()],
-        Duration::from_secs(60),
     );
     let temp = tempfile::tempdir().unwrap();
     let dp = lody_engine::LoroEngineHub::open_dir(temp.path(), MachineId("m_rec".into())).unwrap();
@@ -2196,12 +2107,8 @@ async fn blocking_steer_runs_off_worker_and_does_not_block_cancel_session() {
     let (steer_release_tx, steer_release_rx) = std::sync::mpsc::channel();
     *acp_state.steer_gate.lock().expect("steer_gate") = Some(steer_release_rx);
     let history = Arc::new(MemoryHistory::default());
-    let (runtime, _, _) = build_recording_runtime(
-        Arc::clone(&acp_state),
-        Arc::clone(&history),
-        Vec::new(),
-        Duration::from_secs(60),
-    );
+    let (runtime, _, _) =
+        build_recording_runtime(Arc::clone(&acp_state), Arc::clone(&history), Vec::new());
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: Some(1),
         account_id: None,
@@ -2299,8 +2206,7 @@ async fn roost_history_rpc_copy_history_and_cursor_pagination_roundtrip_with_lor
 
     let acp_state = Arc::new(RecordingAcpState::default());
     let history = Arc::new(MemoryHistory::default());
-    let (runtime_base, _, _) =
-        build_recording_runtime(acp_state, history, Vec::new(), Duration::from_secs(60));
+    let (runtime_base, _, _) = build_recording_runtime(acp_state, history, Vec::new());
     let hub = LoroEngineHub::in_memory(MachineId("m_roost_rpc".to_string()));
     let engine = RepoEngineClient::new(Arc::clone(&hub));
     let ws = WorkspaceId("ws_roost_rpc".to_string());
@@ -2614,12 +2520,8 @@ async fn saved_custom_acp_launch_config_survives_reopen_through_first_turn_start
 
     let reopened = reopen_hub(temp.path(), mid).await;
     let acp = Arc::new(RecordingAcpState::default());
-    let (runtime, _, _) = build_recording_runtime(
-        Arc::clone(&acp),
-        Arc::new(MemoryHistory::default()),
-        vec![],
-        Duration::from_secs(60),
-    );
+    let (runtime, _, _) =
+        build_recording_runtime(Arc::clone(&acp), Arc::new(MemoryHistory::default()), vec![]);
     let runtime = runtime.with_data_plane(Arc::clone(&reopened) as Arc<dyn DataPlaneSyncPort>);
     runtime.set_offered_message_wait(std::time::Duration::ZERO);
     let prompt_sent = acp.prompt_notify.subscribe_next();
@@ -2780,12 +2682,8 @@ async fn unmigrated_private_only_turn_launches_and_migrated_empty_store_rejects_
     .unwrap();
 
     let acp = Arc::new(RecordingAcpState::default());
-    let (runtime, _, _) = build_recording_runtime(
-        Arc::clone(&acp),
-        Arc::new(MemoryHistory::default()),
-        vec![],
-        Duration::from_secs(60),
-    );
+    let (runtime, _, _) =
+        build_recording_runtime(Arc::clone(&acp), Arc::new(MemoryHistory::default()), vec![]);
     let runtime = runtime.with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
     runtime.set_offered_message_wait(std::time::Duration::ZERO);
     let caller = VerifiedPrincipal::LocalHost {
@@ -2939,7 +2837,6 @@ async fn unmigrated_private_only_turn_launches_and_migrated_empty_store_rejects_
         Arc::clone(&acp_reopen),
         Arc::new(MemoryHistory::default()),
         vec![],
-        Duration::from_secs(60),
     );
     let runtime_reopen =
         runtime_reopen.with_data_plane(Arc::clone(&reopened) as Arc<dyn DataPlaneSyncPort>);

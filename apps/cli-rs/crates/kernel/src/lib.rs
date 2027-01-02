@@ -52,16 +52,14 @@ pub use schedule::{
     validate_trigger,
 };
 pub use session::{
-    AcpOutputObservation, CANCEL_TAIL, DEFAULT_CANCEL_DRAIN_TIMEOUT_MS,
-    DEFAULT_PERMISSION_TIMEOUT_MS, FinalizationContext, FinalizationStage,
-    INTERRUPTED_TURN_CONTINUATION_ID_PREFIX, INTERRUPTED_TURN_CONTINUATION_TEXT, KernelAction,
-    KernelEvent, QueuePromotionAllocator, SessionLiveSnapshot, SessionPhase, SessionState,
-    StartupProcessingRecoveryAction, StartupProcessingRecoveryInput, TurnOutcome,
+    AcpOutputObservation, CANCEL_TAIL, DEFAULT_CANCEL_DRAIN_TIMEOUT_MS, FinalizationContext,
+    FinalizationStage, INTERRUPTED_TURN_CONTINUATION_ID_PREFIX, INTERRUPTED_TURN_CONTINUATION_TEXT,
+    KernelAction, KernelEvent, QueuePromotionAllocator, SessionLiveSnapshot, SessionPhase,
+    SessionState, StartupProcessingRecoveryAction, StartupProcessingRecoveryInput, TurnOutcome,
     allows_stale_acp_pre_event_retry, can_accept_steer, cancel_id_to_marker,
     canonical_cancel_marker, deterministic_delegation_receipt_batch_id,
-    deterministic_delegation_receipt_id, effective_permission_timeout_ms, is_visible_acp_update,
-    plan_delegated_receipt, plan_finalization, plan_startup_processing_recovery, step,
-    turn_id_matches_target,
+    deterministic_delegation_receipt_id, is_visible_acp_update, plan_delegated_receipt,
+    plan_finalization, plan_startup_processing_recovery, step, turn_id_matches_target,
 };
 pub use turn::{
     BufferedTurnOutput, ChildDelegationState, ChildRejectReason, PendingPermissionRequest,

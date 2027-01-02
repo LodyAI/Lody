@@ -162,12 +162,8 @@ async fn loro_and_roost_dispatch_align_references_local_images_attachments_and_c
     .expect("seed machine owner and session metas");
 
     let acp = Arc::new(RecordingAcpState::default());
-    let (runtime, _, _) = build_recording_runtime(
-        Arc::clone(&acp),
-        Arc::new(MemoryHistory::default()),
-        vec![],
-        Duration::from_secs(60),
-    );
+    let (runtime, _, _) =
+        build_recording_runtime(Arc::clone(&acp), Arc::new(MemoryHistory::default()), vec![]);
     let runtime = runtime
         .with_data_dir(temp.path().to_path_buf())
         .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);

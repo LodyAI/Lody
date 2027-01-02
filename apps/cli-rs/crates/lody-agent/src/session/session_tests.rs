@@ -36,7 +36,6 @@ fn ask_user_question_elicitation_bridges_answer_cancel_and_decline() {
             raw_id: json!(90),
             params: params.clone(),
             property_order: Vec::new(),
-            now_ms: 1_000,
         })
         .unwrap();
     assert!(matches!(
@@ -85,7 +84,6 @@ fn ask_user_question_elicitation_bridges_answer_cancel_and_decline() {
             raw_id: json!(91),
             params: json!({ "mode": "url", "url": "https://example.com" }),
             property_order: Vec::new(),
-            now_ms: 1_000,
         })
         .unwrap();
     assert!(matches!(
@@ -100,7 +98,6 @@ fn ask_user_question_elicitation_bridges_answer_cancel_and_decline() {
             raw_id: json!(92),
             params,
             property_order: Vec::new(),
-            now_ms: 1_000,
         })
         .unwrap(),
     );
@@ -147,7 +144,6 @@ fn async_elicitation_survives_turn_cancel_and_cancels_on_close() {
             raw_id: json!(101),
             params: params.clone(),
             property_order: Vec::new(),
-            now_ms: 1_000,
         })
         .unwrap();
     assert!(matches!(
@@ -197,7 +193,6 @@ fn async_elicitation_survives_turn_cancel_and_cancels_on_close() {
             raw_id: json!(102),
             params,
             property_order: Vec::new(),
-            now_ms: 2_000,
         })
         .unwrap(),
     );

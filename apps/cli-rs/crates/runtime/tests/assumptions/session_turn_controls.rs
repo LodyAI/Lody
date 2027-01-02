@@ -6,12 +6,8 @@ async fn d04_session_actor_ignores_stale_turn_id_dedups_cancel_id_and_honors_pau
     let history = Arc::new(MemoryHistory::default());
     let ws = WorkspaceId("ws_d04_actor".to_string());
     let sid = SessionId("s_d04_actor".to_string());
-    let (runtime, inbox, _) = build_recording_runtime(
-        Arc::clone(&acp_state),
-        Arc::clone(&history),
-        vec![],
-        Duration::from_secs(60),
-    );
+    let (runtime, inbox, _) =
+        build_recording_runtime(Arc::clone(&acp_state), Arc::clone(&history), vec![]);
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: Some(1),
         account_id: None,
@@ -218,12 +214,8 @@ async fn d04_session_actor_subagent_cancel_validates_parent_turn_without_pausing
     let history = Arc::new(MemoryHistory::default());
     let ws = WorkspaceId("ws_d04_sub".to_string());
     let sid = SessionId("s_d04_sub".to_string());
-    let (runtime, inbox, _) = build_recording_runtime(
-        Arc::clone(&acp_state),
-        Arc::clone(&history),
-        vec![],
-        Duration::from_secs(60),
-    );
+    let (runtime, inbox, _) =
+        build_recording_runtime(Arc::clone(&acp_state), Arc::clone(&history), vec![]);
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: Some(1),
         account_id: None,
@@ -339,12 +331,8 @@ async fn d04_loro_runner_rpc_meta_and_doc_cancel_target_id_dedup_pause_inbox_and
     let history = Arc::new(MemoryHistory::default());
     let ws = WorkspaceId("ws_d04_loro".to_string());
     let sid = SessionId("s_d04_loro".to_string());
-    let (runtime_base, inbox, _) = build_recording_runtime(
-        Arc::clone(&acp_state),
-        Arc::clone(&history),
-        vec![],
-        Duration::from_secs(60),
-    );
+    let (runtime_base, inbox, _) =
+        build_recording_runtime(Arc::clone(&acp_state), Arc::clone(&history), vec![]);
     let dp = Arc::new(StubDataPlane::default());
     dp.seed_agent_config(&ws.0, "m_rec", "builtin", "ok");
     dp.session_metas.lock().expect("metas").insert(
@@ -1909,7 +1897,6 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
         },
         Duration::from_millis(80),
     )
-    .with_permission_timeout(Duration::from_secs(60))
     .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
 
     let rpc = runtime.session_history_rpc().expect("roost rpc");

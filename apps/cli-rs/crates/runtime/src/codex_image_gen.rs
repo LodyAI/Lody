@@ -887,7 +887,7 @@ mod tests {
             worktree: None,
             data_dir: None,
         };
-        let slot = Arc::new(Mutex::new(SessionSlot::new("sess-p", false, 30_000)));
+        let slot = Arc::new(Mutex::new(SessionSlot::new("sess-p", false)));
         let ctx = ImageGenUploadContext {
             deps,
             data_plane: Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>,
