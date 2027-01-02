@@ -946,7 +946,7 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
           systemPrompt: started.client.supportsSystemPrompt(),
           rateLimits: started.client.getRateLimitsCapability(),
           acknowledgedSteer: started.client.supportsAcknowledgedSteer(),
-          steerConfigPolicy: started.client.getAcknowledgedSteerCapability()?.configPolicy,
+          steerConfigPolicy: started.client.getAcknowledgedSteerCapability?.()?.configPolicy,
           goalActions: started.client.getGoalCapability()?.actions.slice(),
           agent: { cliType: this.config.agentCliType, agentType: this.config.agentType },
         });
