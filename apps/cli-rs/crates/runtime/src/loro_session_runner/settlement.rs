@@ -3,7 +3,7 @@ use crate::kernel_action_exec::SessionSlot;
 use crate::session_history_sink::{
     LoroHistorySink, SessionHistorySink, finish_loro_simple_failure,
 };
-use lody_kernel::{SessionPhase, TurnOutcome, TurnTerminalReason};
+use lody_kernel::{SessionPhase, TurnOutcome, TurnTerminalReason, turn_id_matches_target};
 use lody_ports::WorkspaceId;
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -189,9 +189,12 @@ impl LoroSessionRunner {
                 let assistant = guard.active_assistant_id.as_ref()?;
                 // Applied steers replace the kernel invocation. The assistant
                 // and the original processingUserMsgId still denote this run.
-                (expected == active
-                    || expected == assistant
-                    || guard.in_flight_turn_id.as_deref() == Some(expected))
+                (turn_id_matches_target(active, expected)
+                    || turn_id_matches_target(assistant, expected)
+                    || guard
+                        .in_flight_turn_id
+                        .as_deref()
+                        .is_some_and(|in_flight| turn_id_matches_target(in_flight, expected)))
                 .then(|| (assistant.clone(), active.clone()))
             })
     }
