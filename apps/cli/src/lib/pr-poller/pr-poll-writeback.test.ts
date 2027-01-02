@@ -201,6 +201,113 @@ describe('planPullRequestMetaWrite', () => {
   });
 });
 
+describe('planAssociation fork discovery guard', () => {
+  // Branch discovery queries a bare headRefName, so a direct checkout on a
+  // repository default branch matches every fork sharing that name (issue #2957).
+  it('does not adopt a merged fork PR found by bare branch-name discovery', () => {
+    const forkSyncPr = obs(39, {
+      url: 'https://github.com/lodyai/lody/pull/39',
+      status: 'merged',
+      headRefName: 'main',
+      baseRefName: 'main',
+      headRepository: 'loro-dev/lody',
+      updatedAt: '2026-08-26T12:07:19Z',
+    });
+    expect(
+      planAssociation({
+        meta: undefined,
+        observations: [],
+        discovered: [forkSyncPr],
+        runtimeBranch: 'main',
+      })
+    ).toBeNull();
+  });
+
+  it('does not adopt an open fork PR whose head branch equals its base branch', () => {
+    const openSyncPr = obs(41, {
+      url: 'https://github.com/lodyai/lody/pull/41',
+      status: 'open',
+      headRefName: 'main',
+      baseRefName: 'main',
+      headRepository: 'infinitemoonx/upcpocketx',
+    });
+    expect(
+      planAssociation({
+        meta: undefined,
+        observations: [],
+        discovered: [openSyncPr],
+        runtimeBranch: 'main',
+      })
+    ).toBeNull();
+  });
+
+  it('still adopts an open fork PR from a feature branch', () => {
+    const forkFeaturePr = obs(3, {
+      url: 'https://github.com/lodyai/lody/pull/3',
+      status: 'open',
+      headRefName: 'feat/x',
+      baseRefName: 'main',
+      headRepository: 'joei4cm/lody',
+    });
+    expect(
+      planAssociation({
+        meta: undefined,
+        observations: [],
+        discovered: [forkFeaturePr],
+        runtimeBranch: 'feat/x',
+      })?.prNumber
+    ).toBe(3);
+  });
+
+  it('still adopts a same-repository terminal PR on the runtime branch', () => {
+    const sameRepoMerged = obs(4, {
+      url: URL_1,
+      status: 'merged',
+      headRefName: 'feat/x',
+      baseRefName: 'main',
+      headRepository: 'owner/repo',
+    });
+    expect(
+      planAssociation({
+        meta: undefined,
+        observations: [],
+        discovered: [sameRepoMerged],
+        runtimeBranch: 'feat/x',
+      })?.prNumber
+    ).toBe(4);
+  });
+
+  it('keeps refreshing an already-associated fork PR that has since merged', () => {
+    const forkUrl = 'https://github.com/lodyai/lody/pull/7';
+    const meta = makeMeta({ pullRequests: [{ url: forkUrl, status: 'open' }] });
+    const mergedForkPr = obs(7, {
+      url: forkUrl,
+      status: 'merged',
+      headRefName: 'feat/x',
+      baseRefName: 'main',
+      headRepository: 'joei4cm/lody',
+    });
+    // The refresh path applies the observed lifecycle to the association.
+    expect(
+      planPullRequestMetaWrite({
+        meta,
+        observations: [mergedForkPr],
+        runtimeBranch: 'feat/x',
+        nowSec: NOW_SEC,
+      })?.pullRequests
+    ).toEqual([{ url: forkUrl, status: 'merged' }]);
+    // Branch discovery must not re-adopt it as a NEW association either.
+    expect(
+      planAssociation({
+        meta,
+        observations: [mergedForkPr],
+        discovered: [mergedForkPr],
+        runtimeBranch: 'feat/x',
+      })
+    ).toBeNull();
+  });
+});
+
 describe('Project group repository ordering', () => {
   it('selects a current PR within the polled repository without moving another repository', () => {
     const other = 'https://github.com/owner/api/pull/99';

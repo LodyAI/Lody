@@ -44,6 +44,7 @@ const PR_FIELDS = `      number
       isDraft
       updatedAt
       headRefName
+      baseRefName
       headRefOid
       headRepository { nameWithOwner }
       mergeable
