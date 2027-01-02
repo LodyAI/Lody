@@ -129,6 +129,36 @@ impl ShellGroupGuard {
         drop(self.child.wait());
         self.armed = false;
     }
+
+    fn wait_for_exit_or_kill(&mut self, timeout: Duration, clock: &dyn ClockPort) {
+        let deadline_ms = clock
+            .now_monotonic_ms()
+            .as_u64()
+            .saturating_add(timeout.as_millis() as u64);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => {
+                    // The shell exited on its own; leave any background jobs
+                    // started by rc files running.
+                    self.armed = false;
+                    return;
+                }
+                Err(_) => {
+                    self.terminate_and_reap();
+                    return;
+                }
+                Ok(None) => {
+                    let now_ms = clock.now_monotonic_ms().as_u64();
+                    if now_ms >= deadline_ms {
+                        self.terminate_and_reap();
+                        return;
+                    }
+                    let remaining = Duration::from_millis(deadline_ms - now_ms);
+                    std::thread::sleep(Duration::from_millis(10).min(remaining));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -148,6 +178,7 @@ fn run_shell_attempt(
     interactive: bool,
     base_env: &BTreeMap<String, String>,
     timeout: Duration,
+    clock: &dyn ClockPort,
 ) -> AttemptOutcome {
     use std::os::unix::process::CommandExt;
 
@@ -198,14 +229,9 @@ fn run_shell_attempt(
         drop(tx.send(buf));
     });
 
+    let started_ms = clock.now_monotonic_ms().as_u64();
     let buf = match rx.recv_timeout(timeout) {
-        Ok(bytes) => {
-            // Kill the entire process group so neither an interactive shell nor
-            // grandchildren spawned by rc files linger after the delimiter.
-            guard.terminate_and_reap();
-            drop(reader.join());
-            bytes
-        }
+        Ok(bytes) => bytes,
         Err(_) => {
             guard.terminate_and_reap();
             // Do not join the reader thread on timeout: a grandchild outside the
@@ -214,12 +240,24 @@ fn run_shell_attempt(
         }
     };
     if buf.len() > MAX_OUTPUT_BYTES {
+        guard.terminate_and_reap();
+        drop(reader.join());
         return AttemptOutcome::TimedOutOrTooLarge;
     }
     let text = String::from_utf8_lossy(&buf);
     match parse_login_shell_env_output(&text) {
-        Some(parsed) => AttemptOutcome::Complete(restore_probe_env(parsed, base_env)),
-        None => AttemptOutcome::UnavailableOrFailed,
+        Some(parsed) => {
+            let elapsed_ms = clock.now_monotonic_ms().as_u64().saturating_sub(started_ms);
+            let remaining = timeout.saturating_sub(Duration::from_millis(elapsed_ms));
+            guard.wait_for_exit_or_kill(remaining, clock);
+            drop(reader.join());
+            AttemptOutcome::Complete(restore_probe_env(parsed, base_env))
+        }
+        None => {
+            guard.terminate_and_reap();
+            drop(reader.join());
+            AttemptOutcome::UnavailableOrFailed
+        }
     }
 }
 
@@ -275,7 +313,13 @@ pub fn probe_login_shell_env_with_shells(
                 return None;
             }
             let remaining = Duration::from_millis(deadline_ms - now_ms);
-            match run_shell_attempt(shell, true, base_env, interactive_attempt_budget(remaining)) {
+            match run_shell_attempt(
+                shell,
+                true,
+                base_env,
+                interactive_attempt_budget(remaining),
+                clock,
+            ) {
                 AttemptOutcome::Complete(env) => return Some(env),
                 AttemptOutcome::UnavailableOrFailed => continue,
                 AttemptOutcome::TimedOutOrTooLarge => {
@@ -289,7 +333,7 @@ pub fn probe_login_shell_env_with_shells(
                         return None;
                     }
                     let fb_remaining = Duration::from_millis(deadline_ms - fb_now_ms);
-                    match run_shell_attempt(shell, false, base_env, fb_remaining) {
+                    match run_shell_attempt(shell, false, base_env, fb_remaining, clock) {
                         AttemptOutcome::Complete(env) => return Some(env),
                         AttemptOutcome::TimedOutOrTooLarge => {
                             lody_telemetry::tracing::debug!(
@@ -449,12 +493,14 @@ mod tests {
     use tempfile::TempDir;
 
     #[cfg(unix)]
-    #[allow(clippy::disallowed_methods)]
     struct TestClock(std::time::Instant);
 
     #[cfg(unix)]
     impl TestClock {
-        #[allow(clippy::disallowed_methods)]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test drives real OS shell child timeouts against monotonic elapsed time"
+        )]
         fn new() -> Self {
             Self(std::time::Instant::now())
         }
@@ -563,7 +609,10 @@ printf '%s' '_LODY_SHELL_ENV_DELIMITER_'
 
     #[cfg(unix)]
     #[test]
-    #[allow(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "polls real OS process exit after SIGKILL timeout cleanup"
+    )]
     fn timeout_kills_shell_process_group_including_grandchildren() {
         let tmp = TempDir::new().unwrap();
         let grandchild_pid_file = tmp.path().join("grandchild.pid");
@@ -580,7 +629,9 @@ wait
             ),
         );
         let base = BTreeMap::new();
-        let outcome = run_shell_attempt(&fake_shell, true, &base, Duration::from_millis(400));
+        let clock = TestClock::new();
+        let outcome =
+            run_shell_attempt(&fake_shell, true, &base, Duration::from_millis(400), &clock);
         assert!(matches!(outcome, AttemptOutcome::TimedOutOrTooLarge));
         let pid_raw: i32 = fs::read_to_string(&grandchild_pid_file)
             .expect("grandchild pid file written")
@@ -604,6 +655,47 @@ wait
         assert!(
             !alive,
             "grandchild process {pid_raw} survived login_shell_env timeout"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn success_leaves_rc_background_process_alive() {
+        let tmp = TempDir::new().unwrap();
+        let bg_pid_file = tmp.path().join("bg.pid");
+        let pid_path = bg_pid_file.to_string_lossy().into_owned();
+        let fake_shell = write_script(
+            &tmp,
+            "rc-bg-daemon",
+            &format!(
+                r#"
+sleep 30 </dev/null >/dev/null 2>&1 &
+echo $! > '{pid_path}'
+printf '%s' '_LODY_SHELL_ENV_DELIMITER_'
+printf 'FROM_SHELL=alive\0PATH=/custom/bin:/usr/bin\0'
+printf '%s' '_LODY_SHELL_ENV_DELIMITER_'
+exit 0
+"#
+            ),
+        );
+        let base = BTreeMap::new();
+        let clock = TestClock::new();
+        let outcome = run_shell_attempt(&fake_shell, true, &base, Duration::from_secs(2), &clock);
+        let AttemptOutcome::Complete(env) = outcome else {
+            panic!("expected Complete outcome");
+        };
+        assert_eq!(env.get("FROM_SHELL").map(String::as_str), Some("alive"));
+        let pid_raw: i32 = fs::read_to_string(&bg_pid_file)
+            .expect("background pid file written")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        let pid = rustix::process::Pid::from_raw(pid_raw).expect("positive pid");
+        let alive = rustix::process::test_kill_process(pid).is_ok();
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        assert!(
+            alive,
+            "background process {pid_raw} started by rc file was killed after successful probe"
         );
     }
 }
