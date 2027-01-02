@@ -79,7 +79,7 @@ impl DaemonRuntime {
 }
 
 impl LoroSessionRunner {
-    pub(super) fn queue_step(
+    pub(crate) fn queue_step(
         &self,
         ws: &WorkspaceId,
         sid: &str,
@@ -237,7 +237,7 @@ impl LoroSessionRunner {
             .is_some())
     }
 
-    async fn decide_queue_operation(
+    pub(crate) async fn decide_queue_operation(
         &self,
         ws: &WorkspaceId,
         request: &QueueRequest,
@@ -338,6 +338,9 @@ impl LoroSessionRunner {
             // Own the wake-up independently, including while a prompt is running.
             self.start_handoff(ws, sid, user, Some(guard));
         } else {
+            if progress.changed && matches!(request.command, QueueCommand::Enqueue { .. }) {
+                self.unpause_session_inbox(ws, sid);
+            }
             self.schedule_session_drain(ws.clone(), sid.into());
         }
         Ok(receipt)
