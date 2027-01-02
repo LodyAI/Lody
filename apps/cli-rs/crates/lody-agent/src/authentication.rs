@@ -21,13 +21,14 @@ use lody_ports::{
     PortResult, SequentialIdGenerator, VirtualClock,
 };
 use lody_telemetry::ResultObserveExt as _;
+use parking_lot::{Condvar, Mutex};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufReader, Read, Write};
 use std::path::Path;
 use std::process::{ChildStdin, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
@@ -177,13 +178,13 @@ impl ActiveAuthHandle {
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
         {
-            let mut slot = self.interaction.lock().expect("auth interaction lock");
+            let mut slot = self.interaction.lock();
             if let Some(pending) = slot.as_mut() {
                 pending.reply = Some(InteractionReply::Cancel);
             }
             self.interaction_cv.notify_all();
         }
-        let mut stdin_guard = self.stdin.lock().expect("auth stdin lock");
+        let mut stdin_guard = self.stdin.lock();
         drop(stdin_guard.take());
     }
 
@@ -192,7 +193,7 @@ impl ActiveAuthHandle {
         if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.contains(['\r', '\n', '\0']) {
             return false;
         }
-        let mut stdin_guard = self.stdin.lock().expect("auth stdin lock");
+        let mut stdin_guard = self.stdin.lock();
         if stdin_guard.is_some() {
             if !self.accepts_code.swap(false, Ordering::SeqCst) {
                 return false;
@@ -207,7 +208,7 @@ impl ActiveAuthHandle {
             }
         }
         drop(stdin_guard);
-        let mut slot = self.interaction.lock().expect("auth interaction lock");
+        let mut slot = self.interaction.lock();
         if let Some(pending) = slot.as_mut() {
             pending.reply = Some(InteractionReply::Accept {
                 method_id: None,
@@ -220,7 +221,7 @@ impl ActiveAuthHandle {
     }
 
     fn submit_input(&self, interaction_id: &str, raw_input: &str) -> bool {
-        let mut slot = self.interaction.lock().expect("auth interaction lock");
+        let mut slot = self.interaction.lock();
         let Some(pending) = slot.as_mut() else {
             return false;
         };
@@ -258,7 +259,7 @@ impl ActiveAuthHandle {
     }
 
     fn begin_interaction(&self, interaction_id: &str) -> bool {
-        let mut slot = self.interaction.lock().expect("auth interaction lock");
+        let mut slot = self.interaction.lock();
         if slot.is_some() {
             return false;
         }
@@ -275,7 +276,7 @@ impl ActiveAuthHandle {
         timeout: Duration,
         clock: &dyn ClockPort,
     ) -> InteractionReply {
-        let mut slot = self.interaction.lock().expect("auth interaction lock");
+        let mut slot = self.interaction.lock();
         let already_registered = slot
             .as_ref()
             .is_some_and(|pending| pending.id == interaction_id);
@@ -301,14 +302,10 @@ impl ActiveAuthHandle {
                 *slot = None;
                 return InteractionReply::Cancel;
             }
-            let (guard, _) = self
-                .interaction_cv
-                .wait_timeout(
-                    slot,
-                    Duration::from_millis(remaining_ms).min(Duration::from_millis(250)),
-                )
-                .expect("auth interaction cv");
-            slot = guard;
+            self.interaction_cv.wait_for(
+                &mut slot,
+                Duration::from_millis(remaining_ms).min(Duration::from_millis(250)),
+            );
         }
     }
 }
@@ -629,9 +626,7 @@ struct ActiveAuthGuard<'a> {
 
 impl Drop for ActiveAuthGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.active.lock() {
-            guard.remove(&self.request_id);
-        }
+        self.active.lock().remove(&self.request_id);
     }
 }
 
@@ -653,12 +648,7 @@ impl AcpAuthCoordinator {
             AcpAuthenticateAction::Cancel {
                 authentication_request_id,
             } => {
-                let handle = self
-                    .active
-                    .lock()
-                    .expect("auth map lock")
-                    .get(authentication_request_id)
-                    .cloned();
+                let handle = self.active.lock().get(authentication_request_id).cloned();
                 if let Some(h) = handle {
                     h.cancel();
                     Ok(AcpAuthenticateOutcome {
@@ -688,12 +678,7 @@ impl AcpAuthCoordinator {
                 authentication_request_id,
                 authorization_code,
             } => {
-                let handle = self
-                    .active
-                    .lock()
-                    .expect("auth map lock")
-                    .get(authentication_request_id)
-                    .cloned();
+                let handle = self.active.lock().get(authentication_request_id).cloned();
                 if let Some(h) = handle {
                     let accepted = h.submit_code(authorization_code);
                     Ok(AcpAuthenticateOutcome {
@@ -729,12 +714,7 @@ impl AcpAuthCoordinator {
                 interaction_id,
                 authentication_input,
             } => {
-                let handle = self
-                    .active
-                    .lock()
-                    .expect("auth map lock")
-                    .get(authentication_request_id)
-                    .cloned();
+                let handle = self.active.lock().get(authentication_request_id).cloned();
                 if let Some(h) = handle {
                     let accepted = h.submit_input(interaction_id, authentication_input);
                     Ok(AcpAuthenticateOutcome {
@@ -774,7 +754,7 @@ impl AcpAuthCoordinator {
                 };
                 let handle = ActiveAuthHandle::new(cfg.agent_type.clone());
                 {
-                    let mut active = self.active.lock().expect("auth map lock");
+                    let mut active = self.active.lock();
                     if active.contains_key(&request.request_id)
                         || active.values().any(|v| v.agent_type == cfg.agent_type)
                     {
@@ -1002,7 +982,7 @@ fn run_builtin_cli_auth(
         os_errno: e.raw_os_error(),
     })?;
     let child_pid = child.id();
-    *handle.stdin.lock().expect("auth stdin lock") = child.stdin.take();
+    *handle.stdin.lock() = child.stdin.take();
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -1072,7 +1052,7 @@ fn run_builtin_cli_auth(
 
     loop {
         if handle.cancelled.load(Ordering::SeqCst) {
-            let stdin = handle.stdin.lock().expect("auth stdin lock").take();
+            let stdin = handle.stdin.lock().take();
             graceful_shutdown_standalone_child(child, stdin);
             on_progress(base_progress(request_id, agent_type, "cancelled"));
             return Ok(AcpAuthenticateOutcome {
@@ -1087,7 +1067,7 @@ fn run_builtin_cli_auth(
             });
         }
         if clock.now_monotonic_ms() >= deadline {
-            let stdin = handle.stdin.lock().expect("auth stdin lock").take();
+            let stdin = handle.stdin.lock().take();
             graceful_shutdown_standalone_child(child, stdin);
             let err_msg = format!("{agent_type} login timed out");
             let mut ev = base_progress(request_id, agent_type, "error");
@@ -1122,7 +1102,7 @@ fn run_builtin_cli_auth(
         }
     }
 
-    drop(handle.stdin.lock().expect("auth stdin lock").take());
+    drop(handle.stdin.lock().take());
     let status = match child_exit_status {
         Some(st) => {
             cleanup_standalone_pgid(child_pid);
@@ -1691,7 +1671,7 @@ process.exit(0);
             &handle,
             &clock,
             &move |ev| {
-                events_cb.lock().expect("events lock").push(ev);
+                events_cb.lock().push(ev);
             },
         )
         .expect("builtin auth outcome");
@@ -1812,7 +1792,7 @@ process.stdin.on("end", () => {
                         "second submit must be rejected after stdin closes"
                     );
                 }
-                events_cb.lock().expect("events lock").push(ev);
+                events_cb.lock().push(ev);
             },
         )
         .expect("builtin auth outcome");
@@ -1821,7 +1801,6 @@ process.stdin.on("end", () => {
         assert_eq!(outcome.disposition, "authenticated");
         let auth_events: Vec<_> = events
             .lock()
-            .expect("events lock")
             .iter()
             .filter(|e| e.status == "authorization")
             .cloned()
@@ -1915,19 +1894,13 @@ rl.on("line", (line) => {
                         method_id: Some("api-key".to_string()),
                     },
                 },
-                &move |ev| events_cb.lock().expect("events").push(ev),
+                &move |ev| events_cb.lock().push(ev),
             )
             .expect("auth outcome");
         assert!(started.elapsed() < Duration::from_secs(10));
         assert!(!out.success);
         assert_eq!(out.error.as_deref(), Some("elicitation=decline"));
-        assert!(
-            events
-                .lock()
-                .expect("events")
-                .iter()
-                .all(|e| e.status != "input-required")
-        );
+        assert!(events.lock().iter().all(|e| e.status != "input-required"));
     }
 
     #[test]
@@ -2038,7 +2011,7 @@ process.stdout.write("Open " + url + "\n");"#,
             "req-auth-nobrowser",
             &handle,
             &VirtualClock::default(),
-            &move |ev| events_cb.lock().expect("events lock").push(ev),
+            &move |ev| events_cb.lock().push(ev),
         )
         .expect("builtin auth outcome");
 
@@ -2062,12 +2035,6 @@ process.stdout.write("Open " + url + "\n");"#,
                 .is_some_and(|n| n.starts_with("lody-auth-nobrowser-"))
         );
         assert!(!shim_dir.exists());
-        assert!(
-            events
-                .lock()
-                .expect("events lock")
-                .iter()
-                .any(|ev| ev.status == "authorization")
-        );
+        assert!(events.lock().iter().any(|ev| ev.status == "authorization"));
     }
 }

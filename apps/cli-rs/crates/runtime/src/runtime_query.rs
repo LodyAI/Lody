@@ -170,7 +170,10 @@ impl DaemonRuntime {
                         true,
                     )
                     .await?;
-                let session_id = sid_opt.expect("require_target enforced");
+                let session_id = sid_opt.ok_or_else(|| {
+                    lody_telemetry::tracing::error!("require_target returned no session_id");
+                    PortError::new(PortErrorKind::Internal, "missing_target_session_id")
+                })?;
                 let scope = AutomationWorkspaceScope {
                     machine_id: self.deps.machine_id.clone(),
                     workspace_id,

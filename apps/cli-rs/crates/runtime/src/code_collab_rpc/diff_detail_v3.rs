@@ -2873,7 +2873,10 @@ fn load_verified_handle_range(
     };
 
     let bytes = match &handle.source {
-        DiffHandleSource::Disk { .. } => unreachable!(),
+        DiffHandleSource::Disk { .. } => {
+            lody_telemetry::tracing::error!("disk diff handle reached blob reconstruction path");
+            return Ok(HandleLoadOutcome::ItemError(CodeCollabV3ErrorCode::Unavailable, false));
+        }
         DiffHandleSource::PatchBytes(arc) => Arc::clone(arc),
         DiffHandleSource::GitBlob { oid } => {
             match ctx.reconstruct_coalesced(key, || {

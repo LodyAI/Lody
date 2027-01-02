@@ -142,11 +142,11 @@ impl ApplicationService for DaemonRuntime {
     }
 
     fn execute(&self, caller: &VerifiedPrincipal, cmd: AppCommand) -> PortResult<AppResponse> {
-        if matches!(cmd, AppCommand::DeliverSessionInbox { .. }) {
-            enforce_command_policy(caller, &cmd)?;
-            let AppCommand::DeliverSessionInbox { req } = cmd else {
-                unreachable!();
-            };
+        if let AppCommand::DeliverSessionInbox { req } = cmd {
+            enforce_command_policy(
+                caller,
+                &AppCommand::DeliverSessionInbox { req: req.clone() },
+            )?;
             let owner_user_id = caller
                 .effective_user_id()
                 .map(|u| u.0.clone())

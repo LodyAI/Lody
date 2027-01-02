@@ -320,17 +320,19 @@ pub fn parse_today_markdown(input: &str) -> Vec<TodayParsedFragment> {
             None
         };
         if heading.is_some() || setext.is_some() {
-            let (level, raw_text) = match (&heading, &setext) {
-                (Some(caps), _) => (group(caps, 1).len(), group(caps, 2).to_string()),
-                (None, Some(caps)) => (
+            let Some((level, raw_text)) = (match (&heading, &setext) {
+                (Some(caps), _) => Some((group(caps, 1).len(), group(caps, 2).to_string())),
+                (None, Some(caps)) => Some((
                     if group(caps, 1).starts_with('=') {
                         1
                     } else {
                         2
                     },
                     line.trim().to_string(),
-                ),
-                (None, None) => unreachable!("guarded above"),
+                )),
+                (None, None) => None,
+            }) else {
+                continue;
             };
             while builder
                 .headings
