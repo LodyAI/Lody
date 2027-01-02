@@ -1,5 +1,11 @@
 import * as stylex from '@stylexjs/stylex';
-import { BOT_CLIENT_COMMANDS, type BotActionSpec, type BotCardKind } from '@lody/shared';
+import {
+  BOT_CLIENT_COMMANDS,
+  type BotActionSpec,
+  type BotCardKind,
+  type BotInboxAttachment,
+  type SessionId,
+} from '@lody/shared';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
@@ -32,6 +38,7 @@ import { Tooltip } from '@/ui/armed-overlays';
 import { useEffect, useState, type ReactElement } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { ResolvedBotAction, ResolvedBotProactiveCard } from './bot-action-engine';
+import { BotAttachmentList } from './bot-attachment-list';
 
 const REDUCED_MOTION = '@media (prefers-reduced-motion: reduce)';
 const COLLAPSE_EASE = 'cubic-bezier(0.2, 0, 0, 1)';
@@ -641,6 +648,9 @@ export function BotProactiveCard({
   card,
   hasBubbleBody = true,
   superseded = false,
+  attachments,
+  sessionId,
+  onOpenLink,
   onExecuteAction,
   onCustomReply,
   onDismiss,
@@ -648,6 +658,9 @@ export function BotProactiveCard({
   card: ResolvedBotProactiveCard;
   hasBubbleBody?: boolean;
   superseded?: boolean;
+  attachments?: readonly BotInboxAttachment[];
+  sessionId?: SessionId;
+  onOpenLink?: (href: string, label?: string) => boolean;
   onExecuteAction?: (action: BotActionSpec) => Promise<void> | void;
   onCustomReply?: () => void;
   onDismiss?: () => Promise<void> | void;
@@ -845,6 +858,13 @@ export function BotProactiveCard({
           >
             <div {...stylex.props(styles.collapseInner)}>
               <div {...stylex.props(styles.collapsePad)}>
+                {attachments?.length && sessionId ? (
+                  <BotAttachmentList
+                    attachments={attachments}
+                    sessionId={sessionId}
+                    onOpenLink={onOpenLink}
+                  />
+                ) : null}
                 <BotDecisionOptionsList
                   actions={card.actions}
                   inFlightId={inFlightId}

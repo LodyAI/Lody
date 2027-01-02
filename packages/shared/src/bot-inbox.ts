@@ -497,6 +497,11 @@ const validateOptionAnswer = (
   );
 };
 
+export const normalizeBotInboxAttachments = (
+  raw: unknown,
+  strict = false
+): BotInboxAttachment[] | undefined => normalizeAttachments(raw, strict);
+
 export function normalizeBotInboxCardDoc(
   raw: unknown,
   fallbackId?: string
