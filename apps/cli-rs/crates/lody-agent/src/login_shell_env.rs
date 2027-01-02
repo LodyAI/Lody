@@ -111,12 +111,46 @@ enum AttemptOutcome {
 }
 
 #[cfg(unix)]
+struct ShellGroupGuard {
+    child: std::process::Child,
+    armed: bool,
+}
+
+#[cfg(unix)]
+impl ShellGroupGuard {
+    fn kill_group(&self) {
+        if let Some(pgid) = rustix::process::Pid::from_raw(self.child.id() as i32) {
+            let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+        }
+    }
+
+    fn terminate_and_reap(&mut self) {
+        self.kill_group();
+        drop(self.child.wait());
+        self.armed = false;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ShellGroupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.kill_group();
+            drop(self.child.wait());
+            self.armed = false;
+        }
+    }
+}
+
+#[cfg(unix)]
 fn run_shell_attempt(
     shell: &str,
     interactive: bool,
     base_env: &BTreeMap<String, String>,
     timeout: Duration,
 ) -> AttemptOutcome {
+    use std::os::unix::process::CommandExt;
+
     let flag = if interactive { "-ilc" } else { "-lc" };
     let script = probe_script(shell, interactive);
     let mut cmd = Command::new(shell);
@@ -125,6 +159,7 @@ fn run_shell_attempt(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .process_group(0)
         .env_clear();
     for (k, v) in base_env {
         cmd.env(k, v);
@@ -132,13 +167,13 @@ fn run_shell_attempt(
     for (k, v) in PROBE_ENV {
         cmd.env(k, v);
     }
-    let mut child = match cmd.spawn() {
+    let child = match cmd.spawn() {
         Ok(c) => c,
         Err(_) => return AttemptOutcome::UnavailableOrFailed,
     };
-    let Some(mut stdout) = child.stdout.take() else {
-        drop(child.kill());
-        drop(child.wait());
+    let mut guard = ShellGroupGuard { child, armed: true };
+    let Some(mut stdout) = guard.child.stdout.take() else {
+        guard.terminate_and_reap();
         return AttemptOutcome::UnavailableOrFailed;
     };
 
@@ -165,15 +200,16 @@ fn run_shell_attempt(
 
     let buf = match rx.recv_timeout(timeout) {
         Ok(bytes) => {
-            drop(child.wait());
+            // Kill the entire process group so neither an interactive shell nor
+            // grandchildren spawned by rc files linger after the delimiter.
+            guard.terminate_and_reap();
             drop(reader.join());
             bytes
         }
         Err(_) => {
-            drop(child.kill());
-            drop(child.wait());
-            // Do not join the reader thread on timeout: a grandchild spawned by
-            // the shell may still hold the stdout pipe open past the deadline.
+            guard.terminate_and_reap();
+            // Do not join the reader thread on timeout: a grandchild outside the
+            // process group could still hold the stdout pipe open past the deadline.
             return AttemptOutcome::TimedOutOrTooLarge;
         }
     };
@@ -523,5 +559,51 @@ printf '%s' '_LODY_SHELL_ENV_DELIMITER_'
         let expected_clone = expected.clone();
         cache.warmup_with(move || Some(expected_clone));
         assert_eq!(cache.get_if_warmed(Duration::from_secs(2)), Some(expected));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn timeout_kills_shell_process_group_including_grandchildren() {
+        let tmp = TempDir::new().unwrap();
+        let grandchild_pid_file = tmp.path().join("grandchild.pid");
+        let pid_path = grandchild_pid_file.to_string_lossy().into_owned();
+        let fake_shell = write_script(
+            &tmp,
+            "hanging-with-child",
+            &format!(
+                r#"
+sleep 30 &
+echo $! > '{pid_path}'
+wait
+"#
+            ),
+        );
+        let base = BTreeMap::new();
+        let outcome = run_shell_attempt(&fake_shell, true, &base, Duration::from_millis(400));
+        assert!(matches!(outcome, AttemptOutcome::TimedOutOrTooLarge));
+        let pid_raw: i32 = fs::read_to_string(&grandchild_pid_file)
+            .expect("grandchild pid file written")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        let pid = rustix::process::Pid::from_raw(pid_raw).expect("positive pid");
+        // Reaping is async in the kernel after SIGKILL; poll briefly instead of sleeping blindly.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut alive = true;
+        while std::time::Instant::now() < deadline {
+            if rustix::process::test_kill_process(pid).is_err() {
+                alive = false;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        if alive {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+        assert!(
+            !alive,
+            "grandchild process {pid_raw} survived login_shell_env timeout"
+        );
     }
 }
