@@ -1,4 +1,5 @@
 import type { MessageContent } from '../ai';
+import { isAsyncAskUserQuestionPermissionMeta } from '../acp/ask-user-question';
 
 import type { SessionEntry as SessionHistoryInput } from './domain';
 
@@ -93,19 +94,25 @@ export const markAssistantTurnFinished = (
     endedAt: number;
     permissionWaitMs?: number | undefined;
     force?: boolean;
+    /** Keep non-blocking async questions open across normal turn completion. */
+    preserveAsyncQuestions?: boolean;
   }
 ): SessionHistoryInput[] => {
-  const { turnId, endedAt, permissionWaitMs } = options;
+  const { turnId, endedAt, permissionWaitMs, preserveAsyncQuestions } = options;
   for (let i = history.length - 1; i >= 0; i--) {
     const entry = history[i];
     if (entry && entry.role === 'assistant' && (!turnId || entry.id === turnId)) {
-      // A terminal turn cannot retain an actionable question. The existing
+      // A terminal turn cannot retain an actionable blocking question. The existing
       // history subscription releases its permission waiter from this outcome.
       for (const item of entry.items ?? []) {
         if (
           item.type === 'tool_call' &&
           item.permissionRequest &&
-          !item.permissionRequest.outcome
+          !item.permissionRequest.outcome &&
+          !(
+            preserveAsyncQuestions === true &&
+            isAsyncAskUserQuestionPermissionMeta(item.permissionRequest._meta)
+          )
         ) {
           item.permissionRequest = { ...item.permissionRequest, outcome: { outcome: 'cancelled' } };
         }

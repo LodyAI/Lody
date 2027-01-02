@@ -76,6 +76,7 @@ import {
 import { MessageListErrorFallback } from '@/components/sessions/message-list-error-fallback';
 import {
   SessionChatInputArea,
+  restorePendingSendDraftToSessionCaches,
   type SessionChatInputAreaHandle,
   type SessionSendMessageOptions,
 } from '@/components/sessions/session-chat-input-area';
@@ -579,6 +580,8 @@ export const BotChatSurface = memo(
       userId: currentUserId,
       supported:
         !isArchivedSession && (sessionMachine?.protocolCapabilities?.pendingInteractions ?? 0) >= 1,
+      holdSupported:
+        !isArchivedSession && (sessionMachine?.protocolCapabilities?.pendingInteractions ?? 0) >= 2,
       visible: isVisible,
       connection: sessionMachineOnlineStatus,
       status: liveSessionStatus?.type,
@@ -1199,6 +1202,28 @@ export const BotChatSurface = memo(
               <FloatingPermissionRequest
                 onRespond={() => {
                   void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
+                }}
+                onRecoveredDraft={(text) => {
+                  const restoredDraft = {
+                    text,
+                    mentions: [],
+                    images: [],
+                    files: [],
+                    commentReferences: [],
+                    visualAnnotationReferences: [],
+                  };
+                  const applied = inputAreaRef.current
+                    ? inputAreaRef.current.restorePendingSendDraft(restoredDraft)
+                    : false;
+                  if (!applied) {
+                    restorePendingSendDraftToSessionCaches(session.id, restoredDraft);
+                  }
+                  toast.info(
+                    t(
+                      'sessions.askQuestion.draftRecovered',
+                      'Question closed — your typed text was moved to the message box.'
+                    )
+                  );
                 }}
                 liftAboveKeyboard={isMobile}
                 sessionId={session.id}

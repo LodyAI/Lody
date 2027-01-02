@@ -4,7 +4,7 @@ use super::*;
 use lody_ports::{PermissionDecision, PortError, PortErrorKind};
 use sha2::{Digest, Sha256};
 
-fn current(slot: &SessionSlot) -> impl Iterator<Item = (&String, &PendingPermMeta)> {
+fn current_turn_scoped(slot: &SessionSlot) -> impl Iterator<Item = (&String, &PendingPermMeta)> {
     slot.pending_perm_meta.iter().filter(|(id, meta)| {
         matches!(&slot.state.phase, SessionPhase::Running(running)
             if !running.cancelling && running.generation == meta.owner.generation
@@ -12,12 +12,65 @@ fn current(slot: &SessionSlot) -> impl Iterator<Item = (&String, &PendingPermMet
     })
 }
 
+fn current_async(slot: &SessionSlot) -> impl Iterator<Item = (&String, &PendingPermMeta)> {
+    let live_instance = slot
+        .warm
+        .as_ref()
+        .filter(|w| !w.exited.load(Ordering::SeqCst))
+        .map(|w| w.instance_id.as_str());
+    slot.async_elicitations
+        .iter()
+        .filter_map(move |(id, entry)| {
+            if live_instance == Some(entry.agent_instance_id.as_str()) {
+                Some((id, &entry.perm))
+            } else {
+                None
+            }
+        })
+}
+
+fn strip_auto_resolve_fields(obj: &mut serde_json::Map<String, Value>) {
+    obj.remove("autoResolveAtEpochSeconds");
+    obj.remove("autoResolveAt");
+    obj.remove("autoResolveAfterSeconds");
+}
+
+fn strip_auto_resolve_meta(tool_call: &mut Value) {
+    let Some(meta) = tool_call
+        .get_mut("permissionRequest")
+        .and_then(|pr| pr.get_mut("_meta"))
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    if let Some(lody_elic) = meta
+        .get_mut("lody")
+        .and_then(|l| l.get_mut("elicitation"))
+        .and_then(Value::as_object_mut)
+    {
+        strip_auto_resolve_fields(lody_elic);
+    }
+    if let Some(v2_elic) = meta
+        .get_mut("ai.lody/elicitation")
+        .and_then(Value::as_object_mut)
+    {
+        strip_auto_resolve_fields(v2_elic);
+    }
+    if let Some(codex_req) = meta
+        .get_mut("codex")
+        .and_then(|c| c.get_mut("requestUserInput"))
+        .and_then(Value::as_object_mut)
+    {
+        strip_auto_resolve_fields(codex_req);
+    }
+}
+
 impl LoroSessionRunner {
     pub(crate) async fn session_interactions(
         &self,
         ws: &WorkspaceId,
         sid: &str,
-        reply: Option<&Value>,
+        command: &lody_app::SessionInteractionCommand,
     ) -> PortResult<Value> {
         if ws.0.is_empty() || ws.0 == "*" || sid.trim().is_empty() {
             return Err(PortError::new(
@@ -30,18 +83,74 @@ impl LoroSessionRunner {
             .lock()
             .get(&(ws.0.clone(), sid.to_owned()))
             .cloned();
-        let Some(reply) = reply else {
-            let mut pending = slot
-                .map(|slot| {
-                    current(&slot.lock())
-                        .map(|(_, m)| m.interaction.clone())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            pending.sort_by_key(|p| p.created_at);
-            return Ok(
-                json!({"type":"session/list-interactions_response","sessionId":sid,"pending":pending}),
-            );
+        let reply = match command {
+            lody_app::SessionInteractionCommand::List => {
+                let mut pending = slot
+                    .map(|slot| {
+                        let guard = slot.lock();
+                        current_turn_scoped(&guard)
+                            .chain(current_async(&guard))
+                            .map(|(_, m)| m.interaction.clone())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                pending.sort_by_key(|p| p.created_at);
+                return Ok(
+                    json!({"type":"session/list-interactions_response","sessionId":sid,"pending":pending}),
+                );
+            }
+            lody_app::SessionInteractionCommand::Hold(hold) => {
+                let interaction_id = hold["interactionId"].as_str().unwrap_or_default();
+                let request_id = hold["requestId"].as_str().unwrap_or_default();
+                let turn_id = hold["turnId"].as_str().unwrap_or_default();
+                let hold_result = |disposition: &str| {
+                    Ok(json!({
+                        "type":"session/hold-interaction_response",
+                        "sessionId":sid,
+                        "interactionId":interaction_id,
+                        "disposition":disposition
+                    }))
+                };
+                if interaction_id.is_empty() || request_id.is_empty() {
+                    return hold_result("stale");
+                }
+                let Some(slot) = slot else {
+                    return hold_result("stale");
+                };
+                let mut guard = slot.lock();
+                let is_turn_scoped = current_turn_scoped(&guard).any(|(id, m)| {
+                    id.as_str() == request_id
+                        && m.interaction.interaction_id == interaction_id
+                        && m.interaction.turn_id == turn_id
+                });
+                if is_turn_scoped {
+                    if let Some(meta) = guard.pending_perm_meta.get_mut(request_id) {
+                        strip_auto_resolve_meta(&mut meta.interaction.tool_call);
+                    }
+                    let _ = self.step_locked(
+                        &mut guard,
+                        sid,
+                        KernelEvent::HoldPendingPermission {
+                            request_id: request_id.to_owned(),
+                        },
+                        "hold_pending_permission",
+                    );
+                    return hold_result("held");
+                }
+                let is_async = current_async(&guard).any(|(id, m)| {
+                    id.as_str() == request_id
+                        && m.interaction.interaction_id == interaction_id
+                        && m.interaction.turn_id == turn_id
+                });
+                if is_async {
+                    if let Some(entry) = guard.async_elicitations.get_mut(request_id) {
+                        strip_auto_resolve_meta(&mut entry.perm.interaction.tool_call);
+                    }
+                    return hold_result("held");
+                }
+                return hold_result("stale");
+            }
+            lody_app::SessionInteractionCommand::Respond(reply) => reply,
         };
         let response_id = reply["responseId"].as_str().unwrap_or_default();
         let result = |disposition: &str| {
@@ -65,11 +174,14 @@ impl LoroSessionRunner {
             if guard.interaction_receipts.contains(&digest) {
                 return result("accepted");
             }
-            let Some((_, meta)) = current(&guard).find(|(id, m)| {
-                id.as_str() == request_id
-                    && reply["interactionId"] == m.interaction.interaction_id
-                    && reply["turnId"] == m.interaction.turn_id
-            }) else {
+            let Some((_, meta)) = current_turn_scoped(&guard)
+                .chain(current_async(&guard))
+                .find(|(id, m)| {
+                    id.as_str() == request_id
+                        && reply["interactionId"] == m.interaction.interaction_id
+                        && reply["turnId"] == m.interaction.turn_id
+                })
+            else {
                 return result("stale");
             };
             meta.clone()

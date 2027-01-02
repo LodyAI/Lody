@@ -573,7 +573,7 @@ impl ApplicationService for DaemonRuntime {
         caller: &VerifiedPrincipal,
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
-        reply: Option<&Value>,
+        command: &lody_app::SessionInteractionCommand,
     ) -> PortResult<Value> {
         self.ensure_connected_member_plaintext_workspace(caller, workspace_id)?;
         let runner = self.loro_runner.as_ref().ok_or_else(|| {
@@ -581,7 +581,7 @@ impl ApplicationService for DaemonRuntime {
         })?;
         self.block_on_sync(
             "Session runner unavailable",
-            runner.session_interactions(workspace_id, &session_id.0, reply),
+            runner.session_interactions(workspace_id, &session_id.0, command),
         )
     }
 

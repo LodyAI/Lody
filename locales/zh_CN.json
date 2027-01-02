@@ -2632,6 +2632,7 @@
   "sessions.askQuestion.noteLabel": "补充说明（可选）",
   "sessions.askQuestion.continuing": "正在继续",
   "sessions.askQuestion.counter": "问题 {{current}}/{{total}}",
+  "sessions.askQuestion.draftRecovered": "提问已关闭，你输入的内容已保留到输入框中。",
   "sessions.askQuestion.goToQuestion": "前往第 {{n}} 题",
   "sessions.askQuestion.next": "下一题",
   "sessions.askQuestion.prev": "上一题",

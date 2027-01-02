@@ -1429,6 +1429,13 @@ pub trait LocalE2eeControlPort: Send + Sync {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum SessionInteractionCommand {
+    List,
+    Respond(Value),
+    Hold(Value),
+}
+
 pub trait ApplicationService: Send + Sync {
     fn execute(&self, caller: &VerifiedPrincipal, cmd: AppCommand) -> PortResult<AppResponse>;
     fn query(&self, caller: &VerifiedPrincipal, query: AppQuery) -> PortResult<AppResponse>;
@@ -1599,7 +1606,7 @@ pub trait ApplicationService: Send + Sync {
         _caller: &VerifiedPrincipal,
         _workspace_id: &WorkspaceId,
         _session_id: &SessionId,
-        _reply: Option<&Value>,
+        _command: &SessionInteractionCommand,
     ) -> PortResult<Value> {
         Err(PortError::new(
             PortErrorKind::Unavailable,

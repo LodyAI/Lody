@@ -2749,6 +2749,7 @@
   "sessions.askQuestion.noteLabel": "補充說明（選填）",
   "sessions.askQuestion.continuing": "正在繼續",
   "sessions.askQuestion.counter": "問題 {{current}}/{{total}}",
+  "sessions.askQuestion.draftRecovered": "提問已關閉，你輸入的內容已保留到輸入框中。",
   "sessions.askQuestion.goToQuestion": "前往第 {{n}} 題",
   "sessions.askQuestion.next": "下一題",
   "sessions.askQuestion.prev": "上一題",

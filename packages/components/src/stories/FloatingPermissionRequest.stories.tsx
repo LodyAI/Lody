@@ -688,6 +688,13 @@ function UnhydratedApproval() {
       }
       if (command.action === 'list')
         return { type: 'session/list-interactions_response', sessionId, pending };
+      if (command.action === 'hold')
+        return {
+          type: 'session/hold-interaction_response',
+          sessionId,
+          interactionId: command.hold.interactionId,
+          disposition: 'held',
+        };
       const { reply } = command;
       if (
         reply.interactionId !== pending[0]?.interactionId ||

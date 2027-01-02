@@ -392,11 +392,37 @@ const styles = stylex.create({
   },
 });
 
-type DraftAnswer = {
+export type AskUserQuestionDraft = {
   selectedLabels: string[];
   customAnswer: string;
   note?: string;
 };
+
+const hasAnyDraftActivity = (drafts: readonly AskUserQuestionDraft[]): boolean =>
+  drafts.some(
+    (entry) =>
+      entry.selectedLabels.length > 0 ||
+      entry.customAnswer.trim().length > 0 ||
+      (entry.note?.trim().length ?? 0) > 0
+  );
+
+const cloneDrafts = (drafts: readonly AskUserQuestionDraft[]): AskUserQuestionDraft[] =>
+  drafts.map((entry) => ({
+    selectedLabels: [...entry.selectedLabels],
+    customAnswer: entry.customAnswer,
+    ...(entry.note !== undefined ? { note: entry.note } : {}),
+  }));
+
+const IGNORED_ACTIVITY_KEYS = new Set([
+  'Shift',
+  'Meta',
+  'Alt',
+  'Control',
+  'Tab',
+  'Escape',
+  'CapsLock',
+  'OS',
+]);
 
 type SwipeState = {
   pointerId: number;
@@ -426,6 +452,11 @@ type AskUserQuestionInteractiveMode = {
   isPendingCancel: boolean;
   disabled: boolean;
   error?: string | null;
+  initialDrafts?: readonly AskUserQuestionDraft[];
+  initialPageIndex?: number;
+  autoResolvePaused?: boolean;
+  onDraftsChange?: (drafts: readonly AskUserQuestionDraft[], pageIndex: number) => void;
+  onUserActivity?: () => void;
   onSubmit: (answers: AskUserQuestionAnswers) => void;
   onCancel: () => void;
 };
@@ -457,7 +488,7 @@ export interface AskUserQuestionCardProps {
 const buildDraftsFromAnswers = (
   meta: AskUserQuestionPermissionMeta,
   answers: AskUserQuestionAnswers | undefined
-): DraftAnswer[] =>
+): AskUserQuestionDraft[] =>
   meta.questions.map((question, index) => {
     const noteValue = question.note ? answers?.[question.note.fieldId] : undefined;
     const note = typeof noteValue === 'string' ? noteValue : '';
@@ -486,7 +517,7 @@ const buildDraftsFromAnswers = (
 
 const getDraftAnswerValue = (
   question: AskUserQuestion,
-  draft: DraftAnswer
+  draft: AskUserQuestionDraft
 ): AskUserQuestionAnswerValue | null => {
   const custom = draft.customAnswer.trim();
   if (custom) return custom;
@@ -495,12 +526,12 @@ const getDraftAnswerValue = (
   return question.multiSelect ? labels : (labels[0] ?? null);
 };
 
-const isDraftComplete = (question: AskUserQuestion, draft: DraftAnswer): boolean =>
+const isDraftComplete = (question: AskUserQuestion, draft: AskUserQuestionDraft): boolean =>
   getDraftAnswerValue(question, draft) !== null;
 
 const buildAnswers = (
   meta: AskUserQuestionPermissionMeta,
-  drafts: DraftAnswer[]
+  drafts: AskUserQuestionDraft[]
 ): AskUserQuestionAnswers | null => {
   const answers: AskUserQuestionAnswers = Object.create(null);
   for (const [index, question] of meta.questions.entries()) {
@@ -516,7 +547,7 @@ const buildAnswers = (
 
 const findFirstIncompleteIndex = (
   meta: AskUserQuestionPermissionMeta,
-  drafts: DraftAnswer[]
+  drafts: AskUserQuestionDraft[]
 ): number => {
   for (let i = 0; i < meta.questions.length; i += 1) {
     const question = meta.questions[i];
@@ -553,11 +584,31 @@ export function AskUserQuestionCard({
   const swipeStateRef = useRef<SwipeState | null>(null);
   const suppressClickUntilRef = useRef(0);
 
-  const [drafts, setDrafts] = useState<DraftAnswer[]>(() =>
-    buildDraftsFromAnswers(meta, readonlyAnswers)
+  const [drafts, setDrafts] = useState<AskUserQuestionDraft[]>(() =>
+    mode.kind === 'interactive' && mode.initialDrafts?.length === meta.questions.length
+      ? cloneDrafts(mode.initialDrafts)
+      : buildDraftsFromAnswers(meta, readonlyAnswers)
   );
-  const [pageIndex, setPageIndex] = useState<number>(() =>
-    isInteractive ? findFirstIncompleteIndex(meta, buildDraftsFromAnswers(meta, undefined)) : 0
+  const [pageIndex, setPageIndex] = useState<number>(() => {
+    if (!isInteractive) return 0;
+    const maxIndex = Math.max(0, meta.questions.length - 1);
+    if (
+      mode.kind === 'interactive' &&
+      typeof mode.initialPageIndex === 'number' &&
+      Number.isFinite(mode.initialPageIndex)
+    ) {
+      return Math.min(Math.max(0, Math.trunc(mode.initialPageIndex)), maxIndex);
+    }
+    return findFirstIncompleteIndex(meta, buildDraftsFromAnswers(meta, undefined));
+  });
+  const draftsRef = useRef<AskUserQuestionDraft[]>(drafts);
+  draftsRef.current = drafts;
+  const pageIndexRef = useRef<number>(pageIndex);
+  pageIndexRef.current = pageIndex;
+  const [userInteracted, setUserInteracted] = useState<boolean>(
+    () =>
+      mode.kind === 'interactive' &&
+      Boolean(mode.initialDrafts && hasAnyDraftActivity(mode.initialDrafts))
   );
   // Description + preview live behind this modal so option rows stay one line.
   // Tracking the option object (not just an id) makes the dialog content
@@ -565,12 +616,23 @@ export function AskUserQuestionCard({
   const [infoModalOption, setInfoModalOption] = useState<AskUserQuestionOption | null>(null);
   const [autoResolveNow, setAutoResolveNow] = useState(() => now());
 
+  const isAutoResolvePaused =
+    mode.kind === 'interactive' && (mode.autoResolvePaused === true || userInteracted);
+
   useEffect(() => {
-    if (!isInteractive || meta.autoResolveAt === undefined) return undefined;
+    if (!isInteractive || meta.autoResolveAt === undefined || isAutoResolvePaused) {
+      return undefined;
+    }
     setAutoResolveNow(now());
     const interval = window.setInterval(() => setAutoResolveNow(now()), 250);
     return () => window.clearInterval(interval);
-  }, [isInteractive, meta.autoResolveAt, now]);
+  }, [isAutoResolvePaused, isInteractive, meta.autoResolveAt, now]);
+
+  const markUserActivity = useCallback(() => {
+    if (mode.kind !== 'interactive') return;
+    setUserInteracted(true);
+    mode.onUserActivity?.();
+  }, [mode]);
 
   // Readonly: derive directly from props so transitions between pending and
   // answered render without a stale frame, without re-deriving on inline mode literals.
@@ -598,7 +660,7 @@ export function AskUserQuestionCard({
   }, [meta, effectiveDrafts]);
 
   const autoResolveSeconds =
-    meta.autoResolveAt === undefined
+    meta.autoResolveAt === undefined || isAutoResolvePaused
       ? null
       : Math.max(0, Math.ceil((meta.autoResolveAt - autoResolveNow) / 1000));
   const isAutoResolveExpired = autoResolveSeconds === 0;
@@ -622,7 +684,7 @@ export function AskUserQuestionCard({
   const customAnswerActive = draft.customAnswer.trim().length > 0;
 
   const submit = useCallback(
-    (next: DraftAnswer[]) => {
+    (next: AskUserQuestionDraft[]) => {
       if (mode.kind !== 'interactive') return;
       const answers = buildAnswers(meta, next);
       if (!answers) return;
@@ -631,13 +693,26 @@ export function AskUserQuestionCard({
     [meta, mode]
   );
 
+  const navigateToPage = useCallback(
+    (nextIndex: number) => {
+      const clamped = Math.min(Math.max(0, nextIndex), Math.max(0, total - 1));
+      pageIndexRef.current = clamped;
+      setPageIndex(clamped);
+      if (mode.kind === 'interactive') {
+        markUserActivity();
+        mode.onDraftsChange?.(draftsRef.current, clamped);
+      }
+    },
+    [markUserActivity, mode, total]
+  );
+
   const goPrev = useCallback(() => {
-    setPageIndex((idx) => Math.max(0, idx - 1));
-  }, []);
+    navigateToPage(pageIndexRef.current - 1);
+  }, [navigateToPage]);
 
   const goNext = useCallback(() => {
-    setPageIndex((idx) => Math.min(Math.max(0, total - 1), idx + 1));
-  }, [total]);
+    navigateToPage(pageIndexRef.current + 1);
+  }, [navigateToPage]);
 
   const handleSwipePointerDown = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -744,59 +819,77 @@ export function AskUserQuestionCard({
   const handleOptionClick = useCallback(
     (label: string) => {
       if (disabled || !question) return;
-      setDrafts((current) => {
-        const next = current.map((entry, i) => {
-          if (i !== currentIndex) return entry;
-          if (!question.multiSelect) {
-            return { ...entry, selectedLabels: [label], customAnswer: '' };
-          }
-          const selectedLabels = entry.selectedLabels.includes(label)
-            ? entry.selectedLabels.filter((value) => value !== label)
-            : [...entry.selectedLabels, label];
-          return { ...entry, selectedLabels, customAnswer: '' };
-        });
-
-        // Single-select: auto-advance to the next unanswered question for
-        // convenience, but never auto-submit. The user must click Submit
-        // explicitly so the CRDT write (and downstream sync) happens only
-        // after they have reviewed the full set of answers — rejected:
-        // auto-submitting on the last click writes the full answer set
-        // through to the CRDT before the user can revisit earlier answers.
-        if (
-          !question.multiSelect &&
-          !question.note &&
-          mode.kind === 'interactive' &&
-          currentIndex < total - 1
-        ) {
-          queueMicrotask(() => setPageIndex(currentIndex + 1));
+      const next = draftsRef.current.map((entry, i) => {
+        if (i !== currentIndex) return entry;
+        if (!question.multiSelect) {
+          return { ...entry, selectedLabels: [label], customAnswer: '' };
         }
-        return next;
+        const selectedLabels = entry.selectedLabels.includes(label)
+          ? entry.selectedLabels.filter((value) => value !== label)
+          : [...entry.selectedLabels, label];
+        return { ...entry, selectedLabels, customAnswer: '' };
       });
+      draftsRef.current = next;
+      setDrafts(next);
+
+      // Single-select: auto-advance to the next unanswered question for
+      // convenience, but never auto-submit. The user must click Submit
+      // explicitly so the CRDT write (and downstream sync) happens only
+      // after they have reviewed the full set of answers — rejected:
+      // auto-submitting on the last click writes the full answer set
+      // through to the CRDT before the user can revisit earlier answers.
+      const shouldAdvance =
+        !question.multiSelect &&
+        !question.note &&
+        mode.kind === 'interactive' &&
+        currentIndex < total - 1;
+      const nextPageIndex = shouldAdvance ? currentIndex + 1 : currentIndex;
+      if (shouldAdvance) {
+        pageIndexRef.current = nextPageIndex;
+        queueMicrotask(() => setPageIndex(nextPageIndex));
+      }
+      if (mode.kind === 'interactive') {
+        markUserActivity();
+        mode.onDraftsChange?.(next, nextPageIndex);
+      }
     },
-    [currentIndex, disabled, mode.kind, question, total]
+    [currentIndex, disabled, markUserActivity, mode, question, total]
   );
 
   const handleCustomAnswerChange = useCallback(
     (value: string) => {
       if (disabled) return;
-      setDrafts((current) =>
-        current.map((entry, i) =>
-          i === currentIndex
-            ? {
-                ...entry,
-                selectedLabels: value.trim() ? [] : entry.selectedLabels,
-                customAnswer: value,
-              }
-            : entry
-        )
+      const next = draftsRef.current.map((entry, i) =>
+        i === currentIndex
+          ? {
+              ...entry,
+              selectedLabels: value.trim() ? [] : entry.selectedLabels,
+              customAnswer: value,
+            }
+          : entry
       );
+      draftsRef.current = next;
+      setDrafts(next);
+      if (mode.kind === 'interactive') {
+        markUserActivity();
+        mode.onDraftsChange?.(next, pageIndexRef.current);
+      }
     },
-    [currentIndex, disabled]
+    [currentIndex, disabled, markUserActivity, mode]
+  );
+
+  const handleFieldKeyDownActivity = useCallback(
+    (event: KeyboardEvent<HTMLTextAreaElement | HTMLInputElement>) => {
+      if (IGNORED_ACTIVITY_KEYS.has(event.key)) return;
+      markUserActivity();
+    },
+    [markUserActivity]
   );
 
   const handleCustomAnswerKeyDown = (
     event: KeyboardEvent<HTMLTextAreaElement | HTMLInputElement>
   ) => {
+    handleFieldKeyDownActivity(event);
     if (event.key !== 'Enter' || event.shiftKey || isImeComposingKeyboardEvent(event)) return;
     if (!question || disabled) return;
     event.preventDefault();
@@ -818,11 +911,29 @@ export function AskUserQuestionCard({
   const noteInputProps = {
     value: isReadonly && question.note?.isSecret && draft.note ? '••••••••' : (draft.note ?? ''),
     disabled,
+    onPointerDown: () => {
+      if (!disabled) markUserActivity();
+    },
+    onKeyDown: (event: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+      if (!disabled) handleFieldKeyDownActivity(event);
+    },
+    onCompositionStart: () => {
+      if (!disabled) markUserActivity();
+    },
+    onCompositionUpdate: () => {
+      if (!disabled) markUserActivity();
+    },
     onChange: (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
       const note = event.target.value;
-      setDrafts((current) =>
-        current.map((entry, index) => (index === currentIndex ? { ...entry, note } : entry))
+      const next = draftsRef.current.map((entry, index) =>
+        index === currentIndex ? { ...entry, note } : entry
       );
+      draftsRef.current = next;
+      setDrafts(next);
+      if (mode.kind === 'interactive') {
+        markUserActivity();
+        mode.onDraftsChange?.(next, pageIndexRef.current);
+      }
     },
   };
 
@@ -843,7 +954,7 @@ export function AskUserQuestionCard({
               key={idx}
               type="button"
               disabled={disabled && !isReadonly}
-              onClick={() => setPageIndex(idx)}
+              onClick={() => navigateToPage(idx)}
               aria-label={t('sessions.askQuestion.goToQuestion', 'Go to question {{n}}', {
                 n: idx + 1,
               })}
@@ -1041,6 +1152,15 @@ export function AskUserQuestionCard({
                 disabled={disabled}
                 placeholder={t('sessions.customAnswerPlaceholder', 'Type a custom answer...')}
                 onChange={(event) => handleCustomAnswerChange(event.target.value)}
+                onPointerDown={() => {
+                  if (!disabled) markUserActivity();
+                }}
+                onCompositionStart={() => {
+                  if (!disabled) markUserActivity();
+                }}
+                onCompositionUpdate={() => {
+                  if (!disabled) markUserActivity();
+                }}
                 onKeyDown={handleCustomAnswerKeyDown}
               />
             </div>

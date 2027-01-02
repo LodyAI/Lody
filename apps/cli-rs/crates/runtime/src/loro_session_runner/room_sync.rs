@@ -726,16 +726,30 @@ impl LoroSessionRunner {
                 return;
             };
             let guard = slot.lock();
-            let SessionPhase::Running(running) = &guard.state.phase else {
-                return;
-            };
-            let owners: BTreeSet<_> = running
-                .pending_permissions
-                .keys()
-                .filter_map(|request_id| guard.pending_perm_meta.get(request_id))
-                .filter(|meta| meta.owner.generation == running.generation)
-                .map(|meta| meta.owner.clone())
-                .collect();
+            let mut owners = BTreeSet::new();
+            if let SessionPhase::Running(running) = &guard.state.phase {
+                owners.extend(
+                    running
+                        .pending_permissions
+                        .keys()
+                        .filter_map(|request_id| guard.pending_perm_meta.get(request_id))
+                        .filter(|meta| meta.owner.generation == running.generation)
+                        .map(|meta| meta.owner.clone()),
+                );
+            }
+            if let Some(warm) = guard
+                .warm
+                .as_ref()
+                .filter(|w| !w.exited.load(Ordering::SeqCst))
+            {
+                owners.extend(
+                    guard
+                        .async_elicitations
+                        .values()
+                        .filter(|entry| entry.agent_instance_id == warm.instance_id)
+                        .map(|entry| entry.perm.owner.clone()),
+                );
+            }
             if owners.is_empty() {
                 return;
             }
