@@ -267,4 +267,124 @@ rl.on('line', (line) => {
         assert_eq!(err.kind, PortErrorKind::Forbidden);
         sup.shutdown();
     }
+
+    #[test]
+    fn lw_local_workspace_owner_matrix_for_workflow_provider_and_cloud_rejection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("mock-lw-provider-worker.mjs");
+        fs::write(
+            &script,
+            r#"
+import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.kind === 'workflow-provider-acquire') {
+    if (!msg.machineOwner) {
+      process.stdout.write(JSON.stringify({ id: msg.id, ok: false, code: 'forbidden', error: 'Workflow child forbidden' }) + '\n');
+    } else {
+      process.stdout.write(JSON.stringify({ id: msg.id, ok: true, result: { leaseId: `lease:${msg.userId}`, providerId: msg.agentConfigId, managedAgent: 'claude' } }) + '\n');
+    }
+  } else if (msg.kind === 'shutdown') {
+    process.stdout.write(JSON.stringify({ id: msg.id, ok: true, result: { stopped: true } }) + '\n');
+    process.exit(0);
+  }
+});
+"#,
+        )
+        .expect("write mock worker");
+
+        let make_req = |ws: &str, requester: &str, daemon_account: Option<&str>| {
+            WorkflowProviderAcquireRequest {
+                workspace_id: WorkspaceId(ws.to_string()),
+                machine_id: "m-1".to_string(),
+                session_id: "sess-1".to_string(),
+                daemon_account_id: daemon_account.map(ToOwned::to_owned),
+                requester_user_id: requester.to_string(),
+                project_id: Some("proj-1".to_string()),
+                agent_role_id: Some("plugin:demo:role".to_string()),
+                agent_config_id: Some("plugin:demo:claude".to_string()),
+                cli_type: "builtin".to_string(),
+                agent_type: "claude".to_string(),
+            }
+        };
+
+        let sup = PluginWorkerSupervisor::default();
+        sup.set_worker_override_for_test(PathBuf::from("node"), script);
+
+        // lw_* + local:<me> (signed-out & signed-in, catalog missing & valid) -> owner with userId = local:me.
+        let data_no_cat = dir.path().join("data-no-cat");
+        fs::create_dir_all(&data_no_cat).expect("mkdir");
+        fs::write(
+            data_no_cat.join("local-identity.json"),
+            r#"{"userId":"local:me"}"#,
+        )
+        .expect("write");
+        let lease_out = sup
+            .acquire_workflow_provider(
+                &test_ctx(&data_no_cat),
+                &make_req("lw_prov_1", "local:me", None),
+                None,
+            )
+            .expect("lw_* signed-out local:<me> must acquire provider");
+        assert_eq!(lease_out.lease_id, "lease:local:me");
+        let lease_in = sup
+            .acquire_workflow_provider(
+                &test_ctx(&data_no_cat),
+                &make_req("lw_prov_1", "local:me", Some("cloud-owner")),
+                None,
+            )
+            .expect("lw_* signed-in local:<me> must acquire provider");
+        assert_eq!(lease_in.lease_id, "lease:local:me");
+
+        // Fail-closed: local:other, corrupt catalog, cloud + local:<me>, cloud + local-host.
+        let err = sup
+            .acquire_workflow_provider(
+                &test_ctx(&data_no_cat),
+                &make_req("lw_prov_1", "local:other", None),
+                None,
+            )
+            .expect_err("local:other must be refused");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+
+        let data_bad_cat = dir.path().join("data-bad-cat");
+        fs::create_dir_all(&data_bad_cat).expect("mkdir");
+        fs::write(
+            data_bad_cat.join("local-identity.json"),
+            r#"{"userId":"local:me"}"#,
+        )
+        .expect("write");
+        fs::write(data_bad_cat.join("workspace-catalog.json"), "{broken").expect("write");
+        let err = sup
+            .acquire_workflow_provider(
+                &test_ctx(&data_bad_cat),
+                &make_req("lw_prov_1", "local:me", None),
+                None,
+            )
+            .expect_err("corrupt catalog must fail closed");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+
+        for req in [
+            make_req("ws-cloud", "local:me", Some("local:me")),
+            make_req("ws-cloud", "local-host", Some("local-host")),
+        ] {
+            let err = sup
+                .acquire_workflow_provider(&test_ctx(&data_no_cat), &req, None)
+                .expect_err("cloud workspace must reject local identities");
+            assert_eq!(err.kind, PortErrorKind::Forbidden);
+        }
+
+        // Legacy "local" remains compatible without local-identity.json.
+        let data_empty = dir.path().join("data-empty");
+        fs::create_dir_all(&data_empty).expect("mkdir");
+        let legacy = sup
+            .acquire_workflow_provider(
+                &test_ctx(&data_empty),
+                &make_req("local", "local-host", None),
+                None,
+            )
+            .expect("legacy local workspace must remain compatible");
+        assert_eq!(legacy.lease_id, "lease:local-host");
+        sup.shutdown();
+    }
 }

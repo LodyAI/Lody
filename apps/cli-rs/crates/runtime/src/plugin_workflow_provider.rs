@@ -83,19 +83,21 @@ impl PluginWorkerSupervisor {
             None => (false, None),
         };
 
-        let worker_user_id = req.daemon_account_id.as_deref().unwrap_or("local-host");
-        let machine_owner = crate::plugin_mcp::is_machine_owner(
+        let owner = crate::local_owner::resolve_workspace_machine_owner(
             &req.workspace_id,
-            &req.requester_user_id,
+            &req.machine_id,
             req.daemon_account_id.as_deref(),
+            Some(host.data_dir.as_path()),
         );
+        let worker_user_id = owner.worker_user_id(req.daemon_account_id.as_deref());
+        let machine_owner = owner.is_machine_owner(&req.requester_user_id);
 
         let mut frame = json!({
             "kind": "workflow-provider-acquire",
             "workspaceId": req.workspace_id.0,
             "machineId": req.machine_id,
             "sessionId": req.session_id,
-            "userId": worker_user_id,
+            "userId": &worker_user_id,
             "machineOwner": machine_owner,
             "requesterUserId": req.requester_user_id,
             "cliType": req.cli_type,
@@ -123,7 +125,7 @@ impl PluginWorkerSupervisor {
             }
         }
 
-        let res = self.send_and_wait(ctx, worker_user_id, frame, ACQUIRE_PROVIDER_TIMEOUT)?;
+        let res = self.send_and_wait(ctx, &worker_user_id, frame, ACQUIRE_PROVIDER_TIMEOUT)?;
         let lease_id = res
             .get("leaseId")
             .and_then(Value::as_str)

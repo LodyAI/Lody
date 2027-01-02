@@ -824,4 +824,187 @@ rl.on('line', (line) => {{
         assert_eq!(logged[1]["frame"]["eventType"], "session.turn.completed");
         worker.shutdown();
     }
+
+    #[test]
+    fn lw_local_workspace_owner_matrix_for_session_events_and_cloud_rejection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_file = dir.path().join("lw-emitted.ndjson");
+        let script = write_logging_mock_worker(dir.path(), &log_file);
+        let worker = Arc::new(PluginWorkerSupervisor::default());
+        worker.set_worker_override_for_test(PathBuf::from("node"), script);
+        let enc_roots = Arc::new(RwLock::new(None));
+        let plaintext_rt = build_runtime_for_mode(dir.path(), WorkspaceSecurityMode::Plaintext);
+
+        let setup_plugins = |data_dir: &Path, ws_id: &str| {
+            let plugin_dir = data_dir.join("plugins").join(ws_id);
+            fs::create_dir_all(&plugin_dir).expect("mkdir plugin dir");
+            fs::write(plugin_dir.join("catalog.json"), "[]").expect("write catalog");
+        };
+
+        let emit_both = |data_dir: &Path,
+                         ws_id: &str,
+                         session_owner: &str,
+                         daemon_account: Option<&str>,
+                         req_id: &str| {
+            let ctx = test_ctx(data_dir);
+            let ws = WorkspaceId(ws_id.to_string());
+            let dp: Arc<dyn DataPlaneSyncPort> = Arc::new(SessionFixtureDataPlane {
+                owner_user_id: session_owner.to_owned(),
+            });
+            let settlement = crate::loro_session_runner::LoroTurnSettlement::failed(
+                &ws,
+                "sess-1",
+                vec!["turn-1".to_owned()],
+                "asst-1",
+                "done",
+            );
+            dispatch_interaction_resolved_event(
+                &worker,
+                &ctx,
+                &dp,
+                Some(&plaintext_rt.e2ee_gateway),
+                &enc_roots,
+                &ws,
+                "m-1",
+                daemon_account,
+                "sess-1",
+                Some("turn-1"),
+                req_id,
+                &[],
+                Some("allow_once"),
+                false,
+            );
+            crate::conversation_parity::maybe_emit_turn_completed_from_settlement(
+                &worker,
+                &ctx,
+                &dp,
+                Some(&plaintext_rt.e2ee_gateway),
+                &enc_roots,
+                "m-1",
+                daemon_account,
+                &settlement,
+            );
+        };
+
+        // 1. Fail-closed cases emit ZERO events: lw_* with local:other, local-host,
+        //    missing/corrupt identity, corrupt/shared catalog; cloud with local:<me> or local-host.
+        let data_valid = dir.path().join("data-valid");
+        setup_plugins(&data_valid, "lw_ev_1");
+        setup_plugins(&data_valid, "ws-cloud");
+        fs::write(
+            data_valid.join("local-identity.json"),
+            r#"{"userId":"local:me"}"#,
+        )
+        .expect("write");
+        fs::write(
+            data_valid.join("workspace-catalog.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "identity": { "userId": "local:me" },
+                "machine": { "machineId": "m-1" },
+                "workspaces": [{ "workspaceId": "lw_ev_1", "role": "owner", "state": "active" }]
+            }))
+            .unwrap(),
+        )
+        .expect("write");
+
+        emit_both(&data_valid, "lw_ev_1", "local:other", None, "r-other");
+        emit_both(&data_valid, "lw_ev_1", "local-host", None, "r-lhost");
+        emit_both(
+            &data_valid,
+            "ws-cloud",
+            "local:me",
+            Some("local:me"),
+            "r-cloud-local",
+        );
+        emit_both(
+            &data_valid,
+            "ws-cloud",
+            "local-host",
+            Some("local-host"),
+            "r-cloud-lhost",
+        );
+
+        let data_corrupt_cat = dir.path().join("data-corrupt-cat");
+        setup_plugins(&data_corrupt_cat, "lw_ev_1");
+        fs::write(
+            data_corrupt_cat.join("local-identity.json"),
+            r#"{"userId":"local:me"}"#,
+        )
+        .expect("write");
+        fs::write(data_corrupt_cat.join("workspace-catalog.json"), "{bad").expect("write");
+        emit_both(
+            &data_corrupt_cat,
+            "lw_ev_1",
+            "local:me",
+            None,
+            "r-corrupt-cat",
+        );
+
+        let data_shared_cat = dir.path().join("data-shared-cat");
+        setup_plugins(&data_shared_cat, "lw_ev_1");
+        fs::write(
+            data_shared_cat.join("local-identity.json"),
+            r#"{"userId":"local:me"}"#,
+        )
+        .expect("write");
+        fs::write(
+            data_shared_cat.join("workspace-catalog.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "identity": { "userId": "local:me" },
+                "workspaces": [{ "workspaceId": "lw_ev_1", "role": "member", "state": "active" }]
+            }))
+            .unwrap(),
+        )
+        .expect("write");
+        emit_both(
+            &data_shared_cat,
+            "lw_ev_1",
+            "local:me",
+            None,
+            "r-shared-cat",
+        );
+
+        let data_no_id = dir.path().join("data-no-id");
+        setup_plugins(&data_no_id, "lw_ev_1");
+        setup_plugins(&data_no_id, "local");
+        emit_both(&data_no_id, "lw_ev_1", "local:me", None, "r-no-id");
+
+        assert!(
+            !log_file.exists(),
+            "none of the fail-closed or cloud-with-local cases may emit events"
+        );
+        assert!(!worker.is_alive());
+
+        // 2. lw_* + matching local:<me> (signed-out, signed-in, and missing catalog) DO emit both events.
+        emit_both(&data_valid, "lw_ev_1", "local:me", None, "r-ok-out");
+        emit_both(
+            &data_valid,
+            "lw_ev_1",
+            "local:me",
+            Some("cloud-owner-1"),
+            "r-ok-in",
+        );
+
+        let data_no_cat = dir.path().join("data-no-cat");
+        setup_plugins(&data_no_cat, "lw_ev_1");
+        fs::write(
+            data_no_cat.join("local-identity.json"),
+            r#"{"userId":"local:me"}"#,
+        )
+        .expect("write");
+        emit_both(&data_no_cat, "lw_ev_1", "local:me", None, "r-ok-nocat");
+
+        // 3. Legacy "local" workspace stays compatible without local-identity.json.
+        emit_both(&data_no_id, "local", "local-host", None, "r-legacy");
+
+        let logged: Vec<Value> = fs::read_to_string(&log_file)
+            .expect("valid lw_* and legacy local events must be emitted")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("parse event"))
+            .collect();
+        assert_eq!(logged.len(), 8, "expected 4 cases x 2 events each");
+        worker.shutdown();
+    }
 }

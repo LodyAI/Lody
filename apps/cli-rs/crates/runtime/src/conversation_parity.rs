@@ -508,10 +508,16 @@ pub(crate) fn maybe_emit_turn_completed_from_settlement(
         return;
     };
     let meta_owner = fields.get("userId").and_then(Value::as_str);
+    let resolved_data_dir =
+        crate::plugin_worker::resolve_worker_host_env(ctx.project_catalog_data_dir.as_deref())
+            .ok()
+            .map(|h| h.data_dir);
     let Some(daemon_user) = crate::plugin_session_events::resolve_session_event_owner(
         &settlement.workspace_id,
+        local_machine_id,
         meta_owner,
         daemon_account_id,
+        resolved_data_dir.as_deref(),
     ) else {
         return;
     };
@@ -600,7 +606,7 @@ pub(crate) fn maybe_emit_turn_completed_from_settlement(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned(),
-        owner_user_id: Some(daemon_user.to_owned()),
+        owner_user_id: Some(daemon_user.clone()),
         agent_config_id: None,
         cli_type: String::new(),
         agent_type: String::new(),
@@ -646,7 +652,7 @@ pub(crate) fn maybe_emit_turn_completed_from_settlement(
         ctx,
         &settlement.workspace_id,
         local_machine_id,
-        daemon_user,
+        &daemon_user,
         encrypted_root.as_deref(),
         &meta,
         &settlement.session_id,

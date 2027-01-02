@@ -204,24 +204,23 @@ impl PluginWorkerSupervisor {
     }
 }
 
-/// Verifies that the session belongs to the daemon's own verified account (matching TS
-/// `session-turn-events.ts:51,108`: `m.userId === this.userId`), returning the daemon's own
-/// account ID to pass to the plugin worker. Returns `None` on mismatch or unknown account.
-pub(crate) fn resolve_session_event_owner<'a>(
+/// Verifies that the session belongs to the daemon's own verified machine owner (matching TS
+/// `session-turn-events.ts:51,108`: `m.userId === this.userId`), returning the owner
+/// identity to pass to the plugin worker. Returns `None` on mismatch or unverified owner.
+pub(crate) fn resolve_session_event_owner(
     workspace_id: &WorkspaceId,
+    machine_id: &str,
     meta_owner_user_id: Option<&str>,
-    daemon_account_id: Option<&'a str>,
-) -> Option<&'a str> {
-    let known = daemon_account_id.filter(|s| !s.is_empty());
-    if workspace_id.0 == "local" {
-        let daemon_user = known.unwrap_or("local-host");
-        return meta_owner_user_id
-            .filter(|s| !s.is_empty())
-            .is_none_or(|owner| owner == "local-host" || owner == daemon_user)
-            .then_some(daemon_user);
-    }
-    let daemon_user = known?;
-    (meta_owner_user_id == Some(daemon_user)).then_some(daemon_user)
+    daemon_account_id: Option<&str>,
+    data_dir: Option<&Path>,
+) -> Option<String> {
+    crate::local_owner::resolve_workspace_machine_owner(
+        workspace_id,
+        machine_id,
+        daemon_account_id,
+        data_dir,
+    )
+    .session_event_owner(meta_owner_user_id)
 }
 
 /// Resolves workspace security mode fail-closed for session event delivery.
@@ -278,10 +277,15 @@ pub(crate) fn dispatch_interaction_resolved_event(
     if is_encrypted && meta.parent_session_id.is_some() {
         return;
     }
+    let resolved_data_dir = resolve_worker_host_env(ctx.project_catalog_data_dir.as_deref())
+        .ok()
+        .map(|h| h.data_dir);
     let Some(daemon_user) = resolve_session_event_owner(
         workspace_id,
+        machine_id,
         meta.owner_user_id.as_deref(),
         daemon_account_id,
+        resolved_data_dir.as_deref(),
     ) else {
         return;
     };
@@ -306,7 +310,7 @@ pub(crate) fn dispatch_interaction_resolved_event(
         ctx,
         workspace_id,
         machine_id,
-        daemon_user,
+        &daemon_user,
         encrypted_root.as_deref(),
         event_frame,
     ) {

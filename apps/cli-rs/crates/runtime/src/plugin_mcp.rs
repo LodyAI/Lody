@@ -36,20 +36,25 @@ pub(crate) struct PluginMcpTurnBindingRequest {
 
 /// Determines whether `requester_user_id` is the daemon's own verified machine owner.
 ///
-/// Never uses synced session Meta `userId` (the session creator). For the `"local"` workspace
-/// the local host is the owner; for every other workspace, the requester must match the
-/// daemon's own verified account ID, and an unknown account is never treated as owner.
+/// Never uses synced session Meta `userId` (the session creator). Delegates to
+/// [`crate::local_owner::resolve_workspace_machine_owner`] so legacy `"local"`,
+/// pure-local `lw_*` (`local-identity.json` + fail-closed `workspace-catalog.json`),
+/// and cloud workspaces share a single rule.
+#[cfg(test)]
 pub(crate) fn is_machine_owner(
     workspace_id: &WorkspaceId,
+    machine_id: &str,
     requester_user_id: &str,
     daemon_account_id: Option<&str>,
+    data_dir: Option<&Path>,
 ) -> bool {
-    let known_account = daemon_account_id.filter(|id| !id.is_empty());
-    if workspace_id.0 == "local" {
-        return requester_user_id == "local-host"
-            || known_account.is_some_and(|id| requester_user_id == id);
-    }
-    known_account.is_some_and(|id| requester_user_id == id)
+    crate::local_owner::resolve_workspace_machine_owner(
+        workspace_id,
+        machine_id,
+        daemon_account_id,
+        data_dir,
+    )
+    .is_machine_owner(requester_user_id)
 }
 
 fn has_plugin_catalog_file(plugin_root: &Path) -> bool {
@@ -200,19 +205,21 @@ impl PluginWorkerSupervisor {
             return Ok(Vec::new());
         }
 
-        let worker_user_id = req.daemon_account_id.as_deref().unwrap_or("local-host");
-        let machine_owner = is_machine_owner(
+        let owner = crate::local_owner::resolve_workspace_machine_owner(
             &req.workspace_id,
-            &req.requester_user_id,
+            &req.machine_id,
             req.daemon_account_id.as_deref(),
+            Some(host.data_dir.as_path()),
         );
+        let worker_user_id = owner.worker_user_id(req.daemon_account_id.as_deref());
+        let machine_owner = owner.is_machine_owner(&req.requester_user_id);
 
         let mut frame = json!({
             "kind": "bind-session-mcp",
             "workspaceId": req.workspace_id.0,
             "machineId": req.machine_id,
             "sessionId": req.session_id,
-            "userId": worker_user_id,
+            "userId": &worker_user_id,
             "machineOwner": machine_owner,
             "requesterUserId": req.requester_user_id,
             "mcpServerIds": plugin_mcp_ids,
@@ -238,7 +245,7 @@ impl PluginWorkerSupervisor {
             }
         }
 
-        match self.send_and_wait(ctx, worker_user_id, frame, BIND_MCP_TIMEOUT) {
+        match self.send_and_wait(ctx, &worker_user_id, frame, BIND_MCP_TIMEOUT) {
             Ok(val) => parse_worker_mcp_mounts(&val),
             Err(err) => {
                 if workflow_selected || err.kind != PortErrorKind::Unavailable {
