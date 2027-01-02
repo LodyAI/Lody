@@ -304,10 +304,26 @@ impl SorbetControlPort for NodeSorbetControl {
                 | SorbetControlCommand::ProvidersUpdate { .. }
                 | SorbetControlCommand::ProvidersDelete { .. }
         ) {
+            let is_magpie_create = matches!(
+                &command,
+                SorbetControlCommand::ProvidersCreate { provider }
+                    if provider.preset_id.as_deref() == Some("magpie")
+                        && provider
+                            .base_url
+                            .strip_suffix("/v1")
+                            .is_some_and(|u| !u.ends_with('/') && crate::launch::magpie::normalize_magpie_gateway(u).is_ok())
+            );
             let host = Arc::clone(&self.host);
-            return tokio::task::spawn_blocking(move || host.write_provider(command))
+            let result = tokio::task::spawn_blocking(move || host.write_provider(command))
                 .await
-                .map_err(|_| unavailable("Sorbet provider write interrupted"))?;
+                .map_err(|_| unavailable("Sorbet provider write interrupted"))??;
+            if is_magpie_create
+                && let SorbetControlResult::ProvidersCreate { ref provider } = result
+            {
+                self.run_helper("magpie-bind-token", json!({ "providerId": provider.id }))
+                    .await?;
+            }
+            return Ok(result);
         }
         let mut params = serde_json::to_value(&command).map_err(|_| {
             PortError::new(PortErrorKind::Internal, "Sorbet command encoding failed")

@@ -6,9 +6,9 @@ Translation: current
 [English](magpie-provider-import.md)
 
 在桌面打开 Magpie 导入链接时，无论当前页面是什么，都展示全局确认对话框。
-用户通过 checkbox 选择 Claude、Codex、Pi、DSH、Kimi Code、Grok、Bub，可用目标默认全选。确认后仅在
+用户通过 checkbox 选择 Claude、Codex、Pi、DSH、Kimi Code、Grok、Bub 与 Lody Agent（`sorbet`），可用目标默认全选。确认后仅在
 当前桌面的本地执行机器创建 `Claude-magpie`、`Codex-magpie`、`Pi-magpie`、
-`DSH-magpie`、`Kimi Code-magpie`、`Grok-magpie`、`Bub-magpie` 内置 Provider；当前选中的远程机器不参与。保留已有 Provider、Role、
+`DSH-magpie`、`Kimi Code-magpie`、`Grok-magpie`、`Bub-magpie` 内置 Provider（并为 `Lody Agent` 复用或创建内置实例并在 Sorbet 中注册回环 `Magpie` 自定义网关）；当前选中的远程机器不参与。保留已有 Provider、Role、
 账号绑定和原生配置。
 
 ## 公开链接
@@ -22,9 +22,24 @@ Translation: current
   "name": "Magpie",
   "auth": { "method": "apiKey", "apiKey": "magpie-lody" },
   "endpoints": [
-    { "protocol": "anthropic-messages", "baseUrl": "http://127.0.0.1:3425", "targets": ["claude-code"], "modelsUrl": "http://127.0.0.1:3425/v1/models" },
-    { "protocol": "openai-responses", "baseUrl": "http://127.0.0.1:3425/v1", "targets": ["codex"], "modelsUrl": "http://127.0.0.1:3425/v1/models" },
-    { "protocol": "openai-chat", "baseUrl": "http://127.0.0.1:3425/v1", "targets": ["pi", "dsh", "kimi-code", "grok", "bub"], "modelsUrl": "http://127.0.0.1:3425/v1/models" }
+    {
+      "protocol": "anthropic-messages",
+      "baseUrl": "http://127.0.0.1:3425",
+      "targets": ["claude-code"],
+      "modelsUrl": "http://127.0.0.1:3425/v1/models"
+    },
+    {
+      "protocol": "openai-responses",
+      "baseUrl": "http://127.0.0.1:3425/v1",
+      "targets": ["codex"],
+      "modelsUrl": "http://127.0.0.1:3425/v1/models"
+    },
+    {
+      "protocol": "openai-chat",
+      "baseUrl": "http://127.0.0.1:3425/v1",
+      "targets": ["pi", "dsh", "kimi-code", "grok", "bub", "sorbet"],
+      "modelsUrl": "http://127.0.0.1:3425/v1/models"
+    }
   ]
 }
 ```
@@ -78,6 +93,7 @@ Provider 和准备任务复用原 ID；重新执行命令可以显式重试失�
 - Bub 使用 `BUB_MODEL`、`BUB_API_BASE`、`BUB_API_KEY`；默认选择目录首个模型，
   不启用自动备用模型。Bub 的模型菜单由其 ACP 插件决定，本次不将完整目录伪装成 fallback 列表。
 - DSH 接收 `DEEPSEEK_BASE_URL`、`DEEPSEEK_API_KEY`，由 adapter 发现模型。
+- Lody Agent（`sorbet`）复用或创建本机 `builtin/sorbet` 实例（不附加启动环境变量覆盖），并在 Sorbet 自定义 Provider 注册表中创建或刷新回环 `Magpie` 网关（`<gateway>/v1`，`magpie-lody`）。
 
 供应商密钥由 Magpie 保管。新运行时默认使用目录首个模型；明确的会话选择通过
 正常 ACP 启动契约生效。

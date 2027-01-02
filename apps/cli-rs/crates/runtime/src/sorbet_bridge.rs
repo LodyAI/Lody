@@ -458,7 +458,10 @@ pub fn validate_sorbet_config_in_flock(
         }
     };
 
-    let Some(cfg) = data_plane.read_agent_config(workspace_id, &machine_id.0, &config_id)? else {
+    let Some(cfg) = (match data_plane.read_agent_config(workspace_id, &machine_id.0, &config_id)? {
+        Some(cfg) => Some(cfg),
+        None => data_plane.read_provider_config(workspace_id, &machine_id.0, &config_id)?,
+    }) else {
         return Err(PortError::new(
             PortErrorKind::NotFound,
             format!("sorbet agent config '{config_id}' not found in machine flock"),

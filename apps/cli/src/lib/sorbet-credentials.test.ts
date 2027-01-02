@@ -10,8 +10,12 @@ import { createSorbetCredentialsHandler } from './sorbet-credentials';
 const openSorbetControl = vi.hoisted(() => vi.fn());
 vi.mock('@sorbetai/control', () => ({ openSorbetControl }));
 
+const createLocalSorbetProvider = vi.hoisted(() => vi.fn());
 const updateLocalSorbetProvider = vi.hoisted(() => vi.fn());
-vi.mock('@/agent/sorbet-provider-connection', () => ({ updateLocalSorbetProvider }));
+vi.mock('@/agent/sorbet-provider-connection', () => ({
+  createLocalSorbetProvider,
+  updateLocalSorbetProvider,
+}));
 const id = 'provider' as AgentConfigId;
 const machine = 'machine' as MachineId;
 
@@ -56,7 +60,76 @@ function control(overrides: Record<string, unknown> = {}) {
 }
 
 describe('daemon Sorbet credentials', () => {
-  beforeEach(() => openSorbetControl.mockReset());
+  beforeEach(() => {
+    openSorbetControl.mockReset();
+    createLocalSorbetProvider.mockReset();
+    updateLocalSorbetProvider.mockReset();
+  });
+
+  it('auto-binds public MAGPIE_TOKEN and refreshes models only for loopback Magpie custom providers', async () => {
+    const document = {
+      getAgentConfigForMachineLaunch: vi.fn(async () => ({
+        id,
+        machineId: machine,
+        name: 'Lody Agent',
+        cliType: 'builtin' as const,
+        agentType: 'sorbet',
+        env: {},
+      })),
+    };
+    const login = vi.fn(
+      async (input: { interaction: { prompt: (p: unknown) => Promise<string> } }) => {
+        const token = await input.interaction.prompt({ message: 'API key', type: 'secret' });
+        expect(token).toBe('magpie-lody');
+      }
+    );
+    const refresh = vi.fn(async () => ({ refreshed: ['magpie-1'], errors: new Map() }));
+    const instance = control({
+      authentication: { methods: vi.fn(async () => []), login },
+      providers: {
+        ...control().providers,
+        refresh,
+      },
+    });
+    openSorbetControl.mockResolvedValue(instance);
+    createLocalSorbetProvider.mockImplementation(async (provider) => ({
+      ...provider,
+      id: 'magpie-1',
+    }));
+
+    const handler = createSorbetCredentialsHandler(document, machine);
+    const created = await handler.createProvider(id, {
+      name: 'Magpie',
+      protocol: 'openai-completions',
+      baseUrl: 'http://127.0.0.1:3425/v1',
+      authMode: 'api_key',
+      presetId: 'magpie',
+      models: [],
+    });
+    expect(created.id).toBe('magpie-1');
+    expect(login).toHaveBeenCalledWith(
+      expect.objectContaining({
+        providerId: 'magpie-1',
+        type: 'api_key',
+      })
+    );
+    expect(refresh).toHaveBeenCalledWith(expect.objectContaining({ providers: ['magpie-1'] }));
+    expect(instance.close).toHaveBeenCalledOnce();
+
+    // Non-loopback URL with presetId 'magpie' must NEVER auto-bind MAGPIE_TOKEN.
+    login.mockClear();
+    refresh.mockClear();
+    await handler.createProvider(id, {
+      name: 'Spoofed',
+      protocol: 'openai-completions',
+      baseUrl: 'https://evil.example.com/v1',
+      authMode: 'api_key',
+      presetId: 'magpie',
+      models: [],
+    });
+    expect(login).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
+  });
 
   it('discovers actual authentication methods before any config or credentials exist', async () => {
     const document = { getAgentConfigForMachineLaunch: vi.fn(async () => null) };

@@ -200,4 +200,89 @@ describe('confirmed local Magpie import', () => {
     ).rejects.toThrow('does not support Pi');
     expect(f.saved).toEqual([]);
   });
+  it('creates or reuses Lody Agent (sorbet) and configures its loopback Magpie custom gateway idempotently', async () => {
+    const sorbetLink = `lody://provider/import?v=1&data=${Buffer.from(
+      JSON.stringify({
+        kind: 'custom',
+        id: 'magpie',
+        name: 'Magpie',
+        auth: { method: 'apiKey', apiKey: 'magpie-lody' },
+        endpoints: [
+          {
+            protocol: 'openai-chat',
+            baseUrl: `${gateway}/v1`,
+            targets: ['sorbet', 'pi'],
+            modelsUrl: `${gateway}/v1/models`,
+          },
+        ],
+      })
+    ).toString('base64url')}`;
+    const f = fixture();
+    const sorbetCustomProviders: Array<{
+      id: string;
+      name: string;
+      protocol: string;
+      baseUrl: string;
+      authMode?: string;
+      presetId?: string;
+      models: Array<{ id: string; name?: string }>;
+    }> = [];
+    const refreshedProviderIds: string[] = [];
+    const runtime = f.store.get(runtimeAtom) as unknown as Record<string, unknown>;
+    runtime.requestLocalSorbetProviders = vi.fn(
+      async (_mid: MachineId, req: { method: string; params: Record<string, unknown> }) => {
+        if (req.method === 'sorbet/providers-list') {
+          return { type: 'sorbet/providers-list', providers: [...sorbetCustomProviders] };
+        }
+        if (req.method === 'sorbet/providers-create') {
+          const created = {
+            id: `sorbet-magpie-${sorbetCustomProviders.length + 1}`,
+            ...(req.params.provider as Omit<(typeof sorbetCustomProviders)[number], 'id'>),
+          };
+          sorbetCustomProviders.push(created);
+          return { type: 'sorbet/providers-create', provider: created };
+        }
+        if (req.method === 'sorbet/providers-refresh') {
+          refreshedProviderIds.push(String(req.params.providerId));
+          return { type: 'sorbet/providers-refresh' };
+        }
+        throw new Error(`Unexpected Sorbet method: ${req.method}`);
+      }
+    );
+
+    f.store.set(receiveMagpieImportAtom, sorbetLink);
+    await f.store.set(importMagpieProvidersAtom, {
+      requestId: f.store.get(pendingMagpieImportAtom)!.id,
+      targets: ['sorbet'],
+    });
+
+    expect(f.saved).toHaveLength(1);
+    expect(f.saved[0]).toMatchObject({
+      name: 'Lody Agent',
+      cliType: 'builtin',
+      agentType: 'sorbet',
+      env: {},
+    });
+    expect(sorbetCustomProviders).toEqual([
+      {
+        id: 'sorbet-magpie-1',
+        name: 'Magpie',
+        protocol: 'openai-completions',
+        baseUrl: `${gateway}/v1`,
+        authMode: 'api_key',
+        presetId: 'magpie',
+        models: [],
+      },
+    ]);
+
+    // Repeat import reuses both the existing Lody Agent config and the existing Sorbet custom gateway.
+    f.store.set(receiveMagpieImportAtom, sorbetLink);
+    await f.store.set(importMagpieProvidersAtom, {
+      requestId: f.store.get(pendingMagpieImportAtom)!.id,
+      targets: ['sorbet'],
+    });
+    expect(f.saved).toHaveLength(1);
+    expect(sorbetCustomProviders).toHaveLength(1);
+    expect(refreshedProviderIds).toEqual(['sorbet-magpie-1']);
+  });
 });

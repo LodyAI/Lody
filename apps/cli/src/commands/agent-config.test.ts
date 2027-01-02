@@ -202,7 +202,7 @@ describe('Magpie provider imports', () => {
     return { store, write, run, read };
   }
 
-  it('persists all seven native mappings and preserves identities across retries', async () => {
+  it('persists all eight native mappings and preserves identities across retries', async () => {
     const { run, read } = harness();
     const result = await run();
     expect(result.map((p) => p.target)).toEqual([
@@ -213,18 +213,27 @@ describe('Magpie provider imports', () => {
       'kimi',
       'grok',
       'bub',
+      'sorbet',
     ]);
     expect(read().configs.map((c) => c.agentType)).toEqual(['deepseek']);
-    expect(read().setups).toHaveLength(6);
+    expect(read().setups).toHaveLength(7);
     const configs = [...read().configs, ...read().setups.map((s) => s.config)];
     expect(
       configs.every(
         (c) =>
-          c.magpieGatewayUrl === 'http://127.0.0.1:3425' &&
+          (c.agentType === 'sorbet'
+            ? c.magpieGatewayUrl === undefined
+            : c.magpieGatewayUrl === 'http://127.0.0.1:3425') &&
           c.cliType === 'builtin' &&
           c.machineId === machineId
       )
     ).toBe(true);
+    expect(configs.find((c) => c.agentType === 'sorbet')).toMatchObject({
+      name: 'Lody Agent',
+      cliType: 'builtin',
+      agentType: 'sorbet',
+      env: {},
+    });
     expect(configs.find((c) => c.agentType === 'pi')?.env).toEqual({});
     expect(configs.find((c) => c.agentType === 'deepseek')?.env).toEqual({
       DEEPSEEK_BASE_URL: 'http://127.0.0.1:3425/v1',
