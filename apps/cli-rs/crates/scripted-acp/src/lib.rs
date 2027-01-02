@@ -522,6 +522,10 @@ impl EventRecorder {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "scripted-acp test harness records wall-clock ts_ms on JSONL diagnostic events for timeline correlation"
+        )]
         let ts_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -708,6 +712,10 @@ where
 }
 
 fn session_new_mode(cwd: &Path) -> Option<String> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "standalone scripted-acp test binary has no lody_env dependency and inspects LODY_TITLE_AGENT"
+    )]
     if std::env::var_os("LODY_TITLE_AGENT").is_some_and(|v| v == "1")
         || cwd.to_string_lossy().contains("lody-title-agent-")
     {

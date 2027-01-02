@@ -387,8 +387,23 @@ async function main(): Promise<void> {
         await observer.join(scoped.workspaceId, 'next-seed-meta-observer', { scope: 'meta' });
       }
 
-      const flushMetaBatch = async (batchFlock: Flock, batchIndex: number) => {
+      const hasSentinelInBundle = (bundle: unknown, sentinelDocId: string): boolean => {
+        if (!bundle || typeof bundle !== 'object') return false;
+        return JSON.stringify(bundle).includes(sentinelDocId);
+      };
+
+      const flushMetaBatch = async (
+        batchFlock: Flock,
+        batchIndex: number,
+        sentinelSessionId: string
+      ) => {
+        const sentinelDocId = `session-${sentinelSessionId}`;
+        const dpErrorsBefore = dp.messages.filter((m) => m.type === 'error').length;
+        const obsErrorsBefore = observer
+          ? observer.messages.filter((m) => m.type === 'error').length
+          : 0;
         const beforeCount = observer ? observer.messages.length : 0;
+        const startedAt = Date.now();
         dp.sendUpdate(
           scoped.workspaceId,
           metaPeer,
@@ -396,15 +411,46 @@ async function main(): Promise<void> {
           { kind: 'flock-json', bundle: batchFlock.exportJson() }
         );
         if (observer) {
-          await waitUntil(
-            () =>
-              observer.messages
-                .slice(beforeCount)
-                .some((m) => m.type === 'update' && m.room?.scope === 'meta'),
-            `meta batch ${batchIndex} persisted and broadcast`,
-            30_000,
-            25
-          );
+          let metaUpdatesSeen = 0;
+          try {
+            await waitUntil(
+              () => {
+                const newDpErrors = dp.messages
+                  .filter((m) => m.type === 'error')
+                  .slice(dpErrorsBefore);
+                if (newDpErrors.length > 0) {
+                  throw new Error(
+                    `meta batch ${batchIndex} (${sentinelDocId}) rejected by data plane: ${JSON.stringify(newDpErrors)}`
+                  );
+                }
+                const newObsErrors = observer.messages
+                  .filter((m) => m.type === 'error')
+                  .slice(obsErrorsBefore);
+                if (newObsErrors.length > 0) {
+                  throw new Error(
+                    `meta batch ${batchIndex} (${sentinelDocId}) observer error: ${JSON.stringify(newObsErrors)}`
+                  );
+                }
+                const newMetaUpdates = observer.messages
+                  .slice(beforeCount)
+                  .filter((m) => m.type === 'update' && m.room?.scope === 'meta');
+                metaUpdatesSeen = newMetaUpdates.length;
+                return newMetaUpdates.some(
+                  (m) =>
+                    m.payload?.kind === 'flock-json' &&
+                    hasSentinelInBundle(m.payload.bundle, sentinelDocId)
+                );
+              },
+              `meta batch ${batchIndex} sentinel ${sentinelDocId} persisted and broadcast`,
+              30_000,
+              25
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            throw new Error(
+              `${msg} (metaUpdatesSeen=${metaUpdatesSeen}, elapsedMs=${Date.now() - startedAt})`
+            );
+          }
           observer.messages.length = 0;
         }
       };
@@ -462,7 +508,7 @@ async function main(): Promise<void> {
         });
         batchCount += 1;
         if (IS_MANY_SESSIONS && batchCount >= META_BATCH_SIZE) {
-          await flushMetaBatch(batch, batchIndex);
+          await flushMetaBatch(batch, batchIndex, sessionId);
           batchIndex += 1;
           batch = new Flock(`${metaPeer}-${batchIndex}`);
           batchCount = 0;
@@ -493,7 +539,7 @@ async function main(): Promise<void> {
         project: projectMeta,
       });
 
-      await flushMetaBatch(batch, batchIndex);
+      await flushMetaBatch(batch, batchIndex, LARGE_SESSION_ID);
 
       if (!IS_MANY_SESSIONS) {
         await waitUntil(async () => {
@@ -617,7 +663,13 @@ async function main(): Promise<void> {
         const tsAsst = isoAt(BASE_TIME_MS + i * 60_000 + 20_000);
         await copyHistoryBatch(scoped, sid, [
           {
-            ...buildTextEntry('msg-0000', 'user', 'Run full UI parity audit', tsUser, scoped.userId),
+            ...buildTextEntry(
+              'msg-0000',
+              'user',
+              'Run full UI parity audit',
+              tsUser,
+              scoped.userId
+            ),
             author: {
               v: 1,
               kind: 'external',
