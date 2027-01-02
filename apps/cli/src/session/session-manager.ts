@@ -2562,6 +2562,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
                 newBranchName: config.newBranch,
               },
         auth: worktreeAuth,
+        ...(signal ? { signal } : {}),
       });
       branchName = worktreeInfo.branch;
       if (!config.deferWorktreeMetaPersistence) {

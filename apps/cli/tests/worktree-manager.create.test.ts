@@ -741,6 +741,313 @@ describe('WorktreeManager', () => {
       );
     });
 
+    it('retries transient git fetch transport failures with 1s/3s backoff and succeeds', async () => {
+      const { remoteBareDir } = createRemoteRepo(testDir, 'main');
+      manager.updateRepoUrl(toFileUrl(remoteBareDir));
+      await manager.ensureRepo();
+
+      const realRun = worktreeGitLegacy.run;
+      const fetchErrors = [
+        new WorktreeGitCommandFailed({
+          args: ['fetch', 'origin', '--prune'],
+          cwd: testDir,
+          code: 128,
+          signal: null,
+          stdout: '',
+          stderr:
+            'error: RPC failed; curl 18 transfer closed with outstanding read data remaining\nerror: 17 bytes of body are still expected\nfatal: expected flush after ref listing',
+          message:
+            'error: RPC failed; curl 18 transfer closed with outstanding read data remaining\nerror: 17 bytes of body are still expected\nfatal: expected flush after ref listing',
+        }),
+        new WorktreeGitCommandFailed({
+          args: ['fetch', 'origin', '--prune'],
+          cwd: testDir,
+          code: 128,
+          signal: null,
+          stdout: '',
+          stderr: 'error: RPC failed; curl 56 Recv failure: Connection reset by peer',
+          message: 'error: RPC failed; curl 56 Recv failure: Connection reset by peer',
+        }),
+      ];
+      let fetchAttempts = 0;
+      const fetchTimestamps: number[] = [];
+      let resolveAttempt1!: () => void;
+      let resolveAttempt2!: () => void;
+      const attempt1Started = new Promise<void>((resolve) => {
+        resolveAttempt1 = resolve;
+      });
+      const attempt2Started = new Promise<void>((resolve) => {
+        resolveAttempt2 = resolve;
+      });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      const runSpy = vi
+        .spyOn(worktreeGitLegacy, 'run')
+        .mockImplementation(async (command, options) => {
+          if (command.args[0] === 'fetch') {
+            fetchTimestamps.push(Date.now());
+            const failure = fetchErrors[fetchAttempts];
+            fetchAttempts += 1;
+            if (fetchAttempts === 1) resolveAttempt1();
+            if (fetchAttempts === 2) resolveAttempt2();
+            if (failure) throw failure;
+          }
+          return realRun(command, options);
+        });
+      try {
+        const pending = manager.createWorktree('fetch-retry-succeeds' as SessionId);
+        await attempt1Started;
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(1_000);
+        await attempt2Started;
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(3_000);
+        const created = await pending;
+        expect(fetchAttempts).toBe(3);
+        expect(fetchTimestamps[1]! - fetchTimestamps[0]!).toBe(1_000);
+        expect(fetchTimestamps[2]! - fetchTimestamps[1]!).toBe(3_000);
+        expect(fs.existsSync(created.hostPath)).toBe(true);
+      } finally {
+        runSpy.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
+    it('stops after 2 transient fetch retries and preserves the final original error', async () => {
+      const { remoteBareDir } = createRemoteRepo(testDir, 'main');
+      manager.updateRepoUrl(toFileUrl(remoteBareDir));
+      await manager.ensureRepo();
+
+      const realRun = worktreeGitLegacy.run;
+      let fetchAttempts = 0;
+      let lastError: WorktreeGitCommandFailed | undefined;
+      let resolveAttempt1!: () => void;
+      let resolveAttempt2!: () => void;
+      const attempt1Started = new Promise<void>((resolve) => {
+        resolveAttempt1 = resolve;
+      });
+      const attempt2Started = new Promise<void>((resolve) => {
+        resolveAttempt2 = resolve;
+      });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      const runSpy = vi
+        .spyOn(worktreeGitLegacy, 'run')
+        .mockImplementation(async (command, options) => {
+          if (command.args[0] === 'fetch') {
+            fetchAttempts += 1;
+            if (fetchAttempts === 1) resolveAttempt1();
+            if (fetchAttempts === 2) resolveAttempt2();
+            lastError = new WorktreeGitCommandFailed({
+              args: command.args,
+              cwd: command.cwd,
+              code: 128,
+              signal: null,
+              stdout: '',
+              stderr: `error: RPC failed; curl 18 transfer closed with outstanding read data remaining (attempt ${fetchAttempts})\nfatal: expected flush after ref listing`,
+              message: `error: RPC failed; curl 18 transfer closed with outstanding read data remaining (attempt ${fetchAttempts})\nfatal: expected flush after ref listing`,
+            });
+            throw lastError;
+          }
+          return realRun(command, options);
+        });
+      try {
+        const pending = manager
+          .createWorktree('fetch-retry-exhausted' as SessionId)
+          .catch((error: unknown) => error);
+        await attempt1Started;
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(1_000);
+        await attempt2Started;
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(3_000);
+        const rejected = await pending;
+        expect(fetchAttempts).toBe(3);
+        expect(rejected).toBeInstanceOf(Error);
+        expect((rejected as Error).message).toContain(
+          'Failed to fetch from origin: error: RPC failed; curl 18 transfer closed with outstanding read data remaining (attempt 3)'
+        );
+        expect((rejected as Error).cause).toBe(lastError);
+      } finally {
+        runSpy.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
+    it.each([
+      {
+        label: 'auth / terminal prompts disabled',
+        stderr:
+          "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
+        signal: null,
+      },
+      {
+        label: 'permission / HTTP 403',
+        stderr:
+          "error: RPC failed; HTTP 403 curl 22 The requested URL returned error: 403\nfatal: unable to access 'https://github.com/org/repo.git/': The requested URL returned error: 403",
+        signal: null,
+      },
+      {
+        label: 'repository not found',
+        stderr:
+          "remote: Repository not found.\nfatal: repository 'https://github.com/org/missing.git/' not found",
+        signal: null,
+      },
+      {
+        label: 'TLS certificate verification failure',
+        stderr:
+          "fatal: unable to access 'https://github.com/org/repo.git/': SSL certificate problem: unable to get local issuer certificate (curl 60)",
+        signal: null,
+      },
+      {
+        label: 'bare RPC failed exit 128 without transient transport signature',
+        stderr: 'error: RPC failed; HTTP 400 bad request',
+        signal: null,
+      },
+      {
+        label: 'bare RPC failed alone',
+        stderr: 'error: RPC failed',
+        signal: null,
+      },
+      {
+        label: 'terminated by signal',
+        stderr: 'error: RPC failed; curl 18 transfer closed with outstanding read data remaining',
+        signal: 'SIGTERM' as NodeJS.Signals,
+      },
+    ])('does not retry non-transient fetch failure: $label', async ({ stderr, signal }) => {
+      const { remoteBareDir } = createRemoteRepo(testDir, 'main');
+      manager.updateRepoUrl(toFileUrl(remoteBareDir));
+      await manager.ensureRepo();
+
+      const realRun = worktreeGitLegacy.run;
+      let fetchAttempts = 0;
+      const failure = new WorktreeGitCommandFailed({
+        args: ['fetch', 'origin', '--prune'],
+        cwd: testDir,
+        code: signal ? null : 128,
+        signal,
+        stdout: '',
+        stderr,
+        message: stderr,
+      });
+      const runSpy = vi
+        .spyOn(worktreeGitLegacy, 'run')
+        .mockImplementation(async (command, options) => {
+          if (command.args[0] === 'fetch') {
+            fetchAttempts += 1;
+            throw failure;
+          }
+          return realRun(command, options);
+        });
+      try {
+        const rejected = await manager
+          .createWorktree(`no-retry-${fetchAttempts}` as SessionId)
+          .catch((error: unknown) => error);
+        expect(fetchAttempts).toBe(1);
+        expect(rejected).toBeInstanceOf(Error);
+        expect((rejected as Error).message).toContain(`Failed to fetch from origin: ${stderr}`);
+        expect((rejected as Error).cause).toBe(failure);
+      } finally {
+        runSpy.mockRestore();
+      }
+    });
+
+    it('aborts promptly during transient fetch retry backoff without starting another attempt', async () => {
+      const { remoteBareDir } = createRemoteRepo(testDir, 'main');
+      manager.updateRepoUrl(toFileUrl(remoteBareDir));
+      await manager.ensureRepo();
+
+      const realRun = worktreeGitLegacy.run;
+      const controller = new AbortController();
+      const abortReason = new Error('user cancelled session start');
+      let fetchAttempts = 0;
+      let resolveAttempt1!: () => void;
+      const attempt1Started = new Promise<void>((resolve) => {
+        resolveAttempt1 = resolve;
+      });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      const runSpy = vi
+        .spyOn(worktreeGitLegacy, 'run')
+        .mockImplementation(async (command, options) => {
+          if (command.args[0] === 'fetch') {
+            fetchAttempts += 1;
+            resolveAttempt1();
+            expect(options?.signal).toBe(controller.signal);
+            throw new WorktreeGitCommandFailed({
+              args: command.args,
+              cwd: command.cwd,
+              code: 128,
+              signal: null,
+              stdout: '',
+              stderr:
+                'error: RPC failed; curl 18 transfer closed with outstanding read data remaining',
+              message:
+                'error: RPC failed; curl 18 transfer closed with outstanding read data remaining',
+            });
+          }
+          return realRun(command, options);
+        });
+      try {
+        const pending = manager
+          .createWorktree('fetch-retry-cancelled' as SessionId, {
+            signal: controller.signal,
+          })
+          .catch((error: unknown) => error);
+        await attempt1Started;
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(200);
+        expect(fetchAttempts).toBe(1);
+        controller.abort(abortReason);
+        const rejected = await pending;
+        expect(rejected).toBe(abortReason);
+        expect(fetchAttempts).toBe(1);
+      } finally {
+        runSpy.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
+    it('respects the best-effort 30s time budget when retrying transient fetch failures', async () => {
+      const { remoteBareDir } = createRemoteRepo(testDir, 'main');
+      manager.updateRepoUrl(toFileUrl(remoteBareDir));
+      const id = 'best-effort-budget' as SessionId;
+      const created = await manager.createWorktree(id);
+      runGit(created.hostPath, ['worktree', 'remove', '--force', created.hostPath]);
+
+      const realRun = worktreeGitLegacy.run;
+      let fetchAttempts = 0;
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      const runSpy = vi
+        .spyOn(worktreeGitLegacy, 'run')
+        .mockImplementation(async (command, options) => {
+          if (command.args[0] === 'fetch') {
+            fetchAttempts += 1;
+            expect(command.timeout).toBe(30_000);
+            vi.setSystemTime(Date.now() + 29_500);
+            throw new WorktreeGitCommandFailed({
+              args: command.args,
+              cwd: command.cwd,
+              code: 128,
+              signal: null,
+              stdout: '',
+              stderr:
+                'error: RPC failed; curl 18 transfer closed with outstanding read data remaining',
+              message:
+                'error: RPC failed; curl 18 transfer closed with outstanding read data remaining',
+            });
+          }
+          return realRun(command, options);
+        });
+      try {
+        const restored = await manager.createWorktree(id, {
+          target: { kind: 'restore', branchName: created.branch },
+        });
+        expect(fetchAttempts).toBe(1);
+        expect(restored.headSha).toBe(created.headSha);
+      } finally {
+        runSpy.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
     it('should fail closed when an explicit restore branch is missing', async () => {
       await manager.ensureRepo();
 
@@ -758,7 +1065,9 @@ describe('WorktreeManager', () => {
         manager.createWorktree('missing-remote-base' as SessionId, {
           target: { kind: 'fresh', baseBranch: 'feat/unpushed-branch' },
         })
-      ).rejects.toThrow(/BRANCH_NOT_FOUND: GitHub branch "feat\/unpushed-branch" was not found[\s\S]*--new-branch/);
+      ).rejects.toThrow(
+        /BRANCH_NOT_FOUND: GitHub branch "feat\/unpushed-branch" was not found[\s\S]*--new-branch/
+      );
     });
 
     it('should create an explicitly named branch with newBranchName, reject collisions, and preserve restore', async () => {

@@ -120,6 +120,7 @@ export type WorktreeCreateTarget =
 export interface CreateWorktreeOptions {
   readonly target?: WorktreeCreateTarget;
   readonly auth?: WorktreeGitAuth | GitCredentialBrokerAuth;
+  readonly signal?: AbortSignal;
 }
 
 export interface WorktreeInfo {
@@ -314,6 +315,46 @@ const isTerminalPromptsDisabledErrorMessage = (message: string): boolean => {
   );
 };
 
+const WORKTREE_FETCH_RETRY_DELAYS_MS = [1_000, 3_000] as const;
+
+const NON_TRANSIENT_FETCH_ERROR_RE =
+  /terminal prompts disabled|could not read username|authentication failed|permission denied|access denied|invalid username or token|bad credentials|repository not found|does not appear to be a git repository|couldn't find remote ref|ssl certificate problem|certificate verify failed|self-signed certificate|unable to get local issuer certificate|\bcurl (?:51|60|77)\b|\b(?:http(?:\/[0-9.]+)?|returned error:)\s*4\d\d\b/i;
+
+const TRANSIENT_FETCH_TRANSPORT_ERROR_RE =
+  /\bcurl (?:16|18|52|55|56|92)\b|transfer closed with outstanding read data remaining|expected flush after ref listing|\bearly eof\b|connection reset by peer|unexpected eof while reading/i;
+
+const isTransientFetchTransportError = (error: unknown): boolean => {
+  if (!(error instanceof WorktreeGitCommandFailed) || error.signal !== null) {
+    return false;
+  }
+  const detail = `${error.stderr}\n${error.message}`;
+  if (NON_TRANSIENT_FETCH_ERROR_RE.test(detail)) {
+    return false;
+  }
+  return TRANSIENT_FETCH_TRANSPORT_ERROR_RE.test(detail);
+};
+
+const abortErrorFor = (signal: AbortSignal): unknown =>
+  signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+
+const sleepWithSignal = (ms: number, signal?: AbortSignal): Promise<void> => {
+  if (signal?.aborted) {
+    return Promise.reject(abortErrorFor(signal));
+  }
+  if (ms <= 0) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortErrorFor(signal!));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+};
+
 // Clear inherited helpers before installing Lody's helper. Without the empty
 // helper entry, git can fall through to host helpers such as osxkeychain, which
 // may block indefinitely in non-interactive clone/fetch paths.
@@ -445,11 +486,17 @@ export class WorktreeManager {
     cwd: string,
     env?: NodeJS.ProcessEnv,
     timeout?: number,
-    input?: string
+    input?: string,
+    signal?: AbortSignal
   ): Promise<string> {
     return worktreeGitLegacy.run(
       { args, cwd, env, timeout, ...(input !== undefined ? { input } : {}) },
-      { logger: this.logger, logPrefix: `[${this.repoId}]`, nodeProcess: this.nodeProcess }
+      {
+        logger: this.logger,
+        logPrefix: `[${this.repoId}]`,
+        nodeProcess: this.nodeProcess,
+        ...(signal !== undefined ? { signal } : {}),
+      }
     );
   }
 
@@ -760,7 +807,8 @@ export class WorktreeManager {
    */
   private async ensureRepoLocked(
     fetchMode: RepoFetchMode = 'best-effort',
-    auth?: WorktreeGitAuth
+    auth?: WorktreeGitAuth,
+    signal?: AbortSignal
   ): Promise<boolean> {
     const brokerAuth = auth?.kind === 'github-broker' ? auth.broker : undefined;
     // Both branches below build every path they hand git out of this root, so prove it
@@ -829,40 +877,73 @@ export class WorktreeManager {
 
     await this.ensureOriginRemoteConfigured();
     this.logger.debug(`[${this.repoId}] Fetching latest changes from origin (mode=${fetchMode})`);
-    try {
-      await this.runGit(
-        ['fetch', 'origin', '--prune'],
-        this.bareGitDir,
-        buildGitAuthEnv(auth),
-        fetchMode === 'best-effort' ? BEST_EFFORT_FETCH_TIMEOUT_MS : undefined
-      );
-      this.logger.debug(`[${this.repoId}] Fetch completed`);
-      return true;
-    } catch (error) {
-      // A bare timeout is projected only after the process Scope released.
-      // Mixed timeout/release failures retain ProcessCleanupFailed and still escape.
-      if (
-        fetchMode === 'best-effort' &&
-        error instanceof WorktreeGitExecutionFailed &&
-        error.cause instanceof CommandTimedOut
-      ) {
-        this.logger.warn(`[${this.repoId}] Fetch timed out; continuing from local refs`);
+    const fetchAuthEnv = buildGitAuthEnv(auth);
+    const fetchDeadlineMs =
+      fetchMode === 'best-effort' ? Date.now() + BEST_EFFORT_FETCH_TIMEOUT_MS : undefined;
+    const totalAttempts = WORKTREE_FETCH_RETRY_DELAYS_MS.length + 1;
+
+    for (let attempt = 0; ; attempt += 1) {
+      signal?.throwIfAborted();
+      const timeout =
+        fetchDeadlineMs === undefined
+          ? undefined
+          : attempt === 0
+            ? BEST_EFFORT_FETCH_TIMEOUT_MS
+            : fetchDeadlineMs - Date.now();
+      try {
+        await this.runGit(
+          ['fetch', 'origin', '--prune'],
+          this.bareGitDir,
+          fetchAuthEnv,
+          timeout,
+          undefined,
+          signal
+        );
+        this.logger.debug(`[${this.repoId}] Fetch completed`);
+        return true;
+      } catch (error) {
+        if (signal?.aborted) {
+          throw error;
+        }
+        // A bare timeout is projected only after the process Scope released.
+        // Mixed timeout/release failures retain ProcessCleanupFailed and still escape.
+        if (
+          fetchMode === 'best-effort' &&
+          error instanceof WorktreeGitExecutionFailed &&
+          error.cause instanceof CommandTimedOut
+        ) {
+          this.logger.warn(`[${this.repoId}] Fetch timed out; continuing from local refs`);
+          return false;
+        }
+        rethrowWorktreeGitInfrastructureFailure(error);
+
+        const retryDelayMs = WORKTREE_FETCH_RETRY_DELAYS_MS[attempt];
+        if (retryDelayMs !== undefined && isTransientFetchTransportError(error)) {
+          if (fetchDeadlineMs === undefined || fetchDeadlineMs - Date.now() > retryDelayMs) {
+            this.logger.warn(
+              `[${this.repoId}] Fetch hit a transient transport error; retrying attempt ${attempt + 2} of ${totalAttempts} in ${retryDelayMs}ms: ${formatErrorMessage(error)}`
+            );
+            await sleepWithSignal(retryDelayMs, signal);
+            if (fetchDeadlineMs === undefined || fetchDeadlineMs - Date.now() > 0) {
+              continue;
+            }
+          }
+        }
+
+        const message = error instanceof Error ? error.message : 'Unknown error';
+        await this.diagnoseGitHubGitAuthFailure({
+          operation: 'fetch',
+          errorMessage: message,
+          brokerAuth,
+        });
+        if (fetchMode === 'required') {
+          throw new Error(`[${this.repoId}] Failed to fetch from origin: ${message}`, {
+            cause: error,
+          });
+        }
+        this.logger.debug(`[${this.repoId}] Failed to fetch from origin: ${message}`);
         return false;
       }
-      rethrowWorktreeGitInfrastructureFailure(error);
-      const message = error instanceof Error ? error.message : 'Unknown error';
-      await this.diagnoseGitHubGitAuthFailure({
-        operation: 'fetch',
-        errorMessage: message,
-        brokerAuth,
-      });
-      if (fetchMode === 'required') {
-        throw new Error(`[${this.repoId}] Failed to fetch from origin: ${message}`, {
-          cause: error,
-        });
-      }
-      this.logger.debug(`[${this.repoId}] Failed to fetch from origin: ${message}`);
-      return false;
     }
   }
 
@@ -1144,10 +1225,11 @@ export class WorktreeManager {
   async ensureRepo(options?: {
     auth?: WorktreeGitAuth;
     brokerAuth?: GitCredentialBrokerAuth;
+    signal?: AbortSignal;
   }): Promise<void> {
     const auth = options?.auth ?? normalizeWorktreeGitAuth(options?.brokerAuth);
     return withRepoLock(this.repoId, async () => {
-      await this.ensureRepoLocked('best-effort', auth);
+      await this.ensureRepoLocked('best-effort', auth, options?.signal);
     });
   }
 
@@ -1555,7 +1637,8 @@ export class WorktreeManager {
       if (!originRefsFresh) {
         await this.ensureRepoLocked(
           this.repoUrl ? (existingBranchName ? 'best-effort' : 'required') : 'skip',
-          auth
+          auth,
+          options?.signal
         );
       }
 
