@@ -1,7 +1,7 @@
 use super::{
     LoroEngineHub, PortResult, RoostPendingDelta, RoostRpcTurnLookup, SessionRows, WorkspaceId,
-    read_loro_session_rows, read_session_meta_fields, roost_read_pending_delta,
-    roost_read_raw_entries, roost_read_rpc_turn_lookup,
+    enter_projection_reason, read_loro_session_rows, read_session_meta_fields,
+    roost_read_pending_delta, roost_read_raw_entries, roost_read_rpc_turn_lookup,
 };
 use lody_ports::{LoroPendingUserTurn, RpcTurnState};
 use loro_repo_engine::EncryptionPolicy;
@@ -447,6 +447,15 @@ pub(crate) fn read_pending_loro_session_turns(
         } else {
             None
         };
+        let mut fallback_reason = if !cacheable {
+            "encrypted"
+        } else if cursor_before.is_none() {
+            "no_cursor"
+        } else if prev_stamp.is_none() {
+            "cold_start"
+        } else {
+            "stamp_cursor_ahead"
+        };
         if let (Some(c_now), Some(stamp)) = (cursor_before, prev_stamp.as_ref()) {
             if stamp.last_empty
                 && stamp.event_cursor == c_now
@@ -479,7 +488,10 @@ pub(crate) fn read_pending_loro_session_turns(
                                 stamp.candidate_ids.clone(),
                                 touched_user_biz_ids,
                             )),
-                            RoostPendingDelta::NeedFullScan => None,
+                            RoostPendingDelta::NeedFullScan => {
+                                fallback_reason = "delta_need_full_scan";
+                                None
+                            }
                         }
                     })
             {
@@ -512,12 +524,14 @@ pub(crate) fn read_pending_loro_session_turns(
                                 pending.push(turn);
                                 if pending.len() > 1 {
                                     // Preserve exact room order from `matching_inputs`.
+                                    fallback_reason = "multi_pending";
                                     fallback = true;
                                     break;
                                 }
                             }
                         }
                         RoostRpcTurnLookup::Fallback => {
+                            fallback_reason = "eval_rpc_turn_fallback";
                             fallback = true;
                             break;
                         }
@@ -545,6 +559,7 @@ pub(crate) fn read_pending_loro_session_turns(
                 }
             }
         }
+        let _proj_guard = enter_projection_reason("admission::read_pending", fallback_reason);
         let rows = SessionRows {
             history: roost_read_raw_entries(hub, workspace_id, session_id)?,
             control,
@@ -620,6 +635,8 @@ pub(crate) fn rpc_turn_state(
             RoostRpcTurnLookup::Missing => return Ok(RpcTurnState::AwaitingHistory),
             RoostRpcTurnLookup::Found(entry) => entry,
             RoostRpcTurnLookup::Fallback => {
+                let _proj_guard =
+                    enter_projection_reason("admission::rpc_turn_state", "rpc_turn_fallback");
                 let history = roost_read_raw_entries(hub, workspace_id, session_id)?;
                 if completed_input_ids(&history).any(|completed| completed == id) {
                     return Ok(RpcTurnState::Retired);

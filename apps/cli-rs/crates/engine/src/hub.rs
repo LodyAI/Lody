@@ -967,6 +967,10 @@ impl LoroEngineHub {
             .any(|candidate| candidate == turn_id)
         };
 
+        let _proj_guard = crate::session_loro::enter_projection_reason(
+            "hub::find_session_turn_provenance_entry",
+            "scan",
+        );
         if let Ok(entries) =
             crate::session_loro::roost_read_raw_entries(self, workspace_id, session_id)
             && let Some(found) = entries.into_iter().find(matches_turn)

@@ -249,6 +249,10 @@ impl RoostHistoryStore {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) -> PortResult<Vec<HistoryTurnRecord>> {
+        let _proj_guard = crate::session_loro::enter_projection_reason(
+            "history::read_and_hydrate",
+            "full_hydrate",
+        );
         let items = roost_read_stored_entries(&self.hub, workspace_id, &session_id.0)?;
         let mut records = Vec::with_capacity(items.len());
         for item in &items {

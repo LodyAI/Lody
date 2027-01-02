@@ -1226,3 +1226,175 @@ fn rpc_turn_state_catches_up_small_reply_index_lag_without_full_projection() {
         .expect("rm after present");
     assert_eq!(rm_after.event_cursor, expected_after_cursor);
 }
+
+#[test]
+fn completed_assistant_ended_at_indexed_matches_numeric_ended_at_without_full_projection() {
+    let hub = LoroEngineHub::in_memory(lody_ports::MachineId("m-ended-at".to_owned()));
+    let ws = WorkspaceId("ws-ended-at".to_owned());
+    let sid = "s-ended-at";
+    let room = canonical_roost_room(&ws, sid).expect("room");
+    crate::session_loro::write_session_meta_entry(
+        &hub,
+        &ws,
+        sid,
+        true,
+        &BTreeMap::from([("historyBackend".to_string(), json!("roost"))]),
+    )
+    .expect("meta");
+
+    // 1. Assistant with `finished: true` only (no numeric `endedAt`) must return Some(false).
+    roost_append_raw_entry_with_seal(
+        &hub,
+        &ws,
+        sid,
+        &json!({"id": "u-fin-only", "role": "user", "status": "pending"}),
+        true,
+    )
+    .expect("u-fin-only");
+    roost_append_raw_entry_with_seal(
+        &hub,
+        &ws,
+        sid,
+        &json!({"id": "a-fin-only", "role": "assistant", "userTurnId": "u-fin-only", "finished": true}),
+        true,
+    )
+    .expect("a-fin-only");
+    // 2. Assistant with numeric `endedAt` returns Some(true).
+    roost_append_raw_entry_with_seal(
+        &hub,
+        &ws,
+        sid,
+        &json!({"id": "u-done", "role": "user", "status": "pending"}),
+        true,
+    )
+    .expect("u-done");
+    roost_append_raw_entry_with_seal(
+        &hub,
+        &ws,
+        sid,
+        &json!({"id": "a-done", "role": "assistant", "userTurnId": "u-done", "finished": true, "endedAt": 12345}),
+        true,
+    )
+    .expect("a-done");
+    // 3. Out-of-order: assistant with numeric `endedAt` arrives before its user turn.
+    roost_append_raw_entry_with_seal(
+        &hub,
+        &ws,
+        sid,
+        &json!({"id": "a-ooo", "role": "assistant", "userTurnId": "u-ooo", "endedAt": 22222}),
+        true,
+    )
+    .expect("a-ooo");
+    roost_append_raw_entry_with_seal(
+        &hub,
+        &ws,
+        sid,
+        &json!({"id": "u-ooo", "role": "user", "status": "pending"}),
+        true,
+    )
+    .expect("u-ooo");
+    // 4. Assistant primary lacks userTurnId and endedAt; state segment supplies both.
+    let a_state_tid = roost_test_create_turn_with_owner(
+        &hub,
+        &ws,
+        sid,
+        hub.roost_owner_b64(),
+        &json!({"id": "a-state", "role": "assistant"}),
+        true,
+    )
+    .expect("a-state");
+    write_state_segment(
+        &hub,
+        &ws,
+        &room,
+        "a-state",
+        &a_state_tid,
+        "s1",
+        &json!({
+            "format": "lody-message-state",
+            "version": 1,
+            "primaryTurnId": a_state_tid,
+            "patches": [
+                { "kind": "set", "path": [{ "key": "userTurnId" }], "contentJson": "\"u-state-ended\"" },
+                { "kind": "set", "path": [{ "key": "endedAt" }], "contentJson": "33333" }
+            ]
+        }),
+    );
+
+    // 5. Waiting user turn with no assistant returns Some(false).
+    roost_append_raw_entry_with_seal(
+        &hub,
+        &ws,
+        sid,
+        &json!({"id": "u-pending", "role": "user", "status": "pending"}),
+        true,
+    )
+    .expect("u-pending");
+
+    assert!(matches!(
+        ensure_roost_index_caught_up(&hub, &ws, &room).expect("catchup"),
+        IndexCatchupOutcome::Ready { .. }
+    ));
+
+    roost_test_take_projection_count();
+    assert_eq!(
+        read_completed_assistant_ended_at_indexed(&hub, &ws, &room, "u-fin-only").expect("fin"),
+        Some(false)
+    );
+    assert_eq!(
+        read_completed_assistant_ended_at_indexed(&hub, &ws, &room, "u-done").expect("done"),
+        Some(true)
+    );
+    assert_eq!(
+        read_completed_assistant_ended_at_indexed(&hub, &ws, &room, "u-ooo").expect("ooo"),
+        Some(true)
+    );
+    assert_eq!(
+        read_completed_assistant_ended_at_indexed(&hub, &ws, &room, "u-state-ended")
+            .expect("state"),
+        Some(true)
+    );
+    assert_eq!(
+        read_completed_assistant_ended_at_indexed(&hub, &ws, &room, "u-pending").expect("pending"),
+        Some(false)
+    );
+    assert_eq!(
+        roost_test_take_projection_count(),
+        0,
+        "completed assistant endedAt lookups must not run full room projections"
+    );
+
+    // 6. Late user arrival delta includes the new user turn without a full projection.
+    let cursor_before = roost_read_event_cursor(&hub, &ws, sid)
+        .expect("cursor")
+        .expect("cursor present");
+    roost_append_raw_entry_with_seal(
+        &hub,
+        &ws,
+        sid,
+        &json!({"id": "u-late", "role": "user", "status": "pending"}),
+        true,
+    )
+    .expect("u-late");
+    roost_test_take_projection_count();
+    let delta = read_pending_delta(
+        &hub,
+        &ws,
+        &room,
+        cursor_before,
+        256,
+        &std::collections::BTreeSet::new(),
+    )
+    .expect("delta");
+    match delta {
+        RoostPendingDelta::Applied {
+            next_cursor,
+            touched_user_biz_ids,
+        } => {
+            assert!(next_cursor > cursor_before);
+            assert!(touched_user_biz_ids.iter().any(|id| id == "u-late"));
+        }
+        _ => panic!("expected Applied delta for late user turn"),
+    }
+    assert_eq!(roost_test_take_projection_count(), 0);
+}

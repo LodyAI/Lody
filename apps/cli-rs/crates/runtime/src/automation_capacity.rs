@@ -272,13 +272,9 @@ pub(crate) fn maybe_handle_turn_settlement_for_capacity(
     let now_ms = deps.clock.now_epoch_ms().as_i64();
     let is_roost = meta.history_backend.as_deref() == Some("roost");
     let turn_entry = if is_roost {
-        dp.roost_read_raw_entries(&settlement.workspace_id, &settlement.session_id)
+        dp.roost_read_raw_entry(&settlement.workspace_id, &settlement.session_id, turn_id)
             .ok()
-            .and_then(|rows| {
-                rows.into_iter()
-                    .rev()
-                    .find(|row| row.get("id").and_then(Value::as_str) == Some(turn_id))
-            })
+            .flatten()
     } else {
         dp.read_loro_session_history_entry(
             &settlement.workspace_id,
