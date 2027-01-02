@@ -1078,6 +1078,14 @@ export class BotCollabRequestService {
   private async syncIncomingInboxCards(): Promise<void> {
     if (this.disposed) return;
     try {
+      const bots = await readVerifiedWorkspaceBotsFromRepo(
+        this.deps.manager.repo,
+        this.deps.workspaceId
+      );
+      if (this.disposed) return;
+      if (!bots.some((bot) => !bot.isArchived && bot.ownerUserId === this.deps.userId)) {
+        return;
+      }
       const allRequests = await readAllBotCollabRequestsFromRepo(
         this.deps.manager.repo,
         this.deps.workspaceId
