@@ -1,327 +1,176 @@
-import { isChildSessionInBotScope, readSessionPendingDecision, type WorkspaceBot } from '@lody/shared';
+import type { BotAvatarRow, BotInboxCardDoc, WorkspaceBot } from '@lody/shared';
 import { useRouter } from '@tanstack/react-router';
+import { useAtomValue } from 'jotai';
 import { lazy, Suspense, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import coordinatorIdleAvatarUrl from '../../assets/bot-avatar/idle.png';
-import type { PendingBotDecisionItem } from '@/components/bot/bot-action-engine';
-import { useBotConversation } from '@/components/bot/bot-conversation';
-import { getEffectiveSessionActivitySummary } from '@/components/sessions/session-list-rows';
+import { currentWorkspaceIdAtom } from '@/atoms';
 import { resolveBotAvatarUrl, useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
+import { useBotInboxCards } from '@/hooks/use-bot-inbox-cards';
+import { sendBotInboxAction } from '@/lib/bot-inbox-client';
 import { useRegisterInboxSource } from '../inbox-context';
 import type { InboxItem } from '../types';
 import { firstMarkdownLine, useWorkspaceBotSessionIndex } from './shared';
 
-const LazyActiveBotDecisionDetailView = lazy(() =>
-  import('./bot-decision-detail-view').then((m) => ({ default: m.ActiveBotDecisionDetailView }))
+const LazyBotInboxDetailView = lazy(() =>
+  import('./bot-inbox-detail-view').then((m) => ({ default: m.BotInboxDetailView }))
 );
 
-const LazyOffscreenBotDecisionDetailView = lazy(() =>
-  import('./offscreen-bot-decision-detail-view').then((m) => ({
-    default: m.OffscreenBotDecisionDetailView,
-  }))
-);
-
-const LazyOffscreenSessionAttentionDetailView = lazy(() =>
-  import('./offscreen-session-attention-detail-view').then((m) => ({
-    default: m.OffscreenSessionAttentionDetailView,
-  }))
-);
-
-/**
- * Route-level bridge used inside `BotChatSurface` to contribute the active
- * Bot's full-history interactive decision cards into the Global Inbox,
- * superseding the coarser workspace metadata entry for the same Bot.
- * Returns true when connected to an InboxProvider.
- */
-export function useRegisterActiveBotInboxDecisions(options: {
-  bot: WorkspaceBot | null | undefined;
-  pendingItems: readonly PendingBotDecisionItem[];
-  onJumpToTurn?: (turnId: string) => void;
-}): boolean {
-  const { bot, pendingItems, onJumpToTurn } = options;
-  const { t } = useTranslation();
-  const coordinator = useBotConversation();
-  const { avatarsByBotId } = useWorkspaceBotsCatalog();
-
-  const sourceId = bot ? `bot:active-decisions:${bot.id}` : 'bot:active-decisions:none';
-  const replacesDedupeKeys = useMemo(() => (bot ? [`bot-decision:${bot.id}`] : undefined), [bot]);
-
-  const items = useMemo<InboxItem[]>(() => {
-    if (!bot) return [];
-    const customAvatarUrl = resolveBotAvatarUrl(bot, avatarsByBotId);
-    const botAvatar = customAvatarUrl || coordinatorIdleAvatarUrl;
-    const eyebrowBase = `${bot.name} · ${t('bot.needsYouIsland.peekEyebrow', 'Needs your call')}`;
-
-    return pendingItems.map((item) => {
-      const linkedTask = item.card.linkedTasks[0];
-      const taskTitle =
-        linkedTask?.workItemTitle?.trim() || linkedTask?.session?.title?.trim() || null;
-      const summaryLine = firstMarkdownLine(item.bubbleBody) || item.card.title;
-      const timestamp =
-        typeof item.createdAt === 'number' && Number.isFinite(item.createdAt)
-          ? item.createdAt
-          : Date.now();
-
-      return {
-        id: `bot-decision-active:${bot.id}:${item.key}`,
-        sourceId,
-        category: 'bot',
-        urgency: 'action',
-        priority: 20,
-        eyebrow: eyebrowBase,
-        title: taskTitle ?? summaryLine,
-        subtitle: taskTitle ? summaryLine : undefined,
-        timestamp,
-        visual: {
-          kind: 'avatar',
-          src: botAvatar,
-          cover: Boolean(customAvatarUrl),
-        },
-        isCurrentContext: true,
-        suppressedFromPeek: false,
-        openLabel: t('bot.needsYouIsland.jumpToMessage', 'Jump to message'),
-        onOpen: onJumpToTurn ? () => onJumpToTurn(item.turnId) : undefined,
-        onDismiss: coordinator?.onDismissBubbleCard
-          ? () =>
-              coordinator.onDismissBubbleCard!({
-                turnId: item.turnId,
-                bubbleId: item.bubbleId,
-              })
-          : undefined,
-        detailEyebrow: eyebrowBase,
-        detailTitle: taskTitle ?? item.card.title,
-        renderDetail: ({ backToList }) => (
-          <Suspense fallback={null}>
-            <LazyActiveBotDecisionDetailView
-              item={item}
-              onSelectAction={
-                coordinator?.onExecuteBubbleAction
-                  ? (action) =>
-                      coordinator.onExecuteBubbleAction!({
-                        turnId: item.turnId,
-                        bubbleId: item.bubbleId,
-                        bubbleBody: item.bubbleBody,
-                        bubbleReplyTo: item.bubbleReplyTo,
-                        activeThreadRootId: coordinator.activeThreadRootId,
-                        cardKind: item.card.kind,
-                        action,
-                      })
-                  : undefined
-              }
-              onDismiss={
-                coordinator?.onDismissBubbleCard
-                  ? () =>
-                      coordinator.onDismissBubbleCard!({
-                        turnId: item.turnId,
-                        bubbleId: item.bubbleId,
-                      })
-                  : undefined
-              }
-              onSubmitFeedback={
-                coordinator?.onSubmitCardFeedback
-                  ? (feedback) =>
-                      coordinator.onSubmitCardFeedback!({
-                        turnId: item.turnId,
-                        bubbleId: item.bubbleId,
-                        cardTitle: item.card.title,
-                        bubbleBody: item.bubbleBody,
-                        bubbleReplyTo: item.bubbleReplyTo,
-                        activeThreadRootId: coordinator.activeThreadRootId,
-                        feedback,
-                      })
-                  : undefined
-              }
-              onResolved={backToList}
-            />
-          </Suspense>
-        ),
-      };
+export function projectBotInboxCards(args: {
+  cards: Readonly<Record<string, BotInboxCardDoc>>;
+  bots: readonly WorkspaceBot[];
+  avatarsByBotId: Readonly<Record<string, BotAvatarRow>>;
+  currentRouteTarget: string | null;
+  workspaceSlug: string;
+  translate: (key: string, fallback: string) => string;
+  openBot: (botId: string) => void;
+  openDetail: (card: BotInboxCardDoc, bot: WorkspaceBot | undefined) => InboxItem['renderDetail'];
+  dismiss: (card: BotInboxCardDoc) => void;
+  unsnooze?: (card: BotInboxCardDoc) => void;
+}): InboxItem[] {
+  const botsById = new Map<string, WorkspaceBot>(args.bots.map((bot) => [bot.id as string, bot]));
+  const out: InboxItem[] = [];
+  for (const card of Object.values(args.cards)) {
+    if (card.status !== 'active' && card.status !== 'snoozed') continue;
+    const isSnoozed = card.status === 'snoozed';
+    const bot = botsById.get(card.botId);
+    const customAvatar = resolveBotAvatarUrl(bot, args.avatarsByBotId);
+    const isCurrent =
+      args.currentRouteTarget === card.botId || args.currentRouteTarget === card.sourceSessionId;
+    const lowNotice = isSnoozed || (card.urgency === 'low' && !card.isBlocking);
+    const subtitle = firstMarkdownLine(card.summary ?? card.details ?? '', 120);
+    const snoozeBadge = isSnoozed
+      ? card.automaticallyHeld
+        ? args.translate('inbox.bot.onHoldBadge', 'On hold')
+        : args.translate('inbox.bot.snoozedBadge', 'Snoozed')
+      : undefined;
+    out.push({
+      id: `bot-inbox:${card.id}`,
+      sourceId: 'bot:inbox',
+      category: 'bot',
+      urgency: lowNotice ? 'notice' : 'action',
+      dedupeKey: `bot-inbox:${card.id}`,
+      priority: isSnoozed ? card.priority - 500 : card.priority + (card.isBlocking ? 1000 : 0),
+      eyebrow: isSnoozed
+        ? (bot?.name ?? card.botId)
+        : `${bot?.name ?? card.botId} · ${args.translate('bot.needsYouIsland.peekEyebrow', 'Needs your call')}`,
+      title: card.title,
+      ...(subtitle ? { subtitle } : {}),
+      ...(snoozeBadge ? { badge: snoozeBadge } : {}),
+      timestamp: card.engagedAt || card.updatedAt || card.createdAt,
+      visual: {
+        kind: 'avatar',
+        src: customAvatar || coordinatorIdleAvatarUrl,
+        cover: Boolean(customAvatar),
+      },
+      isCurrentContext: isCurrent,
+      suppressedFromPeek: isCurrent || isSnoozed,
+      openLabel: args.translate('inbox.openConversation', 'Open conversation'),
+      onOpen: bot ? () => args.openBot(bot.id) : undefined,
+      onDismiss: () => args.dismiss(card),
+      ...(isSnoozed && args.unsnooze
+        ? {
+            actions: [
+              {
+                id: 'unsnooze',
+                label: args.translate('inbox.bot.unsnooze', 'Unsnooze'),
+                tone: 'secondary' as const,
+                onExecute: () => args.unsnooze!(card),
+              },
+            ],
+          }
+        : {}),
+      detailEyebrow: bot?.name ?? card.botId,
+      detailTitle: card.title,
+      renderDetail: args.openDetail(card, bot),
     });
-  }, [avatarsByBotId, bot, coordinator, onJumpToTurn, pendingItems, sourceId, t]);
-
-  return useRegisterInboxSource(sourceId, items, {
-    enabled: Boolean(bot),
-    replacesDedupeKeys,
-  });
+  }
+  return out;
 }
 
-/**
- * Workspace-level Bot Inbox source: projects pending decision cards and
- * blocked/failed worker tasks across ALL primary and specialist/team Bots
- * from lightweight metadata without mounting off-screen Bot transcripts.
- */
-export function BotMetadataInboxSource() {
+export function BotInboxSource() {
   const { t } = useTranslation();
   const router = useRouter();
-  const {
-    allActiveSessions,
-    avatarsByBotId,
-    botsByActiveSessionId,
-    childSessionsByParent,
-    currentRouteTarget,
-    currentUserId,
-    findOwnerBot,
-    liveSessionStatuses,
-    metaReady,
-    sendStates,
-    workspaceSlug,
-  } = useWorkspaceBotSessionIndex();
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const { cards, loaded } = useBotInboxCards({ enabled: true });
+  const { allBots, avatarsByBotId } = useWorkspaceBotsCatalog();
+  const { currentRouteTarget, sessionsById, workspaceSlug } = useWorkspaceBotSessionIndex();
 
   const items = useMemo<InboxItem[]>(() => {
-    if (!currentUserId || !workspaceSlug) return [];
-
-    const out: InboxItem[] = [];
-
-    // 1. Metadata-level pending decision cards across all Bots.
-    for (const { bot, session: botSession } of botsByActiveSessionId.values()) {
-      const pendingDecision = readSessionPendingDecision(botSession);
-      if (!pendingDecision) continue;
-      const lastReadAt = typeof botSession.lastReadAt === 'number' ? botSession.lastReadAt : 0;
-      if (pendingDecision.at <= lastReadAt) continue;
-
-      const isCurrent = currentRouteTarget === bot.id || currentRouteTarget === botSession.id;
-      const decisionTitle = pendingDecision.title || botSession.title?.trim() || bot.name;
-      const openBot = () => {
+    if (!workspaceSlug) return [];
+    return projectBotInboxCards({
+      cards,
+      bots: allBots.filter((bot) => !bot.isArchived),
+      avatarsByBotId,
+      currentRouteTarget,
+      workspaceSlug,
+      translate: (key, fallback) => t(key as never, fallback),
+      openBot: (botId) => {
         void router.navigate({
           to: '/$workspaceName/bots/$botId',
-          params: { workspaceName: workspaceSlug, botId: bot.id },
+          params: { workspaceName: workspaceSlug, botId },
         });
-      };
-      const customBotAvatar = resolveBotAvatarUrl(bot, avatarsByBotId);
-      out.push({
-        id: `bot-decision-meta:${bot.id}:${pendingDecision.at}`,
-        sourceId: 'bot:metadata',
-        category: 'bot',
-        urgency: 'action',
-        dedupeKey: `bot-decision:${bot.id}`,
-        priority: 0,
-        eyebrow: `${bot.name} · ${t('bot.needsYouIsland.peekEyebrow', 'Needs your call')}`,
-        title: decisionTitle,
-        timestamp: pendingDecision.at,
-        visual: {
-          kind: 'avatar',
-          src: customBotAvatar || coordinatorIdleAvatarUrl,
-          cover: Boolean(customBotAvatar),
-        },
-        isCurrentContext: isCurrent,
-        suppressedFromPeek: isCurrent,
-        onOpen: openBot,
-        detailTitle: decisionTitle,
-        renderDetail: ({ backToList, close }) => (
-          <Suspense fallback={null}>
-            <LazyOffscreenBotDecisionDetailView
-              bot={bot}
-              session={botSession}
-              pendingDecisionAt={pendingDecision.at}
-              workspaceSlug={workspaceSlug}
-              onOpenBot={() => {
-                close();
-                openBot();
-              }}
-              onDone={backToList}
-              onClose={close}
-            />
-          </Suspense>
-        ),
-      });
-    }
-
-    // 2. Bot-owned child tasks waiting on permission, user reply, or failed send.
-    for (const session of allActiveSessions) {
-      if (session.isArchived) continue;
-      const ownerBot = findOwnerBot(session);
-      if (!ownerBot || !isChildSessionInBotScope(session, ownerBot.childScope)) continue;
-
-      const activity = getEffectiveSessionActivitySummary(
-        session,
-        childSessionsByParent,
-        liveSessionStatuses
-      );
-      const sendState = sendStates[session.id] ?? null;
-      const awaitingUserSince =
-        typeof session.awaitingUserSince === 'number' && session.awaitingUserSince > 0
-          ? session.awaitingUserSince
-          : null;
-      const isFailed = sendState === 'failed';
-      const isWaitingPermission = activity.isWaitingPermission;
-
-      if (!isFailed && !isWaitingPermission && awaitingUserSince === null) {
-        continue;
-      }
-
-      const createdAt =
-        awaitingUserSince ?? activity.latestMessageAt ?? (Date.parse(session.createdAt) || 0);
-      const isViewingTask = currentRouteTarget === session.id;
-      const isViewingBot =
-        currentRouteTarget === ownerBot.bot.id || currentRouteTarget === ownerBot.session.id;
-      const targetBot = ownerBot.bot;
-
-      const openTarget = () => {
-        void router.navigate({
-          to: '/$workspaceName/sessions/$sessionId',
-          params: { workspaceName: workspaceSlug, sessionId: session.id },
+      },
+      dismiss: (card) => {
+        if (!workspaceId) return;
+        const machineId = sessionsById.get(card.sourceSessionId)?.machineId;
+        if (!machineId) return;
+        void sendBotInboxAction({
+          machineId,
+          workspaceId,
+          sessionId: card.sourceSessionId as never,
+          action: { kind: 'dismiss', cardId: card.id },
         });
-      };
-
-      const targetBotAvatar = resolveBotAvatarUrl(targetBot, avatarsByBotId);
-      out.push({
-        id: isFailed
-          ? `bot-task-failed:${session.id}`
-          : `bot-task-await:${session.id}:${awaitingUserSince ?? 'live'}`,
-        sourceId: 'bot:metadata',
-        category: 'bot',
-        urgency: 'action',
-        dedupeKey: `session-attention:${session.id}`,
-        priority: 10,
-        eyebrow: `${targetBot.name} · ${
-          isFailed
-            ? t('bot.globalNeedsYouToast.failed', 'Needs attention')
-            : t('bot.board.statusPermission', 'Waiting for you to approve a request')
-        }`,
-        title: session.title?.trim() || t('sessions.untitled', 'Untitled session'),
-        timestamp: createdAt,
-        visual: {
-          kind: 'avatar',
-          src: targetBotAvatar || coordinatorIdleAvatarUrl,
-          cover: Boolean(targetBotAvatar),
+      },
+      unsnooze: (card) => {
+        if (!workspaceId) return;
+        const machineId = sessionsById.get(card.sourceSessionId)?.machineId;
+        if (!machineId) return;
+        void sendBotInboxAction({
+          machineId,
+          workspaceId,
+          sessionId: card.sourceSessionId as never,
+          action: { kind: 'unsnooze', cardId: card.id },
+        });
+      },
+      openDetail:
+        (card, bot) =>
+        ({ backToList, close }) => {
+          const machineId = sessionsById.get(card.sourceSessionId)?.machineId;
+          if (!machineId || !workspaceId) return null;
+          return (
+            <Suspense fallback={null}>
+              <LazyBotInboxDetailView
+                card={card}
+                workspaceId={workspaceId}
+                machineId={machineId}
+                onOpenBot={() => {
+                  if (bot) {
+                    void router.navigate({
+                      to: '/$workspaceName/bots/$botId',
+                      params: { workspaceName: workspaceSlug, botId: bot.id },
+                    });
+                  }
+                  close();
+                }}
+                onDone={backToList}
+              />
+            </Suspense>
+          );
         },
-        isCurrentContext: isViewingTask || isViewingBot,
-        suppressedFromPeek: isViewingTask,
-        onOpen: openTarget,
-        ...(!isFailed
-          ? {
-              renderDetail: ({ close }) => (
-                <Suspense fallback={null}>
-                  <LazyOffscreenSessionAttentionDetailView
-                    session={session}
-                    onOpenSession={() => {
-                      close();
-                      openTarget();
-                    }}
-                  />
-                </Suspense>
-              ),
-            }
-          : {}),
-      });
-    }
-
-    return out;
+    });
   }, [
-    allActiveSessions,
+    allBots,
     avatarsByBotId,
-    botsByActiveSessionId,
-    childSessionsByParent,
+    cards,
     currentRouteTarget,
-    currentUserId,
-    findOwnerBot,
-    liveSessionStatuses,
     router,
-    sendStates,
+    sessionsById,
     t,
+    workspaceId,
     workspaceSlug,
   ]);
 
-  useRegisterInboxSource('bot:metadata', items, { ready: metaReady });
+  useRegisterInboxSource('bot:inbox', items, { ready: loaded });
   return null;
 }

@@ -978,19 +978,6 @@ export const BotChatSurface = memo(
       [dispatchInputBlocks, handleScrollToMessage]
     );
 
-    const pendingDecisions = usePendingBotDecisions({
-      enabled: true,
-      sessionId: session.id,
-      history: sessionHistory,
-      hasPendingLocalUserMessage: pendingMessages.localUserMessages.length > 0,
-    });
-
-    useRegisterActiveBotInboxDecisions({
-      bot,
-      pendingItems: pendingDecisions,
-      onJumpToTurn: handleScrollToMessage,
-    });
-
     const queueItems = useMemo(
       () => [...((sessionDoc?.mq ?? []) as MessageQueueItem[])],
       [sessionDoc?.mq]
