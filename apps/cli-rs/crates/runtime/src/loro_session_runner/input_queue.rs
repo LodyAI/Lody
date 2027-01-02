@@ -1,7 +1,10 @@
 //! Drives queue handoff at the owning daemon. RPC and the normal Session drain
 //! share the same durable claim. No client receipt is needed to finish a claim.
 use super::{DataPlaneRoom, LoroSessionRunner, PortResult, WorkspaceId, WorkspaceSecurityMode};
-use crate::{DaemonRuntime, kernel_action_exec::InputCallDenied};
+use crate::{
+    DaemonRuntime,
+    kernel_action_exec::{InputCallDenied, SessionSlot},
+};
 use lody_ports::{
     LoroPendingUserTurn, LoroSessionDocMutation, PortError, PortErrorKind, VerifiedPrincipal,
     input_queue::{
@@ -10,8 +13,9 @@ use lody_ports::{
     },
 };
 use lody_telemetry::ResultObserveExt as _;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 impl DaemonRuntime {
@@ -449,29 +453,87 @@ impl LoroSessionRunner {
         });
     }
 
+    pub(super) async fn promote_first_queued(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        is_roost: bool,
+        slot: &Arc<Mutex<SessionSlot>>,
+        expected_user_turn_id: Option<&str>,
+    ) -> PortResult<bool> {
+        {
+            let guard = slot.lock();
+            if guard.ownership_lost || guard.state.is_archived() {
+                return Ok(false);
+            }
+        }
+        let Some(fresh_meta) = self
+            .lookup_owned_session_meta(workspace_id, session_id)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if fresh_meta.is_archived || fresh_meta.is_deleted {
+            return Ok(false);
+        }
+        if expected_user_turn_id.is_none()
+            && fresh_meta.message_queue_updated_at.is_some()
+            && let Some(user) = fresh_meta.owner_user_id.as_deref()
+            && self
+                .advance_owned_queue(workspace_id, session_id, user, true)
+                .await?
+        {
+            return Ok(true);
+        }
+        super::promote_first_queued_loro(
+            &self.deps,
+            &self.data_plane,
+            &self.push_sink,
+            &self.roost_mutated,
+            workspace_id,
+            session_id,
+            is_roost,
+            slot,
+            expected_user_turn_id,
+        )
+        .await
+    }
+
+    pub(super) async fn lookup_owned_session_meta(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> PortResult<Option<lody_ports::LoroMetaSessionInfo>> {
+        crate::kernel_action_exec::dp_lookup_owned_session_meta(
+            Arc::clone(&self.data_plane),
+            workspace_id.clone(),
+            session_id.to_string(),
+            self.deps.machine_id.0.clone(),
+        )
+        .await
+    }
+
     pub(super) async fn advance_owned_queue(
         &self,
         ws: &WorkspaceId,
         sid: &str,
         user: &str,
         automatic: bool,
-    ) -> bool {
+    ) -> PortResult<bool> {
         if self.is_workspace_encrypted(ws) {
-            return false;
+            return Ok(false);
         }
         let Ok(guard) = self.steer_lock_for(ws, sid).try_lock_owned() else {
             // Edit & Resend can already hold this lease. Never queue Stop
             // behind it, or lose the only wake-up when the lease is busy.
             self.check_queue_after_lease(ws, sid, 1000);
-            return false;
+            return Ok(false);
         };
-        match self.drive_queue(ws, sid, user, automatic, guard).await {
-            Ok(advanced) => advanced,
-            Err(err) => {
-                lody_telemetry::tracing::warn!(kind=?err.kind,session_id=sid,"queue handoff deferred");
-                false
-            }
+        let res = self.drive_queue(ws, sid, user, automatic, guard).await;
+        if let Err(ref err) = res {
+            lody_telemetry::tracing::warn!(kind=?err.kind,session_id=sid,"queue handoff deferred");
         }
+        res
     }
 
     async fn drive_queue(
@@ -493,7 +555,7 @@ impl LoroSessionRunner {
             if !progress.changed || receipt.state == "rejected" {
                 return Ok(false);
             }
-            let Some(meta) = self.lookup_owned_session_meta(ws, sid).await else {
+            let Some(meta) = self.lookup_owned_session_meta(ws, sid).await? else {
                 return Ok(false);
             };
             if meta.owner_user_id.as_deref() != Some(user) || meta.is_deleted || meta.is_archived {

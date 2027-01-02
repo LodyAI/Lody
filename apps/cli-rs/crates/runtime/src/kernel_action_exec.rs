@@ -20,7 +20,8 @@ use lody_ports::{
     AcpEventSink, AcpInboundEvent, AcpSessionPort, AgentConfigRecord, ClockPort, DataPlaneRoom,
     DataPlaneSyncPort, LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionControlSnapshot,
     LoroSessionDocMutation, McpServerMount, PermissionDecision, PortError, PortErrorKind,
-    SessionAttachmentPort, SessionLiveActivity, SessionLiveStatus, WorkspaceId, WorktreeLease,
+    PortResult, SessionAttachmentPort, SessionLiveActivity, SessionLiveStatus, WorkspaceId,
+    WorktreeLease,
 };
 use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, emit_parity_event};
 use parking_lot::{Mutex, RwLock};
@@ -1927,12 +1928,11 @@ pub(crate) async fn dp_read_pending_turns(
     dp: Arc<dyn DataPlaneSyncPort>,
     ws: WorkspaceId,
     sid: String,
-) -> Vec<LoroPendingUserTurn> {
-    tokio::task::spawn_blocking(move || dp.read_pending_loro_session_turns(&ws, &sid))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default()
+) -> PortResult<Vec<LoroPendingUserTurn>> {
+    match tokio::task::spawn_blocking(move || dp.read_pending_loro_session_turns(&ws, &sid)).await {
+        Ok(res) => res,
+        Err(err) => Err(PortError::new(PortErrorKind::Internal, err.to_string())),
+    }
 }
 
 pub(crate) async fn dp_lookup_owned_session_meta(
@@ -1940,13 +1940,12 @@ pub(crate) async fn dp_lookup_owned_session_meta(
     ws: WorkspaceId,
     sid: String,
     mid: String,
-) -> Option<LoroMetaSessionInfo> {
-    tokio::task::spawn_blocking(move || dp.read_session_meta_entry(&ws, &sid))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten()
-        .filter(|info| info.machine_id == mid)
+) -> PortResult<Option<LoroMetaSessionInfo>> {
+    match tokio::task::spawn_blocking(move || dp.read_session_meta_entry(&ws, &sid)).await {
+        Ok(Ok(opt)) => Ok(opt.filter(|info| info.machine_id == mid)),
+        Ok(Err(err)) => Err(err),
+        Err(err) => Err(PortError::new(PortErrorKind::Internal, err.to_string())),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1959,7 +1958,7 @@ pub(crate) async fn dp_promote_first_queued(
     ts: String,
     now_ms: Option<u64>,
     expected_user_turn_id: Option<String>,
-) -> Option<String> {
+) -> PortResult<Option<String>> {
     match tokio::task::spawn_blocking(move || {
         dp.mutate_loro_session_doc(
             &ws,
@@ -1975,20 +1974,20 @@ pub(crate) async fn dp_promote_first_queued(
     })
     .await
     {
-        Ok(Ok(opt)) => opt,
+        Ok(Ok(opt)) => Ok(opt),
         Ok(Err(err)) => {
             lody_telemetry::tracing::warn!(
                 error = %err,
                 "failed promoting queued inbox message"
             );
-            None
+            Err(err)
         }
         Err(err) => {
             lody_telemetry::tracing::warn!(
                 error = %err,
                 "promote queued inbox task join failed"
             );
-            None
+            Err(PortError::new(PortErrorKind::Internal, err.to_string()))
         }
     }
 }

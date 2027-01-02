@@ -14,9 +14,8 @@ use crate::kernel_action_exec::{
     DispatchPromptOutcome, DrainActiveGuard, IdlePumpHandle, InFlightTurnGuard, LoroActionStep,
     LoroPendingExit, LoroTurnLoopExit, RunningAcpEventStep, SessionSlot, TaggedAcpEvent,
     build_live_status_from_slot, cancel_pending_permissions_for_settling, compute_pending_exit,
-    dispatch_loro_prompt_to_port, dp_lookup_owned_session_meta, dp_read_pending_turns,
-    drain_loro_acp_turn, execute_or_classify_loro_action, is_turn_scoped_acp_event,
-    translate_running_acp_event,
+    dispatch_loro_prompt_to_port, dp_read_pending_turns, drain_loro_acp_turn,
+    execute_or_classify_loro_action, is_turn_scoped_acp_event, translate_running_acp_event,
 };
 use crate::loro_cancel::{
     CancelOutcome, PostCancelArgs, SeenCancelMarkerMap, SlotCancelCtx, SlotCancelPrecheck,
@@ -738,17 +737,24 @@ impl LoroSessionRunner {
         session_id: String,
         slot: Arc<Mutex<SessionSlot>>,
     ) {
+        enum DrainExit {
+            Idle,
+            Stopped,
+            Retry(&'static str),
+            PendingEvidence(String),
+        }
+
         let mut wake_guard = DrainSupervisorWakeGuard::new(&self.supervisor_wake, &workspace_id);
         let mut drain_guard = DrainActiveGuard {
             slot: Arc::clone(&slot),
             armed: true,
         };
         let mut skip_auto_promote = false;
-        'drain: loop {
+        let exit = 'drain: loop {
             {
                 let mut guard = slot.lock();
                 if self.shutdown_token.is_cancelled() || guard.ownership_lost || guard.stopping {
-                    break;
+                    break 'drain DrainExit::Stopped;
                 }
                 guard.drain_rescan_requested = false;
             }
@@ -769,7 +775,7 @@ impl LoroSessionRunner {
                         &slot,
                         pre_meta_read_seq,
                     );
-                    break;
+                    break 'drain DrainExit::Stopped;
                 }
                 Ok(None) => {
                     log_turn_warn(
@@ -780,7 +786,7 @@ impl LoroSessionRunner {
                         "drain_meta_missing",
                         "",
                     );
-                    break;
+                    break 'drain DrainExit::Stopped;
                 }
                 Err(err) => {
                     log_turn_warn(
@@ -791,15 +797,15 @@ impl LoroSessionRunner {
                         "drain_meta_read_failed",
                         &err.to_string(),
                     );
-                    break;
+                    break 'drain DrainExit::Retry("meta_read");
                 }
             };
             if meta.is_deleted {
                 self.mark_slot_ownership_lost(&workspace_id, &session_id, &slot, pre_meta_read_seq);
-                break;
+                break 'drain DrainExit::Stopped;
             }
             if meta.is_archived || self.shutdown_token.is_cancelled() {
-                break;
+                break 'drain DrainExit::Stopped;
             }
 
             let is_roost = meta.history_backend.as_deref() == Some("roost");
@@ -831,7 +837,7 @@ impl LoroSessionRunner {
             }
 
             if self.shutdown_token.is_cancelled() || slot.lock().ownership_lost {
-                break;
+                break 'drain DrainExit::Stopped;
             }
             let check_late_doc = std::mem::take(&mut slot.lock().doc_repair_requested)
                 || self.has_terminal_turns(&workspace_id, &session_id);
@@ -846,14 +852,28 @@ impl LoroSessionRunner {
                 .await;
             }
             if self.shutdown_token.is_cancelled() || slot.lock().ownership_lost {
-                break;
+                break 'drain DrainExit::Stopped;
             }
-            let pending = dp_read_pending_turns(
+            let pending = match dp_read_pending_turns(
                 Arc::clone(&self.data_plane),
                 workspace_id.clone(),
                 session_id.clone(),
             )
-            .await;
+            .await
+            {
+                Ok(pending) => pending,
+                Err(err) => {
+                    log_turn_warn(
+                        &workspace_id.0,
+                        &session_id,
+                        "",
+                        None,
+                        "drain_pending_turns_read_failed",
+                        &err.to_string(),
+                    );
+                    break 'drain DrainExit::Retry("pending_turns_read");
+                }
+            };
 
             let mut selected_pending = None;
             for turn in pending {
@@ -912,11 +932,15 @@ impl LoroSessionRunner {
             if selected_pending.is_none()
                 && !skip_auto_promote
                 && !self.shutdown_token.is_cancelled()
-                && self
-                    .promote_first_queued(&workspace_id, &session_id, is_roost, &slot, None)
-                    .await
             {
-                continue;
+                match self
+                    .promote_for_drain(&workspace_id, &session_id, is_roost, &slot)
+                    .await
+                {
+                    Some(true) => continue,
+                    Some(false) => {}
+                    None => break 'drain DrainExit::Retry("promote_queued"),
+                }
             }
 
             let (next_turn, from_history) = if let Some(turn) = selected_pending {
@@ -939,17 +963,17 @@ impl LoroSessionRunner {
                     Ok(rpc_turns::RpcPendingTurnPick::None) => (None, false),
                     Err(err) => {
                         lody_telemetry::tracing::warn!(error = %err, "RPC history check failed");
-                        break;
+                        break 'drain DrainExit::Retry("rpc_history_check");
                     }
                 }
             };
 
             if let Some((turn, offer)) = next_turn {
                 if self.shutdown_token.is_cancelled() {
-                    break;
+                    break 'drain DrainExit::Stopped;
                 }
-                if from_history
-                    && let Ok(Some(entry)) = if is_roost {
+                if from_history {
+                    let entry_res = if is_roost {
                         self.data_plane.roost_read_raw_entry(
                             &workspace_id,
                             &session_id,
@@ -961,10 +985,24 @@ impl LoroSessionRunner {
                             &session_id,
                             &turn.turn_id,
                         )
+                    };
+                    match entry_res {
+                        Ok(Some(entry)) if crate::loro_cancel::is_human_history_entry(&entry) => {
+                            self.unpause_session_inbox(&workspace_id, &session_id);
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            log_turn_warn(
+                                &workspace_id.0,
+                                &session_id,
+                                &turn.turn_id,
+                                None,
+                                "drain_turn_entry_read_failed",
+                                &err.to_string(),
+                            );
+                            break 'drain DrainExit::Retry("turn_entry_read");
+                        }
                     }
-                    && crate::loro_cancel::is_human_history_entry(&entry)
-                {
-                    self.unpause_session_inbox(&workspace_id, &session_id);
                 }
                 let turn_id = turn.turn_id.clone();
                 let exec_outcome = self
@@ -983,12 +1021,7 @@ impl LoroSessionRunner {
                     if let Some(offer) = offer {
                         self.return_rpc_offer(&workspace_id, &session_id, offer);
                     }
-                    self.schedule_delayed_pending_evidence_recheck(
-                        workspace_id.clone(),
-                        session_id.clone(),
-                        turn_id,
-                    );
-                    break;
+                    break 'drain DrainExit::PendingEvidence(turn_id);
                 }
                 self.clear_pending_evidence_backoff(&workspace_id, &session_id);
                 wake_guard.ran_any_turn = true;
@@ -1002,52 +1035,43 @@ impl LoroSessionRunner {
                 };
                 // A message accepted after Stop has already lifted the pause.
                 skip_auto_promote = was_cancelled && !was_interrupt && inbox_paused;
-                if !skip_auto_promote
-                    && !self.shutdown_token.is_cancelled()
-                    && self
-                        .promote_first_queued(&workspace_id, &session_id, is_roost, &slot, None)
+                if !skip_auto_promote && !self.shutdown_token.is_cancelled() {
+                    match self
+                        .promote_for_drain(&workspace_id, &session_id, is_roost, &slot)
                         .await
-                {
-                    continue;
+                    {
+                        Some(true) => continue,
+                        Some(false) => {}
+                        None => break 'drain DrainExit::Retry("promote_queued"),
+                    }
                 }
                 continue;
             }
 
-            if !skip_auto_promote
-                && !self.shutdown_token.is_cancelled()
-                && self
-                    .promote_first_queued(&workspace_id, &session_id, is_roost, &slot, None)
+            if !skip_auto_promote && !self.shutdown_token.is_cancelled() {
+                match self
+                    .promote_for_drain(&workspace_id, &session_id, is_roost, &slot)
                     .await
-            {
-                continue;
+                {
+                    Some(true) => continue,
+                    Some(false) => {}
+                    None => break 'drain DrainExit::Retry("promote_queued"),
+                }
             }
-            self.clear_pending_evidence_backoff(&workspace_id, &session_id);
 
             // An idle drain must check history once more. Keep ownership, release the
             // slot during the read and check for racing Stop, handoff and wakeups again
             // under the same lock that clears drain_active.
             let mut pending_read = None;
-            let (exited_archived, rescan_req) = loop {
+            loop {
                 {
                     let mut guard = slot.lock();
-                    if guard.stopping {
-                        guard.set_drain_active(false);
-                        drain_guard.armed = false;
-                        return;
-                    }
-                    if self.shutdown_token.is_cancelled()
+                    if guard.stopping
+                        || self.shutdown_token.is_cancelled()
                         || guard.state.is_archived()
                         || guard.ownership_lost
                     {
-                        let archived = guard.state.is_archived() || guard.ownership_lost;
-                        let rescan = if guard.ownership_lost {
-                            false
-                        } else {
-                            std::mem::take(&mut guard.drain_rescan_requested)
-                        };
-                        guard.set_drain_active(false);
-                        drain_guard.armed = false;
-                        break (archived, rescan);
+                        break 'drain DrainExit::Stopped;
                     }
                     if guard.drain_rescan_requested
                         || guard.doc_repair_requested
@@ -1061,30 +1085,31 @@ impl LoroSessionRunner {
                         continue 'drain;
                     }
                     if pending_read.is_some() {
-                        guard.set_drain_active(false);
-                        drain_guard.armed = false;
-                        return;
+                        break 'drain DrainExit::Idle;
                     }
                 }
-                let pending = dp_read_pending_turns(
+                match dp_read_pending_turns(
                     Arc::clone(&self.data_plane),
                     workspace_id.clone(),
                     session_id.clone(),
                 )
-                .await;
-                pending_read = Some(!pending.is_empty());
-            };
-            if exited_archived {
-                self.finish_archived_drain_and_reschedule(
-                    &workspace_id,
-                    &session_id,
-                    &slot,
-                    rescan_req,
-                )
-                .await;
+                .await
+                {
+                    Ok(pending) => pending_read = Some(!pending.is_empty()),
+                    Err(err) => {
+                        log_turn_warn(
+                            &workspace_id.0,
+                            &session_id,
+                            "",
+                            None,
+                            "drain_trailing_pending_turns_read_failed",
+                            &err.to_string(),
+                        );
+                        break 'drain DrainExit::Retry("trailing_pending_turns_read");
+                    }
+                }
             }
-            return;
-        }
+        };
         let (exited_archived, rescan_req) = {
             let mut guard = slot.lock();
             if guard.stopping {
@@ -1111,69 +1136,73 @@ impl LoroSessionRunner {
                 rescan_req,
             )
             .await;
-        } else {
-            evict_unstarted_idle_slot(&self.slots, &workspace_id, &session_id, &slot);
+            return;
+        }
+        match exit {
+            DrainExit::Idle => {
+                self.clear_pending_evidence_backoff(&workspace_id, &session_id);
+                if rescan_req && !self.shutdown_token.is_cancelled() {
+                    self.schedule_session_drain(workspace_id, session_id);
+                }
+            }
+            DrainExit::Stopped => {
+                evict_unstarted_idle_slot(&self.slots, &workspace_id, &session_id, &slot);
+                if rescan_req && !self.shutdown_token.is_cancelled() {
+                    self.schedule_session_drain(workspace_id, session_id);
+                }
+            }
+            DrainExit::Retry(reason) => {
+                self.reschedule_after_drain_retry(
+                    workspace_id,
+                    session_id,
+                    rescan_req,
+                    format!("drain_retry:{reason}"),
+                );
+            }
+            DrainExit::PendingEvidence(turn_id) => {
+                self.reschedule_after_drain_retry(workspace_id, session_id, rescan_req, turn_id);
+            }
         }
     }
 
-    pub(super) async fn promote_first_queued(
+    fn reschedule_after_drain_retry(
+        &self,
+        workspace_id: WorkspaceId,
+        session_id: String,
+        rescan_req: bool,
+        retry_key: String,
+    ) {
+        if rescan_req && !self.shutdown_token.is_cancelled() {
+            self.schedule_session_drain(workspace_id, session_id);
+        } else {
+            self.schedule_delayed_pending_evidence_recheck(workspace_id, session_id, retry_key);
+        }
+    }
+
+    async fn promote_for_drain(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
         is_roost: bool,
         slot: &Arc<Mutex<SessionSlot>>,
-        expected_user_turn_id: Option<&str>,
-    ) -> bool {
+    ) -> Option<bool> {
+        match self
+            .promote_first_queued(workspace_id, session_id, is_roost, slot, None)
+            .await
         {
-            let guard = slot.lock();
-            if guard.ownership_lost || guard.state.is_archived() {
-                return false;
+            Ok(promoted) => Some(promoted),
+            Err(err) => {
+                log_turn_warn(
+                    &workspace_id.0,
+                    session_id,
+                    "",
+                    None,
+                    "drain_promote_failed",
+                    &err.to_string(),
+                );
+                None
             }
         }
-        let Some(fresh_meta) = self
-            .lookup_owned_session_meta(workspace_id, session_id)
-            .await
-        else {
-            return false;
-        };
-        if fresh_meta.is_archived || fresh_meta.is_deleted {
-            return false;
-        }
-        if expected_user_turn_id.is_none()
-            && fresh_meta.message_queue_updated_at.is_some()
-            && let Some(user) = fresh_meta.owner_user_id.as_deref()
-            && self
-                .advance_owned_queue(workspace_id, session_id, user, true)
-                .await
-        {
-            return true;
-        }
-        promote_first_queued_loro(
-            &self.deps,
-            &self.data_plane,
-            &self.push_sink,
-            &self.roost_mutated,
-            workspace_id,
-            session_id,
-            is_roost,
-            slot,
-            expected_user_turn_id,
-        )
-        .await
-    }
-
-    async fn lookup_owned_session_meta(
-        &self,
-        workspace_id: &WorkspaceId,
-        session_id: &str,
-    ) -> Option<LoroMetaSessionInfo> {
-        dp_lookup_owned_session_meta(
-            Arc::clone(&self.data_plane),
-            workspace_id.clone(),
-            session_id.to_string(),
-            self.deps.machine_id.0.clone(),
-        )
-        .await
     }
 
     async fn execute_turn(
@@ -2096,9 +2125,21 @@ impl LoroSessionRunner {
                             Some(generation.0),
                             None,
                         );
-                        let fresh_meta = self
+                        let fresh_meta = match self
                             .lookup_owned_session_meta(workspace_id, session_id)
-                            .await;
+                            .await
+                        {
+                            Ok(meta) => meta,
+                            Err(err) => {
+                                step_warn(
+                                    "start_agent_prompt_lookup_meta_failed",
+                                    turn_id,
+                                    Some(generation.0),
+                                    &err.to_string(),
+                                );
+                                None
+                            }
+                        };
                         let meta_detail = format!("meta_found={}", fresh_meta.is_some());
                         step_dbg(
                             "start_agent_prompt_lookup_meta_done",

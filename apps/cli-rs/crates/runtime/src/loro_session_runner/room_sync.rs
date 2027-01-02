@@ -599,17 +599,30 @@ impl LoroSessionRunner {
                         );
                     }
                 }
-                let Ok(MachineSessionLifecycleScan {
+                let MachineSessionLifecycleScan {
                     active: sessions,
                     tombstoned,
-                }) = dp_scan_machine_session_lifecycle(
+                } = match dp_scan_machine_session_lifecycle(
                     Arc::clone(&self.data_plane),
                     workspace_id.clone(),
                     mid.clone(),
                 )
                 .await
-                else {
-                    return;
+                {
+                    Ok(scan) => {
+                        self.clear_meta_scan_backoff(&workspace_id);
+                        scan
+                    }
+                    Err(err) => {
+                        lody_telemetry::tracing::warn!(
+                            workspace_id = %workspace_id.0,
+                            machine_id = %mid,
+                            error = %err,
+                            "meta lifecycle scan failed; scheduling retry"
+                        );
+                        self.schedule_delayed_meta_scan_retry(workspace_id.clone());
+                        return;
+                    }
                 };
 
                 let mut sessions = sessions;
