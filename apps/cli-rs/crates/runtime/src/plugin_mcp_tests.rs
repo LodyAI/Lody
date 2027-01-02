@@ -358,20 +358,36 @@ createRustPluginWorker({ approvePluginAction: async () => true });
         // Teammate who created a session on a shared machine is NOT the machine owner.
         assert!(!is_machine_owner(
             &shared_ws,
+            "m-1",
             "teammate-1",
-            Some("machine-owner-1")
+            Some("machine-owner-1"),
+            None,
         ));
         // Unknown daemon account is NEVER owner on a non-local workspace.
-        assert!(!is_machine_owner(&shared_ws, "local-host", None));
-        assert!(!is_machine_owner(&shared_ws, "teammate-1", None));
+        assert!(!is_machine_owner(
+            &shared_ws,
+            "m-1",
+            "local-host",
+            None,
+            None
+        ));
+        assert!(!is_machine_owner(
+            &shared_ws,
+            "m-1",
+            "teammate-1",
+            None,
+            None
+        ));
         // Daemon's own verified account IS owner.
         assert!(is_machine_owner(
             &shared_ws,
+            "m-1",
             "machine-owner-1",
-            Some("machine-owner-1")
+            Some("machine-owner-1"),
+            None,
         ));
         // Local workspace treats local-host as owner.
-        assert!(is_machine_owner(&local_ws, "local-host", None));
+        assert!(is_machine_owner(&local_ws, "m-1", "local-host", None, None));
 
         // Verify bind_session_mcp_mounts sends machineOwner=false for a teammate requester
         // even when the teammate created the session, and worker refuses without a grant.
@@ -421,6 +437,296 @@ rl.on('line', (line) => {
             .bind_session_mcp_mounts(&ctx, &teammate_req, None)
             .expect_err("teammate must be refused without grant");
         assert_eq!(err.kind, PortErrorKind::Forbidden);
+        sup.shutdown();
+    }
+
+    #[test]
+    fn lw_local_workspace_owner_matrix_for_plugin_mcp_and_fail_closed_cloud_rejection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_file = dir.path().join("mcp-frames.ndjson");
+        let script = dir.path().join("mock-lw-owner-mcp-worker.mjs");
+        fs::write(
+            &script,
+            format!(
+                r#"
+import {{ appendFileSync }} from 'node:fs';
+import {{ createInterface }} from 'node:readline';
+const rl = createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+rl.on('line', (line) => {{
+  const msg = JSON.parse(line);
+  if (msg.kind === 'bind-session-mcp') {{
+    appendFileSync({log_path}, JSON.stringify({{ workspaceId: msg.workspaceId, userId: msg.userId, machineOwner: msg.machineOwner, requesterUserId: msg.requesterUserId }}) + '\n');
+    if (!msg.machineOwner) {{
+      process.stdout.write(JSON.stringify({{ id: msg.id, ok: false, code: 'forbidden', error: 'Workflow child forbidden' }}) + '\n');
+    }} else {{
+      process.stdout.write(JSON.stringify({{ id: msg.id, ok: true, result: {{ servers: [] }} }}) + '\n');
+    }}
+  }} else if (msg.kind === 'shutdown') {{
+    process.stdout.write(JSON.stringify({{ id: msg.id, ok: true, result: {{ stopped: true }} }}) + '\n');
+    process.exit(0);
+  }}
+}});
+"#,
+                log_path = serde_json::to_string(&log_file.to_string_lossy().to_string()).unwrap()
+            ),
+        )
+        .expect("write mock worker");
+
+        let make_req =
+            |ws: &str, requester: &str, daemon_account: Option<&str>| PluginMcpTurnBindingRequest {
+                workspace_id: WorkspaceId(ws.to_string()),
+                machine_id: "m-1".to_string(),
+                session_id: "sess-1".to_string(),
+                daemon_account_id: daemon_account.map(ToOwned::to_owned),
+                requester_user_id: requester.to_string(),
+                project_id: Some("proj-1".to_string()),
+                agent_role_id: Some("plugin:demo:role".to_string()),
+                mcp_server_ids: vec!["plugin:demo:mcp".to_string()],
+                turn_id: "asst-1".to_string(),
+                source_turn_id: "turn-1".to_string(),
+                is_child_session: false,
+            };
+
+        let sup = PluginWorkerSupervisor::default();
+        sup.set_worker_override_for_test(PathBuf::from("node"), script);
+
+        // 1. lw_* + matching local:<me> with valid local catalog (signed-out & signed-in) -> owner.
+        let data_valid = dir.path().join("data-valid");
+        fs::create_dir_all(&data_valid).expect("mkdir");
+        fs::write(
+            data_valid.join("local-identity.json"),
+            r#"{"userId":"local:me","createdAt":"2027-01-01T00:00:00.000Z"}"#,
+        )
+        .expect("write identity");
+        fs::write(
+            data_valid.join("workspace-catalog.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "identity": { "userId": "local:me" },
+                "machine": { "machineId": "m-1" },
+                "workspaces": [{
+                    "workspaceId": "lw_demo_1",
+                    "name": "Lody",
+                    "slug": "local",
+                    "role": "owner",
+                    "state": "active",
+                    "cachedAt": 1
+                }]
+            }))
+            .unwrap(),
+        )
+        .expect("write catalog");
+        let ctx_valid = test_ctx(&data_valid);
+        sup.bind_session_mcp_mounts(&ctx_valid, &make_req("lw_demo_1", "local:me", None), None)
+            .expect("lw_* + matching local:<me> signed-out must be owner");
+        sup.bind_session_mcp_mounts(
+            &ctx_valid,
+            &make_req("lw_demo_1", "local:me", Some("cloud-owner-1")),
+            None,
+        )
+        .expect("lw_* + matching local:<me> signed-in must be owner");
+
+        // 2. lw_* + matching local:<me> when workspace-catalog.json is missing (matches machine_agent_config).
+        let data_no_cat = dir.path().join("data-no-cat");
+        fs::create_dir_all(&data_no_cat).expect("mkdir");
+        fs::write(
+            data_no_cat.join("local-identity.json"),
+            r#"{"userId":"local:me","createdAt":"2027-01-01T00:00:00.000Z"}"#,
+        )
+        .expect("write identity");
+        let ctx_no_cat = test_ctx(&data_no_cat);
+        sup.bind_session_mcp_mounts(&ctx_no_cat, &make_req("lw_demo_1", "local:me", None), None)
+            .expect("lw_* + missing catalog + matching local:<me> must be owner");
+
+        // 3. lw_* fail-closed cases: local:other, local-host, missing/corrupt identity,
+        //    corrupt/unreadable catalog, non-local/shared catalog rows.
+        for (label, req) in [
+            ("local:other", make_req("lw_demo_1", "local:other", None)),
+            ("local-host", make_req("lw_demo_1", "local-host", None)),
+            (
+                "cloud user on lw_*",
+                make_req("lw_demo_1", "cloud-owner-1", Some("cloud-owner-1")),
+            ),
+        ] {
+            let err = sup
+                .bind_session_mcp_mounts(&ctx_valid, &req, None)
+                .expect_err(&format!("{label} must be refused"));
+            assert_eq!(err.kind, PortErrorKind::Forbidden, "{label}");
+        }
+
+        let data_no_id = dir.path().join("data-no-id");
+        fs::create_dir_all(&data_no_id).expect("mkdir");
+        let err = sup
+            .bind_session_mcp_mounts(
+                &test_ctx(&data_no_id),
+                &make_req("lw_demo_1", "local:me", None),
+                None,
+            )
+            .expect_err("missing local-identity.json must fail closed");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+
+        let data_corrupt_id = dir.path().join("data-corrupt-id");
+        fs::create_dir_all(&data_corrupt_id).expect("mkdir");
+        fs::write(data_corrupt_id.join("local-identity.json"), "{bad json").expect("write");
+        let err = sup
+            .bind_session_mcp_mounts(
+                &test_ctx(&data_corrupt_id),
+                &make_req("lw_demo_1", "local:me", None),
+                None,
+            )
+            .expect_err("corrupt local-identity.json must fail closed");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+
+        let data_corrupt_cat = dir.path().join("data-corrupt-cat");
+        fs::create_dir_all(&data_corrupt_cat).expect("mkdir");
+        fs::write(
+            data_corrupt_cat.join("local-identity.json"),
+            r#"{"userId":"local:me"}"#,
+        )
+        .expect("write");
+        fs::write(data_corrupt_cat.join("workspace-catalog.json"), "{corrupt").expect("write");
+        let err = sup
+            .bind_session_mcp_mounts(
+                &test_ctx(&data_corrupt_cat),
+                &make_req("lw_demo_1", "local:me", None),
+                None,
+            )
+            .expect_err("corrupt workspace-catalog.json must fail closed");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+
+        let data_unreadable_cat = dir.path().join("data-unreadable-cat");
+        fs::create_dir_all(data_unreadable_cat.join("workspace-catalog.json")).expect("mkdir dir");
+        fs::write(
+            data_unreadable_cat.join("local-identity.json"),
+            r#"{"userId":"local:me"}"#,
+        )
+        .expect("write");
+        let err = sup
+            .bind_session_mcp_mounts(
+                &test_ctx(&data_unreadable_cat),
+                &make_req("lw_demo_1", "local:me", None),
+                None,
+            )
+            .expect_err("unreadable workspace-catalog.json must fail closed");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+
+        for (label, catalog_doc) in [
+            (
+                "shared member role",
+                json!({
+                    "version": 1,
+                    "identity": { "userId": "local:me" },
+                    "workspaces": [{ "workspaceId": "lw_demo_1", "role": "member", "state": "active" }]
+                }),
+            ),
+            (
+                "encrypted contentMode",
+                json!({
+                    "version": 1,
+                    "identity": { "userId": "local:me" },
+                    "workspaces": [{ "workspaceId": "lw_demo_1", "role": "owner", "contentMode": "e2ee", "state": "active" }]
+                }),
+            ),
+            (
+                "accessSnapshot different owner",
+                json!({
+                    "version": 1,
+                    "identity": { "userId": "local:me" },
+                    "workspaces": [{ "workspaceId": "lw_demo_1", "role": "owner", "state": "active", "accessSnapshot": { "ownerUserId": "cloud-other" } }]
+                }),
+            ),
+            (
+                "memberAccessSnapshots present",
+                json!({
+                    "version": 1,
+                    "identity": { "userId": "local:me" },
+                    "workspaces": [{ "workspaceId": "lw_demo_1", "role": "owner", "state": "active", "memberAccessSnapshots": [{ "requesterUserId": "teammate" }] }]
+                }),
+            ),
+            (
+                "different machineId",
+                json!({
+                    "version": 1,
+                    "identity": { "userId": "local:me" },
+                    "workspaces": [{ "workspaceId": "lw_demo_1", "role": "owner", "state": "active", "machine": { "machineId": "m-other" } }]
+                }),
+            ),
+            (
+                "catalog identity mismatch",
+                json!({
+                    "version": 1,
+                    "identity": { "userId": "local:other" },
+                    "workspaces": [{ "workspaceId": "lw_demo_1", "role": "owner", "state": "active" }]
+                }),
+            ),
+        ] {
+            let sub = dir.path().join(format!("cat-{}", label.replace(' ', "_")));
+            fs::create_dir_all(&sub).expect("mkdir");
+            fs::write(sub.join("local-identity.json"), r#"{"userId":"local:me"}"#).expect("write");
+            fs::write(
+                sub.join("workspace-catalog.json"),
+                serde_json::to_vec(&catalog_doc).unwrap(),
+            )
+            .expect("write");
+            let err = sup
+                .bind_session_mcp_mounts(
+                    &test_ctx(&sub),
+                    &make_req("lw_demo_1", "local:me", None),
+                    None,
+                )
+                .expect_err(&format!("{label} must fail closed"));
+            assert_eq!(err.kind, PortErrorKind::Forbidden, "{label}");
+        }
+
+        // 4. Cloud workspace encountering local:<me> or local-host MUST reject (even if daemon_account_id matches).
+        for (label, req) in [
+            (
+                "cloud + local:<me> signed out",
+                make_req("ws-cloud", "local:me", None),
+            ),
+            (
+                "cloud + local:<me> signed in cloud",
+                make_req("ws-cloud", "local:me", Some("cloud-owner-1")),
+            ),
+            (
+                "cloud + local:<me> forged daemon",
+                make_req("ws-cloud", "local:me", Some("local:me")),
+            ),
+            (
+                "cloud + local-host signed out",
+                make_req("ws-cloud", "local-host", None),
+            ),
+            (
+                "cloud + local-host forged daemon",
+                make_req("ws-cloud", "local-host", Some("local-host")),
+            ),
+        ] {
+            let err = sup
+                .bind_session_mcp_mounts(&ctx_valid, &req, None)
+                .expect_err(&format!("{label} must be rejected"));
+            assert_eq!(err.kind, PortErrorKind::Forbidden, "{label}");
+        }
+
+        // 5. Legacy "local" workspace stays compatible without local-identity.json.
+        sup.bind_session_mcp_mounts(
+            &test_ctx(&data_no_id),
+            &make_req("local", "local-host", None),
+            None,
+        )
+        .expect("legacy local workspace must remain compatible");
+
+        // Verify the first 3 admitted lw_* frames carried userId = "local:me" and machineOwner = true.
+        let frames: Vec<Value> = fs::read_to_string(&log_file)
+            .expect("read logged frames")
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        for frame in frames.iter().take(3) {
+            assert_eq!(frame["workspaceId"], "lw_demo_1");
+            assert_eq!(frame["userId"], "local:me");
+            assert_eq!(frame["machineOwner"], true);
+        }
+
         sup.shutdown();
     }
 }
