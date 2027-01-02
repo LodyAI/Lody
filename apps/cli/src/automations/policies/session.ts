@@ -1,15 +1,20 @@
 import {
   getCurrentPullRequestsByRepository,
+  isBotSession,
+  readSessionBotContextKind,
   resolveSessionPullRequests,
   type SessionId,
   type SessionMeta,
 } from '@lody/shared';
 import {
   autoDeliverOptionsSchema,
+  compactWhenIdleDetectionSchema,
+  matchCompactWhenIdleSettings,
   type AutomationContinuation,
   type AutomationReceipt,
   type AutomationRuleDraft,
   type AutomationSettings,
+  type CompactWhenIdleDetection,
 } from '@lody/shared/automations';
 import type { Delivery } from '../storage/ledger';
 import { automationIdentity, type AutomationLedger } from '../storage/ledger';
@@ -271,6 +276,53 @@ export function upgradeCapacityPolicies(ledger: AutomationLedger, now: number): 
         now
       );
   }
+}
+
+export function isEligibleForDefaultBotCompact(
+  meta: Pick<SessionMeta, 'bot' | 'isArchived' | 'settledAt'>
+): boolean {
+  return (
+    isBotSession(meta) &&
+    !meta.isArchived &&
+    meta.settledAt === undefined &&
+    readSessionBotContextKind(meta) !== 'collab_request'
+  );
+}
+
+export function hasCompactWhenIdlePolicyRule(ledger: AutomationLedger, sessionId: string): boolean {
+  return Boolean(
+    ledger.rule(automationIdentity('session-policy', sessionId, policies.compactWhenIdle.policy))
+  );
+}
+
+/**
+ * Seeds `compactWhenIdle` once for active Bot conversations (`chat`, `channel`,
+ * `trigger`), preserving any explicit user toggle (including `enabled: false`).
+ */
+export function ensureBotCompactWhenIdleDefault(
+  ledger: AutomationLedger,
+  meta: SessionMeta,
+  now: number,
+  detection?: CompactWhenIdleDetection | null
+): boolean {
+  if (!isEligibleForDefaultBotCompact(meta) || !meta.userId) return false;
+  if (hasCompactWhenIdlePolicyRule(ledger, meta.id)) return false;
+  const parsedDetection = detection
+    ? compactWhenIdleDetectionSchema.safeParse(detection)
+    : undefined;
+  configureSessionPolicies(
+    ledger,
+    meta.id,
+    meta.userId,
+    {
+      compactWhenIdle: matchCompactWhenIdleSettings(
+        parsedDetection?.success ? parsedDetection.data : undefined
+      ),
+    },
+    now,
+    meta
+  );
+  return true;
 }
 
 export function sessionPolicySettings(

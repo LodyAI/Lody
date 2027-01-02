@@ -1,6 +1,7 @@
 import {
   getCurrentPullRequestsByRepository,
   getSessionRoomId,
+  isBotSession,
   isLoroRepoDocDeleted,
   knownGitHostInstancesFromSession,
   LODY_MAX_CHAIN_DEPTH,
@@ -566,6 +567,12 @@ export async function authorizeAutomationReceipt(
   }
   if (action.kind === 'session.compact') {
     const compact = compactActionSchema.parse(action.parameters);
+    if (isBotSession(meta) && meta.settledAt !== undefined)
+      return {
+        value: 'no',
+        reason: 'guard:maintenance_session_settled',
+        terminalState: 'superseded',
+      };
     if (compact.expiresAt <= Date.now())
       return { value: 'no', reason: 'guard:maintenance_deadline_expired' };
     if (compact.idleBoundary) {

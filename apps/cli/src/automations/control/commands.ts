@@ -13,6 +13,7 @@ import {
 } from '@lody/shared';
 import {
   compactWhenIdleDetectionSchema,
+  matchCompactWhenIdleSettings,
   remoteAutomationIntentSchema,
   remoteAutomationOperationSchema,
   sessionControlProofOperation,
@@ -38,6 +39,8 @@ import { resolveAutomationCwd } from '../context/exec';
 import { evaluateAutomationProgram } from '../programs/codemode';
 import {
   configureSessionPolicies,
+  hasCompactWhenIdlePolicyRule,
+  isEligibleForDefaultBotCompact,
   sessionPolicySettings,
   sessionPullRequestOwnerMeta,
 } from '../policies/session';
@@ -161,10 +164,21 @@ export function createAutomationController(deps: AutomationControlDeps) {
   const sessionSettingsSnapshot = async (
     sessionId: string,
     meta: SessionMeta
-  ): Promise<AutomationSettingsSnapshot> => ({
-    ...sessionPolicySettings(ledger, sessionId),
-    compactWhenIdleDetection: await readCompactDetection(meta),
-  });
+  ): Promise<AutomationSettingsSnapshot> => {
+    const compactWhenIdleDetection = await readCompactDetection(meta);
+    const settings = sessionPolicySettings(ledger, sessionId);
+    if (
+      settings.compactWhenIdle === false &&
+      !hasCompactWhenIdlePolicyRule(ledger, sessionId) &&
+      isEligibleForDefaultBotCompact(meta)
+    ) {
+      settings.compactWhenIdle = matchCompactWhenIdleSettings(compactWhenIdleDetection);
+    }
+    return {
+      ...settings,
+      compactWhenIdleDetection,
+    };
+  };
 
   const requireSessionMeta = async (sessionId: string): Promise<SessionMeta> => {
     const read = await readSessionMeta(lody.documentManager, sessionId as SessionId);
