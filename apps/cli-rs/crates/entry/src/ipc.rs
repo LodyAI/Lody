@@ -44,7 +44,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -306,8 +305,8 @@ use crate::remote_attach::{RemoteAttach, start_bridge};
 pub(crate) use ipc_helpers::resolve_host_os_name;
 use ipc_helpers::*;
 pub(crate) use ipc_helpers::{
-    NdjsonChannelStream, derive_local_hex_id, send_ndjson_response_frame, session_control_err,
-    session_control_ok, session_control_port_err, wants_ndjson,
+    derive_local_hex_id, ndjson_progress_channel, session_control_err, session_control_ok,
+    session_control_port_err, wants_ndjson,
 };
 pub use ipc_helpers::{format_history_json, resolve_local_machine_name};
 
@@ -999,7 +998,7 @@ async fn handle_session_control(
             }
             let machine_id = st.machine_id.clone();
             if wants_ndjson(&headers) {
-                let (tx, rx) = mpsc::unbounded_channel::<Result<String, io::Error>>();
+                let (tx, rx) = ndjson_progress_channel();
                 let shutdown = st.shutdown.clone();
                 drop(st.task_tracker.spawn(async move {
                     shutdown
@@ -1008,25 +1007,19 @@ async fn handle_session_control(
                                 let tx_progress = tx.clone();
                                 let mid_progress = machine_id.clone();
                                 let progress_cb = move |prog: AcpBinaryProgress| {
-                                    let val = format_acp_binary_progress_response(
-                                        &mid_progress,
-                                        &prog,
-                                    );
-                                    send_ndjson_response_frame(&tx_progress, &val);
+                                    let val =
+                                        format_acp_binary_progress_response(&mid_progress, &prog);
+                                    tx_progress.send_progress(&val);
                                 };
-                                match service.install_acp_binary(
-                                    &caller,
-                                    &agent_type,
-                                    &progress_cb,
-                                ) {
+                                match service.install_acp_binary(&caller, &agent_type, &progress_cb)
+                                {
                                     Ok(outcome) => {
                                         let val = format_acp_binary_install_response(
                                             &machine_id,
                                             &outcome,
                                         );
-                                        send_ndjson_response_frame(&tx, &val);
-                                        tx.send(Ok("{\"kind\":\"complete\"}\n".to_string()))
-                                            .log_trace_if_err("ipc.ndjson_complete_send");
+                                        tx.send_final_response(&val);
+                                        tx.send_final_line("{\"kind\":\"complete\"}\n".to_string());
                                     }
                                     Err(err) => {
                                         let val = json!({
@@ -1036,9 +1029,8 @@ async fn handle_session_control(
                                             "success": false,
                                             "error": err.to_string(),
                                         });
-                                        send_ndjson_response_frame(&tx, &val);
-                                        tx.send(Ok("{\"kind\":\"complete\"}\n".to_string()))
-                                            .log_trace_if_err("ipc.ndjson_complete_send");
+                                        tx.send_final_response(&val);
+                                        tx.send_final_line("{\"kind\":\"complete\"}\n".to_string());
                                     }
                                 }
                             })
@@ -1058,7 +1050,7 @@ async fn handle_session_control(
                         (header::CONTENT_TYPE, "application/x-ndjson"),
                         (header::CACHE_CONTROL, "no-store"),
                     ],
-                    Body::from_stream(NdjsonChannelStream { rx }),
+                    Body::from_stream(rx),
                 )
                     .into_response()
             } else {
@@ -1122,7 +1114,7 @@ async fn handle_session_control(
                 read_model_options,
             };
             if wants_ndjson(&headers) {
-                let (tx, rx) = mpsc::unbounded_channel::<Result<String, io::Error>>();
+                let (tx, rx) = ndjson_progress_channel();
                 let shutdown = st.shutdown.clone();
                 drop(st.task_tracker.spawn(async move {
                     shutdown
@@ -1133,7 +1125,7 @@ async fn handle_session_control(
                                 let progress_cb = move |prog: AcpBinaryProgress| {
                                     let val =
                                         format_acp_binary_progress_response(&mid_progress, &prog);
-                                    send_ndjson_response_frame(&tx_progress, &val);
+                                    tx_progress.send_progress(&val);
                                 };
                                 service.refresh_acp_capabilities(&caller, &req, &progress_cb)
                             })
@@ -1167,9 +1159,8 @@ async fn handle_session_control(
                                     "error": err.to_string(),
                                 }),
                             };
-                            send_ndjson_response_frame(&tx, &final_val);
-                            tx.send(Ok("{\"kind\":\"complete\"}\n".to_string()))
-                                .log_trace_if_err("ipc.ndjson_complete_send");
+                            tx.send_final_response(&final_val);
+                            tx.send_final_line("{\"kind\":\"complete\"}\n".to_string());
                         })
                         .await;
                 }));
@@ -1179,7 +1170,7 @@ async fn handle_session_control(
                         (header::CONTENT_TYPE, "application/x-ndjson"),
                         (header::CACHE_CONTROL, "no-store"),
                     ],
-                    Body::from_stream(NdjsonChannelStream { rx }),
+                    Body::from_stream(rx),
                 )
                     .into_response()
             } else {
@@ -1345,7 +1336,7 @@ async fn handle_session_control(
                 action,
             };
             if wants_ndjson(&headers) {
-                let (tx, rx) = mpsc::unbounded_channel::<Result<String, io::Error>>();
+                let (tx, rx) = ndjson_progress_channel();
                 let shutdown = st.shutdown.clone();
                 drop(st.task_tracker.spawn(async move {
                     shutdown
@@ -1356,7 +1347,7 @@ async fn handle_session_control(
                                 let progress_cb = move |prog: AcpAuthenticationProgress| {
                                     let val =
                                         format_acp_authentication_progress(&mid_progress, &prog);
-                                    send_ndjson_response_frame(&tx_progress, &val);
+                                    tx_progress.send_progress(&val);
                                 };
                                 service.authenticate_acp(&caller, &req, &progress_cb)
                             })
@@ -1392,9 +1383,8 @@ async fn handle_session_control(
                                     "error": err.to_string(),
                                 }),
                             };
-                            send_ndjson_response_frame(&tx, &final_val);
-                            tx.send(Ok("{\"kind\":\"complete\"}\n".to_string()))
-                                .log_trace_if_err("ipc.ndjson_complete_send");
+                            tx.send_final_response(&final_val);
+                            tx.send_final_line("{\"kind\":\"complete\"}\n".to_string());
                         })
                         .await;
                 }));
@@ -1404,7 +1394,7 @@ async fn handle_session_control(
                         (header::CONTENT_TYPE, "application/x-ndjson"),
                         (header::CACHE_CONTROL, "no-store"),
                     ],
-                    Body::from_stream(NdjsonChannelStream { rx }),
+                    Body::from_stream(rx),
                 )
                     .into_response()
             } else {

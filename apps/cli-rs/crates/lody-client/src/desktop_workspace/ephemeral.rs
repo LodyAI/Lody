@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, Weak};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_TTL_MS: u64 = 90_000;
@@ -231,6 +231,7 @@ async fn run_remote_sync_observation(
     }
 }
 
+#[derive(Clone)]
 enum EphemeralUpdate {
     Entries(Arc<Value>),
     Invalidated,
@@ -243,7 +244,7 @@ struct SharedEphemeralState {
     invalidated: bool,
     failed: Option<String>,
     next_sub_id: u64,
-    subscribers: HashMap<u64, mpsc::UnboundedSender<EphemeralUpdate>>,
+    subscribers: HashMap<u64, watch::Sender<Option<EphemeralUpdate>>>,
 }
 
 struct SharedWorkspaceEphemeral {
@@ -277,6 +278,12 @@ impl Drop for SharedWorkspaceEphemeral {
         }
     }
 }
+
+type EphemeralSubscription = (
+    EphemeralSubscriberGuard,
+    Map<String, Value>,
+    watch::Receiver<Option<EphemeralUpdate>>,
+);
 
 impl SharedWorkspaceEphemeral {
     fn notify_progress(&self) {
@@ -330,18 +337,12 @@ impl SharedWorkspaceEphemeral {
         }
     }
 
-    fn subscribe(
-        self: &Arc<Self>,
-    ) -> Option<(
-        EphemeralSubscriberGuard,
-        Map<String, Value>,
-        mpsc::UnboundedReceiver<EphemeralUpdate>,
-    )> {
+    fn subscribe(self: &Arc<Self>) -> Option<EphemeralSubscription> {
         let mut st = self.state.lock();
         if st.invalidated || st.failed.is_some() {
             return None;
         }
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = watch::channel(None);
         st.next_sub_id = st.next_sub_id.wrapping_add(1);
         let sub_id = st.next_sub_id;
         st.subscribers.insert(sub_id, tx);
@@ -423,7 +424,7 @@ async fn run_ephemeral_observation(
             drop(st);
             shared.remove_from_registry(&weak);
             for (_, tx) in subs {
-                drop(tx.send(EphemeralUpdate::Invalidated));
+                tx.send_replace(Some(EphemeralUpdate::Invalidated));
             }
             shared.notify_progress();
             return;
@@ -439,8 +440,12 @@ async fn run_ephemeral_observation(
                 if !st.subscribers.is_empty() {
                     let payload = Arc::new(Value::Object(st.rows.snapshot_map()));
                     st.subscribers.retain(|_, tx| {
-                        tx.send(EphemeralUpdate::Entries(Arc::clone(&payload)))
-                            .is_ok()
+                        if tx.is_closed() {
+                            false
+                        } else {
+                            tx.send_replace(Some(EphemeralUpdate::Entries(Arc::clone(&payload))));
+                            true
+                        }
                     });
                 }
                 is_snapshot && !was_initialized
@@ -460,7 +465,7 @@ async fn run_ephemeral_observation(
         drop(st);
         shared.remove_from_registry(&weak);
         for (_, tx) in subs {
-            drop(tx.send(EphemeralUpdate::Invalidated));
+            tx.send_replace(Some(EphemeralUpdate::Invalidated));
         }
         shared.notify_progress();
     }
@@ -680,8 +685,13 @@ async fn observe_ephemeral(window: &Arc<DesktopWindow>, payload: Value) -> PortR
             let mut last_sync_state = initial_sync_state;
             loop {
                 tokio::select! {
-                    ev = eph_rx.recv() => {
-                        match ev {
+                    ev = eph_rx.changed() => {
+                        let update = if ev.is_ok() {
+                            eph_rx.borrow_and_update().clone()
+                        } else {
+                            None
+                        };
+                        match update {
                             Some(EphemeralUpdate::Entries(entries)) => {
                                 let entries_val = Arc::unwrap_or_clone(entries);
                                 let mut event = Map::new();
@@ -1804,5 +1814,25 @@ mod tests {
             first_sub, second_sub,
             "subsequent observer must spawn fresh sub"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ephemeral_watch_coalesces_snapshots_and_preserves_invalidation() {
+        let (tx, mut rx) = watch::channel::<Option<EphemeralUpdate>>(None);
+        tx.send_replace(Some(EphemeralUpdate::Entries(Arc::new(json!({ "v": 1 })))));
+        tx.send_replace(Some(EphemeralUpdate::Entries(Arc::new(json!({ "v": 2 })))));
+        assert!(rx.changed().await.is_ok());
+        let first = rx.borrow_and_update().clone();
+        assert!(matches!(
+            first,
+            Some(EphemeralUpdate::Entries(ref val)) if **val == json!({ "v": 2 })
+        ));
+        tx.send_replace(Some(EphemeralUpdate::Invalidated));
+        drop(tx);
+        assert!(rx.changed().await.is_ok());
+        assert!(matches!(
+            rx.borrow_and_update().as_ref(),
+            Some(EphemeralUpdate::Invalidated)
+        ));
     }
 }

@@ -9,18 +9,19 @@ use lody_app::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 const MAX_TERMINAL_LINE_BUFFER_BYTES: usize = 1024 * 1024;
+const MAX_TERMINAL_OUTBOUND_QUEUE_BYTES: usize = MAX_TERMINAL_LINE_BUFFER_BYTES;
 
 static NEXT_TERMINAL_SINK_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -71,16 +72,134 @@ enum TerminalClientMessage {
     },
 }
 
+struct TerminalOutboundQueueState {
+    queue: VecDeque<TerminalOutboundEvent>,
+    pending_bytes: usize,
+    max_bytes: usize,
+    overflowed: bool,
+    closed: bool,
+}
+
+enum TerminalQueueRecv {
+    Event(TerminalOutboundEvent),
+    Overflowed,
+    Closed,
+}
+
+/// Bounded outbound terminal queue that coalesces adjacent `Data` chunks for the same terminal,
+/// preserves `Title`/`Exit` control events, and flags overflow instead of silently dropping bytes.
+struct TerminalOutboundQueue {
+    state: parking_lot::Mutex<TerminalOutboundQueueState>,
+    notify: Notify,
+}
+
+impl TerminalOutboundQueue {
+    fn new(max_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: parking_lot::Mutex::new(TerminalOutboundQueueState {
+                queue: VecDeque::new(),
+                pending_bytes: 0,
+                max_bytes,
+                overflowed: false,
+                closed: false,
+            }),
+            notify: Notify::new(),
+        })
+    }
+
+    fn push(&self, event: TerminalOutboundEvent) {
+        {
+            let mut st = self.state.lock();
+            if st.closed || st.overflowed {
+                return;
+            }
+            match event {
+                TerminalOutboundEvent::Data {
+                    terminal_id,
+                    data,
+                    replay,
+                    seq,
+                } => {
+                    let next_bytes = st.pending_bytes.saturating_add(data.len());
+                    if next_bytes > st.max_bytes {
+                        st.overflowed = true;
+                        st.queue.clear();
+                        st.pending_bytes = 0;
+                    } else if let Some(TerminalOutboundEvent::Data {
+                        terminal_id: prev_id,
+                        data: prev_data,
+                        replay: prev_replay,
+                        seq: prev_seq,
+                    }) = st.queue.back_mut()
+                        && prev_id == &terminal_id
+                        && prev_replay == &replay
+                    {
+                        prev_data.push_str(&data);
+                        *prev_seq = seq;
+                        st.pending_bytes = next_bytes;
+                    } else {
+                        st.pending_bytes = next_bytes;
+                        st.queue.push_back(TerminalOutboundEvent::Data {
+                            terminal_id,
+                            data,
+                            replay,
+                            seq,
+                        });
+                    }
+                }
+                control => {
+                    st.queue.push_back(control);
+                }
+            }
+        }
+        self.notify.notify_one();
+    }
+
+    fn close(&self) {
+        self.state.lock().closed = true;
+        self.notify.notify_one();
+    }
+
+    async fn recv(&self) -> TerminalQueueRecv {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut st = self.state.lock();
+                if st.overflowed {
+                    return TerminalQueueRecv::Overflowed;
+                }
+                if let Some(ev) = st.queue.pop_front() {
+                    if let TerminalOutboundEvent::Data { ref data, .. } = ev {
+                        st.pending_bytes = st.pending_bytes.saturating_sub(data.len());
+                    }
+                    return TerminalQueueRecv::Event(ev);
+                }
+                if st.closed {
+                    return TerminalQueueRecv::Closed;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+struct TerminalOutboundRxGuard(Arc<TerminalOutboundQueue>);
+
+impl Drop for TerminalOutboundRxGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 struct SocketSinkForwarder {
-    tx: mpsc::UnboundedSender<TerminalOutboundEvent>,
+    tx: Arc<TerminalOutboundQueue>,
 }
 
 impl TerminalEventSink for SocketSinkForwarder {
     fn on_terminal_event(&self, event: TerminalOutboundEvent) {
-        lody_telemetry::ResultObserveExt::log_trace_if_err(
-            self.tx.send(event),
-            "terminal.outbound_event_send",
-        );
+        self.tx.push(event);
     }
 }
 
@@ -620,8 +739,14 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let sink_id = NEXT_TERMINAL_SINK_ID.fetch_add(1, Ordering::SeqCst);
-    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<TerminalOutboundEvent>();
-    service.register_terminal_sink(sink_id, Arc::new(SocketSinkForwarder { tx: ev_tx }));
+    let ev_queue = TerminalOutboundQueue::new(MAX_TERMINAL_OUTBOUND_QUEUE_BYTES);
+    let _ev_guard = TerminalOutboundRxGuard(Arc::clone(&ev_queue));
+    service.register_terminal_sink(
+        sink_id,
+        Arc::new(SocketSinkForwarder {
+            tx: Arc::clone(&ev_queue),
+        }),
+    );
 
     let (mut reader, mut writer) = tokio::io::split(stream);
     let mut state = ConnectionReplayState::default();
@@ -632,8 +757,24 @@ where
     loop {
         tokio::select! {
             biased;
-            maybe_ev = ev_rx.recv() => {
-                let Some(ev) = maybe_ev else { break };
+            recv = ev_queue.recv() => {
+                let ev = match recv {
+                    TerminalQueueRecv::Event(ev) => ev,
+                    TerminalQueueRecv::Overflowed => {
+                        write_ndjson_frame(
+                            &mut writer,
+                            &build_error_frame(
+                                None,
+                                None,
+                                "slow_consumer",
+                                "Terminal output queue exceeded buffer limit",
+                            ),
+                        )
+                        .await;
+                        break;
+                    }
+                    TerminalQueueRecv::Closed => break,
+                };
                 let tid = event_terminal_id(&ev).to_string();
                 if !state.subscribed.contains(&tid) {
                     continue;
@@ -793,52 +934,55 @@ pub(crate) async fn start_local_terminal_server_in_home(
             .uid();
 
         let sock_for_cleanup = socket_path.clone();
-        let task = lody_task_scope::spawn_tracked_named("entry.terminal_uds_listener", async move {
-            let tracker = TaskTracker::new();
+        let task = lody_task_scope::spawn_tracked_named(
+            "entry.terminal_uds_listener",
+            async move {
+                let tracker = TaskTracker::new();
 
-            loop {
-                tokio::select! {
-                    _ = shutdown.cancelled() => {
-                        break;
-                    }
-                    accept_res = listener.accept() => {
-                        let Ok((stream, _)) = accept_res else { continue };
-                        match stream.peer_cred() {
-                            Ok(cred) if cred.uid() == owner_uid => {}
-                            Ok(cred) => {
-                                lody_telemetry::tracing::warn!(
-                                    peer_uid = cred.uid(),
-                                    owner_uid,
-                                    "rejected terminal UDS connection from foreign UID"
-                                );
-                                continue;
-                            }
-                            Err(err) => {
-                                lody_telemetry::tracing::debug!(
-                                    error = %err,
-                                    "terminal peer_cred failed; closing connection"
-                                );
-                                continue;
-                            }
+                loop {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => {
+                            break;
                         }
-                        let svc = Arc::clone(&service);
-                        let conn_cancel = shutdown.clone();
-                        drop(tracker.spawn(async move {
-                            conn_cancel
-                                .run_until_cancelled(run_single_terminal_connection(stream, svc))
-                                .await;
-                        }));
+                        accept_res = listener.accept() => {
+                            let Ok((stream, _)) = accept_res else { continue };
+                            match stream.peer_cred() {
+                                Ok(cred) if cred.uid() == owner_uid => {}
+                                Ok(cred) => {
+                                    lody_telemetry::tracing::warn!(
+                                        peer_uid = cred.uid(),
+                                        owner_uid,
+                                        "rejected terminal UDS connection from foreign UID"
+                                    );
+                                    continue;
+                                }
+                                Err(err) => {
+                                    lody_telemetry::tracing::debug!(
+                                        error = %err,
+                                        "terminal peer_cred failed; closing connection"
+                                    );
+                                    continue;
+                                }
+                            }
+                            let svc = Arc::clone(&service);
+                            let conn_cancel = shutdown.clone();
+                            drop(tracker.spawn(async move {
+                                conn_cancel
+                                    .run_until_cancelled(run_single_terminal_connection(stream, svc))
+                                    .await;
+                            }));
+                        }
                     }
                 }
-            }
 
-            tracker.close();
-            drop(tokio::time::timeout(std::time::Duration::from_secs(2), tracker.wait()).await);
-            lody_telemetry::ResultObserveExt::log_trace_if_err(
-                fs::remove_file(&sock_for_cleanup),
-                "terminal.remove_socket_on_shutdown",
-            );
-        });
+                tracker.close();
+                drop(tokio::time::timeout(std::time::Duration::from_secs(2), tracker.wait()).await);
+                lody_telemetry::ResultObserveExt::log_trace_if_err(
+                    fs::remove_file(&sock_for_cleanup),
+                    "terminal.remove_socket_on_shutdown",
+                );
+            },
+        );
 
         Ok((socket_path, task))
     }
@@ -850,30 +994,33 @@ pub(crate) async fn start_local_terminal_server_in_home(
             PortError::from_source(PortErrorKind::Unavailable, "bind terminal named pipe", e)
         })?;
 
-        let task = lody_task_scope::spawn_tracked_named("entry.terminal_pipe_listener", async move {
-            let tracker = TaskTracker::new();
+        let task = lody_task_scope::spawn_tracked_named(
+            "entry.terminal_pipe_listener",
+            async move {
+                let tracker = TaskTracker::new();
 
-            loop {
-                tokio::select! {
-                    _ = shutdown.cancelled() => {
-                        break;
-                    }
-                    accept_res = listener.accept_stream() => {
-                        let Ok(stream) = accept_res else { continue };
-                        let svc = Arc::clone(&service);
-                        let conn_cancel = shutdown.clone();
-                        drop(tracker.spawn(async move {
-                            conn_cancel
-                                .run_until_cancelled(run_single_terminal_connection(stream, svc))
-                                .await;
-                        }));
+                loop {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => {
+                            break;
+                        }
+                        accept_res = listener.accept_stream() => {
+                            let Ok(stream) = accept_res else { continue };
+                            let svc = Arc::clone(&service);
+                            let conn_cancel = shutdown.clone();
+                            drop(tracker.spawn(async move {
+                                conn_cancel
+                                    .run_until_cancelled(run_single_terminal_connection(stream, svc))
+                                    .await;
+                            }));
+                        }
                     }
                 }
-            }
 
-            tracker.close();
-            drop(tokio::time::timeout(std::time::Duration::from_secs(2), tracker.wait()).await);
-        });
+                tracker.close();
+                drop(tokio::time::timeout(std::time::Duration::from_secs(2), tracker.wait()).await);
+            },
+        );
 
         Ok((socket_path, task))
     }
@@ -1065,5 +1212,57 @@ mod tests {
             .expect("fit t.sock inside existing run dir");
             assert_eq!(sock_mid, mid_data_dir.join("run").join("t.sock"));
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn terminal_outbound_queue_coalesces_data_and_flags_overflow_without_dropping_silently() {
+        let q = TerminalOutboundQueue::new(10);
+        q.push(TerminalOutboundEvent::Data {
+            terminal_id: "t1".into(),
+            data: "abc".into(),
+            replay: None,
+            seq: 1,
+        });
+        q.push(TerminalOutboundEvent::Data {
+            terminal_id: "t1".into(),
+            data: "def".into(),
+            replay: None,
+            seq: 2,
+        });
+        q.push(TerminalOutboundEvent::Title {
+            terminal_id: "t1".into(),
+            title: "sh".into(),
+        });
+        match q.recv().await {
+            TerminalQueueRecv::Event(TerminalOutboundEvent::Data { data, seq, .. }) => {
+                assert_eq!(data, "abcdef");
+                assert_eq!(seq, 2);
+            }
+            other => assert!(
+                matches!(
+                    other,
+                    TerminalQueueRecv::Event(TerminalOutboundEvent::Data { .. })
+                ),
+                "expected coalesced data event"
+            ),
+        }
+        assert!(matches!(
+            q.recv().await,
+            TerminalQueueRecv::Event(TerminalOutboundEvent::Title { .. })
+        ));
+
+        q.push(TerminalOutboundEvent::Data {
+            terminal_id: "t1".into(),
+            data: "123456".into(),
+            replay: None,
+            seq: 3,
+        });
+        q.push(TerminalOutboundEvent::Data {
+            terminal_id: "t1".into(),
+            data: "78901".into(),
+            replay: None,
+            seq: 4,
+        });
+        assert!(matches!(q.recv().await, TerminalQueueRecv::Overflowed));
     }
 }

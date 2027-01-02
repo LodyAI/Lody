@@ -123,25 +123,120 @@ pub(crate) fn wants_ndjson(headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
+use parking_lot::Mutex;
+use std::collections::VecDeque;
+use std::task::Waker;
+
+#[derive(Default)]
+struct NdjsonProgressState {
+    latest_progress: Option<String>,
+    terminal: VecDeque<Result<String, io::Error>>,
+    active_senders: usize,
+    waker: Option<Waker>,
+}
+
+/// Bounded sender for NDJSON streaming responses: intermediate progress frames coalesce to
+/// the latest update, while terminal response and completion frames are queued in order and
+/// never dropped.
+pub(crate) struct NdjsonProgressSender {
+    state: Arc<Mutex<NdjsonProgressState>>,
+}
+
+impl Clone for NdjsonProgressSender {
+    fn clone(&self) -> Self {
+        self.state.lock().active_senders += 1;
+        Self {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl Drop for NdjsonProgressSender {
+    fn drop(&mut self) {
+        let waker = {
+            let mut st = self.state.lock();
+            st.active_senders = st.active_senders.saturating_sub(1);
+            if st.active_senders == 0 {
+                st.waker.take()
+            } else {
+                None
+            }
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+}
+
+impl NdjsonProgressSender {
+    pub(crate) fn send_progress(&self, resp: &Value) {
+        if let Ok(mut line) = serde_json::to_string(&lody_wire::NdjsonResponseFrame::response(resp))
+        {
+            line.push('\n');
+            let waker = {
+                let mut st = self.state.lock();
+                st.latest_progress = Some(line);
+                st.waker.take()
+            };
+            if let Some(w) = waker {
+                w.wake();
+            }
+        }
+    }
+
+    pub(crate) fn send_final_line(&self, line: String) {
+        let waker = {
+            let mut st = self.state.lock();
+            st.terminal.push_back(Ok(line));
+            st.waker.take()
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    pub(crate) fn send_final_response(&self, resp: &Value) {
+        if let Ok(mut line) = serde_json::to_string(&lody_wire::NdjsonResponseFrame::response(resp))
+        {
+            line.push('\n');
+            self.send_final_line(line);
+        }
+    }
+}
+
+pub(crate) fn ndjson_progress_channel() -> (NdjsonProgressSender, NdjsonChannelStream) {
+    let state = Arc::new(Mutex::new(NdjsonProgressState {
+        active_senders: 1,
+        ..NdjsonProgressState::default()
+    }));
+    (
+        NdjsonProgressSender {
+            state: Arc::clone(&state),
+        },
+        NdjsonChannelStream { state },
+    )
+}
+
 pub(crate) struct NdjsonChannelStream {
-    pub(crate) rx: mpsc::UnboundedReceiver<Result<String, io::Error>>,
+    state: Arc<Mutex<NdjsonProgressState>>,
 }
 
 impl Stream for NdjsonChannelStream {
     type Item = Result<String, io::Error>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.rx.poll_recv(cx)
-    }
-}
-
-pub(crate) fn send_ndjson_response_frame(
-    tx: &mpsc::UnboundedSender<Result<String, io::Error>>,
-    resp: &Value,
-) {
-    if let Ok(mut line) = serde_json::to_string(&lody_wire::NdjsonResponseFrame::response(resp)) {
-        line.push('\n');
-        tx.send(Ok(line)).log_trace_if_err("ipc.ndjson_frame_send");
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let mut st = self.state.lock();
+        if let Some(line) = st.latest_progress.take() {
+            return Poll::Ready(Some(Ok(line)));
+        }
+        if let Some(item) = st.terminal.pop_front() {
+            return Poll::Ready(Some(item));
+        }
+        if st.active_senders == 0 {
+            return Poll::Ready(None);
+        }
+        st.waker = Some(cx.waker().clone());
+        Poll::Pending
     }
 }
 
@@ -430,5 +525,47 @@ pub(super) fn read_local_machine_data_plane_config(
         defer_initial_registration: false,
         clock,
         ids,
+    }
+}
+
+#[cfg(test)]
+mod ndjson_progress_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn coalesces_intermediate_progress_and_preserves_terminal_frames() {
+        let (tx, mut rx) = ndjson_progress_channel();
+        for pct in 1..=100 {
+            tx.send_progress(&json!({ "status": "downloading", "progress": pct }));
+        }
+        tx.send_final_response(&json!({ "success": true }));
+        tx.send_final_line("{\"kind\":\"complete\"}\n".to_string());
+        drop(tx);
+
+        let mut frames = Vec::new();
+        while let Some(item) = std::future::poll_fn(|cx| Pin::new(&mut rx).poll_next(cx)).await {
+            frames.push(item.unwrap_or_default());
+        }
+        assert_eq!(
+            frames.len(),
+            3,
+            "expected latest progress + final + complete, got {frames:?}"
+        );
+        assert!(
+            frames
+                .first()
+                .is_some_and(|f| f.contains("\"progress\":100"))
+        );
+        assert!(
+            frames
+                .get(1)
+                .is_some_and(|f| f.contains("\"success\":true"))
+        );
+        assert!(
+            frames
+                .get(2)
+                .is_some_and(|f| f.contains("\"kind\":\"complete\""))
+        );
     }
 }
