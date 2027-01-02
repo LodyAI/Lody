@@ -147,13 +147,23 @@ pub async fn ensure_scrcpy_server(data_dir: &Path, runtime_base_url: &str) -> Po
     let installed = root.join("server");
     let binary = installed.join("scrcpy-server");
     if binary.is_file() {
-        let bytes = fs::read(&binary).map_err(|_| {
+        let verify_path = binary.clone();
+        tokio::task::spawn_blocking(move || {
+            let bytes = fs::read(&verify_path).map_err(|_| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "scrcpy server integrity check failed",
+                )
+            })?;
+            verify_scrcpy_bytes(&bytes)
+        })
+        .await
+        .map_err(|e| {
             PortError::new(
-                PortErrorKind::Unavailable,
-                "scrcpy server integrity check failed",
+                PortErrorKind::Internal,
+                format!("scrcpy integrity check join failed: {e}"),
             )
-        })?;
-        verify_scrcpy_bytes(&bytes)?;
+        })??;
         return Ok(binary);
     }
 
@@ -378,13 +388,23 @@ impl ScrcpySession {
         serial: String,
         quality: AndroidQuality,
     ) -> PortResult<Arc<Self>> {
-        let bytes = fs::read(scrcpy_jar).map_err(|_| {
+        let verify_path = scrcpy_jar.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let bytes = fs::read(&verify_path).map_err(|_| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "scrcpy server integrity check failed",
+                )
+            })?;
+            verify_scrcpy_bytes(&bytes)
+        })
+        .await
+        .map_err(|e| {
             PortError::new(
-                PortErrorKind::Unavailable,
-                "scrcpy server integrity check failed",
+                PortErrorKind::Internal,
+                format!("scrcpy integrity check join failed: {e}"),
             )
-        })?;
-        verify_scrcpy_bytes(&bytes)?;
+        })??;
 
         // Ensure adb server is running and push the verified scrcpy-server jar to /data/local/tmp.
         let jar_str = scrcpy_jar.to_str().ok_or_else(|| {
