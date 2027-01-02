@@ -1,4 +1,10 @@
 import type { SettingsPath } from '@/components/settings/settings-tabs';
+import { BLOCKING_LAYER_SELECTOR, isElementVisible } from '@/lib/blocking-overlay';
+
+export function isDesktopSettingsTopmost(doc: Document): boolean {
+  const openLayers = [...doc.querySelectorAll<HTMLElement>(BLOCKING_LAYER_SELECTOR)];
+  return openLayers.findLast(isElementVisible)?.hasAttribute('data-desktop-settings') ?? false;
+}
 
 export type SettingsBackDestination =
   | { kind: 'settings-list' }

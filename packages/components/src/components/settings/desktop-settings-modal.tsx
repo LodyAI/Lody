@@ -45,21 +45,20 @@ import { Spinner } from '@lody/ui/spinner';
 import { Tabs } from '@lody/ui/tabs';
 import { Tooltip } from '@lody/ui/tooltip';
 import { useTranslation } from 'react-i18next';
-import { useAtom, useAtomValue, useSetAtom } from 'jotai';
+import { useAtom, useAtomValue, useSetAtom, type ExtractAtomValue } from 'jotai';
 import {
-  settingsActiveTabAtom,
-  settingsPluginTargetAtom,
-  settingsContextAtom,
+  moveDesktopSettingsHistoryAtom,
+  navigateDesktopSettingsAtom,
   settingsDialogOpenAtom,
-  settingsSelectedMachineIdAtom,
-  settingsMachineOwnerFilterAtom,
-  settingsEncryptionSectionAtom,
+  settingsLocationAtom,
+  updateDesktopSettingsContextAtom,
 } from '@/atoms';
 import { ScrollArea } from '@lody/ui/scroll-area';
 import { Dialog } from '@/ui/dialog';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { useStableSession } from '@/hooks/useStableSession';
+import { isDesktopSettingsTopmost } from '@/lib/settings-navigation';
 import { SettingsDataCacheProvider } from './settings-data-cache';
 import {
   getSettingsNavTabId,
@@ -277,8 +276,22 @@ const styles = stylex.create({
  */
 export function DesktopSettingsModal() {
   const isMobile = useIsMobile();
-  const resetTarget = useSetAtom(settingsPluginTargetAtom);
   const [open, setOpen] = useAtom(settingsDialogOpenAtom);
+  const moveHistory = useSetAtom(moveDesktopSettingsHistoryAtom);
+
+  useLayoutEffect(() => {
+    if (isMobile || !open) return;
+    const onMouseUp = (event: MouseEvent) => {
+      if (event.button !== 3 && event.button !== 4) return;
+      // Chromium performs its window-history fallback when mouseup is unhandled.
+      event.preventDefault();
+      if (isDesktopSettingsTopmost(document)) {
+        moveHistory(event.button === 3 ? 'back' : 'forward');
+      }
+    };
+    window.addEventListener('mouseup', onMouseUp, true);
+    return () => window.removeEventListener('mouseup', onMouseUp, true);
+  }, [isMobile, moveHistory, open]);
 
   // Close the overlay on real browser back/forward (`popstate`) so it never
   // stays stranded over the newly navigated page. Programmatic `navigate` /
@@ -287,14 +300,13 @@ export function DesktopSettingsModal() {
   useEffect(() => {
     if (isMobile || !open) return;
     const handlePopState = () => {
-      resetTarget(null);
       setOpen(false);
     };
     window.addEventListener('popstate', handlePopState);
     return () => {
       window.removeEventListener('popstate', handlePopState);
     };
-  }, [isMobile, open, resetTarget, setOpen]);
+  }, [isMobile, open, setOpen]);
 
   // Never mount the modal tree on mobile — that path uses the route-based page.
   if (isMobile) {
@@ -302,16 +314,8 @@ export function DesktopSettingsModal() {
   }
 
   return (
-    <Dialog.Root
-      open={open}
-      onOpenChange={(next) => {
-        if (!next) {
-          resetTarget(null);
-          setOpen(false);
-        }
-      }}
-    >
-      <Dialog.Content noAnimation closeButton={false} style={PANEL_STYLE}>
+    <Dialog.Root open={open} onOpenChange={setOpen}>
+      <Dialog.Content data-desktop-settings="" noAnimation closeButton={false} style={PANEL_STYLE}>
         <SettingsModalBody />
       </Dialog.Content>
     </Dialog.Root>
@@ -322,9 +326,9 @@ function SettingsModalBody() {
   const { t } = useTranslation();
   const navigationScopeId = useId();
   const contentScopeId = useId();
-  const [activeTab, setActiveTab] = useAtom(settingsActiveTabAtom);
-  const resetPlugin = useSetAtom(settingsPluginTargetAtom);
-  const setSettingsContext = useSetAtom(settingsContextAtom);
+  const location = useAtomValue(settingsLocationAtom);
+  const activeTab = location.tab;
+  const navigateSettings = useSetAtom(navigateDesktopSettingsAtom);
   const { data: session } = useStableSession();
   const resolvedTheme = useResolvedTheme();
   const platformTabs = useVisibleSettingsTabs();
@@ -337,18 +341,21 @@ function SettingsModalBody() {
   // A committed Suspense fallback blanks the pane for at least 300ms (React throttles the
   // reveal), so a page whose code is not here yet renders in the deferred pass: until it is
   // ready the pane keeps the previous page, or `null` when the dialog has just opened.
-  const deferredTab = useDeferredValue<SettingsTabId | null>(resolvedActiveTab, null);
-  const shownTab = peekSettingsPanel(resolvedActiveTab) ? resolvedActiveTab : deferredTab;
+  // Keep the displayed visit's resource selection with its deferred tab. A stale
+  // machine panel must not resolve a machine into the newly selected visit.
+  const destination = useMemo(
+    () => ({ tab: resolvedActiveTab, location }),
+    [resolvedActiveTab, location]
+  );
+  const deferredDestination = useDeferredValue<typeof destination | null>(destination, null);
+  const shownDestination = peekSettingsPanel(resolvedActiveTab) ? destination : deferredDestination;
+  const shownTab = shownDestination?.tab ?? null;
   const shownTabConfig = visibleTabs.find((tab) => tab.id === shownTab) ?? activeTabConfig;
   /** The previous page is standing in for one that is still loading. */
   const stale = shownTab !== null && shownTab !== resolvedActiveTab;
   const selectTab = useCallback(
-    (tabId: SettingsTabId) => {
-      resetPlugin(null);
-      setSettingsContext({});
-      setActiveTab(tabId);
-    },
-    [resetPlugin, setActiveTab, setSettingsContext]
+    (tabId: SettingsTabId) => navigateSettings({ tab: tabId }),
+    [navigateSettings]
   );
   const handleNavigationItemFocus = useCallback(
     (item: HTMLElement) => {
@@ -479,8 +486,11 @@ function SettingsModalBody() {
                             </div>
                           </header>
                           <Suspense fallback={null}>
-                            {shownTab !== null ? (
-                              <SettingsTabContent tabId={shownTab} />
+                            {shownDestination !== null ? (
+                              <SettingsTabContent
+                                tabId={shownDestination.tab}
+                                location={shownDestination.location}
+                              />
                             ) : (
                               <div {...stylex.props(styles.panePending)}>
                                 <Spinner size="small" />
@@ -697,12 +707,25 @@ const SIMPLE_LAZY_PANELS = {
   about: AboutSettingsComponent,
 } as const;
 
-function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
-  // Mobile routes keep the machine in URL search. The modal uses a shared atom
-  // so Account shortcuts can select a machine before switching tabs.
-  const [selectedMachineId, setSelectedMachineId] = useAtom(settingsSelectedMachineIdAtom);
-  const [machineOwnerFilter, setMachineOwnerFilter] = useAtom(settingsMachineOwnerFilterAtom);
-  const encryptionSection = useAtomValue(settingsEncryptionSectionAtom);
+function SettingsTabContent({
+  tabId,
+  location,
+}: {
+  tabId: SettingsTabId;
+  location: ExtractAtomValue<typeof settingsLocationAtom>;
+}) {
+  const updateContext = useSetAtom(updateDesktopSettingsContextAtom);
+  const selectMachine = useCallback(
+    (machineId: NonNullable<typeof location.machineId> | null) =>
+      updateContext(location, { machineId }),
+    [location, updateContext]
+  );
+  const resolveMachine = useCallback(
+    (machineId: NonNullable<typeof location.machineId> | null) =>
+      updateContext(location, { machineId }, 'replace'),
+    [location, updateContext]
+  );
+
   // Latch readiness on tab entry so preloaded panels bypass `<Suspense>` without
   // swapping React element types mid-visit if an unpreloaded panel resolves later.
   const usePrepared = useMemo(() => peekSettingsPanel(tabId) !== undefined, [tabId]);
@@ -720,15 +743,16 @@ function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
     }
     case 'encryption': {
       const Panel = panel('encryption', WorkspaceSettings);
-      return <Panel surface="encryption" section={encryptionSection} />;
+      return <Panel surface="encryption" section={location.encryptionSection ?? null} />;
     }
     case 'agents': {
       const Panel = panel('agents', MachineAgentSettings);
       return (
         <Panel
           mode="agents"
-          selectedMachineId={selectedMachineId}
-          onSelectedMachineChange={setSelectedMachineId}
+          selectedMachineId={location.machineId ?? null}
+          onSelectedMachineChange={selectMachine}
+          onSelectedMachineResolve={resolveMachine}
         />
       );
     }
@@ -737,10 +761,11 @@ function SettingsTabContent({ tabId }: { tabId: SettingsTabId }) {
       return (
         <Panel
           mode="machines"
-          selectedMachineId={selectedMachineId}
-          onSelectedMachineChange={setSelectedMachineId}
-          ownerFilterUserId={machineOwnerFilter}
-          onOwnerFilterClear={() => setMachineOwnerFilter(null)}
+          selectedMachineId={location.machineId ?? null}
+          onSelectedMachineChange={selectMachine}
+          onSelectedMachineResolve={resolveMachine}
+          ownerFilterUserId={location.machineOwnerUserId ?? null}
+          onOwnerFilterClear={() => updateContext(location, { machineOwnerUserId: null })}
         />
       );
     }

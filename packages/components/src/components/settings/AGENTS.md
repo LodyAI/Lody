@@ -20,8 +20,7 @@ follow [Lody Agent setup](README.md#lody-agent-setup).
 
 - Desktop overlay close is `absolute` on the RIGHT pane only (equal `top`/`right`
   inset); the pane's in-scroll `padding-right` keeps chrome off that column.
-- Settings context (machine, project, owner filter) is written only through
-  `settingsContextAtom`; opening settings always replaces it.
+- Scope history by overlay and workspace visit; follow [Settings history](README.md#settings-links-and-desktop-history).
 - Settings style in StyleX from `surface.ts`/`compact-layout.tsx`. The desktop pane
   header names every page; a page hands it actions and a one-line lead through
   `settings-page-header.tsx`, never its own title. Groups are flat in `settingsFlat`

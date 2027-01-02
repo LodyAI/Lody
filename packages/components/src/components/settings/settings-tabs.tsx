@@ -12,7 +12,7 @@ import { LodyBotIcon } from '@/components/bot/bot-icon-svg';
 import { useAppCapabilityCheck } from '../../lib/app-platform';
 import { getIpcServices } from '../../lib/electron-ipc-client';
 import { useIsEncryptedWorkspace, useWorkspaceFeature } from '../../hooks/use-workspace-feature';
-import type { SettingsTabId } from './settings-tab-ids';
+import { SETTINGS_TAB_PARENTS, type SettingsTabId } from './settings-tab-ids';
 import {
   Brain,
   Bot,
@@ -148,7 +148,7 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
     descriptionKey: 'settings.categories.keyboardShortcuts.description',
     icon: Keyboard,
     desktopOnly: true,
-    parent: 'preferences',
+    parent: SETTINGS_TAB_PARENTS['keyboard-shortcuts'],
     path: '/$workspaceName/settings/keyboard-shortcuts',
   },
   {
@@ -186,7 +186,7 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
     descriptionKey: 'settings.shares.description',
     icon: Share2,
     capability: 'teamSharing',
-    parent: 'workspace',
+    parent: SETTINGS_TAB_PARENTS.shares,
     path: '/$workspaceName/settings/shares',
   },
   {
@@ -197,7 +197,7 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
     icon: DatabaseBackup,
     desktopOnly: true,
     workspaceBundleHost: true,
-    parent: 'workspace',
+    parent: SETTINGS_TAB_PARENTS.data,
     path: '/$workspaceName/settings/data',
   },
   {

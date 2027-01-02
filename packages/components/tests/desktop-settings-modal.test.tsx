@@ -6,11 +6,14 @@ import { Provider, createStore, type Store } from 'jotai';
 
 import {
   currentWorkspaceSlugAtom as workspaceSlugForTest,
+  navigateDesktopSettingsAtom,
   settingsActiveTabAtom,
+  settingsLocationAtom,
   settingsPluginTargetAtom,
 } from '../src/atoms';
-import { developerModeEnabledAtom } from '../src/atoms/settings';
+import { developerModeEnabledAtom, internalExtensionsBetaEnabledAtom } from '../src/atoms/settings';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
+import { AboutSettingsComponent } from '../src/components/settings/about-setting';
 import { BetaFeaturesSection } from '../src/components/settings/beta-features-setting';
 import {
   DesktopSettingsModal,
@@ -40,6 +43,26 @@ import { TEST_CLOUD_PLATFORM, TestCloudPlatformProvider } from './test-platform'
 
 const promptsCode = vi.hoisted(() => Promise.withResolvers<void>());
 const feedbackCode = vi.hoisted(() => Promise.withResolvers<void>());
+const memoryCode = vi.hoisted(() => Promise.withResolvers<void>());
+const machinePanel = vi.hoisted(() => ({
+  resolve: undefined as ((machine: MachineId | null) => void) | undefined,
+}));
+vi.mock('../src/components/settings/machine-agent-settings', () => ({
+  MachineAgentSettings: ({
+    selectedMachineId,
+    onSelectedMachineResolve,
+  }: {
+    selectedMachineId: MachineId | null;
+    onSelectedMachineResolve: (machine: MachineId | null) => void;
+  }) => {
+    machinePanel.resolve = onSelectedMachineResolve;
+    return <p>Selected machine: {selectedMachineId}</p>;
+  },
+}));
+vi.mock('../src/components/settings/memory-setting', async () => {
+  await memoryCode.promise;
+  return { MemorySetting: () => <p>Memory page</p> };
+});
 vi.mock('../src/components/settings/prompt-shortcuts-setting', async () => {
   await promptsCode.promise;
   return { PromptShortcutsSetting: () => <p>Prompts page</p> };
@@ -84,6 +107,8 @@ describe('desktop settings navigation', () => {
   beforeEach(async () => {
     await initI18n('en');
     store = createStore();
+    store.set(developerModeEnabledAtom, false);
+    store.set(internalExtensionsBetaEnabledAtom, false);
   });
 
   afterEach(async () => {
@@ -483,8 +508,7 @@ describe('desktop settings navigation', () => {
   }
 
   it('opens on a page whose code is still loading without an empty reveal', async () => {
-    store.set(settingsActiveTabAtom, 'prompt-shortcuts');
-    store.set(settingsDialogOpenAtom, true);
+    store.set(navigateDesktopSettingsAtom, { tab: 'prompt-shortcuts' });
     await renderModal();
     const surface = document.body.querySelector<HTMLElement>('[data-settings-surface]')!;
     expect(surface.querySelector('h2')?.textContent).toBe('Prompts');
@@ -499,8 +523,7 @@ describe('desktop settings navigation', () => {
   });
 
   it('keeps the current page in place until the selected page has loaded', async () => {
-    store.set(settingsActiveTabAtom, 'about');
-    store.set(settingsDialogOpenAtom, true);
+    store.set(navigateDesktopSettingsAtom, { tab: 'about' });
     await renderModal();
     const surface = document.body.querySelector<HTMLElement>('[data-settings-surface]')!;
     const aboutPage = () =>
@@ -523,13 +546,54 @@ describe('desktop settings navigation', () => {
     expect(surface.querySelector('[inert]')).toBeNull();
   });
 
-  it('closes DesktopSettingsModal on browser popstate while staying open across initial mount', async () => {
-    store.set(settingsDialogOpenAtom, true);
-    store.set(settingsPluginTargetAtom, { pluginId: 'demo-plugin' });
+  it('keeps callbacks from a deferred machine page bound to its previous visit', async () => {
+    const previousMachine = 'machine-before' as MachineId;
+    await act(async () => preloadSettingsPanel('machines'));
+    store.set(navigateDesktopSettingsAtom, { tab: 'machines', machineId: previousMachine });
+    await renderModal();
+    const surface = document.body.querySelector<HTMLElement>('[data-settings-surface]')!;
+    expect(surface.textContent).toContain('Selected machine: machine-before');
+
+    await act(async () => {
+      store.set(navigateDesktopSettingsAtom, { tab: 'memory' });
+    });
+    expect(surface.textContent).toContain('Selected machine: machine-before');
+    expect(surface.querySelector('[inert]')).not.toBeNull();
+
+    // A late automatic resolution from the still-mounted old panel must not
+    // attach a machine to the new destination or alter its history.
+    await act(async () => machinePanel.resolve?.('machine-late' as MachineId));
+    expect(store.get(settingsLocationAtom)).toEqual({ tab: 'memory' });
+
+    await act(async () => memoryCode.resolve());
+    await act(async () => preloadSettingsPanel('memory'));
+    expect(surface.textContent).toContain('Memory page');
+    expect(surface.querySelector('[inert]')).toBeNull();
+  });
+
+  it('handles mouse history inside Settings, resets pane scroll, and closes on browser popstate', async () => {
+    // The plugin destination is visible only when both developer gates are enabled.
+    store.set(developerModeEnabledAtom, true);
+    store.set(internalExtensionsBetaEnabledAtom, true);
+    store.set(navigateDesktopSettingsAtom, { tab: 'preferences' });
+    store.set(navigateDesktopSettingsAtom, { tab: 'plugins', plugin: { pluginId: 'demo-plugin' } });
     await renderModal();
 
     expect(store.get(settingsDialogOpenAtom)).toBe(true);
-    expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
+    const dialog = document.querySelector<HTMLElement>('[data-desktop-settings]');
+    if (!dialog) throw new Error('Expected the desktop Settings dialog');
+    Object.defineProperty(dialog, 'checkVisibility', { value: () => true });
+
+    const back = new MouseEvent('mouseup', { button: 3, bubbles: true, cancelable: true });
+    await act(async () => void dialog.dispatchEvent(back));
+    expect(back.defaultPrevented).toBe(true);
+    expect(store.get(settingsActiveTabAtom)).toBe('preferences');
+    expect(store.get(settingsDialogOpenAtom)).toBe(true);
+
+    const forward = new MouseEvent('mouseup', { button: 4, bubbles: true, cancelable: true });
+    await act(async () => void dialog.dispatchEvent(forward));
+    expect(forward.defaultPrevented).toBe(true);
+    expect(store.get(settingsPluginTargetAtom)).toEqual({ pluginId: 'demo-plugin' });
 
     // Header lives inside the scroll viewport so it scrolls with page content,
     // and switching tabs resets scrollTop so the next tab's header stays visible.
@@ -539,8 +603,10 @@ describe('desktop settings navigation', () => {
     viewport!.scrollTop = 320;
     expect(viewport!.scrollTop).toBe(320);
 
+    // Load the real About module statically like the dedicated preferences suite.
+    expect(typeof AboutSettingsComponent).toBe('function');
     await act(async () => {
-      store.set(settingsActiveTabAtom, 'about');
+      store.set(navigateDesktopSettingsAtom, { tab: 'about' });
     });
     // `about` was preloaded in beforeAll, so peekSettingsPanel resolves synchronously without suspending.
     expect(peekSettingsPanel('about')).toBeTypeOf('function');

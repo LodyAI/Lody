@@ -49,8 +49,10 @@ vi.mock('../src/components/harness/workspace-harness', () => ({
 }));
 
 import {
+  botModeBetaEnabledAtom,
   developerModeEnabledAtom,
   lodyAgentBetaEnabledAtom,
+  navigateDesktopSettingsAtom,
   settingsActiveTabAtom,
   settingsDialogOpenAtom,
   settingsSelectedMachineIdAtom,
@@ -127,8 +129,6 @@ describe('LodyAgentSettingsRoute', () => {
     const store = createStore();
     store.set(developerModeEnabledAtom, false);
     store.set(lodyAgentBetaEnabledAtom, false);
-    store.set(settingsDialogOpenAtom, false);
-    store.set(settingsActiveTabAtom, 'preferences');
 
     act(() =>
       root.render(createElement(Provider, { store }, createElement(SettingsLayoutComponent)))
@@ -150,8 +150,6 @@ describe('LodyAgentSettingsRoute', () => {
     const store = createStore();
     store.set(developerModeEnabledAtom, true);
     store.set(lodyAgentBetaEnabledAtom, true);
-    store.set(settingsDialogOpenAtom, false);
-    store.set(settingsActiveTabAtom, 'preferences');
 
     act(() =>
       root.render(createElement(Provider, { store }, createElement(SettingsLayoutComponent)))
@@ -160,6 +158,36 @@ describe('LodyAgentSettingsRoute', () => {
     expect(store.get(settingsDialogOpenAtom)).toBe(true);
     expect(store.get(settingsActiveTabAtom)).toBe('lody-agent');
   });
+
+  it.each([
+    [false, false, 'agents'],
+    [true, false, 'agents'],
+    [false, true, 'agents'],
+    [true, true, 'bot'],
+  ])(
+    'opens the permitted desktop Bot settings tab (developer=%s, beta=%s)',
+    (devMode, beta, tab) => {
+      routerState.isMobile = false;
+      routerState.pathname = '/acme/settings/bot';
+      const store = createStore();
+      store.set(developerModeEnabledAtom, devMode);
+      store.set(botModeBetaEnabledAtom, beta);
+
+      act(() =>
+        root.render(createElement(Provider, { store }, createElement(SettingsLayoutComponent)))
+      );
+
+      expect(store.get(settingsDialogOpenAtom)).toBe(true);
+      expect(store.get(settingsActiveTabAtom)).toBe(tab);
+      expect(routerState.navigateMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          to: '/$workspaceName/chat',
+          params: { workspaceName: 'acme' },
+          replace: true,
+        })
+      );
+    }
+  );
 
   it('syncs ?machine=<id> into settingsSelectedMachineIdAtom on mobile direct /settings/lody-agent visits', () => {
     routerState.isMobile = true;
@@ -174,6 +202,25 @@ describe('LodyAgentSettingsRoute', () => {
 
     expect(container.textContent).toBe('workspace-harness');
     expect(store.get(settingsSelectedMachineIdAtom)).toBe('machine-mobile-2');
+  });
+
+  it('leaves an existing desktop modal location to the parent settings route', () => {
+    routerState.isMobile = false;
+    routerState.search = { machine: 'route-machine' };
+    const store = createStore();
+    store.set(developerModeEnabledAtom, true);
+    store.set(lodyAgentBetaEnabledAtom, true);
+    store.set(navigateDesktopSettingsAtom, {
+      tab: 'agents',
+      machineId: 'selected-machine' as never,
+    });
+
+    act(() =>
+      root.render(createElement(Provider, { store }, createElement(LodyAgentSettingsRoute)))
+    );
+
+    expect(store.get(settingsSelectedMachineIdAtom)).toBe('selected-machine');
+    expect(store.get(settingsActiveTabAtom)).toBe('agents');
   });
 
   it('forwards machineId in search params when opening lody-agent settings on mobile', () => {

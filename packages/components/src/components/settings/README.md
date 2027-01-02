@@ -24,7 +24,15 @@ Preferences. Members (`people`) and General (`workspace`) render the same
 the research behind the grouping:
 [settings navigation](../../../../../.agents/notes/implemented/feature/2026-12-03-settings-navigation.md).
 
-Cross-links use `useOpenSettings().openSettings`, whose options are typed per tab (the `action` must match the tab; `projectKey` belongs to Projects/GitHub; `machineOwnerUserId` to Machines) and which rewrites all context through the single `settingsContextAtom` writer on every call, clearing it when no target is supplied. When no `machineId` is passed, it defaults from the action's machine. Its optional `action` mints a `settingsActionIntentAtom` intent consumed by Agents (`configId`; editors open only on owned machines), Agent Roles (`roleId`), MCP (`serverId`), Projects, and Prompt shortcuts. The rail's in-app actions open the provider picker on a manageable machine or the ordinary invitation form for authorized members. These actions have no external URL. Encrypted workspaces keep their own member flow. MCP and Memory seed their machine selectors from `settingsSelectedMachineIdAtom`; Git integrations accepts `github:<owner/repo>` to search GitHub or `gitlab:<instanceId>` to open project switches on the targeted machine. An empty GitLab instance ID selects the first connected instance. Machines also accepts an owner filter through mobile `?owner=` or `machineOwnerUserId`.
+### Settings links and desktop history
+
+Cross-links use `useOpenSettings().openSettings`, whose options are typed per tab (the `action` must match the tab; `projectKey` belongs to Projects/GitHub; `machineOwnerUserId` to Machines) and which replaces all resource context on each call, clearing omitted targets. Route-based settings use `settingsContextAtom`; Encryption accepts `encryptionSection`. When no `machineId` is passed, it defaults from the action's machine. Its optional `action` mints a `settingsActionIntentAtom` intent consumed by Agents (`configId`; editors open only on owned machines), Agent Roles (`roleId`), MCP (`serverId`), Projects, and Prompt shortcuts. The rail's in-app actions open the provider picker on a manageable machine or the ordinary invitation form for authorized members. These actions have no external URL. Encrypted workspaces keep their own member flow. MCP and Memory seed their machine selectors from `settingsSelectedMachineIdAtom`; Git integrations accepts `github:<owner/repo>` to search GitHub or `gitlab:<instanceId>` to open project switches on the targeted machine. An empty GitLab instance ID selects the first connected instance. Machines also accepts an owner filter through mobile `?owner=` or `machineOwnerUserId`.
+
+Mouse side buttons and app navigation commands restore the page and resource
+selection without replaying editor actions. A dialog or menu above Settings
+pauses history navigation. Closing Settings clears history; switching workspaces
+also closes the overlay and clears resource targets. Reject machine selections
+from stale visits and resolve automatic selections in place.
 
 ## Loading settings
 

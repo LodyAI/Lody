@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { useRouter } from '@tanstack/react-router';
@@ -247,7 +248,12 @@ export function CommandPalette() {
 
   const runCommand = useCallback(
     (id: string) => {
-      handleOpenChange(false);
+      if (id === 'nav.back' || id === 'nav.forward') {
+        // Navigation checks the visible overlay after the palette gives up focus.
+        flushSync(() => handleOpenChange(false));
+      } else {
+        handleOpenChange(false);
+      }
       if (pendingRunFrameRef.current !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(pendingRunFrameRef.current);
         pendingRunFrameRef.current = null;

@@ -29,9 +29,8 @@ import { Button } from '@lody/ui/button';
 import {
   currentWorkspaceIdAtom,
   currentWorkspaceSlugAtom,
+  navigateDesktopSettingsAtom,
   settingsActionIntentAtom,
-  settingsActiveTabAtom,
-  settingsDialogOpenAtom,
   userAtom,
 } from '@/atoms';
 import { machineMetaCacheAtom } from '@/atoms/doc-meta';
@@ -367,8 +366,7 @@ function createFixtureStore({
     )
   );
   if (settingsOpen) {
-    store.set(settingsDialogOpenAtom, true);
-    store.set(settingsActiveTabAtom, 'mcp');
+    store.set(navigateDesktopSettingsAtom, { tab: 'mcp' });
   }
   if (settingsServerId)
     store.set(settingsActionIntentAtom, {

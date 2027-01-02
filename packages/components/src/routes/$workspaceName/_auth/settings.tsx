@@ -6,10 +6,7 @@ import { useAtomValue, useSetAtom } from 'jotai';
 import {
   botModeFeatureEnabledAtom,
   lodyAgentFeatureEnabledAtom,
-  settingsPluginTargetAtom,
-  settingsActiveTabAtom,
-  settingsDialogOpenAtom,
-  settingsContextAtom,
+  navigateDesktopSettingsAtom,
   parseEncryptionSettingsSection,
 } from '@/atoms';
 import type { MachineId } from '@lody/shared';
@@ -153,35 +150,28 @@ export function SettingsLayoutComponent() {
   // the workspace stays visible behind the dialog instead of a blank settings page.
   const lodyAgentEnabled = useAtomValue(lodyAgentFeatureEnabledAtom);
   const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
-  const setSettingsModalOpen = useSetAtom(settingsDialogOpenAtom);
-  const setPluginTarget = useSetAtom(settingsPluginTargetAtom);
-  const setSettingsModalTab = useSetAtom(settingsActiveTabAtom);
-  const setSettingsContext = useSetAtom(settingsContextAtom);
+  const navigateDesktopSettings = useSetAtom(navigateDesktopSettingsAtom);
   useEffect(() => {
     if (isMobile || !isSettingsPath(location.pathname, workspaceName)) return;
     const plugin = location.pathname.match(/\/settings\/plugins\/([^/]+)\/?$/)?.[1];
-    setPluginTarget(
-      plugin
+    navigateDesktopSettings({
+      tab:
+        (activeTabId === 'lody-agent' && !lodyAgentEnabled) ||
+        (activeTabId === 'bot' && !botModeEnabled)
+          ? 'agents'
+          : (activeTabId ?? SETTINGS_DEFAULT_TAB),
+      plugin: plugin
         ? {
             pluginId: decodeURIComponent(plugin),
             page: new URLSearchParams(location.searchStr).get('page') ?? undefined,
           }
-        : null
-    );
-    const resolvedTabId =
-      (activeTabId === 'lody-agent' && !lodyAgentEnabled) ||
-      (activeTabId === 'bot' && !botModeEnabled)
-        ? 'agents'
-        : (activeTabId ?? SETTINGS_DEFAULT_TAB);
-    setSettingsModalTab(resolvedTabId);
-    setSettingsContext({
+        : null,
       machineId:
         typeof locationSearch.machine === 'string' ? (locationSearch.machine as MachineId) : null,
       projectKey: typeof locationSearch.project === 'string' ? locationSearch.project : null,
       machineOwnerUserId: typeof locationSearch.owner === 'string' ? locationSearch.owner : null,
       encryptionSection: parseEncryptionSettingsSection(locationSearch.section),
     });
-    setSettingsModalOpen(true);
     // OAuth returns through this route before the desktop GitHub settings modal mounts.
     const hash =
       location.hash?.startsWith('github-personal=') ||
@@ -218,10 +208,7 @@ export function SettingsLayoutComponent() {
     settingsFrom,
     navigate,
     workspaceName,
-    setPluginTarget,
-    setSettingsModalOpen,
-    setSettingsModalTab,
-    setSettingsContext,
+    navigateDesktopSettings,
     locationSearch.machine,
     locationSearch.project,
     locationSearch.owner,

@@ -36,15 +36,9 @@ vi.mock('jotai', async (original) => ({
   },
 }));
 vi.mock('../src/atoms', () => ({
+  navigateDesktopSettingsAtom: 'open',
   botModeFeatureEnabledAtom: 'bot-mode-enabled',
   lodyAgentFeatureEnabledAtom: 'lody-agent-enabled',
-  settingsPluginTargetAtom: 'plugin',
-  settingsActiveTabAtom: 'tab',
-  settingsDialogOpenAtom: 'open',
-  settingsSelectedMachineIdAtom: 'machine',
-  settingsSelectedProjectKeyAtom: 'project',
-  settingsMachineOwnerFilterAtom: 'owner',
-  settingsContextAtom: 'context',
   parseEncryptionSettingsSection: () => undefined,
 }));
 // The route fixture represents an admitted ordinary workspace; admission behavior
@@ -129,8 +123,7 @@ it('carries the OAuth return through the desktop settings route into the modal h
     `/team/settings/github#github-personal=${encodeURIComponent(JSON.stringify({ state: 'state', code: 'code' }))}`
   );
   await act(async () => root.render(createElement(SettingsLayoutComponent)));
-  expect(state.atoms.get('open')).toBe(true);
-  expect(state.atoms.get('tab')).toBe('github');
+  expect(state.atoms.get('open')).toMatchObject({ tab: 'github' });
   expect(window.location.pathname).toBe('/team/chat');
   expect(window.location.hash).toContain('github-personal=');
   await act(async () => root.render(createElement(SettingsHook)));
