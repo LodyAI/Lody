@@ -24,6 +24,7 @@ export interface E2eeDeviceApprovalGuideProps {
   refreshing?: boolean;
   /** The way out when no other device can approve. */
   lostAccess?: Omit<ComponentProps<typeof E2eeLostAccess>, 'onBack'>;
+  startInRecovery?: boolean;
 }
 
 /**
@@ -40,14 +41,16 @@ export function E2eeDeviceApprovalGuide({
   onBack,
   refreshing = false,
   lostAccess,
+  startInRecovery = false,
 }: E2eeDeviceApprovalGuideProps) {
   const { t } = useTranslation();
   const form = useIsHandheldScanner() ? 'phone' : 'computer';
   const workspace = workspaceName || t('e2ee.join.unnamed');
   const [isOwn, setIsOwn] = useState(false);
-  const [away, setAway] = useState(false);
-  if (lostAccess && away) return <E2eeLostAccess {...lostAccess} onBack={() => setAway(false)} />;
+  const [away, setAway] = useState(startInRecovery);
   const asks = asksFirst && !isOwn;
+  if (!asks && lostAccess && away)
+    return <E2eeLostAccess {...lostAccess} onBack={() => setAway(false)} />;
   return (
     <E2eePairingPage
       step={asks ? 'consent' : 'guide'}

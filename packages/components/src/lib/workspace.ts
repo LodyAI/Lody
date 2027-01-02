@@ -1,4 +1,4 @@
-import { isReservedWorkspaceSlug, type Organization } from '@lody/shared';
+import { IncrementalSha256, isReservedWorkspaceSlug, type Organization } from '@lody/shared';
 
 const slugPattern = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const maxSlugLength = 40;
@@ -97,11 +97,16 @@ export const generateWorkspaceSlug = (name: string): string => {
   if (!name.trim()) {
     return '';
   }
-  const normalized = normalizeWorkspaceSlug(name);
-  if (normalized) {
-    return normalized;
-  }
-  return 'workspace';
+  const normalized = normalizeWorkspaceSlug(name).replace(/-$/, '');
+  // A short Latin name is usually still being typed, so its handle must not flicker.
+  const isTooShort = normalized.length > 0 && normalized.length < minSlugLength;
+  if (isUsableWorkspaceSlug(normalized) || (isTooShort && /^[ -~]+$/.test(name))) return normalized;
+  // Re-entering a name must find the same interrupted creation request.
+  const hash = new IncrementalSha256();
+  hash.update(new TextEncoder().encode(name.trim()));
+  const suffix = hash.digestHex().slice(0, 8);
+  const stem = (normalized || 'workspace').slice(0, maxSlugLength - suffix.length - 1);
+  return `${stem.replace(/-$/, '')}-${suffix}`;
 };
 
 /**

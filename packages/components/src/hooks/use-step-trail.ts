@@ -1,8 +1,8 @@
 import { useState } from 'react';
 
 /** The steps a page has walked through, so that Back always leads to the one before. */
-export function useStepTrail<Step extends string>(first: Step) {
-  const [trail, setTrail] = useState<readonly Step[]>([first]);
+export function useStepTrail<Step extends string>(first: Step, resume?: Step) {
+  const [trail, setTrail] = useState<readonly Step[]>(resume ? [first, resume] : [first]);
   return {
     step: trail.at(-1) ?? first,
     /** Whether the walk has been at this step and not left it again. */

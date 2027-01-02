@@ -82,6 +82,7 @@ export function E2eeAutomaticPairingPage({
   keyFailure,
   onRetryKeys,
   lostAccess,
+  startInRecovery,
   onSwitchAccount,
 }: {
   runtime: E2eeWorkspaceRuntime;
@@ -94,13 +95,14 @@ export function E2eeAutomaticPairingPage({
   onRetryKeys?: () => void;
   /** The way out when no other device can approve: restore, ask for help, or remove. */
   lostAccess?: Omit<E2eeLostAccessProps, 'workspaceId'>;
+  startInRecovery?: boolean;
   onSwitchAccount?: () => void;
 }) {
   const { t } = useTranslation();
   const form = useIsHandheldScanner() ? 'phone' : 'computer';
   const offline = !useAtomValue(browserOnlineAtom);
   const requestedName = useRequestedDeviceName();
-  const trail = useStepTrail<Step>('start');
+  const trail = useStepTrail<Step>('start', startInRecovery && lostAccess ? 'away' : undefined);
   const [asText, setAsText] = useState(false);
   const [approvalChoice, setApprovalChoice] = useState<{
     runtime: E2eeWorkspaceRuntime;

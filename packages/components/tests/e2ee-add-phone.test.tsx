@@ -18,6 +18,7 @@ import { formatE2eeApprovalTime } from '../src/components/e2ee/e2ee-device-note'
 import { E2eeAutomaticPairingPage } from '../src/components/pages/e2ee-automatic-pairing';
 import { E2eeAutomaticPairingInbox } from '../src/components/pages/e2ee-automatic-pairing-inbox';
 import { useE2eeDeviceRequests } from '../src/components/pages/e2ee-device-requests';
+import { getDownloadPageUrl } from '../src/lib/lody-urls';
 import { pairingLookupId } from '../src/lib/pairing-lookup-id';
 import { ForceDesktopLayoutProvider, ForceMobileLayoutProvider } from '../src/hooks/use-mobile';
 import { fadeOutCopy } from '../src/lib/fade-out-copy';
@@ -920,8 +921,14 @@ describe('a new phone: the code on the other screen', () => {
     await scan('https://example.invalid/not-a-pairing-code');
     expect(alert()).toBe('e2ee.letIn.notLody.computer');
     // The code “Add a phone” shows first looks right, and leads nowhere here.
-    await scan('https://lody.ai/download');
-    expect(alert()).toBe('e2ee.openHere.code.install');
+    for (const url of [
+      'https://lody.ai/download',
+      getDownloadPageUrl('en'),
+      getDownloadPageUrl('zh_CN'),
+    ]) {
+      await scan(url);
+      expect(alert()).toBe('e2ee.openHere.code.install');
+    }
     await scan(payload(TYPO));
     expect(alert()).toBe('e2ee.letIn.notLody.computer');
     expect(host.submitted).toEqual([]);

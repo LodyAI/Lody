@@ -38,6 +38,7 @@ const fixture = vi.hoisted(() => ({
   redirect: undefined as string | undefined,
   allowExisting: undefined as boolean | undefined,
   moveFrom: undefined as string | undefined,
+  fromRecovery: undefined as string | undefined,
   moves: [] as string[][],
   electron: false,
   opened: [] as string[],
@@ -80,6 +81,7 @@ vi.mock('@tanstack/react-router', async (original) => ({
       redirect: fixture.redirect,
       allowExisting: fixture.allowExisting,
       moveFrom: fixture.moveFrom,
+      fromRecovery: fixture.fromRecovery,
     }),
   }),
   useNavigate: () => fixture.router?.navigate ?? (async () => {}),
@@ -279,6 +281,7 @@ beforeEach(() => {
   fixture.redirect = undefined;
   fixture.allowExisting = undefined;
   fixture.moveFrom = undefined;
+  fixture.fromRecovery = undefined;
   fixture.moves = [];
   fixture.mobile = false;
   fixture.signedOut = 0;
@@ -1388,6 +1391,31 @@ it('keeps intermediate slug feedback quiet without relaxing the create guard', a
   await act(async () => slug.blur());
   expect(container!.textContent).toContain('organization.workspaceSlugError.required');
   expect(slug.getAttribute('aria-invalid')).toBe('true');
+});
+
+it.each([
+  ['the locked workspace it came from', 'w-vault', true],
+  ['no workspace this account does not have', 'w-other', false],
+])('leads back to %s', async (_, fromRecovery, returns) => {
+  const vault = { id: 'w-vault', name: 'Vault', slug: 'vault', contentMode: 'e2ee' as const };
+  fixture.organizations = [vault];
+  fixture.activeOrganization = vault;
+  fixture.allowExisting = true;
+  fixture.fromRecovery = fromRecovery;
+  const navigate = vi.fn(async () => {});
+  fixture.router = { navigate } as unknown as AnyRouter;
+  await render();
+  if (!returns) {
+    expect(button('organization.backToPreviousWorkspace')).toBeUndefined();
+    return;
+  }
+  await click('organization.backToPreviousWorkspace');
+  expect(navigate).toHaveBeenCalledWith({
+    to: '/workspace/e2ee/$workspaceId',
+    params: { workspaceId: 'w-vault' },
+    search: { tab: 'recovery', blocked: true },
+    replace: true,
+  });
 });
 
 it('shows someone without a workspace the way to the one they have', async () => {

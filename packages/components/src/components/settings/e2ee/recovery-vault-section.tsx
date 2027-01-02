@@ -1,7 +1,7 @@
 import { lacksWasmCrypto } from '@/lib/lacks-wasm-crypto';
 import { E2eeWasmUnavailableCard } from '../../e2ee/e2ee-wasm-unavailable-card';
 import { useAtomValue } from 'jotai';
-import { useContext, useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ChevronDown,
@@ -20,17 +20,18 @@ import * as stylex from '@stylexjs/stylex';
 import { Alert } from '@lody/ui/alert';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
+import { Checkbox } from '@lody/ui/checkbox';
 import { Collapsible } from '@lody/ui/collapsible';
-import { Field } from '@lody/ui/field';
-import { Input } from '@lody/ui/input';
 import { Menu } from '@lody/ui/menu';
-import { PasswordInput } from '@lody/ui/password-input';
 import { Spinner } from '@lody/ui/spinner';
 import { AlertDialog } from '@/ui/dialog';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { duration, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { duration, space, text } from '@lody/ui/tokens/scales.stylex';
 import { e2eeRecoveryVaultFeatureEnabledAtom } from '@/atoms/settings';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
+import { E2eePasswordField } from '../../e2ee/e2ee-password-field';
+import { E2eeStep } from '../../e2ee/e2ee-step';
+import { E2eeSwitchLabel } from '../../e2ee/e2ee-switch-label';
 import { CompactRow, CompactSection } from '../compact-layout';
 import { settingsMaterial } from '../material.stylex';
 import { SettingsInfo } from '../settings-info';
@@ -41,7 +42,6 @@ import {
   type RecoveryPlan,
   type RecoveryPort,
   type RecoveryRestoreResult,
-  type RecoveryReplacementPort,
   type RecoveryReplacementStep,
   RecoverySectionPlacementContext,
   type RecoverySecurityEvent,
@@ -60,25 +60,31 @@ import { planWithVault } from './plan-with-vault';
 import { preferredRecoveryUnlock } from './preferred-recovery-unlock';
 import { recoveryUnlockMethods } from './recovery-unlock-methods';
 import { scopedCache } from '@/lib/scoped-cache';
-import { RecoverySwitchAddDialog, type SwitchAddChoice } from './recovery-switch-add-dialog';
+import {
+  RecoveryNewPasswordFields,
+  RecoveryPasskeyField,
+  RecoveryReplacementWarning,
+  RecoverySwitchAddDialog,
+} from './recovery-switch-add-dialog';
 
 const flushHeadingTheme = stylex.createTheme(settingsMaterial, {
   headingInset: '0px',
 });
 
 const styles = stylex.create({
-  body: {
+  revokeFirst: {
     display: 'flex',
-    flexDirection: 'column',
-    alignItems: 'flex-start',
-    gap: space[3],
-    padding: space[4],
-    fontSize: text.subheadlineSize,
+    alignItems: 'center',
+    gap: space[2],
+    cursor: 'pointer',
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
+    color: colors.label,
   },
   dialogFields: {
     display: 'flex',
     flexDirection: 'column',
-    gap: space[2],
+    gap: space[3],
   },
   actions: { display: 'flex', gap: space[2], flexWrap: 'wrap', alignItems: 'center' },
   methodRow: {
@@ -140,17 +146,6 @@ const styles = stylex.create({
   },
   methodMetaSuccess: { color: colors.success },
   methodMetaWarning: { color: colors.warning },
-  // Said before the system's passkey sheets appear, so a second (or third) sheet reads
-  // as an expected step rather than a fault.
-  promptNote: {
-    margin: 0,
-    padding: space[3],
-    borderRadius: radius.medium,
-    backgroundColor: colors.secondaryBackground,
-    fontSize: text.subheadlineSize,
-    lineHeight: text.subheadlineLeading,
-    color: colors.secondaryLabel,
-  },
   methodNote: {
     margin: 0,
     fontSize: text.footnoteSize,
@@ -254,7 +249,6 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
   },
   progressStatusDanger: { color: colors.destructive },
-  line: { display: 'block' },
   drawerTrigger: {
     display: 'flex',
     flexDirection: 'row',
@@ -494,6 +488,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
     setPlanFailed(false);
     setEvents([]);
     setBusy(false);
+    setDialog(undefined);
     setSwitchAdd(undefined);
     setNaming(undefined);
     setPasskeyFallback(undefined);
@@ -508,6 +503,8 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
   }, [accountId, port]);
   const [reload, setReload] = useState(0);
   const [dialog, setDialog] = useState<'begin' | 'continue'>();
+  const [revokeFirst, setRevokeFirst] = useState(false);
+  const replacementForm = useId();
   const [passkey, setPasskey] = useState(false);
   const [passkeyKnown, setPasskeyKnown] = useState(false);
   const [events, setEvents] = useState<readonly RecoverySecurityEvent[]>([]);
@@ -570,6 +567,11 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
     setUnlockPassword('');
     setDialogError(null);
   };
+  const closeReplacementDialog = () => {
+    setDialog(undefined);
+    setUnlockPassword('');
+    setDialogError(null);
+  };
   const closeSwitchAddDialog = () => {
     setSwitchAdd(undefined);
     setDialogError(null);
@@ -583,21 +585,17 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
     }
   ) => {
     setDialogError(null);
-    if (method === 'passkey') {
-      const ticket = operation.current;
+    const opened = { method, defaultPasskeyLabel: '', ...options };
+    setSwitchAdd(opened);
+    if (method === 'passkey' || options?.availableMethods?.includes('passkey')) {
       void port?.passkeyDefaultLabel().then(
-        (label) => {
-          if (operation.current === ticket)
-            setSwitchAdd({ method: 'passkey', defaultPasskeyLabel: label, ...options });
-        },
-        () => {
-          if (operation.current === ticket)
-            setSwitchAdd({ method: 'passkey', defaultPasskeyLabel: '', ...options });
-        }
+        (label) =>
+          setSwitchAdd((prev) =>
+            prev === opened ? { ...prev, defaultPasskeyLabel: label } : prev
+          ),
+        () => undefined
       );
-      return;
     }
-    setSwitchAdd({ method, defaultPasskeyLabel: '', ...options });
   };
 
   const refreshPlan = (targetPort: RecoveryPort) => {
@@ -808,37 +806,16 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
     !replacingMethods.hasFile &&
     !replacingMethods.hasPassword &&
     replacingMethods.hasPasskey === false;
-  const canContinueReplacing =
-    !isShellReplacing &&
-    (!replacingMethods ||
-      replacingMethods.hasFile ||
-      replacingMethods.hasPassword ||
-      (passkey && replacingMethods.hasPasskey !== false));
-
-  const triggerContinueReplacement = (replace: RecoveryReplacementPort, compromised: boolean) => {
-    const runContinue = async (
-      method: RecoveryUnlockMethod,
-      options?: RecoveryUnlockOptions
-    ): Promise<Result | undefined> => {
-      const finished = await replace.continue({
-        compromised,
-        method,
-        ...(options ? { options } : {}),
-      });
-      return settleReplacementOutcome(finished, null);
-    };
-    const method = replacingMethods ? preferredRecoveryUnlock(replacingMethods, passkey) : 'file';
-    if (!method) return;
-    if (method === 'password') {
-      setUnlockPassword('');
-      setDialogError(null);
-      setUnlockPrompt({
-        run: (pwd) => runContinue('password', { password: pwd }),
-      });
-      return;
-    }
-    void run(() => runContinue(method), method);
-  };
+  const continuationMethod = replacingMethods
+    ? preferredRecoveryUnlock(replacingMethods, passkey)
+    : 'file';
+  const needsReplacementPassword = dialog === 'continue' && continuationMethod === 'password';
+  const canSubmitReplacement =
+    !busy &&
+    (dialog === 'begin' ||
+      (mode === 'replacing' &&
+        !!continuationMethod &&
+        (!needsReplacementPassword || validRecoveryPasswordInput(unlockPassword))));
   const short = (vaultId: string) => vaultId.slice(0, 12);
   const workspaceBackups: BackupRow[] = [
     ...(plan?.covered ?? []).map(({ id, name, status }) => {
@@ -1308,7 +1285,6 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
 
   const changeNeedsCurrentPassword =
     passwordDialog === 'change' && !(passkey && hasPasskey === true);
-  const passwordMismatch = confirmPassword.length > 0 && nextPassword !== confirmPassword;
   const canSubmitPasswordDialog =
     !busy &&
     validRecoveryPasswordInput(nextPassword) &&
@@ -1339,10 +1315,6 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
   const activePasskey = hasPasskey === true || (!hasFile && !hasPassword && hasPasskey !== false);
   const fileCanRestore = canRestore && (mode === 'failed' || hasFile);
   const passkeyCanRestore = passkey && canRestore && hasPasskey !== false;
-  const passwordLabels = {
-    show: t('e2ee.recovery.passwordShow'),
-    hide: t('e2ee.recovery.passwordHide'),
-  };
 
   const runSaveFileAction = async (
     unlockMethod?: RecoveryUnlockMethod,
@@ -1522,12 +1494,10 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
         ? !canCreateFile && !canCreatePasskey && !canCreatePassword
           ? t('e2ee.recovery.createElsewhere')
           : t('e2ee.recovery.fileNoneNote')
-        : mode === 'replacing'
-          ? t('e2ee.recovery.fileReplacing')
-          : undefined,
+        : undefined,
     info:
       mode === 'ready' || mode === 'replacing'
-        ? mode === 'replacing'
+        ? mode === 'replacing' && hasFile
           ? t('e2ee.recovery.fileReplacing')
           : !hasFile
             ? t('e2ee.recovery.fileNotSaved')
@@ -2085,13 +2055,21 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
           <Alert.Description aria-live="polite">
             {isShellReplacing
               ? t('e2ee.recovery.replacingShell')
-              : !canContinueReplacing
+              : !continuationMethod
                 ? t('e2ee.recovery.passkeyOnlyElsewhere')
                 : t('e2ee.recovery.replacing')}
           </Alert.Description>
           <Alert.Actions>
-            {canContinueReplacing && (
-              <Button disabled={busy} onClick={() => setDialog('continue')}>
+            {continuationMethod && (
+              <Button
+                disabled={busy}
+                onClick={() => {
+                  setUnlockPassword('');
+                  setDialogError(null);
+                  setRevokeFirst(false);
+                  setDialog('continue');
+                }}
+              >
                 {t('e2ee.recovery.replaceContinue')}
               </Button>
             )}
@@ -2240,7 +2218,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
           if (!open) setNaming(undefined);
         }}
       >
-        <AlertDialog.Content>
+        <AlertDialog.Content width={440}>
           <AlertDialog.Header>
             <AlertDialog.Title>
               {t(
@@ -2249,29 +2227,13 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
                   : 'e2ee.recovery.passkeyAddNew'
               )}
             </AlertDialog.Title>
-            <AlertDialog.Description>
-              {t(
-                naming?.mode === 'create'
-                  ? 'e2ee.recovery.passkeyNameHelp'
-                  : 'e2ee.recovery.passkeyAddHelp'
-              )}
-            </AlertDialog.Description>
           </AlertDialog.Header>
-          <Input
-            aria-label={t('e2ee.recovery.passkeyNameLabel')}
-            value={naming?.label ?? ''}
-            maxLength={64}
-            onChange={(event) =>
-              setNaming((prev) => (prev ? { ...prev, label: event.target.value } : prev))
-            }
+          <RecoveryPasskeyField
+            adding={naming?.mode === 'add'}
+            label={naming?.label ?? ''}
+            busy={busy}
+            onChange={(label) => setNaming((prev) => (prev ? { ...prev, label } : prev))}
           />
-          <p data-testid="e2ee-passkey-prompts" {...stylex.props(styles.promptNote)}>
-            {t(
-              naming?.mode === 'create'
-                ? 'e2ee.recovery.passkeyPromptsCreate'
-                : 'e2ee.recovery.passkeyPromptsAdd'
-            )}
-          </p>
           <AlertDialog.Footer>
             <AlertDialog.Cancel>{t('common.cancel')}</AlertDialog.Cancel>
             <Button
@@ -2351,8 +2313,9 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
           if (!open) closePasswordDialog();
         }}
       >
-        <AlertDialog.Content>
+        <AlertDialog.Content width={440}>
           <form
+            {...stylex.props(styles.dialogFields)}
             onSubmit={(event) => {
               event.preventDefault();
               if (!canSubmitPasswordDialog) return;
@@ -2406,60 +2369,25 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
                     ? t('e2ee.recovery.passwordChangeTitle')
                     : t('e2ee.recovery.passwordSetTitle')}
               </AlertDialog.Title>
-              <AlertDialog.Description>
-                {passwordDialog === 'create'
-                  ? t('e2ee.recovery.passwordCreateHelp')
-                  : passwordDialog === 'change'
-                    ? t('e2ee.recovery.passwordChangeHelp')
-                    : t('e2ee.recovery.passwordSetHelp')}
-              </AlertDialog.Description>
             </AlertDialog.Header>
             <div {...stylex.props(styles.dialogFields)}>
               {changeNeedsCurrentPassword && (
-                <Field.Root>
-                  <Field.Label>{t('e2ee.recovery.passwordCurrentLabel')}</Field.Label>
-                  <PasswordInput
-                    autoComplete="current-password"
-                    data-testid="e2ee-recovery-current-password"
-                    aria-label={t('e2ee.recovery.passwordCurrentLabel')}
-                    placeholder={t('e2ee.recovery.passwordCurrentLabel')}
-                    labels={passwordLabels}
-                    disabled={busy}
-                    value={currentPassword}
-                    onChange={(event) => setCurrentPassword(event.target.value)}
-                  />
-                </Field.Root>
+                <E2eePasswordField
+                  label={t('e2ee.recovery.passwordCurrentLabel')}
+                  autoComplete="current-password"
+                  data-testid="e2ee-recovery-current-password"
+                  readOnly={busy}
+                  value={currentPassword}
+                  onChange={(event) => setCurrentPassword(event.target.value)}
+                />
               )}
-              <Field.Root>
-                <Field.Label>{t('e2ee.recovery.passwordLabel')}</Field.Label>
-                <PasswordInput
-                  autoComplete="new-password"
-                  data-testid="e2ee-recovery-new-password"
-                  aria-label={t('e2ee.recovery.passwordLabel')}
-                  placeholder={t('e2ee.recovery.passwordPlaceholder')}
-                  labels={passwordLabels}
-                  disabled={busy}
-                  value={nextPassword}
-                  onChange={(event) => setNextPassword(event.target.value)}
-                />
-                <Field.Description>{t('e2ee.recovery.passwordLengthHint')}</Field.Description>
-              </Field.Root>
-              <Field.Root invalid={passwordMismatch}>
-                <Field.Label>{t('e2ee.recovery.passwordConfirmLabel')}</Field.Label>
-                <PasswordInput
-                  autoComplete="new-password"
-                  data-testid="e2ee-recovery-confirm-password"
-                  aria-label={t('e2ee.recovery.passwordConfirmLabel')}
-                  placeholder={t('e2ee.recovery.passwordConfirmPlaceholder')}
-                  labels={passwordLabels}
-                  disabled={busy}
-                  value={confirmPassword}
-                  onChange={(event) => setConfirmPassword(event.target.value)}
-                />
-                {passwordMismatch && (
-                  <Field.Error>{t('e2ee.recovery.passwordMismatch')}</Field.Error>
-                )}
-              </Field.Root>
+              <RecoveryNewPasswordFields
+                password={nextPassword}
+                confirmPassword={confirmPassword}
+                setPassword={setNextPassword}
+                setConfirmPassword={setConfirmPassword}
+                busy={busy}
+              />
               {dialogError && (
                 <Alert.Root tone="danger">
                   <Alert.Description>{t(dialogError)}</Alert.Description>
@@ -2505,8 +2433,9 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
           if (!open) closeUnlockPrompt();
         }}
       >
-        <AlertDialog.Content>
+        <AlertDialog.Content width={440}>
           <form
+            {...stylex.props(styles.dialogFields)}
             onSubmit={(event) => {
               event.preventDefault();
               if (busy || !validRecoveryPasswordInput(unlockPassword) || !unlockPrompt) return;
@@ -2521,25 +2450,16 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
           >
             <AlertDialog.Header>
               <AlertDialog.Title>{t('e2ee.recovery.passwordUnlockTitle')}</AlertDialog.Title>
-              <AlertDialog.Description>
-                {t('e2ee.recovery.passwordUnlockHelp')}
-              </AlertDialog.Description>
             </AlertDialog.Header>
             <div {...stylex.props(styles.dialogFields)}>
-              <Field.Root>
-                <Field.Label>{t('e2ee.recovery.passwordLabel')}</Field.Label>
-                <PasswordInput
-                  autoComplete="current-password"
-                  data-testid="e2ee-recovery-unlock-password"
-                  aria-label={t('e2ee.recovery.passwordLabel')}
-                  placeholder={t('e2ee.recovery.passwordPlaceholder')}
-                  labels={passwordLabels}
-                  disabled={busy}
-                  value={unlockPassword}
-                  onChange={(event) => setUnlockPassword(event.target.value)}
-                />
-                <Field.Description>{t('e2ee.recovery.passwordLengthHint')}</Field.Description>
-              </Field.Root>
+              <E2eePasswordField
+                label={t('e2ee.recovery.passwordLabel')}
+                autoComplete="current-password"
+                data-testid="e2ee-recovery-unlock-password"
+                readOnly={busy}
+                value={unlockPassword}
+                onChange={(event) => setUnlockPassword(event.target.value)}
+              />
               {dialogError && (
                 <Alert.Root tone="danger">
                   <Alert.Description>{t(dialogError)}</Alert.Description>
@@ -2559,169 +2479,178 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
       <AlertDialog.Root
         open={dialog !== undefined}
         onOpenChange={(open) => {
-          if (!open) setDialog(undefined);
+          if (!open) closeReplacementDialog();
         }}
       >
-        <AlertDialog.Content>
-          <AlertDialog.Header>
-            <AlertDialog.Title>
-              {dialog === 'continue'
+        <AlertDialog.Content width={440}>
+          <E2eeStep
+            dialog
+            title={
+              dialog === 'continue'
                 ? t('e2ee.recovery.replaceRevokeTitle')
-                : t('e2ee.recovery.replaceTitle')}
-            </AlertDialog.Title>
-            <AlertDialog.Description>
-              {/* Separate lines, not a joining space: Chinese takes no space between sentences. */}
-              <span {...stylex.props(styles.line)}>
-                {dialog === 'continue'
-                  ? t('e2ee.recovery.replaceContinueBody')
-                  : t('e2ee.recovery.replaceBody')}
-              </span>
-              <span {...stylex.props(styles.line)}>{t('e2ee.recovery.replaceOldFile')}</span>
-            </AlertDialog.Description>
-          </AlertDialog.Header>
-          {!!plan?.uncovered.length && (
-            <div {...stylex.props(styles.body)}>
-              <p>{t('e2ee.recovery.replaceUncovered')}</p>
-              <ul>
-                {plan.uncovered.map((workspace) => (
-                  <li key={workspace.id}>{workspace.name}</li>
-                ))}
-              </ul>
-            </div>
-          )}
-          <AlertDialog.Footer>
-            <AlertDialog.Cancel>{t('common.cancel')}</AlertDialog.Cancel>
-            {dialog === 'continue' && (
+                : t('e2ee.recovery.replaceTitle')
+            }
+            text={
+              dialog === 'continue' ? (
+                <E2eeSwitchLabel
+                  active={revokeFirst}
+                  initial={t('e2ee.recovery.replaceContinueBody')}
+                  alternate={t('e2ee.recovery.replaceCompromisedDescription')}
+                />
+              ) : (
+                t('e2ee.recovery.replaceBody')
+              )
+            }
+            links={<AlertDialog.Cancel>{t('common.cancel')}</AlertDialog.Cancel>}
+            actions={
               <Button
-                variant="secondary"
-                disabled={busy}
-                onClick={() => {
-                  setDialog(undefined);
-                  if (replacement) triggerContinueReplacement(replacement, true);
-                }}
+                type="submit"
+                form={replacementForm}
+                variant="destructive"
+                disabled={!canSubmitReplacement}
+                focusableWhenDisabled={busy}
+                aria-busy={busy}
               >
-                {t('e2ee.recovery.replaceRevokeFirst')}
+                {busy && <Spinner size="small" />}
+                {dialog === 'continue'
+                  ? t('e2ee.recovery.replaceFinish')
+                  : t('e2ee.recovery.replaceSave')}
               </Button>
-            )}
-            <Button
-              variant="destructive"
-              disabled={busy}
-              onClick={() => {
-                const step = dialog;
-                setDialog(undefined);
-                if (!replacement) return;
-                if (step === 'continue') {
-                  triggerContinueReplacement(replacement, false);
+            }
+          >
+            <form
+              id={replacementForm}
+              {...stylex.props(styles.dialogFields)}
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (!replacement || !canSubmitReplacement) return;
+                if (dialog === 'begin') {
+                  closeReplacementDialog();
+                  void run(async () => {
+                    const begun = await replacement.begin();
+                    return begun.outcome === 'begun'
+                      ? { kind: 'notice', key: 'e2ee.recovery.replaceBegun' }
+                      : undefined;
+                  });
                   return;
                 }
-                void run(async () => {
-                  const begun = await replacement.begin();
-                  return begun.outcome === 'begun'
-                    ? { kind: 'notice', key: 'e2ee.recovery.replaceBegun' }
-                    : undefined;
+                if (!continuationMethod) return;
+                if (!needsReplacementPassword) closeReplacementDialog();
+                void run(
+                  async () => {
+                    const finished = await replacement.continue({
+                      method: continuationMethod,
+                      compromised: revokeFirst,
+                      ...(needsReplacementPassword
+                        ? { options: { password: unlockPassword } }
+                        : {}),
+                    });
+                    return settleReplacementOutcome(finished, null);
+                  },
+                  continuationMethod,
+                  { keepDialogOnError: needsReplacementPassword }
+                ).then((ok) => {
+                  if (ok && needsReplacementPassword) closeReplacementDialog();
                 });
               }}
             >
-              {dialog === 'continue'
-                ? t('e2ee.recovery.replaceFinish')
-                : t('e2ee.recovery.replaceSave')}
-            </Button>
-          </AlertDialog.Footer>
+              <RecoveryReplacementWarning uncovered={plan?.uncovered ?? []} />
+              {needsReplacementPassword && (
+                <E2eePasswordField
+                  label={t('e2ee.recovery.passwordLabel')}
+                  autoComplete="current-password"
+                  data-testid="e2ee-recovery-unlock-password"
+                  readOnly={busy}
+                  value={unlockPassword}
+                  onChange={(event) => setUnlockPassword(event.target.value)}
+                />
+              )}
+              {dialog === 'continue' && (
+                <label {...stylex.props(styles.revokeFirst)}>
+                  <Checkbox
+                    checked={revokeFirst}
+                    onCheckedChange={setRevokeFirst}
+                    disabled={busy}
+                  />
+                  {t('e2ee.recovery.replaceRevokeFirst')}
+                </label>
+              )}
+              {needsReplacementPassword && dialogError && (
+                <Alert.Root tone="danger">
+                  <Alert.Description>{t(dialogError)}</Alert.Description>
+                </Alert.Root>
+              )}
+            </form>
+          </E2eeStep>
         </AlertDialog.Content>
       </AlertDialog.Root>
-      <RecoverySwitchAddDialog
-        open={switchAdd !== undefined}
-        targetMethod={switchAdd?.method ?? null}
-        canAdd={
-          switchAdd?.replaceOnly
-            ? false
-            : switchAdd?.method === 'file'
+      {switchAdd && (
+        <RecoverySwitchAddDialog
+          targetMethod={switchAdd.method}
+          canAdd={
+            !switchAdd.replaceOnly &&
+            (switchAdd.method === 'file'
               ? Boolean(saveFile)
-              : switchAdd?.method === 'password'
+              : switchAdd.method === 'password'
                 ? Boolean(setPassword)
-                : true
-        }
-        replaceOnly={switchAdd?.replaceOnly === true}
-        compromised={switchAdd?.compromised === true}
-        availableMethods={switchAdd?.availableMethods}
-        onMethodChange={(nextMethod) => {
-          setDialogError(null);
-          if (nextMethod === 'passkey') {
-            const ticket = operation.current;
-            void port.passkeyDefaultLabel().then(
-              (label) => {
-                if (operation.current === ticket)
-                  setSwitchAdd((prev) =>
-                    prev ? { ...prev, method: 'passkey', defaultPasskeyLabel: label } : prev
-                  );
-              },
-              () => {
-                if (operation.current === ticket)
-                  setSwitchAdd((prev) =>
-                    prev ? { ...prev, method: 'passkey', defaultPasskeyLabel: '' } : prev
-                  );
-              }
-            );
-            return;
+                : true)
           }
-          setSwitchAdd((prev) => (prev ? { ...prev, method: nextMethod } : prev));
-        }}
-        defaultChoice={
-          ((plan?.uncovered.length ?? 0) === 0 && hasFile && !activePasskey && !hasPassword
-            ? 'replace'
-            : 'add') as SwitchAddChoice
-        }
-        recommendReplace={
-          (plan?.uncovered.length ?? 0) === 0 && hasFile && !activePasskey && !hasPassword
-        }
-        requiresFileToAdd={hasFile && !activePasskey && !hasPassword}
-        uncoveredWorkspaces={plan?.uncovered ?? []}
-        defaultPasskeyLabel={switchAdd?.defaultPasskeyLabel ?? ''}
-        busy={busy}
-        errorKey={dialogError}
-        onClose={closeSwitchAddDialog}
-        onSubmit={({ choice, method, password, label }) => {
-          if (choice === 'replace') {
-            if (!replacement) return false;
-            const compromised = switchAdd?.compromised === true;
-            return run(
+          compromised={switchAdd.compromised}
+          availableMethods={switchAdd.availableMethods}
+          onBack={() => setDialogError(null)}
+          defaultChoice={
+            plan?.uncovered.length === 0 && hasFile && hasPasskey === false && !hasPassword
+              ? 'replace'
+              : 'add'
+          }
+          unlockToAdd={preferredUnlock ?? (hasFile ? 'file' : undefined)}
+          uncoveredWorkspaces={plan?.uncovered ?? []}
+          defaultPasskeyLabel={switchAdd.defaultPasskeyLabel}
+          busy={busy}
+          errorKey={dialogError}
+          onClose={closeSwitchAddDialog}
+          onSubmit={({ choice, method, password, currentPassword, label }) => {
+            if (choice === 'replace') {
+              if (!replacement) return;
+              void run(
+                async () => {
+                  const replaced = await replacement.replace({
+                    method,
+                    compromised: switchAdd.compromised === true,
+                    ...(password !== undefined ? { password } : {}),
+                    ...(label !== undefined ? { label } : {}),
+                  });
+                  return settleReplacementOutcome(replaced, method === 'file' ? Date.now() : null);
+                },
+                method,
+                { keepDialogOnError: true }
+              ).then((ok) => {
+                if (ok) closeSwitchAddDialog();
+              });
+              return;
+            }
+            if (method === 'password') {
+              if (!setPassword || !password) return;
+              void runSetPasswordAction(password, preferredUnlock ?? 'file').then((ok) => {
+                if (ok) closeSwitchAddDialog();
+              });
+              return;
+            }
+            const options = currentPassword ? { password: currentPassword } : undefined;
+            if (!options) closeSwitchAddDialog();
+            void run(
               async () => {
-                const replaced = await replacement.replace({
-                  method,
-                  compromised,
-                  ...(password !== undefined ? { password } : {}),
-                  ...(label !== undefined ? { label } : {}),
-                });
-                return settleReplacementOutcome(replaced, method === 'file' ? Date.now() : null);
+                if (method === 'file') return runSaveFileAction(preferredUnlock, options);
+                if (label) return runAddPasskeyAction(label, preferredUnlock, options);
               },
-              method,
-              { keepDialogOnError: true }
+              preferredUnlock,
+              { keepDialogOnError: !!options }
             ).then((ok) => {
-              if (ok) closeSwitchAddDialog();
-              return ok;
+              if (ok && options) closeSwitchAddDialog();
             });
-          }
-          if (method === 'password') {
-            if (!setPassword || !password) return false;
-            const setUnlock: RecoveryUnlockMethod = preferredUnlock ?? 'file';
-            return runSetPasswordAction(password, setUnlock).then((ok) => {
-              if (ok) closeSwitchAddDialog();
-              return ok;
-            });
-          }
-          closeSwitchAddDialog();
-          if (method === 'passkey' && label) {
-            triggerWithUnlock((unlockMethod, options) =>
-              runAddPasskeyAction(label, unlockMethod, options)
-            );
-            return true;
-          }
-          if (method === 'file' && saveFile) {
-            triggerWithUnlock(runSaveFileAction);
-          }
-          return true;
-        }}
-      />
+          }}
+        />
+      )}
     </div>
   );
 }

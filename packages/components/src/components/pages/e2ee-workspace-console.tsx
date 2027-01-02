@@ -1272,7 +1272,10 @@ export function E2eeWorkspaceConsole({
     onBackToWorkspaces: leave,
     onOpenWorkspace: openOtherWorkspace,
     onCreateWorkspace: () =>
-      void navigate({ to: '/workspace/create', search: { allowExisting: true } }),
+      void navigate({
+        to: '/workspace/create',
+        search: { allowExisting: true, fromRecovery: workspaceId },
+      }),
     onRemoved: backToWorkspaces,
   };
   // A signed-in device without an approved identity here sees the next step first;
@@ -1318,6 +1321,7 @@ export function E2eeWorkspaceConsole({
             onRetryKeys={retryAccountPairingKey}
             onBack={leave}
             lostAccess={lostAccess}
+            startInRecovery={initialTab === 'recovery'}
             // It leads to the sign-in page.
             onSwitchAccount={() => void platform.identity.signOut()}
           />
@@ -1330,6 +1334,7 @@ export function E2eeWorkspaceConsole({
           <E2eeDeviceApprovalGuide
             workspaceName={listedWorkspace?.name}
             lostAccess={{ ...lostAccess, workspaceId, onBrowserRecovery: openBrowserRecovery }}
+            startInRecovery={initialTab === 'recovery'}
             reason={revoked ? 'revoked' : 'new'}
             // A browser is often shared or public.
             asksFirst={!isElectronRenderer() && !isNativeAppShell()}

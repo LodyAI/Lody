@@ -4,7 +4,7 @@ import { E2eeCameraScanView } from './e2ee-camera-scan-view';
 import { useCodeCamera } from './use-code-camera';
 
 /** The code “Add a phone” shows first, for a phone that has no Lody yet. */
-const installsLody = (text: string) => /^https?:\/\/.+\/download$/i.test(text.trim());
+const installsLody = (text: string) => /^https?:\/\/.+\/download\/?$/i.test(text.trim());
 
 /** Points this new phone's camera at the code another device shows. A wrong code is answered
  * here, with the camera still on. */

@@ -9,8 +9,7 @@ import { requestFailureCode } from '@/lib/e2ee-actionable-failure';
 /** The host's answer per workspace, or why there is none: a locale key, or null when the
  * person dismissed the system prompt, which is a choice and not a failure. */
 export type RestoreOutcome =
-  /** `running`: the host is still restoring others. */
-  | { results: readonly RecoveryRestoreResult[]; running?: true }
+  | { results: readonly RecoveryRestoreResult[]; progress?: 'running' | 'interrupted' }
   | { results?: undefined; error: string | null };
 
 /** One row per workspace. Its earlier memberships are tried, too: once it opened, their
@@ -38,7 +37,7 @@ export async function restoreFromBackup(
       password === undefined ? undefined : { password },
       (row) => {
         rows.push(row);
-        onProgress({ results: perWorkspace(rows), running: true });
+        onProgress({ results: perWorkspace(rows), progress: 'running' });
       }
     );
     return restored.outcome === 'restored'
@@ -47,7 +46,7 @@ export async function restoreFromBackup(
   } catch (cause) {
     const soFar = perWorkspace(rows);
     // What opened stays open, whatever stopped the others.
-    if (soFar.some((row) => row.outcome === 'Committed')) return { results: soFar };
+    if (soFar.length) return { results: soFar, progress: 'interrupted' };
     const code = requestFailureCode(cause) ?? (cause instanceof Error ? cause.message : '');
     if (code.includes('e2ee_recovery_cancelled')) return { error: null };
     if (code.includes('e2ee_recovery_missing')) return { error: 'e2ee.lostAll.missing' };

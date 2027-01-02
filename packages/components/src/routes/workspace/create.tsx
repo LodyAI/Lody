@@ -82,6 +82,8 @@ type WorkspaceCreateFailureReason =
 type CreateWorkspaceSearch = {
   redirect?: string;
   allowExisting?: boolean;
+  /** The locked encrypted workspace whose recovery page led here, and takes the person back. */
+  fromRecovery?: string;
   /** The local workspace whose content the new one receives. */
   moveFrom?: string;
 };
@@ -99,6 +101,7 @@ export const Route = createFileRoute('/workspace/create')({
       allowExisting:
         search.allowExisting === true ||
         (typeof search.allowExisting === 'string' && search.allowExisting === 'true'),
+      ...(typeof search.fromRecovery === 'string' ? { fromRecovery: search.fromRecovery } : {}),
       ...(typeof search.moveFrom === 'string' &&
       isLocalWorkspaceId(search.moveFrom) &&
       localWorkspacesSupported()
@@ -116,7 +119,7 @@ export const Route = createFileRoute('/workspace/create')({
 function CreateWorkspace() {
   const { t } = useTranslation();
   const { data: session, isPending: sessionLoading, isRetrying, error } = useStableSession();
-  const { redirect, allowExisting, moveFrom } = Route.useSearch();
+  const { redirect, allowExisting, moveFrom, fromRecovery } = Route.useSearch();
   const sessionReady = !sessionLoading && !isRetrying && !error && Boolean(session?.user);
   /** Stays true: a later session check must not discard what the user entered. */
   const [sessionSettled, setSessionSettled] = useState(sessionReady);
@@ -149,6 +152,7 @@ function CreateWorkspace() {
       redirect={redirect}
       allowExisting={allowExisting}
       moveFrom={moveFrom}
+      fromRecovery={fromRecovery}
       sessionCheckFailed={Boolean(error)}
     />
   );
@@ -158,11 +162,9 @@ function CreateWorkspaceAuthed({
   redirect,
   allowExisting,
   moveFrom,
+  fromRecovery,
   sessionCheckFailed,
-}: {
-  redirect?: string;
-  allowExisting?: boolean;
-  moveFrom?: string;
+}: CreateWorkspaceSearch & {
   sessionCheckFailed: boolean;
 }) {
   const { t, i18n } = useTranslation();
@@ -514,6 +516,29 @@ function CreateWorkspaceAuthed({
       organizations,
       readPreferredWorkspaceSlug()
     );
+  const recoveryWorkspace =
+    allowExisting &&
+    !moveFrom &&
+    fromRecovery &&
+    organizations?.find(
+      (org) => org.id === fromRecovery && 'contentMode' in org && org.contentMode === 'e2ee'
+    );
+  const backToWorkspace = recoveryWorkspace
+    ? () =>
+        void navigate({
+          to: '/workspace/e2ee/$workspaceId',
+          params: { workspaceId: recoveryWorkspace.id },
+          search: { tab: 'recovery', blocked: true },
+          replace: true,
+        })
+    : workspaceReturnSlug
+      ? () =>
+          void navigate({
+            to: '/$workspaceName/chat',
+            params: { workspaceName: workspaceReturnSlug },
+            replace: true,
+          })
+      : undefined;
 
   // 检查用户是否已有组织，如果有则重定向
   useEffect(() => {
@@ -711,17 +736,7 @@ function CreateWorkspaceAuthed({
         title={t('organization.mobileWorkspaceLimitReachedTitle')}
         description={t('organization.mobileWorkspaceLimitReachedDescription')}
         actionLabel={t('organization.backToPreviousWorkspace')}
-        onRetry={
-          workspaceReturnSlug
-            ? () => {
-                void navigate({
-                  to: '/$workspaceName/chat',
-                  params: { workspaceName: workspaceReturnSlug },
-                  replace: true,
-                });
-              }
-            : undefined
-        }
+        onRetry={backToWorkspace}
         secondaryAction={{
           label: t('organization.signOut'),
           onClick: () => {
@@ -929,16 +944,6 @@ function CreateWorkspaceAuthed({
     }
   };
 
-  const handleBackToWorkspace = () => {
-    if (!workspaceReturnSlug) return;
-
-    void navigate({
-      to: '/$workspaceName/chat',
-      params: { workspaceName: workspaceReturnSlug },
-      replace: true,
-    });
-  };
-
   return (
     <CreateWorkspacePage
       workspaceName={workspaceName}
@@ -1012,7 +1017,7 @@ function CreateWorkspaceAuthed({
         setError(null);
       }}
       onResetWorkspaceSlug={resetWorkspaceSlug}
-      onBackToWorkspace={workspaceReturnSlug ? handleBackToWorkspace : undefined}
+      onBackToWorkspace={backToWorkspace}
       onBillingIntervalChange={setBillingInterval}
       onSubmit={() => {
         void handleCreateWorkspace();

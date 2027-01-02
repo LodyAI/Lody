@@ -145,7 +145,7 @@ export function E2eeLostAccess({
   const restoreInWindow = async () => {
     if (!(await onBrowserRecovery?.())) return;
     // Only the workspace itself can say how much that window opened.
-    setTried({ outcome: { results: [], running: true } });
+    setTried({ outcome: { results: [], progress: 'running' } });
     trail.go('restored');
   };
   const methods = recovery?.plan?.methods;
@@ -308,7 +308,7 @@ export function E2eeLostAccess({
         return (
           <E2eeRestoredStep
             results={outcome?.results ?? []}
-            running={outcome?.results && outcome.running}
+            progress={outcome?.results && outcome.progress}
             workspaceId={workspaceId}
             workspaceName={workspace}
             busy={recovery?.checking}

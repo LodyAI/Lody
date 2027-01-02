@@ -23,11 +23,12 @@ const fullyRestored = ({ outcome, partialEpochKey }: RecoveryRestoreResult) =>
 function restoredState(
   results: readonly RecoveryRestoreResult[],
   own: RecoveryRestoreResult | undefined,
-  running: boolean
+  progress?: 'running' | 'interrupted'
 ) {
   if (own?.outcome === 'Committed') return 'in';
-  if (running) return 'running';
+  if (progress === 'running') return 'running';
   if (own && isWaiting(own)) return 'waiting';
+  if (progress === 'interrupted') return 'failed';
   if (own) return own.outcome === 'not-backed-up' ? 'notIn' : 'failed';
   // A host that names no IDs cannot say which row is this workspace; only its status can.
   const nameless = results.every((row) => row.workspaceId === undefined);
@@ -40,7 +41,7 @@ function restoredState(
  * restore opens it; another one's never does, even under the same name. */
 export function E2eeRestoredStep({
   results,
-  running = false,
+  progress,
   workspaceId,
   workspaceName: workspace,
   busy,
@@ -51,8 +52,8 @@ export function E2eeRestoredStep({
   onHelp,
 }: {
   results: readonly RecoveryRestoreResult[];
-  /** Others are still being restored, so what is missing means nothing yet. */
-  running?: boolean;
+  /** Only a complete result can rule out a missing workspace. */
+  progress?: 'running' | 'interrupted';
   workspaceId: string;
   workspaceName: string;
   busy?: boolean;
@@ -66,17 +67,18 @@ export function E2eeRestoredStep({
 }) {
   const { t } = useTranslation();
   const own = results.find((row) => row.workspaceId === workspaceId);
-  const state = restoredState(results, own, running);
+  const state = restoredState(results, own, progress);
   const others = results.filter((row) => row !== own);
   const opened = others.find((row) => row.outcome === 'Committed' && row.workspaceId);
   const restored = results.filter(fullyRestored).length;
-  const title = running
-    ? t('e2ee.away.running.title')
-    : state !== 'in' || restored === results.length
-      ? t(`e2ee.away.${state}.title`, { workspace })
-      : restored === 0
-        ? t('e2ee.recovery.restoreStatus.partial')
-        : t('e2ee.away.in.summary', { restored, total: results.length });
+  const title =
+    progress === 'running'
+      ? t('e2ee.away.running.title')
+      : state !== 'in' || restored === results.length
+        ? t(`e2ee.away.${state}.title`, { workspace })
+        : restored === 0
+          ? t('e2ee.recovery.restoreStatus.partial')
+          : t('e2ee.away.in.summary', { restored, total: results.length });
   const row = (item: RecoveryRestoreResult, index: number) => {
     const { workspaceId: id, name, outcome } = item;
     const committed = outcome === 'Committed';
@@ -161,6 +163,10 @@ export function E2eeRestoredStep({
         state === 'in' ? (
           <Button variant="ghost" size="small" disabled={busy} onClick={() => onOpen('devices')}>
             {t('e2ee.away.in.removeLost')}
+          </Button>
+        ) : state === 'waiting' ? (
+          <Button variant="ghost" size="small" disabled={busy} onClick={onAgain}>
+            {t('e2ee.away.typed.other')}
           </Button>
         ) : (
           openOther && help

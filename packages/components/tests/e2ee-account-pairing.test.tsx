@@ -717,6 +717,7 @@ describe('automatic pairing product flow', () => {
       cancelled: [] as string[],
       requested: 0,
       report: (_row: { workspaceId: string; name: string; outcome: string }) => {},
+      interrupt: () => {},
       finish: () => {},
     };
     const runtime = waitingRuntime(host.cancelled);
@@ -735,7 +736,8 @@ describe('automatic pairing product flow', () => {
         passkeyAvailable: true,
         restore: (_method, _options, onProgress) => {
           if (onProgress) host.report = onProgress;
-          return new Promise((resolve) => {
+          return new Promise((resolve, reject) => {
+            host.interrupt = () => reject(new Error('network'));
             host.finish = () =>
               resolve({
                 outcome: 'restored',
@@ -759,6 +761,20 @@ describe('automatic pairing product flow', () => {
     return host;
   };
   const ALPHA_IN = { workspaceId: 'w1', name: 'Alpha', outcome: 'Committed' };
+
+  it('keeps the restored sibling and offers retry, not removal, when recovery was interrupted', async () => {
+    const host = await startRestore();
+    await act(async () => host.interrupt());
+    expect(testId('e2ee-lost-all-rows')!.textContent).toContain('Beta');
+    const result = testId('e2ee-lost-all-results')!.textContent;
+    expect(result).toContain('e2ee.away.failed.title');
+    expect(result).not.toContain('e2ee.away.ask.whoCanHelp');
+    expect(host.cancelled).toEqual([]);
+    await pressId('e2ee-lost-all-again');
+    await pressMethod('passkey');
+    await act(async () => host.finish());
+    expect(testId('e2ee-lost-all-open')).not.toBeNull();
+  });
 
   it('shows each restored workspace as soon as the host is done with it, and keeps what opened', async () => {
     const host = await startRestore();

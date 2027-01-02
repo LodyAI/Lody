@@ -41,8 +41,8 @@ export function E2eeAskForCode({
     const place = handheld ? 'phone' : 'computer';
     const paste = handheld
       ? [
-          t('e2ee.moveToApp.phone.otherWays', { otherWays: t('e2ee.step.otherWays') }),
-          t('e2ee.moveToApp.phone.inBrowser', { inBrowser: t('e2ee.openHere.inBrowser') }),
+          t('e2ee.moveToApp.phone.showCode'),
+          t('e2ee.moveToApp.phone.showText', { action: t('e2ee.pairCode.showText') }),
           t('e2ee.moveToApp.phone.paste'),
         ]
       : [t('e2ee.moveToApp.computer.paste')];

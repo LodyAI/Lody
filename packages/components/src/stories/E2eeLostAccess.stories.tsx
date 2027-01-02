@@ -184,6 +184,12 @@ export const PhoneRestoring: Story = {
   args: { recovery: restores([committed('story-studio', 'Studio')], { ends: false }) },
   play: steps(usePasskey),
 };
+export const ComputerInterrupted: Story = {
+  args: {
+    on: 'mac',
+    restored: { results: [committed('story-studio', 'Studio')], progress: 'interrupted' },
+  },
+};
 /** The key hasn't arrived. */
 export const PhoneRestoredWithoutKey: Story = {
   args: {

@@ -334,7 +334,8 @@ export const SwitchToPasswordAllCovered: Story = {
     const canvas = within(canvasElement);
     await userEvent.click(await canvas.findByRole('button', { name: /^Set$|设置/i }));
     const body = within(document.body);
-    await expect(await body.findByTestId('e2ee-recovery-choice-replace')).toBeVisible();
+    await expect(await body.findByTestId('e2ee-recovery-choice-replace')).toBeChecked();
+    await expect(body.queryByTestId('e2ee-recovery-new-password')).not.toBeInTheDocument();
   },
 };
 
@@ -353,6 +354,9 @@ export const SwitchToPasswordWithUncovered: Story = {
     const canvas = within(canvasElement);
     await userEvent.click(await canvas.findByRole('button', { name: /^Set$|设置/i }));
     const body = within(document.body);
+    await expect(await body.findByTestId('e2ee-recovery-choice-add')).toBeChecked();
+    await userEvent.click(await body.findByTestId('e2ee-recovery-choice-replace'));
+    await userEvent.click(await body.findByRole('button', { name: /^Continue$|^继续$/i }));
     await expect(await body.findByTestId('e2ee-recovery-replace-uncovered-warning')).toBeVisible();
   },
 };
@@ -364,7 +368,59 @@ export const AddMethodRequiresFileNotice: Story = {
     await userEvent.click(await canvas.findByRole('button', { name: /^Set$|设置/i }));
     const body = within(document.body);
     await userEvent.click(await body.findByTestId('e2ee-recovery-choice-add'));
+    await userEvent.click(await body.findByRole('button', { name: /^Continue$|^继续$/i }));
     await expect(await body.findByTestId('e2ee-recovery-file-unlock-notice')).toBeVisible();
+  },
+};
+
+export const AddPasskeyWithPassword: Story = {
+  args: ReadySinglePassword.args,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByRole('button', { name: /^Add$|^添加$/i }));
+    const body = within(document.body);
+    await userEvent.click(await body.findByRole('button', { name: /^Continue$|^继续$/i }));
+    await expect(await body.findByTestId('e2ee-recovery-passkey-label')).toBeVisible();
+    await expect(await body.findByTestId('e2ee-recovery-unlock-password')).toBeVisible();
+  },
+};
+
+export const ContinuePasswordReplacement: Story = {
+  args: {
+    plan: {
+      hasVault: true,
+      replaceable: true,
+      replacing: true,
+      methods: { hasFile: false, hasPassword: false, hasPasskey: true },
+      replacingMethods: { hasFile: false, hasPassword: true, hasPasskey: false },
+      covered: [workspace('a', 'Design', { kind: 'verified', update: 3 })],
+      uncovered: [workspace('d', 'Archive', { kind: 'notSet' })],
+    },
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByRole('button', { name: /^Continue|^继续/i }));
+    const body = within(document.body);
+    await expect(await body.findByTestId('e2ee-recovery-unlock-password')).toBeVisible();
+  },
+};
+
+export const ContinuePasskeyReplacement: Story = {
+  args: {
+    plan: {
+      hasVault: true,
+      replaceable: true,
+      replacing: true,
+      methods: { hasFile: false, hasPassword: true, hasPasskey: false },
+      replacingMethods: { hasFile: false, hasPassword: false, hasPasskey: true },
+      covered: [workspace('a', 'Design', { kind: 'verified', update: 3 })],
+      uncovered: [],
+    },
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByRole('button', { name: /^Continue|^继续/i }));
+    await expect(await within(document.body).findByRole('checkbox')).not.toBeChecked();
   },
 };
 
