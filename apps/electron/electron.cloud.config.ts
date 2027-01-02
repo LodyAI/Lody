@@ -337,7 +337,11 @@ export default function cloudConfig({ mode }: { command: string; mode: string })
         }),
         stylex.vite({
           ...componentsStylexOptions,
-          cssInjectionTarget: (fileName: string) => /(^|\/)main(?:-[^/]+)?\.css$/.test(fileName)
+          // Rollup may name the entry CSS chunk `__vite-browser-external-*.css`
+          // when base CSS is shared across entry chunks; keep StyleX inside the
+          // stylesheet linked by `index.html` instead of falling back to a lazy chunk.
+          cssInjectionTarget: (fileName: string) =>
+            /(^|\/)(?:main|__vite-browser-external)(?:-[^/]+)?\.css$/.test(fileName)
         }),
         loroCrdtWasmUrlWorkaround(),
         react(),

@@ -254,7 +254,8 @@ export default defineConfig((context) => {
       plugins: [
         stylex.vite({
           ...componentsStylexOptions,
-          cssInjectionTarget: (fileName: string) => /(^|\/)main(?:-[^/]+)?\.css$/.test(fileName)
+          cssInjectionTarget: (fileName: string) =>
+            /(^|\/)(?:main|__vite-browser-external)(?:-[^/]+)?\.css$/.test(fileName)
         }),
         loroCrdtWasmUrlWorkaround(),
         react(),

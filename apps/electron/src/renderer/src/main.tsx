@@ -44,6 +44,7 @@ import { createRendererErrorReporting, type RendererFatalScope } from './rendere
 import { installAppIconBridge } from './app-icon'
 import { LocalE2eeRepairWizardHost } from './local-e2ee-repair-wizard'
 import { AppServerRecoveryBannerHost } from './app-server-recovery-banner'
+import { StableUnsyncedRecoveryHost } from './stable-unsynced-recovery-host'
 import { setCanonicalWorkspaceTransportProvider } from '@lody/components/providers/canonical-app-server-registry'
 import { setCanonicalCloudTransport } from '@lody/components/providers/canonical-cloud-registry'
 import { setCanonicalDocTransport } from '@lody/components/providers/canonical-doc-registry'
@@ -359,6 +360,9 @@ try {
           </ErrorBoundary>
           <ErrorBoundary name="AppServerRecoveryBanner" fallbackRender={() => null}>
             <AppServerRecoveryBannerHost />
+          </ErrorBoundary>
+          <ErrorBoundary name="StableUnsyncedRecovery" fallbackRender={() => null}>
+            <StableUnsyncedRecoveryHost />
           </ErrorBoundary>
         </Provider>
       </ErrorBoundary>
