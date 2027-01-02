@@ -318,3 +318,24 @@ impl InboxStorePort for DisabledInbox {
         Err(PortError::capability_unavailable("inbox"))
     }
 }
+
+/// Reopens a data directory whose previous engine was just released, waiting for the directory
+/// lock. A dropped engine keeps it until its background tasks let go, and a child that a parallel
+/// test is spawning holds a copy of the descriptor until it execs. Neither can signal the test.
+pub(crate) async fn reopen_hub(
+    data_dir: impl AsRef<std::path::Path>,
+    machine_id: lody_ports::MachineId,
+) -> std::sync::Arc<lody_engine::LoroEngineHub> {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match lody_engine::LoroEngineHub::open_dir(data_dir.as_ref(), machine_id.clone()) {
+                Err(err) if err.message().contains("in use by another") => {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                opened => return opened.expect("open engine"),
+            }
+        }
+    })
+    .await
+    .expect("data directory lock released")
+}

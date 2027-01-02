@@ -1203,7 +1203,7 @@ async fn natural_completion_observes_remote_queue_removal_before_promoting_the_n
         hub.suspend_storage().await.expect("release local writer");
         drop(hub);
         let reopened =
-            lody_engine::LoroEngineHub::open_dir(temp.path(), MachineId("owner".into())).unwrap();
+            crate::test_support::reopen_hub(temp.path(), MachineId("owner".into())).await;
         check_history(&reopened);
     }
 }
