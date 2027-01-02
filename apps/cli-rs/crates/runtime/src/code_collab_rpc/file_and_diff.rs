@@ -2,8 +2,8 @@
 //! snapshot diffs (`code-collab/open-current-diff`, `open-all-changes-diff`, `open-turn-diff`).
 
 use super::file_links_and_attachments::{
-    download_local_attachment, download_workspace_file_chunk, encrypted_markdown_link_error,
-    parse_local_attachment, resolve_markdown_file_link,
+    download_local_attachment, download_remote_file_chunk, download_workspace_file_chunk,
+    encrypted_markdown_link_error, parse_local_attachment, resolve_markdown_file_link,
 };
 use super::{ResolvedCodeCollabSession, RuntimeCodeCollabRpc, diff::detect_format};
 use base64::Engine as _;
@@ -755,10 +755,13 @@ impl RuntimeCodeCollabRpc {
                 }));
             }
         };
+        let allow_remote_external = matches!(caller, VerifiedPrincipal::ConnectedMember { .. })
+            && !self.runtime.is_workspace_encrypted(&workspace_id.0);
         if let Some(ref raw_attachment) = p.attachment {
-            // Only authenticated local IPC callers may read owner-local attachments outside
-            // the session workspace. All remote principals (and any future variant) stay
-            // workspace-contained and plan-gated.
+            // Only authenticated local IPC callers may use the owner-local attachment reader.
+            // Plaintext remote ConnectedMember callers follow stable Option B (non-sensitive
+            // paths inside or outside the workspace, still plan-gated and machineId-checked).
+            // Encrypted workspaces / EncryptedMember / other principals stay workspace-contained.
             if !matches!(caller, VerifiedPrincipal::LocalHost { .. }) {
                 let Some(attachment) = parse_local_attachment(raw_attachment) else {
                     return Ok(json!({ "status": "error", "code": "invalid_path" }));
@@ -772,6 +775,16 @@ impl RuntimeCodeCollabRpc {
                     .backend
                     .as_deref()
                     .and_then(|backend| backend.entitlement());
+                if allow_remote_external {
+                    return Ok(download_remote_file_chunk(
+                        entitlement,
+                        workspace_id,
+                        &session.root,
+                        &attachment.path,
+                        p.offset,
+                        p.revision.as_deref(),
+                    ));
+                }
                 return Ok(download_workspace_file_chunk(
                     entitlement,
                     workspace_id,
@@ -798,6 +811,16 @@ impl RuntimeCodeCollabRpc {
             .backend
             .as_deref()
             .and_then(|backend| backend.entitlement());
+        if allow_remote_external {
+            return Ok(download_remote_file_chunk(
+                entitlement,
+                workspace_id,
+                &session.root,
+                &p.path,
+                p.offset,
+                p.revision.as_deref(),
+            ));
+        }
         Ok(download_workspace_file_chunk(
             entitlement,
             workspace_id,

@@ -289,8 +289,9 @@ fn local_attachment_download_chunks_and_enforces_machine_size_and_revision() {
     collected.extend(STANDARD.decode(second["data"].as_str().unwrap()).unwrap());
     assert_eq!(collected, payload);
 
-    // ConnectedMember (plaintext remote over Streams) is restricted to workspace-contained,
-    // plan-gated downloads even when supplying a local_attachment object.
+    // ConnectedMember (plaintext remote over Streams) follows stable Option B:
+    // non-sensitive ordinary files outside the workspace ARE downloadable when paid,
+    // still subject to attachment machineId check, sensitive-path denial, and 512 KiB chunks.
     let remote = h.remote_member();
     let remote_outside = h.call(
         &remote,
@@ -302,8 +303,52 @@ fn local_attachment_download_chunks_and_enforces_machine_size_and_revision() {
             "offset": 0,
         }),
     );
-    assert_eq!(remote_outside["status"], "error", "{remote_outside}");
-    assert_eq!(remote_outside["code"], "invalid_path", "{remote_outside}");
+    assert_eq!(remote_outside["status"], "ok", "{remote_outside}");
+    assert_eq!(remote_outside["sizeBytes"], payload.len());
+    assert_eq!(
+        remote_outside["path"],
+        fs::canonicalize(&outside_file)
+            .unwrap()
+            .to_string_lossy()
+            .to_string()
+    );
+    let remote_rev = remote_outside["revision"].as_str().unwrap().to_string();
+    let mut remote_bytes = STANDARD
+        .decode(remote_outside["data"].as_str().unwrap())
+        .unwrap();
+    let remote_outside_2 = h.call(
+        &remote,
+        "file/download-chunk",
+        json!({
+            "sessionId": h.sid.0,
+            "path": "report.bin",
+            "attachment": att,
+            "offset": remote_bytes.len(),
+            "revision": remote_rev,
+        }),
+    );
+    assert_eq!(remote_outside_2["status"], "ok", "{remote_outside_2}");
+    remote_bytes.extend(
+        STANDARD
+            .decode(remote_outside_2["data"].as_str().unwrap())
+            .unwrap(),
+    );
+    assert_eq!(remote_bytes, payload);
+
+    // Wrong attachment machineId is still rejected for remote callers.
+    assert_eq!(
+        h.call(
+            &remote,
+            "file/download-chunk",
+            json!({
+                "sessionId": h.sid.0,
+                "path": "report.bin",
+                "attachment": attachment_json("other_machine", &outside_file, "report.bin", payload.len()),
+                "offset": 0,
+            })
+        )["code"],
+        "invalid_path"
+    );
 
     let inside_file = h.repo_root.join("inside-report.bin");
     fs::write(&inside_file, &payload).unwrap();
@@ -332,8 +377,14 @@ fn local_attachment_download_chunks_and_enforces_machine_size_and_revision() {
                 "offset": 0,
             }),
         );
-        assert_eq!(remote_escape["status"], "error", "{remote_escape}");
-        assert_eq!(remote_escape["code"], "path_not_allowed", "{remote_escape}");
+        assert_eq!(remote_escape["status"], "ok", "{remote_escape}");
+        assert_eq!(
+            remote_escape["path"],
+            fs::canonicalize(&outside_file)
+                .unwrap()
+                .to_string_lossy()
+                .to_string()
+        );
     }
     h.paid_plan.store(false, Ordering::SeqCst);
     let remote_unpaid = h.call(
@@ -575,41 +626,142 @@ fn file_download_enforces_entitlement_offset_bounds_and_symlinks() {
         "file_changed"
     );
 
-    // Outside path, traversal, and escaping symlink are rejected.
+    // Non-sensitive files outside the workspace (absolute, relative traversal, symlink)
+    // are permitted for ConnectedMember on plaintext workspaces, reporting absolute real path.
+    let outside_abs = h.call(
+        &caller,
+        "file/download-chunk",
+        json!({ "sessionId": h.sid.0, "path": secret.to_string_lossy(), "offset": 0 }),
+    );
+    assert_eq!(outside_abs["status"], "ok", "{outside_abs}");
     assert_eq!(
-        h.call(
-            &caller,
-            "file/download-chunk",
-            json!({ "sessionId": h.sid.0, "path": secret.to_string_lossy(), "offset": 0 })
-        )["code"],
-        "invalid_path"
+        outside_abs["path"],
+        fs::canonicalize(&secret)
+            .unwrap()
+            .to_string_lossy()
+            .to_string()
     );
     assert_eq!(
-        h.call(
-            &caller,
-            "file/download-chunk",
-            json!({ "sessionId": h.sid.0, "path": "../outside/secret.txt", "offset": 0 })
-        )["code"],
-        "invalid_path"
+        STANDARD
+            .decode(outside_abs["data"].as_str().unwrap())
+            .unwrap(),
+        b"top secret"
     );
+    let outside_rel = h.call(
+        &caller,
+        "file/download-chunk",
+        json!({ "sessionId": h.sid.0, "path": "../outside/secret.txt", "offset": 0 }),
+    );
+    assert_eq!(outside_rel["status"], "ok", "{outside_rel}");
     #[cfg(unix)]
     {
-        assert_eq!(
-            h.call(
-                &caller,
-                "file/download-chunk",
-                json!({ "sessionId": h.sid.0, "path": "escape.txt", "offset": 0 })
-            )["code"],
-            "path_not_allowed"
+        let escape_res = h.call(
+            &caller,
+            "file/download-chunk",
+            json!({ "sessionId": h.sid.0, "path": "escape.txt", "offset": 0 }),
         );
-        // Symlink staying inside workspace root is permitted.
+        assert_eq!(escape_res["status"], "ok", "{escape_res}");
+        // Symlink staying inside workspace root is permitted and reports the real relative path.
         let alias = h.call(
             &caller,
             "file/download-chunk",
             json!({ "sessionId": h.sid.0, "path": "alias.bin", "offset": 0 }),
         );
         assert_eq!(alias["status"], "ok", "{alias}");
+        assert_eq!(alias["path"], "big.bin");
     }
+
+    // Encrypted workspace / EncryptedMember must STAY strictly workspace-contained.
+    let enc_caller = h.encrypted_member();
+    h.workspace_encrypted.store(true, Ordering::SeqCst);
+    assert_eq!(
+        h.call(
+            &enc_caller,
+            "file/download-chunk",
+            json!({ "sessionId": h.sid.0, "path": secret.to_string_lossy(), "offset": 0 })
+        )["code"],
+        "invalid_path"
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        h.call(
+            &enc_caller,
+            "file/download-chunk",
+            json!({ "sessionId": h.sid.0, "path": "escape.txt", "offset": 0 })
+        )["code"],
+        "path_not_allowed"
+    );
+    h.workspace_encrypted.store(false, Ordering::SeqCst);
+
+    // Unauthorized member (AgentSession from another workspace) is rejected.
+    let wrong_ws_caller = VerifiedPrincipal::AgentSession {
+        workspace_id: WorkspaceId("ws_other".to_string()),
+        session_id: h.sid.clone(),
+        machine_id: h.machine_id.clone(),
+        account_id: Some(UserId("usr_other".to_string())),
+    };
+    assert_eq!(
+        h.call(
+            &wrong_ws_caller,
+            "file/download-chunk",
+            json!({ "sessionId": h.sid.0, "path": secret.to_string_lossy(), "offset": 0 })
+        )["code"],
+        "path_not_allowed"
+    );
+
+    // Mid-transfer mutation fails with file_changed.
+    let mut_file = h.outside_dir.join("mutating.bin");
+    fs::write(&mut_file, b"version-one").unwrap();
+    let m1 = h.call(
+        &caller,
+        "file/download-chunk",
+        json!({ "sessionId": h.sid.0, "path": mut_file.to_string_lossy(), "offset": 0 }),
+    );
+    assert_eq!(m1["status"], "ok", "{m1}");
+    let m_rev = m1["revision"].as_str().unwrap().to_string();
+    fs::write(&mut_file, b"version-two-changed").unwrap();
+    assert_eq!(
+        h.call(
+            &caller,
+            "file/download-chunk",
+            json!({
+                "sessionId": h.sid.0,
+                "path": mut_file.to_string_lossy(),
+                "offset": 1,
+                "revision": m_rev,
+            })
+        )["code"],
+        "file_changed"
+    );
+
+    // Validation return codes: empty/whitespace, NUL, missing, directory.
+    for bad in ["", "   ", "a\0b"] {
+        assert_eq!(
+            h.call(
+                &caller,
+                "file/download-chunk",
+                json!({ "sessionId": h.sid.0, "path": bad, "offset": 0 })
+            )["code"],
+            "invalid_path",
+            "bad={bad:?}"
+        );
+    }
+    assert_eq!(
+        h.call(
+            &caller,
+            "file/download-chunk",
+            json!({ "sessionId": h.sid.0, "path": h.outside_dir.join("missing.txt").to_string_lossy(), "offset": 0 })
+        )["code"],
+        "file_not_found"
+    );
+    assert_eq!(
+        h.call(
+            &caller,
+            "file/download-chunk",
+            json!({ "sessionId": h.sid.0, "path": h.outside_dir.to_string_lossy(), "offset": 0 })
+        )["code"],
+        "not_a_file"
+    );
 
     // Sparse > 100 MiB file returns too_large.
     let huge = h.repo_root.join("huge.bin");
@@ -624,6 +776,83 @@ fn file_download_enforces_entitlement_offset_bounds_and_symlinks() {
             json!({ "sessionId": h.sid.0, "path": "huge.bin", "offset": 0 })
         )["code"],
         "too_large"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_download_blocks_sensitive_paths_and_symlinks() {
+    let h = Harness::new(true);
+    let caller = h.remote_member();
+
+    // System sensitive paths (existing or missing) must be blocked as path_not_allowed.
+    for blocked in [
+        "/etc/shadow",
+        "/etc/ssh/sshd_config",
+        "/etc/pki/tls/private/server.key",
+        "/etc/letsencrypt/live/example/privkey.pem",
+        "/etc/wireguard/wg0.conf",
+        "/etc/krb5.keytab",
+        "/proc/self/environ",
+        "/run/secrets/db_password",
+    ] {
+        let res = h.call(
+            &caller,
+            "file/download-chunk",
+            json!({ "sessionId": h.sid.0, "path": blocked, "offset": 0 }),
+        );
+        assert_eq!(
+            res["code"], "path_not_allowed",
+            "blocked={blocked} res={res}"
+        );
+    }
+
+    // Symlink pointing to sensitive path (real or dangling) must be blocked as path_not_allowed.
+    let link_shadow = h.outside_dir.join("innocent-link.txt");
+    std::os::unix::fs::symlink("/etc/shadow", &link_shadow).unwrap();
+    assert_eq!(
+        h.call(
+            &caller,
+            "file/download-chunk",
+            json!({ "sessionId": h.sid.0, "path": link_shadow.to_string_lossy(), "offset": 0 })
+        )["code"],
+        "path_not_allowed"
+    );
+    let ws_link_lody = h.repo_root.join("lody-creds-link");
+    std::os::unix::fs::symlink("/tmp/fake-home/.lody/credentials.json", &ws_link_lody).unwrap();
+    assert_eq!(
+        h.call(
+            &caller,
+            "file/download-chunk",
+            json!({ "sessionId": h.sid.0, "path": "lody-creds-link", "offset": 0 })
+        )["code"],
+        "path_not_allowed"
+    );
+
+    // Attachment pointing to a sensitive file via symlink must also be blocked.
+    let att_sensitive = attachment_json(&h.machine_id.0, &link_shadow, "innocent.txt", 10);
+    assert_eq!(
+        h.call(
+            &caller,
+            "file/download-chunk",
+            json!({
+                "sessionId": h.sid.0,
+                "path": "innocent.txt",
+                "attachment": att_sensitive,
+                "offset": 0,
+            })
+        )["code"],
+        "path_not_allowed"
+    );
+
+    // Whitespace-padded sensitive path must not become an existence oracle.
+    assert_eq!(
+        h.call(
+            &caller,
+            "file/download-chunk",
+            json!({ "sessionId": h.sid.0, "path": " /etc/shadow", "offset": 0 })
+        )["code"],
+        "path_not_allowed"
     );
 }
 

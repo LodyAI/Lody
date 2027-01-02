@@ -262,6 +262,224 @@ pub(crate) fn download_local_attachment(
     })
 }
 
+fn expand_home_path(raw: &str, home_dir: Option<&Path>) -> PathBuf {
+    let normalized = if cfg!(windows) {
+        lody_ports::strip_leading_slash_windows_drive(raw)
+    } else {
+        raw
+    };
+    if let Some(home) = home_dir {
+        if normalized == "~" {
+            return home.to_path_buf();
+        }
+        if let Some(rest) = normalized
+            .strip_prefix("~/")
+            .or_else(|| normalized.strip_prefix(&format!("~{}", std::path::MAIN_SEPARATOR)))
+        {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(normalized)
+}
+
+fn build_remote_lexical_candidates(
+    requested_path: &str,
+    workspace_root: &Path,
+    home_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let trimmed = requested_path.trim();
+    let mut spellings = vec![requested_path];
+    if trimmed != requested_path {
+        spellings.push(trimmed);
+    }
+    let mut candidates = Vec::new();
+    for spelling in spellings {
+        let expanded = expand_home_path(spelling, home_dir);
+        let lexical = if expanded.is_absolute() {
+            expanded
+        } else {
+            workspace_root.join(expanded)
+        };
+        if !candidates.contains(&lexical) {
+            candidates.push(lexical);
+        }
+    }
+    candidates
+}
+
+fn resolve_remote_download_path(
+    canonical_root: &Path,
+    requested_path: &str,
+) -> Result<(PathBuf, String), &'static str> {
+    if requested_path.contains('\0') {
+        return Err("invalid_path");
+    }
+    if requested_path.trim().is_empty() {
+        return Err("invalid_path");
+    }
+    let home_dir = lody_env::home_dir();
+    let candidates =
+        build_remote_lexical_candidates(requested_path, canonical_root, home_dir.as_deref());
+    if candidates.is_empty() {
+        return Err("invalid_path");
+    }
+    let session_roots = [canonical_root.to_path_buf()];
+
+    let mut matched_candidate: Option<PathBuf> = None;
+    let mut real_target: Option<PathBuf> = None;
+    let mut non_missing_err: Option<std::io::Error> = None;
+    for candidate in &candidates {
+        match fs::canonicalize(candidate) {
+            Ok(real) => {
+                matched_candidate = Some(candidate.clone());
+                real_target = Some(real);
+                break;
+            }
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(err) => {
+                non_missing_err.get_or_insert(err);
+            }
+        }
+    }
+    let (Some(matched_candidate), Some(real_target)) = (matched_candidate, real_target) else {
+        // Check sensitive-path denial across ALL candidates (and symlink-followed
+        // deepest existing ancestors) before exposing absence or OS I/O errors.
+        if candidates.iter().any(|candidate| {
+            super::remote_sensitive_path::is_remote_sensitive_absolute_path(
+                candidate,
+                &session_roots,
+            )
+        }) {
+            return Err("path_not_allowed");
+        }
+        return Err(match non_missing_err {
+            Some(err) if err.kind() == ErrorKind::PermissionDenied => "permission_denied",
+            Some(_) => "transient_io",
+            None => "file_not_found",
+        });
+    };
+
+    if super::remote_sensitive_path::is_remote_sensitive_absolute_path(&real_target, &session_roots)
+        || super::remote_sensitive_path::is_remote_sensitive_absolute_path(
+            &matched_candidate,
+            &session_roots,
+        )
+    {
+        return Err("path_not_allowed");
+    }
+
+    let reported_path = match real_target.strip_prefix(canonical_root) {
+        Ok(rel) if !rel.as_os_str().is_empty() => rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
+        _ => real_target.to_string_lossy().to_string(),
+    };
+    Ok((real_target, reported_path))
+}
+
+/// Implements TS `FilePreviewService.downloadFileChunk` for plaintext remote
+/// callers (`ConnectedMember`): requires paid entitlement, allows non-sensitive
+/// regular files inside or outside the session workspace, enforces the remote
+/// sensitive-path denylist on lexical and symlink-resolved targets, pins file
+/// identity and revision across open/read, and serves 512 KiB chunks up to 100 MiB.
+pub(crate) fn download_remote_file_chunk(
+    entitlement: Option<&dyn EntitlementPort>,
+    workspace_id: &WorkspaceId,
+    root: &Path,
+    requested_path: &str,
+    offset: usize,
+    expected_revision: Option<&str>,
+) -> Value {
+    let allowed = match entitlement {
+        Some(port) => match port.allows_large_file_download(workspace_id) {
+            Ok(allowed) => allowed,
+            Err(_) => return download_err("transient_io"),
+        },
+        None => false,
+    };
+    if !allowed {
+        return download_err("paid_plan_required");
+    }
+    let canonical_root = match fs::canonicalize(root) {
+        Ok(path) => path,
+        Err(_) => return download_err("workspace_root_unavailable"),
+    };
+    let (canonical_target, reported_path) =
+        match resolve_remote_download_path(&canonical_root, requested_path) {
+            Ok(pair) => pair,
+            Err(code) => return download_err(code),
+        };
+    let mut file = match File::open(&canonical_target) {
+        Ok(file) => file,
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return download_err("file_not_found");
+        }
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            return download_err("permission_denied");
+        }
+        Err(_) => return download_err("transient_io"),
+    };
+    let before = match file.metadata() {
+        Ok(meta) => meta,
+        Err(_) => return download_err("transient_io"),
+    };
+    // Recheck resolution, sensitive policy, and device/inode after open so a
+    // replaced symlink cannot redirect the read to another file or secret.
+    let (current_target, _) = match resolve_remote_download_path(&canonical_root, requested_path) {
+        Ok(pair) => pair,
+        Err(_) => return download_err("path_not_allowed"),
+    };
+    if current_target != canonical_target
+        || fs::canonicalize(&canonical_target).ok().as_ref() != Some(&canonical_target)
+    {
+        return download_err("path_not_allowed");
+    }
+    let current_meta = match fs::metadata(&current_target) {
+        Ok(meta) => meta,
+        Err(_) => return download_err("transient_io"),
+    };
+    if file_identity(&current_meta) != file_identity(&before) {
+        return download_err("file_changed");
+    }
+    if !before.is_file() {
+        return download_err("not_a_file");
+    }
+    if before.len() > FILE_DOWNLOAD_MAX_BYTES as u64 {
+        return download_err("too_large");
+    }
+    let revision = workspace_file_revision(&canonical_target, &before);
+    if expected_revision.is_some_and(|expected| expected != revision) {
+        return download_err("file_changed");
+    }
+    let size_bytes = before.len() as usize;
+    if offset > size_bytes {
+        return download_err("file_changed");
+    }
+    let chunk_len = FILE_DOWNLOAD_CHUNK_BYTES.min(size_bytes - offset);
+    let data = match read_chunk(&mut file, offset, chunk_len) {
+        Ok(bytes) => STANDARD.encode(bytes),
+        Err(err) if err.kind() == ErrorKind::UnexpectedEof => return download_err("file_changed"),
+        Err(_) => return download_err("transient_io"),
+    };
+    let after = match file.metadata() {
+        Ok(meta) => meta,
+        Err(_) => return download_err("transient_io"),
+    };
+    if workspace_file_revision(&canonical_target, &after) != revision {
+        return download_err("file_changed");
+    }
+    json!({
+        "status": "ok",
+        "path": reported_path,
+        "revision": revision,
+        "sizeBytes": size_bytes,
+        "offset": offset,
+        "data": data,
+    })
+}
+
 /// Implements TS `FilePreviewService.downloadFileChunk` with paid-plan gating,
 /// root containment, symlink/TOCTOU verification, and bounded chunk reads.
 pub(crate) fn download_workspace_file_chunk(
@@ -658,4 +876,29 @@ pub(crate) fn resolve_markdown_file_link(
         "v": FILE_PREVIEW_PROTOCOL_VERSION,
         "candidates": candidates,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_lexical_candidates_expand_home_and_keep_verbatim_first() {
+        let ws = Path::new("/ws/root");
+        let home = Path::new("/home/alice");
+
+        assert_eq!(expand_home_path("~", Some(home)), home);
+        assert_eq!(
+            expand_home_path("~/docs/report.pdf", Some(home)),
+            home.join("docs/report.pdf")
+        );
+        assert_eq!(
+            build_remote_lexical_candidates(" ~/notes.md", ws, Some(home)),
+            vec![ws.join(" ~/notes.md"), home.join("notes.md")]
+        );
+        assert_eq!(
+            build_remote_lexical_candidates(" notes.md ", ws, Some(home)),
+            vec![ws.join(" notes.md "), ws.join("notes.md")]
+        );
+    }
 }
