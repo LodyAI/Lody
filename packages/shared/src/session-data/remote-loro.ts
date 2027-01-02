@@ -504,10 +504,7 @@ export function createRemoteLoroHistoryReader(port: RemoteLoroHistoryPort): Sess
       let established = false;
       const observation = port.observePaths((event) => {
         if (event.kind === 'reset') {
-          if (!established) {
-            established = true;
-            return;
-          }
+          if (!established) return;
           positions = new Map();
           ids = new Map();
           enqueue(async () =>
@@ -575,6 +572,12 @@ export function createRemoteLoroHistoryReader(port: RemoteLoroHistoryPort): Sess
           if (named.length > 0) listener({ kind: 'changed', ids: named });
         });
       });
+      void observation.ready.then(
+        () => {
+          established = true;
+        },
+        () => {}
+      );
       let initial: Promise<readonly SessionDirectoryRow[]> | undefined;
       let active = true;
       return {
