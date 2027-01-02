@@ -281,9 +281,17 @@ impl RoostHistoryService {
             ));
         };
         match info.history_backend.as_deref() {
-            Some("roost") => Ok(project_records(
-                dp.roost_read_raw_entry_records(workspace_id, &session_id.0)?,
-            )),
+            Some("roost") => {
+                lody_telemetry::tracing::debug!(
+                    caller = "roost_history::read_records",
+                    session_id = %session_id.0,
+                    "roost_read_raw_entry_records caller"
+                );
+                Ok(project_records(dp.roost_read_raw_entry_records(
+                    workspace_id,
+                    &session_id.0,
+                )?))
+            }
             Some(_) => Ok(project_records(wrap_loro_entries(
                 dp.read_loro_session_history_entries(workspace_id, &session_id.0)?,
             ))),
@@ -293,6 +301,11 @@ impl RoostHistoryService {
                 if loro_entries.is_empty()
                     && self.can_read_legacy_local_roost(dp, workspace_id, &info)
                 {
+                    lody_telemetry::tracing::debug!(
+                        caller = "roost_history::read_records_legacy",
+                        session_id = %session_id.0,
+                        "roost_read_raw_entry_records caller"
+                    );
                     let roost_records =
                         dp.roost_read_raw_entry_records(workspace_id, &session_id.0)?;
                     if roost_records
@@ -592,6 +605,11 @@ impl SessionHistoryRpcPort for RoostHistoryService {
                 "Session does not use Roost history",
             ));
         }
+        lody_telemetry::tracing::debug!(
+            caller = "roost_history::before",
+            operation,
+            "roost_read_raw_entries caller"
+        );
         let before = dp.roost_read_raw_entries(workspace_id, &session_id.0)?;
         let before_count = before.len();
 

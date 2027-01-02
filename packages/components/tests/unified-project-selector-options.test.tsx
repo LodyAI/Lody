@@ -391,4 +391,38 @@ describe('UnifiedProjectSelectorView options', () => {
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(onChange.mock.calls[0]?.[0]).toBe('agent');
   });
+
+  it('shows a loading message instead of "No projects found" while project options are still loading', async () => {
+    const renderSelector = async (isLoading: boolean) => {
+      await act(async () => {
+        root.render(
+          withTestI18n(
+            <Tooltip.Provider>
+              <UnifiedProjectSelectorView
+                value={{ kind: 'none' }}
+                onChange={vi.fn()}
+                localProjects={[]}
+                isLoading={isLoading}
+                onAddLocalProject={vi.fn()}
+                onConnectGitRepo={vi.fn()}
+              />
+            </Tooltip.Provider>,
+            testI18n
+          )
+        );
+      });
+    };
+
+    await renderSelector(true);
+    const trigger = container.querySelector<HTMLButtonElement>('button')!;
+    await act(async () => {
+      trigger.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'ArrowDown' }));
+    });
+    expect(document.body.textContent).toContain('Loading projects…');
+    expect(document.body.textContent).not.toContain('No projects found');
+
+    await renderSelector(false);
+    expect(document.body.textContent).toContain('No projects found');
+    expect(document.body.textContent).not.toContain('Loading projects…');
+  });
 });

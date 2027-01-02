@@ -37,9 +37,43 @@ pub(in crate::session_loro) fn roost_test_take_projection_count() -> usize {
     ROOST_PROJECTION_CALLS.with(|c| c.replace(0))
 }
 
-pub(in crate::session_loro) use roost_index::RoostPendingDelta;
+thread_local! {
+    static ROOST_PROJECTION_CALLER: std::cell::Cell<(&'static str, &'static str)> =
+        const { std::cell::Cell::new(("unknown", "unspecified")) };
+}
 
-pub(in crate::session_loro) fn roost_read_pending_delta(
+pub(crate) struct RoostProjectionGuard {
+    prev: (&'static str, &'static str),
+}
+
+impl Drop for RoostProjectionGuard {
+    fn drop(&mut self) {
+        ROOST_PROJECTION_CALLER.with(|c| c.set(self.prev));
+    }
+}
+
+pub(crate) fn enter_projection_reason(
+    caller: &'static str,
+    reason: &'static str,
+) -> RoostProjectionGuard {
+    let prev = ROOST_PROJECTION_CALLER.with(|c| c.replace((caller, reason)));
+    RoostProjectionGuard { prev }
+}
+
+pub(in crate::session_loro) fn set_projection_reason(reason: &'static str) {
+    ROOST_PROJECTION_CALLER.with(|c| {
+        let (caller, _) = c.get();
+        c.set((caller, reason));
+    });
+}
+
+pub(super) fn current_projection_reason() -> (&'static str, &'static str) {
+    ROOST_PROJECTION_CALLER.with(|c| c.get())
+}
+
+pub(crate) use roost_index::RoostPendingDelta;
+
+pub(crate) fn roost_read_pending_delta(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     session_id: &str,
@@ -58,13 +92,23 @@ pub(in crate::session_loro) fn roost_read_pending_delta(
     )
 }
 
-pub(in crate::session_loro) fn roost_read_event_cursor(
+pub(crate) fn roost_read_event_cursor(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     session_id: &str,
 ) -> PortResult<Option<u64>> {
     let room = canonical_roost_room(workspace_id, session_id)?;
     read_room_event_cursor(hub, workspace_id, &room)
+}
+
+pub(crate) fn roost_has_completed_assistant_ended_at(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    user_turn_id: &str,
+) -> PortResult<Option<bool>> {
+    let room = canonical_roost_room(workspace_id, session_id)?;
+    roost_index::read_completed_assistant_ended_at_indexed(hub, workspace_id, &room, user_turn_id)
 }
 
 pub(super) fn read_room_event_cursor(
@@ -100,6 +144,10 @@ fn lookup_projected_roost_entry_with_cursor(
             Ok(entry.map(|found| (found, meta.event_cursor)))
         }
         roost_index::IndexCatchupOutcome::UseFullProjection => {
+            let _proj_guard = enter_projection_reason(
+                "roost_repair::lookup_with_cursor",
+                current_projection_reason().1,
+            );
             let Some(cursor_before) = read_room_event_cursor(hub, workspace_id, room)? else {
                 return Ok(None);
             };

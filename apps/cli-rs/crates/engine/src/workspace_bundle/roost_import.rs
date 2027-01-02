@@ -434,6 +434,8 @@ where
             ))
         })?;
     let turns = parse_and_validate_roost_turns(request.source_room_id, request.bytes)?;
+    let _proj_guard =
+        crate::session_loro::enter_projection_reason("roost_import::check_empty", "scan");
     if !roost_read_stored_entries(hub, workspace_id, session_id)?.is_empty() {
         return Err(PortError::new(
             PortErrorKind::Conflict,

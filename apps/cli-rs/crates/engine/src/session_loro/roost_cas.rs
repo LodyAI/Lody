@@ -38,6 +38,10 @@ fn lookup_entry_with_cursor_and_segments(
             else {
                 return Ok(CursorLookup::NotFound);
             };
+            let _proj_guard = roost_repair::enter_projection_reason(
+                "roost_cas::lookup",
+                roost_repair::current_projection_reason().1,
+            );
             let projection = read_room_projection(hub, workspace_id, room)?;
             let Some(cursor_after) = roost_repair::read_room_event_cursor(hub, workspace_id, room)?
             else {
@@ -333,6 +337,8 @@ pub(in crate::session_loro) fn roost_promote_pending_apply_user_turn_locked(
         else {
             return Ok(None);
         };
+        let _proj_guard =
+            roost_repair::enter_projection_reason("roost_cas::promote_pending_apply", "scan");
         let projection = read_room_projection(hub, workspace_id, &room)?;
         let Some(cursor_after) = roost_repair::read_room_event_cursor(hub, workspace_id, &room)?
         else {

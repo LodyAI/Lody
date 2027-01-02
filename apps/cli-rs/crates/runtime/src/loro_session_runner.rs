@@ -992,15 +992,16 @@ impl LoroSessionRunner {
                 }
                 self.clear_pending_evidence_backoff(&workspace_id, &session_id);
                 wake_guard.ran_any_turn = true;
-                let (was_cancelled, was_interrupt) = {
+                let (was_cancelled, was_interrupt, inbox_paused) = {
                     let mut guard = slot.lock();
                     let cancelled =
                         guard.state.live_snapshot().state == "idle" && guard.interrupt_cancel;
                     let cancel_sig = guard.turn_cancel.is_cancelled();
                     let interrupt = std::mem::take(&mut guard.interrupt_cancel);
-                    (cancel_sig || cancelled, interrupt)
+                    (cancel_sig || cancelled, interrupt, guard.state.inbox.paused)
                 };
-                skip_auto_promote = was_cancelled && !was_interrupt;
+                // A message accepted after Stop has already lifted the pause.
+                skip_auto_promote = was_cancelled && !was_interrupt && inbox_paused;
                 if !skip_auto_promote
                     && !self.shutdown_token.is_cancelled()
                     && self
@@ -1053,9 +1054,9 @@ impl LoroSessionRunner {
                         || pending_read == Some(true)
                         || self.has_rpc_pending_turn(&workspace_id.0, &session_id)
                     {
-                        // A Stop during the read can pause an idle slot without a
-                        // cancelled turn. A late rescan must not run an unrelated draft.
-                        skip_auto_promote |= guard.state.inbox.paused;
+                        // Mirror current inbox pause state so Stop still blocks
+                        // unrelated drafts, while an accepted new enqueue can drain.
+                        skip_auto_promote = guard.state.inbox.paused;
                         guard.drain_rescan_requested = false;
                         continue 'drain;
                     }
@@ -1214,6 +1215,7 @@ impl LoroSessionRunner {
         {
             let mut guard = slot.lock();
             guard.in_flight_turn_id = Some(turn_id.clone());
+            guard.in_flight_turn_settled = false;
             guard.pre_submit_canceled_turn_id = None;
             guard.absorbed_turn_ids.clear();
             guard.absorbed_turn_ids.push(turn_id.clone());

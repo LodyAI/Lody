@@ -1208,6 +1208,10 @@ impl DaemonRuntime {
         };
         let notice_id = format!("{}-{}", name.replace('_', "-"), outcome.request_id);
         let existing = if roost {
+            lody_telemetry::tracing::debug!(
+                caller = "schedule_commands",
+                "roost_read_raw_entries caller"
+            );
             dp.roost_read_raw_entries(ws, &sid.0)?
                 .into_iter()
                 .find(|entry| entry["id"] == notice_id)

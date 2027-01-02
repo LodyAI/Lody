@@ -1924,6 +1924,71 @@ impl DataPlaneSyncPort for LoroEngineHub {
         crate::session_loro::roost_read_raw_entry(self, workspace_id, session_id, entry_id)
     }
 
+    fn roost_read_event_cursor(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> PortResult<Option<u64>> {
+        if self.encryption_policy(workspace_id) != loro_repo_engine::EncryptionPolicy::Plaintext {
+            return Ok(None);
+        }
+        crate::session_loro::roost_read_event_cursor(self, workspace_id, session_id)
+    }
+
+    fn roost_read_late_repair_delta(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        after_cursor: u64,
+        max_events: usize,
+        existing_candidates: &std::collections::BTreeSet<String>,
+    ) -> PortResult<lody_ports::RoostLateRepairDelta> {
+        if self.encryption_policy(workspace_id) != loro_repo_engine::EncryptionPolicy::Plaintext {
+            return Ok(lody_ports::RoostLateRepairDelta::NeedFullScan);
+        }
+        Ok(
+            match crate::session_loro::roost_read_pending_delta(
+                self,
+                workspace_id,
+                session_id,
+                after_cursor,
+                max_events,
+                existing_candidates,
+            )? {
+                crate::session_loro::RoostPendingDelta::Unchanged => {
+                    lody_ports::RoostLateRepairDelta::Unchanged
+                }
+                crate::session_loro::RoostPendingDelta::Applied {
+                    next_cursor,
+                    touched_user_biz_ids,
+                } => lody_ports::RoostLateRepairDelta::Applied {
+                    next_cursor,
+                    touched_user_biz_ids,
+                },
+                crate::session_loro::RoostPendingDelta::NeedFullScan => {
+                    lody_ports::RoostLateRepairDelta::NeedFullScan
+                }
+            },
+        )
+    }
+
+    fn roost_has_completed_assistant_ended_at(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        user_turn_id: &str,
+    ) -> PortResult<Option<bool>> {
+        if self.encryption_policy(workspace_id) != loro_repo_engine::EncryptionPolicy::Plaintext {
+            return Ok(None);
+        }
+        crate::session_loro::roost_has_completed_assistant_ended_at(
+            self,
+            workspace_id,
+            session_id,
+            user_turn_id,
+        )
+    }
+
     fn roost_read_raw_entry_records(
         &self,
         workspace_id: &WorkspaceId,

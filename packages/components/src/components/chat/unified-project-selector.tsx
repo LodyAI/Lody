@@ -510,6 +510,8 @@ export interface UnifiedProjectSelectorViewProps extends Omit<
   'selectedMachineId' | 'latestMessageAtByLocalProject' | 'projectSharing'
 > {
   localProjects: ReadonlyArray<UnifiedLocalProjectOption>;
+  /** True while the workspace's project list is still loading. */
+  isLoading?: boolean;
   /** Machine-local GitLab repositories fetched via `machine/git-host-control`. */
   gitlabRepositories?: ReadonlyArray<GitHostRepositorySummary>;
   gitlabMachineId?: MachineId | null;
@@ -735,6 +737,7 @@ export function UnifiedProjectSelectorView({
   value,
   onChange,
   localProjects,
+  isLoading = false,
   gitlabRepositories,
   gitlabMachineId,
   latestMessageAtByGitLabRepo,
@@ -1081,7 +1084,9 @@ export function UnifiedProjectSelectorView({
               </Menu.RadioGroup>
             ) : (
               <div {...stylex.props(styles.empty)}>
-                {t('chat.projectPicker.emptyText', 'No projects found')}
+                {isLoading
+                  ? t('chat.projectPicker.loading', 'Loading projects…')
+                  : t('chat.projectPicker.emptyText', 'No projects found')}
               </div>
             )}
           </div>

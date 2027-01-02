@@ -1315,4 +1315,83 @@ describe('runtime external boundary decoding across auth, cloud, and IPC', () =>
       window.ipc = prevIpc;
     }
   });
+
+  it('refetches the organization list after createOrganization succeeds so navigating immediately sees the new workspace', async () => {
+    const createMock = vi.fn().mockResolvedValue({
+      data: createOrganization('org-new', 'new-workspace', 'New Workspace'),
+      error: null,
+    });
+    organizationMocks.refetchOrganizations.mockResolvedValue(undefined);
+    organizationMocks.setActive.mockResolvedValue({ data: null, error: null });
+    organizationMocks.authClient = {
+      useListOrganizations: () => ({
+        data: [createOrganization('org-1', 'old-workspace', 'Old Workspace')],
+        isPending: false,
+        isRefetching: false,
+        error: null,
+        refetch: organizationMocks.refetchOrganizations,
+      }),
+      useActiveOrganization: () => ({
+        data: createOrganization('org-1', 'old-workspace', 'Old Workspace'),
+        isPending: false,
+        isRefetching: false,
+        error: null,
+        refetch: organizationMocks.refetchActiveOrganization,
+      }),
+      organization: {
+        create: createMock,
+        setActive: organizationMocks.setActive,
+      },
+    };
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root: Root = createRoot(container);
+    const store: Store = createStore();
+    let captured: OrganizationState | null = null;
+    function Probe() {
+      captured = useOrganization();
+      return null;
+    }
+    try {
+      await act(async () => {
+        root.render(
+          createElement(
+            Provider,
+            { store },
+            createElement(
+              PlatformContext.Provider,
+              { value: TEST_CLOUD_PLATFORM },
+              createElement(
+                StableSessionContext.Provider,
+                {
+                  value: {
+                    data: { user: { id: 'user-1', email: 'u@example.invalid', name: 'U' } },
+                    isPending: false,
+                    isRetrying: false,
+                    isOptimistic: false,
+                    error: null,
+                    confirmedUnauthenticated: false,
+                    loginReplaced: false,
+                    hasLocalToken: true,
+                    refetch: async () => undefined,
+                  } as never,
+                },
+                createElement(Probe)
+              )
+            )
+          )
+        );
+      });
+      await act(async () => {
+        await captured!.createOrganization('New Workspace', 'new-workspace');
+      });
+      expect(createMock).toHaveBeenCalledTimes(1);
+      expect(organizationMocks.refetchOrganizations).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      container.remove();
+    }
+  });
 });

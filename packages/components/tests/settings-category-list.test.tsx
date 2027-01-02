@@ -382,7 +382,7 @@ describe('SettingsCategoryList', () => {
     });
   });
 
-  it('groups the mobile list like the desktop nav, without sub-pages', async () => {
+  it('groups the mobile list by the desktop nav sections, without sub-pages; the account card sits above them', async () => {
     await renderList();
 
     const groups = [...container!.querySelectorAll('section')].map((section) => ({

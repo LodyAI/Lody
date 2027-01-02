@@ -202,6 +202,10 @@ impl LoroSessionRunner {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one call carries the whole frozen steer request"
+    )]
     pub(super) async fn steer_session_targeted(
         &self,
         workspace_id: &WorkspaceId,
@@ -1036,6 +1040,10 @@ impl LoroSessionRunner {
             let fields = dp
                 .read_session_meta_fields_map(&ws, &sid)?
                 .unwrap_or_default();
+            lody_telemetry::tracing::debug!(
+                caller = "roost_steer::read_meta_and_entries",
+                "roost_read_raw_entries caller"
+            );
             let entries = dp.roost_read_raw_entries(&ws, &sid)?;
             Ok((fields, entries))
         })
@@ -1769,12 +1777,18 @@ fn inspect_roost_existing_steer_outcome_sync(
             e["inputConfig"]["_lodyDeliveryKind"].as_str() == Some("steer")
         }
         // Preserve legacy `role == "user"` reverse scan if a non-user entry reused this id.
-        Some(_) => dp
-            .roost_read_raw_entries(workspace_id, session_id)?
-            .iter()
-            .rev()
-            .find(|e| e["role"] == "user" && e["id"].as_str() == Some(user_turn_id))
-            .is_some_and(|e| e["inputConfig"]["_lodyDeliveryKind"].as_str() == Some("steer")),
+        Some(_) => {
+            lody_telemetry::tracing::debug!(
+                session_id,
+                caller = "roost_steer_inspect",
+                "roost_read_raw_entries caller"
+            );
+            dp.roost_read_raw_entries(workspace_id, session_id)?
+                .iter()
+                .rev()
+                .find(|e| e["role"] == "user" && e["id"].as_str() == Some(user_turn_id))
+                .is_some_and(|e| e["inputConfig"]["_lodyDeliveryKind"].as_str() == Some("steer"))
+        }
     };
     if steered {
         Ok(steer_rpc_outcome(true, false, "applied", None))

@@ -1056,13 +1056,12 @@ describe('create workspace route encrypted creation (zero draft UI + silent reco
       activation: 'control-only' as const,
     }));
     await render();
-    await act(async () =>
-      container!
-        .querySelector<HTMLButtonElement>(
-          `[data-testid="e2ee-creation-delete-${pending.requestId}"]`
-        )!
-        .click()
-    );
+    for (const id of ['more', 'delete'])
+      await act(async () =>
+        document
+          .querySelector<HTMLElement>(`[data-testid="e2ee-creation-${id}-${pending.requestId}"]`)!
+          .click()
+      );
     const confirmBtn = [...document.body.querySelectorAll('button')].find(
       (b) => b.textContent === 'e2ee.create.deleteConfirmAction'
     );

@@ -2101,3 +2101,235 @@ async fn next_roost_upsert_turn_persists_bot_collab_card_idempotently_and_enforc
     assert_eq!(enc_err.kind, PortErrorKind::CapabilityUnavailable);
     enc_server.abort();
 }
+
+#[tokio::test]
+async fn resolve_local_attachment_returns_authorized_item_and_fails_closed() {
+    let ws = WorkspaceId("ws-att-resolve".to_owned());
+    let sid = SessionId("sess-att-resolve".to_owned());
+    let (runtime, store, owner_hex, server) =
+        setup_runtime(&ws, WorkspaceSecurityMode::Plaintext).await;
+    let (window, _, _) = make_window(&runtime, &sid.0);
+
+    let file_path = "/tmp/synthetic/local-note.txt";
+    let image_path = "/tmp/synthetic/local-shot.png";
+    let dup_a = "/tmp/synthetic/dup-a.txt";
+    let dup_b = "/tmp/synthetic/dup-b.txt";
+    {
+        let mut s = store.lock();
+        s.push_turn(
+            &owner_hex,
+            &json!({
+                "id": "u-att-1",
+                "role": "user",
+                "userId": "u1",
+                "timestamp": "2026-12-10T00:00:00.000Z",
+                "items": [
+                    { "type": "text", "text": "check these" },
+                    {
+                        "type": "local_attachment",
+                        "kind": "file",
+                        "machineId": "m-local",
+                        "path": file_path,
+                        "fileName": "local-note.txt",
+                        "mimeType": "text/plain",
+                        "sizeBytes": 12
+                    },
+                    {
+                        "type": "local_attachment",
+                        "kind": "image",
+                        "machineId": "m-local",
+                        "path": image_path,
+                        "fileName": "local-shot.png",
+                        "mimeType": "image/png",
+                        "sizeBytes": 70
+                    },
+                    {
+                        "type": "local_attachment",
+                        "kind": "file",
+                        "machineId": "m-remote",
+                        "path": dup_a,
+                        "fileName": "dup.txt",
+                        "mimeType": "text/plain",
+                        "sizeBytes": 5
+                    },
+                    {
+                        "type": "local_attachment",
+                        "kind": "file",
+                        "machineId": "m-remote",
+                        "path": dup_b,
+                        "fileName": "dup.txt",
+                        "mimeType": "text/plain",
+                        "sizeBytes": 5
+                    }
+                ]
+            }),
+        );
+    }
+
+    // Exact match with itemIndex returns the full attachment including path.
+    let ok_file = window
+        .execute(
+            "resolveLocalAttachment",
+            json!({
+                "workspaceId": ws.0,
+                "sessionId": sid.0,
+                "turnId": "u-att-1",
+                "itemIndex": 1,
+                "kind": "file",
+                "machineId": "m-local",
+                "fileName": "local-note.txt",
+                "mimeType": "text/plain",
+                "sizeBytes": 12
+            }),
+        )
+        .await
+        .expect("resolve local file");
+    assert_eq!(
+        ok_file,
+        json!({
+            "status": "ok",
+            "attachment": {
+                "type": "local_attachment",
+                "kind": "file",
+                "machineId": "m-local",
+                "path": file_path,
+                "fileName": "local-note.txt",
+                "mimeType": "text/plain",
+                "sizeBytes": 12
+            }
+        })
+    );
+
+    // Unique metadata match still resolves when itemIndex shifted (e.g. a prior item was filtered).
+    let ok_shifted = window
+        .execute(
+            "resolveLocalAttachment",
+            json!({
+                "workspaceId": ws.0,
+                "sessionId": sid.0,
+                "turnId": "u-att-1",
+                "itemIndex": 0,
+                "kind": "image",
+                "machineId": "m-local",
+                "fileName": "local-shot.png",
+                "mimeType": "image/png",
+                "sizeBytes": 70
+            }),
+        )
+        .await
+        .expect("resolve shifted local image");
+    assert_eq!(ok_shifted["status"], "ok");
+    assert_eq!(ok_shifted["attachment"]["path"], image_path);
+
+    // Ambiguous duplicates without matching itemIndex fail closed.
+    let ambiguous = window
+        .execute(
+            "resolveLocalAttachment",
+            json!({
+                "workspaceId": ws.0,
+                "sessionId": sid.0,
+                "turnId": "u-att-1",
+                "kind": "file",
+                "machineId": "m-remote",
+                "fileName": "dup.txt",
+                "mimeType": "text/plain",
+                "sizeBytes": 5
+            }),
+        )
+        .await
+        .expect("ambiguous resolve returns unavailable");
+    assert_eq!(ambiguous, json!({ "status": "unavailable" }));
+
+    // Ambiguous duplicate WITH exact itemIndex resolves uniquely.
+    let exact_dup = window
+        .execute(
+            "resolveLocalAttachment",
+            json!({
+                "workspaceId": ws.0,
+                "sessionId": sid.0,
+                "turnId": "u-att-1",
+                "itemIndex": 4,
+                "kind": "file",
+                "machineId": "m-remote",
+                "fileName": "dup.txt",
+                "mimeType": "text/plain",
+                "sizeBytes": 5
+            }),
+        )
+        .await
+        .expect("exact dup resolve");
+    assert_eq!(exact_dup["status"], "ok");
+    assert_eq!(exact_dup["attachment"]["path"], dup_b);
+
+    // Metadata mismatch and missing turn return unavailable.
+    let mismatch = window
+        .execute(
+            "resolveLocalAttachment",
+            json!({
+                "workspaceId": ws.0,
+                "sessionId": sid.0,
+                "turnId": "u-att-1",
+                "itemIndex": 1,
+                "kind": "file",
+                "machineId": "m-local",
+                "fileName": "other.txt",
+                "mimeType": "text/plain",
+                "sizeBytes": 12
+            }),
+        )
+        .await
+        .expect("mismatch returns unavailable");
+    assert_eq!(mismatch, json!({ "status": "unavailable" }));
+
+    let missing_turn = window
+        .execute(
+            "resolveLocalAttachment",
+            json!({
+                "workspaceId": ws.0,
+                "sessionId": sid.0,
+                "turnId": "u-missing",
+                "kind": "file",
+                "machineId": "m-local",
+                "fileName": "local-note.txt",
+                "mimeType": "text/plain",
+                "sizeBytes": 12
+            }),
+        )
+        .await
+        .expect("missing turn returns unavailable");
+    assert_eq!(missing_turn, json!({ "status": "unavailable" }));
+
+    server.abort();
+
+    // Encrypted workspaces must refuse to resolve raw local attachment paths.
+    let enc_ws = WorkspaceId("ws-att-enc".to_owned());
+    let (enc_runtime, _enc_store, _enc_owner, enc_server) = setup_runtime(
+        &enc_ws,
+        WorkspaceSecurityMode::Encrypted {
+            genesis_hash: "11".repeat(32),
+        },
+    )
+    .await;
+    let (enc_window, _, _) = make_window(&enc_runtime, &sid.0);
+    let enc_res = enc_window
+        .execute(
+            "resolveLocalAttachment",
+            json!({
+                "workspaceId": enc_ws.0,
+                "sessionId": sid.0,
+                "turnId": "u-att-1",
+                "kind": "file",
+                "machineId": "m-local",
+                "fileName": "local-note.txt",
+                "mimeType": "text/plain",
+                "sizeBytes": 12
+            }),
+        )
+        .await;
+    assert!(
+        matches!(enc_res, Ok(ref v) if v["status"] == "unavailable")
+            || matches!(enc_res, Err(ref e) if e.kind == PortErrorKind::CapabilityUnavailable),
+        "encrypted workspace must never expose local attachment path: {enc_res:?}"
+    );
+    enc_server.abort();
+}

@@ -735,6 +735,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "bounds a real wait for another process to release the socket"
+    )]
     fn data_dir_lock_refuses_live_legacy_node_worker_lease_and_allows_stale_socket() {
         use std::os::unix::net::UnixListener;
 

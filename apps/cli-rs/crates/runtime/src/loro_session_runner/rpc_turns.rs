@@ -574,13 +574,213 @@ impl LoroSessionRunner {
         if self.slot_stopped_for_repair(slot) {
             return;
         }
+        let cacheable_roost = is_roost && !self.is_workspace_encrypted(workspace_id);
+        let (prev_cursor, prev_awaiting) = if cacheable_roost {
+            let guard = slot.lock();
+            (
+                guard.late_repair_cursor,
+                guard.late_repair_awaiting_ids.clone(),
+            )
+        } else {
+            (None, BTreeSet::new())
+        };
+        let mut known_terminal_ids = BTreeSet::new();
+        if cacheable_roost {
+            let key = (workspace_id.0.clone(), session_id.to_string());
+            if let Some(map) = self.terminal_turns.lock().get(&key) {
+                known_terminal_ids.extend(map.outcomes.keys().cloned());
+            }
+            if let Some(set) = self.pre_start_canceled_turns.lock().get(&key) {
+                for req in &set.items {
+                    known_terminal_ids.insert(req.clone());
+                    if let Some(stripped) = req.strip_prefix("assistant-")
+                        && !stripped.is_empty()
+                    {
+                        known_terminal_ids.insert(stripped.to_string());
+                    }
+                }
+            }
+            if let Some(last_handled) = meta.last_handled_user_msg_id.as_deref()
+                && !last_handled.trim().is_empty()
+            {
+                known_terminal_ids.insert(last_handled.to_string());
+            }
+        }
         let dp = Arc::clone(&self.data_plane);
         let ws = workspace_id.clone();
         let sid = session_id.to_string();
-        let (entries, meta_fields) = match tokio::task::spawn_blocking(move || {
+        let meta_for_worker = meta.clone();
+        let terminal_outcomes: BTreeMap<String, (&'static str, bool)> = if cacheable_roost {
+            self.terminal_turns
+                .lock()
+                .get(&(workspace_id.0.clone(), session_id.to_string()))
+                .map(|map| map.outcomes.clone())
+                .unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
+        let pre_start_canceled: BTreeSet<String> = if cacheable_roost {
+            self.pre_start_canceled_turns
+                .lock()
+                .get(&(workspace_id.0.clone(), session_id.to_string()))
+                .map(|set| set.items.clone())
+                .unwrap_or_default()
+        } else {
+            BTreeSet::new()
+        };
+        let is_entry_awaiting = |entry: &serde_json::Value| -> (Option<String>, bool) {
+            let row_status = entry
+                .get("status")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned);
+            let awaiting = match row_status.as_deref() {
+                Some("pending" | "seen" | "processing") => true,
+                None => entry.get("read").and_then(serde_json::Value::as_bool) == Some(false),
+                _ => false,
+            };
+            (row_status, awaiting)
+        };
+        enum LateRepairScanOutcome {
+            Incremental {
+                to_repair: Vec<LateRepairTarget>,
+                next_cursor: Option<u64>,
+                next_awaiting: BTreeSet<String>,
+            },
+            Full {
+                entries: Vec<serde_json::Value>,
+                meta_fields: Option<serde_json::Map<String, serde_json::Value>>,
+                stable_cursor: Option<u64>,
+            },
+        }
+        let outcome = match tokio::task::spawn_blocking(move || {
             let meta_fields = dp.read_session_meta_fields_map(&ws, &sid)?;
+            if cacheable_roost
+                && let Some(prev) = prev_cursor
+                && let Some(cursor_now) = dp.roost_read_event_cursor(&ws, &sid)?
+                && prev <= cursor_now
+            {
+                let delta = if prev == cursor_now {
+                    Some((cursor_now, Vec::new()))
+                } else {
+                    match dp.roost_read_late_repair_delta(&ws, &sid, prev, 256, &prev_awaiting)? {
+                        lody_ports::RoostLateRepairDelta::Unchanged => Some((prev, Vec::new())),
+                        lody_ports::RoostLateRepairDelta::Applied {
+                            next_cursor,
+                            touched_user_biz_ids,
+                        } => Some((next_cursor, touched_user_biz_ids)),
+                        lody_ports::RoostLateRepairDelta::NeedFullScan => None,
+                    }
+                };
+                if let Some((target_cursor, touched)) = delta {
+                    let mut check_ids = prev_awaiting.clone();
+                    check_ids.extend(touched);
+                    check_ids.extend(known_terminal_ids);
+                    let mut next_awaiting = prev_awaiting;
+                    let mut to_repair = Vec::new();
+                    let mut fallback = false;
+                    for turn_id in check_ids {
+                        let Some(entry) = dp.roost_read_raw_entry(&ws, &sid, &turn_id)? else {
+                            next_awaiting.remove(&turn_id);
+                            continue;
+                        };
+                        if entry.get("role").and_then(serde_json::Value::as_str) != Some("user") {
+                            fallback = true;
+                            break;
+                        }
+                        if entry
+                            .pointer("/inputConfig/_lodyDeliveryKind")
+                            .and_then(serde_json::Value::as_str)
+                            == Some("steer")
+                        {
+                            next_awaiting.remove(&turn_id);
+                            continue;
+                        }
+                        let (row_status, awaiting) = is_entry_awaiting(&entry);
+                        if !awaiting {
+                            next_awaiting.remove(&turn_id);
+                            continue;
+                        }
+                        next_awaiting.insert(turn_id.clone());
+                        if meta_for_worker.processing_user_msg_id.as_deref()
+                            == Some(turn_id.as_str())
+                        {
+                            continue;
+                        }
+                        if meta_fields.as_ref().is_some_and(|fields| {
+                            is_meta_map_excluding_turn(fields, &ws.0, &turn_id)
+                        }) {
+                            continue;
+                        }
+                        let terminal = terminal_outcomes
+                            .get(&turn_id)
+                            .map(|(status, _)| *status)
+                            .or_else(|| {
+                                pre_start_canceled
+                                    .iter()
+                                    .any(|req| turn_id_matches_target(&turn_id, req))
+                                    .then_some("canceled")
+                            });
+                        let terminal = match terminal {
+                            Some(status) => Some(status),
+                            None => match dp
+                                .roost_has_completed_assistant_ended_at(&ws, &sid, &turn_id)?
+                            {
+                                Some(true) => Some("handled"),
+                                Some(false) => {
+                                    (meta_for_worker.last_handled_user_msg_id.as_deref()
+                                        == Some(turn_id.as_str()))
+                                    .then_some("failed")
+                                }
+                                None => {
+                                    fallback = true;
+                                    break;
+                                }
+                            },
+                        };
+                        if let Some(status) = terminal {
+                            to_repair.push(LateRepairTarget {
+                                turn_id,
+                                status,
+                                expected: LateRepairExpectation {
+                                    row_status,
+                                    exact_row_status: true,
+                                    turn_stamp: entry.get("timestamp").cloned(),
+                                    check_turn_stamp: true,
+                                },
+                            });
+                        }
+                    }
+                    if !fallback {
+                        let next_cursor = (dp.roost_read_event_cursor(&ws, &sid)?
+                            == Some(target_cursor))
+                        .then_some(target_cursor);
+                        return Ok::<_, PortError>(LateRepairScanOutcome::Incremental {
+                            to_repair,
+                            next_cursor,
+                            next_awaiting,
+                        });
+                    }
+                }
+            }
+            let cursor_before = if cacheable_roost {
+                dp.roost_read_event_cursor(&ws, &sid)?
+            } else {
+                None
+            };
             let entries = dp.read_history_entries(&ws, &sid, is_roost)?;
-            Ok::<_, PortError>((entries, meta_fields))
+            let stable_cursor = if cacheable_roost
+                && let Some(c) = cursor_before
+                && dp.roost_read_event_cursor(&ws, &sid)? == Some(c)
+            {
+                Some(c)
+            } else {
+                None
+            };
+            Ok::<_, PortError>(LateRepairScanOutcome::Full {
+                entries,
+                meta_fields,
+                stable_cursor,
+            })
         })
         .await
         {
@@ -601,87 +801,117 @@ impl LoroSessionRunner {
         if self.slot_stopped_for_repair(slot) {
             return;
         }
+        let to_repair = match outcome {
+            LateRepairScanOutcome::Incremental {
+                to_repair,
+                next_cursor,
+                next_awaiting,
+            } => {
+                if let Some(c) = next_cursor {
+                    let mut guard = slot.lock();
+                    guard.late_repair_cursor = Some(c);
+                    guard.late_repair_awaiting_ids = next_awaiting;
+                }
+                to_repair
+            }
+            LateRepairScanOutcome::Full {
+                entries,
+                meta_fields,
+                stable_cursor,
+            } => {
+                let mut last_positions: BTreeMap<&str, usize> = BTreeMap::new();
+                let mut completed_assistants: BTreeSet<&str> = BTreeSet::new();
+                for (idx, entry) in entries.iter().enumerate() {
+                    if let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) {
+                        last_positions.insert(id, idx);
+                    }
+                    // TS (`session-dispatch-watcher.ts`) only treats numeric `endedAt` as proof of
+                    // `handled`; `finished: true` alone only fences re-dispatch in `admission.rs`.
+                    let finished_assistant = entry.get("role").and_then(serde_json::Value::as_str)
+                        == Some("assistant")
+                        && entry
+                            .get("endedAt")
+                            .is_some_and(serde_json::Value::is_number);
+                    if finished_assistant
+                        && let Some(uid) =
+                            entry.get("userTurnId").and_then(serde_json::Value::as_str)
+                    {
+                        completed_assistants.insert(uid);
+                    }
+                }
 
-        let mut last_positions: BTreeMap<&str, usize> = BTreeMap::new();
-        let mut completed_assistants: BTreeSet<&str> = BTreeSet::new();
-        for (idx, entry) in entries.iter().enumerate() {
-            if let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) {
-                last_positions.insert(id, idx);
+                let mut awaiting_ids: BTreeSet<String> = BTreeSet::new();
+                let mut to_repair: Vec<LateRepairTarget> = Vec::new();
+                for (idx, entry) in entries.iter().enumerate() {
+                    if entry.get("role").and_then(serde_json::Value::as_str) != Some("user") {
+                        continue;
+                    }
+                    let Some(turn_id) = entry.get("id").and_then(serde_json::Value::as_str) else {
+                        continue;
+                    };
+                    if last_positions.get(turn_id) != Some(&idx) {
+                        continue;
+                    }
+                    if entry
+                        .pointer("/inputConfig/_lodyDeliveryKind")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("steer")
+                    {
+                        continue;
+                    }
+                    let row_status = entry.get("status").and_then(serde_json::Value::as_str);
+                    let awaiting = match row_status {
+                        Some("pending" | "seen" | "processing") => true,
+                        None => {
+                            entry.get("read").and_then(serde_json::Value::as_bool) == Some(false)
+                        }
+                        _ => false,
+                    };
+                    if !awaiting {
+                        continue;
+                    }
+                    awaiting_ids.insert(turn_id.to_string());
+                    if meta.processing_user_msg_id.as_deref() == Some(turn_id) {
+                        continue;
+                    }
+                    if meta_fields.as_ref().is_some_and(|fields| {
+                        is_meta_map_excluding_turn(fields, &workspace_id.0, turn_id)
+                    }) {
+                        continue;
+                    }
+                    let terminal = self
+                        .settled_turn_outcome(workspace_id, session_id, turn_id)
+                        .map(|(status, _)| status)
+                        .or_else(|| {
+                            self.is_pre_start_canceled(workspace_id, session_id, turn_id)
+                                .then_some("canceled")
+                        })
+                        .or_else(|| completed_assistants.contains(turn_id).then_some("handled"))
+                        .or_else(|| {
+                            (meta.last_handled_user_msg_id.as_deref() == Some(turn_id))
+                                .then_some("failed")
+                        });
+                    if let Some(status) = terminal {
+                        to_repair.push(LateRepairTarget {
+                            turn_id: turn_id.to_string(),
+                            status,
+                            expected: LateRepairExpectation {
+                                row_status: row_status.map(ToOwned::to_owned),
+                                exact_row_status: true,
+                                turn_stamp: entry.get("timestamp").cloned(),
+                                check_turn_stamp: true,
+                            },
+                        });
+                    }
+                }
+                if let Some(c) = stable_cursor {
+                    let mut guard = slot.lock();
+                    guard.late_repair_cursor = Some(c);
+                    guard.late_repair_awaiting_ids = awaiting_ids;
+                }
+                to_repair
             }
-            // TS (`session-dispatch-watcher.ts`) only treats numeric `endedAt` as proof of
-            // `handled`; `finished: true` alone only fences re-dispatch in `admission.rs`.
-            let finished_assistant = entry.get("role").and_then(serde_json::Value::as_str)
-                == Some("assistant")
-                && entry
-                    .get("endedAt")
-                    .is_some_and(serde_json::Value::is_number);
-            if finished_assistant
-                && let Some(uid) = entry.get("userTurnId").and_then(serde_json::Value::as_str)
-            {
-                completed_assistants.insert(uid);
-            }
-        }
-
-        let mut to_repair: Vec<LateRepairTarget> = Vec::new();
-        for (idx, entry) in entries.iter().enumerate() {
-            if entry.get("role").and_then(serde_json::Value::as_str) != Some("user") {
-                continue;
-            }
-            let Some(turn_id) = entry.get("id").and_then(serde_json::Value::as_str) else {
-                continue;
-            };
-            if last_positions.get(turn_id) != Some(&idx) {
-                continue;
-            }
-            if entry
-                .pointer("/inputConfig/_lodyDeliveryKind")
-                .and_then(serde_json::Value::as_str)
-                == Some("steer")
-            {
-                continue;
-            }
-            if meta.processing_user_msg_id.as_deref() == Some(turn_id) {
-                continue;
-            }
-            if meta_fields
-                .as_ref()
-                .is_some_and(|fields| is_meta_map_excluding_turn(fields, &workspace_id.0, turn_id))
-            {
-                continue;
-            }
-            let row_status = entry.get("status").and_then(serde_json::Value::as_str);
-            let awaiting = match row_status {
-                Some("pending" | "seen" | "processing") => true,
-                None => entry.get("read").and_then(serde_json::Value::as_bool) == Some(false),
-                _ => false,
-            };
-            if !awaiting {
-                continue;
-            }
-            let terminal = self
-                .settled_turn_outcome(workspace_id, session_id, turn_id)
-                .map(|(status, _)| status)
-                .or_else(|| {
-                    self.is_pre_start_canceled(workspace_id, session_id, turn_id)
-                        .then_some("canceled")
-                })
-                .or_else(|| completed_assistants.contains(turn_id).then_some("handled"))
-                .or_else(|| {
-                    (meta.last_handled_user_msg_id.as_deref() == Some(turn_id)).then_some("failed")
-                });
-            if let Some(status) = terminal {
-                to_repair.push(LateRepairTarget {
-                    turn_id: turn_id.to_string(),
-                    status,
-                    expected: LateRepairExpectation {
-                        row_status: row_status.map(ToOwned::to_owned),
-                        exact_row_status: true,
-                        turn_stamp: entry.get("timestamp").cloned(),
-                        check_turn_stamp: true,
-                    },
-                });
-            }
-        }
+        };
 
         for target in to_repair {
             if self.slot_stopped_for_repair(slot) {

@@ -953,11 +953,17 @@ fn read_session_history_for_title(
         .get("historyBackend")
         .and_then(Value::as_str)
         .is_some_and(|b| b == "roost");
-    if is_roost
-        && let Ok(entries) = dp.roost_read_raw_entries(workspace_id, session_id)
-        && !entries.is_empty()
-    {
-        return entries;
+    if is_roost {
+        lody_telemetry::tracing::debug!(
+            session_id,
+            caller = "title_generator",
+            "roost_read_raw_entries caller"
+        );
+        if let Ok(entries) = dp.roost_read_raw_entries(workspace_id, session_id)
+            && !entries.is_empty()
+        {
+            return entries;
+        }
     }
     if let Ok(entries) = dp.read_loro_session_history_entries(workspace_id, session_id)
         && !entries.is_empty()

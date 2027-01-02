@@ -358,8 +358,21 @@ fn read_user_turn_entry_sync(
                 .map(|b| b == "roost")
         })
         .unwrap_or(false);
+    if is_roost {
+        return match data_plane.roost_read_raw_entry(workspace_id, session_id, user_turn_id) {
+            Ok(Some(entry)) if entry.get("role").and_then(Value::as_str) == Some("user") => {
+                Some(entry)
+            }
+            Ok(None) => None,
+            // Mixed user/non-user duplicate ID or read error: keep exact reverse-scan semantics.
+            Ok(Some(_)) | Err(_) => data_plane
+                .read_history_entries(workspace_id, session_id, true)
+                .ok()
+                .and_then(find_in),
+        };
+    }
     data_plane
-        .read_history_entries(workspace_id, session_id, is_roost)
+        .read_history_entries(workspace_id, session_id, false)
         .ok()
         .and_then(find_in)
 }

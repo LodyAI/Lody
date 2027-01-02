@@ -978,6 +978,10 @@ mod tests {
     #[cfg(unix)]
     impl OutputWhenReady for Command {
         /// Another test that forks while a script is being written briefly holds it open for writing.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "bounds a real wait for another process to release the script"
+        )]
         fn output_when_ready(&mut self) -> std::process::Output {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
             loop {

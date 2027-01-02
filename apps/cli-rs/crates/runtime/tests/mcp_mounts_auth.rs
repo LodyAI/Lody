@@ -961,11 +961,11 @@ fn encrypted_stdio_mcp_requires_owner_approval_and_blocks_env_change() {
     );
     // Recording an `awaiting` item before the first sync must not mark the store as migrated.
     {
-        use sha2::{Digest, Sha256};
-        let store_path = root.path().join("agent-configs").join(format!(
-            "{}.json",
-            hex::encode(Sha256::digest(json!([ws.0, machine.0]).to_string()))
-        ));
+        let mut stores = std::fs::read_dir(root.path().join("agent-configs").join("encrypted"))
+            .expect("encrypted store directory")
+            .map(|entry| entry.unwrap().path());
+        let store_path = stores.next().expect("encrypted owner store");
+        assert!(stores.next().is_none(), "one owner store expected");
         let persisted: Value =
             serde_json::from_slice(&std::fs::read(&store_path).expect("read owner store"))
                 .expect("parse owner store");

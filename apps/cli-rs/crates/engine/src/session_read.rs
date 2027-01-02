@@ -354,6 +354,10 @@ pub(crate) fn probe_session_doc_automation_turn(
     // the queue and may not be present yet after a restart.
     let is_roost = flock_meta.get("historyBackend").and_then(Value::as_str) == Some("roost");
     if is_roost {
+        let _proj_guard = crate::session_loro::enter_projection_reason(
+            "session_read::probe_automation_history",
+            "scan",
+        );
         let entries = crate::session_loro::roost_read_raw_entries(hub, workspace_id, session_id)?;
         probe_automation_history(Some(&Value::Array(entries)), turn_id, &mut probe);
     }

@@ -523,18 +523,44 @@ pub(crate) fn maybe_emit_turn_completed_from_settlement(
         return;
     }
     let is_roost = fields.get("historyBackend").and_then(Value::as_str) == Some("roost");
-    let entries =
-        dp.read_history_entries(&settlement.workspace_id, &settlement.session_id, is_roost);
-    let Ok(entries) = entries else {
-        return;
-    };
-    let Some(assistant_entry) = entries.iter().rev().find(|e| {
+    let matches_completed = |e: &Value| {
         e.get("id").and_then(Value::as_str) == Some(settlement.assistant_id.as_str())
             && e.get("role").and_then(Value::as_str) == Some("assistant")
             && e.get("finished").and_then(Value::as_bool) == Some(true)
-    }) else {
-        return;
     };
+    let assistant_entry = if is_roost {
+        match dp.roost_read_raw_entry(
+            &settlement.workspace_id,
+            &settlement.session_id,
+            &settlement.assistant_id,
+        ) {
+            Ok(Some(entry)) if matches_completed(&entry) => entry,
+            Ok(None) => return,
+            Ok(Some(_)) => {
+                let Ok(entries) =
+                    dp.read_history_entries(&settlement.workspace_id, &settlement.session_id, true)
+                else {
+                    return;
+                };
+                let Some(entry) = entries.into_iter().rev().find(matches_completed) else {
+                    return;
+                };
+                entry
+            }
+            Err(_) => return,
+        }
+    } else {
+        let Ok(entries) =
+            dp.read_history_entries(&settlement.workspace_id, &settlement.session_id, false)
+        else {
+            return;
+        };
+        let Some(entry) = entries.into_iter().rev().find(matches_completed) else {
+            return;
+        };
+        entry
+    };
+    let assistant_entry = &assistant_entry;
     let Some(ended_at) = assistant_entry
         .get("endedAt")
         .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))

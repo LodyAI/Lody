@@ -3,7 +3,7 @@ import { cn } from '@lody/views/lib/cn';
 import { SessionFileImagePreview } from '../sessions/session-file-image-preview';
 import { collectFileDownload } from '@/lib/file-download';
 import { saveBytesAsFile } from '@/lib/download-file';
-import { getIpcServices } from '@/lib/electron-ipc-client';
+import { getElectronIpcBridgeOverride, getIpcServices } from '@/lib/electron-ipc-client';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import {
   displayRevision,
@@ -10287,7 +10287,14 @@ const renderAssistantContent = (
         />
       );
     case 'local_attachment':
-      return <LocalAttachmentCard attachment={content} sessionId={sessionId} />;
+      return (
+        <LocalAttachmentCard
+          attachment={content}
+          sessionId={sessionId}
+          messageId={options?.messageId}
+          itemIndex={options?.itemIndex}
+        />
+      );
     case 'file':
       return <SessionFileGroup files={[content]} sessionId={sessionId} align="start" />;
     case 'thought':
@@ -11051,12 +11058,53 @@ function LocalAttachmentImage({
   );
 }
 
+async function resolveCanonicalLocalAttachment(args: {
+  workspaceId: string;
+  sessionId: SessionId;
+  turnId: string;
+  itemIndex?: number;
+  attachment: SessionLocalAttachment;
+}): Promise<SessionLocalAttachment | null> {
+  const bridge = getElectronIpcBridgeOverride();
+  if (!bridge) return null;
+  try {
+    const reply = (await bridge.invoke('nativeWorkspaceMeta.resolveLocalAttachment', {
+      workspaceId: args.workspaceId,
+      sessionId: args.sessionId,
+      turnId: args.turnId,
+      ...(args.itemIndex !== undefined ? { itemIndex: args.itemIndex } : {}),
+      kind: args.attachment.kind,
+      machineId: args.attachment.machineId,
+      fileName: args.attachment.fileName,
+      mimeType: args.attachment.mimeType,
+      sizeBytes: args.attachment.sizeBytes,
+    })) as { status?: unknown; attachment?: SessionLocalAttachment } | null;
+    if (
+      reply?.status === 'ok' &&
+      reply.attachment &&
+      typeof reply.attachment.path === 'string' &&
+      reply.attachment.path.trim().length > 0 &&
+      typeof reply.attachment.machineId === 'string' &&
+      reply.attachment.machineId.trim().length > 0
+    ) {
+      return reply.attachment;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export const LocalAttachmentCard = ({
   attachment,
   sessionId,
+  messageId,
+  itemIndex,
 }: {
   attachment: SessionLocalAttachment;
   sessionId: SessionId;
+  messageId?: string;
+  itemIndex?: number;
 }) => {
   const { t } = useTranslation();
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
@@ -11065,11 +11113,18 @@ export const LocalAttachmentCard = ({
   const session = useAtomValue(sessionMetaAtomFamily(getSessionRoomId(sessionId)));
   const readonly = useContext(SessionReadonlyContext);
   const { openLocalFile } = useContext(SessionChatActionContext);
+  const [resolvedAttachment, setResolvedAttachment] = useState<SessionLocalAttachment | null>(null);
+  const [resolveFailed, setResolveFailed] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [opening, setOpening] = useState(false);
+  const effectiveAttachment =
+    attachment.path.trim().length > 0 ? attachment : (resolvedAttachment ?? attachment);
   const binding = JSON.stringify([
     workspaceId,
     sessionId,
+    messageId ?? null,
+    itemIndex ?? null,
+    // The displayed item, not its resolved path, so resolving on click keeps the download current.
     attachment.machineId,
     attachment.path,
     machineId,
@@ -11082,14 +11137,75 @@ export const LocalAttachmentCard = ({
     },
     []
   );
-  const hasPath = attachment.path.trim().length > 0;
-  const remote = machineId !== attachment.machineId;
-  const available = hasPath && !readonly && !!workspaceId && (remote ? !!runtime : !!openLocalFile);
-  if (hasPath && !readonly && !remote && workspaceId && attachment.kind === 'image') {
+  const needsHostResolve =
+    attachment.path.trim().length === 0 &&
+    !readonly &&
+    !!workspaceId &&
+    !!messageId &&
+    !resolveFailed;
+  const hasPath = effectiveAttachment.path.trim().length > 0;
+  const hasMachine = effectiveAttachment.machineId.trim().length > 0;
+  const remote = hasMachine && machineId !== effectiveAttachment.machineId;
+  const canResolveOnDemand =
+    needsHostResolve &&
+    (remote ? !!runtime : !!openLocalFile) &&
+    getElectronIpcBridgeOverride() !== null;
+  const available =
+    !readonly &&
+    !!workspaceId &&
+    hasMachine &&
+    (hasPath ? (remote ? !!runtime : !!openLocalFile) : canResolveOnDemand);
+
+  useEffect(() => {
+    setResolvedAttachment(null);
+    setResolveFailed(false);
+    setError(null);
+  }, [
+    workspaceId,
+    sessionId,
+    messageId,
+    itemIndex,
+    attachment.machineId,
+    attachment.path,
+    attachment.fileName,
+    attachment.mimeType,
+    attachment.sizeBytes,
+  ]);
+
+  useEffect(() => {
+    if (
+      attachment.path.trim().length > 0 ||
+      attachment.kind !== 'image' ||
+      !hasMachine ||
+      remote ||
+      readonly ||
+      !workspaceId ||
+      !messageId
+    ) {
+      return;
+    }
+    let active = true;
+    void resolveCanonicalLocalAttachment({
+      workspaceId,
+      sessionId,
+      turnId: messageId,
+      itemIndex,
+      attachment,
+    }).then((resolved) => {
+      if (!active) return;
+      if (resolved) setResolvedAttachment(resolved);
+      else setResolveFailed(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, [attachment, hasMachine, itemIndex, messageId, readonly, remote, sessionId, workspaceId]);
+
+  if (hasPath && !readonly && !remote && workspaceId && effectiveAttachment.kind === 'image') {
     return (
       <LocalAttachmentImage
-        key={JSON.stringify([workspaceId, sessionId, attachment])}
-        attachment={attachment}
+        key={JSON.stringify([workspaceId, sessionId, effectiveAttachment])}
+        attachment={effectiveAttachment}
         workspaceId={workspaceId}
         sessionId={sessionId}
       />
@@ -11097,8 +11213,8 @@ export const LocalAttachmentCard = ({
   }
   return (
     <SessionFileCardLayout
-      fileName={attachment.fileName}
-      mimeType={attachment.mimeType}
+      fileName={effectiveAttachment.fileName}
+      mimeType={effectiveAttachment.mimeType}
       subtitle={
         error ??
         (opening && remote
@@ -11107,9 +11223,11 @@ export const LocalAttachmentCard = ({
             ? available
               ? t('sessions.localAttachmentDownload', 'Download from original computer')
               : t('sessions.localAttachmentOnly', 'Available only on the original computer')
-            : isForkedConversationBlock(attachment)
-              ? t('sessions.forkAsText.historyFile', 'Forked conversation history')
-              : undefined)
+            : !hasPath && (!canResolveOnDemand || resolveFailed)
+              ? t('sessions.localAttachmentUnavailable', 'Local attachment unavailable')
+              : isForkedConversationBlock(effectiveAttachment)
+                ? t('sessions.forkAsText.historyFile', 'Forked conversation history')
+                : undefined)
       }
       actionIcon={
         remote && (available || opening) ? (
@@ -11126,40 +11244,69 @@ export const LocalAttachmentCard = ({
         if (!available || !workspaceId) return;
         setOpening(true);
         setError(null);
-        if (remote && runtime) {
-          void collectFileDownload((range) =>
-            runtime.requestFileDownloadChunk(
-              attachment.machineId as MachineId,
-              {
-                sessionId,
-                path: attachment.path,
-                attachment,
-                ...range,
-              },
-              session?.parentSessionId ?? sessionId
+        const startAction = (target: SessionLocalAttachment) => {
+          const targetRemote = machineId !== target.machineId;
+          if (targetRemote && runtime) {
+            void collectFileDownload((range) =>
+              runtime.requestFileDownloadChunk(
+                target.machineId as MachineId,
+                {
+                  sessionId,
+                  path: target.path,
+                  attachment: target,
+                  ...range,
+                },
+                session?.parentSessionId ?? sessionId
+              )
             )
-          )
-            .then(async (result) => {
-              if (currentBinding.current !== binding) return;
-              if (result.status === 'error') throw new Error(result.code);
-              await saveBytesAsFile(attachment.fileName, result.bytes);
-            })
-            .catch(() => {
-              if (currentBinding.current === binding)
-                setError(
-                  t(
-                    'sessions.localAttachmentDownloadFailed',
-                    'Cannot download. Check that the original computer is online and the file still exists.'
-                  )
-                );
-            })
-            .finally(() => {
-              if (currentBinding.current === binding) setOpening(false);
-            });
+              .then(async (result) => {
+                if (currentBinding.current !== binding) return;
+                if (result.status === 'error') throw new Error(result.code);
+                await saveBytesAsFile(target.fileName, result.bytes);
+              })
+              .catch(() => {
+                if (currentBinding.current === binding)
+                  setError(
+                    t(
+                      'sessions.localAttachmentDownloadFailed',
+                      'Cannot download. Check that the original computer is online and the file still exists.'
+                    )
+                  );
+              })
+              .finally(() => {
+                if (currentBinding.current === binding) setOpening(false);
+              });
+            return;
+          }
+          openLocalFile?.(target.path, { pathKind: 'canonical' });
+          setOpening(false);
+        };
+        if (hasPath) {
+          startAction(effectiveAttachment);
           return;
         }
-        openLocalFile?.(attachment.path, { pathKind: 'canonical' });
-        setOpening(false);
+        if (!messageId) {
+          setResolveFailed(true);
+          setOpening(false);
+          return;
+        }
+        void resolveCanonicalLocalAttachment({
+          workspaceId,
+          sessionId,
+          turnId: messageId,
+          itemIndex,
+          attachment,
+        }).then((resolved) => {
+          if (currentBinding.current !== binding) return;
+          if (!resolved) {
+            setResolveFailed(true);
+            setError(t('sessions.localAttachmentUnavailable', 'Local attachment unavailable'));
+            setOpening(false);
+            return;
+          }
+          setResolvedAttachment(resolved);
+          startAction(resolved);
+        });
       }}
     />
   );
@@ -11337,7 +11484,14 @@ const renderUserContent = (
         />
       );
     case 'local_attachment':
-      return <LocalAttachmentCard attachment={content} sessionId={sessionId} />;
+      return (
+        <LocalAttachmentCard
+          attachment={content}
+          sessionId={sessionId}
+          messageId={options.messageId}
+          itemIndex={options.itemIndex}
+        />
+      );
     case 'file':
       return <SessionFileGroup files={[content]} sessionId={sessionId} align="end" />;
     case 'thought':

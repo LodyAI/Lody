@@ -141,6 +141,8 @@ export function CreateWorkspacePage({
           </Button>
         ) : null}
 
+        {savedRequests ? <div {...stylex.props(styles.savedRequests)}>{savedRequests}</div> : null}
+
         <Card.Root xstyle={styles.card}>
           <Card.Header {...stylex.props(surface.center)}>
             <div {...stylex.props(styles.hero)} aria-hidden="true">
@@ -184,7 +186,6 @@ export function CreateWorkspacePage({
               }}
               {...stylex.props(styles.formStack)}
             >
-              {savedRequests}
               <div {...stylex.props(styles.fieldStack)}>
                 <UiField.Label htmlFor="workspace-name">
                   {t('organization.workspaceName', 'Workspace name')}
@@ -398,6 +399,7 @@ const styles = stylex.create({
     padding: space[6],
     gap: space[6],
   },
+  savedRequests: { marginBottom: space[4] },
   hero: {
     boxSizing: 'border-box',
     marginInline: 'auto',

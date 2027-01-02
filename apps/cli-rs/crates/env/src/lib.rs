@@ -358,6 +358,81 @@ pub fn electron_session_token() -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// Full environment snapshot for remote sensitive-path matching, mirroring
+/// `packages/shared/src/node/file-preview-path-policy.ts`.
+#[derive(Debug, Clone, Default)]
+pub struct RemoteSensitiveEnvSnapshot {
+    pub home_dir: Option<PathBuf>,
+    pub lody_data_dir: Option<PathBuf>,
+    pub xdg_config_home: Option<PathBuf>,
+    pub xdg_data_home: Option<PathBuf>,
+    pub appdata: Option<PathBuf>,
+    pub local_appdata: Option<PathBuf>,
+    pub system_root: Option<PathBuf>,
+    pub program_data: Option<PathBuf>,
+    pub env_files: Vec<PathBuf>,
+    pub cloud_config_dirs: Vec<PathBuf>,
+    pub docker_config: Option<PathBuf>,
+    pub codex_home: Option<PathBuf>,
+    pub kimi_code_home: Option<PathBuf>,
+    pub grok_home: Option<PathBuf>,
+    pub pi_coding_agent_dir: Option<PathBuf>,
+    pub minimax_data_dir: Option<PathBuf>,
+}
+
+/// Captures process environment paths relevant to the remote sensitive-path denylist.
+pub fn remote_sensitive_env_snapshot() -> RemoteSensitiveEnvSnapshot {
+    let trim_path = |key: &str| {
+        std::env::var_os(key)
+            .filter(|v| !v.to_string_lossy().trim().is_empty())
+            .map(|v| PathBuf::from(v.to_string_lossy().trim().to_string()))
+    };
+    let mut env_files = Vec::new();
+    for key in [
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_CONFIG_FILE",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "SOPS_AGE_KEY_FILE",
+    ] {
+        if let Some(p) = trim_path(key) {
+            env_files.push(p);
+        }
+    }
+    if let Some(kube) = std::env::var_os("KUBECONFIG") {
+        env_files.extend(std::env::split_paths(&kube).filter(|p| !p.as_os_str().is_empty()));
+    }
+    let mut cloud_config_dirs = Vec::new();
+    for key in [
+        "CLOUDSDK_CONFIG",
+        "AZURE_CONFIG_DIR",
+        "GNUPGHOME",
+        "PASSWORD_STORE_DIR",
+        "GH_CONFIG_DIR",
+    ] {
+        if let Some(p) = trim_path(key) {
+            cloud_config_dirs.push(p);
+        }
+    }
+    RemoteSensitiveEnvSnapshot {
+        home_dir: home_dir(),
+        lody_data_dir: trim_path(keys::LODY_DATA_DIR),
+        xdg_config_home: trim_path(keys::XDG_CONFIG_HOME),
+        xdg_data_home: trim_path("XDG_DATA_HOME"),
+        appdata: trim_path(keys::APPDATA),
+        local_appdata: trim_path(keys::LOCALAPPDATA),
+        system_root: trim_path("SystemRoot").or_else(|| trim_path("WINDIR")),
+        program_data: trim_path("ProgramData"),
+        env_files,
+        cloud_config_dirs,
+        docker_config: trim_path("DOCKER_CONFIG"),
+        codex_home: trim_path("CODEX_HOME"),
+        kimi_code_home: trim_path("KIMI_CODE_HOME"),
+        grok_home: trim_path("GROK_HOME"),
+        pi_coding_agent_dir: trim_path("PI_CODING_AGENT_DIR"),
+        minimax_data_dir: trim_path("MINIMAX_DATA_DIR"),
+    }
+}
+
 /// Explicit data directory and credential locations excluded from remote file listings.
 pub fn remote_sensitive_paths() -> (Option<PathBuf>, Vec<PathBuf>) {
     const VARS: &[&str] = &[

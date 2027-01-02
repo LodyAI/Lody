@@ -177,6 +177,12 @@ export function createDirectWorkspaceWriter(deps: DirectWorkspaceWriterDeps): Wo
     }
   };
 
+  const flushFlock = async (): Promise<void> => {
+    if (typeof deps.repo.flush === 'function') {
+      await deps.repo.flush();
+    }
+  };
+
   return {
     async upsertDocMeta(roomId, patch) {
       await deps.repo.upsertDocMeta(roomId, patch as Parameters<LoroRepo['upsertDocMeta']>[1]);
@@ -204,16 +210,19 @@ export function createDirectWorkspaceWriter(deps: DirectWorkspaceWriterDeps): Wo
       const handle = await deps.repo.openFlockDoc(flockDocId);
       handle.flock.set([...key], value as Parameters<typeof handle.flock.set>[1]);
       handle.flock.commit();
+      await flushFlock();
     },
 
     async flockRowUpdate(flockDocId, key, update) {
       const handle = await deps.repo.openFlockDoc(flockDocId);
-      return handle.flock.txn(() => {
+      const changed = handle.flock.txn(() => {
         const next = update(handle.flock.get([...key]));
         if (next === undefined) return false;
         handle.flock.set([...key], next as Parameters<typeof handle.flock.set>[1]);
         return true;
       });
+      if (changed) await flushFlock();
+      return changed;
     },
 
     async flockRowPutIfAbsent(
@@ -222,7 +231,7 @@ export function createDirectWorkspaceWriter(deps: DirectWorkspaceWriterDeps): Wo
       value: unknown
     ): Promise<{ inserted: boolean; value: unknown }> {
       const handle = await deps.repo.openFlockDoc(flockDocId);
-      return handle.flock.txn(() => {
+      const result = handle.flock.txn(() => {
         const existing = handle.flock.get([...key]);
         if (existing !== undefined) {
           return { inserted: false, value: existing };
@@ -231,12 +240,15 @@ export function createDirectWorkspaceWriter(deps: DirectWorkspaceWriterDeps): Wo
         handle.flock.put([...key], value as Parameters<typeof handle.flock.put>[1]);
         return { inserted: true, value };
       });
+      if (result.inserted) await flushFlock();
+      return result;
     },
 
     async flockRowDelete(flockDocId, key) {
       const handle = await deps.repo.openFlockDoc(flockDocId);
       handle.flock.delete([...key]);
       handle.flock.commit();
+      await flushFlock();
     },
 
     async appendSessionTurn(sessionId, entry, dispatch) {

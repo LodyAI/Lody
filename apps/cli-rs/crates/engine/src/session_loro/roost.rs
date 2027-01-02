@@ -34,8 +34,9 @@ pub(crate) use roost_index::ReplyBackfillRegistry;
 pub(in crate::session_loro) use roost_repair::repair_roost_user_turn_status_if_matches;
 #[cfg(test)]
 pub(in crate::session_loro) use roost_repair::roost_test_take_projection_count;
-pub(in crate::session_loro) use roost_repair::{
-    RoostPendingDelta, roost_read_event_cursor, roost_read_pending_delta,
+pub(crate) use roost_repair::{
+    RoostPendingDelta, enter_projection_reason, roost_has_completed_assistant_ended_at,
+    roost_read_event_cursor, roost_read_pending_delta,
 };
 #[cfg(test)]
 pub(in crate::session_loro) use roost_repair::{
@@ -1090,15 +1091,13 @@ fn decode_raw_turn_record(item: &Value, strict: bool) -> Result<Option<RawTurnRe
         })
         .unwrap_or(1);
     let sealed = turn.get("sealed").and_then(Value::as_bool).unwrap_or(false);
-    let sealed_hash = turn
-        .get("sealed_hash")
-        .and_then(Value::as_str)
+    let flag = |k| turn.get(k).and_then(Value::as_bool).unwrap_or(true);
+    let body_verified = flag("body_verified");
+    let sealed_hash = (sealed && body_verified && flag("hash_verified"))
+        .then(|| turn.get("sealed_hash").and_then(Value::as_str))
+        .flatten()
         .filter(|s| is_hex_bytes(s, 32))
         .map(ToOwned::to_owned);
-    let body_verified = turn
-        .get("body_verified")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
     let mut parents = Vec::new();
     if let Some(arr) = turn.get("parents").and_then(Value::as_array) {
         for p in arr {
@@ -1738,7 +1737,7 @@ fn read_room_projection_with(
 ) -> PortResult<RoomProjectionState> {
     #[cfg(test)]
     roost_repair::count_projection_call();
-    lody_telemetry::tracing::debug!("Roost full room projection");
+    let (proj_caller, proj_reason) = roost_repair::current_projection_reason();
     let mut before: Option<String> = None;
     let mut turn_ids: Vec<String> = Vec::new();
     let mut seen_turn_ids: HashSet<String> = HashSet::new();
@@ -1827,6 +1826,7 @@ fn read_room_projection_with(
     for chunk in turn_ids.chunks(ROOST_READ_PAGE_LIMIT) {
         read_raw_turn_batch_with(hub, workspace_id, room, chunk, &mut raw_turns, strict)?;
     }
+    lody_telemetry::tracing::debug!(room_id = %room.id, strict, turns = turn_ids.len(), caller = proj_caller, reason = proj_reason, "Roost full room projection");
     project_raw_turns(raw_turns, strict).map_err(strict_read_error)
 }
 

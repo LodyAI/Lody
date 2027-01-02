@@ -5,10 +5,13 @@ Binding guidelines live in [AGENTS.md](AGENTS.md).
 ## Navigation
 
 `SETTINGS_NAV_SECTIONS` in `settings-tabs.tsx` orders the nav for both the
-desktop modal and the mobile category list: an untitled personal top (account
-entry, Preferences), Workspace, Agent, Usage & billing, and an untitled About at
-the bottom. Groups are by purpose and frequency, not by who owns a setting; a
-group with no visible entry is not drawn. Settings opens on Preferences.
+desktop modal and the mobile category list: Personal (account entry row and
+Preferences), Workspace, Agent, Usage & billing, and an untitled About at the
+bottom. Groups are by purpose and frequency, not by who owns a setting; a
+group with no visible entry is not drawn. Desktop draws the account entry as a
+nav row with a trailing chevron; on mobile the account entry is a card above
+the list and the personal section keeps no heading. Settings opens on
+Preferences.
 
 A tab with `parent` is a sub-page: it keeps its route, tab id and deep-link name,
 is not a nav entry, and is opened from a `SettingsSubpageRow` on its parent page

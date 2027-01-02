@@ -124,7 +124,7 @@ describe('desktop settings navigation', () => {
     await renderNav('preferences');
 
     expect(navGroups()).toEqual([
-      { heading: null, items: ['account', 'preferences'] },
+      { heading: 'Personal', items: ['account', 'preferences'] },
       { heading: 'Workspace', items: ['workspace', 'people', 'machines', 'projects', 'github'] },
       { heading: 'Agent', items: ['agents', 'mcp', 'agent-roles', 'prompt-shortcuts', 'memory'] },
       { heading: 'Usage & billing', items: ['ai-usage', 'billing'] },

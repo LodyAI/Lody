@@ -968,3 +968,67 @@ it('signs respondSessionPermission with canonical prompt binding and fails close
     },
   ]);
 });
+
+it('waits for repo.flush() before resolving Flock row mutations so reloads cannot drop newly added projects', async () => {
+  const flock = new Flock('ws:mf:machine-a');
+  let releaseFlush: () => void = () => {};
+  let flushCalls = 0;
+  let flushShouldFail = false;
+  const repo = {
+    openFlockDoc: async () => ({
+      flock,
+      syncOnce: async () => ({}),
+    }),
+    flush: () => {
+      flushCalls += 1;
+      if (flushShouldFail) return Promise.reject(new Error('flush failed'));
+      return new Promise<void>((resolve) => {
+        releaseFlush = resolve;
+      });
+    },
+  };
+  const writer = createDirectWorkspaceWriter({ repo } as never);
+  const key = ['localProject', 'proj-1'] as const;
+
+  let settled = false;
+  const putPromise = writer
+    .flockRowPutIfAbsent('ws:mf:machine-a', key, { id: 'proj-1' })
+    .then((r) => {
+      settled = true;
+      return r;
+    });
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(flushCalls).toBe(1);
+  expect(settled).toBe(false);
+  releaseFlush();
+  await expect(putPromise).resolves.toEqual({ inserted: true, value: { id: 'proj-1' } });
+  expect(settled).toBe(true);
+
+  // Absent insert no-op must not flush unnecessarily.
+  await expect(
+    writer.flockRowPutIfAbsent('ws:mf:machine-a', key, { id: 'proj-other' })
+  ).resolves.toEqual({ inserted: false, value: { id: 'proj-1' } });
+  expect(flushCalls).toBe(1);
+
+  // Update no-op must not flush; real update must wait for flush.
+  await expect(writer.flockRowUpdate('ws:mf:machine-a', key, () => undefined)).resolves.toBe(false);
+  expect(flushCalls).toBe(1);
+
+  flushShouldFail = true;
+  await expect(
+    writer.flockRowUpdate('ws:mf:machine-a', key, (row) => ({
+      ...(row as object),
+      name: 'Updated',
+    }))
+  ).rejects.toThrow('flush failed');
+  expect(flushCalls).toBe(2);
+
+  await expect(writer.flockRowPut('ws:mf:machine-a', key, { id: 'proj-2' })).rejects.toThrow(
+    'flush failed'
+  );
+  expect(flushCalls).toBe(3);
+
+  await expect(writer.flockRowDelete('ws:mf:machine-a', key)).rejects.toThrow('flush failed');
+  expect(flushCalls).toBe(4);
+});

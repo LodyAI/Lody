@@ -913,8 +913,8 @@ impl DesktopWindow {
             .await
             .ok()
             .map(|(_, root)| root);
-        if let Some(root_val) = local_root.as_ref() {
-            if root_val
+        if let Some(root_val) = local_root.as_ref()
+            && (root_val
                 .get("mq")
                 .and_then(Value::as_array)
                 .is_some_and(|mq| {
@@ -927,10 +927,9 @@ impl DesktopWindow {
                     .is_some_and(|rows| {
                         rows.iter()
                             .any(|row| row.get("inputId").and_then(Value::as_str) == Some(input_id))
-                    })
-            {
-                return Ok(PlaintextCloudReceipt::Accepted);
-            }
+                    }))
+        {
+            return Ok(PlaintextCloudReceipt::Accepted);
         }
         let remote_configured = runtime.workspace_remote_attached(ws);
         match lookup_roost_user_turn(
@@ -2100,7 +2099,6 @@ mod tests {
     #[tokio::test]
     async fn machine_supports_session_queue_operations_avoids_full_meta_scan_at_2000_sessions() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::Instant;
 
         let ws = WorkspaceId("ws-scan-bench".to_owned());
         let mut meta_entries: Vec<FlockStateEntry> = Vec::with_capacity(20_010);
@@ -2224,14 +2222,12 @@ mod tests {
             Arc::new(VirtualClock::new(1_760_000_000_000)),
         ));
 
-        let started = Instant::now();
         let supports = super::machine_supports_session_queue_operations(&runtime, &ws, "m1").await;
-        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         let full = full_meta_scans.load(Ordering::SeqCst);
         let pref = prefix_meta_scans.load(Ordering::SeqCst);
         let rows = rows_scanned.load(Ordering::SeqCst);
         eprintln!(
-            "[bench:2000-sessions-meta-fallback] supports={supports} full_meta_scans={full} prefix_meta_scans={pref} rows_scanned={rows} elapsed_ms={elapsed_ms:.2}"
+            "[bench:2000-sessions-meta-fallback] supports={supports} full_meta_scans={full} prefix_meta_scans={pref} rows_scanned={rows}"
         );
 
         assert!(supports);

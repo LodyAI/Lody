@@ -5,6 +5,10 @@ use crate::error::{PortError, PortErrorKind, PortResult};
 use crate::identity::{
     LocalProjectId, MachineId, SessionId, TurnId, UserId, WorkspaceId, WorkspaceSecurityMode,
 };
+pub use crate::local_queue_edit::{
+    LocalDraftChange, LocalDraftEdit, LocalDraftSaveContent, LocalQueueEditOp, LocalQueueOp,
+    LocalQueueState,
+};
 use crate::machine_monitor::MachineMonitorSampler;
 use crate::workspace_bundle::{
     WorkspaceBundleApplyRoomRequest, WorkspaceBundleEngineExport, WorkspaceBundleImportPlanRequest,
@@ -155,77 +159,6 @@ pub struct QueuedDraftItem {
     pub author_user_id: UserId,
     pub prompt_text: String,
     pub signature_hex: Option<String>,
-}
-
-/// The only edits exposed to a window. Commands never carry replacement content.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LocalDraftChange {
-    Withdraw,
-    Move { before: Option<String> },
-    Send,
-    Promote { interrupt_expected_turn_id: Option<TurnId> },
-}
-
-/// Optional structured updates for `LocalDraftEdit::Save`. Omitted fields preserve existing state.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LocalDraftSaveContent {
-    pub text: String,
-    pub quotes: Option<Vec<Value>>,
-    pub input_blocks: Option<Vec<Value>>,
-    pub run_config: Option<Value>,
-    pub operation_id: Option<String>,
-}
-
-/// Window-facing edit commands. Server mints or derives `edit_token` and checks CAS fields.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LocalDraftEdit {
-    Start { edit_token: String, allow_replay: bool },
-    Renew { edit_token: String, expected_started_at: u64 },
-    Save {
-        edit_token: String,
-        expected_started_at: u64,
-        expected_version: String,
-        content: LocalDraftSaveContent,
-    },
-    Cancel { edit_token: String, expected_started_at: u64 },
-}
-
-/// CAS-protected queue draft edit operations under the session doc lock.
-#[derive(Clone, Copy)]
-pub enum LocalQueueEditOp<'a> {
-    Start { cid: &'a str, edit_token: &'a str, allow_replay: bool, now_ms: u64 },
-    Renew { cid: &'a str, edit_token: &'a str, expected_started_at: u64, now_ms: u64 },
-    Save {
-        cid: &'a str,
-        edit_token: &'a str,
-        expected_started_at: u64,
-        expected_version: &'a str,
-        content: &'a LocalDraftSaveContent,
-        now_ms: u64,
-    },
-    Cancel { cid: &'a str, edit_token: &'a str, expected_started_at: u64, now_ms: u64 },
-}
-
-/// Operations on an authenticated local human's draft. The queue container ID
-/// and user input ID must both match when changing a stored row.
-#[derive(Clone, Copy)]
-pub enum LocalQueueOp<'a> {
-    Lookup { expected: Option<&'a Value> },
-    Enqueue { item: &'a Value, first: bool },
-    LinkSteer { assistant_id: &'a str },
-    PauseAfterStop,
-    Withdraw { cid: &'a str },
-    Move { cid: &'a str, before: Option<&'a str> },
-    Send { cid: &'a str, timestamp: &'a str, resumed_id: Option<&'a str> },
-}
-
-/// A retained human receipt alone never proves the message reached history.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LocalQueueState {
-    Missing,
-    Receipt,
-    Queued,
-    Changed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2274,6 +2207,30 @@ pub trait DataPlaneSyncPort: Send + Sync {
             .rev()
             .find(|entry| entry.get("id").and_then(Value::as_str) == Some(entry_id)))
     }
+    /// Plaintext event cursor (`None` when unavailable/encrypted).
+    fn roost_read_event_cursor(&self, _ws: &WorkspaceId, _sid: &str) -> PortResult<Option<u64>> {
+        Ok(None)
+    }
+    /// User business IDs touched since `after_cursor` for plaintext late-repair (`NeedFullScan` when uncertain).
+    fn roost_read_late_repair_delta(
+        &self,
+        _ws: &WorkspaceId,
+        _sid: &str,
+        _after: u64,
+        _max: usize,
+        _known: &std::collections::BTreeSet<String>,
+    ) -> PortResult<RoostLateRepairDelta> {
+        Ok(RoostLateRepairDelta::NeedFullScan)
+    }
+    /// `Some(true)` if an indexed plaintext assistant for `user_turn_id` has numeric `endedAt`, `Some(false)` if confirmed none, `None` when uncertain.
+    fn roost_has_completed_assistant_ended_at(
+        &self,
+        _ws: &WorkspaceId,
+        _sid: &str,
+        _tid: &str,
+    ) -> PortResult<Option<bool>> {
+        Ok(None)
+    }
 
     fn roost_read_raw_entry_records(
         &self,
@@ -2710,6 +2667,15 @@ pub struct AgentRepublishStep {
     pub next_timer_ms: Option<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoostLateRepairDelta {
+    Unchanged,
+    Applied {
+        next_cursor: u64,
+        touched_user_biz_ids: Vec<String>,
+    },
+    NeedFullScan,
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoostRawEntryRecord {

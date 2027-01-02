@@ -22,6 +22,7 @@ pub(in crate::session_loro) fn roost_replace_tail_locked(
         room: &room,
         owner_b64: &owner_b64,
     };
+    let _proj_guard = roost_repair::enter_projection_reason("roost_tail::replace_tail", "scan");
     let mut projection = read_room_projection(hub, workspace_id, &room)?;
     // A history upsert can retain the same business ID while the runtime
     // stops the old agent. Check the actual input under the document lock,

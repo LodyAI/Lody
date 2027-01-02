@@ -1021,6 +1021,10 @@ mod delete_session_tests {
         assert_eq!(count_keep, 1);
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test seed helper mirrors the operations table columns"
+    )]
     fn seed_op_with_result(
         conn: &Connection,
         op_id: &str,

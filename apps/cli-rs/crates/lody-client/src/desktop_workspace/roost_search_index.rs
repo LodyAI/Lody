@@ -2128,7 +2128,10 @@ async fn sync_one_session_strict(
                 let mut raw_turns: Vec<RawRoostTurn> = Vec::with_capacity(fetched.len());
                 for t in fetched.into_values() {
                     let lower = t.turn_id.to_ascii_lowercase();
-                    if encrypted && t.sealed && !(t.body_verified && t.hash_verified) {
+                    let unverified_sealed = t.sealed
+                        && (!t.body_verified
+                            || ((encrypted || t.parents.is_empty()) && !t.hash_verified));
+                    if unverified_sealed {
                         // Retracted/suppressed turns must always be deleted even if unverified.
                         if !suppressed.contains(&lower) {
                             unverified_turn_ids.insert(lower);
@@ -2284,7 +2287,9 @@ async fn sync_one_session_strict(
     let mut raw_turns: Vec<RawRoostTurn> = Vec::with_capacity(fetched_map.len());
     for t in fetched_map.into_values() {
         let lower = t.turn_id.to_ascii_lowercase();
-        if encrypted && t.sealed && !(t.body_verified && t.hash_verified) {
+        let unverified_sealed = t.sealed
+            && (!t.body_verified || ((encrypted || t.parents.is_empty()) && !t.hash_verified));
+        if unverified_sealed {
             if !suppressed.contains(&lower) {
                 unverified_turn_ids.insert(lower);
             }
@@ -2647,10 +2652,11 @@ async fn run_background_worker(
             );
         }
 
-        if !has_retry && state.snapshot.lock().is_none() {
-            if try_exit_worker(&state, &data_dir, &workspace_id, worker_id, &cancel).await {
-                return;
-            }
+        if !has_retry
+            && state.snapshot.lock().is_none()
+            && try_exit_worker(&state, &data_dir, &workspace_id, worker_id, &cancel).await
+        {
+            return;
         }
     }
 }

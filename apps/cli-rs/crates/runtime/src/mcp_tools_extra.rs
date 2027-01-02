@@ -2188,10 +2188,7 @@ fn withdraw_input(
         }
     };
     let row = if roost {
-        dp.roost_read_raw_entries(workspace, &meta.id)?
-            .into_iter()
-            .rev()
-            .find(|row| row["id"] == tid)
+        dp.roost_read_raw_entry(workspace, &meta.id, tid)?
     } else {
         dp.read_loro_session_history_entry(workspace, &meta.id, tid)?
     };
@@ -2219,10 +2216,7 @@ fn withdraw_input(
             return Ok(("withdrawn", Some(room_for_meta(roost))));
         }
         let promoted_row = if roost {
-            dp.roost_read_raw_entries(workspace, &meta.id)?
-                .into_iter()
-                .rev()
-                .find(|row| row["id"] == tid)
+            dp.roost_read_raw_entry(workspace, &meta.id, tid)?
         } else {
             dp.read_loro_session_history_entry(workspace, &meta.id, tid)?
         };

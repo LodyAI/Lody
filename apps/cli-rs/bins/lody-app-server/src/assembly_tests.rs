@@ -10,28 +10,6 @@ use std::sync::atomic::AtomicUsize;
 #[path = "../../../crates/backend/tests/support/fake_rooms.rs"]
 mod fake_rooms;
 
-/// Reopens a data directory whose hub was just suspended or dropped, waiting for `files.lock`.
-/// `loro-repo`'s `DirFiles` relies on `close()` rather than explicit `unlock()`, so a child process
-/// forked by a parallel test can keep the open-file-description flock held until `execve()`.
-async fn reopen_engine_hub(data_dir: &Path, machine_id: MachineId) -> Arc<LoroEngineHub> {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            match LoroEngineHub::open_dir(data_dir, machine_id.clone()) {
-                Err(err)
-                    if err
-                        .message()
-                        .contains("in use by another engine (files.lock is locked)") =>
-                {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                opened => return opened.expect("LoroEngineHub must reopen cleanly"),
-            }
-        }
-    })
-    .await
-    .expect("files.lock released after hub drop")
-}
-
 fn test_host_env(
     data_dir: &Path,
     locks_dir: Option<&Path>,
@@ -1015,7 +993,8 @@ async fn assembled_server_acquires_storage_lease_before_engine_without_daemon_se
         clock.as_ref(),
     )
     .expect("online-host lease must be acquirable after AppServerState drops");
-    let reopened = reopen_engine_hub(&data_dir, MachineId("m-after-drop".to_string())).await;
+    let reopened = LoroEngineHub::open_dir(&data_dir, MachineId("m-after-drop".to_string()))
+        .expect("LoroEngineHub must reopen cleanly after AppServerState drops");
     drop(reopened);
     drop(reacquired);
 }
@@ -2681,7 +2660,8 @@ async fn failed_initial_agent_subsystem_enable_closes_storage_handles_and_releas
     )
     .expect("storage.lock must be released after failed assembly");
     let reopened =
-        reopen_engine_hub(&data_dir, MachineId("m-after-failed-assembly".to_string())).await;
+        LoroEngineHub::open_dir(&data_dir, MachineId("m-after-failed-assembly".to_string()))
+            .expect("LoroEngineHub must reopen cleanly after failed assembly");
     drop(reopened);
     drop(reacquired);
 }
