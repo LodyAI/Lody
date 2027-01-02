@@ -1,17 +1,6 @@
 import type { QueryResult, ReadonlyJsonValue } from '@lody/plugin-sdk/client';
+import { pluginQueryCacheKey, type PluginQueryCacheKey } from './identity';
 
-function canonical(value: ReadonlyJsonValue): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return '[' + value.map(canonical).join(',') + ']';
-  return (
-    '{' +
-    Object.entries(value)
-      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-      .map(([k, v]) => JSON.stringify(k) + ':' + canonical(v))
-      .join(',') +
-    '}'
-  );
-}
 interface ActiveQuery {
   id: string;
   target: string;
@@ -19,7 +8,7 @@ interface ActiveQuery {
   close: () => void;
 }
 export class PluginQueryRegistry {
-  private readonly entries = new Map<string, ActiveQuery>();
+  private readonly entries = new Map<PluginQueryCacheKey, ActiveQuery>();
   constructor(private readonly signal: AbortSignal) {
     signal.addEventListener(
       'abort',
@@ -37,7 +26,7 @@ export class PluginQueryRegistry {
     input: ReadonlyJsonValue,
     fetch: (signal: AbortSignal) => Promise<T>
   ) {
-    const key = JSON.stringify([id, scope, target, canonical(input)]);
+    const key = pluginQueryCacheKey(id, scope, target, input);
     type Handle = {
       getSnapshot: () => QueryResult<T>;
       subscribe: (listener: () => void) => () => void;

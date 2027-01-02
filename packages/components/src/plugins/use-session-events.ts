@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef } from 'react';
 import type { SessionHistory, SessionMeta } from '@lody/shared';
 import type { SessionRef, WorkspaceRef } from '@lody/plugin-sdk';
-import { clientPluginEvents } from './client-events';
+import { peekWorkspacePluginEvents } from './client-events';
 import { eventRefs, PluginTurnTransitions, type SessionIdentity } from './session-events';
 export function usePluginTurnEvents(
   workspaceId: string | null | undefined,
@@ -39,7 +39,7 @@ export function usePluginSessionSwitch(
     viewing.set(owner, { session: next, lease });
     const workspace = { workspaceId } as WorkspaceRef;
     if (prior?.session?.sessionId !== next?.sessionId)
-      clientPluginEvents.publish('ui.session.switched', {
+      peekWorkspacePluginEvents(workspaceId)?.publish('ui.session.switched', {
         workspace,
         session: next,
         previousSession: prior?.session,
@@ -49,7 +49,10 @@ export function usePluginSessionSwitch(
         if (viewing.get(owner)?.lease !== lease) return;
         viewing.delete(owner);
         if (next)
-          clientPluginEvents.publish('ui.session.switched', { workspace, previousSession: next });
+          peekWorkspacePluginEvents(workspaceId)?.publish('ui.session.switched', {
+            workspace,
+            previousSession: next,
+          });
       });
     };
   }, [owner, workspaceId, id, machine, project]);
@@ -83,7 +86,10 @@ export function usePluginSessionMetaEvents(
       if (session.isArchived) {
         archived.add(session.id);
         if (old?.id === workspaceId && old.seen.has(session.id) && !old.archived.has(session.id))
-          clientPluginEvents.publish('session.archived', eventRefs(workspaceId, session));
+          peekWorkspacePluginEvents(workspaceId)?.publish(
+            'session.archived',
+            eventRefs(workspaceId, session)
+          );
       }
       seen.set(session.id, status);
       if (old?.id !== workspaceId) continue;
@@ -91,12 +97,12 @@ export function usePluginSessionMetaEvents(
       if (prior === status) continue;
       const refs = eventRefs(workspaceId, session);
       if (!prior && Date.parse(session.createdAt) >= since)
-        clientPluginEvents.publish('session.created', {
+        peekWorkspacePluginEvents(workspaceId)?.publish('session.created', {
           ...refs,
           agentRoleId: session.agentRoleId,
         });
       if (prior && prior !== status)
-        clientPluginEvents.publish('session.status.changed', {
+        peekWorkspacePluginEvents(workspaceId)?.publish('session.status.changed', {
           ...refs,
           status,
           previousStatus: prior as typeof status,

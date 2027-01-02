@@ -1,6 +1,6 @@
 import { clientStorage } from './client-storage';
-import { clientDiagnostics } from './client-diagnostics';
 import { createPluginAppearance } from './appearance';
+import { pluginStorageScopeKey } from './identity';
 import { createProductionSurfaces } from './surface-factory';
 
 import { useWorkspaceNavigation } from './workspace-navigation';
@@ -19,7 +19,6 @@ import {
   type PluginCallPort,
   type PluginMutationCaller,
 } from './query-bindings';
-import { clientPluginEvents } from './client-events';
 
 type Surfaces = Omit<
   ClientPluginRegistry,
@@ -67,31 +66,34 @@ export function createWorkspacePluginRegistry(
   owner: WorkspaceClientPlugins
 ): ClientCatalogInstallation['registry'] {
   return (files, signal, queries) => {
+    const currentEntry = () => owner.findInstallation(entry.sourceKey, entry.pluginId) ?? entry;
+    const activeRecord = currentEntry();
     const resolveMachine = (machineId: string, options?: { allowDisabled?: boolean }) => {
       signal.throwIfAborted();
       return owner.resolveMachine(entry.pluginId, machineId, options);
     };
     const port = routedPluginPort(entry.workspaceId, resolveMachine);
-    const assets = createPluginAssets(entry.dev.manifest.assets ?? [], files, signal);
+    const assets = createPluginAssets(activeRecord.dev.manifest.assets ?? [], files, signal);
     const readConfig = (project?: ProjectRef) => {
+      const live = currentEntry();
       if (
         project &&
-        (project.workspaceId !== entry.workspaceId ||
-          (!entry.readProject && project.machineId !== entry.dev.machineId))
+        (project.workspaceId !== live.workspaceId ||
+          (!live.readProject && project.machineId !== live.dev.machineId))
       )
         throw Error('Invalid project configuration target');
       return Object.freeze(
         Object.fromEntries(
-          Object.entries(entry.dev.manifest.config ?? {}).flatMap(([key, f]) => {
+          Object.entries(live.dev.manifest.config ?? {}).flatMap(([key, f]) => {
             if (f.type === 'secret' || f.scope === 'machine' || (f.scope === 'project' && !project))
               return [];
             const value =
               (f.scope === 'project'
-                ? (entry.readProject?.(project!.machineId, project!.projectId) ??
-                    entry.projectValues?.[project!.projectId])?.[key]
-                : entry.sourceKey === 'workspace'
-                  ? entry.clientPreferences?.[key]
-                  : (entry.clientPreferences?.[key] ?? entry.inspection?.preferences[key])) ??
+                ? (live.readProject?.(project!.machineId, project!.projectId) ??
+                    live.projectValues?.[project!.projectId])?.[key]
+                : live.sourceKey === 'workspace'
+                  ? live.clientPreferences?.[key]
+                  : (live.clientPreferences?.[key] ?? live.inspection?.preferences[key])) ??
               ('default' in f ? f.default : undefined);
             return value === undefined ? [] : [[key, value]];
           })
@@ -103,12 +105,12 @@ export function createWorkspacePluginRegistry(
       signal,
     });
     const surfaces = createProductionSurfaces(
-      entry,
+      activeRecord,
       signal,
       {
         storage: clientStorage(
           owner.storageNamespace,
-          JSON.stringify([entry.sourceKey, entry.pluginId]),
+          pluginStorageScopeKey(entry.sourceKey, entry.pluginId),
           signal
         ),
         port,
@@ -118,16 +120,21 @@ export function createWorkspacePluginRegistry(
         ...reads.bindings(
           signal,
           entry.pluginId,
-          entry.dev.manifest.permissions?.includes('unstable.rawState')
+          activeRecord.dev.manifest.permissions?.includes('unstable.rawState')
         ),
         useNavigation: () =>
-          useWorkspaceNavigation(entry.workspaceId, entry.dev.machineId, signal, entry.sourceKey),
+          useWorkspaceNavigation(
+            entry.workspaceId,
+            activeRecord.dev.machineId,
+            signal,
+            entry.sourceKey
+          ),
         useExecute: () =>
           usePluginCommandBindings(
             entry.workspaceId,
-            entry.dev.machineId,
+            activeRecord.dev.machineId,
             signal,
-            entry.dev.manifest.permissions ?? [],
+            activeRecord.dev.manifest.permissions ?? [],
             resolveMachine,
             entry.pluginId,
             {
@@ -139,9 +146,9 @@ export function createWorkspacePluginRegistry(
         useLodyCommand(target, command) {
           return usePluginCommandBindings(
             entry.workspaceId,
-            entry.dev.machineId,
+            activeRecord.dev.machineId,
             signal,
-            entry.dev.manifest.permissions ?? [],
+            activeRecord.dev.manifest.permissions ?? [],
             resolveMachine,
             entry.pluginId,
             {
@@ -156,11 +163,11 @@ export function createWorkspacePluginRegistry(
     );
     return {
       ...surfaces,
-      ...createPluginAppearance(entry, entry.dev.manifest, files, signal),
+      ...createPluginAppearance(activeRecord, activeRecord.dev.manifest, files, signal),
       signal,
       assets,
-      events: clientPluginEvents.subscribe(entry.workspaceId, signal, (e) =>
-        clientDiagnostics.report(entry, 'event_handler_failed', String(e))
+      events: owner.store.events.subscribe(entry.workspaceId, signal, (e) =>
+        owner.store.diagnostics.report(activeRecord, 'event_handler_failed', String(e))
       ),
       config: {
         get: <T extends Readonly<Record<string, ReadonlyJsonPrimitive>>>(project?: ProjectRef) =>

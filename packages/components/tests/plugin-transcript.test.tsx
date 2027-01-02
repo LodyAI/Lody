@@ -13,6 +13,8 @@ import {
   TranscriptMarkdown,
   TranscriptTool,
 } from '../src/plugins/transcript-surfaces';
+import { surfaceSourceKey } from '../src/plugins/identity';
+import '../src/plugins/settings-fields';
 it('keeps the selected block and its local input alive through 20 transcript deltas and fence closure', () => {
   const scope = new AbortController();
   const container = document.createElement('div');
@@ -460,7 +462,7 @@ it('renders inline unavailable state instead of crashing when switching PluginCo
 it('shows a visible error fallback instead of going blank when a settings page throws during render', async () => {
   const { scopedSlots, PluginInstallationSettings } = await import('../src/plugins/shell-surfaces');
   const scope = new AbortController();
-  const source = JSON.stringify(['broken', 'workspace', 'v1']);
+  const source = surfaceSourceKey({ pluginId: 'broken', sourceKey: 'workspace', digest: 'v1' });
   const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
   scopedSlots(
     'ws',
@@ -1216,7 +1218,8 @@ it('mounts workspace settings without a machine and restricts machine and projec
   const { scopedSlots, PluginInstallationSettings, ProjectPluginSettings } =
     await import('../src/plugins/shell-surfaces');
   const scope = new AbortController();
-  const source = (key: string) => JSON.stringify(['example', key, 'v1']);
+  const source = (key: string) =>
+    surfaceSourceKey({ pluginId: 'example', sourceKey: key, digest: 'v1' });
   const add = (key: string, machine: string) =>
     scopedSlots('ws', source(key), {} as never, scope.signal, machine, undefined, 'example', '1.0');
   add('workspace', 'workspace')(
@@ -2827,11 +2830,8 @@ it('preserves child-tab ?tab=<childId> in panel navigation, opens desktop plugin
   const { sessionMetaCacheAtom } = await import('../src/atoms/doc-meta');
   const { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } =
     await import('../src/atoms/workspace-context');
-  const {
-    settingsActiveTabAtom,
-    settingsDialogOpenAtom,
-    settingsPluginTargetAtom,
-  } = await import('../src/atoms/settings');
+  const { settingsActiveTabAtom, settingsDialogOpenAtom, settingsPluginTargetAtom } =
+    await import('../src/atoms/settings');
   const { ForceDesktopLayoutProvider } = await import('../src/hooks/use-mobile');
   const { SettingsStoryProviders } = await import('../src/stories/settings-story-shell');
   const { AuthenticatedConvexContext } = await import('../src/hooks/use-authenticated-convex');
@@ -2912,9 +2912,7 @@ it('preserves child-tab ?tab=<childId> in panel navigation, opens desktop plugin
     path: 'sessions/$sessionId',
     component: () => <div data-testid="session-route" />,
   });
-  const routeTree = rootRoute.addChildren([
-    workspaceRoute.addChildren([deckRoute, sessionRoute]),
-  ]);
+  const routeTree = rootRoute.addChildren([workspaceRoute.addChildren([deckRoute, sessionRoute])]);
   const history = createMemoryHistory({
     initialEntries: ['/acme/p/feedback-triage/deck'],
   });
@@ -3016,20 +3014,15 @@ it('preserves child-tab ?tab=<childId> in panel navigation, opens desktop plugin
 it('syncs machine readback/clearing, reactive project usePluginConfig, and instant workspace PluginConfigForm controls', async () => {
   await import('../src/i18n');
   const { projectConfigPrefix } = await import('@lody/shared');
-  const {
-    defineClientPlugin,
-    PluginConfigForm,
-    usePluginConfig,
-  } = await import('@lody/plugin-sdk/client');
+  const { defineClientPlugin, PluginConfigForm, usePluginConfig } =
+    await import('@lody/plugin-sdk/client');
   const {
     builtinClientCatalog,
     resetBuiltinClientPluginConfigCache,
     setBuiltinClientPluginEnabled,
   } = await import('../src/plugins/builtins/catalog');
-  const {
-    WorkspaceClientPlugins,
-    WorkspaceClientPluginsContext,
-  } = await import('../src/plugins/client-host-provider');
+  const { WorkspaceClientPlugins, WorkspaceClientPluginsContext } =
+    await import('../src/plugins/client-host-provider');
   const { PluginSecretEditorProvider } = await import('../src/plugins/settings-fields');
   const { RoutedSurface, PluginInstallationSettings } =
     await import('../src/plugins/shell-surfaces');
@@ -3254,9 +3247,7 @@ it('syncs machine readback/clearing, reactive project usePluginConfig, and insta
         changes: { templateId: 'next-template', bootstrapCommand: null },
       },
     ]);
-    const refreshedInputs = [
-      ...container.querySelectorAll<HTMLInputElement>('input[type="text"]'),
-    ];
+    const refreshedInputs = [...container.querySelectorAll<HTMLInputElement>('input[type="text"]')];
     expect(refreshedInputs.map((el) => el.value)).toEqual(['next-template', '']);
 
     // Optional secret can be cleared via the Clear button in SecretEditorDialog.
@@ -3301,5 +3292,321 @@ it('syncs machine readback/clearing, reactive project usePluginConfig, and insta
     container.remove();
     await owner.close();
     await otherOwner.close();
+  }
+});
+
+it('isolates per-kind shell and transcript channels so sidebar row updates and unrelated slots do not wake consumers', async () => {
+  const { useContext } = await import('react');
+  const { FileIconContext } = await import('../src/components/icons/file-icons/context');
+  const {
+    PluginComposerActions,
+    PluginFileIcons,
+    publishPluginSidebarRows,
+    RoutedSurface,
+    scopedSlots,
+  } = await import('../src/plugins/shell-surfaces');
+
+  const workspaceId = 'ws-channel-selectivity';
+  const scope = new AbortController();
+  const source = surfaceSourceKey({
+    pluginId: 'channel-probe',
+    sourceKey: 'workspace',
+    digest: 'v1',
+  });
+  const addShell = scopedSlots(
+    workspaceId,
+    source,
+    {} as never,
+    scope.signal,
+    undefined,
+    undefined,
+    'channel-probe',
+    '1.0.0'
+  );
+  addShell('screen', 'dashboard', () => <article>Dashboard</article>);
+
+  let routedRenders = 0;
+  let iconConsumerRenders = 0;
+  let composerActionsRenders = 0;
+  let markdownRenders = 0;
+  let toolRenders = 0;
+
+  const session = {
+    workspaceId,
+    machineId: 'm-1',
+    sessionId: 's-1',
+  } as import('@lody/plugin-sdk').SessionRef;
+
+  function RoutedProbe() {
+    routedRenders++;
+    return (
+      <RoutedSurface
+        workspaceId={workspaceId}
+        pluginId="channel-probe"
+        id="dashboard"
+        kind="screen"
+        params={{}}
+      />
+    );
+  }
+
+  function FileIconConsumer() {
+    iconConsumerRenders++;
+    const resolve = useContext(FileIconContext);
+    return <span>{resolve?.('diagram.board') ?? 'default-icon'}</span>;
+  }
+
+  function ComposerActionsProbe() {
+    composerActionsRenders++;
+    return (
+      <PluginComposerActions
+        session={session}
+        disabled={false}
+        attachFiles={() => {}}
+        insertText={() => {}}
+      />
+    );
+  }
+
+  function MarkdownProbe() {
+    markdownRenders++;
+    return (
+      <TranscriptMarkdown
+        target={{ session }}
+        turnId="t-1"
+        ordinal={0}
+        streaming={false}
+        text={'```chart\n1,2,3\n```'}
+        render={(t) => t}
+      />
+    );
+  }
+
+  function ToolProbe() {
+    toolRenders++;
+    return (
+      <TranscriptTool
+        target={{ session }}
+        call={{
+          toolCallId: 'tc-1',
+          toolName: 'bash',
+          acpKind: 'execute',
+          title: 'ls',
+          status: 'completed',
+          locations: [],
+        }}
+        raw={<span>raw-tool</span>}
+      />
+    );
+  }
+
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+
+  try {
+    await act(async () => {
+      root.render(
+        <>
+          <RoutedProbe />
+          <PluginFileIcons workspaceId={workspaceId}>
+            <FileIconConsumer />
+          </PluginFileIcons>
+          <ComposerActionsProbe />
+          <MarkdownProbe />
+          <ToolProbe />
+        </>
+      );
+    });
+
+    const baseline = {
+      routedRenders,
+      iconConsumerRenders,
+      composerActionsRenders,
+      markdownRenders,
+      toolRenders,
+    };
+    expect(container.textContent).toContain('Dashboard');
+
+    // Publishing and updating sidebar session rows must NEVER wake RoutedSurface, PluginFileIcons,
+    // PluginComposerActions, TranscriptMarkdown, or TranscriptTool.
+    let detachRows!: () => void;
+    await act(async () => {
+      detachRows = publishPluginSidebarRows(workspaceId, [
+        {
+          session,
+          title: 'Active conversation',
+          status: 'busy',
+          machinePresence: 'online',
+          isMine: true,
+          userId: 'u-1',
+          archived: false,
+          createdAt: 1,
+          updatedAt: 2,
+          pullRequests: [],
+        },
+      ]);
+    });
+    expect({
+      routedRenders,
+      iconConsumerRenders,
+      composerActionsRenders,
+      markdownRenders,
+      toolRenders,
+    }).toEqual(baseline);
+
+    await act(async () => {
+      detachRows();
+    });
+    expect({
+      routedRenders,
+      iconConsumerRenders,
+      composerActionsRenders,
+      markdownRenders,
+      toolRenders,
+    }).toEqual(baseline);
+
+    // Registering a sidebar header item must NOT wake screen, fileEditor, composer action, or transcript consumers.
+    await act(async () => {
+      addShell('header', 'sidebar-chip', () => <span>Header</span>);
+    });
+    expect({
+      routedRenders,
+      iconConsumerRenders,
+      composerActionsRenders,
+      markdownRenders,
+      toolRenders,
+    }).toEqual(baseline);
+
+    // Registering a transcript block fence renderer wakes TranscriptMarkdown without waking TranscriptTool.
+    const transcript = createTranscriptSurfaces(
+      {
+        workspaceId,
+        sourceKey: 'workspace',
+        dev: { machineId: 'm-1' },
+        pluginId: 'channel-probe',
+        digest: 'v1',
+      } as Parameters<typeof createTranscriptSurfaces>[0],
+      scope.signal,
+      { useLody: () => ({ drafts: { append: () => {} } }) } as never
+    );
+    await act(async () => {
+      transcript.messages.renderBlock({
+        id: 'chart',
+        languages: ['chart'],
+        Component: ({ code }) => <div data-testid="chart-block">{code.trim()}</div>,
+      });
+    });
+    expect(container.querySelector('[data-testid="chart-block"]')?.textContent).toBe('1,2,3');
+    expect(toolRenders).toBe(baseline.toolRenders);
+    expect(routedRenders).toBe(baseline.routedRenders);
+    expect(iconConsumerRenders).toBe(baseline.iconConsumerRenders);
+    expect(composerActionsRenders).toBe(baseline.composerActionsRenders);
+  } finally {
+    scope.abort();
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
+it('shares a single snapshot lease across equivalent targets with different property insertion orders', async () => {
+  const { snapshotBindings } = await import('../src/plugins/raw-snapshots');
+  const scope = new AbortController();
+  let openCalls = 0;
+  let releaseCalls = 0;
+  const rawDoc = { title: 'Canonical Lease' };
+
+  const source = {
+    identity: () => [rawDoc],
+    async open() {
+      openCalls++;
+      return {
+        identity: [rawDoc],
+        read: () => rawDoc,
+        release: () => {
+          releaseCalls++;
+        },
+      };
+    },
+  };
+
+  const bindings = snapshotBindings(
+    'ws-canonical-lease',
+    'probe',
+    scope.signal,
+    () => source,
+    () => () => {}
+  );
+
+  const targetA = {
+    kind: 'session-meta' as const,
+    session: {
+      workspaceId: 'ws-canonical-lease',
+      machineId: 'm-1',
+      sessionId: 's-1',
+    } as import('@lody/plugin-sdk').SessionRef,
+  };
+
+  // Reversed key order at both top level and nested `session` object.
+  const targetB = {
+    session: {
+      sessionId: 's-1',
+      machineId: 'm-1',
+      workspaceId: 'ws-canonical-lease',
+    } as import('@lody/plugin-sdk').SessionRef,
+    kind: 'session-meta' as const,
+  };
+
+  function ConsumerA() {
+    const res = bindings.useUnstableLodySnapshot(targetA, (s) => s.doc.title);
+    return (
+      <span data-testid="snap-a">{res.status === 'ready' ? String(res.data) : res.status}</span>
+    );
+  }
+
+  function ConsumerB() {
+    const res = bindings.useUnstableLodySnapshot(targetB, (s) => s.doc.title);
+    return (
+      <span data-testid="snap-b">{res.status === 'ready' ? String(res.data) : res.status}</span>
+    );
+  }
+
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+
+  try {
+    await act(async () => {
+      root.render(
+        <>
+          <ConsumerA />
+          <ConsumerB />
+        </>
+      );
+    });
+    expect(container.querySelector('[data-testid="snap-a"]')?.textContent).toBe('Canonical Lease');
+    expect(container.querySelector('[data-testid="snap-b"]')?.textContent).toBe('Canonical Lease');
+    expect(openCalls).toBe(1);
+    expect(releaseCalls).toBe(0);
+
+    // Unmounting one consumer retains the shared lease for the remaining consumer.
+    await act(async () => {
+      root.render(
+        <>
+          {null}
+          <ConsumerB />
+        </>
+      );
+    });
+    expect(openCalls).toBe(1);
+    expect(releaseCalls).toBe(0);
+
+    // Unmounting the last consumer releases the shared lease once.
+    await act(async () => {
+      root.render(null);
+    });
+    expect(releaseCalls).toBe(1);
+  } finally {
+    scope.abort();
+    await act(async () => root.unmount());
+    container.remove();
   }
 });

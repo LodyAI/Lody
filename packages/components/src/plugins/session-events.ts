@@ -14,7 +14,7 @@ import type {
   ObservedToolCall,
   PendingInteractionSummary,
 } from '@lody/plugin-sdk';
-import { clientPluginEvents } from './client-events';
+import { peekWorkspacePluginEvents } from './client-events';
 const outcomeMetadata = z.record(z.string(), z.json()).nullable().optional();
 export function pluginInteractionOutcome(
   outcome: import('@lody/shared/message').PermissionOutcome
@@ -50,27 +50,25 @@ export function eventRefs(workspaceId: string, s: SessionIdentity) {
   };
 }
 export function messageSubmitted(workspaceId: string, s: SessionIdentity) {
+  const bus = peekWorkspacePluginEvents(workspaceId);
+  if (!bus) return;
   const { workspace, session, project } = eventRefs(workspaceId, s);
-  clientPluginEvents.publish('ui.message.submitted', { workspace, session, project });
+  bus.publish('ui.message.submitted', { workspace, session, project });
 }
 
 /**
  * Draft emptiness per Session. Keystrokes stay out of the plugin bus; only the two
  * transitions that change what a listener would do are published.
  */
-const draftHasTextBySession = new Map<string, boolean>();
-
 export function composerDraftChanged(
   workspaceId: string,
   s: SessionIdentity,
   hasText: boolean
 ): void {
-  const key = workspaceId + ':' + String(s.id);
-  if ((draftHasTextBySession.get(key) ?? false) === hasText) return;
-  if (hasText) draftHasTextBySession.set(key, true);
-  else draftHasTextBySession.delete(key);
+  const bus = peekWorkspacePluginEvents(workspaceId);
+  if (!bus || !bus.setDraftHasText(String(s.id), hasText)) return;
   const { workspace, session } = eventRefs(workspaceId, s);
-  clientPluginEvents.publish('ui.composer.draft', { workspace, session, hasText });
+  bus.publish('ui.composer.draft', { workspace, session, hasText });
 }
 interface SeenTurn {
   source: SessionHistory;
@@ -85,6 +83,7 @@ export class PluginTurnTransitions {
     this.seen = undefined;
   }
   observe(workspaceId: string, s: SessionIdentity, turns: readonly SessionHistory[]) {
+    const bus = peekWorkspacePluginEvents(workspaceId);
     const refs = eventRefs(workspaceId, s);
     const next = new Map<string, SeenTurn>();
     for (const turn of turns) {
@@ -98,21 +97,20 @@ export class PluginTurnTransitions {
       const fact: SeenTurn = { source: turn, done, tools: new Map(), waiting: new Set() };
       next.set(turn.id, fact);
       const ids = { turnId: turn.id, userTurnId: turn.userTurnId };
-      if (this.seen && !old)
-        clientPluginEvents.publish('session.turn.started', { ...refs, ...ids });
+      if (this.seen && !old) bus?.publish('session.turn.started', { ...refs, ...ids });
       for (const item of turn.items ?? []) {
         if (item.type !== 'tool_call') continue;
         const tool = toolFact(item);
         fact.tools.set(tool.toolCallId, tool.status);
         const prev = old?.tools.get(tool.toolCallId);
         if (this.seen && !prev)
-          clientPluginEvents.publish('session.tool.started', {
+          bus?.publish('session.tool.started', {
             ...refs,
             turnId: turn.id,
             toolCall: { ...tool, status: 'running' },
           });
         if (this.seen && tool.status !== 'running' && prev !== tool.status)
-          clientPluginEvents.publish('session.tool.completed', {
+          bus?.publish('session.tool.completed', {
             ...refs,
             turnId: turn.id,
             toolCall: tool,
@@ -132,11 +130,11 @@ export class PluginTurnTransitions {
               kind: o.kind ?? undefined,
             })),
           };
-          clientPluginEvents.publish('session.waiting_input', { ...refs, interaction });
+          bus?.publish('session.waiting_input', { ...refs, interaction });
         }
       }
       if (this.seen && done && !old?.done)
-        clientPluginEvents.publish('session.turn.completed', {
+        bus?.publish('session.turn.completed', {
           ...refs,
           ...ids,
           stopReason:

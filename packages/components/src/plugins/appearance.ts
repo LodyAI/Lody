@@ -4,6 +4,7 @@ import type { PluginManifest } from '@lody/shared/plugins/manifest-schema';
 import { resolveVSCodeThemeSync } from '../lib/vscode-theme/vscode-theme-loader';
 import type { LodyResolvedVSCodeTheme } from '../lib/vscode-theme/vscode-theme-schemas';
 import type { StaticAssetFiles } from './client-host';
+import { themePaletteKey, type ThemePaletteKey } from './identity';
 import { pluginSafeMode } from './safe-mode';
 
 type Palette = {
@@ -11,7 +12,7 @@ type Palette = {
   tokens?: PluginThemeTokens;
 };
 const listeners = new Set<() => void>();
-const palettes = new Map<string, Palette>();
+const palettes = new Map<ThemePaletteKey, Palette>();
 let selected: Palette | undefined;
 export const getActivePluginPalette = () => selected;
 export function subscribePluginPalette(fn: () => void) {
@@ -27,15 +28,13 @@ function select(value?: Palette) {
 }
 export const resetPluginPalette = () => select();
 type Key = { workspaceId: string; sourceKey: string; pluginId: string };
-const themeKey = (key: Key, id: string) =>
-  JSON.stringify([key.workspaceId, key.sourceKey, key.pluginId, id]);
 export function activatePluginTheme(key: Key, id: string) {
-  const palette = palettes.get(themeKey(key, id));
+  const palette = palettes.get(themePaletteKey(key, id));
   if (!palette || pluginSafeMode()) throw Error('Plugin theme unavailable');
   select(palette);
 }
 export function isPluginThemeActive(key: Key, id: string): boolean {
-  return selected?.theme.id === themeKey(key, id);
+  return selected?.theme.id === themePaletteKey(key, id);
 }
 export function deactivatePluginTheme(key: Key, id: string) {
   if (isPluginThemeActive(key, id)) select();
@@ -47,7 +46,7 @@ export function createPluginAppearance(
   signal: AbortSignal
 ): Pick<ClientPluginRegistry, 'themes' | 'styles'> {
   const styles = new Map<string, HTMLStyleElement>();
-  const owned = new Map<string, Palette>();
+  const owned = new Map<ThemePaletteKey, Palette>();
   const decoder = new TextDecoder('utf-8', { fatal: true });
   const check = () => {
     signal.throwIfAborted();
@@ -68,7 +67,7 @@ export function createPluginAppearance(
   );
   function addTheme(spec: PluginThemeContribution) {
     check();
-    const id = themeKey(key, spec.id);
+    const id = themePaletteKey(key, spec.id);
     if (owned.has(id)) throw Error('Duplicate plugin theme');
     const seed = 'seed' in spec ? spec.seed : undefined;
     const path = spec.path ?? 'theme.json';

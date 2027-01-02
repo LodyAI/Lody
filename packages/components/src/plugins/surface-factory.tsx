@@ -2,10 +2,7 @@ import { useContext, useSyncExternalStore } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { usePluginNavigation } from './routed-navigation';
 import { settingsFields } from './settings-fields';
-import {
-  useWorkspaceClientPlugins,
-  WorkspaceClientPluginsContext,
-} from './client-host-provider';
+import { useWorkspaceClientPlugins, WorkspaceClientPluginsContext } from './client-host-provider';
 import { pluginUi } from './plugin-ui';
 import { clientDiagnostics } from './client-diagnostics';
 import { composerContributions } from './composer-contributions';
@@ -21,6 +18,7 @@ import { getIpcServices } from '../lib/electron-ipc-client';
 import { scopedSlots, PluginRowDecorations } from './shell-surfaces';
 import type { SurfaceFactory } from './workspace-plugin-registry';
 import { activatePluginTheme } from './appearance';
+import { surfaceSourceKey } from './identity';
 import { createTranscriptSurfaces } from './transcript-surfaces';
 const styles = stylex.create({
   indentedRow: (paddingInlineStart: string) => ({
@@ -35,7 +33,7 @@ const noSubscribe = () => () => {};
 const zero = () => 0;
 export const createProductionSurfaces: SurfaceFactory = (entry, signal, hooks, assets) => {
   const contributions = composerContributions(entry.workspaceId, entry.pluginId, signal);
-  const source = JSON.stringify([entry.pluginId, entry.sourceKey, entry.digest]);
+  const source = surfaceSourceKey(entry);
   const workspace = { workspaceId: entry.workspaceId } as WorkspaceRef;
 
   const bindings: ClientHostBindings = {
@@ -88,12 +86,6 @@ export const createProductionSurfaces: SurfaceFactory = (entry, signal, hooks, a
     },
     useUnstableLodySnapshot: hooks.useUnstableLodySnapshot,
     usePluginConfig: (project) => {
-      if (
-        project &&
-        (project.workspaceId !== entry.workspaceId ||
-          (!entry.readProject && project.machineId !== entry.dev.machineId))
-      )
-        throw Error('Invalid project configuration target');
       const featureOwner = useWorkspaceClientPlugins();
       const contextOwner = useContext(WorkspaceClientPluginsContext);
       const owner = featureOwner ?? contextOwner;
@@ -102,9 +94,16 @@ export const createProductionSurfaces: SurfaceFactory = (entry, signal, hooks, a
         owner?.snapshot ?? zero,
         owner?.snapshot ?? zero
       );
+      const currentEntry = owner?.findInstallation(entry.sourceKey, entry.pluginId) ?? entry;
+      if (
+        project &&
+        (project.workspaceId !== currentEntry.workspaceId ||
+          (!currentEntry.readProject && project.machineId !== currentEntry.dev.machineId))
+      )
+        throw Error('Invalid project configuration target');
       return {
         values: Object.fromEntries(
-          Object.entries(entry.dev.manifest.config ?? {})
+          Object.entries(currentEntry.dev.manifest.config ?? {})
             .filter(
               ([, f]) =>
                 f.type !== 'secret' && f.scope !== 'machine' && (f.scope !== 'project' || !!project)
@@ -112,19 +111,21 @@ export const createProductionSurfaces: SurfaceFactory = (entry, signal, hooks, a
             .map(([k, f]) => [
               k,
               (f.scope === 'project'
-                ? (entry.readProject?.(project!.machineId, project!.projectId) ??
-                    entry.projectValues?.[project!.projectId])?.[k]
-                : entry.sourceKey === 'workspace'
-                  ? entry.clientPreferences?.[k]
-                  : (entry.clientPreferences?.[k] ?? entry.inspection?.preferences[k])) ??
+                ? (currentEntry.readProject?.(project!.machineId, project!.projectId) ??
+                    currentEntry.projectValues?.[project!.projectId])?.[k]
+                : currentEntry.sourceKey === 'workspace'
+                  ? currentEntry.clientPreferences?.[k]
+                  : (currentEntry.clientPreferences?.[k] ??
+                    currentEntry.inspection?.preferences[k])) ??
                 ('default' in f ? f.default : undefined),
             ])
         ) as never,
         set: async (k, v) => {
           signal.throwIfAborted();
+          const liveEntry = owner?.findInstallation(entry.sourceKey, entry.pluginId) ?? entry;
           const key = String(k);
-          const field = Object.hasOwn(entry.dev.manifest.config ?? {}, key)
-            ? entry.dev.manifest.config?.[key]
+          const field = Object.hasOwn(liveEntry.dev.manifest.config ?? {}, key)
+            ? liveEntry.dev.manifest.config?.[key]
             : undefined;
           if (typeof k !== 'string' || !field) {
             return unavailable();
@@ -135,26 +136,25 @@ export const createProductionSurfaces: SurfaceFactory = (entry, signal, hooks, a
           }
           if (field.scope === 'project') {
             if (!project) throw Error('Project configuration target required');
-            const destination = entry;
-            if (!destination.configureProject) throw Error('Project configuration unavailable');
-            await destination.configureProject(project.machineId, project.projectId, {
+            if (!liveEntry.configureProject) throw Error('Project configuration unavailable');
+            await liveEntry.configureProject(project.machineId, project.projectId, {
               [key]: (clearing ? null : v) as string | number | boolean | null,
             });
             return;
           }
-          if (entry.configureClient) {
+          if (liveEntry.configureClient) {
             if (field.type === 'secret' || field.scope === 'machine') return unavailable();
-            await entry.configureClient({
+            await liveEntry.configureClient({
               [key]: (clearing ? null : v) as string | number | boolean | null,
             });
             return;
           }
-          if (!entry.control || field.type === 'secret' || field.scope === 'machine')
+          if (!liveEntry.control || field.type === 'secret' || field.scope === 'machine')
             return unavailable();
-          const nextInspection = await entry.control('configure', {
+          const nextInspection = await liveEntry.control('configure', {
             [key]: (clearing ? null : v) as string | number | boolean | null,
           });
-          owner?.applyMachineInspection(entry.sourceKey, entry.pluginId, nextInspection);
+          owner?.applyMachineInspection(liveEntry.sourceKey, liveEntry.pluginId, nextInspection);
         },
       };
     },

@@ -2,50 +2,154 @@ import { extractPromptPreviewFromInputBlocks, type SessionInputBlock } from '@lo
 import type { ClientPluginRegistry } from '@lody/plugin-sdk/client';
 
 import { isLeadingSlashCommandPrompt } from '../lib/leading-slash-command';
+
 type Handler = Parameters<ClientPluginRegistry['composer']['beforeSend']>[0];
-const hooks = new Set<{ workspace: string; signal: AbortSignal; value: Handler }>();
-export function registerComposerTransform(workspace: string, signal: AbortSignal, value: Handler) {
-  signal.throwIfAborted();
-  const entry = { workspace, signal, value };
-  hooks.add(entry);
-  signal.addEventListener('abort', () => hooks.delete(entry), { once: true });
-}
-export function hasComposerTransforms(workspace: string) {
-  return [...hooks].some((e) => e.workspace === workspace);
-}
-async function transformComposerText(workspace: string, text: string, cancelled: AbortSignal) {
-  const expires = performance.now() + 3000;
-  const deadline = AbortSignal.timeout(3000);
-  cancelled.throwIfAborted();
-  for (const owner of [...hooks]) {
-    if (owner.workspace !== workspace) continue;
-    const signal = AbortSignal.any([cancelled, owner.signal, deadline]);
-    signal.throwIfAborted();
-    let rejectAbort!: () => void;
-    const aborted = new Promise<never>((_, reject) => {
-      rejectAbort = () => reject(signal.reason);
-    });
-    signal.addEventListener('abort', rejectAbort, { once: true });
-    try {
-      const result = await Promise.race([
-        Promise.resolve().then(() => {
-          signal.throwIfAborted();
-          return owner.value({ text, signal });
-        }),
-        aborted,
-      ]);
-      signal.throwIfAborted();
-      if (performance.now() >= expires)
-        throw new DOMException('Plugin transformation timed out', 'TimeoutError');
-      if (result !== undefined) {
-        if (typeof result !== 'string') throw Error('Invalid plugin draft transformation');
-        text = result;
-      }
-    } finally {
-      signal.removeEventListener('abort', rejectAbort);
-    }
+
+export class ComposerTransformRegistry {
+  private readonly hooks = new Set<{ signal: AbortSignal; value: Handler }>();
+  private owner: object | null = null;
+
+  bindOwner(owner: object): void {
+    this.owner = owner;
   }
-  return text;
+
+  hasOwner(): boolean {
+    return this.owner !== null;
+  }
+
+  isEmpty(): boolean {
+    return this.hooks.size === 0;
+  }
+
+  register(signal: AbortSignal, value: Handler, onEmpty?: () => void): void {
+    signal.throwIfAborted();
+    const entry = { signal, value };
+    this.hooks.add(entry);
+    signal.addEventListener(
+      'abort',
+      () => {
+        this.hooks.delete(entry);
+        if (this.hooks.size === 0) onEmpty?.();
+      },
+      { once: true }
+    );
+  }
+
+  hasTransforms(): boolean {
+    for (const entry of this.hooks) {
+      if (!entry.signal.aborted) return true;
+    }
+    return false;
+  }
+
+  async transformText(text: string, cancelled: AbortSignal): Promise<string> {
+    const expires = performance.now() + 3000;
+    const deadline = AbortSignal.timeout(3000);
+    cancelled.throwIfAborted();
+    for (const owner of [...this.hooks]) {
+      const signal = AbortSignal.any([cancelled, owner.signal, deadline]);
+      signal.throwIfAborted();
+      let rejectAbort!: () => void;
+      const aborted = new Promise<never>((_, reject) => {
+        rejectAbort = () => reject(signal.reason);
+      });
+      signal.addEventListener('abort', rejectAbort, { once: true });
+      try {
+        const result = await Promise.race([
+          Promise.resolve().then(() => {
+            signal.throwIfAborted();
+            return owner.value({ text, signal });
+          }),
+          aborted,
+        ]);
+        signal.throwIfAborted();
+        if (performance.now() >= expires)
+          throw new DOMException('Plugin transformation timed out', 'TimeoutError');
+        if (result !== undefined) {
+          if (typeof result !== 'string') throw Error('Invalid plugin draft transformation');
+          text = result;
+        }
+      } finally {
+        signal.removeEventListener('abort', rejectAbort);
+      }
+    }
+    return text;
+  }
+
+  dispose(): void {
+    this.hooks.clear();
+    this.owner = null;
+  }
+}
+
+const registries = new Map<string, ComposerTransformRegistry>();
+
+export function acquireWorkspaceTransformRegistry(
+  workspaceId: string,
+  owner: object
+): ComposerTransformRegistry {
+  const existing = registries.get(workspaceId);
+  if (existing && !existing.hasOwner()) {
+    existing.bindOwner(owner);
+    return existing;
+  }
+  const registry = new ComposerTransformRegistry();
+  registry.bindOwner(owner);
+  registries.set(workspaceId, registry);
+  return registry;
+}
+
+export function releaseWorkspaceTransformRegistry(
+  workspaceId: string,
+  registry: ComposerTransformRegistry
+): void {
+  if (registries.get(workspaceId) === registry) {
+    registries.delete(workspaceId);
+  }
+  registry.dispose();
+}
+
+export function getWorkspaceTransformRegistry(workspaceId: string): ComposerTransformRegistry {
+  let registry = registries.get(workspaceId);
+  if (!registry) {
+    registry = new ComposerTransformRegistry();
+    registries.set(workspaceId, registry);
+  }
+  return registry;
+}
+
+export function peekWorkspaceTransformRegistry(
+  workspaceId: string
+): ComposerTransformRegistry | undefined {
+  return registries.get(workspaceId);
+}
+
+export function registerComposerTransform(
+  workspace: string,
+  signal: AbortSignal,
+  value: Handler
+): void {
+  const registry = getWorkspaceTransformRegistry(workspace);
+  registry.register(signal, value, () => {
+    if (!registry.hasOwner() && registry.isEmpty() && registries.get(workspace) === registry) {
+      registries.delete(workspace);
+    }
+  });
+}
+
+export function hasComposerTransforms(workspace: string): boolean {
+  return peekWorkspaceTransformRegistry(workspace)?.hasTransforms() ?? false;
+}
+
+async function transformComposerText(
+  workspace: string,
+  text: string,
+  cancelled: AbortSignal
+): Promise<string> {
+  cancelled.throwIfAborted();
+  const registry = peekWorkspaceTransformRegistry(workspace);
+  if (!registry) return text;
+  return registry.transformText(text, cancelled);
 }
 
 /** Run only after mention expansion and first-turn instructions have produced the execution text. */
@@ -64,6 +168,7 @@ export async function prepareComposerText(
   if (canonical === effective) return { changed: false, text: effective };
   if (confirm(canonical)) return { changed: true, text: canonical };
 }
+
 export function confirmPluginPrompt(text: string) {
   return window.confirm(`Send this plugin-modified message?\n\n${text}`);
 }
