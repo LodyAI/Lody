@@ -716,21 +716,12 @@ fn parse_question_meta(meta: Option<&Value>) -> Option<Value> {
         } else {
             1
         };
-        let mut out = Map::new();
-        out.insert("source".to_string(), json!(source));
-        out.insert("version".to_string(), json!(version));
-        out.insert("questions".to_string(), Value::Array(questions));
-        out.insert("allowCustomAnswer".to_string(), json!(allow_custom_answer));
-        if source == "lody"
-            && let Some(secs) = finite_number(raw.get("autoResolveAtEpochSeconds"))
-        {
-            out.insert("autoResolveAt".to_string(), json!(secs * 1000.0));
-        } else if source != "claude"
-            && let Some(ms) = finite_number(raw.get("autoResolveAt"))
-        {
-            out.insert("autoResolveAt".to_string(), json!(ms));
-        }
-        return Some(Value::Object(out));
+        return Some(json!({
+            "source": source,
+            "version": version,
+            "questions": questions,
+            "allowCustomAnswer": allow_custom_answer,
+        }));
     }
     None
 }

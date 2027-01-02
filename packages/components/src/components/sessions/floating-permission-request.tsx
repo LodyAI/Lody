@@ -1013,7 +1013,6 @@ export function FloatingPermissionRequest({
                       sending?.requestId === requestKey(entry) ? sending.optionId : null
                     }
                     error={sendError?.requestId === requestKey(entry) ? sendError.message : null}
-                    isHeld={interactions?.isHeld(entry) ?? false}
                     onHold={interactions?.hold}
                     onRespond={respond}
                   />
@@ -1068,7 +1067,6 @@ function QuestionRequest({
   isReady,
   sendingOptionId,
   error,
-  isHeld,
   onHold,
   onRespond,
 }: {
@@ -1077,7 +1075,6 @@ function QuestionRequest({
   isReady: boolean;
   sendingOptionId: string | null;
   error: string | null;
-  isHeld: boolean;
   onHold?: (entry: PendingPermission) => void;
   onRespond: (
     entry: PendingPermission,
@@ -1106,17 +1103,24 @@ function QuestionRequest({
     return { answerOptionId: answer, cancelOptionId: cancel };
   }, [permission.options]);
 
+  const pendingAction =
+    sendingOptionId === null
+      ? null
+      : sendingOptionId === answerOptionId
+        ? 'submit'
+        : sendingOptionId === cancelOptionId
+          ? 'cancel'
+          : null;
+
   return (
     <AskUserQuestionCard
       meta={meta}
       mode={{
         kind: 'interactive',
         isReady,
-        disabled: false,
         error,
         initialDrafts: stored?.drafts,
         initialPageIndex: stored?.pageIndex,
-        autoResolvePaused: Boolean(stored?.engaged || isHeld),
         onDraftsChange: (drafts, pageIndex) => {
           setAskUserQuestionDraft(sessionId, permission.requestId, {
             sessionId,
@@ -1131,8 +1135,7 @@ function QuestionRequest({
           markAskUserQuestionDraftEngaged(sessionId, permission.requestId, meta);
           onHold?.(entry);
         },
-        isPendingSubmit: sendingOptionId !== null && sendingOptionId === answerOptionId,
-        isPendingCancel: sendingOptionId !== null && sendingOptionId === cancelOptionId,
+        pendingAction,
         onSubmit: (answers: AskUserQuestionAnswers) => {
           if (!answerOptionId) return;
           void onRespond(

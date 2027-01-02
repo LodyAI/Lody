@@ -3,11 +3,10 @@
 use lody_kernel::{
     FinalizationContext, FinalizationStage, FrozenTurnInvocation, Generation, InboxAdmitOutcome,
     KernelAction, KernelEvent, NativeSessionActivity, SessionPhase, SessionState, SteerOutcome,
-    TurnOutcome, TurnSourceKind, WarmAgentHandle, effective_permission_timeout_ms,
-    plan_finalization, step,
+    TurnOutcome, TurnSourceKind, WarmAgentHandle, plan_finalization, step,
 };
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// Deterministic SplitMix64 PRNG (zero external crates).
 struct SplitMix64 {
@@ -80,7 +79,7 @@ struct ReferenceModel {
     now_ms: u64,
     active_generation: Option<Generation>,
     active_turn_id: Option<String>,
-    pending_permissions: BTreeMap<String, Option<u64>>,
+    pending_permissions: BTreeSet<String>,
     retired_turns: BTreeSet<String>,
     known_turns: BTreeSet<String>,
     cancelling: bool,
@@ -119,11 +118,7 @@ impl ReferenceModel {
             SessionPhase::Running(r) => {
                 self.active_generation = Some(r.generation);
                 self.active_turn_id = Some(r.invocation.turn_id.clone());
-                self.pending_permissions = r
-                    .pending_permissions
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.deadline_ms))
-                    .collect();
+                self.pending_permissions = r.pending_permissions.keys().cloned().collect();
                 self.cancelling = r.cancelling;
             }
             SessionPhase::Settling {
@@ -372,7 +367,7 @@ fn assert_step_invariants(
     ) && !prev_model.archived
     {
         if !prev_model.pending_permissions.is_empty() && !prev_model.cancelling {
-            for req_id in prev_model.pending_permissions.keys() {
+            for req_id in &prev_model.pending_permissions {
                 assert!(
                     actions.iter().any(|a| matches!(
                         a,
@@ -409,64 +404,47 @@ fn assert_step_invariants(
         }
     }
 
-    // Invariant D: Permission timeout matches effective_permission_timeout_ms and auto-releases on expiry.
+    // Invariant D: Permissions are recorded on request and never auto-released by AdvanceClock.
     if !prev_model.archived
         && let KernelEvent::AgentRequestedPermission {
             generation,
             request_id,
-            requested_at_ms,
-            auto_resolve_at_ms,
             ..
         } = event
         && let SessionPhase::Running(prev_r) = &prev_state.phase
         && prev_r.generation == *generation
         && !prev_r.cancelling
     {
-        let expected_timeout = effective_permission_timeout_ms(
-            prev_state.permission_timeout_ms,
-            *auto_resolve_at_ms,
-            *requested_at_ms,
-        );
-        let expected_deadline = expected_timeout.map(|ms| requested_at_ms.saturating_add(ms));
         let SessionPhase::Running(next_r) = &next_state.phase else {
             panic!("Running state must stay Running after permission request");
         };
-        let stored = next_r
-            .pending_permissions
-            .get(request_id)
-            .expect("permission must be stored");
-        assert_eq!(stored.deadline_ms, expected_deadline);
+        assert!(
+            next_r.pending_permissions.contains_key(request_id),
+            "permission must be stored"
+        );
         assert!(actions.iter().any(|a| matches!(
             a,
             KernelAction::PublishPermissionPrompt {
                 request_id: rid,
-                deadline_ms,
                 ..
-            } if rid == request_id && *deadline_ms == expected_deadline
+            } if rid == request_id
         )));
     }
 
     if !prev_model.archived
-        && let KernelEvent::AdvanceClock { now_ms } = event
+        && let KernelEvent::AdvanceClock { .. } = event
         && matches!(prev_state.phase, SessionPhase::Running(_))
     {
-        let expired: Vec<String> = prev_model
-            .pending_permissions
-            .iter()
-            .filter(|&(_, deadline)| deadline.is_some_and(|dl| *now_ms >= dl))
-            .map(|(id, _)| id.clone())
-            .collect();
-        for req_id in &expired {
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::CancelPendingPermission { .. })),
+            "AdvanceClock must never auto-cancel pending permissions"
+        );
+        for req_id in &prev_model.pending_permissions {
             assert!(
-                actions.iter().any(|a| matches!(
-                    a,
-                    KernelAction::CancelPendingPermission { request_id, .. } if request_id == req_id
-                )),
-                "expired permission {req_id} must auto-release at now_ms={now_ms}"
-            );
-            assert!(
-                !next_state.has_pending_permission(req_id),
-                "expired permission {req_id} must be removed from state"
+                next_state.has_pending_permission(req_id),
+                "pending permission {req_id} must stay open across AdvanceClock"
             );
         }
     }
@@ -494,7 +472,6 @@ fn reference_model_50_seeds_x_200_steps_satisfies_all_invariants() {
         let mut rng = SplitMix64::new(seed);
         let workspace_encrypted = seed_idx % 3 == 0;
         let mut state = SessionState::new(format!("sess_{seed_idx}"), workspace_encrypted, 0);
-        state.permission_timeout_ms = Some(1_000 + (rng.gen_range(5) as u64) * 500);
         let mut model = ReferenceModel::default();
 
         for step_idx in 0..200usize {
@@ -620,23 +597,17 @@ fn reference_model_50_seeds_x_200_steps_satisfies_all_invariants() {
                         covered_ops.insert("PermissionRequested");
                         model.perm_seq += 1;
                         let generation = model.active_generation.unwrap_or(Generation(1));
-                        let auto_resolve_at_ms = if rng.gen_bool() {
-                            Some(model.now_ms + 200 + (rng.gen_range(15) as u64) * 100)
-                        } else {
-                            None
-                        };
                         KernelEvent::AgentRequestedPermission {
                             generation,
                             request_id: format!("perm_{seed_idx}_{}", model.perm_seq),
                             tool_call_id: format!("tc_{}", model.perm_seq),
                             requested_at_ms: model.now_ms,
-                            auto_resolve_at_ms,
                         }
                     }
                     OpKind::PermissionReplied => {
                         covered_ops.insert("PermissionReplied");
                         let request_id = if let Some(existing) =
-                            model.pending_permissions.keys().next().cloned()
+                            model.pending_permissions.iter().next().cloned()
                         {
                             existing
                         } else {
@@ -650,16 +621,9 @@ fn reference_model_50_seeds_x_200_steps_satisfies_all_invariants() {
                     }
                     OpKind::AdvanceClock => {
                         covered_ops.insert("AdvanceClock");
-                        let next_now = if let Some(min_deadline) =
-                            state.earliest_permission_deadline_ms()
-                            && rng.gen_bool()
-                        {
-                            min_deadline.saturating_add(rng.gen_range(50) as u64)
-                        } else {
-                            model
-                                .now_ms
-                                .saturating_add(100 + (rng.gen_range(8) as u64) * 250)
-                        };
+                        let next_now = model
+                            .now_ms
+                            .saturating_add(100 + (rng.gen_range(8) as u64) * 250);
                         KernelEvent::AdvanceClock { now_ms: next_now }
                     }
                     OpKind::AgentEventVisible => {

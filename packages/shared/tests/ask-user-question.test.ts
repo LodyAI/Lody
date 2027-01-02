@@ -18,27 +18,6 @@ import { markAssistantTurnFinished } from '../src/session-data/assistant-finaliz
 import type { SessionEntry } from '../src/session-data/domain';
 
 describe('AskUserQuestion permission metadata', () => {
-  const meta = {
-    claudeCode: {
-      requestType: 'askUserQuestion',
-      askUserQuestion: {
-        version: 1,
-        allowCustomAnswer: true,
-        questions: [
-          {
-            question: 'Which database should we use?',
-            header: 'Database',
-            options: [
-              { label: 'Postgres', description: 'Use PostgreSQL' },
-              { label: 'SQLite', description: 'Use SQLite', preview: 'sqlite.db' },
-            ],
-            multiSelect: false,
-          },
-        ],
-      },
-    },
-  };
-
   it('uses stable answer keys without overwriting duplicate question text', () => {
     const questions = [
       {
@@ -297,7 +276,7 @@ describe('AskUserQuestion form elicitation bridge (Lody extension)', () => {
       },
       required: ['api_key'],
     },
-    _meta: { lody: { elicitation: { version: 1, autoResolveAfterSeconds: 60 } } },
+    _meta: { lody: { elicitation: { version: 1 } } },
   } as unknown as CreateElicitationRequest;
 
   it.each(['choice', 'free text'])(
@@ -367,9 +346,7 @@ describe('AskUserQuestion form elicitation bridge (Lody extension)', () => {
       if (item?.type !== 'tool_call') throw new Error('Missing persisted question');
       const restored = parseAskUserQuestionPermissionMeta(item.permissionRequest?._meta)!;
       expect(restored.questions).toEqual(parsed.meta.questions);
-      expect(getAskUserQuestionDisplayTitle(item.permissionRequest?._meta)).toBe(
-        'How should I proceed?'
-      );
+      expect(getAskUserQuestionDisplayTitle(restored)).toBe('How should I proceed?');
       expect(
         extractAskUserQuestionAnswersFromOutcome(restored, item.permissionRequest?.outcome)
       ).toEqual(answers);
@@ -383,38 +360,45 @@ describe('AskUserQuestion form elicitation bridge (Lody extension)', () => {
     }
   );
 
-  it('parses options, free text, secrets, Other fields, and automatic resolution', () => {
-    expect(parseAskUserQuestionElicitationRequest(request)).toEqual({
-      meta: {
-        source: 'lody',
-        version: 1,
-        allowCustomAnswer: true,
-        questions: [
-          {
-            id: 'next_step',
-            question: 'How should I proceed?',
-            header: 'Next step',
-            options: [
-              { label: 'Revise plan', description: 'Review edge cases first' },
-              { label: 'Start implementation' },
-            ],
-            multiSelect: false,
-            allowCustomAnswer: true,
+  it('parses options, free text, secrets, and Other fields while ignoring legacy deadline fields', () => {
+    const parsed = parseAskUserQuestionElicitationRequest({
+      ...request,
+      _meta: {
+        lody: {
+          elicitation: {
+            version: 1,
+            autoResolveAfterSeconds: 60,
+            autoResolveAtEpochSeconds: 1_700_000_000,
           },
-          {
-            id: 'api_key',
-            question: 'Which API key should I use?',
-            header: 'API key',
-            options: [],
-            multiSelect: false,
-            allowCustomAnswer: true,
-            isSecret: true,
-          },
-        ],
+        },
       },
-      fieldKeys: ['next_step', 'api_key'],
-      customFieldKeys: ['next_step__other', undefined],
-      autoResolutionMs: 60_000,
+    } as unknown as CreateElicitationRequest);
+    expect(parsed?.meta).toEqual({
+      source: 'lody',
+      version: 1,
+      allowCustomAnswer: true,
+      questions: [
+        {
+          id: 'next_step',
+          question: 'How should I proceed?',
+          header: 'Next step',
+          options: [
+            { label: 'Revise plan', description: 'Review edge cases first' },
+            { label: 'Start implementation' },
+          ],
+          multiSelect: false,
+          allowCustomAnswer: true,
+        },
+        {
+          id: 'api_key',
+          question: 'Which API key should I use?',
+          header: 'API key',
+          options: [],
+          multiSelect: false,
+          allowCustomAnswer: true,
+          isSecret: true,
+        },
+      ],
     });
   });
 
@@ -805,7 +789,8 @@ describe('Droid AskUser form', () => {
     expect(mirror.historyWriter.respondPermission('request', outcome)).toBe(true);
     const restoredDoc = new Loro();
     restoredDoc.import(doc.export({ mode: 'snapshot' }));
-    const item = open(restoredDoc).historyWriter.read('turn')?.items?.[0];
+    const replay = open(restoredDoc);
+    const item = replay.historyWriter.read('turn')?.items?.[0];
     if (item?.type !== 'tool_call') throw new Error('Missing persisted question');
     const restored = parseAskUserQuestionPermissionMeta(item.permissionRequest?._meta)!;
     expect(restored.questions).toEqual(elicitation.meta.questions);
@@ -820,6 +805,8 @@ describe('Droid AskUser form', () => {
       action: 'accept',
       content: { question_1: 'option_1', question_2: ['option_1'], question_3: 'Example' },
     });
+    replay.dispose();
+    mirror.dispose();
   });
 
   it('encodes custom text in the companion field, including alongside multiselect choices', () => {
@@ -994,7 +981,8 @@ describe('Antigravity ask_question form', () => {
     ).toBe(true);
     const peer = new Loro();
     peer.import(doc.export({ mode: 'snapshot' }));
-    const item = open(peer).historyWriter.read('turn')?.items?.[0];
+    const replay = open(peer);
+    const item = replay.historyWriter.read('turn')?.items?.[0];
     if (item?.type !== 'tool_call') throw new Error('Missing question');
     const restored = parseAskUserQuestionPermissionMeta(item.permissionRequest?._meta)!;
     expect(restored.questions).toEqual(elicitation.meta.questions);
@@ -1006,6 +994,8 @@ describe('Antigravity ask_question form', () => {
         outcome: item.permissionRequest!.outcome!,
       })
     ).toEqual({ action: 'accept', content: { q1: '2', q2: ['2'] } });
+    replay.dispose();
+    mirror.dispose();
   });
 
   it('declines ambiguous native forms without changing legacy or Core interpretation', () => {

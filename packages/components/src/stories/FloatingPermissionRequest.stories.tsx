@@ -12,6 +12,7 @@ import { runtimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms/workspace-context';
 import {
   getServerNow,
+  type AskUserQuestion as AskUserQuestionItem,
   type SessionId,
   type SessionDoc,
   type WorkspaceId,
@@ -133,17 +134,9 @@ export const TwoOptions: Story = {
   },
 };
 
-type AskQuestion = {
-  question: string;
-  header: string;
-  options: { label: string; description?: string; preview?: string }[];
-  multiSelect: boolean;
-};
-
 const makeAskHistory = (
-  questions: AskQuestion[],
-  allowCustomAnswer: boolean,
-  autoResolveAt?: number
+  questions: AskUserQuestionItem[],
+  allowCustomAnswer: boolean
 ): SessionDoc['history'] =>
   [
     {
@@ -163,30 +156,16 @@ const makeAskHistory = (
               { optionId: 'answer', name: 'Submit answers', kind: 'allow_once' },
               { optionId: 'cancel', name: 'Cancel', kind: 'reject_once' },
             ],
-            _meta:
-              autoResolveAt === undefined
-                ? {
-                    claudeCode: {
-                      requestType: 'askUserQuestion',
-                      askUserQuestion: {
-                        version: 1,
-                        allowCustomAnswer,
-                        questions,
-                      },
-                    },
-                  }
-                : {
-                    codex: {
-                      requestUserInput: {
-                        autoResolveAt,
-                        questions: questions.map((question, index) => ({
-                          ...question,
-                          id: `question-${index + 1}`,
-                          isOther: allowCustomAnswer,
-                        })),
-                      },
-                    },
-                  },
+            _meta: {
+              claudeCode: {
+                requestType: 'askUserQuestion',
+                askUserQuestion: {
+                  version: 1,
+                  allowCustomAnswer,
+                  questions,
+                },
+              },
+            },
           },
         },
       ],
@@ -214,28 +193,6 @@ export const AskUserQuestion: Story = {
         },
       ],
       true
-    ),
-  },
-};
-
-export const AskUserQuestionAutoContinue: Story = {
-  args: {
-    sessionId: SESSION_ID,
-    sessionStatus: { type: 'requestPermission' },
-    sessionHistory: makeAskHistory(
-      [
-        {
-          question: 'Which migration strategy should Codex use?',
-          header: 'Strategy',
-          options: [
-            { label: 'Phased rollout', description: 'Migrate one service at a time' },
-            { label: 'Single cutover', description: 'Migrate all services together' },
-          ],
-          multiSelect: false,
-        },
-      ],
-      true,
-      getServerNow() + 60_000
     ),
   },
 };

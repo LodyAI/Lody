@@ -213,7 +213,6 @@ async fn out_of_turn_commands_config_and_native_activity_persist_in_loro_runner(
         Arc::new(RwLock::new(None)),
         None,
         Duration::from_millis(100),
-        Duration::from_secs(60),
         Duration::from_millis(100),
     );
     let ws = WorkspaceId("ws_out".to_string());
@@ -496,7 +495,7 @@ async fn prepare_workdir_archive_race_preserves_worktree_and_ignored_files() {
         worktree: None,
         data_dir: None,
     };
-    let slot = Arc::new(Mutex::new(SessionSlot::new(sid, false, 60_000)));
+    let slot = Arc::new(Mutex::new(SessionSlot::new(sid, false)));
     let meta = LoroMetaSessionInfo {
         session_id: sid.to_string(),
         machine_id: "m_race".to_string(),
@@ -609,7 +608,6 @@ async fn recover_local_pre_acp_steer_propagates_promotion_failures_and_is_idempo
         Arc::new(RwLock::new(None)),
         None,
         Duration::from_millis(100),
-        Duration::from_secs(60),
         Duration::from_millis(100),
     );
     let ws = WorkspaceId("ws_pa_err".to_string());
@@ -947,7 +945,6 @@ fn setup_handoff_runner_with_dp(
         Arc::new(RwLock::new(None)),
         None,
         Duration::from_millis(60),
-        Duration::from_secs(60),
         Duration::from_millis(60),
     )
     .with_data_dir(Some(data_dir.to_path_buf()));
@@ -2238,7 +2235,6 @@ async fn notify_room_changed_meta_coalesces_bursts_and_runs_single_pass_lifecycl
         Arc::new(RwLock::new(None)),
         None,
         Duration::from_millis(50),
-        Duration::from_secs(60),
         Duration::from_millis(50),
     );
     let ws = WorkspaceId("ws_coalesce".to_string());
@@ -2560,7 +2556,6 @@ async fn meta_scan_unavailable_preserves_live_session_slot_and_skips_tombstone_w
         Arc::new(RwLock::new(None)),
         None,
         Duration::from_millis(50),
-        Duration::from_secs(60),
         Duration::from_millis(50),
     );
     let ws = WorkspaceId("ws_err".to_string());
@@ -2700,7 +2695,6 @@ async fn grok_always_approve_transition_resolves_card_agent_and_kernel_pending_s
         Arc::new(RwLock::new(None)),
         None,
         Duration::from_millis(100),
-        Duration::from_secs(60),
         Duration::from_millis(100),
     );
     let ws = WorkspaceId("ws_grok".to_string());
@@ -2800,7 +2794,6 @@ async fn grok_always_approve_transition_resolves_card_agent_and_kernel_pending_s
                         request_id: req_id.to_string(),
                         tool_call_id: tc_id.to_string(),
                         requested_at_ms: 100,
-                        auto_resolve_at_ms: None,
                     },
                 )
                 .await,
@@ -2892,7 +2885,6 @@ async fn grok_always_approve_transition_resolves_card_agent_and_kernel_pending_s
                     request_id: "req-late".to_string(),
                     tool_call_id: "tc-3".to_string(),
                     requested_at_ms: 200,
-                    auto_resolve_at_ms: None,
                 },
             )
             .await,
@@ -3058,7 +3050,6 @@ async fn native_work_delays_success_notification_until_settled_interrupted_or_su
         Arc::new(RwLock::new(None)),
         None,
         Duration::from_millis(50),
-        Duration::from_secs(60),
         Duration::from_millis(50),
     );
     let ws = WorkspaceId("ws_native_work".to_string());
@@ -3553,7 +3544,6 @@ async fn hold_interaction_clears_deadline_and_strips_auto_resolve_meta() {
         Arc::new(RwLock::new(None)),
         None,
         Duration::from_millis(100),
-        Duration::from_secs(60),
         Duration::from_millis(100),
     );
     let ws = WorkspaceId("ws_hold".to_string());
@@ -3627,7 +3617,6 @@ async fn hold_interaction_clears_deadline_and_strips_auto_resolve_meta() {
                     request_id: "req-hold".to_string(),
                     tool_call_id: "tc-hold".to_string(),
                     requested_at_ms: 1_000,
-                    auto_resolve_at_ms: Some(1_200),
                 },
             )
             .await,
@@ -3691,14 +3680,6 @@ async fn hold_interaction_clears_deadline_and_strips_auto_resolve_meta() {
         .await
         .expect("hold interaction");
     assert_eq!(held["disposition"], "held");
-    assert_eq!(
-        runner
-            .slot_for(&ws, sid)
-            .lock()
-            .state
-            .earliest_permission_deadline_ms(),
-        None
-    );
 
     let listed = runner
         .session_interactions(&ws, sid, &lody_app::SessionInteractionCommand::List)
@@ -3779,7 +3760,6 @@ async fn async_elicitation_survives_turn_end_accepts_respond_and_cancels_on_reti
         Arc::new(RwLock::new(None)),
         None,
         Duration::from_millis(100),
-        Duration::from_secs(60),
         Duration::from_millis(100),
     );
     let ws = WorkspaceId("ws_async".to_string());

@@ -180,7 +180,6 @@ pub(crate) enum ConnEvent {
         raw_id: Value,
         params: Value,
         property_order: Vec<String>,
-        now_ms: u64,
     },
     ReplyPermission {
         request_id: String,
@@ -615,7 +614,6 @@ impl ConnState {
                 raw_id,
                 params,
                 property_order,
-                now_ms,
             } => {
                 match &self.phase {
                     ConnPhase::Cancelling { .. } | ConnPhase::Closing { .. } => {
@@ -637,24 +635,16 @@ impl ConnState {
                             return Ok(effects);
                         };
                         let version = self.protocol_version().unwrap_or(AcpProtocolVersion::V1);
-                        let (tool_call_id, title, options, meta) =
-                            elicitation::build_bridged_permission_fields(
-                                &request_id,
-                                &params,
-                                &parsed,
-                                version,
-                                provider,
-                                now_ms,
-                            );
+                        let event = elicitation::build_bridged_permission_event(
+                            request_id.clone(),
+                            &params,
+                            &parsed,
+                            version,
+                            provider,
+                        );
                         self.pending_elicitations
-                            .insert(request_id.clone(), (raw_id, parsed));
-                        effects.push(ConnEffect::EmitEvent(AcpInboundEvent::PermissionRequest {
-                            request_id,
-                            tool_call_id,
-                            title,
-                            options,
-                            meta: Some(meta),
-                        }));
+                            .insert(request_id, (raw_id, parsed));
+                        effects.push(ConnEffect::EmitEvent(event));
                     }
                 }
                 Ok(effects)

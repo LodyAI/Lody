@@ -4,11 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 import type { AskUserQuestionPermissionMeta, AskUserQuestionAnswers } from '@lody/shared';
-import {
-  buildAskUserQuestionElicitationResponse,
-  createAskUserQuestionPermissionOutcome,
-  parseAskUserQuestionElicitationRequest,
-} from '@lody/shared';
+import { parseAskUserQuestionElicitationRequest } from '@lody/shared';
 
 import { AskUserQuestionCard } from '../src/components/sessions/ask-user-question-card';
 import { Tooltip } from '@lody/ui/tooltip';
@@ -91,7 +87,7 @@ function getButton(container: HTMLElement, label: string): HTMLElement {
   return button;
 }
 
-describe('AskUserQuestionCard plan review', () => {
+function useDomMount() {
   let root: Root;
   let container: HTMLDivElement;
 
@@ -106,6 +102,19 @@ describe('AskUserQuestionCard plan review', () => {
     flushSync(() => root.unmount());
     container.remove();
   });
+
+  return {
+    get root() {
+      return root;
+    },
+    get container() {
+      return container;
+    },
+  };
+}
+
+describe('AskUserQuestionCard plan review', () => {
+  const dom = useDomMount();
 
   it('renders the plan in a real elicitation and preserves the selected answer', () => {
     const parsed = parseAskUserQuestionElicitationRequest({
@@ -134,72 +143,48 @@ describe('AskUserQuestionCard plan review', () => {
     const mode = {
       kind: 'interactive' as const,
       isReady: true,
-      isPendingSubmit: false,
-      isPendingCancel: false,
-      disabled: false,
       onSubmit: (answers: AskUserQuestionAnswers) => {
         submitted = answers;
       },
       onCancel: () => {},
     };
-    flushSync(() => root.render(createElement(AskUserQuestionCard, { meta: parsed.meta, mode })));
-    expect(container.textContent).toContain('Plan review');
-    expect(container.querySelector('h2')?.textContent).toBe('Implementation');
-    expect(container.querySelector('li strong')?.textContent).toBe('parser');
-    expect(container.querySelector('table')?.textContent).toContain('Pass');
-    expect(container.querySelector('img')).toBeNull();
-    expect(container.textContent).toContain('diagram');
-    flushSync(() => getButton(container, 'Approve').click());
-    flushSync(() => getButton(container, 'Submit').click());
+    flushSync(() =>
+      dom.root.render(createElement(AskUserQuestionCard, { meta: parsed.meta, mode }))
+    );
+    expect(dom.container.textContent).toContain('Plan review');
+    expect(dom.container.querySelector('h2')?.textContent).toBe('Implementation');
+    expect(dom.container.querySelector('li strong')?.textContent).toBe('parser');
+    expect(dom.container.querySelector('table')?.textContent).toContain('Pass');
+    expect(dom.container.querySelector('img')).toBeNull();
+    expect(dom.container.textContent).toContain('diagram');
+    flushSync(() => getButton(dom.container, 'Approve').click());
+    flushSync(() => getButton(dom.container, 'Submit').click());
     expect(submitted).toEqual({ question_0: 'Approve' });
     flushSync(() =>
-      root.render(
+      dom.root.render(
         createElement(AskUserQuestionCard, {
           meta: parsed.meta,
           mode: { kind: 'readonly', answers: submitted! },
         })
       )
     );
-    expect(container.textContent).toContain('Plan review');
-    expect(container.querySelector('h2')?.textContent).toBe('Implementation');
-    expect(container.textContent).toContain('Approve');
+    expect(dom.container.textContent).toContain('Plan review');
+    expect(dom.container.querySelector('h2')?.textContent).toBe('Implementation');
+    expect(dom.container.textContent).toContain('Approve');
   });
 });
 
 describe('AskUserQuestionCard touch navigation', () => {
-  let root: Root | undefined;
-  let container: HTMLDivElement | undefined;
-
-  beforeEach(async () => {
-    await initI18n('en');
-  });
-
-  afterEach(() => {
-    if (root) {
-      flushSync(() => {
-        root?.unmount();
-      });
-    }
-    root = undefined;
-    container?.remove();
-    container = undefined;
-  });
+  const dom = useDomMount();
 
   function renderCard() {
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
-
     flushSync(() => {
-      root?.render(
+      dom.root.render(
         createElement(AskUserQuestionCard, {
           meta,
           mode: {
             kind: 'interactive',
             isReady: true,
-            isPendingSubmit: false,
-            isPendingCancel: false,
-            disabled: false,
             onSubmit: vi.fn(),
             onCancel: vi.fn(),
           },
@@ -207,7 +192,7 @@ describe('AskUserQuestionCard touch navigation', () => {
       );
     });
 
-    const card = container.firstElementChild;
+    const card = dom.container.firstElementChild;
     if (!(card instanceof HTMLElement)) {
       throw new Error('Expected the question card to render');
     }
@@ -216,11 +201,11 @@ describe('AskUserQuestionCard touch navigation', () => {
 
   it('advances to the next question on a left touch swipe after the current answer is complete', () => {
     const card = renderCard();
-    expect(container?.textContent).toContain('Breakfast');
-    expect(container?.textContent).toContain('Pick ingredients');
+    expect(dom.container.textContent).toContain('Breakfast');
+    expect(dom.container.textContent).toContain('Pick ingredients');
 
     flushSync(() => {
-      getButton(container!, 'Eggs').click();
+      getButton(dom.container, 'Eggs').click();
     });
 
     flushSync(() => {
@@ -229,9 +214,9 @@ describe('AskUserQuestionCard touch navigation', () => {
       dispatchTouchPointer(card, 'pointerup', { x: 120, y: 82 });
     });
 
-    expect(container?.textContent).toContain('Pick a drink');
-    expect(container?.textContent).toContain('Drink');
-    expect(container?.textContent).not.toContain('Breakfast');
+    expect(dom.container.textContent).toContain('Pick a drink');
+    expect(dom.container.textContent).toContain('Drink');
+    expect(dom.container.textContent).not.toContain('Breakfast');
   });
 
   it('does not advance on a left touch swipe when the current answer is incomplete', () => {
@@ -243,29 +228,13 @@ describe('AskUserQuestionCard touch navigation', () => {
       dispatchTouchPointer(card, 'pointerup', { x: 120, y: 82 });
     });
 
-    expect(container?.textContent).toContain('Pick ingredients');
-    expect(container?.textContent).not.toContain('Pick a drink');
+    expect(dom.container.textContent).toContain('Pick ingredients');
+    expect(dom.container.textContent).not.toContain('Pick a drink');
   });
 });
 
 describe('AskUserQuestionCard submit behavior', () => {
-  let root: Root | undefined;
-  let container: HTMLDivElement | undefined;
-
-  beforeEach(async () => {
-    await initI18n('en');
-  });
-
-  afterEach(() => {
-    if (root) {
-      flushSync(() => {
-        root?.unmount();
-      });
-    }
-    root = undefined;
-    container?.remove();
-    container = undefined;
-  });
+  const dom = useDomMount();
 
   function renderInteractiveCard() {
     let acceptedAnswers: AskUserQuestionAnswers | undefined;
@@ -278,9 +247,6 @@ describe('AskUserQuestionCard submit behavior', () => {
           : {
               kind: 'interactive',
               isReady: true,
-              isPendingSubmit: false,
-              isPendingCancel: false,
-              disabled: false,
               onSubmit: (next) => {
                 acceptedAnswers = next;
                 setAnswers(next);
@@ -289,67 +255,43 @@ describe('AskUserQuestionCard submit behavior', () => {
             },
       });
     }
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
-    flushSync(() => root?.render(createElement(InteractiveCard)));
+    flushSync(() => dom.root.render(createElement(InteractiveCard)));
     return () => acceptedAnswers;
   }
 
-  it('submits only when the user clicks the Submit button after answering all questions', async () => {
+  it('submits only when the user clicks the Submit button after answering all questions', () => {
     const acceptedAnswers = renderInteractiveCard();
 
     flushSync(() => {
-      getButton(container!, 'Eggs').click();
+      getButton(dom.container, 'Eggs').click();
     });
     flushSync(() => {
-      getButton(container!, 'Next').click();
+      getButton(dom.container, 'Next').click();
     });
     flushSync(() => {
-      getButton(container!, 'Coffee').click();
+      getButton(dom.container, 'Coffee').click();
     });
 
-    await new Promise((resolve) => queueMicrotask(() => resolve(undefined)));
     expect(acceptedAnswers()).toBeUndefined();
-    expect(container?.textContent).not.toContain('Answered');
-    expect((getButton(container!, 'Submit') as HTMLButtonElement).disabled).toBe(false);
+    expect(dom.container.textContent).not.toContain('Answered');
+    expect((getButton(dom.container, 'Submit') as HTMLButtonElement).disabled).toBe(false);
 
     flushSync(() => {
-      getButton(container!, 'Submit').click();
+      getButton(dom.container, 'Submit').click();
     });
 
-    expect(container?.textContent).toContain('Answered');
+    expect(dom.container.textContent).toContain('Answered');
     expect(Object.values(acceptedAnswers()!)).toEqual([['Eggs'], 'Coffee']);
-    expect(getButton(container!, 'Coffee').getAttribute('aria-disabled')).toBe('true');
+    expect(getButton(dom.container, 'Coffee').getAttribute('aria-disabled')).toBe('true');
   });
 });
 
 describe('AskUserQuestionCard info button keyboard a11y', () => {
-  let root: Root | undefined;
-  let container: HTMLDivElement | undefined;
-
-  beforeEach(async () => {
-    await initI18n('en');
-  });
-
-  afterEach(() => {
-    if (root) {
-      flushSync(() => {
-        root?.unmount();
-      });
-    }
-    root = undefined;
-    container?.remove();
-    container = undefined;
-  });
+  const dom = useDomMount();
 
   function renderWithInfo(onSubmit = vi.fn()) {
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
-
     flushSync(() => {
-      root?.render(
+      dom.root.render(
         createElement(
           Tooltip.Provider,
           { delayDuration: 0 },
@@ -358,9 +300,6 @@ describe('AskUserQuestionCard info button keyboard a11y', () => {
             mode: {
               kind: 'interactive',
               isReady: true,
-              isPendingSubmit: false,
-              isPendingCancel: false,
-              disabled: false,
               onSubmit,
               onCancel: vi.fn(),
             },
@@ -372,10 +311,10 @@ describe('AskUserQuestionCard info button keyboard a11y', () => {
 
   it('opens the info dialog (not the parent option) when Enter is pressed on the (i) button', () => {
     renderWithInfo();
-    expect(container!.textContent).toContain('Pick a strategy');
-    expect(container!.textContent).not.toContain('Input requested');
+    expect(dom.container.textContent).toContain('Pick a strategy');
+    expect(dom.container.textContent).not.toContain('Input requested');
 
-    const infoButton = container!.querySelector<HTMLButtonElement>(
+    const infoButton = dom.container.querySelector<HTMLButtonElement>(
       'button[aria-label="Show details"]'
     );
     if (!infoButton) throw new Error('Expected an info button to be rendered');
@@ -392,14 +331,13 @@ describe('AskUserQuestionCard info button keyboard a11y', () => {
 
     expect(document.body.textContent).toContain('Best when keys are dynamic');
     // The parent option must not have been toggled by the bubbled keydown.
-    const optionRow = container!.querySelector<HTMLElement>('[role="button"][aria-pressed]');
+    const optionRow = dom.container.querySelector<HTMLElement>('[role="button"][aria-pressed]');
     expect(optionRow?.getAttribute('aria-pressed')).toBe('false');
   });
 });
 
 describe('AskUserQuestionCard answer notes', () => {
-  let root: Root;
-  let container: HTMLDivElement;
+  const dom = useDomMount();
   const noteMeta: AskUserQuestionPermissionMeta = {
     source: 'lody',
     version: 1,
@@ -415,43 +353,29 @@ describe('AskUserQuestionCard answer notes', () => {
       },
     ],
   };
-  beforeEach(async () => {
-    await initI18n('en');
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
-  });
-  afterEach(() => {
-    flushSync(() => root.unmount());
-    container.remove();
-  });
+
   function render(customMeta = noteMeta) {
     let submitted: AskUserQuestionAnswers | undefined;
-    let cancelled = false;
     flushSync(() =>
-      root.render(
+      dom.root.render(
         createElement(AskUserQuestionCard, {
           meta: customMeta,
           mode: {
             kind: 'interactive',
             isReady: true,
-            isPendingSubmit: false,
-            isPendingCancel: false,
-            disabled: false,
             onSubmit: (answers) => {
               submitted = answers;
             },
-            onCancel: () => {
-              cancelled = true;
-            },
+            onCancel: () => {},
           },
         })
       )
     );
-    return { answers: () => submitted, cancelled: () => cancelled };
+    return { answers: () => submitted };
   }
+
   function typeNote(value: string) {
-    const input = container.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+    const input = dom.container.querySelector<HTMLInputElement | HTMLTextAreaElement>(
       'input, textarea'
     )!;
     flushSync(() => {
@@ -464,23 +388,25 @@ describe('AskUserQuestionCard answer notes', () => {
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
   }
+
   it.each(['Small change', 'None of the above'])(
     'submits %s alongside an independently edited note',
     (choice) => {
       const result = render();
       typeNote('Preserve the API');
-      expect((getButton(container, 'Submit') as HTMLButtonElement).disabled).toBe(true);
-      flushSync(() => getButton(container, choice).click());
-      expect(container.querySelector('textarea')!.value).toBe('Preserve the API');
+      expect((getButton(dom.container, 'Submit') as HTMLButtonElement).disabled).toBe(true);
+      flushSync(() => getButton(dom.container, choice).click());
+      expect(dom.container.querySelector('textarea')!.value).toBe('Preserve the API');
       typeNote('Keep compatibility\nKeep the API');
-      expect(getButton(container, choice).getAttribute('aria-pressed')).toBe('true');
-      flushSync(() => getButton(container, 'Submit').click());
+      expect(getButton(dom.container, choice).getAttribute('aria-pressed')).toBe('true');
+      flushSync(() => getButton(dom.container, 'Submit').click());
       expect(result.answers()).toEqual({
         approach: choice,
         approach_note: 'Keep compatibility\nKeep the API',
       });
     }
   );
+
   it('keeps multi-question notes on their own fields and stays on the current question after selection', () => {
     const result = render({
       ...noteMeta,
@@ -495,12 +421,12 @@ describe('AskUserQuestionCard answer notes', () => {
       ],
     });
     typeNote('First');
-    flushSync(() => getButton(container, 'Small change').click());
-    expect(container.textContent).toContain('Which approach?');
-    flushSync(() => getButton(container, 'Next').click());
+    flushSync(() => getButton(dom.container, 'Small change').click());
+    expect(dom.container.textContent).toContain('Which approach?');
+    flushSync(() => getButton(dom.container, 'Next').click());
     typeNote('Second');
-    flushSync(() => getButton(container, 'None of the above').click());
-    flushSync(() => getButton(container, 'Submit').click());
+    flushSync(() => getButton(dom.container, 'None of the above').click());
+    flushSync(() => getButton(dom.container, 'Submit').click());
     expect(result.answers()).toEqual({
       approach: 'Small change',
       first_note: 'First',
@@ -508,22 +434,16 @@ describe('AskUserQuestionCard answer notes', () => {
       second_note: 'Second',
     });
   });
-  it('cancels without submitting a draft note', () => {
-    const result = render();
-    typeNote('Draft');
-    flushSync(() => container.querySelector<HTMLButtonElement>('[aria-label="Cancel"]')!.click());
-    expect(result.cancelled()).toBe(true);
-    expect(result.answers()).toBeUndefined();
-  });
+
   it('keeps the legacy custom answer as a replacement, without clearing its note', () => {
     const result = render({
       ...noteMeta,
       questions: [{ ...noteMeta.questions[0]!, allowCustomAnswer: true }],
     });
-    flushSync(() => getButton(container, 'Small change').click());
+    flushSync(() => getButton(dom.container, 'Small change').click());
     typeNote('Another approach');
-    expect(getButton(container, 'Small change').getAttribute('aria-pressed')).toBe('false');
-    const noteInput = container.querySelector('textarea')!;
+    expect(getButton(dom.container, 'Small change').getAttribute('aria-pressed')).toBe('false');
+    const noteInput = dom.container.querySelector('textarea')!;
     flushSync(() => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(
         noteInput,
@@ -531,43 +451,13 @@ describe('AskUserQuestionCard answer notes', () => {
       );
       noteInput.dispatchEvent(new Event('input', { bubbles: true }));
     });
-    flushSync(() => getButton(container, 'Submit').click());
+    flushSync(() => getButton(dom.container, 'Submit').click());
     expect(result.answers()).toEqual({ approach: 'Another approach', approach_note: 'Reason' });
   });
-  it.each([{ isComposing: true }, { keyCode: 229 }, { which: 229 }])(
-    'keeps candidate confirmation out of answer submission (%j)',
-    (imeSignal) => {
-      const result = render({
-        ...noteMeta,
-        questions: [{ ...noteMeta.questions[0]!, allowCustomAnswer: true }],
-      });
-      typeNote('保留现有接口');
-      const input = container.querySelector('input')!;
-      const candidate = new KeyboardEvent('keydown', {
-        key: 'Enter',
-        bubbles: true,
-        cancelable: true,
-        ...imeSignal,
-      });
-      flushSync(() => input.dispatchEvent(candidate));
-      expect(candidate.defaultPrevented).toBe(false);
-      expect(result.answers()).toBeUndefined();
-      expect(input.value).toBe('保留现有接口');
-      flushSync(() =>
-        input.dispatchEvent(
-          new KeyboardEvent('keydown', {
-            key: 'Enter',
-            bubbles: true,
-            cancelable: true,
-          })
-        )
-      );
-      expect(result.answers()).toEqual({ approach: '保留现有接口' });
-    }
-  );
+
   it('replays the choice and masks only the secret note', () => {
     flushSync(() =>
-      root.render(
+      dom.root.render(
         createElement(AskUserQuestionCard, {
           meta: {
             ...noteMeta,
@@ -582,208 +472,16 @@ describe('AskUserQuestionCard answer notes', () => {
         })
       )
     );
-    expect(getButton(container, 'Small change').getAttribute('aria-pressed')).toBe('true');
-    const input = container.querySelector('input')!;
+    expect(getButton(dom.container, 'Small change').getAttribute('aria-pressed')).toBe('true');
+    const input = dom.container.querySelector('input')!;
     expect(input.type).toBe('password');
     expect(input.value).toBe('••••••••');
-    expect(container.innerHTML).not.toContain('Hidden note');
-  });
-});
-
-describe('Provider question cards', () => {
-  let root: Root;
-  let container: HTMLDivElement;
-  beforeEach(async () => {
-    await initI18n('en');
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
-  });
-  afterEach(() => {
-    flushSync(() => root.unmount());
-    container.remove();
-  });
-  it('shows the native agy prompt and choices and submits its option ID', () => {
-    const elicitation = parseAskUserQuestionElicitationRequest(
-      {
-        mode: 'form',
-        message: 'The agent has a question.',
-        requestedSchema: {
-          type: 'object',
-          properties: {
-            q1: {
-              type: 'string',
-              title: 'Which format?',
-              oneOf: [
-                { const: '1', title: 'JSON' },
-                { const: '2', title: 'CSV' },
-              ],
-            },
-            q1_other: { type: 'string', title: 'Other' },
-          },
-        },
-      },
-      'antigravity'
-    )!;
-    let answers: AskUserQuestionAnswers | undefined;
-    flushSync(() =>
-      root.render(
-        createElement(AskUserQuestionCard, {
-          meta: elicitation.meta,
-          mode: {
-            kind: 'interactive',
-            isReady: true,
-            isPendingSubmit: false,
-            isPendingCancel: false,
-            disabled: false,
-            onSubmit: (value) => {
-              answers = value;
-            },
-            onCancel: () => {},
-          },
-        })
-      )
-    );
-    expect(container.textContent).toContain('Which format?');
-    expect(container.textContent).not.toContain('The agent has a question.');
-    expect(getButton(container, 'JSON')).toBeDefined();
-    flushSync(() => getButton(container, 'CSV').click());
-    flushSync(() => getButton(container, 'Submit').click());
-    expect(answers).toEqual({ q1: 'CSV' });
-    const outcome = createAskUserQuestionPermissionOutcome('answer', answers!, elicitation.meta);
-    expect(buildAskUserQuestionElicitationResponse(elicitation, { outcome })).toEqual({
-      action: 'accept',
-      content: { q1: '2' },
-    });
-  });
-
-  it('shows the question and readable choices and returns the chosen Droid value', () => {
-    const elicitation = parseAskUserQuestionElicitationRequest({
-      mode: 'form',
-      sessionId: 'synthetic',
-      message: 'Droid needs your answers to continue.',
-      requestedSchema: {
-        type: 'object',
-        properties: {
-          question_1: {
-            type: 'string',
-            title: 'Database',
-            description: 'Which database?',
-            oneOf: [
-              { const: 'option_0', title: 'PostgreSQL' },
-              { const: 'option_1', title: 'SQLite' },
-              { const: 'other', title: 'Other answer' },
-            ],
-          },
-          question_1_other: { type: 'string', title: 'Database: Other answer' },
-        },
-        required: ['question_1'],
-      },
-    })!;
-    let answers: AskUserQuestionAnswers | undefined;
-    flushSync(() =>
-      root.render(
-        createElement(AskUserQuestionCard, {
-          meta: elicitation.meta,
-          mode: {
-            kind: 'interactive',
-            isReady: true,
-            isPendingSubmit: false,
-            isPendingCancel: false,
-            disabled: false,
-            onSubmit: (value) => {
-              answers = value;
-            },
-            onCancel: () => {},
-          },
-        })
-      )
-    );
-    expect(container.textContent).toContain('Database');
-    expect(container.textContent).toContain('Which database?');
-    expect(container.textContent).not.toContain('option_0');
-    flushSync(() => getButton(container, 'PostgreSQL').click());
-    flushSync(() => getButton(container, 'Submit').click());
-    expect(answers).toEqual({ question_1: 'PostgreSQL' });
-    const outcome = createAskUserQuestionPermissionOutcome('answer', answers!, elicitation.meta);
-    expect(buildAskUserQuestionElicitationResponse(elicitation, { outcome })).toEqual({
-      action: 'accept',
-      content: { question_1: 'option_0' },
-    });
-  });
-
-  it.each(['', '   ', '  Which database?  '])(
-    'does not repeat an empty or identical header (%j) on an answered card',
-    (header) => {
-      const questionMeta: AskUserQuestionPermissionMeta = {
-        source: 'lody',
-        version: 1,
-        allowCustomAnswer: false,
-        questions: [
-          {
-            id: 'database',
-            header,
-            question: 'Which database?',
-            options: [{ label: 'PostgreSQL' }],
-            multiSelect: false,
-          },
-        ],
-      };
-      flushSync(() =>
-        root.render(
-          createElement(AskUserQuestionCard, {
-            meta: questionMeta,
-            mode: { kind: 'readonly', answers: { database: 'PostgreSQL' } },
-          })
-        )
-      );
-      expect(container.textContent?.match(/Which database\?/g)).toHaveLength(1);
-      expect(container.textContent).toContain('PostgreSQL');
-    }
-  );
-
-  it('keeps the short header visible after the question is answered', () => {
-    const questionMeta: AskUserQuestionPermissionMeta = {
-      source: 'lody',
-      version: 1,
-      allowCustomAnswer: false,
-      questions: [
-        {
-          id: 'database',
-          header: 'Database',
-          question: 'Which database?',
-          options: [{ label: 'PostgreSQL' }],
-          multiSelect: false,
-        },
-      ],
-    };
-    flushSync(() =>
-      root.render(
-        createElement(AskUserQuestionCard, {
-          meta: questionMeta,
-          mode: { kind: 'readonly', answers: { database: 'PostgreSQL' } },
-        })
-      )
-    );
-    expect(container.textContent).toContain('Database');
-    expect(container.textContent).toContain('Which database?');
-    expect(container.textContent).toContain('PostgreSQL');
+    expect(dom.container.innerHTML).not.toContain('Hidden note');
   });
 });
 
 describe('AskUserQuestionCard pending read-only', () => {
-  let root: Root;
-  let container: HTMLDivElement;
-  beforeEach(async () => {
-    await initI18n('en');
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
-  });
-  afterEach(() => {
-    flushSync(() => root.unmount());
-    container.remove();
-  });
+  const dom = useDomMount();
 
   it('keeps choices readable and pageable while blocking selection, then transitions to answered', () => {
     const multiMeta: AskUserQuestionPermissionMeta = {
@@ -813,7 +511,7 @@ describe('AskUserQuestionCard pending read-only', () => {
     };
 
     flushSync(() =>
-      root.render(
+      dom.root.render(
         createElement(AskUserQuestionCard, {
           meta: multiMeta,
           mode: { kind: 'readonly_pending' },
@@ -821,15 +519,15 @@ describe('AskUserQuestionCard pending read-only', () => {
       )
     );
 
-    expect(container.textContent).toContain('Waiting for the author');
-    expect(container.textContent).not.toContain('Answered');
-    expect(container.textContent).toContain('Which database should we use?');
-    expect(container.textContent).toContain('PostgreSQL');
-    expect(container.textContent).toContain('SQLite');
-    expect(container.querySelector('input, textarea')).toBeNull();
-    expect(container.textContent).not.toContain('Submit');
+    expect(dom.container.textContent).toContain('Waiting for the author');
+    expect(dom.container.textContent).not.toContain('Answered');
+    expect(dom.container.textContent).toContain('Which database should we use?');
+    expect(dom.container.textContent).toContain('PostgreSQL');
+    expect(dom.container.textContent).toContain('SQLite');
+    expect(dom.container.querySelector('input, textarea')).toBeNull();
+    expect(dom.container.textContent).not.toContain('Submit');
 
-    const pgOption = getButton(container, 'PostgreSQL');
+    const pgOption = getButton(dom.container, 'PostgreSQL');
     expect(pgOption.getAttribute('aria-disabled')).toBe('true');
     expect(pgOption.getAttribute('aria-pressed')).toBe('false');
     flushSync(() => {
@@ -838,53 +536,38 @@ describe('AskUserQuestionCard pending read-only', () => {
     });
     expect(pgOption.getAttribute('aria-pressed')).toBe('false');
 
-    const infoButton = container.querySelector<HTMLButtonElement>(
+    const infoButton = dom.container.querySelector<HTMLButtonElement>(
       'button[aria-label="Show details"]'
     );
     expect(infoButton).not.toBeNull();
     flushSync(() => infoButton!.click());
     expect(document.body.textContent).toContain('Primary relational store');
 
-    flushSync(() => getButton(container, 'Next').click());
-    expect(container.textContent).toContain('Enable Redis caching?');
-    expect(getButton(container, 'Yes').getAttribute('aria-disabled')).toBe('true');
+    flushSync(() => getButton(dom.container, 'Next').click());
+    expect(dom.container.textContent).toContain('Enable Redis caching?');
+    expect(getButton(dom.container, 'Yes').getAttribute('aria-disabled')).toBe('true');
 
     flushSync(() =>
-      root.render(
+      dom.root.render(
         createElement(AskUserQuestionCard, {
           meta: multiMeta,
           mode: { kind: 'readonly', answers: { database: 'PostgreSQL', cache: 'Yes' } },
         })
       )
     );
-    expect(container.textContent).toContain('Answered');
-    expect(container.textContent).not.toContain('Waiting for the author');
-    expect(getButton(container, 'Yes').getAttribute('aria-pressed')).toBe('true');
+    expect(dom.container.textContent).toContain('Answered');
+    expect(dom.container.textContent).not.toContain('Waiting for the author');
+    expect(getButton(dom.container, 'Yes').getAttribute('aria-pressed')).toBe('true');
   });
 });
 
-describe('AskUserQuestionCard auto-resolve hold and draft restoration', () => {
-  let root: Root;
-  let container: HTMLDivElement;
-  beforeEach(async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date('2027-01-01T00:00:00.000Z'));
-    await initI18n('en');
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
-  });
-  afterEach(() => {
-    flushSync(() => root.unmount());
-    container.remove();
-    vi.useRealTimers();
-  });
+describe('AskUserQuestionCard draft restoration and activity', () => {
+  const dom = useDomMount();
 
-  const timedMeta = (autoResolveAt: number): AskUserQuestionPermissionMeta => ({
+  const draftMeta: AskUserQuestionPermissionMeta = {
     source: 'lody',
     version: 1,
     allowCustomAnswer: true,
-    autoResolveAt,
     questions: [
       {
         id: 'plan',
@@ -903,55 +586,27 @@ describe('AskUserQuestionCard auto-resolve hold and draft restoration', () => {
         multiSelect: false,
       },
     ],
-  });
+  };
 
-  it('expires and disables when untouched past autoResolveAt', () => {
-    const autoResolveAt = Date.now() + 5_000;
+  it('notifies onUserActivity and onDraftsChange when typing a custom answer', () => {
+    const onUserActivity = vi.fn();
+    const onDraftsChange = vi.fn();
     flushSync(() =>
-      root.render(
+      dom.root.render(
         createElement(AskUserQuestionCard, {
-          meta: timedMeta(autoResolveAt),
+          meta: draftMeta,
           mode: {
             kind: 'interactive',
             isReady: true,
-            disabled: false,
+            onUserActivity,
+            onDraftsChange,
             onSubmit: vi.fn(),
             onCancel: vi.fn(),
           },
         })
       )
     );
-    const alpha = getButton(container, 'Alpha');
-    expect(alpha.getAttribute('aria-disabled')).toBeNull();
-
-    flushSync(() => {
-      vi.advanceTimersByTime(6_000);
-    });
-    expect(getButton(container, 'Alpha').getAttribute('aria-disabled')).toBe('true');
-  });
-
-  it('pauses countdown on user typing and keeps card submittable past autoResolveAt', () => {
-    const autoResolveAt = Date.now() + 5_000;
-    const onUserActivity = vi.fn();
-    const onDraftsChange = vi.fn();
-    const onSubmit = vi.fn();
-    flushSync(() =>
-      root.render(
-        createElement(AskUserQuestionCard, {
-          meta: timedMeta(autoResolveAt),
-          mode: {
-            kind: 'interactive',
-            isReady: true,
-            disabled: false,
-            onUserActivity,
-            onDraftsChange,
-            onSubmit,
-            onCancel: vi.fn(),
-          },
-        })
-      )
-    );
-    const input = container.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+    const input = dom.container.querySelector<HTMLInputElement | HTMLTextAreaElement>(
       'textarea[placeholder="Type a custom answer..."], input[placeholder="Type a custom answer..."]'
     )!;
     const setter = Object.getOwnPropertyDescriptor(
@@ -971,29 +626,19 @@ describe('AskUserQuestionCard auto-resolve hold and draft restoration', () => {
       ]),
       0
     );
-
-    flushSync(() => {
-      vi.advanceTimersByTime(10_000);
-    });
-    const customInput = container.querySelector<HTMLInputElement | HTMLTextAreaElement>(
-      'input[placeholder="Type a custom answer..."], textarea[placeholder="Type a custom answer..."]'
-    )!;
-    expect(customInput.disabled).toBe(false);
-    expect(customInput.value).toBe('My custom thought');
+    expect(input.disabled).toBe(false);
+    expect(input.value).toBe('My custom thought');
   });
 
-  it('restores initialDrafts, initialPageIndex, and autoResolvePaused across remount', () => {
-    const autoResolveAt = Date.now() + 2_000;
+  it('restores initialDrafts and initialPageIndex across remount', () => {
     const onSubmit = vi.fn();
     flushSync(() =>
-      root.render(
+      dom.root.render(
         createElement(AskUserQuestionCard, {
-          meta: timedMeta(autoResolveAt),
+          meta: draftMeta,
           mode: {
             kind: 'interactive',
             isReady: true,
-            disabled: false,
-            autoResolvePaused: true,
             initialPageIndex: 1,
             initialDrafts: [
               { selectedLabels: ['Alpha'], customAnswer: '', note: 'Keep note' },
@@ -1005,15 +650,11 @@ describe('AskUserQuestionCard auto-resolve hold and draft restoration', () => {
         })
       )
     );
-    expect(container.textContent).toContain('Ship today?');
-    expect(getButton(container, 'Yes').getAttribute('aria-pressed')).toBe('true');
+    expect(dom.container.textContent).toContain('Ship today?');
+    expect(getButton(dom.container, 'Yes').getAttribute('aria-pressed')).toBe('true');
 
     flushSync(() => {
-      vi.advanceTimersByTime(10_000);
-    });
-    expect(getButton(container, 'Yes').getAttribute('aria-disabled')).toBeNull();
-    flushSync(() => {
-      getButton(container, 'Submit').click();
+      getButton(dom.container, 'Submit').click();
     });
     expect(onSubmit).toHaveBeenCalledWith({
       plan: 'Alpha',

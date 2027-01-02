@@ -43,7 +43,6 @@ import {
   buildAskUserQuestionElicitationResponse,
   formatMcpResolutionProblem,
   isAbsoluteMcpCommandPath,
-  getServerNow,
   ACP_INIT_TIMEOUT_MS as DEFAULT_ACP_INIT_TIMEOUT_MS,
   ACP_NEW_SESSION_TIMEOUT_MS as DEFAULT_ACP_NEW_SESSION_TIMEOUT_MS,
 } from '@lody/shared';
@@ -1036,9 +1035,9 @@ export class AgentClient {
    * form elicitation to re-enable AskUserQuestion.
    */
   private async bridgeAskUserQuestionElicitation(args: {
-    readonly params: unknown;
+    readonly params: acp.CreateElicitationRequest | v2.CreateElicitationRequest;
     readonly sessionId: string;
-    readonly includeLegacyCompatMeta: boolean;
+    readonly protocol: 'v1' | 'v2';
     readonly signal?: AbortSignal;
   }): Promise<acp.CreateElicitationResponse> {
     if (args.signal?.aborted) return { action: 'cancel' };
@@ -1048,36 +1047,30 @@ export class AgentClient {
     );
     if (!elicitation) {
       this.logger.debug(
-        `[${this.options.sessionId}] Declining unsupported elicitation (mode=${(args.params as { mode?: unknown })?.mode})`
+        `[${this.options.sessionId}] Declining unsupported elicitation (mode=${args.params.mode})`
       );
       return { action: 'decline' };
     }
 
     const requestId = randomUUID();
     const toolCallId =
-      typeof (args.params as { toolCallId?: unknown })?.toolCallId === 'string'
-        ? ((args.params as { toolCallId?: string }).toolCallId as string)
+      'toolCallId' in args.params && typeof args.params.toolCallId === 'string'
+        ? args.params.toolCallId
         : undefined;
     const firstQuestion = elicitation.meta.questions[0];
-    const autoResolveAt =
-      typeof elicitation.autoResolutionMs === 'number' &&
-      Number.isFinite(elicitation.autoResolutionMs)
-        ? getServerNow() + Math.max(0, elicitation.autoResolutionMs)
-        : undefined;
-    const autoResolveAtEpochSeconds =
-      autoResolveAt === undefined ? undefined : Math.floor(autoResolveAt / 1000);
     const lodyElicitation = {
       version: 1,
       questions: elicitation.meta.questions,
-      ...(autoResolveAtEpochSeconds !== undefined ? { autoResolveAtEpochSeconds } : {}),
     } satisfies LodyElicitationMeta;
-    const legacyQuestionMeta = args.includeLegacyCompatMeta
-      ? buildV1LegacyQuestionCompatMeta(this.options.agentConfig, elicitation, autoResolveAt)
-      : {};
+    const protocolMeta =
+      args.protocol === 'v1'
+        ? buildV1LegacyQuestionCompatMeta(this.options.agentConfig, elicitation.meta)
+        : { 'ai.lody/elicitation': lodyElicitation };
     const existingCodexMeta =
-      typeof (legacyQuestionMeta as Record<string, unknown>).codex === 'object' &&
-      (legacyQuestionMeta as Record<string, unknown>).codex !== null
-        ? ((legacyQuestionMeta as Record<string, unknown>).codex as Record<string, unknown>)
+      'codex' in protocolMeta &&
+      typeof protocolMeta.codex === 'object' &&
+      protocolMeta.codex !== null
+        ? (protocolMeta.codex as Record<string, unknown>)
         : undefined;
     const codexDeliveryMeta =
       elicitation.delivery === 'async'
@@ -1098,9 +1091,8 @@ export class AgentClient {
         { kind: 'reject_once', name: 'Cancel', optionId: 'cancel' },
       ],
       _meta: {
-        ...(!args.includeLegacyCompatMeta ? { 'ai.lody/elicitation': lodyElicitation } : {}),
         lody: { elicitation: lodyElicitation },
-        ...legacyQuestionMeta,
+        ...protocolMeta,
         ...codexDeliveryMeta,
       },
     };
@@ -1126,7 +1118,7 @@ export class AgentClient {
     return await this.bridgeAskUserQuestionElicitation({
       params,
       sessionId,
-      includeLegacyCompatMeta: true,
+      protocol: 'v1',
       signal,
     });
   }
@@ -1780,7 +1772,7 @@ export class AgentClient {
     return (await this.bridgeAskUserQuestionElicitation({
       params,
       sessionId: rawSessionId,
-      includeLegacyCompatMeta: false,
+      protocol: 'v2',
       signal,
     })) as v2.CreateElicitationResponse;
   }

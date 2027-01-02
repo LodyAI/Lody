@@ -84,7 +84,6 @@ impl Fixture {
             Arc::clone(&acp),
             Arc::new(MemoryHistory::default()),
             vec![ws.clone()],
-            Duration::from_secs(60),
         );
         let runtime = runtime
             .with_e2ee_trust(Arc::clone(&trust) as Arc<dyn lody_runtime::E2eeWorkspaceTrustPort>)

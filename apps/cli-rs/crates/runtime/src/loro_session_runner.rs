@@ -2,7 +2,6 @@ use crate::acp_resume_handover::{
     DEFAULT_HISTORY_SYNC_TIMEOUT, PrepareAgentSpawnArgs, ResumeHandoverPlan,
     commit_resume_handover_notice, run_cancellable_prepare_agent_spawn,
 };
-use crate::actor::extract_auto_resolve_at_ms;
 use crate::agent_switch_handover::{
     AgentSwitchHandoverPlan, commit_agent_switch_notice, prepare_agent_switch_handover,
 };
@@ -141,7 +140,6 @@ pub(crate) struct LoroSessionRunner {
     tonbo_hold: Arc<RwLock<Arc<crate::tonbo_hold::TonboHoldManager>>>,
     pub(crate) data_dir: Option<PathBuf>,
     settling_timeout: Duration,
-    permission_timeout: Arc<RwLock<Option<Duration>>>,
     history_sync_timeout: Arc<RwLock<Duration>>,
     degraded_retry_delay: Arc<RwLock<Duration>>,
     offered_message_wait: Arc<RwLock<Duration>>,
@@ -190,7 +188,6 @@ impl LoroSessionRunner {
         mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
         mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
         settling_timeout: Duration,
-        permission_timeout: impl Into<Option<Duration>>,
         cancel_drain_timeout: Duration,
     ) -> Self {
         let default_hold = Arc::new(crate::tonbo_hold::TonboHoldManager::noop(Arc::clone(
@@ -245,7 +242,6 @@ impl LoroSessionRunner {
             mcp_http_relay: None,
             data_dir: None,
             settling_timeout,
-            permission_timeout: Arc::new(RwLock::new(permission_timeout.into())),
             history_sync_timeout: Arc::new(RwLock::new(DEFAULT_HISTORY_SYNC_TIMEOUT)),
             degraded_retry_delay: Arc::new(RwLock::new(Duration::from_millis(
                 crate::turn_robustness::DEGRADED_ACP_STARTUP_RETRY_DELAY_MS,
@@ -334,7 +330,6 @@ impl LoroSessionRunner {
     ) -> Vec<KernelAction> {
         let started_mono = self.deps.clock.now_monotonic_ms().as_u64();
         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-        guard.state.permission_timeout_ms = self.current_permission_timeout_ms();
         guard.state.last_observed_clock_ms = now_ms;
         guard.last_activity_ms = Some(now_ms);
         let phase_before = guard.state.phase.name();
@@ -617,24 +612,18 @@ impl LoroSessionRunner {
         // and recording a late rescan.
         self.note_known_workspace(&workspace_id);
         let encrypted = self.is_workspace_encrypted(&workspace_id);
-        let perm_ms = self.current_permission_timeout_ms();
         let (slot, should_spawn) = {
             let mut map = self.slots.lock();
             let slot = Arc::clone(
                 map.entry((workspace_id.0.clone(), session_id.clone()))
                     .or_insert_with(|| {
-                        Arc::new(Mutex::new(SessionSlot::new(
-                            &session_id,
-                            encrypted,
-                            perm_ms,
-                        )))
+                        Arc::new(Mutex::new(SessionSlot::new(&session_id, encrypted)))
                     }),
             );
             let should_spawn = {
                 let mut guard = slot.lock();
                 guard.set_tonbo_hold(self.current_tonbo_hold());
                 guard.state.workspace_encrypted = encrypted;
-                guard.state.permission_timeout_ms = perm_ms;
                 if self.shutdown_token.is_cancelled() {
                     false
                 } else if guard.ownership_lost {
@@ -2238,26 +2227,13 @@ impl LoroSessionRunner {
                     guard.arm_cancel_drain_deadline(now_mono, self.cancel_drain_timeout)
                 };
 
-                let next_perm_wait = {
-                    let guard = slot.lock();
-                    guard.state.earliest_permission_deadline_ms().map(|dl| {
-                        let now = self.deps.clock.now_epoch_ms().as_u64();
-                        Duration::from_millis(dl.saturating_sub(now))
-                    })
-                };
                 let next_cancel_wait = cancel_drain_deadline_ms.map(|dl| {
                     let now_mono = self.deps.clock.now_monotonic_ms().as_u64();
                     Duration::from_millis(dl.saturating_sub(now_mono))
                 });
-                let next_wait = match (next_perm_wait, next_cancel_wait) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (Some(a), None) => Some(a),
-                    (None, Some(b)) => Some(b),
-                    (None, None) => None,
-                };
 
                 let sleep_fut = async {
-                    match next_wait {
+                    match next_cancel_wait {
                         Some(d) => tokio::time::sleep(d).await,
                         None => std::future::pending::<()>().await,
                     }
@@ -2313,31 +2289,6 @@ impl LoroSessionRunner {
                                 .await
                             {
                                 break exit;
-                            }
-                            continue;
-                        }
-                        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-                        let actions = self.step_slot(
-                            slot,
-                            session_id,
-                            KernelEvent::AdvanceClock { now_ms },
-                            "permission_timeout_tick",
-                        );
-                        if !actions.is_empty() {
-                            self.flush_text_thought(sink, turn_id, assistant_id, &mut thought_buf, &mut text_buf).await;
-                            let port_opt = slot.lock().warm.as_ref().map(|w| Arc::clone(&w.port));
-                            for action in actions {
-                                self.execute_running_action(
-                                    workspace_id,
-                                    session_id,
-                                    assistant_id,
-                                    slot,
-                                    sink,
-                                    port_opt.as_ref(),
-                                    action,
-                                    &mut text_buf,
-                                    &mut thought_buf,
-                                ).await;
                             }
                         }
                     }

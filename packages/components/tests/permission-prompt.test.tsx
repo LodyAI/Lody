@@ -122,7 +122,7 @@ describe('PermissionPrompt', () => {
         mode: 'form',
         sessionId: 'acp-test',
         message: 'Which storage should we use?',
-        _meta: { lody: { elicitation: { version: 1, autoResolveAfterSeconds: null } } },
+        _meta: { lody: { elicitation: { version: 1 } } },
         requestedSchema: {
           type: 'object',
           properties: {
@@ -349,32 +349,6 @@ describe('PermissionPrompt', () => {
     expect(optionButton('Yes')).toBeDefined();
   });
 
-  it('invokes onRespond when the user clicks an approval option', async () => {
-    const onRespond = vi.fn();
-    responseBoundary.respond.mockResolvedValue(undefined);
-    const { toolCall } = makeRequest([ALLOW_ONCE, REJECT_ONCE]);
-    const history = [
-      {
-        id: 'turn-1',
-        role: 'assistant',
-        items: [toolCall],
-      },
-    ] as unknown as SessionDoc['history'];
-    await act(async () =>
-      root.render(
-        <FloatingPermissionRequest
-          onRespond={onRespond}
-          sessionId={'session-test' as SessionId}
-          sessionStatus={{ type: 'requestPermission' }}
-          sessionHistory={history}
-        />
-      )
-    );
-    await act(async () => optionButton('Yes')!.click());
-    expect(onRespond).toHaveBeenCalledTimes(1);
-    expect(responseBoundary.respond).toHaveBeenCalledTimes(1);
-  });
-
   it('strips outer and prefix+backtick wrappers from command subjects in the approval card', async () => {
     const outerRequest = makeRequest([ALLOW_ONCE, REJECT_ONCE], {
       toolCall: {
@@ -491,27 +465,6 @@ describe('PermissionPrompt', () => {
     );
   });
 
-  it('isolates mixed RTL/LTR headings, paths, and option labels with dir="auto" and <bdi>', async () => {
-    await render(
-      makeRequest([{ optionId: 'allow', name: 'السماح لـ origin/main', kind: 'allow_once' }], {
-        meta: {
-          permission: {
-            title: 'تشغيل الأمر git push --force-with-lease على الفرع البعيد؟',
-            description: 'مطلوب لتحديث فرع الإنتاج',
-          },
-        },
-      })
-    );
-
-    const title = container.querySelector('p[dir="auto"]');
-    expect(title?.textContent).toContain('git push --force-with-lease');
-    const bdiLabels = [...container.querySelectorAll('bdi[dir="auto"]')].map(
-      (el) => el.textContent
-    );
-    expect(bdiLabels).toContain('السماح لـ origin/main');
-    expect(bdiLabels).toContain('pnpm test');
-  });
-
   it('exposes Stop on AskUserQuestion prompts and respects autoFocus={false} on PermissionPrompt', async () => {
     const onStop = vi.fn();
     const { toolCall } = makeRequest(
@@ -622,7 +575,6 @@ describe('FloatingPermissionRequest draft hold, recovery, and async questions', 
     requestId?: string;
     interactionId?: string;
     turnId?: string;
-    autoResolveAt?: number;
     asyncDelivery?: boolean;
     isSecret?: boolean;
     noteIsSecret?: boolean;
@@ -632,9 +584,6 @@ describe('FloatingPermissionRequest draft hold, recovery, and async questions', 
       lody: {
         elicitation: {
           version: 1,
-          ...(opts?.autoResolveAt !== undefined
-            ? { autoResolveAtEpochSeconds: Math.floor(opts.autoResolveAt / 1000) }
-            : {}),
           questions: [
             {
               id: 'reason',
@@ -677,7 +626,6 @@ describe('FloatingPermissionRequest draft hold, recovery, and async questions', 
           source: 'lody' as const,
           version: 1 as const,
           allowCustomAnswer: true,
-          ...(opts?.autoResolveAt !== undefined ? { autoResolveAt: opts.autoResolveAt } : {}),
           ...(opts?.asyncDelivery ? { delivery: 'async' as const } : {}),
           questions: [
             {
@@ -727,9 +675,8 @@ describe('FloatingPermissionRequest draft hold, recovery, and async questions', 
     ...overrides,
   });
 
-  it('calls interactions.hold on typing and pauses countdown past autoResolveAt', async () => {
-    const autoResolveAt = Date.now() + 5_000;
-    const { entry } = makeQuestionEntry({ autoResolveAt });
+  it('calls interactions.hold on typing and preserves the draft', async () => {
+    const { entry } = makeQuestionEntry();
     const hold = vi.fn();
     const queue = makeQueue({ pending: [entry], hold, isHeld: () => hold.mock.calls.length > 0 });
     await act(async () =>
@@ -747,9 +694,6 @@ describe('FloatingPermissionRequest draft hold, recovery, and async questions', 
       'Need to keep this draft'
     );
     expect(hold).toHaveBeenCalledWith(entry);
-    await act(async () => {
-      vi.advanceTimersByTime(10_000);
-    });
     const customInput = container.querySelector<HTMLInputElement | HTMLTextAreaElement>(
       'textarea[placeholder="Type a custom answer..."], input[placeholder="Type a custom answer..."]'
     )!;

@@ -251,7 +251,6 @@ fn build_real_loro_runtime_with_hub_and_dp(
         },
         Duration::from_millis(80),
     )
-    .with_permission_timeout(Duration::from_secs(60))
     .with_data_plane(dp);
     runtime.set_offered_message_wait(std::time::Duration::ZERO);
     runtime
@@ -1079,7 +1078,6 @@ async fn compound_child_archive_parent_worktree_lease_restore_permission_and_sta
         },
         Duration::from_millis(80),
     )
-    .with_permission_timeout(Duration::from_secs(60))
     .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
     runtime.set_offered_message_wait(std::time::Duration::ZERO);
     runtime
@@ -1538,7 +1536,6 @@ async fn loro_restore_recycled_worktree_attaches_recorded_ts_branch_at_original_
         },
         Duration::from_millis(80),
     )
-    .with_permission_timeout(Duration::from_secs(60))
     .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
     runtime.set_offered_message_wait(std::time::Duration::ZERO);
     runtime
@@ -1811,7 +1808,6 @@ async fn session_actor_archive_preserves_worktree_ignored_env_branch_and_prepare
         },
         Duration::from_millis(80),
     )
-    .with_permission_timeout(Duration::from_secs(60))
     .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
 
     // 1. Real SessionActor creates worktree on A with 0 unique commits, writes gitignored `.env`, then archives.

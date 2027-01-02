@@ -743,7 +743,7 @@ mod tests {
         let inv = sample_invocation("turn-enc-1", true);
         let running = RunningTurnState::new(inv, sample_warm_agent(), Generation(1), 100, true, 0);
 
-        let mut slot = SessionSlot::new("sess-1", false, 0);
+        let mut slot = SessionSlot::new("sess-1", false);
         slot.state.phase = SessionPhase::Running(Box::new(running.clone()));
         record_turn_input_config(
             &mut slot.turn_input_configs,

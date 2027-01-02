@@ -17,19 +17,16 @@ their hands already are, and they must not answer by accident.
 
 - **The executing CLI owns the queue.** With `pendingInteractions` v1, the
   client requests every outstanding approval, question and plan decision on
-  open and reconnect, even before the first history body arrives. With
-  `pendingInteractions` v2, `session/hold-interaction` lets the client pause a
-  provider auto-resolve deadline once the user starts interacting. Each wait
+  open and reconnect, even before the first history body arrives. Each wait
   has its own identity. A restarted agent can reuse a request ID without
   accepting the previous answer. Only the first valid answer can resume work.
   An exact retry can recover its receipt while the owner retains it.
   The conversation records decisions for review. Old clients and older CLIs
   retain the history response path.
-- **Waiting for a person has no general timeout.** A provider can supply a
-  deadline, which pauses when the user starts interacting with the question.
-  Stop, withdrawal and turn completion close turn-scoped requests. Async
-  questions (`delivery: "async"`) survive normal turn completion while the warm
-  agent process remains live and close when that agent terminates.
+- **Waiting for a person has no timeout.** Pending requests never auto-resolve or
+  auto-cancel on a deadline. Stop, withdrawal and turn completion close turn-scoped
+  requests. Async questions (`delivery: "async"`) survive normal turn completion
+  while the warm agent process remains live and close when that agent terminates.
 - **One live surface.** A pending request is answered in the prompt that stands
   in for the composer. The conversation shows the request's place in the turn
   ("Waiting for your answer"), never a second set of answers. Once answered, the

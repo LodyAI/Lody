@@ -296,7 +296,6 @@ impl Harness {
             Arc::new(RwLock::new(None)),
             None,
             Duration::from_millis(50),
-            Duration::from_secs(1),
             Duration::from_millis(50),
         );
         runner.data_dir = Some(data_dir.clone());

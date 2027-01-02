@@ -1,16 +1,14 @@
 use lody_kernel::{
-    AcpOutputObservation, CANCEL_TAIL, ChildRejectReason, DEFAULT_PERMISSION_TIMEOUT_MS,
-    DelegatedReceipt, FailureClassification, FinalizationContext, FinalizationStage,
-    FrozenTurnInvocation, Generation, InboxAdmitOutcome, KernelAction, KernelEvent,
-    LATE_STREAM_ACTIVITY_TTL_MS, MAX_BATCHED_RECEIPTS_PER_WAKE, MAX_CHILD_DELEGATION_DEPTH,
-    NativeSessionActivity, PresencePublishReason, QueuePromotionAllocator, SessionPhase,
-    SessionState, StartupProcessingRecoveryAction, StartupProcessingRecoveryInput, SteerOutcome,
-    TurnOutcome, TurnSourceKind, TurnTerminalReason, WarmAgentHandle,
-    allows_stale_acp_pre_event_retry, cancel_id_to_marker, canonical_cancel_marker,
-    classify_turn_failure, deterministic_delegation_receipt_batch_id,
-    deterministic_delegation_receipt_id, effective_permission_timeout_ms, is_visible_acp_update,
-    plan_delegated_receipt, plan_finalization, plan_startup_processing_recovery, step,
-    turn_id_matches_target,
+    AcpOutputObservation, CANCEL_TAIL, ChildRejectReason, DelegatedReceipt, FailureClassification,
+    FinalizationContext, FinalizationStage, FrozenTurnInvocation, Generation, InboxAdmitOutcome,
+    KernelAction, KernelEvent, LATE_STREAM_ACTIVITY_TTL_MS, MAX_BATCHED_RECEIPTS_PER_WAKE,
+    MAX_CHILD_DELEGATION_DEPTH, NativeSessionActivity, PresencePublishReason,
+    QueuePromotionAllocator, SessionPhase, SessionState, StartupProcessingRecoveryAction,
+    StartupProcessingRecoveryInput, SteerOutcome, TurnOutcome, TurnSourceKind, TurnTerminalReason,
+    WarmAgentHandle, allows_stale_acp_pre_event_retry, cancel_id_to_marker,
+    canonical_cancel_marker, classify_turn_failure, deterministic_delegation_receipt_batch_id,
+    deterministic_delegation_receipt_id, is_visible_acp_update, plan_delegated_receipt,
+    plan_finalization, plan_startup_processing_recovery, step, turn_id_matches_target,
 };
 
 fn human_turn(id: &str, prompt: &str) -> FrozenTurnInvocation {
@@ -997,22 +995,7 @@ fn dispatch_receipts_queue_allocator_and_crash_recovery_are_deterministic() {
 }
 
 #[test]
-fn policy_and_kernel_step_enforce_retry_exclusions_perm_timeout_and_out_of_turn_updates() {
-    assert_eq!(DEFAULT_PERMISSION_TIMEOUT_MS, None);
-    assert_eq!(
-        effective_permission_timeout_ms(DEFAULT_PERMISSION_TIMEOUT_MS, None, 1_000),
-        None
-    );
-    assert_eq!(
-        effective_permission_timeout_ms(DEFAULT_PERMISSION_TIMEOUT_MS, Some(5_000), 1_000),
-        Some(4_000)
-    );
-    // autoResolveAt cannot extend beyond an explicit cap.
-    assert_eq!(
-        effective_permission_timeout_ms(Some(10_000), Some(9_999_999), 1_000),
-        Some(10_000)
-    );
-
+fn policy_and_kernel_step_enforce_retry_exclusions_perm_wait_and_out_of_turn_updates() {
     // Stale ACP pre-event retry excludes encrypted workspaces, inbox turns, and batches.
     assert!(allows_stale_acp_pre_event_retry(
         TurnSourceKind::Human,
@@ -1047,9 +1030,8 @@ fn policy_and_kernel_step_enforce_retry_exclusions_perm_timeout_and_out_of_turn_
         false
     ));
 
-    // Step test: permission timeout via AdvanceClock, cancel-perm-before-interrupt, and out-of-turn config updates.
+    // Step test: permissions wait indefinitely across AdvanceClock, cancel-perm-before-interrupt, and out-of-turn config updates.
     let mut s = SessionState::new("s_step", false, 0);
-    s.permission_timeout_ms = Some(500);
     s.last_observed_clock_ms = 1_000;
     let (s, _) = step(
         s,
@@ -1071,7 +1053,6 @@ fn policy_and_kernel_step_enforce_retry_exclusions_perm_timeout_and_out_of_turn_
             request_id: "req_1".to_string(),
             tool_call_id: "tc_1".to_string(),
             requested_at_ms: 1_000,
-            auto_resolve_at_ms: Some(1_200),
         },
     );
     assert!(perm_actions.iter().any(|a| matches!(
@@ -1080,63 +1061,21 @@ fn policy_and_kernel_step_enforce_retry_exclusions_perm_timeout_and_out_of_turn_
             reason: PresencePublishReason::WaitingPermission
         }
     )));
-    // Advance clock past autoResolveAt -> auto-cancelled!
-    let (s, timeout_actions) = step(s, KernelEvent::AdvanceClock { now_ms: 1_250 });
-    assert!(timeout_actions.iter().any(|a| matches!(
-        a,
-        KernelAction::CancelPendingPermission { request_id, .. } if request_id == "req_1"
-    )));
-    assert!(timeout_actions.iter().any(|a| matches!(
-        a,
-        KernelAction::PublishRunningPresence {
-            reason: PresencePublishReason::TurnStarted
-        }
-    )));
-
-    // Holding a pending permission clears its deadline so AdvanceClock does not cancel it.
-    let (s, _) = step(
+    // Advance clock by 24h -> pending permission stays open (never auto-cancelled).
+    let (s, advance_actions) = step(
         s,
-        KernelEvent::AgentRequestedPermission {
-            generation: Generation(1),
-            request_id: "req_hold".to_string(),
-            tool_call_id: "tc_hold".to_string(),
-            requested_at_ms: 1_260,
-            auto_resolve_at_ms: Some(1_290),
+        KernelEvent::AdvanceClock {
+            now_ms: 1_000 + 86_400_000,
         },
     );
-    let (s, _) = step(
-        s,
-        KernelEvent::HoldPendingPermission {
-            request_id: "req_hold".to_string(),
-        },
-    );
-    assert_eq!(s.earliest_permission_deadline_ms(), None);
-    let (s, held_clock_actions) = step(s, KernelEvent::AdvanceClock { now_ms: 2_000 });
     assert!(
-        !held_clock_actions
+        !advance_actions
             .iter()
-            .any(|a| matches!(a, KernelAction::CancelPendingPermission { request_id, .. } if request_id == "req_hold"))
+            .any(|a| matches!(a, KernelAction::CancelPendingPermission { .. }))
     );
-    let (s, _) = step(
-        s,
-        KernelEvent::UserRepliedPermission {
-            request_id: "req_hold".to_string(),
-            selected_option_id: Some("answer".to_string()),
-            cancelled: false,
-        },
-    );
+    assert!(s.has_pending_permission("req_1"));
 
-    // Re-open another permission and verify CancelRequested cancels permission strictly BEFORE InterruptAgent.
-    let (s, _) = step(
-        s,
-        KernelEvent::AgentRequestedPermission {
-            generation: Generation(1),
-            request_id: "req_2".to_string(),
-            tool_call_id: "tc_2".to_string(),
-            requested_at_ms: 1_300,
-            auto_resolve_at_ms: None,
-        },
-    );
+    // Explicit CancelRequested cancels pending permission strictly BEFORE InterruptAgent.
     let (s, cancel_actions) = step(
         s,
         KernelEvent::CancelRequested {
@@ -1147,7 +1086,7 @@ fn policy_and_kernel_step_enforce_retry_exclusions_perm_timeout_and_out_of_turn_
     );
     let cancel_perm_idx = cancel_actions
         .iter()
-        .position(|a| matches!(a, KernelAction::CancelPendingPermission { request_id, .. } if request_id == "req_2"))
+        .position(|a| matches!(a, KernelAction::CancelPendingPermission { request_id, .. } if request_id == "req_1"))
         .expect("CancelPendingPermission emitted");
     let interrupt_idx = cancel_actions
         .iter()

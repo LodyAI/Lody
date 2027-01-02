@@ -225,12 +225,6 @@ pub use workspace::{
 
 const DEFAULT_SETTLING_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn permission_timeout_from_env() -> Option<Duration> {
-    lody_env::RuntimeTestEnv::from_process()
-        .permission_timeout_ms
-        .map(Duration::from_millis)
-}
-
 pub type AgentEnvBuilder = dyn Fn(&Path) -> BTreeMap<String, String> + Send + Sync;
 pub type TerminalEnvBuilder = dyn Fn(&str) -> BTreeMap<String, String> + Send + Sync;
 pub type McpStdioMountBuilder =
@@ -316,7 +310,6 @@ pub struct DaemonRuntime {
     pub(crate) refreshed_project_git_workspaces:
         Arc<parking_lot::Mutex<std::collections::HashSet<WorkspaceId>>>,
     settling_timeout: Duration,
-    permission_timeout: Option<Duration>,
     cancel_drain_timeout: Duration,
     launch_mode: String,
     schedules_disabled_override: Arc<std::sync::atomic::AtomicBool>,
@@ -467,7 +460,6 @@ impl DaemonRuntime {
                 std::collections::HashSet::new(),
             )),
             settling_timeout,
-            permission_timeout: permission_timeout_from_env(),
             cancel_drain_timeout: Duration::from_millis(
                 lody_kernel::DEFAULT_CANCEL_DRAIN_TIMEOUT_MS,
             )
@@ -1220,7 +1212,6 @@ impl DaemonRuntime {
                 custom_acp,
                 session_config,
                 settling_timeout: self.settling_timeout,
-                permission_timeout: self.permission_timeout,
                 cancel_drain_timeout: self.cancel_drain_timeout,
                 supervisor_wake,
                 tonbo_hold: Some(Arc::clone(&self.tonbo_hold)),

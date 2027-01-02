@@ -129,8 +129,6 @@ describe('@lody/views standalone rendering and interactions', () => {
 
   test('AskUserQuestionCard renders under SSR and submits single-select answers standalone', async () => {
     const meta: AskUserQuestionPermissionMeta = {
-      source: 'lody',
-      version: 1,
       allowCustomAnswer: true,
       questions: [
         {
@@ -154,9 +152,6 @@ describe('@lody/views standalone rendering and interactions', () => {
           mode={{
             kind: 'interactive',
             isReady: true,
-            isPendingSubmit: false,
-            isPendingCancel: false,
-            disabled: false,
             onSubmit: () => {},
             onCancel: () => {},
           }}
@@ -173,9 +168,6 @@ describe('@lody/views standalone rendering and interactions', () => {
         mode={{
           kind: 'interactive',
           isReady: true,
-          isPendingSubmit: false,
-          isPendingCancel: false,
-          disabled: false,
           onSubmit: (answers) => {
             submitted = answers;
           },

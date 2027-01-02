@@ -559,14 +559,11 @@ impl LoroSessionRunner {
             request_id: request_id.clone(),
         });
         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-        let mut meta = meta;
         let is_async = meta
             .as_ref()
             .and_then(|m| m.pointer("/codex/delivery"))
             .and_then(Value::as_str)
             == Some("async");
-        crate::actor::materialize_elicitation_deadline(meta.as_mut(), now_ms);
-        let auto_resolve_at_ms = extract_auto_resolve_at_ms(&options, meta.as_ref(), now_ms);
         let owner = PermissionOwner {
             generation,
             user_turn_id: turn_id.to_owned(),
@@ -724,7 +721,6 @@ impl LoroSessionRunner {
                     request_id,
                     tool_call_id,
                     requested_at_ms: now_ms,
-                    auto_resolve_at_ms,
                 },
                 "permission_requested",
             )

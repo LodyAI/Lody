@@ -32,3 +32,6 @@
   sync, and only on machines supporting `sessionCancelPolicy`. Recovery never targets a
   later turn. An `interrupt_requested` receipt confirms publication. Completion requires
   separate evidence.
+- Pending permission and question prompts wait indefinitely for an explicit user reply,
+  session cancellation, shutdown, or agent exit; never add deadlines, timers, or
+  `AdvanceClock` expiry paths to `PendingPermissionRequest`.

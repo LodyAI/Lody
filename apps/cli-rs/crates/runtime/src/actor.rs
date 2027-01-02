@@ -320,103 +320,6 @@ impl SessionHandle {
     }
 }
 
-/// Converts a relative `autoResolveAfterSeconds` carried in bridged elicitation `_meta`
-/// into absolute `autoResolveAtEpochSeconds` (and Codex millisecond `autoResolveAt`) using
-/// the injected clock, removing the temporary relative field so stored history matches TS.
-pub(crate) fn materialize_elicitation_deadline(meta: Option<&mut Value>, now_ms: u64) {
-    let Some(root) = meta.and_then(Value::as_object_mut) else {
-        return;
-    };
-    let already_absolute = root
-        .get("lody")
-        .and_then(|l| l.get("elicitation"))
-        .and_then(|e| e.get("autoResolveAtEpochSeconds"))
-        .and_then(Value::as_u64)
-        .is_some();
-    if already_absolute {
-        return;
-    }
-    let Some(after_sec) = root
-        .get("lody")
-        .and_then(|l| l.get("elicitation"))
-        .and_then(|e| e.get("autoResolveAfterSeconds"))
-        .and_then(Value::as_u64)
-    else {
-        return;
-    };
-    let deadline_ms = now_ms.saturating_add(after_sec.saturating_mul(1_000));
-    let epoch_sec = deadline_ms / 1_000;
-    if let Some(lody_elic) = root
-        .get_mut("lody")
-        .and_then(|l| l.get_mut("elicitation"))
-        .and_then(Value::as_object_mut)
-    {
-        drop(lody_elic.remove("autoResolveAfterSeconds"));
-        lody_elic.insert(
-            "autoResolveAtEpochSeconds".to_owned(),
-            serde_json::json!(epoch_sec),
-        );
-    }
-    if let Some(v2_elic) = root
-        .get_mut("ai.lody/elicitation")
-        .and_then(Value::as_object_mut)
-    {
-        drop(v2_elic.remove("autoResolveAfterSeconds"));
-        v2_elic.insert(
-            "autoResolveAtEpochSeconds".to_owned(),
-            serde_json::json!(epoch_sec),
-        );
-    }
-    if let Some(codex_req) = root
-        .get_mut("codex")
-        .and_then(|c| c.get_mut("requestUserInput"))
-        .and_then(Value::as_object_mut)
-    {
-        codex_req.insert(
-            "autoResolveAt".to_owned(),
-            serde_json::json!(epoch_sec.saturating_mul(1_000)),
-        );
-    }
-}
-
-pub(crate) fn extract_auto_resolve_at_ms(
-    options: &[Value],
-    meta: Option<&Value>,
-    now_ms: u64,
-) -> Option<u64> {
-    for opt in options {
-        if let Some(ts) = opt
-            .get("autoResolveAt")
-            .or_else(|| opt.pointer("/_meta/autoResolveAt"))
-            .and_then(Value::as_u64)
-        {
-            return Some(ts);
-        }
-    }
-    if let Some(m) = meta {
-        if let Some(sec) = m
-            .pointer("/lody/elicitation/autoResolveAtEpochSeconds")
-            .or_else(|| m.pointer("/ai.lody~1elicitation/autoResolveAtEpochSeconds"))
-            .and_then(Value::as_u64)
-        {
-            return Some(sec.saturating_mul(1_000));
-        }
-        if let Some(after_sec) = m
-            .pointer("/lody/elicitation/autoResolveAfterSeconds")
-            .and_then(Value::as_u64)
-        {
-            return Some(now_ms.saturating_add(after_sec.saturating_mul(1_000)));
-        }
-        if let Some(ms) = m
-            .pointer("/codex/requestUserInput/autoResolveAt")
-            .and_then(Value::as_u64)
-        {
-            return Some(ms);
-        }
-    }
-    None
-}
-
 struct ActorAcpSink {
     event_tx: mpsc::Sender<ActorEvent>,
     overflow: Arc<Mutex<(std::collections::VecDeque<ActorEvent>, bool)>>,
@@ -536,15 +439,12 @@ impl AcpEventSink for ActorAcpSink {
             AcpInboundEvent::PermissionRequest {
                 request_id,
                 tool_call_id,
-                options,
-                meta,
                 ..
             } => Some(KernelEvent::AgentRequestedPermission {
                 generation,
                 request_id,
                 tool_call_id,
                 requested_at_ms: now_ms,
-                auto_resolve_at_ms: extract_auto_resolve_at_ms(&options, meta.as_ref(), now_ms),
             }),
             AcpInboundEvent::SessionActivity { activity } => {
                 let mapped_act = match activity {
@@ -638,7 +538,6 @@ pub struct SessionSpawnOptions {
     pub custom_acp: Option<CustomCommandSpec>,
     pub session_config: Option<lody_ports::AcpSessionStartupConfig>,
     pub settling_timeout: Duration,
-    pub permission_timeout: Option<Duration>,
     pub cancel_drain_timeout: Duration,
     pub supervisor_wake: Option<Arc<tokio::sync::Notify>>,
     pub tonbo_hold: Option<Arc<TonboHoldManager>>,
@@ -739,9 +638,6 @@ pub(crate) fn spawn_session_actor_with_mcp_trust(
         opts.depth,
     );
     state.inbox.paused = opts.initial_inbox_paused;
-    state.permission_timeout_ms = opts
-        .permission_timeout
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     state.has_worktree_or_project = opts.use_worktree || opts.project_root.is_some();
     let active_turn = Arc::new(Mutex::new(None));
     let history_sink = Arc::new(PortHistorySink::new(
@@ -981,23 +877,6 @@ impl SessionActor {
         )
     }
 
-    fn next_deadline_sleep(&self) -> Option<(u64, bool)> {
-        let perm_dl = self.state.earliest_permission_deadline_ms();
-        let cancel_dl = self.cancel_drain_deadline_ms;
-        match (perm_dl, cancel_dl) {
-            (Some(p), Some(c)) => {
-                if c <= p {
-                    Some((c, true))
-                } else {
-                    Some((p, false))
-                }
-            }
-            (Some(p), None) => Some((p, false)),
-            (None, Some(c)) => Some((c, true)),
-            (None, None) => None,
-        }
-    }
-
     fn resolve_cancel_waiters_if_idle(&mut self) {
         if !self.state.is_busy() && !self.pending_cancel_replies.is_empty() {
             self.cancel_drain_deadline_ms = None;
@@ -1032,23 +911,23 @@ impl SessionActor {
             }
             let dirty = self.has_dirty_turn();
             let late_timer = self.has_pending_late_activity_timer();
-            let deadline = self.next_deadline_sleep();
+            let cancel_drain_deadline_ms = self.cancel_drain_deadline_ms;
             let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-            // Fire already-expired deadlines before entering the biased select! so
+            // Fire already-expired cancel drain deadlines before entering the biased select! so
             // rapid control_rx polling (e.g. InspectActiveInvocation) cannot starve
-            // Settling -> Idle or CancelDrainTimedOut transitions.
-            if let Some((dl_ms, is_cancel_drain)) = deadline
+            // CancelDrainTimedOut transitions.
+            if let Some(dl_ms) = cancel_drain_deadline_ms
                 && now_ms >= dl_ms
             {
-                self.handle_deadline(dl_ms, is_cancel_drain).await;
+                self.handle_cancel_drain_deadline().await;
                 self.resolve_cancel_waiters_if_idle();
                 if self.state.is_archived() {
                     break;
                 }
                 continue;
             }
-            let deadline_dur = deadline
-                .map(|(dl, _)| Duration::from_millis(dl.saturating_sub(now_ms)))
+            let deadline_dur = cancel_drain_deadline_ms
+                .map(|dl| Duration::from_millis(dl.saturating_sub(now_ms)))
                 .unwrap_or(Duration::from_secs(86_400));
 
             tokio::select! {
@@ -1079,10 +958,8 @@ impl SessionActor {
                         None => break,
                     }
                 }
-                _ = tokio::time::sleep(deadline_dur), if deadline.is_some() => {
-                    if let Some((dl_ms, is_cancel_drain)) = deadline {
-                        self.handle_deadline(dl_ms, is_cancel_drain).await;
-                    }
+                _ = tokio::time::sleep(deadline_dur), if cancel_drain_deadline_ms.is_some() => {
+                    self.handle_cancel_drain_deadline().await;
                 }
                 _ = flush_interval.tick(), if dirty || self.subagent_batcher.has_pending() => {
                     self.flush_active_turn().await;
@@ -1116,20 +993,12 @@ impl SessionActor {
         }
     }
 
-    async fn handle_deadline(&mut self, dl_ms: u64, is_cancel_drain: bool) {
-        if is_cancel_drain {
-            self.cancel_drain_deadline_ms = None;
-            if let SessionPhase::Running(ref running) = self.state.phase {
-                let active_gen = running.generation;
-                self.process_event_loop(KernelEvent::CancelDrainTimedOut {
-                    generation: active_gen,
-                })
-                .await;
-            }
-        } else {
-            let effective_now = dl_ms.max(self.deps.clock.now_epoch_ms().as_u64());
-            self.process_event_loop(KernelEvent::AdvanceClock {
-                now_ms: effective_now,
+    async fn handle_cancel_drain_deadline(&mut self) {
+        self.cancel_drain_deadline_ms = None;
+        if let SessionPhase::Running(ref running) = self.state.phase {
+            let active_gen = running.generation;
+            self.process_event_loop(KernelEvent::CancelDrainTimedOut {
+                generation: active_gen,
             })
             .await;
         }
@@ -2464,7 +2333,6 @@ impl SessionActor {
                 turn_id,
                 request_id,
                 tool_call_id,
-                deadline_ms: _,
             } => {
                 emit_parity_event(&ParityTraceEvent::PermissionRequested {
                     workspace_id: self.opts.workspace_id.0.clone(),
@@ -2923,7 +2791,3 @@ fn resolve_local_agent(
     launch.session_config = spec.session_config;
     Ok((launch, resolved_profile, broker))
 }
-
-#[cfg(test)]
-#[path = "actor/elicitation_deadline_tests.rs"]
-mod elicitation_deadline_tests;

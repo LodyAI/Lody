@@ -169,12 +169,6 @@ impl LoroSessionRunner {
         crate::cloud_mounts::resolve_workspace_mode(self.deps.engine.as_ref(), workspace_id)
     }
 
-    pub(super) fn current_permission_timeout_ms(&self) -> Option<u64> {
-        self.permission_timeout
-            .read()
-            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-    }
-
     /// Restores the idle ACP pump after any exit path of `execute_turn` when a live warm agent
     /// remains in `SessionPhase::Idle`, or clears stale out-of-turn activity and releases its
     /// Tonbo hold if no pump can run (archived, ownership lost, shutdown, or exited warm agent).
@@ -235,19 +229,15 @@ impl LoroSessionRunner {
     ) -> Arc<Mutex<SessionSlot>> {
         self.note_known_workspace(workspace_id);
         let encrypted = self.is_workspace_encrypted(workspace_id);
-        let perm_ms = self.current_permission_timeout_ms();
         let mut map = self.slots.lock();
         let slot = Arc::clone(
             map.entry((workspace_id.0.clone(), session_id.to_string()))
-                .or_insert_with(|| {
-                    Arc::new(Mutex::new(SessionSlot::new(session_id, encrypted, perm_ms)))
-                }),
+                .or_insert_with(|| Arc::new(Mutex::new(SessionSlot::new(session_id, encrypted)))),
         );
         {
             let mut guard = slot.lock();
             guard.set_tonbo_hold(self.current_tonbo_hold());
             guard.state.workspace_encrypted = encrypted;
-            guard.state.permission_timeout_ms = perm_ms;
         }
         slot
     }
@@ -1133,15 +1123,6 @@ impl LoroSessionRunner {
             .lock()
             .get(&(workspace_id.0.clone(), session_id.to_string()))
             .is_some_and(|slot| slot.lock().state.is_archived())
-    }
-
-    pub(crate) fn set_permission_timeout(&self, timeout: Option<Duration>) {
-        *self.permission_timeout.write() = timeout;
-        let timeout_ms = timeout.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-        let map = self.slots.lock();
-        for slot in map.values() {
-            slot.lock().state.permission_timeout_ms = timeout_ms;
-        }
     }
 
     pub(crate) fn set_push_sink(&self, sink: Arc<dyn DataPlanePushSink>) {

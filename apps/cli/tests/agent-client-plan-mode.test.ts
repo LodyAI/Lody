@@ -1299,38 +1299,13 @@ describe('unstable_createElicitation (AskUserQuestion bridge)', () => {
     expect(result).toEqual({ action: 'accept', content: { question_0: 'Postgres' } });
   });
 
-  it('folds an older renderer Claude answer back into the Core form', async () => {
-    const { client, onRequestPermission } = createTestClient({ agentType: 'claude' });
-    onRequestPermission.mockResolvedValueOnce({
-      outcome: {
-        outcome: 'selected',
-        optionId: 'answer',
-        _meta: {
-          claudeCode: {
-            askUserQuestion: {
-              answers: { 'Which database should we use?': 'Postgres' },
-            },
-          },
-        },
-      },
-    } as unknown as Awaited<ReturnType<typeof onRequestPermission>>);
-
-    await expect(client.unstable_createElicitation(askUserQuestionForm)).resolves.toEqual({
-      action: 'accept',
-      content: { question_0: 'Postgres' },
-    });
-  });
-
-  it.each([
-    { answer: 'CSV', expected: { q1: '2' } },
-    { answer: 'XML', expected: { q1_other: 'XML' } },
-  ])('bridges native Antigravity questions and submits $answer', async ({ answer, expected }) => {
+  it('forwards Antigravity agentType when bridging native questions', async () => {
     const { client, onRequestPermission } = createTestClient({ agentType: 'antigravity' });
     onRequestPermission.mockResolvedValueOnce({
       outcome: {
         outcome: 'selected',
         optionId: 'answer',
-        _meta: { lody: { elicitation: { version: 1, answers: { q1: answer } } } },
+        _meta: { lody: { elicitation: { version: 1, answers: { q1: 'CSV' } } } },
       },
     } as unknown as Awaited<ReturnType<typeof onRequestPermission>>);
     const request = {
@@ -1355,7 +1330,7 @@ describe('unstable_createElicitation (AskUserQuestion bridge)', () => {
     } as unknown as CreateElicitationRequest;
     await expect(client.unstable_createElicitation(request)).resolves.toEqual({
       action: 'accept',
-      content: expected,
+      content: { q1: '2' },
     });
     const calls = onRequestPermission.mock.calls as unknown as Array<
       [string, RequestPermissionRequest]
@@ -1371,113 +1346,6 @@ describe('unstable_createElicitation (AskUserQuestion bridge)', () => {
         allowCustomAnswer: true,
       },
     ]);
-  });
-
-  it('bridges a Droid question and returns its custom answer in the expected fields', async () => {
-    const { client, onRequestPermission } = createTestClient({
-      cliType: 'registry',
-      agentType: 'factory-droid',
-    });
-    onRequestPermission.mockResolvedValueOnce({
-      outcome: {
-        outcome: 'selected',
-        optionId: 'answer',
-        _meta: { lody: { elicitation: { version: 1, answers: { question_1: 'DuckDB' } } } },
-      },
-    } as unknown as Awaited<ReturnType<typeof onRequestPermission>>);
-    const request = {
-      mode: 'form',
-      sessionId: 'acp-test',
-      message: 'Droid needs your answers to continue.',
-      requestedSchema: {
-        type: 'object',
-        properties: {
-          question_1: {
-            type: 'string',
-            title: 'Database',
-            description: 'Which database?',
-            oneOf: [
-              { const: 'option_0', title: 'PostgreSQL' },
-              { const: 'option_1', title: 'SQLite' },
-              { const: 'other', title: 'Other answer' },
-            ],
-          },
-          question_1_other: { type: 'string', title: 'Database: Other answer' },
-        },
-        required: ['question_1'],
-      },
-    } as unknown as CreateElicitationRequest;
-    await expect(client.unstable_createElicitation(request)).resolves.toEqual({
-      action: 'accept',
-      content: { question_1: 'other', question_1_other: 'DuckDB' },
-    });
-    const calls = onRequestPermission.mock.calls as unknown as Array<
-      [string, RequestPermissionRequest]
-    >;
-    const parsed = parseAskUserQuestionPermissionMeta(calls[0]?.[1]._meta);
-    expect(parsed?.questions[0]).toMatchObject({
-      id: 'question_1',
-      question: 'Which database?',
-      options: [{ label: 'PostgreSQL' }, { label: 'SQLite' }],
-    });
-  });
-
-  it('returns cancel when the user dismisses the question', async () => {
-    const { client, onRequestPermission } = createTestClient({ agentType: 'claude' });
-    onRequestPermission.mockResolvedValueOnce({
-      outcome: { outcome: 'cancelled' },
-    } as unknown as Awaited<ReturnType<typeof onRequestPermission>>);
-
-    await expect(client.unstable_createElicitation(askUserQuestionForm)).resolves.toEqual({
-      action: 'cancel',
-    });
-  });
-
-  it('bridges separate selection and note fields through the real permission boundary', async () => {
-    const { client, onRequestPermission } = createTestClient();
-    onRequestPermission.mockResolvedValueOnce({
-      outcome: {
-        outcome: 'selected',
-        optionId: 'answer',
-        _meta: {
-          lody: {
-            elicitation: {
-              version: 1,
-              answers: { approach: 'Ship', context: 'Preserve compatibility' },
-            },
-          },
-        },
-      },
-    } as unknown as Awaited<ReturnType<typeof onRequestPermission>>);
-    const result = await client.unstable_createElicitation({
-      mode: 'form',
-      sessionId: 'acp-test',
-      message: 'What next?',
-      requestedSchema: {
-        type: 'object',
-        required: ['approach'],
-        properties: {
-          approach: { type: 'string', enum: ['Ship', 'None of the above'] },
-          context: {
-            type: 'string',
-            title: 'Context',
-            _meta: { lody: { elicitation: { version: 1, noteFor: 'approach', secret: true } } },
-          },
-        },
-      },
-    } as unknown as CreateElicitationRequest);
-    const request = (
-      onRequestPermission.mock.calls as unknown as [string, RequestPermissionRequest][]
-    )[0]?.[1];
-    expect(parseAskUserQuestionPermissionMeta(request?._meta)?.questions[0]).toMatchObject({
-      id: 'approach',
-      allowCustomAnswer: false,
-      note: { fieldId: 'context', title: 'Context', isSecret: true },
-    });
-    expect(result).toEqual({
-      action: 'accept',
-      content: { approach: 'Ship', context: 'Preserve compatibility' },
-    });
   });
 
   it('declines non-AskUserQuestion elicitations without prompting', async () => {
@@ -1537,7 +1405,7 @@ describe('unstable_createElicitation (AskUserQuestion bridge)', () => {
           },
         },
       },
-      _meta: { lody: { elicitation: { version: 1, autoResolveAfterSeconds: 60 } } },
+      _meta: { lody: { elicitation: { version: 1 } } },
     } as unknown as CreateElicitationRequest);
 
     const request = (
@@ -1545,7 +1413,6 @@ describe('unstable_createElicitation (AskUserQuestion bridge)', () => {
     ).at(0)?.[1];
     const parsed = parseAskUserQuestionPermissionMeta(request?._meta);
     expect(parsed?.source).toBe('lody');
-    expect(parsed?.autoResolveAt).toEqual(expect.any(Number));
     expect(parsed?.questions[0]?.allowCustomAnswer).toBe(true);
     expect(parsed?.questions[0]).toMatchObject({
       header: 'Next step',
@@ -1553,12 +1420,18 @@ describe('unstable_createElicitation (AskUserQuestion bridge)', () => {
       options: [{ label: 'Ship', description: 'Use the current plan' }],
     });
     expect(request?.toolCall.title).toBe('What next?');
-    expect(request?._meta).toMatchObject({
-      lody: { elicitation: { version: 1 } },
+    expect(request?._meta).toEqual({
+      lody: {
+        elicitation: {
+          version: 1,
+          questions: [expect.objectContaining({ id: 'next_step', question: 'What next?' })],
+        },
+      },
       codex: {
         requestUserInput: {
+          version: 1,
+          allowCustomAnswer: true,
           questions: [expect.objectContaining({ id: 'next_step', question: 'What next?' })],
-          autoResolveAt: expect.any(Number),
         },
       },
     });

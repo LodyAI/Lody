@@ -152,7 +152,6 @@ fn build_runner(clock: Arc<ManualClock>) -> LoroSessionRunner {
         Arc::new(RwLock::new(None)),
         None,
         Duration::from_millis(50),
-        Duration::from_secs(60),
         Duration::from_millis(50),
     )
 }
@@ -306,7 +305,6 @@ async fn idle_sweep_closes_only_eligible_idle_sessions_and_allows_clean_resume()
                     request_id: "perm-1".to_string(),
                     tool_call_id: "tc-1".to_string(),
                     requested_at_ms: now - 30 * 60 * 1_000,
-                    auto_resolve_at_ms: None,
                 },
             )
             .await,

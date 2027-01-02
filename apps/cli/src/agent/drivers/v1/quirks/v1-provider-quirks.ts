@@ -13,12 +13,12 @@ import type * as acp from '@agentclientprotocol/sdk/unstable';
 import {
   getDevinSubagentContextId,
   hasOtherDevinSubagentMeta,
-  isAskUserQuestionPermissionRequest,
+  isAskUserQuestionPermissionMeta,
   parseDevinSubagentTaskMeta,
   parseSessionNotification,
   type AcpSessionNotification,
   type AgentConfigCliType,
-  type AskUserQuestionElicitation,
+  type AskUserQuestionPermissionMeta,
 } from '@lody/shared';
 import { z } from 'zod';
 import { isPlainRecord } from '../../shared/wire-codecs';
@@ -78,7 +78,7 @@ export function getBuiltinToolPermissionOutcome(args: {
   if (
     args.agentConfig?.cliType !== 'builtin' ||
     args.agentConfig.agentType !== 'grok' ||
-    isAskUserQuestionPermissionRequest(args.request)
+    isAskUserQuestionPermissionMeta((args.request as { _meta?: unknown })._meta)
   ) {
     return undefined;
   }
@@ -382,32 +382,18 @@ export class V1AntigravityPlanTracker {
 /** Dual-write V1 legacy Claude/Codex AskUserQuestion metadata for older renderers. */
 export const buildV1LegacyQuestionCompatMeta = (
   agentConfig: ProviderIdentityRef | undefined,
-  elicitation: AskUserQuestionElicitation,
-  autoResolveAtMs?: number
+  meta: Pick<AskUserQuestionPermissionMeta, 'allowCustomAnswer' | 'questions'>
 ): Record<string, unknown> => {
+  const payload = {
+    version: 1,
+    allowCustomAnswer: meta.allowCustomAnswer,
+    questions: meta.questions,
+  };
   if (agentConfig?.agentType === 'codex') {
-    return {
-      codex: {
-        requestUserInput: {
-          version: 1,
-          allowCustomAnswer: elicitation.meta.allowCustomAnswer,
-          questions: elicitation.meta.questions,
-          ...(autoResolveAtMs !== undefined ? { autoResolveAt: autoResolveAtMs } : {}),
-        },
-      },
-    };
+    return { codex: { requestUserInput: payload } };
   }
   if (agentConfig?.agentType === 'claude') {
-    return {
-      claudeCode: {
-        requestType: 'askUserQuestion',
-        askUserQuestion: {
-          version: 1,
-          allowCustomAnswer: elicitation.meta.allowCustomAnswer,
-          questions: elicitation.meta.questions,
-        },
-      },
-    };
+    return { claudeCode: { requestType: 'askUserQuestion', askUserQuestion: payload } };
   }
   return {};
 };

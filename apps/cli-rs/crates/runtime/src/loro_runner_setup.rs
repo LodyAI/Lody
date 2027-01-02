@@ -19,7 +19,6 @@ impl DaemonRuntime {
             Arc::clone(&self.mcp_endpoint),
             self.mcp_stdio_mount_builder.clone(),
             self.settling_timeout,
-            self.permission_timeout,
             self.cancel_drain_timeout,
         )
         .with_data_dir(self.project_catalog_data_dir.clone())
@@ -340,14 +339,6 @@ impl DaemonRuntime {
 
     pub fn with_launch_mode(mut self, launch_mode: impl Into<String>) -> Self {
         self.launch_mode = launch_mode.into();
-        self
-    }
-
-    pub fn with_permission_timeout(mut self, timeout: Duration) -> Self {
-        self.permission_timeout = Some(timeout);
-        if let Some(runner) = &self.loro_runner {
-            runner.set_permission_timeout(Some(timeout));
-        }
         self
     }
 

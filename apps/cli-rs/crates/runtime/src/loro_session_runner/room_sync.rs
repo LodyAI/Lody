@@ -1144,7 +1144,6 @@ mod deleted_row_cleanup_tests {
             None,
             Duration::from_secs(5),
             Duration::from_secs(5),
-            Duration::from_secs(5),
         );
         let ws = WorkspaceId("ws-del".to_string());
 
@@ -1244,7 +1243,6 @@ mod deleted_row_cleanup_tests {
             attachments,
             Arc::new(RwLock::new(None)),
             None,
-            Duration::from_secs(5),
             Duration::from_secs(5),
             Duration::from_secs(5),
         );
