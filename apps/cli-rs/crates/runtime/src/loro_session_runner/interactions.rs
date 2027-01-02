@@ -127,14 +127,14 @@ impl LoroSessionRunner {
                     if let Some(meta) = guard.pending_perm_meta.get_mut(request_id) {
                         strip_auto_resolve_meta(&mut meta.interaction.tool_call);
                     }
-                    let _ = self.step_locked(
+                    drop(self.step_locked(
                         &mut guard,
                         sid,
                         KernelEvent::HoldPendingPermission {
                             request_id: request_id.to_owned(),
                         },
                         "hold_pending_permission",
-                    );
+                    ));
                     return hold_result("held");
                 }
                 let is_async = current_async(&guard).any(|(id, m)| {
