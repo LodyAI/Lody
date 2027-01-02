@@ -803,7 +803,7 @@ async fn search_session_messages(
                 return Ok(json!({ "status": "unsupported", "matches": [], "truncated": false }));
             }
             let now_ms = window.runtime().clock().now_epoch_ms().as_u64();
-            let _ = roost_search_index::kick_background_sync_and_read_status(
+            let sync_status = roost_search_index::kick_background_sync_and_read_status(
                 window.runtime().repo_client(),
                 &ns,
                 &data_dir,
@@ -815,6 +815,13 @@ async fn search_session_messages(
                 mode.local_owner_hex.clone(),
             )
             .await?;
+            lody_telemetry::tracing::debug!(
+                workspace_id = %ws.0,
+                session_id = %sid.0,
+                building = sync_status.building,
+                pending_sessions = sync_status.pending_sessions,
+                "roost in-session search triggered background workspace sync"
+            );
         }
         RoostSessionSearchState::Stale => {
             if let Some(target_cursor) = current_cursor {
