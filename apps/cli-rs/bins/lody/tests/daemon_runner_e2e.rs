@@ -243,6 +243,7 @@ fn unrelated_live_pid_in_runner_state_does_not_block_start_or_get_killed_by_stop
             last_outcome: None,
             supervisor_pid: Some(unrelated_pid),
             paired_workspace: None,
+            release_state: None,
         },
     )
     .expect("seed stale runner state pointing at unrelated live pid");
@@ -436,6 +437,7 @@ fn real_runner_respawns_on_exit_42_and_refreshes_overwritten_binary() {
             last_outcome: None,
             supervisor_pid: None,
             paired_workspace: None,
+            release_state: None,
         },
     )
     .expect("seed stale state");
@@ -521,6 +523,7 @@ fn upgrade_replaces_stable_bin_on_apply_leaves_it_on_rollback_and_prunes() {
         last_outcome: None,
         supervisor_pid: None,
         paired_workspace: None,
+        release_state: None,
     };
     save_runner_state(&data_dir, &state).expect("seed state");
 
@@ -575,31 +578,55 @@ fn upgrade_replaces_stable_bin_on_apply_leaves_it_on_rollback_and_prunes() {
     std::fs::copy(real_bin, &new_bin).expect("copy v2 to releases");
     std::fs::set_permissions(&new_bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 
-    // 2. Healthy candidate applies, atomically replaces stable_bin, and prunes old_dir.
+    // 2. Healthy candidate enters Probation (leaving stable_bin on v1 and old_dir intact)
+    //    until finalize_proven_release promotes it to Proven and prunes old_dir.
+    let new_spec = ReleaseSpec {
+        version,
+        executable_path: new_bin.clone(),
+        sha256_hex: v2_sha.clone(),
+    };
     let applied = execute_managed_upgrade_step(
         &cfg,
         &mut state,
         &mut child,
         PendingUpgradeOp {
             operation_id: "op-apply".to_string(),
-            candidate: ReleaseSpec {
-                version,
-                executable_path: new_bin.clone(),
-                sha256_hex: v2_sha.clone(),
-            },
+            candidate: new_spec.clone(),
             switch_policy: SwitchPolicy::Immediate,
         },
         &clock,
     )
     .expect("apply step");
     assert_eq!(applied.outcome, UpgradeOutcomeKind::Applied);
+    assert!(matches!(
+        state.release_state,
+        Some(lody_entry::ReleaseState::Probation { short_exits: 0, .. })
+    ));
     assert_eq!(
-        compute_file_sha256_hex(&stable_bin).expect("stable sha after apply"),
+        compute_file_sha256_hex(&stable_bin).expect("stable sha during probation"),
+        v1_sha,
+        "probation upgrade must leave rust/bin/lody on previous version until proven"
+    );
+    assert!(
+        old_dir.exists(),
+        "old release dir must stay during probation"
+    );
+
+    lody_entry::finalize_proven_release(&cfg, &mut state, &new_spec).expect("promote release");
+    assert!(matches!(
+        state.release_state,
+        Some(lody_entry::ReleaseState::Proven { .. })
+    ));
+    assert_eq!(
+        compute_file_sha256_hex(&stable_bin).expect("stable sha after promotion"),
         v2_sha,
-        "healthy upgrade must atomically replace rust/bin/lody"
+        "proven upgrade must atomically replace rust/bin/lody"
     );
     assert!(new_dir.exists(), "active release dir must be kept");
-    assert!(!old_dir.exists(), "old release dir must be pruned");
+    assert!(
+        !old_dir.exists(),
+        "old release dir must be pruned after promotion"
+    );
     assert_eq!(
         load_runner_state(&data_dir)
             .expect("load state")
@@ -664,6 +691,7 @@ fn runner_with_no_pending_upgrade_runs_current_exe_after_reinstall() {
             last_outcome: None,
             supervisor_pid: None,
             paired_workspace: None,
+            release_state: None,
         },
     )
     .expect("seed stale release state");
