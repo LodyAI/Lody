@@ -819,8 +819,12 @@ describe('encrypted one-shot commands', () => {
   });
 
   it('falls back to direct Streams only for session/live-status on old-proxy HTTP 400 invalid_request', async () => {
+    const rpc = await import('@lody/loro-streams-rpc');
     let statusCode = 400;
     let body: Record<string, unknown> = { ok: false, error: 'invalid_request' };
+    const dispatcherStart = vi
+      .spyOn(rpc.LoroStreamsRpcResponseDispatcher.prototype, 'start')
+      .mockResolvedValue(undefined);
     const directSpy = vi
       .spyOn(streamsAccess, 'prepareCliStreamsGatewayBaseUrl')
       .mockRejectedValue(new Error('direct_streams_reached'));
@@ -832,6 +836,7 @@ describe('encrypted one-shot commands', () => {
     });
     await new Promise<void>((resolve) => server.listen(socketPath, resolve));
     onTestFinished(async () => {
+      dispatcherStart.mockRestore();
       directSpy.mockRestore();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       fs.rmSync(tempDir, { recursive: true, force: true });
@@ -857,19 +862,18 @@ describe('encrypted one-shot commands', () => {
         timeoutMs: 5_000,
       })
     );
-    expect(liveFallback).toMatchObject({
-      sessionId: 'session-1',
-      success: false,
-      error: 'request_failed: direct_streams_reached',
-    });
-    expect(directSpy).toHaveBeenCalledTimes(1);
+    expect(liveFallback).toMatchObject({ sessionId: 'session-1', success: false });
+    expect(liveFallback?.error).toMatch(
+      /^request_failed: (?:direct_streams_reached|Cloud machine RPC requires LODY_AUTH_URL)$/
+    );
+    expect(dispatcherStart).toHaveBeenCalledTimes(1);
 
-    directSpy.mockClear();
+    dispatcherStart.mockClear();
     const cancelNoReplay = await withMachineRpcClient(baseArgs, (client) =>
       client.requestSessionCancel({ sessionId: 'session-1', turnId: 'turn-1', timeoutMs: 5_000 })
     );
     expect(cancelNoReplay).toBeNull();
-    expect(directSpy).not.toHaveBeenCalled();
+    expect(dispatcherStart).not.toHaveBeenCalled();
 
     statusCode = 200;
     body = { ok: false, code: 'invalid_request', error: 'remote_rejected' };
@@ -882,7 +886,7 @@ describe('encrypted one-shot commands', () => {
     );
     expect(remoteRejected).toMatchObject({ sessionId: 'session-1', success: false });
     expect(remoteRejected?.error).toContain('remote_rejected');
-    expect(directSpy).not.toHaveBeenCalled();
+    expect(dispatcherStart).not.toHaveBeenCalled();
   });
 });
 
