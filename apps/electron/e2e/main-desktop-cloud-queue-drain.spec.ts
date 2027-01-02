@@ -1,5 +1,5 @@
 import { channel } from 'node:diagnostics_channel'
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync } from 'node:fs'
 import { appendFile, cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { dirname, join, resolve } from 'node:path'
@@ -52,11 +52,67 @@ interface AcpEvent {
 
 interface DrainRoundResult {
   format: SessionFormat
-  pattern: 'stop_then_queue_drain' | 'queue_two_stop_resume' | 'soak_exact_400ms_race'
+  pattern:
+    | 'stop_then_queue_drain'
+    | 'queue_two_stop_resume'
+    | 'queue_two_stop_racing_submit'
+    | 'soak_exact_400ms_race'
   round: number
   sessionId: string
   stopApplied?: boolean
   messages: Record<string, { marker: string; state: MsgState; acpStarts: number; detail?: string }>
+}
+
+async function countCompletedInputSubmits(dataDir: string): Promise<number> {
+  const logsDir = join(dataDir, 'logs')
+  if (!existsSync(logsDir)) return 0
+  let count = 0
+  for (const name of readdirSync(logsDir)) {
+    if (!name.startsWith('daemon-') || !name.endsWith('.jsonl')) continue
+    const raw = await readFile(join(logsDir, name), 'utf8').catch(() => '')
+    for (const line of raw.split('\n')) {
+      if (!line.includes('"input/submit"') || !line.includes('completed')) continue
+      try {
+        const entry = JSON.parse(line) as { method?: string; message?: string }
+        if (
+          entry.method === 'input/submit' &&
+          (entry.message === 'rpc completed' || entry.message === 'slow rpc completed')
+        ) {
+          count += 1
+        }
+      } catch {
+        // Ignore partial trailing line while daemon is flushing.
+      }
+    }
+  }
+  return count
+}
+
+async function cleanupPausedQueueRows(page: Page): Promise<void> {
+  for (let i = 0; i < 4; i += 1) {
+    const removeBtn = page.getByRole('button', { name: /remove|delete/i }).first()
+    if (await removeBtn.isVisible({ timeout: 1000 }).catch(() => false)) {
+      await removeBtn.click().catch(() => undefined)
+      continue
+    }
+    const moreBtn = page
+      .locator('[data-queue-paused-tag]')
+      .first()
+      .locator(
+        'xpath=ancestor::*[.//button[@aria-haspopup="menu"]][1]//button[@aria-haspopup="menu"]'
+      )
+      .first()
+    if (await moreBtn.isVisible({ timeout: 1000 }).catch(() => false)) {
+      await moreBtn.click().catch(() => undefined)
+      await page
+        .getByRole('menuitem', { name: /remove|delete/i })
+        .first()
+        .click()
+        .catch(() => undefined)
+      continue
+    }
+    break
+  }
 }
 
 async function writeAtomic(filePath: string, content: string): Promise<void> {
@@ -545,7 +601,8 @@ test('main desktop cloud queue drain: 20+ rounds of stop-then-queue and paused q
         })
       }
 
-      // Pattern B: Queue 2 while running -> Stop -> verify Paused UI & no auto-drain -> manual resume of 1st.
+      // Pattern B1: Queue 2 while running -> wait until both input/submit RPCs succeed -> Stop ->
+      // verify Paused UI & no auto-drain -> manual resume of 1st (2nd stays paused).
       for (let round = 1; round <= PAUSED_CHECK_ROUNDS_PER_FORMAT; round += 1) {
         const sid = sids[0]!
         const p0Tok = `qp-p0-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
@@ -559,6 +616,8 @@ test('main desktop cloud queue drain: 20+ rounds of stop-then-queue and paused q
         await sendBtn.click()
         await expect.poll(() => existsSync(join(hold, 'entered')), { timeout: 30000 }).toBe(true)
 
+        const submitsBeforeQueue = await countCompletedInputSubmits(h.dataDir)
+
         await composer.fill(`[MARK:${p1Tok}]`)
         await expect(sendBtn).toBeEnabled({ timeout: 15000 })
         await sendBtn.click()
@@ -567,6 +626,12 @@ test('main desktop cloud queue drain: 20+ rounds of stop-then-queue and paused q
         await expect(sendBtn).toBeEnabled({ timeout: 15000 })
         await sendBtn.click()
 
+        await expect
+          .poll(() => countCompletedInputSubmits(h.dataDir), {
+            timeout: 30000,
+            intervals: [100, 250]
+          })
+          .toBeGreaterThanOrEqual(submitsBeforeQueue + 2)
         await pageWaitForQueueText(p, p1Tok, p2Tok)
         await expect(stopBtn).toBeVisible({ timeout: 15000 })
         await stopBtn.click()
@@ -635,26 +700,87 @@ test('main desktop cloud queue drain: 20+ rounds of stop-then-queue and paused q
         })
 
         // Clean up p2 by removing it from the queue so next round starts clean.
-        const removeBtn = p.getByRole('button', { name: /remove|delete/i }).first()
-        if (await removeBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
-          await removeBtn.click().catch(() => undefined)
-        } else {
-          const moreBtn = p
-            .locator('[data-queue-paused-tag]')
-            .first()
-            .locator(
-              'xpath=ancestor::*[.//button[@aria-haspopup="menu"]][1]//button[@aria-haspopup="menu"]'
-            )
-            .first()
-          if (await moreBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
-            await moreBtn.click().catch(() => undefined)
-            await p
-              .getByRole('menuitem', { name: /remove|delete/i })
-              .first()
-              .click()
-              .catch(() => undefined)
+        await cleanupPausedQueueRows(p)
+      }
+
+      // Pattern B2: Queue 2 while running -> click Stop immediately on optimistic DOM while
+      // input/submit may still be in flight -> each message must settle as either Paused(0) or
+      // Executed(1), never stuck in unpaused Up next, never lost, never duplicated.
+      for (let round = 1; round <= PAUSED_CHECK_ROUNDS_PER_FORMAT; round += 1) {
+        const sid = sids[0]!
+        const p0Tok = `qpr-p0-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
+        const p1Tok = `qpr-p1-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
+        const p2Tok = `qpr-p2-${format}-r${round}-${getCaseRng(test.info()).uuid().slice(0, 6)}`
+        const hold = join(h.tmpRoot, `qpr-hold-${getCaseRng(test.info()).uuid()}`)
+
+        await h.navigateToSession(sid)
+        await composer.fill(`[MARK:${p0Tok}] [SCRIPTED:HOLD:${hold}]`)
+        await expect(sendBtn).toBeEnabled({ timeout: 20000 })
+        await sendBtn.click()
+        await expect.poll(() => existsSync(join(hold, 'entered')), { timeout: 30000 }).toBe(true)
+
+        await composer.fill(`[MARK:${p1Tok}]`)
+        await expect(sendBtn).toBeEnabled({ timeout: 15000 })
+        await sendBtn.click()
+
+        await composer.fill(`[MARK:${p2Tok}]`)
+        await expect(sendBtn).toBeEnabled({ timeout: 15000 })
+        await sendBtn.click()
+
+        await pageWaitForQueueText(p, p1Tok, p2Tok)
+        await expect(stopBtn).toBeVisible({ timeout: 15000 })
+        await stopBtn.click()
+        await expect(stopBtn).toBeHidden({ timeout: 30000 })
+        await writeAtomic(join(hold, 'release'), 'after-racing-stop').catch(() => undefined)
+
+        // Expand queue if collapsed so paused tags are observable.
+        const expandQueueIfCollapsed = async () => {
+          const expandBtn = p.getByRole('button', { name: /paused drafts|up next/i }).first()
+          if (await expandBtn.isVisible({ timeout: 1000 }).catch(() => false)) {
+            const ariaExpanded = await expandBtn.getAttribute('aria-expanded')
+            if (ariaExpanded === 'false') {
+              await expandBtn.click().catch(() => undefined)
+            }
           }
         }
+
+        const settledState = (s: MsgState) => s === 'executed' || s === 'queued-paused-visible'
+        await expect
+          .poll(
+            async () => {
+              await expandQueueIfCollapsed()
+              const r1 = await classifyMessage(p, h.server.acpEventLogPath, p1Tok)
+              const r2 = await classifyMessage(p, h.server.acpEventLogPath, p2Tok)
+              return settledState(r1.state) && settledState(r2.state)
+            },
+            { timeout: 30000, intervals: [250, 500] }
+          )
+          .toBe(true)
+          .catch(() => undefined)
+        await expect(stopBtn)
+          .toBeHidden({ timeout: 20000 })
+          .catch(() => undefined)
+        await expandQueueIfCollapsed()
+
+        const p1Res = await classifyMessage(p, h.server.acpEventLogPath, p1Tok)
+        const p2Res = await classifyMessage(p, h.server.acpEventLogPath, p2Tok)
+        console.log(
+          '[queue-drain-pattern-b2]',
+          JSON.stringify({ format, round, p1: p1Res, p2: p2Res })
+        )
+        results.push({
+          format,
+          pattern: 'queue_two_stop_racing_submit',
+          round,
+          sessionId: sid,
+          stopApplied: true,
+          messages: {
+            p1: { ...p1Res, marker: p1Tok },
+            p2: { ...p2Res, marker: p2Tok }
+          }
+        })
+
+        await cleanupPausedQueueRows(p)
       }
 
       // Pattern C: Exact soak Op 3 (Stop) -> switch away & back -> Op 4 (send q1, queue q2, wait 400ms, release q1).
@@ -763,10 +889,31 @@ test('main desktop cloud queue drain: 20+ rounds of stop-then-queue and paused q
         return errs
       })
 
+    const patternB2Failures = results
+      .filter((r) => r.pattern === 'queue_two_stop_racing_submit')
+      .flatMap((r) =>
+        Object.entries(r.messages)
+          .filter(
+            ([, m]) =>
+              !(
+                (m.state === 'executed' && m.acpStarts === 1) ||
+                (m.state === 'queued-paused-visible' && m.acpStarts === 0)
+              )
+          )
+          .map(
+            ([key, m]) =>
+              `${r.format} r${r.round} ${key}: expected executed(1) or queued-paused-visible(0), got ${m.state}(starts=${m.acpStarts}) ${m.detail ?? ''}`
+          )
+      )
+
     expect(patternAFailures, 'Pattern A (stop -> send q1 -> queue q2,q3 -> drain)').toEqual([])
     expect(
       patternBFailures,
-      'Pattern B (queue 2 -> stop -> paused UI -> manual resume 1st)'
+      'Pattern B1 (committed queue 2 -> stop -> paused UI -> manual resume 1st)'
+    ).toEqual([])
+    expect(
+      patternB2Failures,
+      'Pattern B2 (in-flight queue 2 -> stop -> each paused(0) or executed(1))'
     ).toEqual([])
     expect(h.pageErrors).toEqual([])
     expect(h.reactErrors).toEqual([])
