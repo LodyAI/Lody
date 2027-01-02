@@ -716,10 +716,6 @@ where
     reason = "test agent reads the marker its host process sets"
 )]
 fn session_new_mode(cwd: &Path) -> Option<String> {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "standalone scripted-acp test binary has no lody_env dependency and inspects LODY_TITLE_AGENT"
-    )]
     if std::env::var_os("LODY_TITLE_AGENT").is_some_and(|v| v == "1")
         || cwd.to_string_lossy().contains("lody-title-agent-")
     {
