@@ -16,6 +16,7 @@ import { userAtom } from '@/atoms';
 import { developerModeEnabledAtom, e2eeWorkspaceCreationEnabledAtom } from '@/atoms/settings';
 import { MobileCreateWorkspaceSheet } from '@/components/mobile/mobile-create-workspace-sheet';
 import { AuthenticatedConvexContext } from '@/hooks/use-authenticated-convex';
+import { StableSessionContext } from '@/hooks/useStableSession';
 import type { LodyAuthClient } from '@/lib/auth';
 import { cloudOperations } from '@/lib/cloud-api-operations';
 import { clearPendingE2eeWorkspace, listPendingE2eeWorkspaces } from '@/lib/e2ee-workspace-storage';
@@ -57,6 +58,20 @@ const authClient = {
   useActiveOrganization: () => ({ data: null, isPending: false, error: null, refetch: fn() }),
 } as unknown as LodyAuthClient;
 
+const signedOutSession = {
+  data: null,
+  rawData: null,
+  bootstrapSnapshot: null,
+  hasLocalToken: false,
+  hasRawUser: false,
+  isOptimistic: false,
+  isPending: false,
+  isRetrying: false,
+  error: null,
+  confirmedUnauthenticated: false,
+  refetch: async () => undefined,
+};
+
 function Hydrate({ children }: { children: ReactNode }) {
   useHydrateAtoms([
     [userAtom, user],
@@ -71,13 +86,15 @@ function Sheet() {
     <JotaiProvider>
       <PlatformContext.Provider value={platform}>
         <AuthProvider authClient={authClient}>
-          <AuthenticatedConvexContext.Provider
-            value={{ isAuthenticated: true, isLoading: false } as never}
-          >
-            <Hydrate>
-              <MobileCreateWorkspaceSheet open onOpenChange={fn()} onCreated={fn()} />
-            </Hydrate>
-          </AuthenticatedConvexContext.Provider>
+          <StableSessionContext.Provider value={signedOutSession}>
+            <AuthenticatedConvexContext.Provider
+              value={{ isAuthenticated: true, isLoading: false } as never}
+            >
+              <Hydrate>
+                <MobileCreateWorkspaceSheet open onOpenChange={fn()} onCreated={fn()} />
+              </Hydrate>
+            </AuthenticatedConvexContext.Provider>
+          </StableSessionContext.Provider>
         </AuthProvider>
       </PlatformContext.Provider>
     </JotaiProvider>

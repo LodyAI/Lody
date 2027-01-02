@@ -1039,6 +1039,35 @@ describe('E2eeWorkspaceControlPage without WebAssembly', () => {
     expect(alert!.querySelector('[data-failure-action="update"]')).toBeNull();
   });
 
+  it('advises a recovery backup for the encrypted type before one is created', async () => {
+    const i18n = createTestI18n();
+    i18n.addResourceBundle('en', 'translation', en);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() =>
+      root!.render(
+        withTestI18n(
+          <E2eeWorkspaceCreationOption
+            selected={false}
+            supported
+            disabled={false}
+            paidRequired={false}
+            onChange={() => {}}
+          />,
+          i18n
+        )
+      )
+    );
+    expect(document.body.textContent).not.toContain('Set up a backup');
+    await act(async () =>
+      container!.querySelector<HTMLButtonElement>('[aria-label="About Workspace access"]')!.click()
+    );
+    expect(document.body.textContent).toMatch(
+      /encrypted workspace.*recovery backup.*Set up a backup right after creating/
+    );
+  });
+
   it('shows WebAssembly guidance card on encrypted workspace creation when WebAssembly is unavailable', () => {
     setXWingHpkeWasmEnabled(false);
     try {
