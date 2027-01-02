@@ -263,28 +263,31 @@ const styles = stylex.create({
   /* The dialog composer box, which has no container of its own. */
   dialogBox: { display: 'flex', width: '100%', flexDirection: 'column' },
   mentionSurface: { '--mention-chip-surface': card.background, '--mention-chip-overlay': 'none' },
-  /* Concentric DevinBot outer wash tray wrapping optional eyebrow above the core composer card. */
-  eyebrowTray: {
+  /* DevinBot `Rv` top-only eyebrow band: tucks behind the composer's rounded top corners (no outer wrap around left/right/bottom). */
+  eyebrowStack: {
     display: 'flex',
     flexDirection: 'column',
     width: '100%',
-    boxSizing: 'border-box',
-    padding: 6,
-    borderWidth: 1,
-    borderStyle: 'solid',
-    borderColor: `color-mix(in oklab, ${colors.separator} 52%, transparent)`,
-    borderRadius: 24,
-    cornerShape: corner.shape,
-    backgroundColor: colors.wellBackground,
-    boxShadow: shadow.raised,
+    position: 'relative',
   },
   eyebrowBand: {
+    position: 'relative',
     overflow: 'hidden',
+    marginBottom: -20,
+    paddingTop: 8,
+    paddingInline: 12,
+    paddingBottom: 26,
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
+    borderWidth: 1,
+    borderBottomWidth: 0,
+    borderStyle: 'solid',
+    borderColor: `color-mix(in oklab, ${colors.separator} 60%, transparent)`,
+    backgroundColor: colors.wellBackground,
   },
-  eyebrowInnerBox: {
-    borderRadius: 18,
-    cornerShape: corner.shape,
-    boxShadow: shadow.raised,
+  eyebrowComposerLayer: {
+    position: 'relative',
+    zIndex: 1,
   },
   boxDropping: { boxShadow: `0 0 0 2px ${colors.accent}, ${card.shadow}` },
   /* The attachment strips. */
@@ -1838,7 +1841,7 @@ export function ChatComposer({
           composerSurfaceStyles.sessionSurface,
           styles.mentionSurface,
           composerSurfaceStyles.composerElevation,
-          hasEyebrow && styles.eyebrowInnerBox,
+          hasEyebrow && styles.eyebrowComposerLayer,
           isImageDropActive && styles.boxDropping
         );
   const modalBoxStyle = isModal ? stylex.props(modalStyles.box, styles.mentionSurface) : undefined;
@@ -1923,17 +1926,17 @@ export function ChatComposer({
             ) : null}
             <div
               data-eyebrow-visible={hasEyebrow ? 'true' : 'false'}
-              {...stylex.props(hasEyebrow && styles.eyebrowTray)}
+              {...stylex.props(styles.eyebrowStack)}
             >
               <AnimatePresence initial={false}>
                 {hasEyebrow ? (
                   <motion.div
                     key="composer-eyebrow"
                     data-eyebrow-row="true"
-                    initial={{ opacity: 0, height: 0 }}
-                    animate={{ opacity: 1, height: 'auto' }}
-                    exit={{ opacity: 0, height: 0 }}
-                    transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                    initial={{ opacity: 0, y: 6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: 6 }}
+                    transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
                     {...stylex.props(styles.eyebrowBand)}
                   >
                     {eyebrow}

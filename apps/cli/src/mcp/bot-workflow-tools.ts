@@ -180,47 +180,93 @@ const PromiseInputSchema = z
     action: z
       .enum(['list', 'create', 'reschedule', 'fulfill', 'cancel'])
       .describe(
-        'Manage due-time conversational commitments (max 3 reschedules; auto-unconfirmed after 7d overdue).'
+        'Manage due-time conversational commitments. "create" registers outcome + replyTo + dueAt in the same turn the promise is made; "fulfill" marks delivered ONLY after verified artifacts have been sent to replyTo (fulfill sends nothing itself); "reschedule" moves dueAt (max 3 times); "cancel" withdraws; "list" inspects promises. Overdue promises wake daily and auto-close as unconfirmed after 7 days.'
       ),
-    promiseId: z.string().trim().min(1).max(128).optional(),
-    status: z.enum(['pending', 'delivered', 'withdrawn', 'unconfirmed', 'all']).optional(),
-    outcome: z.string().trim().min(1).max(500).optional(),
-    replyTo: z.string().trim().max(200).optional(),
+    promiseId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe('Promise ID required for reschedule, fulfill, or cancel.'),
+    status: z
+      .enum(['pending', 'delivered', 'withdrawn', 'unconfirmed', 'all'])
+      .optional()
+      .describe('Filter for list (default: pending).'),
+    outcome: z
+      .string()
+      .trim()
+      .min(1)
+      .max(500)
+      .optional()
+      .describe('Concrete deliverable promised to the user (required for create).'),
+    replyTo: z
+      .string()
+      .trim()
+      .max(200)
+      .optional()
+      .describe(
+        'Destination chat/channel/thread where the deliverable must be sent so a later turn or conversation still delivers to the right place.'
+      ),
     dueAt: z
       .union([z.string(), z.number()])
       .optional()
-      .describe('Future ISO-8601 timestamp or epoch ms (within 366 days).'),
-    note: z.string().trim().max(1000).optional(),
+      .describe(
+        'Future ISO-8601 timestamp or epoch ms (within 366 days). Required for create and reschedule.'
+      ),
+    note: z
+      .string()
+      .trim()
+      .max(1000)
+      .optional()
+      .describe('Optional delivery evidence or withdrawal reason.'),
   })
   .strict();
 
 const BoardInputSchema = z
   .object({
-    action: z.enum([
-      'list',
-      'get',
-      'create',
-      'update',
-      'delete',
-      'add_status',
-      'update_status',
-      'delete_status',
-      'reorder_statuses',
-      'add_folder',
-      'update_folder',
-      'delete_folder',
-      'reorder_folders',
-    ]),
-    boardId: z.string().trim().min(1).max(128).optional(),
-    name: z.string().trim().min(1).max(120).optional(),
-    statusId: z.string().trim().min(1).max(128).optional(),
-    moveTicketsToStatus: z.string().trim().min(1).max(128).optional(),
-    folderId: z.string().trim().min(1).max(128).optional(),
-    label: z.string().trim().min(1).max(80).optional(),
-    category: z.enum(['unstarted', 'started', 'completed']).optional(),
-    icon: z.string().trim().max(32).optional(),
-    clearIcon: z.boolean().optional(),
-    order: z.array(z.string().trim().min(1).max(128)).max(64).optional(),
+    action: z
+      .enum([
+        'list',
+        'get',
+        'create',
+        'update',
+        'delete',
+        'add_status',
+        'update_status',
+        'delete_status',
+        'reorder_statuses',
+        'add_folder',
+        'update_folder',
+        'delete_folder',
+        'reorder_folders',
+      ])
+      .describe(
+        'Manage Bot task boards, ordered statuses (unstarted/started/completed), and folders.'
+      ),
+    boardId: z.string().trim().min(1).max(128).optional().describe('Target board ID.'),
+    name: z.string().trim().min(1).max(120).optional().describe('Board name for create or update.'),
+    statusId: z.string().trim().min(1).max(128).optional().describe('Target status ID.'),
+    moveTicketsToStatus: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe('Replacement status ID when deleting a status that currently holds tickets.'),
+    folderId: z.string().trim().min(1).max(128).optional().describe('Target folder ID.'),
+    label: z.string().trim().min(1).max(80).optional().describe('Status or folder display label.'),
+    category: z
+      .enum(['unstarted', 'started', 'completed'])
+      .optional()
+      .describe('Immutable status category for add_status.'),
+    icon: z.string().trim().max(32).optional().describe('Optional folder icon identifier.'),
+    clearIcon: z.boolean().optional().describe('Pass true on update_folder to clear the icon.'),
+    order: z
+      .array(z.string().trim().min(1).max(128))
+      .max(64)
+      .optional()
+      .describe('Complete ordered list of status or folder IDs for reorder_* actions.'),
   })
   .strict();
 
@@ -256,93 +302,274 @@ const TicketDispatchWorkContextSchema = z.discriminatedUnion('kind', [
 
 const TicketInputSchema = z
   .object({
-    action: z.enum([
-      'list',
-      'get',
-      'create',
-      'update',
-      'delete',
-      'claim',
-      'release',
-      'dispatch',
-      'move',
-      'add_dependency',
-      'remove_dependency',
-    ]),
-    boardId: z.string().trim().min(1).max(128),
-    targetBoardId: z.string().trim().min(1).max(128).optional(),
-    targetStatusId: z.string().trim().min(1).max(128).optional(),
-    targetFolderId: z.string().trim().min(1).max(128).optional(),
-    ticketId: z.string().trim().min(1).max(128).optional(),
-    prerequisiteId: z.string().trim().min(1).max(128).optional(),
-    title: z.string().trim().min(1).max(160).optional(),
-    description: z.string().max(8000).optional(),
-    statusUpdate: z.string().trim().max(1000).optional(),
-    statusId: z.string().trim().min(1).max(128).optional(),
-    folderId: z.string().trim().min(1).max(128).optional(),
-    clearFolder: z.boolean().optional(),
-    assignee: z.enum(['human', 'bot']).optional(),
-    sessionId: z.string().trim().min(1).max(240).optional(),
-    machineId: z.string().trim().min(1).max(200).optional(),
-    agentConfigId: z.string().trim().min(1).max(200).optional(),
-    agentRoleId: z.string().trim().min(1).max(200).optional(),
-    modeId: z.string().trim().min(1).max(120).optional(),
-    modelId: z.string().trim().min(1).max(240).optional(),
-    prompt: z.string().max(16000).optional(),
-    workContext: TicketDispatchWorkContextSchema.optional(),
+    action: z
+      .enum([
+        'list',
+        'get',
+        'create',
+        'update',
+        'delete',
+        'claim',
+        'release',
+        'dispatch',
+        'move',
+        'add_dependency',
+        'remove_dependency',
+      ])
+      .describe(
+        '"dispatch" atomically spawns a child session and claims the ticket (refused if prerequisite blockers are open or already claimed); "claim" attaches an existing session; "release" detaches; "add_dependency"/"remove_dependency" manage same-board acyclic prerequisites; "move" transfers across boards/statuses.'
+      ),
+    boardId: z.string().trim().min(1).max(128).describe('Board ID owning the ticket.'),
+    targetBoardId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe('Destination board ID for move.'),
+    targetStatusId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe('Destination status ID for move.'),
+    targetFolderId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe('Destination folder ID for move.'),
+    ticketId: z.string().trim().min(1).max(128).optional().describe('Target ticket ID.'),
+    prerequisiteId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe(
+        'Same-board prerequisite ticket ID that must reach a completed status before claim/dispatch.'
+      ),
+    title: z
+      .string()
+      .trim()
+      .min(1)
+      .max(160)
+      .optional()
+      .describe('Ticket title (required for create).'),
+    description: z.string().max(8000).optional().describe('Durable ticket specification.'),
+    statusUpdate: z
+      .string()
+      .trim()
+      .max(1000)
+      .optional()
+      .describe('Short progress note appended to ticket history; does NOT change statusId.'),
+    statusId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe('Board status ID — update this whenever the ticket actually changes stage.'),
+    folderId: z.string().trim().min(1).max(128).optional().describe('Optional folder ID.'),
+    clearFolder: z
+      .boolean()
+      .optional()
+      .describe('Pass true on update to remove folder assignment.'),
+    assignee: z
+      .enum(['human', 'bot'])
+      .optional()
+      .describe('Responsibility owner ("human" vs "bot"), independent of machine session claim.'),
+    sessionId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(240)
+      .optional()
+      .describe('Existing child sessionId for claim.'),
+    machineId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(200)
+      .optional()
+      .describe('Target machineId for dispatch.'),
+    agentConfigId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(200)
+      .optional()
+      .describe('Agent config ID for dispatch.'),
+    agentRoleId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(200)
+      .optional()
+      .describe('Optional Role ID for dispatch.'),
+    modeId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(120)
+      .optional()
+      .describe('Optional agent mode ID for dispatch.'),
+    modelId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(240)
+      .optional()
+      .describe('Optional model ID for dispatch.'),
+    prompt: z
+      .string()
+      .max(16000)
+      .optional()
+      .describe('Self-contained task brief sent to the newly spawned child session on dispatch.'),
+    workContext: TicketDispatchWorkContextSchema.optional().describe(
+      'Workspace/repo context for the child session created by dispatch.'
+    ),
   })
   .strict();
 
 const PrToolInputSchema = z
   .object({
-    action: z.enum([
-      'take_over',
-      'stop_watching',
-      'pause_watch',
-      'resume_watch',
-      'list_watched',
-      'stack',
-      'view',
-      'list',
-      'update',
-      'comment',
-      'update_comment',
-      'delete_comment',
-      'review',
-      'merge',
-      'propose_merge',
-      'rerun_workflow',
-      'add_labels',
-      'remove_labels',
-      'request_reviewers',
-      'set_draft',
-      'close',
-      'reopen',
-    ]),
-    prUrl: z.string().trim().min(1).max(500).optional(),
-    repo: z.string().trim().min(1).max(200).optional(),
-    prNumber: z.number().int().positive().optional(),
-    stackId: z.string().trim().min(1).max(128).optional(),
-    state: z.enum(['open', 'closed', 'all']).optional(),
-    title: z.string().trim().min(1).max(200).optional(),
-    body: z.string().max(16000).optional(),
-    base: z.string().trim().min(1).max(200).optional(),
-    labels: z.array(z.string().trim().min(1).max(100)).max(20).optional(),
-    reviewers: z.array(z.string().trim().min(1).max(100)).max(20).optional(),
-    draft: z.boolean().optional(),
-    commentId: z.number().int().positive().optional(),
-    reviewEvent: z.enum(['APPROVE', 'REQUEST_CHANGES', 'COMMENT']).optional(),
-    mergeMethod: z.enum(['merge', 'squash', 'rebase']).optional(),
-    expectedHeadSha: z.string().trim().min(7).max(64).optional(),
-    commitTitle: z.string().trim().min(1).max(200).optional(),
-    commitMessage: z.string().max(16000).optional(),
-    runId: z.number().int().positive().optional(),
-    failedOnly: z.boolean().optional(),
-    botCommentPolicy: z.enum(['none', 'allowlist', 'all']).optional(),
-    botAllowlist: z.array(z.string().trim().min(1).max(100)).max(50).optional(),
-    maxCiConflictCycles: z.number().int().min(1).max(20).optional(),
-    maxCommentWakes: z.number().int().min(1).max(50).optional(),
-    awaitingPush: z.boolean().optional(),
+    action: z
+      .enum([
+        'take_over',
+        'stop_watching',
+        'pause_watch',
+        'resume_watch',
+        'list_watched',
+        'stack',
+        'view',
+        'list',
+        'update',
+        'comment',
+        'update_comment',
+        'delete_comment',
+        'review',
+        'merge',
+        'propose_merge',
+        'rerun_workflow',
+        'add_labels',
+        'remove_labels',
+        'request_reviewers',
+        'set_draft',
+        'close',
+        'reopen',
+      ])
+      .describe(
+        'Manage GitHub PRs and watched-PR babysitting. Use "propose_merge" to open a head-pinned merge gate card when suggesting a merge; use "merge" directly when the owner explicitly asks you to merge a clean PR. Respect 4-layer watch guard pauses (human_takeover, draft_paused, ci_cap, comment_cap) — do not call resume_watch or push over human commits unless asked.'
+      ),
+    prUrl: z
+      .string()
+      .trim()
+      .min(1)
+      .max(500)
+      .optional()
+      .describe('Full GitHub PR URL (preferred over repo + prNumber).'),
+    repo: z.string().trim().min(1).max(200).optional().describe('GitHub repository "owner/repo".'),
+    prNumber: z.number().int().positive().optional().describe('Pull request number.'),
+    stackId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe('Optional stack group ID for take_over.'),
+    state: z
+      .enum(['open', 'closed', 'all'])
+      .optional()
+      .describe('Filter for list (default: open).'),
+    title: z.string().trim().min(1).max(200).optional().describe('New PR title for update.'),
+    body: z
+      .string()
+      .max(16000)
+      .optional()
+      .describe('PR description, comment text, or review body.'),
+    base: z.string().trim().min(1).max(200).optional().describe('New base branch for update.'),
+    labels: z
+      .array(z.string().trim().min(1).max(100))
+      .max(20)
+      .optional()
+      .describe('Labels to add or remove.'),
+    reviewers: z
+      .array(z.string().trim().min(1).max(100))
+      .max(20)
+      .optional()
+      .describe('GitHub usernames to request as reviewers.'),
+    draft: z.boolean().optional().describe('Target draft state for set_draft.'),
+    commentId: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe('Comment ID for update_comment/delete_comment.'),
+    reviewEvent: z
+      .enum(['APPROVE', 'REQUEST_CHANGES', 'COMMENT'])
+      .optional()
+      .describe('GitHub review event for action="review".'),
+    mergeMethod: z
+      .enum(['merge', 'squash', 'rebase'])
+      .optional()
+      .describe('Merge strategy for merge or propose_merge (default: squash).'),
+    expectedHeadSha: z
+      .string()
+      .trim()
+      .min(7)
+      .max(64)
+      .optional()
+      .describe('Optional head commit SHA guard for merge/propose_merge.'),
+    commitTitle: z
+      .string()
+      .trim()
+      .min(1)
+      .max(200)
+      .optional()
+      .describe('Optional merge commit title.'),
+    commitMessage: z.string().max(16000).optional().describe('Optional merge commit message.'),
+    runId: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe('GitHub Actions workflow run ID for rerun_workflow.'),
+    failedOnly: z
+      .boolean()
+      .optional()
+      .describe('Re-run only failed jobs on rerun_workflow (default: true).'),
+    botCommentPolicy: z
+      .enum(['none', 'allowlist', 'all'])
+      .optional()
+      .describe(
+        'Which third-party bot comments may wake babysitting (default: none to prevent review-bot loops).'
+      ),
+    botAllowlist: z
+      .array(z.string().trim().min(1).max(100))
+      .max(50)
+      .optional()
+      .describe('Allowed bot logins when botCommentPolicy="allowlist".'),
+    maxCiConflictCycles: z
+      .number()
+      .int()
+      .min(1)
+      .max(20)
+      .optional()
+      .describe('Circuit-breaker cap on automated CI/conflict fix cycles (default: 3).'),
+    maxCommentWakes: z
+      .number()
+      .int()
+      .min(1)
+      .max(50)
+      .optional()
+      .describe('Circuit-breaker cap on comment-triggered wakes without a new push (default: 10).'),
+    awaitingPush: z
+      .boolean()
+      .optional()
+      .describe('For pause_watch: mark whether watch is paused waiting for a human push.'),
   })
   .strict();
 
