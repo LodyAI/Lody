@@ -2939,18 +2939,13 @@ describe('SchedulesWorkspace manual Run now bound-session confirmation', () => {
     expect(wrote).toBe(true);
 
     await mountWorkspace('new');
-    // Allow the async Machine Flock read in useMachineFlockRowsByMachineIds to resolve.
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 20));
+    const machineTrigger = () =>
+      document.body.querySelector<HTMLButtonElement>('[data-testid="chat-machine-trigger"]');
+    await vi.waitFor(async () => {
+      await flushUi();
+      expect(machineTrigger()?.disabled).toBe(false);
     });
-    await flushUi();
-
-    const trigger = document.body.querySelector<HTMLButtonElement>(
-      '[data-testid="chat-machine-trigger"]'
-    );
-    expect(trigger, 'expected Machine picker trigger').toBeTruthy();
-    expect(trigger!.disabled).toBe(false);
-    expect(trigger!.textContent).toContain('MacBook Pro');
+    expect(machineTrigger()!.textContent).toContain('MacBook Pro');
   });
 });
 

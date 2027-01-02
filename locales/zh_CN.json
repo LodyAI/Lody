@@ -4940,6 +4940,7 @@
   "settings.notifications.unsupported": "当前浏览器不支持推送通知。",
   "settings.notifications.unsupportedDesktop": "当前设备不支持桌面通知。",
   "settings.route.loadingTitle": "正在加载设置",
+  "settings.sections.personal": "个人",
   "settings.sections.workspace": "工作区",
   "settings.sections.agent": "Agent",
   "settings.sections.usageBilling": "用量与账单",

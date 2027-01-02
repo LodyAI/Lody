@@ -2955,20 +2955,14 @@ it('recovers flushDirty when a structure change arrives during flushRetryPending
       await view.ready;
       expect(view.turnCount).toBe(4);
 
-      // 1) Structure event triggers readLatest, which fails `stale` and arms flushRetryPending (50ms).
       turns = ['t-1', 't-2', 't-3', 't-4', 't-5'];
       notifyChange?.({ kind: 'structure' });
       await flushMicrotasks();
 
-      // 2) Before the 50ms retry timer fires, another structure event calls flushDirty()
-      // while flushRetryPending is true. Without the early-return/settled guard, the
-      // async IIFE returns synchronously, runs `finally { activeFlushPromise = undefined }`,
-      // and then overwrites `activeFlushPromise` with an already-resolved Promise forever.
       turns = ['t-1', 't-2', 't-3', 't-4', 't-5', 't-6'];
       notifyChange?.({ kind: 'structure' });
       await flushMicrotasks();
 
-      // 3) Advance past the 50ms retry timer; flushDirty MUST recover and show t-5 and t-6.
       await vi.advanceTimersByTimeAsync(100);
       await flushMicrotasks();
       expect(Array.from({ length: view.turnCount }, (_, i) => view.index(i)?.id)).toEqual([

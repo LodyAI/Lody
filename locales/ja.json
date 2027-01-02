@@ -4770,6 +4770,7 @@
   "settings.notifications.unsupported": "このブラウザはプッシュ通知に対応していません。",
   "settings.notifications.unsupportedDesktop": "このデバイスはデスクトップ通知に対応していません。",
   "settings.route.loadingTitle": "設定を読み込み中",
+  "settings.sections.personal": "個人",
   "settings.sections.workspace": "ワークスペース",
   "settings.sections.agent": "エージェント",
   "settings.sections.usageBilling": "使用量と請求",

@@ -4940,6 +4940,7 @@
   "settings.notifications.unsupported": "This browser does not support push notifications.",
   "settings.notifications.unsupportedDesktop": "This device does not support desktop notifications.",
   "settings.route.loadingTitle": "Loading settings",
+  "settings.sections.personal": "Personal",
   "settings.sections.workspace": "Workspace",
   "settings.sections.agent": "Agent",
   "settings.sections.usageBilling": "Usage & billing",

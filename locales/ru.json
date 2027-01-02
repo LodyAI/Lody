@@ -4772,6 +4772,7 @@
   "settings.notifications.unsupported": "Этот браузер не поддерживает push-уведомления.",
   "settings.notifications.unsupportedDesktop": "Это устройство не поддерживает уведомления на рабочем столе.",
   "settings.route.loadingTitle": "Загрузка настроек",
+  "settings.sections.personal": "Личное",
   "settings.sections.workspace": "Рабочее пространство",
   "settings.sections.agent": "Агент",
   "settings.sections.usageBilling": "Использование и оплата",
