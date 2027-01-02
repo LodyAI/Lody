@@ -8,6 +8,8 @@ type ResolveOptimisticWorkspaceRouteGuardArgs = {
   activeOrganization: WorkspaceRouteLike | null | undefined;
   error?: unknown;
   serverAccessConfirmed?: boolean;
+  /** True while the server membership query has not yet returned a definitive decision. */
+  serverAccessPending?: boolean;
 };
 
 type AdmittedModeLike = {
@@ -42,6 +44,7 @@ export function isAdmittedEncryptedWorkspace(
 
 export type OptimisticWorkspaceRouteGuardResult =
   | 'render'
+  | 'wait-for-access'
   | 'wait-for-switch'
   | 'switch-error'
   | 'redirect';
@@ -92,6 +95,7 @@ export function resolveOptimisticWorkspaceRouteGuard({
   activeOrganization,
   error,
   serverAccessConfirmed = false,
+  serverAccessPending = false,
 }: ResolveOptimisticWorkspaceRouteGuardArgs): OptimisticWorkspaceRouteGuardResult {
   if (serverAccessConfirmed) {
     return 'render';
@@ -103,7 +107,7 @@ export function resolveOptimisticWorkspaceRouteGuard({
   if (hasOrganizations && organizations.length > 0) {
     const hasAccess = organizations.some((organization) => organization.slug === workspaceName);
     if (!hasAccess) {
-      return 'redirect';
+      return serverAccessPending ? 'wait-for-access' : 'redirect';
     }
     if (activeWorkspaceSlug && activeWorkspaceSlug !== workspaceName) {
       return error ? 'switch-error' : 'wait-for-switch';

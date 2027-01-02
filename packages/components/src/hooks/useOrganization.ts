@@ -846,6 +846,7 @@ function useCloudOrganizationState(options?: UseOrganizationOptions) {
           slug: normalizedSlug || fallbackSlug,
         });
         if (data) {
+          await Promise.resolve(refetchOrganizations?.()).catch(() => undefined);
           await switchOrganizationOrThrow(data.id);
         }
         if (error) {
@@ -861,7 +862,7 @@ function useCloudOrganizationState(options?: UseOrganizationOptions) {
         setIsMutating(false);
       }
     },
-    [authClient, switchOrganizationOrThrow, user]
+    [authClient, refetchOrganizations, switchOrganizationOrThrow, user]
   );
 
   /**
