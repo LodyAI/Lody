@@ -16,9 +16,14 @@ import { userAtom } from '@/atoms';
 import { developerModeEnabledAtom, e2eeWorkspaceCreationEnabledAtom } from '@/atoms/settings';
 import { MobileCreateWorkspaceSheet } from '@/components/mobile/mobile-create-workspace-sheet';
 import { AuthenticatedConvexContext } from '@/hooks/use-authenticated-convex';
+import { StableSessionContext } from '@/hooks/useStableSession';
 import type { LodyAuthClient } from '@/lib/auth';
 import { cloudOperations } from '@/lib/cloud-api-operations';
-import { clearPendingE2eeWorkspace, listPendingE2eeWorkspaces } from '@/lib/e2ee-workspace-storage';
+import {
+  clearPendingE2eeWorkspace,
+  listPendingE2eeWorkspaces,
+  savePendingE2eeWorkspace,
+} from '@/lib/e2ee-workspace-storage';
 import { AuthProvider } from '@/providers/convex-provider';
 
 /* The real mobile create sheet in its encrypted-preview states. Every port is
@@ -57,6 +62,20 @@ const authClient = {
   useActiveOrganization: () => ({ data: null, isPending: false, error: null, refetch: fn() }),
 } as unknown as LodyAuthClient;
 
+const signedOutSession = {
+  data: null,
+  rawData: null,
+  bootstrapSnapshot: null,
+  hasLocalToken: false,
+  hasRawUser: false,
+  isOptimistic: false,
+  isPending: false,
+  isRetrying: false,
+  error: null,
+  confirmedUnauthenticated: false,
+  refetch: async () => undefined,
+};
+
 function Hydrate({ children }: { children: ReactNode }) {
   useHydrateAtoms([
     [userAtom, user],
@@ -71,13 +90,15 @@ function Sheet() {
     <JotaiProvider>
       <PlatformContext.Provider value={platform}>
         <AuthProvider authClient={authClient}>
-          <AuthenticatedConvexContext.Provider
-            value={{ isAuthenticated: true, isLoading: false } as never}
-          >
-            <Hydrate>
-              <MobileCreateWorkspaceSheet open onOpenChange={fn()} onCreated={fn()} />
-            </Hydrate>
-          </AuthenticatedConvexContext.Provider>
+          <StableSessionContext.Provider value={signedOutSession}>
+            <AuthenticatedConvexContext.Provider
+              value={{ isAuthenticated: true, isLoading: false } as never}
+            >
+              <Hydrate>
+                <MobileCreateWorkspaceSheet open onOpenChange={fn()} onCreated={fn()} />
+              </Hydrate>
+            </AuthenticatedConvexContext.Provider>
+          </StableSessionContext.Provider>
         </AuthProvider>
       </PlatformContext.Provider>
     </JotaiProvider>
@@ -106,5 +127,18 @@ export const EncryptedSelected: Story = {
   play: async () => {
     const body = within(document.body);
     await userEvent.click(await body.findByTestId('mobile-create-workspace-encrypted'));
+  },
+};
+
+/** A creation that stopped partway leads the form. */
+export const SavedRequest: Story = {
+  beforeEach: () => {
+    clearSaved();
+    savePendingE2eeWorkspace(localStorage, {
+      accountId: user.id,
+      requestId: 'story-request',
+      name: 'Studio',
+      slug: 'studio',
+    });
   },
 };

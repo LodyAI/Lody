@@ -13,6 +13,8 @@ import {
   type ElectronApplication,
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
+import { selectProject } from './lib/host-endpoint.mts'
+import { closeDesktopApp } from './lib/cloud-fixture.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -181,16 +183,6 @@ async function startMockGithubServer(): Promise<{
     origin: `http://127.0.0.1:${addr.port}`,
     requests,
     close: () => new Promise<void>((resolveClose) => server.close(() => resolveClose()))
-  }
-}
-
-async function closeDesktopApp(app: ElectronApplication, quitTimeoutMs = 20000): Promise<void> {
-  const child = app.process()
-  const timer = setTimeout(() => child.kill('SIGKILL'), quitTimeoutMs)
-  try {
-    await app.close()
-  } finally {
-    clearTimeout(timer)
   }
 }
 
@@ -416,15 +408,7 @@ test('managed GitHub credential: private repo PR status & CI render without loca
       args: ['--behave', 'next-options', '--event-log', server.acpEventLogPath]
     })
 
-    const pick = page.getByRole('button', { name: 'Select a project' })
-    if (await pick.isVisible().catch(() => false)) {
-      await pick.click()
-      await page.getByPlaceholder('Search projects').fill(project.name)
-      await page.getByText(project.name, { exact: true }).first().click({ timeout: 5000 })
-    }
-    await expect(page.getByRole('button', { name: project.name, exact: true })).toBeVisible({
-      timeout: 15000
-    })
+    await selectProject(page, project.name)
 
     // Enable worktree mode so the new session gets a git branchName for PR discovery.
     const worktreeCheckbox = page

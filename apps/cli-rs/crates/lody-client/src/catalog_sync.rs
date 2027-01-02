@@ -61,6 +61,9 @@ pub(crate) fn canonical_flock_key(key: &[Value]) -> PortResult<String> {
     })
 }
 
+/// Doc rows patched after a scan: `(doc id, tx, [(row, (key, value))])`.
+type PreservedDoc = (String, TxId, Vec<(String, (Vec<Value>, Value))>);
+
 /// Ordered canonical scan result from a Flock room.
 pub(crate) struct FlockScanSnapshot {
     pub(crate) room_tx_id: TxId,
@@ -340,7 +343,7 @@ impl MetaRoomCache {
             MetaBaseline::Ready { tx_id: cur } => scan.room_tx_id > cur,
         };
         if should_apply {
-            let preserved_docs: Vec<(String, TxId, Vec<(String, (Vec<Value>, Value))>)> = self
+            let preserved_docs: Vec<PreservedDoc> = self
                 .patched_doc_tx
                 .iter()
                 .filter(|&(_, &ptx)| ptx > scan.room_tx_id)

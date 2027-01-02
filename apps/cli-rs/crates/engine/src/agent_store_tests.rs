@@ -72,8 +72,7 @@ fn republish_machine_agents_restores_tampered_and_deleted_shared_rows_idempotent
 }
 
 #[test]
-fn circuit_breaker_bounds_same_id_and_encrypted_conflicts_while_ordinary_disjoint_ids_converge()
-{
+fn circuit_breaker_bounds_same_id_and_encrypted_conflicts_while_ordinary_disjoint_ids_converge() {
     use lody_ports::VirtualClock;
     use std::sync::Arc;
 
@@ -711,9 +710,7 @@ async fn shutdown_drains_an_admitted_agent_write_and_fences_late_saves_after_reo
             .poll(&mut Context::from_waker(Waker::noop()))
             .is_pending()
     );
-    assert!(
-        matches!(old.owner_file(&ws), Err(error) if error.kind == PortErrorKind::Unavailable)
-    );
+    assert!(matches!(old.owner_file(&ws), Err(error) if error.kind == PortErrorKind::Unavailable));
     assert!(matches!(open(), Err(error) if error.kind == PortErrorKind::Conflict));
     AgentStore {
         version: 1,
@@ -1118,8 +1115,7 @@ fn rename_rejects_late_setup_save_and_cancel_after_reopen() {
         .expect("complete setup");
     assert_eq!(settled["ok"], true);
     let path = hub.owner_file(&ws).expect("owner file").path;
-    let stored =
-        || serde_json::from_slice::<Value>(&fs::read(&path).expect("read")).expect("json");
+    let stored = || serde_json::from_slice::<Value>(&fs::read(&path).expect("read")).expect("json");
     let before = stored();
     let rev = before["revisions"][id].as_u64().expect("setup revision");
     assert_eq!(before["setupRevisions"][id], rev);

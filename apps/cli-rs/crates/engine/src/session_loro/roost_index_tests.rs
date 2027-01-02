@@ -948,7 +948,7 @@ fn rpc_turn_lookup_indexed_matches_full_scan_for_state_and_edge_cases() {
         &hub,
         &ws,
         &room,
-        &[a_ooo_pre.roost_turn_id.clone()],
+        std::slice::from_ref(&a_ooo_pre.roost_turn_id),
         &mut raw_primary,
     )
     .expect("read primary");

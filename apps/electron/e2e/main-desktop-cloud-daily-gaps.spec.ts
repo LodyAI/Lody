@@ -18,6 +18,7 @@ import {
   type ElectronApplication,
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
+import { closeDesktopApp } from './lib/cloud-fixture.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -76,16 +77,6 @@ function makeSolidPng(r: number, g: number, b: number): Buffer {
     pngChunk('IDAT', deflateSync(raw)),
     pngChunk('IEND', Buffer.alloc(0))
   ])
-}
-
-async function closeDesktopApp(app: ElectronApplication, quitTimeoutMs = 20000): Promise<void> {
-  const child = app.process()
-  const timer = setTimeout(() => child.kill('SIGKILL'), quitTimeoutMs)
-  try {
-    await app.close()
-  } finally {
-    clearTimeout(timer)
-  }
 }
 
 async function waitForRuntimeReady(p: Page) {
@@ -743,6 +734,11 @@ test('daily gaps probe: (1) local_attachment preview/download, (2) rich input se
       await copyHistory(searchSessionId, batch)
     }
 
+    const stepFailures: Array<{ step: string; error: string }> = []
+    const recordStepFailure = (step: string, err: unknown) => {
+      stepFailures.push({ step, error: err instanceof Error ? err.message : String(err) })
+    }
+
     // ======== PROBE 1: local_attachment preview & download ========
     await bridge('navigate', `/${workspaceSlug}/sessions/${attSessionId}`)
     const viewport = p.locator('[data-conversation-scroll-engine]:visible').first()
@@ -843,13 +839,29 @@ test('daily gaps probe: (1) local_attachment preview/download, (2) rich input se
     })
     const offlineUiText = await viewport.innerText()
     const sawRawVisibilityCode = offlineUiText.includes('cloud_visibility_unavailable')
+    if (sawRawVisibilityCode) {
+      recordStepFailure(
+        'GAP2:offline_visibility_copy',
+        'offline rich message displayed raw cloud_visibility_unavailable code'
+      )
+    }
     proxy.setOffline(false)
     let offlineDeliveredCount = 0
     try {
       await expect.poll(() => promptCountContaining(richOfflineTag), { timeout: 30000 }).toBe(1)
       offlineDeliveredCount = await promptCountContaining(richOfflineTag)
-    } catch {
+    } catch (err) {
       offlineDeliveredCount = await promptCountContaining(richOfflineTag)
+      recordStepFailure('GAP2:offline_delivery', err)
+    }
+    if (!richText.includes('Check null safety here')) {
+      recordStepFailure('GAP2:comment_body', 'rich history missing review comment body')
+    }
+    if (!richText.includes('src/app.ts')) {
+      recordStepFailure('GAP2:comment_path', 'rich history missing review comment path')
+    }
+    if (!richText.includes('@src/app.ts')) {
+      recordStepFailure('GAP2:mention_text', 'rich history missing @src/app.ts mention text')
     }
     console.log(
       '[GAP2:rich_history]',
@@ -910,11 +922,18 @@ test('daily gaps probe: (1) local_attachment preview/download, (2) rich input se
       inScrollDeltaDown = (await viewport.evaluate((el) => el.scrollTop)) - scrollUp
     } catch (err) {
       inError = err instanceof Error ? err.message : String(err)
+      recordStepFailure('GAP3:in_session_search', err)
     }
     console.log(
       '[GAP3:in_session_search]',
       JSON.stringify({ inFoundMs, inHighlighted, inScrollDeltaUp, inScrollDeltaDown, inError })
     )
+    if (inError === null && !inHighlighted) {
+      recordStepFailure(
+        'GAP3:in_session_search_highlight',
+        'in-session search match not highlighted'
+      )
+    }
 
     // 3a. Global search (Ctrl+K)
     await bridge('navigate', `/${workspaceSlug}/chat`)
@@ -929,6 +948,7 @@ test('daily gaps probe: (1) local_attachment preview/download, (2) rich input se
     let globalHighlighted = false
     let globalScrollDeltaUp = 0
     let globalScrollDeltaDown = 0
+    let globalError: string | null = null
     try {
       await expect(group).toBeVisible({ timeout: 60000 })
       globalFoundMs = Math.round(performance.now() - gStart)
@@ -956,7 +976,9 @@ test('daily gaps probe: (1) local_attachment preview/download, (2) rich input se
         .not.toBe(scrollUp)
       globalScrollDeltaDown = (await viewport.evaluate((el) => el.scrollTop)) - scrollUp
     } catch (err) {
-      console.log('[GAP3:global_search_error]', err instanceof Error ? err.message : String(err))
+      globalError = err instanceof Error ? err.message : String(err)
+      console.log('[GAP3:global_search_error]', globalError)
+      recordStepFailure('GAP3:global_search', globalError)
     }
     console.log(
       '[GAP3:global_search]',
@@ -965,9 +987,13 @@ test('daily gaps probe: (1) local_attachment preview/download, (2) rich input se
         globalJumpMs,
         globalHighlighted,
         globalScrollDeltaUp,
-        globalScrollDeltaDown
+        globalScrollDeltaDown,
+        globalError
       })
     )
+    if (globalError === null && !globalHighlighted) {
+      recordStepFailure('GAP3:global_search_highlight', 'global search jump match not highlighted')
+    }
 
     // Cold restart check for Gap 1 & Gap 2.
     await closeApp()
@@ -1014,19 +1040,47 @@ test('daily gaps probe: (1) local_attachment preview/download, (2) rich input se
     await expect(vp2.getByText(richOnlineTag, { exact: false }).first()).toBeVisible({
       timeout: 30000
     })
+    const onlineCountAfterRestart = await promptCountContaining(richOnlineTag)
+    const offlineCountAfterRestart = await promptCountContaining(richOfflineTag)
+    const offlineVisibleAfterRestart = await vp2
+      .getByText(richOfflineTag, { exact: false })
+      .first()
+      .isVisible()
+      .catch(() => false)
     console.log(
       '[GAP2:after_restart]',
       JSON.stringify({
-        onlineCount: await promptCountContaining(richOnlineTag),
-        offlineCount: await promptCountContaining(richOfflineTag),
-        offlineVisible: await vp2
-          .getByText(richOfflineTag, { exact: false })
-          .first()
-          .isVisible()
-          .catch(() => false)
+        onlineCount: onlineCountAfterRestart,
+        offlineCount: offlineCountAfterRestart,
+        offlineVisible: offlineVisibleAfterRestart
       })
     )
+    if (onlineCountAfterRestart !== 1) {
+      recordStepFailure(
+        'GAP2:after_restart_online_count',
+        `expected onlineCount=1, got ${onlineCountAfterRestart}`
+      )
+    }
+    if (offlineCountAfterRestart !== 1) {
+      recordStepFailure(
+        'GAP2:after_restart_offline_count',
+        `expected offlineCount=1, got ${offlineCountAfterRestart}`
+      )
+    }
+    if (!offlineVisibleAfterRestart) {
+      recordStepFailure(
+        'GAP2:after_restart_offline_visible',
+        'offline rich message not visible after cold restart'
+      )
+    }
     console.log('[gaps] pageErrors=', JSON.stringify(pageErrors))
+    if (pageErrors.length > 0) {
+      recordStepFailure('pageErrors', JSON.stringify(pageErrors))
+    }
+    expect(
+      stepFailures,
+      `daily-gaps step failures (${stepFailures.length}): ${JSON.stringify(stepFailures, null, 2)}`
+    ).toEqual([])
   } catch (err) {
     failed = true
     for (const [i, win] of (app?.windows() ?? []).entries()) {

@@ -12,6 +12,7 @@ import { createConnection, createServer, type Socket } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import Database from 'better-sqlite3'
 import { LoroDoc } from 'loro-crdt'
+import { selectProject } from './lib/host-endpoint.mts'
 import {
   test,
   expect,
@@ -19,6 +20,7 @@ import {
   type ElectronApplication,
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
+import { closeDesktopApp } from './lib/cloud-fixture.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -54,16 +56,6 @@ function getFreePort(): Promise<number> {
     })
     server.on('error', reject)
   })
-}
-
-async function closeDesktopApp(app: ElectronApplication, quitTimeoutMs = 20000): Promise<void> {
-  const child = app.process()
-  const timer = setTimeout(() => child.kill('SIGKILL'), quitTimeoutMs)
-  try {
-    await app.close()
-  } finally {
-    clearTimeout(timer)
-  }
 }
 
 async function waitForRuntimeReady(p: Page) {
@@ -877,15 +869,7 @@ test('does not show recovery banner for Next offline pending input across offlin
       command: scriptedAcpBin,
       args: ['--event-log', server.acpEventLogPath]
     })
-    const pick = run1.page.getByRole('button', { name: 'Select a project' })
-    if (await pick.isVisible().catch(() => false)) {
-      await pick.click()
-      await run1.page.getByPlaceholder('Search projects').fill(project.name)
-      await run1.page.getByText(project.name, { exact: true }).first().click({ timeout: 5000 })
-    }
-    await expect(run1.page.getByRole('button', { name: project.name, exact: true })).toBeVisible({
-      timeout: 15000
-    })
+    await selectProject(run1.page, project.name)
 
     // Create a Loro session online so `loro-repo/<ws>/repo.sqlite3` exists and Next uses `lody-session-inputs-v1`.
     const composer1 = run1.page.locator(VISIBLE_COMPOSER_SELECTOR).first()

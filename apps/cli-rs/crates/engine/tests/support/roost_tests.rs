@@ -1631,3 +1631,242 @@ fn engine_roost_chained_deep_set_patches_reject_cleanly_on_512kb_stack() {
         .expect("spawn 512KB worker thread");
     handle.join().expect("512KB thread must not overflow stack");
 }
+
+#[test]
+fn partial_ancestor_sealed_chain_projects_and_allows_local_append_across_restart() {
+    let ws = WorkspaceId("ws-partial-engine".to_string());
+    let sid = "sess-partial-engine";
+    let canon_room = canonical_roost_room(&ws, sid).expect("canonical room");
+
+    // 1. Author a valid chain `t0 -> t1 -> t2` on the canonical stream, then export ONLY `t0`'s
+    //    unsealed `Create` frame (seq 0, modeling `t0` after a pre-#3746 seal hash mismatch
+    //    rejection) alongside full sealed batches for `t1` and `t2`.
+    let hub_src = LoroEngineHub::in_memory(MachineId("m_canon_owner".to_string()));
+    hub_src
+        .ensure_room(&ws, &canon_room, BTreeMap::new())
+        .expect("ensure src room");
+    let src_owner = hub_src.roost_owner_b64().to_string();
+    let writer = RoostRoomWriter {
+        hub: &hub_src,
+        workspace_id: &ws,
+        room: &canon_room,
+        owner_b64: &src_owner,
+    };
+    let u0_entry = json!({
+        "id": "u-legacy-bad-seal",
+        "role": "user",
+        "status": "handled",
+        "timestamp": "2026-12-01T00:00:00Z",
+        "items": [{ "type": "text", "text": "legacy parent turn" }],
+    });
+    let (t0_id, _, t0_sealed) = create_lody_turn(
+        writer,
+        "u-legacy-bad-seal",
+        "primary",
+        Vec::new(),
+        &u0_entry,
+        true,
+    )
+    .expect("create t0");
+    assert!(t0_sealed);
+    let read_hash = |tid: &str| {
+        roost_read_query(
+            &hub_src,
+            &ws,
+            &canon_room,
+            RoostQuery::Turns {
+                turn_ids: vec![tid.to_string()],
+            },
+        )
+        .expect("read turn")
+        .expect("turn query")["turns"][0]["turn"]["sealed_hash"]
+            .as_str()
+            .expect("sealed_hash")
+            .to_string()
+    };
+    let export_range = |tid: &str, limit: usize| {
+        roost_read_query(
+            &hub_src,
+            &ws,
+            &canon_room,
+            RoostQuery::ExportUpdates {
+                turn_id: tid.to_string(),
+                from: "0".to_string(),
+                limit,
+            },
+        )
+        .expect("export updates")
+        .expect("export value")["batch_b64"]
+            .as_str()
+            .expect("batch_b64")
+            .to_string()
+    };
+    let t0_hash = read_hash(&t0_id);
+
+    let a1_entry = json!({
+        "id": "a-partial-child",
+        "role": "assistant",
+        "userTurnId": "u-legacy-bad-seal",
+        "timestamp": "2026-12-06T00:00:01Z",
+        "finished": true,
+        "items": [{ "type": "text", "text": "sealed child after unsealed parent" }],
+    });
+    let (t1_id, _, t1_sealed) = create_lody_turn(
+        writer,
+        "a-partial-child",
+        "primary",
+        vec![RoostParentRef {
+            id: t0_id.clone(),
+            hash_hex: t0_hash,
+        }],
+        &a1_entry,
+        true,
+    )
+    .expect("create t1");
+    assert!(t1_sealed);
+    let t1_hash = read_hash(&t1_id);
+
+    let u2_entry = json!({
+        "id": "u-partial-grandchild",
+        "role": "user",
+        "status": "handled",
+        "timestamp": "2026-12-06T00:00:02Z",
+        "items": [{ "type": "text", "text": "sealed grandchild" }],
+    });
+    let (t2_id, _, t2_sealed) = create_lody_turn(
+        writer,
+        "u-partial-grandchild",
+        "primary",
+        vec![RoostParentRef {
+            id: t1_id.clone(),
+            hash_hex: t1_hash,
+        }],
+        &u2_entry,
+        true,
+    )
+    .expect("create t2");
+    assert!(t2_sealed);
+    let updates_b64 = vec![
+        export_range(&t0_id, 1),
+        export_range(&t1_id, 2),
+        export_range(&t2_id, 2),
+    ];
+
+    // 3. Import into a persisted `LoroEngineHub` and verify projection, honest verification flags,
+    //    local writes (both before and after index catch-up), and cold restart durability.
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let hub = LoroEngineHub::open_dir(dir.path(), MachineId("m_local_reader".to_string()))
+            .expect("open hub");
+        hub.ensure_room(&ws, &canon_room, BTreeMap::new())
+            .expect("ensure target canon room");
+        drop(
+            hub.execute(ClientRequest::ImportRoomState {
+                namespace: ws.0.clone(),
+                room: canon_room.clone(),
+                snapshot_b64: None,
+                updates_b64,
+                enqueue_outbox: false,
+                writer: None,
+            })
+            .expect("import partial ancestor chain"),
+        );
+
+        let raw_turns = roost_read_query(
+            &hub,
+            &ws,
+            &canon_room,
+            RoostQuery::Turns {
+                turn_ids: vec![t0_id.clone(), t1_id.clone(), t2_id.clone()],
+            },
+        )
+        .expect("read raw turns")
+        .expect("raw turns value");
+        let turn_by_id = |tid: &str| {
+            raw_turns["turns"]
+                .as_array()
+                .expect("turns array")
+                .iter()
+                .find(|row| row["turn"]["turn_id"].as_str() == Some(tid))
+                .expect("turn present")["turn"]
+                .clone()
+        };
+        let raw_t0 = turn_by_id(&t0_id);
+        assert_eq!(raw_t0["sealed"], json!(false));
+        assert_eq!(raw_t0["body_verified"], json!(false));
+        assert_eq!(raw_t0["hash_verified"], json!(false));
+        for tid in [&t1_id, &t2_id] {
+            let raw = turn_by_id(tid);
+            assert_eq!(raw["sealed"], json!(true));
+            assert_eq!(raw["body_verified"], json!(true));
+            assert_eq!(
+                raw["hash_verified"],
+                json!(false),
+                "descendant of unsealed parent must stay hash_verified=false"
+            );
+        }
+
+        let entries = roost_read_raw_entries(&hub, &ws, sid).expect("project entries");
+        let ids: Vec<&str> = entries
+            .iter()
+            .filter_map(|e| e.get("id").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "u-legacy-bad-seal",
+                "a-partial-child",
+                "u-partial-grandchild"
+            ]
+        );
+
+        // Local append BEFORE index catch-up (roost.rs decode path) must not chain onto unverified
+        // ancestor and hit `parent hash mismatch`.
+        let local_reply_1 = json!({
+            "id": "a-local-after-partial-1",
+            "role": "assistant",
+            "userTurnId": "u-partial-grandchild",
+            "timestamp": "2026-12-06T00:00:03Z",
+            "finished": true,
+            "items": [{ "type": "text", "text": "local reply before index" }],
+        });
+        roost_append_raw_entry_with_seal(&hub, &ws, sid, &local_reply_1, true)
+            .expect("local append before index catch-up must succeed");
+
+        // Catch up engine index, then append again (roost_index.rs latest_sealed_primary path).
+        let catchup =
+            roost_index::ensure_roost_index_caught_up(&hub, &ws, &canon_room).expect("catchup");
+        assert!(matches!(
+            catchup,
+            roost_index::IndexCatchupOutcome::Ready { .. }
+        ));
+        let local_reply_2 = json!({
+            "id": "u-local-after-partial-2",
+            "role": "user",
+            "status": "handled",
+            "timestamp": "2026-12-06T00:00:04Z",
+            "items": [{ "type": "text", "text": "local follow-up after index" }],
+        });
+        roost_append_raw_entry_with_seal(&hub, &ws, sid, &local_reply_2, true)
+            .expect("local append after index catch-up must succeed");
+    }
+
+    // 4. Cold restart: reopen from disk and verify exact order and durability.
+    let reopened = LoroEngineHub::open_dir(dir.path(), MachineId("m_local_reader".to_string()))
+        .expect("reopen hub");
+    let entries_after = roost_read_raw_entries(&reopened, &ws, sid).expect("read after restart");
+    let ids_after: Vec<&str> = entries_after
+        .iter()
+        .filter_map(|e| e.get("id").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        ids_after,
+        vec![
+            "u-legacy-bad-seal",
+            "a-partial-child",
+            "u-partial-grandchild",
+            "a-local-after-partial-1",
+            "u-local-after-partial-2",
+        ]
+    );
+}

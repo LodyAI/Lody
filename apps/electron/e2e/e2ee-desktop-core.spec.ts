@@ -98,7 +98,7 @@ for (const engine of ['bundled engine', 'Rust engine'])
     async function send(d: Desktop, text: string) {
       const editor = d.page.locator('[data-keyboard-nav="composer"]')
       await editor.fill(text, { timeout: 20000 })
-      await d.page.getByRole('button', { name: 'Send', exact: true }).click({ timeout: 15000 })
+      await d.page.getByRole('button', { name: /^(Send|Queue message)$/ }).click({ timeout: 15000 })
     }
     async function events(d: Desktop) {
       const log = await readFile(d.server.acpEventLogPath, 'utf8')

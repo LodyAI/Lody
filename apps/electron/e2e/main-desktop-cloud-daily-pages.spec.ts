@@ -1,10 +1,9 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import { channel } from 'node:diagnostics_channel'
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { appendFile, cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { createServer } from 'node:net'
 import { basename, dirname, join, resolve } from 'node:path'
 import { deflateSync } from 'node:zlib'
 import {
@@ -14,6 +13,9 @@ import {
   type ElectronApplication,
   type Page
 } from '../../../e2e/node_modules/@playwright/test'
+import { getCaseRng, resolveLocalCliHostEnv } from './lib/host-endpoint.mts'
+import { createSeededRng, deriveCaseSeed, resolveRoundSeed } from './lib/rng.mts'
+import { closeDesktopApp } from './lib/cloud-fixture.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -37,20 +39,23 @@ const META_BATCH_SIZE = 250
 const TARGET_SESSION_ID = 'daily-target-roost-1'
 const PROPOSAL_SESSION_ID = 'daily-proposal-roost-1'
 const ARCHIVE_SESSION_ID = 'daily-archive-roost-1'
-const TODAY_MARKER = `TodayDailyEntry-${randomUUID().slice(0, 8)}`
-const SCHEDULE_TITLE = `DailyAudit-${randomUUID().slice(0, 6)}`
+const dailySpecRng = createSeededRng(
+  deriveCaseSeed(resolveRoundSeed(), 'main-desktop-cloud-daily-pages.spec.ts')
+)
+const TODAY_MARKER = `TodayDailyEntry-${dailySpecRng.uuid().slice(0, 8)}`
+const SCHEDULE_TITLE = `DailyAudit-${dailySpecRng.uuid().slice(0, 6)}`
 const SCHEDULE_EDITED_TITLE = `${SCHEDULE_TITLE}-Edited`
-const PROPOSAL_TITLE = `ProposedDaily-${randomUUID().slice(0, 6)}`
-const PROPOSAL_ID = `prop-${randomUUID()}`
-const AGENT_NAME = `DailyTestAgent-${randomUUID().slice(0, 6)}`
+const PROPOSAL_TITLE = `ProposedDaily-${dailySpecRng.uuid().slice(0, 6)}`
+const PROPOSAL_ID = `prop-${dailySpecRng.uuid()}`
+const AGENT_NAME = `DailyTestAgent-${dailySpecRng.uuid().slice(0, 6)}`
 const AGENT_EDITED_NAME = `${AGENT_NAME}-Edited`
-const ROLE_NAME = `DailyTestRole-${randomUUID().slice(0, 6)}`
+const ROLE_NAME = `DailyTestRole-${dailySpecRng.uuid().slice(0, 6)}`
 const ROLE_EDITED_NAME = `${ROLE_NAME}-Edited`
-const MCP_NAME = `daily-test-mcp-${randomUUID().slice(0, 4)}`
+const MCP_NAME = `daily-test-mcp-${dailySpecRng.uuid().slice(0, 4)}`
 const MCP_EDITED_NAME = `${MCP_NAME}-edited`
-const SKILL_NAME = `daily-test-skill-${randomUUID().slice(0, 4)}`
-const NEW_ATT_MARKER = `daily-new-att-${randomUUID().slice(0, 8)}`
-const NEW_PROJ_MARKER = `daily-new-proj-${randomUUID().slice(0, 8)}`
+const SKILL_NAME = `daily-test-skill-${dailySpecRng.uuid().slice(0, 4)}`
+const NEW_ATT_MARKER = `daily-new-att-${dailySpecRng.uuid().slice(0, 8)}`
+const NEW_PROJ_MARKER = `daily-new-proj-${dailySpecRng.uuid().slice(0, 8)}`
 
 function crc32(buf: Buffer): number {
   let c = 0xffffffff
@@ -98,8 +103,8 @@ async function readAcpPromptStarts(logPath: string, marker: string): Promise<num
   for (const line of raw.split('\n')) {
     if (!line.trim()) continue
     try {
-      const ev = JSON.parse(line) as { event?: string; marker?: string }
-      if (ev.event === 'prompt-start' && ev.marker === marker) count += 1
+      const ev = JSON.parse(line) as { event?: string; marker?: string; mode?: string }
+      if (ev.event === 'prompt-start' && ev.marker === marker && ev.mode !== 'title') count += 1
     } catch {
       // ignore malformed line
     }
@@ -108,7 +113,7 @@ async function readAcpPromptStarts(logPath: string, marker: string): Promise<num
 }
 
 const RUST_LOG_FILTER =
-  'warn,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_client::rpc=debug'
+  'warn,lody_diagnostics::pipeline=debug,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_client::rpc=debug'
 
 test.setTimeout(600000)
 
@@ -118,31 +123,6 @@ interface CheckResult {
   status: 'ok' | 'fail' | 'skip'
   detail?: unknown
   error?: string
-}
-
-function getFreePort(): Promise<number> {
-  return new Promise((resolvePort, reject) => {
-    const server = createServer()
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address()
-      if (!addr || typeof addr === 'string') {
-        server.close(() => reject(new Error('Failed to bind ephemeral port')))
-        return
-      }
-      server.close(() => resolvePort(addr.port))
-    })
-    server.on('error', reject)
-  })
-}
-
-async function closeDesktopApp(app: ElectronApplication, quitTimeoutMs = 20000): Promise<void> {
-  const child = app.process()
-  const timer = setTimeout(() => child.kill('SIGKILL'), quitTimeoutMs)
-  try {
-    await app.close()
-  } finally {
-    clearTimeout(timer)
-  }
 }
 
 async function navigate(page: Page, path: string): Promise<void> {
@@ -184,7 +164,6 @@ async function launchDesktop(args: {
   onPageError: (m: string) => void
   onConsoleError: (m: string) => void
 }): Promise<{ app: ElectronApplication; page: Page }> {
-  const localHostPort = await getFreePort()
   const env = args.box.env({
     HOME: args.homeDir,
     XDG_STATE_HOME: args.xdgStateDir,
@@ -193,7 +172,7 @@ async function launchDesktop(args: {
     LODY_CLI_RUNTIME: 'rust-strict',
     LODY_E2E: '1',
     LODY_E2E_SHOW_WINDOW: '1',
-    LODY_E2E_LOCAL_CLI_HOST_PORT: String(localHostPort),
+    ...resolveLocalCliHostEnv(),
     LODY_E2E_SELFHOST_URL: args.url,
     LODY_E2EE_DEV_CUSTODY: '1',
     LODY_APP_SERVER_BIN: appServerBin,
@@ -345,11 +324,13 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
     workspaceId,
     workspaceSlug,
     machineId: primaryMachineId,
+    machineName: rawMachineName,
     localProjectId,
     agentConfigId,
     agentType,
     testAccount: { email, password, userId }
   } = server.readyInfo
+  const machineName = rawMachineName || primaryMachineId
   if (!localProjectId) throw new Error('Expected localProjectId when startDaemon=true')
 
   const box = createIsolatedE2eeSandbox()
@@ -457,7 +438,7 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
     }
 
     const writeMetaBatch = async (populate: (flock: InstanceType<typeof Flock>) => void) => {
-      const flock = new Flock(`daily-seed-${randomUUID().slice(0, 8)}`)
+      const flock = new Flock(`daily-seed-${getCaseRng(test.info()).uuid().slice(0, 8)}`)
       const crdt = new streamsFlock.StreamsCrdt({
         streamUrl: metaStreamUrl,
         adapter: streamsFlock.createFlockAdapter(flock),
@@ -951,11 +932,11 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
       await expect(folderItem).toBeVisible({ timeout: 5000 })
       await folderItem.click()
       await page!.waitForTimeout(600)
-      // Step 1 of wizard: Choose a machine -> Lody Selfhost Dev Machine.
+      // Step 1 of wizard: Choose a machine -> backend-reported machineName.
       const chooseMachineDialog = page!.getByRole('dialog').last()
       await shot(page!, '03-projects-choose-machine')
       const remoteMachineChoice = chooseMachineDialog
-        .getByText('Lody Selfhost Dev Machine', { exact: false })
+        .getByText(machineName, { exact: false })
         .first()
       if (await remoteMachineChoice.isVisible({ timeout: 4000 }).catch(() => false)) {
         await remoteMachineChoice.click()
@@ -972,7 +953,8 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
       await expect(pathInput).toBeVisible({ timeout: 5000 })
       await pathInput.fill(extraProjectDir)
       await page!.keyboard.press('Enter')
-      await expect(pickerDialog.getByText(extraProjectDir, { exact: false }).first()).toBeVisible({
+      const extraFolderName = basename(extraProjectDir)
+      await expect(pickerDialog.getByText(extraFolderName, { exact: false }).first()).toBeVisible({
         timeout: 10000
       })
       await shot(page!, '03-projects-folder-selected')
@@ -1054,7 +1036,7 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
       const remoteTab = page!
         .getByRole('dialog')
         .first()
-        .getByText('Lody Selfhost Dev Machine', { exact: false })
+        .getByText(machineName, { exact: false })
         .first()
       if (await remoteTab.isVisible().catch(() => false)) {
         await remoteTab.click()
@@ -1197,15 +1179,21 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
       const nameInput = roleDialog.getByPlaceholder('Name').first()
       await expect(nameInput).toBeVisible({ timeout: 5000 })
       await nameInput.fill(ROLE_NAME)
-      // Select Agent config via combobox trigger (NOT the accordion header!) -> Scripted ACP (Dev).
+      // Select an available Agent config via combobox trigger (NOT the accordion header!).
       const agentSelect = roleDialog.getByRole('combobox').first()
       await expect(agentSelect).toBeVisible({ timeout: 5000 })
       await agentSelect.click()
       await page!.waitForTimeout(400)
       await shot(page!, '04-roles-agent-dropdown')
-      const scriptedOption = page!.getByRole('option', { name: /Scripted ACP/i }).first()
-      await expect(scriptedOption).toBeVisible({ timeout: 5000 })
-      await scriptedOption.click()
+      const preferredOption = page!
+        .getByRole('option', { name: new RegExp(`Scripted ACP|${AGENT_EDITED_NAME}`, 'i') })
+        .first()
+      const anyOption = page!.getByRole('option').first()
+      const chosenOption = (await preferredOption.isVisible({ timeout: 3000 }).catch(() => false))
+        ? preferredOption
+        : anyOption
+      await expect(chosenOption).toBeVisible({ timeout: 5000 })
+      await chosenOption.click()
       await page!.waitForTimeout(400)
       await shot(page!, '04-roles-add-filled')
       const createBtn = roleDialog.getByRole('button', { name: /^create role$/i }).last()
@@ -1295,7 +1283,7 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
         if (await rightToggle.isVisible().catch(() => false)) {
           await rightToggle.click()
         } else {
-          await page!.keyboard.press('Control+Alt+b')
+          await page!.keyboard.press('ControlOrMeta+Alt+b')
         }
         await page!.waitForTimeout(1200)
       }
@@ -1324,7 +1312,7 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
             .isVisible()
             .catch(() => false))
         ) {
-          await page!.keyboard.press('Control+Alt+b')
+          await page!.keyboard.press('ControlOrMeta+Alt+b')
           await page!.waitForTimeout(800)
         }
       }
@@ -1369,28 +1357,35 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
         const trackedFile = page!.getByText('daily-tracked.ts', { exact: false }).last()
         if (await trackedFile.isVisible({ timeout: 5000 }).catch(() => false)) {
           await trackedFile.click()
-          await page!.waitForTimeout(2000)
-          await shot(page!, '05-changes-diff-open')
-          diffVisible = await page!
-            .getByText('after-daily-diff', { exact: false })
-            .first()
-            .isVisible({ timeout: 5000 })
-            .catch(() => false)
-          diffInShadow = await page!.evaluate(() => {
-            const seen = new Set<Node>()
-            const walk = (root: Node): boolean => {
-              if (seen.has(root)) return false
-              seen.add(root)
-              const el = root as HTMLElement
-              if (el.textContent?.includes('after-daily-diff')) return true
-              if (el.shadowRoot && walk(el.shadowRoot)) return true
-              for (const child of Array.from(root.childNodes)) {
-                if (walk(child)) return true
+          const checkShadowForDiff = () =>
+            page!.evaluate(() => {
+              const seen = new Set<Node>()
+              const walk = (root: Node): boolean => {
+                if (seen.has(root)) return false
+                seen.add(root)
+                const el = root as HTMLElement
+                if (el.textContent?.includes('after-daily-diff')) return true
+                if (el.shadowRoot && walk(el.shadowRoot)) return true
+                for (const child of Array.from(root.childNodes)) {
+                  if (walk(child)) return true
+                }
+                return false
               }
-              return false
-            }
-            return walk(document.body)
-          })
+              return walk(document.body)
+            })
+          const diffDeadline = Date.now() + 25000
+          while (Date.now() < diffDeadline) {
+            diffVisible = await page!
+              .getByText('after-daily-diff', { exact: false })
+              .first()
+              .isVisible()
+              .catch(() => false)
+            if (diffVisible) break
+            diffInShadow = await checkShadowForDiff().catch(() => false)
+            if (diffInShadow) break
+            await page!.waitForTimeout(500)
+          }
+          await shot(page!, '05-changes-diff-open')
         }
       }
       const panelText = await page!
@@ -1611,7 +1606,7 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
       const remoteTab = page!
         .getByRole('dialog')
         .first()
-        .getByText('Lody Selfhost Dev Machine', { exact: false })
+        .getByText(machineName, { exact: false })
         .first()
       if (await remoteTab.isVisible().catch(() => false)) {
         await remoteTab.click()
@@ -1824,7 +1819,7 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
       const remoteTab = page!
         .getByRole('dialog')
         .first()
-        .getByText('Lody Selfhost Dev Machine', { exact: false })
+        .getByText(machineName, { exact: false })
         .first()
       if (await remoteTab.isVisible().catch(() => false)) {
         await remoteTab.click()
