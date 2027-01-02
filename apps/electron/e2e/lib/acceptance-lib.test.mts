@@ -579,12 +579,18 @@ test('critical-path manifest excludes not_applicable cells from denominator and 
   )
   assert.equal(extRecoveryGap?.reason, 'not_run')
 
-  // Unmapped external cells must explain which interface is missing.
+  // fork_and_errors/external is now mapped (remains not_run on mock).
   const extForkGap = report.gaps.find(
     (g) => g.pathId === 'fork_and_errors' && g.format === 'roost' && g.backend === 'external'
   )
-  assert.equal(extForkGap?.reason, 'unmapped')
-  assert.ok(extForkGap?.detail?.includes('setBillingEntitlement'))
+  assert.equal(extForkGap?.reason, 'not_run')
+
+  // Unmapped external cells must explain which interface is missing.
+  const extStableGap = report.gaps.find(
+    (g) => g.pathId === 'stable_interop' && g.format === 'roost' && g.backend === 'external'
+  )
+  assert.equal(extStableGap?.reason, 'unmapped')
+  assert.ok(extStableGap?.detail?.includes('LODY_STABLE_WORKTREE_DIR'))
 
   // daily_gaps expectedCases matches roost + loro tests (2), and large-real is marked synthetic_scale.
   assert.equal(

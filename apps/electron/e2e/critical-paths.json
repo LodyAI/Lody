@@ -345,19 +345,23 @@
       "matrix": {
         "roost": {
           "mock": { "spec": "main-desktop-cloud-fork-and-errors.spec.ts", "case": "roost session" },
-          "external": null
+          "external": {
+            "spec": "main-desktop-cloud-fork-and-errors.spec.ts",
+            "case": "roost session",
+            "note": "4a checkoutPending clear is marked not_applicable on external; 4b/4c require controlCommands.setMemberRole/tombstoneSessionInMeta (inspectRiverrunState optional)"
+          }
         },
         "loro": {
           "mock": {
             "spec": "main-desktop-cloud-fork-and-errors.spec.ts",
             "case": "legacy loro session"
           },
-          "external": null
+          "external": {
+            "spec": "main-desktop-cloud-fork-and-errors.spec.ts",
+            "case": "legacy loro session",
+            "note": "4b uses streams TLS proxy space_read_only injection (tlsProxyCertFile/tlsProxyKeyFile); readSessionDocJson/inspectRiverrunState/tombstoneSessionInMeta use external controlCommands"
+          }
         }
-      },
-      "externalMissingInterface": {
-        "roost": "calls startMobileSelfhostServer and d.server.setBillingEntitlement/setMemberRole directly (not migrated to createCloudAcceptanceFixture/controlCommand)",
-        "loro": "calls startMobileSelfhostServer and d.server.setBillingEntitlement/setMemberRole directly (not migrated to createCloudAcceptanceFixture/controlCommand)"
       }
     },
     {
