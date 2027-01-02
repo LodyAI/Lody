@@ -738,6 +738,17 @@ export async function withMachineRpcClient<T>(
           daemonUnavailable = true;
           return 'fallback';
         }
+        // An older local daemon proxy rejects newer optional fields on read-only
+        // `session/live-status` before dispatch (HTTP 400 `invalid_request`).
+        // Fall back to direct Streams only for that read; write methods stay non-replayable.
+        if (
+          method === 'session/live-status' &&
+          outcome.failure instanceof IpcProtocolError &&
+          outcome.failure.status === 400 &&
+          outcome.failure.errorCode === 'invalid_request'
+        ) {
+          return 'fallback';
+        }
         return null;
       }
       const response = outcome.success;

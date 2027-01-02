@@ -24,7 +24,8 @@ export interface SessionCommandHost {
   readInvocation(sessionId: SessionId): SessionActiveInvocationContextResult;
   readLiveStatus(
     sessionId: SessionId,
-    includeActivity: boolean
+    includeActivity: boolean,
+    includeActiveTurnId?: boolean
   ): Promise<SessionLiveStatusResponse>;
   /** Best-effort withdrawal of a queued Agent input this daemon has not started. */
   withdrawQueuedInput(args: {

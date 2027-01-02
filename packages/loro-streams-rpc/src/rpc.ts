@@ -927,6 +927,7 @@ export const LoroSessionLiveStatusRpcRequestSchema = BaseRpcRequestSchema.extend
     .object({
       sessionId: z.string().trim().min(1),
       includeActivity: z.literal(true).optional(),
+      includeActiveTurnId: z.literal(true).optional(),
     })
     .strict(),
 }).strict();
@@ -4696,6 +4697,8 @@ export class LoroStreamsMachineRpcClient {
     timeoutMs?: number;
     /** Only for daemons advertising `sessionLiveActivity`; older ones reject it. */
     includeActivity?: boolean;
+    /** Only for daemons advertising `sessionLiveActiveTurn`; older ones reject it. */
+    includeActiveTurnId?: boolean;
   }): Promise<LoroSessionLiveStatusRpcResponse | null> {
     return (await this.sendRequest({
       method: 'session/live-status',
@@ -4703,6 +4706,7 @@ export class LoroStreamsMachineRpcClient {
       params: {
         sessionId: options.sessionId,
         ...(options.includeActivity ? { includeActivity: true as const } : {}),
+        ...(options.includeActiveTurnId ? { includeActiveTurnId: true as const } : {}),
       },
     })) as LoroSessionLiveStatusRpcResponse | null;
   }

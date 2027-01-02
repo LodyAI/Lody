@@ -1167,6 +1167,7 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
       .object({
         sessionId: z.string().trim().min(1),
         includeActivity: z.literal(true).optional(),
+        includeActiveTurnId: z.literal(true).optional(),
       })
       .strict(),
   }).strict(),
@@ -1695,6 +1696,8 @@ export const SessionLiveStatusResponseSchema = z.discriminatedUnion('success', [
       observedAtMs: z.number().finite().nonnegative(),
       reason: z.string().trim().min(1).optional(),
       activity: SessionLiveActivitySchema.optional(),
+      /** Sent only when the request asked with `includeActiveTurnId`. */
+      activeTurnId: z.string().trim().min(1).optional(),
     })
     .strict(),
   z

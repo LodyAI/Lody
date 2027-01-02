@@ -391,21 +391,19 @@ describe('MessageHandler session file ACP prompt blocks', () => {
       { id: 'u2', role: 'user', status: 'pending', timestamp: '2026-11-03T01:05:00.000Z' },
       { id: 'u3', role: 'user', status: 'pending', timestamp: '2026-11-03T01:06:00.000Z' },
     ];
-    const daemon = (history: {
-      count: () => Promise<number>;
-      readAt: unknown;
-      readDirectory?: unknown;
-    }) => {
+    const daemon = (
+      history: { count: () => Promise<number>; readAt: unknown; readDirectory?: unknown },
+      execution = { hasActiveTurn: true, activeTurnId: 'assistant:u1' as string | undefined }
+    ) => {
       const handler = createPromptHandler({ workspaceRoot: tmpDir, workspaceId });
       const internals = handler as unknown as Record<string, unknown> & {
-        workspaceDocument: { getOrCreateSessionDoc: unknown };
+        workspaceDocument: { getOrCreateSessionDoc: unknown; peekSessionDoc: unknown };
       };
-      internals.executionService = {
-        getExecutionSnapshot: () => ({ hasActiveTurn: true, activeTurnId: 'assistant:u1' }),
-      };
+      internals.executionService = { getExecutionSnapshot: () => execution };
       internals.sessionActivePresence = { getStatus: () => undefined };
-      internals.sessionDispatchWatcher = { hasPendingDispatch: () => true };
+      internals.sessionDispatchWatcher = { hasPendingDispatch: () => execution.hasActiveTurn };
       internals.workspaceDocument.getOrCreateSessionDoc = vi.fn(async () => ({}));
+      internals.workspaceDocument.peekSessionDoc = vi.fn(() => ({}));
       vi.spyOn(
         handler as unknown as { getSessionBackend: () => Promise<unknown> },
         'getSessionBackend'
@@ -414,7 +412,8 @@ describe('MessageHandler session file ACP prompt blocks', () => {
         recordLiveActivity: (id: SessionId, update: unknown) => void;
         readSessionLiveStatus: (
           id: SessionId,
-          includeActivity?: boolean
+          includeActivity?: boolean,
+          includeActiveTurnId?: boolean
         ) => Promise<Record<string, unknown>>;
       };
     };
@@ -463,6 +462,39 @@ describe('MessageHandler session file ACP prompt blocks', () => {
       }).readSessionLiveStatus(sessionId, true);
       expect(failing).toMatchObject({ success: true });
       expect(failing).not.toHaveProperty('activity');
+    });
+
+    it('returns live or persisted dead activeTurnId only when includeActiveTurnId is set', async () => {
+      const countSpy = vi.fn(async () => rows.length);
+      expect(
+        await daemon({ ...history, count: countSpy }).readSessionLiveStatus(sessionId, false, true)
+      ).toMatchObject({ success: true, activeTurnId: 'assistant:u1' });
+      expect(countSpy).not.toHaveBeenCalled();
+
+      const idle = { hasActiveTurn: false, activeTurnId: undefined };
+      const deadDaemon = daemon(history, idle);
+      expect(await deadDaemon.readSessionLiveStatus(sessionId, false, false)).not.toHaveProperty(
+        'activeTurnId'
+      );
+      expect(await deadDaemon.readSessionLiveStatus(sessionId, false, true)).toMatchObject({
+        success: true,
+        state: 'unknown',
+        activeTurnId: 'assistant:u1',
+      });
+      const finishedRows = rows.map((r) => (r.role === 'assistant' ? { ...r, finished: true } : r));
+      const finishedDaemon = daemon(
+        {
+          ...history,
+          readDirectory: async (from: number, to: number) =>
+            finishedRows
+              .slice(from, to)
+              .map((scalars, offset) => ({ position: from + offset, state: 'ready', scalars })),
+        },
+        idle
+      );
+      expect(await finishedDaemon.readSessionLiveStatus(sessionId, false, true)).not.toHaveProperty(
+        'activeTurnId'
+      );
     });
   });
   describe('queued input withdrawal', () => {

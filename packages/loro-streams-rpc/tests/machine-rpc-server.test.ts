@@ -1755,14 +1755,23 @@ describe('LoroStreamsMachineRpcServer', () => {
     const workspaceId = 'workspace-1' as WorkspaceId;
     const machineId = 'machine-1' as MachineId;
     const fake = createFakeStreamClient();
-    const getSessionLiveStatus = vi.fn(async ({ sessionId }: { sessionId: SessionId }) => ({
-      type: 'session/live-status_response' as const,
-      machineId,
-      sessionId,
-      success: true as const,
-      state: 'running' as const,
-      observedAtMs: 123,
-    }));
+    const getSessionLiveStatus = vi.fn(
+      async ({
+        sessionId,
+        includeActiveTurnId,
+      }: {
+        sessionId: SessionId;
+        includeActiveTurnId?: boolean;
+      }) => ({
+        type: 'session/live-status_response' as const,
+        machineId,
+        sessionId,
+        success: true as const,
+        state: 'running' as const,
+        observedAtMs: 123,
+        ...(includeActiveTurnId ? { activeTurnId: 'assistant-live-1' } : {}),
+      })
+    );
     const server = new LoroStreamsMachineRpcServer({
       logger: createSilentLogger(),
       workspaceId,
@@ -1789,21 +1798,35 @@ describe('LoroStreamsMachineRpcServer', () => {
           method: 'session/live-status',
           params: { sessionId: 'session-1' },
         },
+        {
+          ...base,
+          id: 'live-2',
+          method: 'session/live-status',
+          params: { sessionId: 'session-1', includeActiveTurnId: true },
+        },
       ],
-      nextOffset: '1',
+      nextOffset: '2',
       cursor: 'cursor-1',
       upToDate: true,
     });
 
     await server.start();
-    await vi.waitFor(() => expect(fake.appended).toHaveLength(1));
+    await vi.waitFor(() => expect(fake.appended).toHaveLength(2));
 
-    expect(getSessionLiveStatus).toHaveBeenCalledWith({ sessionId: 'session-1' });
+    expect(getSessionLiveStatus).toHaveBeenNthCalledWith(1, { sessionId: 'session-1' });
+    expect(getSessionLiveStatus).toHaveBeenNthCalledWith(2, {
+      sessionId: 'session-1',
+      includeActiveTurnId: true,
+    });
     expect(fake.appended.map((entry) => entry.value)).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           id: 'live-1',
           result: expect.objectContaining({ state: 'running' }),
+        }),
+        expect.objectContaining({
+          id: 'live-2',
+          result: expect.objectContaining({ state: 'running', activeTurnId: 'assistant-live-1' }),
         }),
       ])
     );

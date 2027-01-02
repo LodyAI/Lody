@@ -10,6 +10,7 @@ import {
 import {
   LocalMachineRpcResponseSchema,
   LocalMachineRpcRequestSchema,
+  SessionLiveStatusResponseSchema,
   SorbetHostSettingsSchema,
   SorbetHostSettingsUpdateSchema,
   SorbetRemoteControlOperationSchema,
@@ -754,5 +755,39 @@ describe('Code Collab v3 RPC transport contracts', () => {
       ok: true,
       result: scanResult,
     });
+  });
+
+  it('negotiates optional activeTurnId on session/live-status without weakening strict schemas', () => {
+    expect(CURRENT_MACHINE_PROTOCOL_CAPABILITIES.sessionLiveActiveTurn).toBe(1);
+    const parseReq = (params: Record<string, unknown>) =>
+      safeParseLocalMachineRpcRequest(
+        JSON.stringify({
+          machineId: 'machine-1',
+          workspaceId: 'workspace-1',
+          method: 'session/live-status',
+          params,
+        })
+      ).success;
+    expect(parseReq({ sessionId: 'session-1', includeActiveTurnId: true })).toBe(true);
+    expect(parseReq({ sessionId: 'session-1', includeActiveTurnId: false })).toBe(false);
+
+    const resBase = {
+      type: 'session/live-status_response' as const,
+      machineId: 'machine-1',
+      sessionId: 'session-1',
+      success: true as const,
+      state: 'running' as const,
+      observedAtMs: 123,
+    };
+    expect(SessionLiveStatusResponseSchema.parse({ ...resBase, activeTurnId: 'turn-1' })).toEqual({
+      ...resBase,
+      activeTurnId: 'turn-1',
+    });
+    expect(
+      SessionLiveStatusResponseSchema.safeParse({ ...resBase, activeTurnId: '' }).success
+    ).toBe(false);
+    expect(
+      SessionLiveStatusResponseSchema.safeParse({ ...resBase, extraField: 'nope' }).success
+    ).toBe(false);
   });
 });

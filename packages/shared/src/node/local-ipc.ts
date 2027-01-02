@@ -1290,6 +1290,23 @@ function makeControlClient(
               })
             );
           }
+          if (
+            response.status === 400 &&
+            typeof payload === 'object' &&
+            payload !== null &&
+            (payload as { ok?: unknown }).ok === false &&
+            (payload as { error?: unknown }).error === 'invalid_request' &&
+            (payload as { code?: unknown }).code === undefined
+          ) {
+            return Effect.fail(
+              new IpcProtocolError({
+                message: 'Local daemon machine RPC proxy rejected request (HTTP 400)',
+                status: 400,
+                errorCode: 'invalid_request',
+                responseBody: payload,
+              })
+            );
+          }
           return parseMachineRpcResponse(response, payload);
         }
       );

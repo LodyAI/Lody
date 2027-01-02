@@ -632,6 +632,7 @@ type RpcServerDeps = {
   getSessionLiveStatus?: (args: {
     sessionId: SessionId;
     includeActivity?: boolean;
+    includeActiveTurnId?: boolean;
   }) => Promise<LoroSessionLiveStatusRpcResponse>;
   withdrawSessionInput?: (args: {
     sessionId: SessionId;
@@ -2123,6 +2124,7 @@ export class LoroStreamsMachineRpcServer {
           const response = await this.deps.getSessionLiveStatus({
             sessionId: request.params.sessionId as SessionId,
             ...(request.params.includeActivity ? { includeActivity: true } : {}),
+            ...(request.params.includeActiveTurnId ? { includeActiveTurnId: true } : {}),
           });
           await appendResultResponse(request.replyTo, request.id, request.method, response);
           return;

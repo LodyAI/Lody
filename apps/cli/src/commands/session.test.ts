@@ -9,6 +9,7 @@ import {
 import { Console } from 'node:console';
 import { Writable } from 'node:stream';
 import * as commandRuntime from '@/lib/command-runtime';
+import * as workspaceAccess from '@/lib/workspace';
 import * as telemetry from '@/instrument';
 import { getLogger } from '@/utils/logger';
 import { makeWorkspaceCommandManagers } from '@/lib/workspace-command-manager';
@@ -83,6 +84,7 @@ import {
   resolveSessionRequester,
   sendSessionChatResult,
   ensureTargetMachineNotOffline,
+  cancelSessionTurn,
   type CloudMachineWakeMemo,
   MachineOfflineError,
   readSessionLiveStatusesMany,
@@ -2698,6 +2700,385 @@ describe('target Machine availability from presence', () => {
       activity: { currentAction: 'shell: flock heavy.lock', queuedInputs: 2 },
     });
     expect(requests[1]).toMatchObject({ includeActivity: true });
+  });
+});
+
+describe('cancelSessionTurn live activeTurnId resolution', () => {
+  const auth = {
+    machineId: 'caller-machine' as MachineId,
+    userId: 'user-1',
+    token: 'cli-token',
+    userName: 'User',
+    userEmail: 'user@example.test',
+    machineName: 'Caller',
+  };
+  const workspaceId = 'workspace-1' as WorkspaceId;
+  const targetMachineId = 'target-machine' as MachineId;
+  const sessionId = 'session-cancel-1' as SessionId;
+  const caps = { sessionLiveActiveTurn: 1 };
+  const liveOk = (
+    state: 'running' | 'unknown',
+    activeTurnId?: string,
+    machineId: MachineId = targetMachineId
+  ) => ({
+    type: 'session/live-status_response' as const,
+    machineId,
+    sessionId,
+    success: true as const,
+    state,
+    observedAtMs: 1,
+    ...(activeTurnId ? { activeTurnId } : {}),
+  });
+  const unfinished = (id: string) => [
+    {
+      id,
+      role: 'assistant' as const,
+      finished: false,
+      timestamp: '2027-01-02T00:00:00.000Z',
+      items: [] as [],
+      fileDiff: [] as [],
+    },
+  ];
+  const createManager = (options: {
+    machineId?: MachineId;
+    capabilities?: Record<string, number>;
+    online?: boolean;
+    presenceSynced?: boolean;
+    docSyncThrows?: boolean;
+    cachedHistory?: ReturnType<typeof unfinished>;
+  }) => {
+    const machineId = options.machineId ?? targetMachineId;
+    const history = options.cachedHistory ?? [];
+    let docSyncCalls = 0;
+    const manager = {
+      workspaceId,
+      isEncryptedWorkspace: () => false,
+      repo: {
+        getDocMeta: vi.fn(async (roomId: string) => {
+          if (roomId === getSessionRoomId(sessionId))
+            return { roomId, meta: { id: sessionId, machineId, userId: 'user-1', title: 'Large' } };
+          if (roomId === getMachineRoomId(machineId))
+            return {
+              roomId,
+              meta: {
+                id: machineId,
+                ...(options.capabilities ? { protocolCapabilities: options.capabilities } : {}),
+              },
+            };
+          return undefined;
+        }),
+      },
+      getMachinePresenceView: vi.fn(async () => ({
+        online: new Set(options.online === false ? [] : [machineId]),
+        synced: options.presenceSynced ?? true,
+      })),
+      syncMetaOrThrow: vi.fn(async () => undefined),
+      syncDocOrThrow: vi.fn(async (roomId: string) => {
+        if (roomId !== getSessionRoomId(sessionId)) return;
+        docSyncCalls += 1;
+        if (options.docSyncThrows !== false)
+          throw new Error(`Timeout waiting for document sync (${roomId})`);
+      }),
+      getOrCreateSessionDoc: vi.fn(async () => ({
+        sessionId,
+        getMetaState: async () => ({
+          id: sessionId,
+          machineId,
+          userId: 'user-1',
+          historyBackend: 'loro' as const,
+        }),
+        sessionData: {
+          history: {
+            readAll: async () => history,
+            readDirectory: async () =>
+              history.map((turn, index) => ({
+                turnId: turn.id,
+                index,
+                scalars: { id: turn.id, role: turn.role, finished: turn.finished },
+              })),
+            readTurn: async (turnId: string) => {
+              const turn = history.find((entry) => entry.id === turnId);
+              return turn ? { state: 'ready' as const, turn } : { state: 'missing' as const };
+            },
+            count: async () => history.length,
+          },
+        },
+        getHistory: () => history,
+      })),
+    } as unknown as Parameters<typeof cancelSessionTurn>[0]['manager'];
+    return { manager, getDocSyncCalls: () => docSyncCalls };
+  };
+
+  const cancel = (manager: Parameters<typeof cancelSessionTurn>[0]['manager'], turnId?: string) => {
+    vi.spyOn(workspaceAccess, 'canRequestMachineForCliToken').mockResolvedValue({ allowed: true });
+    return cancelSessionTurn({
+      auth,
+      workspaceId,
+      manager,
+      sessionId,
+      ...(turnId ? { turnId } : {}),
+    });
+  };
+  const stoppedRes = { ok: true, sessionId, alreadyStopped: true };
+  const okRes = { ok: true, sessionId, response: { success: true } };
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('cancels a remote active turn via one Machine RPC client and guards expectedTurnId without doc sync', async () => {
+    let reply = liveOk('running', 'assistant-live-42');
+    const requestSessionLiveStatus = vi.fn(async () => reply);
+    const requestSessionCancel = vi.fn(async () => ({
+      type: 'session/cancel_response' as const,
+      sessionId,
+      success: true,
+    }));
+    const rpcSpy = vi
+      .spyOn(commandRuntime, 'withMachineRpcClient')
+      .mockImplementation(async (_args, run) =>
+        run({ requestSessionLiveStatus, requestSessionCancel } as never)
+      );
+    const { manager, getDocSyncCalls } = createManager({ capabilities: caps });
+
+    await expect(cancel(manager)).resolves.toMatchObject(okRes);
+    expect(getDocSyncCalls()).toBe(0);
+    expect(rpcSpy).toHaveBeenCalledTimes(1);
+    expect(requestSessionLiveStatus).toHaveBeenCalledWith({
+      sessionId,
+      timeoutMs: 10_000,
+      includeActiveTurnId: true,
+    });
+    expect(requestSessionCancel).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId, turnId: 'assistant-live-42' })
+    );
+
+    reply = liveOk('running', 'assistant-newer');
+    requestSessionCancel.mockClear();
+    await expect(cancel(manager, 'assistant-stale')).resolves.toEqual({
+      ...stoppedRes,
+      expectedTurnId: 'assistant-stale',
+      activeTurnId: 'assistant-newer',
+    });
+    expect(getDocSyncCalls()).toBe(0);
+    expect(requestSessionCancel).not.toHaveBeenCalled();
+  });
+
+  it('cancels a dead assistant turn on unknown live-status via reported activeTurnId or synced history', async () => {
+    let reply = liveOk('unknown', 'assistant-dead-from-daemon');
+    const requestSessionCancel = vi.fn(async () => ({
+      type: 'session/cancel_response' as const,
+      sessionId,
+      success: true,
+    }));
+    vi.spyOn(commandRuntime, 'withMachineRpcClient').mockImplementation(async (_args, run) =>
+      run({ requestSessionLiveStatus: vi.fn(async () => reply), requestSessionCancel } as never)
+    );
+
+    const directDead = createManager({ capabilities: caps });
+    await expect(cancel(directDead.manager)).resolves.toMatchObject(okRes);
+    expect(directDead.getDocSyncCalls()).toBe(0);
+    expect(requestSessionCancel).toHaveBeenLastCalledWith(
+      expect.objectContaining({ sessionId, turnId: 'assistant-dead-from-daemon' })
+    );
+
+    reply = liveOk('unknown');
+    const syncedDead = createManager({
+      capabilities: caps,
+      docSyncThrows: false,
+      cachedHistory: unfinished('assistant-dead-synced'),
+    });
+    await expect(cancel(syncedDead.manager)).resolves.toMatchObject(okRes);
+    expect(syncedDead.getDocSyncCalls()).toBe(1);
+    expect(requestSessionCancel).toHaveBeenLastCalledWith(
+      expect.objectContaining({ sessionId, turnId: 'assistant-dead-synced' })
+    );
+
+    const stopped = createManager({ capabilities: caps, docSyncThrows: false, cachedHistory: [] });
+    await expect(cancel(stopped.manager)).resolves.toEqual(stoppedRes);
+    expect(stopped.getDocSyncCalls()).toBe(1);
+  });
+
+  it('queries localMachineRpc on same-machine standalone CLI and falls back on legacy daemons', async () => {
+    const rpcSpy = vi.spyOn(commandRuntime, 'withMachineRpcClient');
+    const localRpcSpy = vi
+      .spyOn(commandRuntime, 'localMachineRpc')
+      .mockResolvedValue(liveOk('running', 'local-ipc-turn', auth.machineId));
+    const localControlSpy = vi
+      .spyOn(commandRuntime, 'dispatchLocalControl')
+      .mockImplementation(async (message) =>
+        message.type === 'machine/status'
+          ? [{ type: 'machine/status_response', machineId: auth.machineId, success: true }]
+          : [{ type: 'session/cancel_response', sessionId, success: true }]
+      );
+    const local = createManager({ machineId: auth.machineId, capabilities: caps });
+
+    await expect(cancel(local.manager)).resolves.toMatchObject(okRes);
+    expect(local.getDocSyncCalls()).toBe(0);
+    expect(rpcSpy).not.toHaveBeenCalled();
+    expect(localRpcSpy).toHaveBeenCalledWith(
+      {
+        machineId: auth.machineId,
+        workspaceId,
+        method: 'session/live-status',
+        params: { sessionId, includeActiveTurnId: true },
+      },
+      { timeoutMs: 10_000 }
+    );
+    expect(localControlSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'session/cancel', sessionId, turnId: 'local-ipc-turn' })
+    );
+
+    const legacy = createManager({ capabilities: undefined });
+    await expect(cancel(legacy.manager)).rejects.toThrow('Timeout waiting for document sync');
+    expect(legacy.getDocSyncCalls()).toBe(1);
+  });
+
+  it('keeps remote and same-machine offline cancellation idempotent only with synced stopped or mismatched history', async () => {
+    const remote = (docSyncThrows: boolean, cachedHistory: ReturnType<typeof unfinished> = []) =>
+      createManager({ online: false, docSyncThrows, cachedHistory }).manager;
+    await expect(cancel(remote(false))).resolves.toEqual(stoppedRes);
+    await expect(cancel(remote(true))).rejects.toThrow(MachineOfflineError);
+    await expect(cancel(remote(false, unfinished('assistant-running')))).rejects.toThrow(
+      MachineOfflineError
+    );
+
+    const notRunning = new commandRuntime.LocalDaemonAvailabilityError({
+      code: 'DAEMON_NOT_RUNNING',
+      message: 'Local CLI daemon is not running.',
+      retryable: false,
+    });
+    vi.spyOn(commandRuntime, 'dispatchLocalControl').mockRejectedValue(notRunning);
+    const local = (docSyncThrows: boolean, cachedHistory: ReturnType<typeof unfinished> = []) =>
+      createManager({ machineId: auth.machineId, docSyncThrows, cachedHistory }).manager;
+    await expect(cancel(local(false))).resolves.toEqual(stoppedRes);
+    await expect(cancel(local(false, unfinished('assistant-running')), 'stale')).resolves.toEqual({
+      ...stoppedRes,
+      expectedTurnId: 'stale',
+      activeTurnId: 'assistant-running',
+    });
+    await expect(cancel(local(false, unfinished('assistant-running')))).rejects.toBe(notRunning);
+    await expect(cancel(local(true))).rejects.toBe(notRunning);
+  });
+
+  it('confirms stopped or stale turns from synced history when standalone CLI presence is unsynced and live-status times out', async () => {
+    let liveReply: Record<string, unknown> | null = null;
+    const requestSessionCancel = vi.fn();
+    vi.spyOn(commandRuntime, 'withMachineRpcClient').mockImplementation(async (_args, run) =>
+      run({ requestSessionLiveStatus: vi.fn(async () => liveReply), requestSessionCancel } as never)
+    );
+    const unsynced = (docSyncThrows: boolean, cachedHistory: ReturnType<typeof unfinished> = []) =>
+      createManager({
+        capabilities: caps,
+        online: false,
+        presenceSynced: false,
+        docSyncThrows,
+        cachedHistory,
+      });
+
+    await expect(cancel(unsynced(false).manager)).resolves.toEqual(stoppedRes);
+    await expect(
+      cancel(unsynced(false, unfinished('assistant-running')).manager, 'stale')
+    ).resolves.toEqual({
+      ...stoppedRes,
+      expectedTurnId: 'stale',
+      activeTurnId: 'assistant-running',
+    });
+    await expect(cancel(unsynced(false, unfinished('assistant-running')).manager)).rejects.toThrow(
+      'did not answer the live-status request'
+    );
+    await expect(cancel(unsynced(true).manager)).rejects.toThrow(
+      'did not answer the live-status request'
+    );
+
+    liveReply = {
+      type: 'session/live-status_response',
+      machineId: targetMachineId,
+      sessionId,
+      success: false,
+      state: 'unknown',
+      error: 'e2ee_query_failed: Encrypted machine request timed out.',
+    };
+    await expect(cancel(unsynced(false).manager)).resolves.toEqual(stoppedRes);
+
+    liveReply = {
+      ...liveReply,
+      error:
+        'machine_rpc_unavailable: Machine RPC request stream is missing; the CLI is not accepting RPC requests.',
+    };
+    await expect(cancel(unsynced(false).manager)).resolves.toEqual(stoppedRes);
+    await expect(
+      cancel(unsynced(false, unfinished('assistant-running')).manager, 'stale')
+    ).resolves.toEqual({
+      ...stoppedRes,
+      expectedTurnId: 'stale',
+      activeTurnId: 'assistant-running',
+    });
+    await expect(cancel(unsynced(false, unfinished('assistant-running')).manager)).rejects.toThrow(
+      'machine_rpc_unavailable'
+    );
+
+    liveReply = { ...liveReply, error: 'permission_denied: access refused' };
+    const denied = unsynced(false);
+    await expect(cancel(denied.manager)).rejects.toThrow('permission_denied: access refused');
+    expect(denied.getDocSyncCalls()).toBe(0);
+    expect(requestSessionCancel).not.toHaveBeenCalled();
+  });
+
+  it('uses local daemon activeTurnId without doc sync and still closes dead turns when empty', async () => {
+    const { manager, getDocSyncCalls } = createManager({ machineId: auth.machineId });
+    const cancelSpy = vi
+      .spyOn(commandRuntime, 'dispatchLocalControl')
+      .mockResolvedValue([{ type: 'session/cancel_response', sessionId, success: true }]);
+    const runHosted = (
+      mgr: Parameters<typeof cancelSessionTurn>[0]['manager'],
+      host: Record<string, unknown>,
+      turnId?: string
+    ) =>
+      runWithDaemonWorkspace(
+        {
+          workspaceId,
+          userId: auth.userId,
+          machineId: auth.machineId,
+          manager: mgr,
+          host,
+        } as never,
+        () => cancel(mgr, turnId)
+      );
+
+    await expect(
+      runHosted(manager, { readActiveTurnId: () => 'local-running-turn' }, 'stale-turn')
+    ).resolves.toEqual({
+      ...stoppedRes,
+      expectedTurnId: 'stale-turn',
+      activeTurnId: 'local-running-turn',
+    });
+    expect(getDocSyncCalls()).toBe(0);
+    expect(cancelSpy).not.toHaveBeenCalled();
+
+    await expect(
+      runHosted(manager, {
+        readActiveTurnId: () => undefined,
+        readLiveStatus: async () => liveOk('unknown', 'local-dead-turn', auth.machineId),
+      })
+    ).resolves.toMatchObject(okRes);
+    expect(getDocSyncCalls()).toBe(0);
+    expect(cancelSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'session/cancel', sessionId, turnId: 'local-dead-turn' })
+    );
+
+    const syncedFallback = createManager({
+      machineId: auth.machineId,
+      docSyncThrows: false,
+      cachedHistory: unfinished('local-dead-synced'),
+    });
+    await expect(
+      runHosted(syncedFallback.manager, { readActiveTurnId: () => undefined })
+    ).resolves.toMatchObject(okRes);
+    expect(syncedFallback.getDocSyncCalls()).toBe(1);
+    expect(cancelSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ type: 'session/cancel', sessionId, turnId: 'local-dead-synced' })
+    );
   });
 });
 
