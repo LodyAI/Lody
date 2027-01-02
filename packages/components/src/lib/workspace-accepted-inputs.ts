@@ -39,6 +39,7 @@ import {
   type SessionSendRuntime,
 } from './session-send-delivery';
 import type { PendingSessionSend } from './session-pending-sends';
+import { compressSessionImage } from './session-image-compression';
 import { throwIfSendAborted } from './session-send-resources';
 import {
   getCanonicalWorkspaceTransportProvider,
@@ -97,18 +98,21 @@ export function buildCanonicalCreateSessionParams(
     meta.openedBySessionId !== undefined ||
     meta.openedByRootSessionId !== undefined ||
     meta.parentConversationId !== undefined ||
+    meta.childSessionPlacement !== undefined ||
     meta.isPinned === true ||
     meta.pinSectionId !== undefined
   ) {
     return null;
   }
-  if (
-    inputConfig &&
-    typeof inputConfig === 'object' &&
-    !Array.isArray(inputConfig) &&
-    (inputConfig as Record<string, unknown>).forkContext !== undefined
-  ) {
-    return null;
+  if (inputConfig && typeof inputConfig === 'object' && !Array.isArray(inputConfig)) {
+    const rawConfig = inputConfig as Record<string, unknown>;
+    if (
+      rawConfig.forkContext !== undefined ||
+      rawConfig.customAcp !== undefined ||
+      rawConfig.runtimeOverrides !== undefined
+    ) {
+      return null;
+    }
   }
 
   const title = nonEmptyTrimmed(meta.title);
@@ -154,6 +158,27 @@ export function buildCanonicalCreateSessionParams(
   return null;
 }
 
+function hasUnsupportedCanonicalCloudInputConfig(inputConfig: unknown): boolean {
+  if (!inputConfig || typeof inputConfig !== 'object' || Array.isArray(inputConfig)) {
+    return false;
+  }
+  const raw = inputConfig as Record<string, unknown>;
+  if (raw.agentRoleId === null) return true;
+  if (raw.replyTo !== undefined && raw.replyTo !== null) return true;
+  if (Array.isArray(raw.issuePRMentions) && raw.issuePRMentions.length > 0) return true;
+  if (raw.customAcp !== undefined && raw.customAcp !== null) return true;
+  if (raw.runtimeOverrides !== undefined && raw.runtimeOverrides !== null) return true;
+  if (Array.isArray(raw.inputBlocks)) {
+    for (const block of raw.inputBlocks) {
+      if (!block || typeof block !== 'object') return true;
+      const record = block as Record<string, unknown>;
+      if (record.type !== 'text') return true;
+      if (Array.isArray(record.spans) && record.spans.length > 0) return true;
+    }
+  }
+  return false;
+}
+
 export function canUseCanonicalInputForSend(args: {
   readonly transport?: Pick<CanonicalWorkspaceInputTransport, 'cloudDirectOnly'> | null;
   readonly contentMode?: SessionSendRuntime['contentMode'];
@@ -170,6 +195,7 @@ export function canUseCanonicalInputForSend(args: {
   if (args.historyBackend !== 'roost') return false;
   if (args.queueReplace) return false;
   if (!args.transport.cloudDirectOnly) return true;
+  if (hasUnsupportedCanonicalCloudInputConfig(args.inputConfig)) return false;
   if (
     (args.delivery.kind === 'dispatch' || args.delivery.kind === 'guide') &&
     args.delivery.source === 'mq'
@@ -636,11 +662,41 @@ export function createWorkspaceAcceptedInputs(args: {
           if (!source) {
             throw new SessionInputNotSentError(text('sessions.sendError'));
           }
-          const bytes = new Uint8Array(await source.arrayBuffer());
+          let kind: 'image' | 'file' = attachment.kind;
+          let fileName = sanitizeAttachmentFileName(attachment.name);
+          let mimeType = attachment.mimeType?.trim() || 'application/octet-stream';
+          let payloadBlob: Blob = source;
+          if (attachment.kind === 'image') {
+            const sourceFile = new File([source], fileName, {
+              type: attachment.mimeType?.trim() || '',
+              lastModified: attachment.lastModified,
+            });
+            try {
+              const prepared = await compressSessionImage(sourceFile, { signal });
+              throwIfSendAborted(signal);
+              if (prepared.kind === 'fallback-file') {
+                kind = 'file';
+                fileName = sanitizeAttachmentFileName(prepared.file.name);
+                mimeType = prepared.file.type?.trim() || mimeType;
+                payloadBlob = prepared.file;
+              } else {
+                kind = 'image';
+                fileName = sanitizeAttachmentFileName(prepared.file.name);
+                mimeType = prepared.file.type;
+                payloadBlob = prepared.file;
+              }
+            } catch (error) {
+              throwIfSendAborted(signal);
+              throw new SessionInputNotSentError(
+                error instanceof Error ? error.message : text('sessions.sendError')
+              );
+            }
+          }
+          const bytes = new Uint8Array(await payloadBlob.arrayBuffer());
           const descriptor: CanonicalWorkspaceAttachmentDescriptor = {
-            kind: attachment.kind,
-            fileName: sanitizeAttachmentFileName(attachment.name),
-            mimeType: attachment.mimeType?.trim() || 'application/octet-stream',
+            kind,
+            fileName,
+            mimeType,
             sizeBytes: bytes.byteLength,
           };
           descriptors.push(descriptor);

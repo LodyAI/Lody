@@ -12,6 +12,7 @@ import { useMySessionScope } from '@/hooks/use-visible-session-metas';
 import {
   isSessionInTaskMachineFilter,
   isSessionInTaskOwnerFilter,
+  resolveSessionVisibilityState,
   resolveTaskMachineFilter,
   resolveTaskOwnerFilter,
   selectSidebarFilterMachines,
@@ -660,6 +661,7 @@ import {
   useNavigationView,
   type NavigationGroupBy,
   type NavigationList,
+  type NavSessionRow,
 } from '@/hooks/use-navigation-view';
 import {
   getCanonicalWorkspaceTransportProvider,
@@ -2333,14 +2335,18 @@ export function LoroAppSidebar({
   const workspaceDataReady = workspaceDataScope?.status === 'ready';
   const scopedWorkspaceId = workspaceDataReady ? workspaceDataScope.workspaceId : null;
   const workspaceSecurity = useWorkspaceSecurityContext(scopedWorkspaceId ?? workspaceId);
+  const [navUnsupportedWorkspaceId, setNavUnsupportedWorkspaceId] = useState<string | null>(null);
   const navTransport = useMemo(
     () =>
-      scopedWorkspaceId && workspaceSecurity.mode !== 'e2ee' && runtime?.contentMode !== 'e2ee'
+      scopedWorkspaceId &&
+      scopedWorkspaceId !== navUnsupportedWorkspaceId &&
+      workspaceSecurity.mode !== 'e2ee' &&
+      runtime?.contentMode !== 'e2ee'
         ? (getCanonicalWorkspaceTransportProvider()?.createNavigationTransport?.(
             scopedWorkspaceId
           ) ?? null)
         : null,
-    [runtime?.contentMode, scopedWorkspaceId, workspaceSecurity.mode]
+    [navUnsupportedWorkspaceId, runtime?.contentMode, scopedWorkspaceId, workspaceSecurity.mode]
   );
   const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
   const {
@@ -2612,6 +2618,15 @@ export function LoroAppSidebar({
     list: navigationList,
     enabled: Boolean(navTransport) && workspaceDataReady,
   });
+  useEffect(() => {
+    if (
+      scopedWorkspaceId &&
+      navigationView.error &&
+      isCanonicalUnsupportedError(navigationView.error)
+    ) {
+      setNavUnsupportedWorkspaceId(scopedWorkspaceId);
+    }
+  }, [navigationView.error, scopedWorkspaceId]);
   const canonicalProjection = useMemo(
     () =>
       navTransport
@@ -2860,12 +2875,73 @@ export function LoroAppSidebar({
       return map;
     }, [sessionSharingById])
   );
+  const canonicalRowVisibilityPredicate = useMemo(() => {
+    if (!showSessionSharing || machineAccessByMachineId.size === 0) return undefined;
+    const visibleMachineIdSet = new Set<MachineId>(machineAccessByMachineId.keys());
+    const ownedMachineIdSet = new Set<MachineId>();
+    const openLocalProjectMachineIdSet = new Set<MachineId>();
+    for (const [id, access] of machineAccessByMachineId) {
+      if (myAccountId && access.ownerUserId === myAccountId) {
+        ownedMachineIdSet.add(id);
+      }
+      if (myAccountId) {
+        const resolved = resolveMachineAccess({
+          machineId: id,
+          machineOwnerUserId: access.ownerUserId,
+          currentUserId: myAccountId,
+          security: workspaceSecurity,
+          shareEvidence: {
+            kind: 'visibility_row',
+            access,
+            requireRegistered: true,
+          },
+        });
+        if (resolved.kind === 'workspace_cloud_shared') {
+          openLocalProjectMachineIdSet.add(id);
+        }
+      }
+    }
+    const visibleLocalProjectKeySet = new Set<string>(visibleLocalProjectMap.keys());
+    return (row: NavSessionRow) =>
+      resolveSessionVisibilityState(
+        navSessionRowToSharingMeta(row),
+        visibleMachineIdSet,
+        visibleLocalProjectKeySet,
+        {
+          currentUserId: myAccountId,
+          workspaceHistoryReadable,
+          ownedMachineIds: ownedMachineIdSet,
+          openLocalProjectMachineIds: openLocalProjectMachineIdSet,
+          readSharedSessions: sessionAccessViews,
+          workspaceId: scopedWorkspaceId,
+        }
+      ) === 'visible';
+  }, [
+    machineAccessByMachineId,
+    myAccountId,
+    scopedWorkspaceId,
+    sessionAccessViews,
+    showSessionSharing,
+    visibleLocalProjectMap,
+    workspaceHistoryReadable,
+    workspaceSecurity,
+  ]);
   const renderedCanonicalProjection = useMemo(
     () =>
       canonicalProjection
-        ? applyCanonicalSidebarSharing(canonicalProjection, sidebarRowSharingById)
+        ? applyCanonicalSidebarSharing(canonicalProjection, sidebarRowSharingById, {
+            onlineMachineIds,
+            liveSessionStatuses,
+            isRowVisible: canonicalRowVisibilityPredicate,
+          })
         : null,
-    [canonicalProjection, sidebarRowSharingById]
+    [
+      canonicalProjection,
+      canonicalRowVisibilityPredicate,
+      liveSessionStatuses,
+      onlineMachineIds,
+      sidebarRowSharingById,
+    ]
   );
   const sessionByIdRef = useLatestRef(sessionById);
   const sessionSharingByIdRef = useLatestRef(sessionSharingById);
@@ -2913,9 +2989,10 @@ export function LoroAppSidebar({
         toast.error(t('sessions.sharing.onlyOwnerCanShare', 'Only the device owner can share'));
         return;
       }
+      const canonicalTitle = canonicalProjectionRef.current?.navRowById.get(sessionId)?.title;
       setPendingSessionShare({
         sessionId: sessionId,
-        title: session?.title?.trim() || defaultSessionTitle,
+        title: session?.title?.trim() || canonicalTitle?.trim() || defaultSessionTitle,
         sharing,
       });
     },
@@ -3926,7 +4003,7 @@ export function LoroAppSidebar({
         id: string;
         latestMessageAt?: number | string | Date | null;
       }> = unreadItems;
-      if (hasCanonicalProjection && !sectionIds && canonicalBulk) {
+      if (hasCanonicalProjection && canonicalBulk) {
         const merged = new Map<
           string,
           { id: string; latestMessageAt?: number | string | Date | null }
@@ -4188,7 +4265,7 @@ export function LoroAppSidebar({
     [runStatusViewCommand, t]
   );
   const pinSectionActions = useMemo<SidebarPinSectionActions | undefined>(() => {
-    if (!runtime || (!statusViewWritable && !navTransport)) return undefined;
+    if (!runtime || !statusViewWritable) return undefined;
     return {
       onDropItem: (itemId, sectionId, toIndex) => {
         const beforeId = pinnedDropBeforeId(
@@ -6340,11 +6417,15 @@ export function LoroAppSidebar({
     if (!navTransport || !navigationView.groups) return;
     for (const group of navigationView.groups.items) {
       if (group.kind === 'pinned') {
-        navigationView.setGroupExpanded(group.key, !pinnedSectionCollapsed);
+        navigationView.setGroupExpanded(
+          group.key,
+          !pinnedSectionCollapsed && pinSectionsHidden[pinSectionKey(null)] !== true
+        );
       } else if (group.kind === 'pinSection' && group.pinSectionId) {
         navigationView.setGroupExpanded(
           group.key,
-          pinSectionsCollapsed[group.pinSectionId] !== true
+          pinSectionsCollapsed[group.pinSectionId] !== true &&
+            pinSectionsHidden[pinSectionKey(group.pinSectionId)] !== true
         );
       } else if (group.kind === 'focus') {
         navigationView.setGroupExpanded(
@@ -6371,6 +6452,8 @@ export function LoroAppSidebar({
         const machineCollapsed = localProjectsSectionCollapseState[group.machineId] ?? false;
         const projectCollapsed = localProjectCollapseState[projectKey] ?? false;
         navigationView.setGroupExpanded(group.key, !machineCollapsed && !projectCollapsed);
+      } else if (group.kind === 'repo' || group.kind === 'projectGroup') {
+        navigationView.setGroupExpanded(group.key, !githubWorktreesSectionCollapsed);
       } else if (group.kind === 'chats') {
         navigationView.setGroupExpanded(group.key, !chatsCollapsed);
       } else if (!initializedNavGroupKeysRef.current.has(group.key)) {
@@ -6386,9 +6469,11 @@ export function LoroAppSidebar({
     navigationView.setGroupExpanded,
     pinnedSectionCollapsed,
     pinSectionsCollapsed,
+    pinSectionsHidden,
     updatedBucketCollapseState,
     localProjectCollapseState,
     localProjectsSectionCollapseState,
+    githubWorktreesSectionCollapsed,
     chatsCollapsed,
   ]);
 
@@ -6431,6 +6516,8 @@ export function LoroAppSidebar({
             collapsedBuckets: updatedBucketCollapseState,
             collapsedParents: collapsedOpenedBySessionIds,
             revealedRowsByGroup,
+            hiddenPinSections: pinSectionsHidden,
+            githubWorktreesCollapsed: githubWorktreesSectionCollapsed,
           })
         : buildSidebarNavigationItems({
             organizeMode,

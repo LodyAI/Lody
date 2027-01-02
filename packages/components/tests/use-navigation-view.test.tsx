@@ -725,4 +725,56 @@ describe('useNavigationView', () => {
     expect(latest!.isLoading).toBe(false);
     expect(harness.groupWatches).toHaveLength(0);
   });
+
+  it('reconnects navigation watches with bounded backoff after a recoverable closed event and stops on unauthorized', async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = createFakeNavigationTransport();
+      const { getCurrent } = await mountNavigationView({
+        transport: harness.transport,
+        list: DEFAULT_LIST,
+        initialExpandedGroups: ['focus'],
+      });
+
+      await act(async () => {
+        harness.groupWatches[0]!.emit({
+          kind: 'snapshot',
+          page: makePage(1, [makeGroup({ key: 'focus' })]),
+        });
+      });
+      expect(harness.groupWatches).toHaveLength(1);
+      expect(harness.rootWatches).toHaveLength(1);
+
+      // Recoverable close (e.g. bridge restart / port reissue) must schedule reconnect.
+      await act(async () => {
+        harness.groupWatches[0]!.emit({ kind: 'closed', reason: 'bridge_disconnected' });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      expect(harness.groupWatches).toHaveLength(2);
+
+      // New watch delivers fresh snapshot and restores live groups/roots.
+      await act(async () => {
+        harness.groupWatches[1]!.emit({
+          kind: 'snapshot',
+          page: makePage(2, [makeGroup({ key: 'focus' })]),
+        });
+      });
+      expect(getCurrent().layoutRevision).toBe(2);
+      expect(getCurrent().isInvalidated).toBe(false);
+
+      // Unauthorized close must invalidate without reconnecting.
+      await act(async () => {
+        harness.groupWatches[1]!.emit({ kind: 'closed', reason: 'unauthorized' });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(harness.groupWatches).toHaveLength(2);
+      expect(getCurrent().isInvalidated).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

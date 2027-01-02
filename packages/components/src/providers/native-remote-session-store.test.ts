@@ -2488,4 +2488,74 @@ describe('createNativeRemoteSessionStore (canonical history transport)', () => {
       localCanonicalStore.dispose();
     }
   });
+
+  it('delegates snapshots.capture to fallback Roost port on plaintext cloud canonical stores while keeping local canonical unsupported', async () => {
+    const row = {
+      id: 'u-share-1',
+      version: 1,
+      body: 'shareable turn',
+      detail: {
+        kind: 'turn' as const,
+        role: 'user' as const,
+        turnId: 'u-share-1',
+        status: 'completed',
+        timestamp: '2026-12-09T00:00:01.000Z',
+        truncated: false,
+        itemCount: 1,
+        planCount: 0,
+        toolCallCount: 0,
+        thoughtCount: 0,
+        fileDiffCount: 0,
+        fileDiffAdd: 0,
+        fileDiffDel: 0,
+      },
+    };
+    const canonical = createFakeCanonicalHistoryTransport({ rows: [row] });
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => canonical.transport,
+    });
+    const expectedEntry = {
+      id: 'u-share-1',
+      role: 'user',
+      timestamp: '2026-12-09T00:00:01.000Z',
+      items: [{ type: 'text', text: 'shareable turn' }],
+    } as SessionEntry;
+    const roost = createFakeRoostPort([expectedEntry]);
+    const readSnapshotSpy = vi.spyOn(roost.port, 'readSnapshot');
+
+    const cloudStore = await createNativeRemoteSessionStore({
+      sessionId: 'sess-cloud-share' as SessionId,
+      roomId: 'session-sess-cloud-share',
+      workspaceId: 'jx7plaincloud',
+      historyBackend: 'roost',
+      controlPort: createFakeControlPort(),
+      roostPort: roost.port,
+    });
+    try {
+      await cloudStore.history.ready;
+      expect(readSnapshotSpy).not.toHaveBeenCalled();
+      const snapshot = await cloudStore.sessionData.snapshots.capture();
+      expect(readSnapshotSpy).toHaveBeenCalledOnce();
+      expect(snapshot.history).toEqual([expectedEntry]);
+    } finally {
+      cloudStore.dispose();
+    }
+
+    const localStore = await createNativeRemoteSessionStore({
+      sessionId: 'sess-local-share' as SessionId,
+      roomId: 'session-sess-local-share',
+      workspaceId: 'lw_local_share',
+      historyBackend: 'roost',
+      controlPort: createFakeControlPort(),
+      roostPort: roost.port,
+    });
+    try {
+      await localStore.history.ready;
+      await expect(localStore.sessionData.snapshots.capture()).rejects.toThrow(
+        'remote_session_command_unsupported:capture'
+      );
+    } finally {
+      localStore.dispose();
+    }
+  });
 });

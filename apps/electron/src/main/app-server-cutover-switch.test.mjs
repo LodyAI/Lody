@@ -413,6 +413,11 @@ void test('cloudCanonicalEnabled stays closed in default dirs and opens only for
       base.isCloudCanonicalDataDirIsolated({ HOME: fakeHome, LODY_DATA_DIR: fakeHome }),
       false
     )
+    // Relative LODY_DATA_DIR must stay closed to match Rust's is_absolute() gate.
+    assert.equal(
+      base.isCloudCanonicalDataDirIsolated({ HOME: fakeHome, LODY_DATA_DIR: './isolated-rel' }),
+      false
+    )
     assert.equal(
       base.isCloudCanonicalDataDirIsolated({ HOME: fakeHome, LODY_DATA_DIR: isolated }),
       true

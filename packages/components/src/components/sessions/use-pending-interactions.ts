@@ -316,33 +316,47 @@ export function usePendingInteractions({
         canonicalTarget.inputTransport.respondInteraction
       ) {
         const { answer, meta } = mapOutcomeToCanonicalAnswer(outcome);
-        const result = await canonicalTarget.inputTransport.respondInteraction({
-          sessionId: canonicalTarget.sessionId,
-          requestId: entry.permission.requestId,
-          bindingToken: entry.bindingToken,
-          answer,
-          ...(meta !== undefined ? { meta } : {}),
-        });
-        setSnapshot((prev) =>
-          prev?.target === canonicalTarget
-            ? {
-                ...prev,
-                pending: prev.pending.filter((item) => item.bindingToken !== entry.bindingToken),
-              }
-            : prev
-        );
-        if (
-          result.outcome === 'stale' ||
-          result.outcome === 'expired' ||
-          result.outcome === 'withdrawn'
-        ) {
-          throw new Error('Interaction already closed');
+        let result:
+          | Awaited<
+              ReturnType<NonNullable<typeof canonicalTarget.inputTransport.respondInteraction>>
+            >
+          | undefined;
+        try {
+          result = await canonicalTarget.inputTransport.respondInteraction({
+            sessionId: canonicalTarget.sessionId,
+            requestId: entry.permission.requestId,
+            bindingToken: entry.bindingToken,
+            answer,
+            ...(meta !== undefined ? { meta } : {}),
+          });
+        } catch (error) {
+          if (!isCanonicalUnsupportedError(error)) throw error;
+          setCanonicalFallbackKey(targetKey);
         }
-        return;
+        if (result) {
+          setSnapshot((prev) =>
+            prev?.target === canonicalTarget
+              ? {
+                  ...prev,
+                  pending: prev.pending.filter((item) => item.bindingToken !== entry.bindingToken),
+                }
+              : prev
+          );
+          if (
+            result.outcome === 'stale' ||
+            result.outcome === 'expired' ||
+            result.outcome === 'withdrawn'
+          ) {
+            throw new Error('Interaction already closed');
+          }
+          return;
+        }
       }
 
+      const fallbackSend = legacyTarget?.send ?? runtime?.requestSessionInteractions;
+      const fallbackUserId = legacyTarget?.userId ?? userId ?? '';
       const { interactionId, turnId, permission, toolCall } = entry;
-      if (!legacyTarget || !interactionId) throw new Error('Missing interaction owner');
+      if (!fallbackSend || !interactionId) throw new Error('Missing interaction owner');
       const requestId = permission.requestId;
       const key = JSON.stringify([interactionId, outcome]);
       let reply = lastAttempt.current?.key === key ? lastAttempt.current.reply : null;
@@ -371,7 +385,7 @@ export function usePendingInteractions({
         lastAttempt.current = { key, reply };
       }
       try {
-        const result = await legacyTarget.send(machineId, sessionId, legacyTarget.userId, {
+        const result = await fallbackSend(machineId, sessionId, fallbackUserId, {
           action: 'respond',
           reply,
         });
@@ -385,10 +399,13 @@ export function usePendingInteractions({
         lastAttempt.current = null;
         ++sequence.current;
         setSnapshot((prev) =>
-          prev?.target === legacyTarget
+          prev?.target === activeTarget
             ? {
                 ...prev,
-                pending: prev.pending.filter((item) => item.interactionId !== interactionId),
+                pending: prev.pending.filter(
+                  (item) =>
+                    item.interactionId !== interactionId && item.permission.requestId !== requestId
+                ),
               }
             : prev
         );
@@ -397,7 +414,17 @@ export function usePendingInteractions({
         retry();
       }
     },
-    [canonicalTarget, legacyTarget, machineId, runtime, sessionId, retry]
+    [
+      activeTarget,
+      canonicalTarget,
+      legacyTarget,
+      machineId,
+      runtime,
+      sessionId,
+      targetKey,
+      userId,
+      retry,
+    ]
   );
 
   return activeTarget
