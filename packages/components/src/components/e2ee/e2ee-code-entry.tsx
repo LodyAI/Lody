@@ -28,8 +28,7 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
     textWrap: 'balance',
     overflowWrap: 'anywhere',
-    // Room for an answer about the code, so the ways on below stay where they are.
-    minHeight: `calc(3 * ${type.footnoteLeading})`,
+    minHeight: type.footnoteLeading,
   },
   checking: { display: 'inline-flex', alignItems: 'center', gap: space[1.5] },
   error: {

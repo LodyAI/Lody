@@ -10,7 +10,6 @@ import type {
   E2eeAutomaticPairingReview,
   E2eeWorkspaceRuntime,
 } from '@lody/platform';
-import { Button } from '@lody/ui/button';
 import { Drawer } from '@lody/ui/drawer';
 import { Spinner } from '@lody/ui/spinner';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -792,11 +791,6 @@ export function E2eeAutomaticPairingInboxHost({
   /** After a refusal or a request that ended: the matching question, for a new code. */
   const again = (purpose: CodePurpose) =>
     purpose === 'phone' && canShowCode ? show({ kind: 'show' }) : askForCode(purpose);
-  const notNow = (
-    <Button variant="ghost" size="small" onClick={close}>
-      {t('e2ee.recoverySetup.notNow')}
-    </Button>
-  );
   const content = () => {
     if (answer?.kind === 'sending') return <E2eeSendingKeys />;
     if (answer?.kind === 'app')
@@ -862,6 +856,8 @@ export function E2eeAutomaticPairingInboxHost({
       );
     if (view.kind === 'enter') {
       const { purpose, request, workspaceName } = view;
+      const offerCode =
+        canShowCode && (purpose === 'phone' || (purpose === 'app' && handheld && !view.getApp));
       return (
         <E2eeAskForCode
           key={subject}
@@ -886,21 +882,19 @@ export function E2eeAutomaticPairingInboxHost({
           busy={entered.checking ?? false}
           error={entered.error?.text}
           links={
-            <>
-              {request ? (
-                <E2eeNamedButton
-                  variant="ghost"
-                  size="medium"
-                  data-testid="e2ee-approval-not-mine"
-                  onClick={() => void refuse(purpose, request)}
-                >
-                  {t('e2ee.letIn.decline')}
-                </E2eeNamedButton>
-              ) : (
-                notNow
-              )}
-              {(purpose === 'phone' || (purpose === 'app' && handheld && !view.getApp)) &&
-                canShowCode && (
+            (request || offerCode) && (
+              <>
+                {request && (
+                  <E2eeNamedButton
+                    variant="ghost"
+                    size="medium"
+                    data-testid="e2ee-approval-not-mine"
+                    onClick={() => void refuse(purpose, request)}
+                  >
+                    {t('e2ee.letIn.decline')}
+                  </E2eeNamedButton>
+                )}
+                {offerCode && (
                   <E2eeNamedButton
                     variant="secondary"
                     size="medium"
@@ -912,7 +906,8 @@ export function E2eeAutomaticPairingInboxHost({
                     )}
                   </E2eeNamedButton>
                 )}
-            </>
+              </>
+            )
           }
         />
       );
@@ -1030,8 +1025,7 @@ export function E2eeAutomaticPairingInboxHost({
           ref={smoothPanel}
           initialFocus={panel}
           tabIndex={-1}
-          // One width for every step, so only the height moves between them.
-          width={384}
+          width={432}
           xstyle={styles.window}
           closeLabel={t('common.close')}
           data-e2ee-pairing-surface=""
@@ -1062,6 +1056,11 @@ const styles = stylex.create({
   drawer: { width: '100%', maxWidth: { default: null, '@media (min-width: 640px)': '24rem' } },
   list: { marginTop: space[4], display: 'flex', flexDirection: 'column', gap: space[3] },
   // The code and every way on from it are taller than a small phone.
-  window: { overflowY: 'auto', overscrollBehavior: 'contain' },
+  window: {
+    overflowY: 'auto',
+    overscrollBehavior: 'contain',
+    overflowWrap: 'anywhere',
+    padding: { default: space[6], '@media (max-width: 480px)': space[4] },
+  },
   reading: { display: 'grid', placeItems: 'center', minHeight: '10rem' },
 });

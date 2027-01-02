@@ -1,10 +1,26 @@
+import * as stylex from '@stylexjs/stylex';
+import { Keyboard, ScanLine } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@lody/ui/button';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { corner, radius, space } from '@lody/ui/tokens/scales.stylex';
 import { E2eeCameraScanView } from './e2ee-camera-scan-view';
+import { E2eeRouteButton } from './e2ee-route-button';
 import { E2eeStep } from './e2ee-step';
 import { E2eeTypeCodeView } from './e2ee-type-code-view';
 import { useCodeCamera } from './use-code-camera';
+
+const styles = stylex.create({
+  methods: {
+    display: 'grid',
+    gridTemplateColumns: 'minmax(0, 1fr)',
+    padding: space[1],
+    borderRadius: radius.large,
+    cornerShape: corner.shape,
+    backgroundColor: colors.gray6,
+  },
+});
 
 /** Asking for the camera, pointing it, or typing. */
 export type DeviceCodeMode = 'ask' | 'scan' | 'type';
@@ -31,7 +47,7 @@ export function E2eeDeviceCodeStep({
   onMode: (mode: DeviceCodeMode) => void;
   /** Before the camera opens, and what to say about a code that is none of Lody's. Absent
    * where the code can only be typed. */
-  scan?: { title: string; text?: string; guide?: ReactNode; note?: string; notLody: string };
+  scan?: { detail: string; notLody: string };
   typed: {
     title: string;
     text?: string;
@@ -70,7 +86,7 @@ export function E2eeDeviceCodeStep({
       <E2eeTypeCodeView
         dialog
         autoFocus={typed.autoFocus}
-        title={typed.title}
+        title={scan ? t('e2ee.letIn.type') : typed.title}
         text={typed.text}
         codeTestId="e2ee-approval-code"
         defaultValue={code}
@@ -98,7 +114,7 @@ export function E2eeDeviceCodeStep({
         onType={() => go('type')}
         typeTestId="e2ee-approval-type"
         cameraTestId="e2ee-approval-scan"
-        onAgain={onAgain}
+        onAgain={unknown ? undefined : onAgain}
         againTestId="e2ee-approval-again"
         leadingLinks={
           <Button variant="ghost" size="small" onClick={() => go('ask')}>
@@ -110,31 +126,26 @@ export function E2eeDeviceCodeStep({
   }
 
   return (
-    <E2eeStep
-      dialog
-      title={scan.title}
-      text={scan.text}
-      note={scan.note}
-      links={
-        <>
-          {links}
-          <Button
-            variant="ghost"
-            size="small"
-            data-testid="e2ee-approval-type"
-            onClick={() => go('type')}
-          >
-            {t('e2ee.letIn.type')}
-          </Button>
-        </>
-      }
-      actions={
-        <Button data-testid="e2ee-approval-scan-start" onClick={() => go('scan')}>
+    <E2eeStep dialog title={typed.title} text={t('e2ee.codeEntry.help')} links={links}>
+      <div {...stylex.props(styles.methods)}>
+        <E2eeRouteButton
+          icon={ScanLine}
+          detail={scan.detail}
+          testId="e2ee-approval-scan-start"
+          onClick={() => go('scan')}
+        >
           {t('e2ee.letIn.scan')}
-        </Button>
-      }
-    >
-      {scan.guide}
+        </E2eeRouteButton>
+        <E2eeRouteButton
+          icon={Keyboard}
+          detail={typed.text}
+          testId="e2ee-approval-type"
+          onClick={() => go('type')}
+        >
+          {t('e2ee.letIn.type')}
+        </E2eeRouteButton>
+      </div>
+      {typed.guide}
     </E2eeStep>
   );
 }

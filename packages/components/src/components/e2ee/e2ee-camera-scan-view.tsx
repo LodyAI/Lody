@@ -31,7 +31,13 @@ const styles = stylex.create({
     zIndex: 1,
     backgroundColor: colors.background,
   },
-  onDialog: { backgroundColor: dialogTokens.background },
+  onDialog: {
+    backgroundColor: dialogTokens.background,
+    minHeight: type.subheadlineLeading,
+    color: colors.secondaryLabel,
+    fontSize: type.subheadlineSize,
+    lineHeight: type.subheadlineLeading,
+  },
 });
 
 /** Shared camera scanning step used on full pages and inside approval dialogs. */
@@ -126,10 +132,10 @@ export function E2eeCameraScanView({
           {...stylex.props(
             styles.status,
             status !== null && styles.inView,
-            status !== null && dialog && styles.onDialog
+            dialog && styles.onDialog
           )}
         >
-          {status}
+          {status ?? (dialog && t('e2ee.codeEntry.help'))}
           {onAgain && !busy && (
             <Button data-testid={againTestId} onClick={onAgain}>
               {t('e2ee.letIn.partial.again')}

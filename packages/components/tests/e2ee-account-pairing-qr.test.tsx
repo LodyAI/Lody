@@ -401,7 +401,7 @@ describe('instant QR join and form-factor pairing', () => {
     }
   });
 
-  it('keeps the required workspace and edited grant visible when a long list is folded', async () => {
+  it('shows the full grant up front and keeps the required workspace when editing a long list', async () => {
     const approved: (readonly string[] | undefined)[] = [];
     const workspaces = Array.from({ length: 13 }, (_, i) => ({
       workspaceId: `extra-${i}`,
@@ -417,7 +417,6 @@ describe('instant QR join and form-factor pairing', () => {
     } as unknown as E2eeWorkspaceRuntime;
     await act(async () => root.render(<E2eeAutomaticPairingInbox runtime={runtime} />));
     await flush();
-    const edit = () => press('e2ee-approval-edit-workspaces');
     const last = () => document.querySelector<HTMLButtonElement>('[data-workspace-id="extra-12"]');
     const scope = document.querySelector('[role="group"]')!;
     const allow = document.querySelector('[data-testid="e2ee-approval-authorize"]')!;
@@ -426,16 +425,12 @@ describe('instant QR join and form-factor pairing', () => {
     expect(allow.getAttribute('aria-describedby')?.split(' ')).toContain(warning);
     expect(scope.textContent).toContain('Synthetic teame2ee.letIn.included');
     expect(scope.textContent).toContain('e2ee.letIn.selected {"count":14,"total":14}');
-    // The list is closed, so the button itself says how many it lets the device into.
     expect(allow.textContent).toBe('e2ee.letIn.allowSeveral {"count":14}');
-    expect(last()).toBeNull();
-    await edit();
     expect(scope.querySelector('li')?.textContent).toBe('Synthetic teame2ee.letIn.included');
     expect(scope.querySelectorAll('[role="checkbox"]')).toHaveLength(13);
     await act(async () => last()!.click());
     expect(allow.textContent).toBe('e2ee.letIn.allowSeveral {"count":13}');
-    await edit();
-    expect(last()).toBeNull();
+    expect(last()!.getAttribute('aria-checked')).toBe('false');
     expect(scope.textContent).toContain('Synthetic teame2ee.letIn.included');
     expect(scope.textContent).toContain('e2ee.letIn.selected {"count":13,"total":14}');
     expect(approved).toEqual([]);

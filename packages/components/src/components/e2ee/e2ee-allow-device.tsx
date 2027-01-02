@@ -1,63 +1,48 @@
 import * as stylex from '@stylexjs/stylex';
-import { Check, ChevronDown, Eye, Laptop, Smartphone } from 'lucide-react';
-import { useId, useState } from 'react';
+import { Check, Laptop, Smartphone } from 'lucide-react';
+import { useId } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Button } from '@lody/ui/button';
 import { Checkbox } from '@lody/ui/checkbox';
 import { dialog } from '@lody/ui/dialog/dialog.tokens.stylex';
 import { field } from '@lody/ui/field/field.tokens.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import {
-  control,
-  corner,
-  duration,
-  ease,
-  radius,
-  space,
-  text as type,
-} from '@lody/ui/tokens/scales.stylex';
+import { control, corner, radius, space, text as type } from '@lody/ui/tokens/scales.stylex';
 import { formatLocalizedRelativeTime } from '@/lib/format-relative-time';
 import { formatE2eeApprovalTime, useRequestedDeviceName } from './e2ee-device-note';
 import { E2eeNamedButton } from './e2ee-named-button';
 import { E2eeProblemLine } from './e2ee-problem-line';
 import { E2eeStep } from './e2ee-step';
-import { E2eeSwitchLabel } from './e2ee-switch-label';
 
 const TOUCH = '@media (max-width: 480px), (pointer: coarse)';
 const SHORT = '@media (max-height: 448px)';
-const INLINE_WORKSPACES = 4;
-
-const appear = stylex.keyframes({ from: { opacity: 0 } });
 
 const styles = stylex.create({
   request: {
     display: 'grid',
     gridTemplateColumns: 'minmax(0, 1fr)',
-    gap: { default: space[3], [SHORT]: space[1] },
+    gap: { default: space[4], [SHORT]: space[1] },
     overflowWrap: 'anywhere',
   },
   identity: {
     display: 'grid',
     gridTemplateColumns: 'auto minmax(0, 1fr)',
     columnGap: space[3],
-    paddingInline: space[3],
-    paddingBlock: { default: space[3], [SHORT]: space[2] },
-    borderRadius: radius.medium,
-    cornerShape: corner.shape,
-    backgroundColor: colors.secondaryBackground,
+    alignItems: 'center',
   },
-  // Centred on the first line of a name that may take several.
-  deviceIcon: { height: type.bodyLeading, color: colors.secondaryLabel },
-  device: { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)' },
+  deviceIcon: { color: colors.secondaryLabel },
+  device: { display: 'grid', gap: space[1], gridTemplateColumns: 'minmax(0, 1fr)' },
   deviceName: {
-    marginBlockEnd: space[1],
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'baseline',
+    columnGap: space[2],
     fontSize: type.bodySize,
     lineHeight: type.bodyLeading,
     fontWeight: 500,
     textWrap: 'pretty',
   },
   name: { minWidth: 0, overflowWrap: 'anywhere', color: colors.label },
-  scope: { textWrap: 'pretty' },
+  scope: { display: 'grid', gap: space[2], textWrap: 'pretty' },
   sticky: {
     position: 'sticky',
     // Cover the focus-ring gutter in E2eeStep so rows can't peek above the count.
@@ -80,43 +65,36 @@ const styles = stylex.create({
     color: colors.label,
     fontVariantNumeric: 'tabular-nums',
   },
-  single: { flexWrap: 'wrap' },
-  edit: { minHeight: { default: control.small, [TOUCH]: '2.75rem' } },
+  single: { flexWrap: 'wrap', paddingBlock: space[2], paddingInline: space[3] },
   list: {
     margin: 0,
-    padding: 0,
+    padding: space[1],
     listStyle: 'none',
+    borderRadius: radius.large,
+    cornerShape: corner.shape,
+    backgroundColor: colors.gray6,
   },
-  opened: {
-    animationName: appear,
-    animationDuration: duration.regular,
-    animationTimingFunction: ease.standard,
-  },
-  chevron: {
-    transitionProperty: 'transform',
-    transitionDuration: duration.regular,
-    transitionTimingFunction: ease.standard,
-  },
-  turned: { transform: 'rotate(180deg)' },
   row: {
     display: 'flex',
     alignItems: 'center',
-    gap: space[2],
+    gap: space[3],
+    minHeight: { default: control.large, [TOUCH]: '2.75rem' },
+    paddingInline: space[2],
     paddingBlock: space[1],
+    borderRadius: radius.medium,
     lineHeight: type.bodyLeading,
     color: colors.label,
   },
   choice: {
     cursor: 'pointer',
     touchAction: 'manipulation',
-    minHeight: { default: control.medium, [TOUCH]: '2.75rem' },
-    paddingBlock: space[1.5],
+    backgroundColor: { default: null, ':hover': colors.gray5 },
   },
   checkbox: {
     scrollMarginBlockStart: `calc(${space[8]} + ${space[6]} + ${type.bodyLeading})`,
     scrollMarginBlockEnd: `calc(${type.bodyLeading} + ${space[2]})`,
   },
-  fixed: { flexShrink: 0, maxWidth: '50%' },
+  fixed: { flexShrink: 0, maxWidth: '50%', marginInlineStart: 'auto' },
   // In line with the boxes of the rows a person can untick.
   included: {
     display: 'flex',
@@ -135,14 +113,6 @@ const styles = stylex.create({
     textWrap: 'pretty',
   },
   answers: { width: '100%', display: 'grid', gap: { default: space[3], [SHORT]: space[2] } },
-  access: {
-    display: 'grid',
-    gridTemplateColumns: 'auto minmax(0, 1fr)',
-    gap: space[2],
-    color: colors.label,
-    textWrap: 'pretty',
-  },
-  accessIcon: { height: type.subheadlineLeading, color: colors.secondaryLabel },
   decisions: { display: 'flex', justifyContent: 'flex-end', gap: dialog.footerGap },
   decision: {
     flex: { default: 'none', [TOUCH]: '1 1 auto' },
@@ -172,10 +142,6 @@ const styles = stylex.create({
 
 /** It replaces a screen the person may still be typing or clicking in. */
 const takeFocus = (node: HTMLElement | null) => node?.focus({ preventScroll: true });
-
-/** Edit can otherwise open every choice below the fold on a short screen. */
-const revealFirstChoice = (node: HTMLElement | null) =>
-  node?.scrollIntoView?.({ block: 'nearest' });
 
 /**
  * The question that lets a device in, the same whichever way its request came. Everything
@@ -226,9 +192,7 @@ export function E2eeAllowDevice<Workspace extends { workspaceId: string; name: s
   const { t, i18n } = useTranslation();
   const labelId = useId();
   const accessId = useId();
-  const listId = useId();
   const deviceId = useId();
-  const [expanded, setExpanded] = useState(false);
   const requestedName = useRequestedDeviceName();
   const kind = phone ? 'phone' : 'computer';
   const DeviceIcon = phone ? Smartphone : Laptop;
@@ -243,9 +207,8 @@ export function E2eeAllowDevice<Workspace extends { workspaceId: string; name: s
   );
   const allowOne = (item: { name: string }) => t('e2ee.letIn.allowOne', { workspace: item.name });
   const allowSeveral = (count: number) => t('e2ee.letIn.allowSeveral', { count });
-  const longList = workspaces.length > INLINE_WORKSPACES;
   const required = workspaces.find((item) => item.workspaceId === includedId);
-  const choices = longList && !expanded ? [] : workspaces.filter((item) => item !== required);
+  const choices = workspaces.filter((item) => item !== required);
   return (
     <E2eeStep
       dialog
@@ -254,8 +217,7 @@ export function E2eeAllowDevice<Workspace extends { workspaceId: string; name: s
       actions={
         <div {...stylex.props(styles.answers)}>
           {workspaces.length > 0 && (
-            <p id={accessId} {...stylex.props(styles.quiet, styles.access)}>
-              <Eye size={16} aria-hidden="true" {...stylex.props(styles.accessIcon)} />
+            <p id={accessId} {...stylex.props(styles.quiet)}>
               {t('e2ee.letIn.access')}
             </p>
           )}
@@ -278,23 +240,27 @@ export function E2eeAllowDevice<Workspace extends { workspaceId: string; name: s
                 disabled={refuseOnly || chosen.length === 0}
                 onClick={() => onAllow(chosen)}
               >
-                <span
-                  data-longest={only ? allowOne(only) : allowSeveral(workspaces.length)}
-                  {...stylex.props(styles.allowLabel, !!only && styles.oneLine)}
-                >
+                {only ? (
+                  t('e2ee.joinRequest.allow')
+                ) : (
                   <span
-                    {...stylex.props(
-                      styles.allowNow,
-                      chosen.length === 1 && [styles.oneLine, styles.allowName]
-                    )}
+                    data-longest={allowSeveral(workspaces.length)}
+                    {...stylex.props(styles.allowLabel)}
                   >
-                    {chosen.length === 0
-                      ? t('e2ee.joinRequest.allow')
-                      : chosen.length === 1
-                        ? allowOne(chosen[0]!)
-                        : allowSeveral(chosen.length)}
+                    <span
+                      {...stylex.props(
+                        styles.allowNow,
+                        chosen.length === 1 && [styles.oneLine, styles.allowName]
+                      )}
+                    >
+                      {chosen.length === 0
+                        ? t('e2ee.joinRequest.allow')
+                        : chosen.length === 1
+                          ? allowOne(chosen[0]!)
+                          : allowSeveral(chosen.length)}
+                    </span>
                   </span>
-                </span>
+                )}
               </E2eeNamedButton>
             )}
           </div>
@@ -311,12 +277,14 @@ export function E2eeAllowDevice<Workspace extends { workspaceId: string; name: s
         {...stylex.props(styles.request)}
       >
         <div {...stylex.props(styles.identity)}>
-          <DeviceIcon size={20} aria-hidden="true" {...stylex.props(styles.deviceIcon)} />
+          <DeviceIcon size={24} aria-hidden="true" {...stylex.props(styles.deviceIcon)} />
           <div id={deviceId} data-testid={`${testId}-device`} {...stylex.props(styles.device)}>
-            <bdi {...stylex.props(styles.name, styles.deviceName)}>{name}</bdi>
-            <span {...stylex.props(styles.quiet)}>{t('e2ee.letIn.nameSource')}</span>
-            <span {...stylex.props(styles.quiet)}>{details.join(' ')}</span>
+            <div {...stylex.props(styles.deviceName)}>
+              <bdi {...stylex.props(styles.name)}>{name}</bdi>
+              <span {...stylex.props(styles.quiet)}>{t('e2ee.letIn.nameSource')}</span>
+            </div>
             <span {...stylex.props(styles.quiet)}>
+              {details.join(' ')} ·{' '}
               {t('e2ee.letIn.expires', {
                 time: formatE2eeApprovalTime(expiresAt, i18n?.language),
               })}
@@ -329,10 +297,12 @@ export function E2eeAllowDevice<Workspace extends { workspaceId: string; name: s
           </p>
         ) : (
           <div {...stylex.props(styles.scope)}>
-            <div {...stylex.props(styles.label, only ? styles.single : styles.sticky)}>
+            <div
+              {...stylex.props(styles.label, only ? [styles.list, styles.single] : styles.sticky)}
+            >
               {only ? (
                 <>
-                  <span>{t('e2ee.create.label')}</span>
+                  <span {...stylex.props(styles.quiet)}>{t('e2ee.create.label')}</span>
                   <bdi
                     id={labelId}
                     data-testid={`${testId}-workspaces`}
@@ -346,37 +316,12 @@ export function E2eeAllowDevice<Workspace extends { workspaceId: string; name: s
                   {t('e2ee.letIn.selected', { count: chosen.length, total: workspaces.length })}
                 </span>
               )}
-              {longList && (
-                <Button
-                  size="small"
-                  variant="ghost"
-                  labelColor={colors.label}
-                  xstyle={styles.edit}
-                  data-testid={`${testId}-edit-workspaces`}
-                  aria-controls={listId}
-                  aria-expanded={expanded}
-                  aria-describedby={labelId}
-                  onClick={() => setExpanded(!expanded)}
-                >
-                  <E2eeSwitchLabel
-                    active={expanded}
-                    initial={t('e2ee.letIn.showAll')}
-                    alternate={t('e2ee.setup.hide')}
-                  />
-                  <ChevronDown
-                    size={14}
-                    aria-hidden="true"
-                    {...stylex.props(styles.chevron, expanded && styles.turned)}
-                  />
-                </Button>
-              )}
             </div>
             {!only && (
               <ul
-                id={listId}
+                aria-labelledby={labelId}
                 data-testid={`${testId}-workspaces`}
-                hidden={!required && !choices.length}
-                {...stylex.props(styles.list, expanded && styles.opened)}
+                {...stylex.props(styles.list)}
               >
                 {required && (
                   <li {...stylex.props(styles.row)}>
@@ -390,10 +335,7 @@ export function E2eeAllowDevice<Workspace extends { workspaceId: string; name: s
                   </li>
                 )}
                 {choices.map((item) => (
-                  <li
-                    key={item.workspaceId}
-                    ref={expanded && item === choices[0] ? revealFirstChoice : undefined}
-                  >
+                  <li key={item.workspaceId}>
                     <label {...stylex.props(styles.row, styles.choice)}>
                       <Checkbox
                         xstyle={styles.checkbox}

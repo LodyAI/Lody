@@ -798,6 +798,7 @@ export function E2eeAutomaticPairingPage({
           workspaceName={listedName}
           guideFor={guiding ? account : undefined}
           code={computerCode}
+          asText={asText}
           status={problem}
           passkey={
             !guiding &&

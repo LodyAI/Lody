@@ -86,53 +86,31 @@ export function E2eeAskForCode({
     );
   }
   const phone = purpose === 'phone';
-  const notLody = t(`e2ee.letIn.notLody.${purpose}`);
-  if (asked)
-    return (
-      <E2eeDeviceCodeStep
-        {...step}
-        scan={
-          canScan
-            ? {
-                title: t(phone ? 'e2ee.addPhone.scanTheirs.title' : 'e2ee.letIn.askedComputer'),
-                text: t('e2ee.letIn.scanTo', { workspace: workspaceName }),
-                notLody,
-              }
-            : undefined
-        }
-        typed={{
-          title: t(phone ? 'e2ee.addPhone.type.title' : 'e2ee.letIn.askedComputer'),
-          text: phone ? t('e2ee.letIn.typeTo', { workspace: workspaceName }) : undefined,
-          before: !phone && (
-            <E2eeGuideSteps
-              steps={[
-                t('e2ee.letIn.typeToComputer', { action: t('e2ee.pairCode.showText') }),
-                t('e2ee.letIn.enterHere', { workspace: workspaceName }),
-              ]}
-            />
-          ),
-          // Switching from a QR code or camera is explicit. An unsolicited input must not steal focus.
-          autoFocus: canScan || (phone && canShowCode),
-        }}
-      />
-    );
-  const guide = !phone && <E2eeNewComputerGuide email={email} workspaceName={workspaceName} />;
+  const title = asked
+    ? t(phone ? 'e2ee.letIn.showTo' : 'e2ee.letIn.askedComputer', { workspace: workspaceName })
+    : t(phone ? 'e2ee.addPhone.action' : 'e2ee.setup.addComputer');
+  const guide = !asked && !phone && (
+    <E2eeNewComputerGuide email={email} workspaceName={workspaceName} />
+  );
   return (
     <E2eeDeviceCodeStep
       {...step}
       scan={
         canScan
           ? {
-              title: t(phone ? 'e2ee.addPhone.scanTheirs.title' : 'e2ee.addComputer.scan.title'),
-              guide,
-              note: t('e2ee.letIn.neverScan'),
-              notLody,
+              detail: t(phone ? 'e2ee.addPhone.scanTheirs.title' : 'e2ee.letIn.scanTo'),
+              notLody: t(`e2ee.letIn.notLody.${purpose}`),
             }
           : undefined
       }
       typed={{
-        title: t(phone ? 'e2ee.addPhone.type.title' : 'e2ee.addComputer.type.title'),
+        title,
+        text: t(phone ? 'e2ee.openHere.type.text' : 'e2ee.letIn.typeToComputer', {
+          action: t('e2ee.pairCode.showText'),
+        }),
         guide,
+        // Incoming requests must not take keystrokes meant for the underlying window.
+        autoFocus: !asked || (step.mode === 'type' && (canScan || (phone && canShowCode))),
       }}
     />
   );

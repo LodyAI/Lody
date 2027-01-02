@@ -53,7 +53,7 @@ const styles = stylex.create({
     gap: space[3],
     textAlign: 'center',
   },
-  compact: { gap: space[1] },
+  compact: { gap: { default: space[3], [COMPACT]: space[1] } },
   slot: {
     zoom: { default: 1, [COMPACT]: 0.75 },
   },
@@ -251,7 +251,7 @@ export function E2eePairingCode({
           disabled={busy}
           onClick={onNewCode}
         >
-          {!onSwitch && <RefreshCw size={14} aria-hidden="true" />}
+          <RefreshCw size={14} aria-hidden="true" />
           {t('e2ee.pairCode.new')}
         </E2eeNamedButton>
       </div>

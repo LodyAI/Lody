@@ -25,7 +25,7 @@ export function E2eeDeviceRequestCard({
       title={
         checked
           ? t('e2ee.letIn.waiting', { name: checked.name })
-          : t(phone ? 'e2ee.letIn.askedPhone' : 'e2ee.letIn.askedComputer')
+          : t(phone ? 'e2ee.letIn.askedPhone' : 'e2ee.letIn.askedComputer', { workspace })
       }
       text={
         checked

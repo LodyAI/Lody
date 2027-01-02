@@ -9,6 +9,7 @@ import { E2eeNamedButton } from './e2ee-named-button';
 import { E2eeOtherScreenArt } from './e2ee-illustrations';
 import { E2eeOtherWays, type E2eeOtherWay } from './e2ee-other-ways';
 import { E2eeStep } from './e2ee-step';
+import { E2eeSwitchLabel } from './e2ee-switch-label';
 
 const styles = stylex.create({
   art: { display: 'grid', justifyItems: 'center', marginBlock: 'auto' },
@@ -27,6 +28,7 @@ export function E2eeOpenHereStep({
   form,
   workspaceName,
   code,
+  asText,
   status,
   passkey,
   onScan,
@@ -41,6 +43,7 @@ export function E2eeOpenHereStep({
   workspaceName: string | undefined;
   /** This computer's own code. */
   code?: ReactNode;
+  asText: boolean;
   /** What it waits for, or what went wrong. */
   status?: ReactNode;
   /** The way around the other device. */
@@ -68,7 +71,19 @@ export function E2eeOpenHereStep({
           ? t(`e2ee.openHere.guide.title.${form}`)
           : t(`e2ee.openHere.start.title.${form}`, { workspace })
       }
-      text={!guideFor && canGuide && t(`e2ee.openHere.start.text.${form}`, { workspace })}
+      text={
+        !guideFor &&
+        canGuide &&
+        (phone ? (
+          t('e2ee.openHere.start.text.phone', { workspace })
+        ) : (
+          <E2eeSwitchLabel
+            active={asText}
+            initial={t('e2ee.openHere.start.text.computer')}
+            alternate={t('e2ee.openHere.start.manual')}
+          />
+        ))
+      }
       actions={
         (phone || passkey) && (
           <>
