@@ -799,8 +799,10 @@ for (const cut of ['before', 'during'] as const) {
         { timeoutMs: 20000 }
       )
       d.recordUiEvent('ui_reply_visible', { marker })
+      const currentSessionId = routePath(page).split('/').at(-1)
       await d.assertSendChannel({
         traceBefore: traceBeforeCreate,
+        sessionId: currentSessionId,
         kind: 'plain',
         label: `new-conv-${cut}-roleless`
       })
@@ -815,6 +817,7 @@ for (const cut of ['before', 'during'] as const) {
       )
       await d.assertSendChannel({
         traceBefore: traceBeforeFollowup,
+        sessionId: currentSessionId,
         kind: 'plain',
         label: `followup-${cut}-roleless`
       })

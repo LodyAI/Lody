@@ -13,6 +13,7 @@ import {
 } from '../../../../e2e/node_modules/@playwright/test'
 import {
   assertMessageSendChannel,
+  evaluateMessageSendChannel,
   type MessageChannelCheckResult,
   type MessageSendKind,
   type RichMessageReason,
@@ -185,6 +186,7 @@ export interface CloudAcceptanceFixture {
     kind: MessageSendKind
     richReason?: RichMessageReason
     label?: string
+    timeoutMs?: number
   }): Promise<MessageChannelCheckResult>
   readAppServerPid(): Promise<number | null>
   trackPid(label: string, pid: number | null | undefined): void
@@ -982,9 +984,32 @@ export async function createCloudAcceptanceFixture(
       return readJsonlFiles(join(dataDir, 'logs'), /^daemon-.*\.jsonl$/)
     },
     async assertSendChannel(checkOpts) {
-      const slice = (await fixture.readDaemonLines()).slice(checkOpts.traceBefore)
+      // Wait for an explicit send-request completion in the daemon trace before judging
+      // channel choice so an earlier metadata desktopWorkspace.commit does not race ahead
+      // of an in-flight input/submit (e.g. slow backend reply completing after prompt-start).
+      const waitBudgetMs = checkOpts.timeoutMs ?? 15000
+      let latestSlice: string[] = []
+      await fixture
+        .waitFor(
+          `send channel outcome in daemon trace for "${checkOpts.label ?? checkOpts.sessionId ?? 'message-send'}"`,
+          async () => {
+            latestSlice = (await fixture.readDaemonLines()).slice(checkOpts.traceBefore)
+            const probe = evaluateMessageSendChannel({
+              daemonLines: latestSlice,
+              sessionId: checkOpts.sessionId,
+              sessionFormat: checkOpts.sessionFormat,
+              kind: checkOpts.kind,
+              richReason: checkOpts.richReason,
+              label: checkOpts.label
+            })
+            return probe.hasDefinitiveOutcome
+          },
+          { timeoutMs: waitBudgetMs, pollMs: 100 }
+        )
+        .catch(() => undefined)
+      latestSlice = (await fixture.readDaemonLines()).slice(checkOpts.traceBefore)
       const result = assertMessageSendChannel({
-        daemonLines: slice,
+        daemonLines: latestSlice,
         sessionId: checkOpts.sessionId,
         sessionFormat: checkOpts.sessionFormat,
         kind: checkOpts.kind,

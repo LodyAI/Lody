@@ -979,3 +979,121 @@ test('buildMergedTimeline excludes mode="probe" empty ACP sessions from stall de
   assert.equal(diagnosis.lastAcpEvent, null)
   assert.ok(!diagnosis.summary.includes('session-new'))
 })
+
+test('channel assertion treats metadata commit before slow input/submit as non-definitive and passes once input/submit completes', () => {
+  const rpcLine = (
+    method: string,
+    op: string,
+    sessionId: string,
+    extraFields: Record<string, unknown> = {}
+  ) =>
+    JSON.stringify({
+      target: 'lody_app_server::router_dispatch',
+      message: 'rpc completed',
+      method,
+      session_id: sessionId,
+      fields: { ...(op ? { op } : {}), ...extraFields }
+    })
+
+  // Metadata desktopWorkspace.commit arriving before slow input/submit completes must NOT
+  // trigger a premature legacy-fallback verdict.
+  const metadataOnlyEarly = evaluateMessageSendChannel({
+    daemonLines: [
+      rpcLine('client/execute', 'desktopWorkspace.commit', 's-roleless', {
+        commit_kind: 'metadata'
+      })
+    ],
+    sessionId: 's-roleless',
+    kind: 'plain',
+    label: 'followup-during-roleless-meta'
+  })
+  assert.equal(metadataOnlyEarly.hasDefinitiveOutcome, false)
+  assert.equal(metadataOnlyEarly.metadataCommitOps.length, 1)
+  assert.equal(metadataOnlyEarly.commitOps.length, 0)
+  assert.equal(metadataOnlyEarly.status, 'missing_input_submit')
+
+  // Untagged desktopWorkspace.commit arriving before slow input/submit is also not yet definitive,
+  // and passes as canonical 'ok' once input/submit finishes.
+  const untaggedBeforeSubmit = evaluateMessageSendChannel({
+    daemonLines: [rpcLine('client/execute', 'desktopWorkspace.commit', 's-roleless')],
+    sessionId: 's-roleless',
+    kind: 'plain',
+    label: 'followup-during-roleless-untagged'
+  })
+  assert.equal(untaggedBeforeSubmit.hasDefinitiveOutcome, false)
+
+  const afterSubmitCompletes = assertMessageSendChannel({
+    daemonLines: [
+      rpcLine('client/execute', 'desktopWorkspace.commit', 's-roleless'),
+      rpcLine('input/submit', '', 's-roleless')
+    ],
+    sessionId: 's-roleless',
+    kind: 'plain',
+    label: 'followup-during-roleless-resolved'
+  })
+  assert.equal(afterSubmitCompletes.hasDefinitiveOutcome, true)
+  assert.equal(afterSubmitCompletes.status, 'ok')
+})
+
+test('channel assertion immediately rejects real legacy message send without waiting for input/submit', () => {
+  const rpcLine = (
+    method: string,
+    op: string,
+    sessionId: string,
+    extraFields: Record<string, unknown> = {}
+  ) =>
+    JSON.stringify({
+      target: 'lody_app_server::router_dispatch',
+      message: 'rpc completed',
+      method,
+      session_id: sessionId,
+      fields: { ...(op ? { op } : {}), ...extraFields }
+    })
+
+  // Real legacy message send via commit_kind='turn' or roostAcceptUserTurn is definitive immediately.
+  const realLegacyCommit = evaluateMessageSendChannel({
+    daemonLines: [
+      rpcLine('client/execute', 'desktopWorkspace.commit', 's-roleless', { commit_kind: 'turn' })
+    ],
+    sessionId: 's-roleless',
+    kind: 'plain',
+    label: 'real-legacy-turn-commit'
+  })
+  assert.equal(realLegacyCommit.hasDefinitiveOutcome, true)
+  assert.equal(realLegacyCommit.status, 'forbidden_legacy_fallback')
+  assert.throws(
+    () =>
+      assertMessageSendChannel({
+        daemonLines: [
+          rpcLine('client/execute', 'desktopWorkspace.commit', 's-roleless', {
+            commit_kind: 'turn'
+          })
+        ],
+        sessionId: 's-roleless',
+        kind: 'plain',
+        label: 'real-legacy-turn-commit'
+      }),
+    /real-legacy-turn-commit.*desktopWorkspace\.commit/
+  )
+
+  const realLegacyRoostAccept = evaluateMessageSendChannel({
+    daemonLines: [rpcLine('client/execute', 'desktopWorkspace.roostAcceptUserTurn', 's-roleless')],
+    sessionId: 's-roleless',
+    kind: 'plain',
+    label: 'real-legacy-roost-accept'
+  })
+  assert.equal(realLegacyRoostAccept.hasDefinitiveOutcome, true)
+  assert.equal(realLegacyRoostAccept.status, 'forbidden_legacy_fallback')
+
+  // Untagged desktopWorkspace.commit when input/submit never arrives still fails strictly.
+  assert.throws(
+    () =>
+      assertMessageSendChannel({
+        daemonLines: [rpcLine('client/execute', 'desktopWorkspace.commit', 's-roleless')],
+        sessionId: 's-roleless',
+        kind: 'plain',
+        label: 'untagged-commit-no-submit'
+      }),
+    /untagged-commit-no-submit.*desktopWorkspace\.commit/
+  )
+})

@@ -25,8 +25,11 @@ export interface MessageChannelCheckResult {
   richReason?: RichMessageReason
   sessionId?: string
   usedInputSubmit: boolean
+  /** True when the trace already contains a definitive send result (input/submit, legacy turn op, or explicit message-send commit). */
+  hasDefinitiveOutcome: boolean
   legacyTurnOps: string[]
   commitOps: string[]
+  metadataCommitOps: string[]
   status:
     | 'ok'
     | 'ok_legacy_loro'
@@ -36,6 +39,34 @@ export interface MessageChannelCheckResult {
     | 'missing_input_submit'
     | 'missing_legacy_commit_for_loro'
   reportTag?: string
+}
+
+const METADATA_COMMIT_KINDS = new Set([
+  'meta',
+  'metadata',
+  'doc_meta',
+  'upsert_meta',
+  'upsert_doc',
+  'preference',
+  'last_read'
+])
+const MESSAGE_COMMIT_KINDS = new Set(['turn', 'message', 'input', 'user_turn', 'send'])
+
+function classifyCommitKind(
+  rec: RawTraceRecord,
+  fields: Record<string, unknown>
+): 'metadata' | 'message' | 'unknown' {
+  const raw =
+    fields.commit_kind ??
+    fields.op_kind ??
+    fields.commitKind ??
+    fields.scope ??
+    (rec as { commit_kind?: unknown }).commit_kind
+  if (typeof raw !== 'string') return 'unknown'
+  const normalized = raw.trim().toLowerCase()
+  if (METADATA_COMMIT_KINDS.has(normalized)) return 'metadata'
+  if (MESSAGE_COMMIT_KINDS.has(normalized)) return 'message'
+  return 'unknown'
 }
 
 interface RawTraceRecord {
@@ -66,8 +97,10 @@ export function evaluateMessageSendChannel(
 ): MessageChannelCheckResult {
   const label = input.label ?? input.sessionId ?? 'message-send'
   let usedInputSubmit = false
+  let sawMessageCommit = false
   const legacyTurnOps = new Set<string>()
   const commitOps = new Set<string>()
+  const metadataCommitOps = new Set<string>()
 
   for (const line of input.daemonLines) {
     if (!line) continue
@@ -90,13 +123,16 @@ export function evaluateMessageSendChannel(
     const isCompleted =
       (rec.message === 'rpc completed' && rec.target === 'lody_app_server::router_dispatch') ||
       (rec.message === 'slow rpc completed' && rec.target === 'lody_app_server::diagnostics')
+    const isPipelineInputSubmit =
+      rec.target === 'lody_diagnostics::pipeline' &&
+      (fields.stage === 'input_submit' || (rec as { stage?: unknown }).stage === 'input_submit')
     const method =
       typeof rec.method === 'string'
         ? rec.method
         : typeof fields.method === 'string'
           ? fields.method
           : ''
-    if (isCompleted && method === 'input/submit') {
+    if ((isCompleted && method === 'input/submit') || isPipelineInputSubmit) {
       usedInputSubmit = true
     }
 
@@ -106,14 +142,22 @@ export function evaluateMessageSendChannel(
         legacyTurnOps.add(candidate)
       }
       if (candidate === LEGACY_COMMIT_OP && isCompleted) {
-        commitOps.add(candidate)
+        const commitClass = classifyCommitKind(rec, fields)
+        if (commitClass === 'metadata') {
+          metadataCommitOps.add(candidate)
+        } else {
+          if (commitClass === 'message') sawMessageCommit = true
+          commitOps.add(candidate)
+        }
       }
     }
   }
 
   const sortedLegacy = Array.from(legacyTurnOps).sort()
   const sortedCommits = Array.from(commitOps).sort()
+  const sortedMetadataCommits = Array.from(metadataCommitOps).sort()
   const sessionFormat: SessionFormat = input.sessionFormat ?? 'roost'
+  const hasDefinitiveOutcome = usedInputSubmit || sortedLegacy.length > 0 || sawMessageCommit
 
   // Legacy historyBackend=loro sessions stay strictly on the legacy channel (no input/submit).
   if (sessionFormat === 'loro') {
@@ -124,8 +168,10 @@ export function evaluateMessageSendChannel(
         kind: input.kind,
         sessionId: input.sessionId,
         usedInputSubmit,
+        hasDefinitiveOutcome: true,
         legacyTurnOps: sortedLegacy,
         commitOps: sortedCommits,
+        metadataCommitOps: sortedMetadataCommits,
         status: 'forbidden_canonical_for_loro',
         reportTag: `[FORBIDDEN_CANONICAL_FOR_LORO] ${label}: legacy loro session unexpectedly emitted input/submit`
       }
@@ -137,8 +183,10 @@ export function evaluateMessageSendChannel(
         kind: input.kind,
         sessionId: input.sessionId,
         usedInputSubmit,
+        hasDefinitiveOutcome: false,
         legacyTurnOps: sortedLegacy,
         commitOps: sortedCommits,
+        metadataCommitOps: sortedMetadataCommits,
         status: 'missing_legacy_commit_for_loro',
         reportTag: `[MISSING_LEGACY_COMMIT] ${label}: legacy loro send did not emit desktopWorkspace.commit or legacy turn op`
       }
@@ -149,14 +197,17 @@ export function evaluateMessageSendChannel(
       kind: input.kind,
       sessionId: input.sessionId,
       usedInputSubmit,
+      hasDefinitiveOutcome: true,
       legacyTurnOps: sortedLegacy,
       commitOps: sortedCommits,
+      metadataCommitOps: sortedMetadataCommits,
       status: 'ok_legacy_loro'
     }
   }
 
-  // Note: desktopWorkspace.commit is also legitimately used for metadata edits (rename/archive/pin).
-  // We treat desktopWorkspace.commit as a turn fallback only when input/submit did not fire.
+  // Metadata-only commits (classified via commit_kind) never count as legacy message fallbacks.
+  // Untagged desktopWorkspace.commit is still treated as a fallback if input/submit never completed
+  // (callers using assertSendChannel wait for a definitive send completion first).
   const fellBackToLegacy = sortedLegacy.length > 0 || (!usedInputSubmit && sortedCommits.length > 0)
 
   if (input.kind === 'rich') {
@@ -170,8 +221,10 @@ export function evaluateMessageSendChannel(
         richReason: reason,
         sessionId: input.sessionId,
         usedInputSubmit,
+        hasDefinitiveOutcome,
         legacyTurnOps: sortedLegacy,
         commitOps: sortedCommits,
+        metadataCommitOps: sortedMetadataCommits,
         status: 'allowed_legacy_rich',
         reportTag: `[LEGACY_CHANNEL_ALLOWED:${reason}] ${label}: ${ops.join(', ')}`
       }
@@ -183,8 +236,10 @@ export function evaluateMessageSendChannel(
       richReason: input.richReason,
       sessionId: input.sessionId,
       usedInputSubmit,
+      hasDefinitiveOutcome,
       legacyTurnOps: sortedLegacy,
       commitOps: sortedCommits,
+      metadataCommitOps: sortedMetadataCommits,
       status: 'ok'
     }
   }
@@ -197,8 +252,10 @@ export function evaluateMessageSendChannel(
       kind: input.kind,
       sessionId: input.sessionId,
       usedInputSubmit,
+      hasDefinitiveOutcome,
       legacyTurnOps: sortedLegacy,
       commitOps: sortedCommits,
+      metadataCommitOps: sortedMetadataCommits,
       status: 'forbidden_legacy_fallback',
       reportTag: `[LEGACY_CHANNEL_FORBIDDEN] ${label}: ${ops.join(', ')} (usedInputSubmit=${usedInputSubmit})`
     }
@@ -210,8 +267,10 @@ export function evaluateMessageSendChannel(
       kind: input.kind,
       sessionId: input.sessionId,
       usedInputSubmit,
+      hasDefinitiveOutcome,
       legacyTurnOps: sortedLegacy,
       commitOps: sortedCommits,
+      metadataCommitOps: sortedMetadataCommits,
       status: 'missing_input_submit',
       reportTag: `[MISSING_INPUT_SUBMIT] ${label}: plain-text send did not record input/submit`
     }
@@ -222,8 +281,10 @@ export function evaluateMessageSendChannel(
     kind: input.kind,
     sessionId: input.sessionId,
     usedInputSubmit,
+    hasDefinitiveOutcome,
     legacyTurnOps: sortedLegacy,
     commitOps: sortedCommits,
+    metadataCommitOps: sortedMetadataCommits,
     status: 'ok'
   }
 }
