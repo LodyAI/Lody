@@ -2384,7 +2384,7 @@ async fn loro_targeted_cancel_isolates_active_turn_pre_start_and_queue() {
     .expect("mark same-batch cancel");
     runtime.notify_data_plane_room_changed(&ws, &doc_room);
     runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
-    tokio::time::timeout(Duration::from_secs(3), async {
+    let canceled_wait = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             if let Ok(entries) = hub.read_loro_session_history_entries(&ws, &sid.0)
                 && entries.iter().any(|e| {
@@ -2399,8 +2399,17 @@ async fn loro_targeted_cancel_isolates_active_turn_pre_start_and_queue() {
             }
         }
     })
-    .await
-    .expect("t_c_batch marked canceled before ACP launch");
+    .await;
+    if canceled_wait.is_err() {
+        let ctrl = hub.read_loro_session_control(&ws, &sid.0);
+        let meta = hub.read_session_meta_entry(&ws, &sid.0);
+        let history = hub.read_loro_session_history_entries(&ws, &sid.0);
+        let launch_cwds = acp_state.launch_cwds.lock().expect("launch_cwds").clone();
+        let actions = acp_state.actions.lock().expect("actions").clone();
+        panic!(
+            "t_c_batch marked canceled before ACP launch: ctrl={ctrl:?} meta={meta:?} history={history:?} launch_cwds={launch_cwds:?} actions={actions:?}"
+        );
+    }
 
     // 4. Stale targeted cancel on already-completed `t_c1` while Idle must NOT pause `mq` or block queued promotion.
     write_doc_cancel_request(&hub, &ws, &sid.0, "doc-idle-stale-c1", Some("t_c1"), true);
@@ -2442,9 +2451,23 @@ async fn loro_targeted_cancel_isolates_active_turn_pre_start_and_queue() {
     .expect("enqueue mq message");
     runtime.notify_data_plane_room_changed(&ws, &doc_room);
 
-    tokio::time::timeout(Duration::from_secs(2), prompt_mq)
+    if tokio::time::timeout(Duration::from_secs(2), prompt_mq)
         .await
-        .expect("mq message promoted and launched after stale targeted cancel");
+        .is_err()
+    {
+        let ctrl = hub.read_loro_session_control(&ws, &sid.0);
+        let meta = hub.read_session_meta_entry(&ws, &sid.0);
+        let history = hub.read_loro_session_history_entries(&ws, &sid.0);
+        let actions = acp_state.actions.lock().expect("actions").clone();
+        let paused = inbox
+            .paused
+            .lock()
+            .expect("paused")
+            .contains(&(ws.clone(), sid.clone()));
+        panic!(
+            "mq message promoted and launched after stale targeted cancel: paused={paused} ctrl={ctrl:?} meta={meta:?} history={history:?} actions={actions:?}"
+        );
+    }
     sink.on_acp_event(AcpInboundEvent::MessageChunk {
         text: "reply:t_mq_after_stale".to_string(),
     });

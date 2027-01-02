@@ -31,7 +31,7 @@ use std::time::Duration;
 
 const MIN_REMOTE_PUSH_BACKOFF_MS: u64 = 1_000;
 const MAX_REMOTE_PUSH_BACKOFF_MS: u64 = 30_000;
-const STARTUP_LIST_ACTIVE_OPS_MAX_RETRIES: u32 = 5;
+const STARTUP_LIST_ERROR_LOG_INTERVAL_MS: u64 = 60_000;
 const MAX_CONCURRENT_REMOTE_RECOVERY: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2669,31 +2669,37 @@ impl DaemonRuntime {
         else {
             return;
         };
-        let initial_active = match self.deps.inbox.list_active_operations() {
-            Ok(active) => Some(active),
-            Err(err) => {
-                let transient = is_transient_port_error(&err);
-                lody_telemetry::tracing::warn!(
-                    error = %err,
-                    retryable = transient,
-                    "mcp_remote_dispatch.startup_list_active_operations_failed"
-                );
-                if !transient {
-                    return;
-                }
-                None
+        let initial_active = self.deps.inbox.list_active_operations();
+        if let Err(ref err) = initial_active {
+            let transient = is_transient_port_error(err);
+            lody_telemetry::tracing::warn!(
+                error = %err,
+                retryable = transient,
+                "mcp_remote_dispatch.startup_list_active_operations_failed"
+            );
+            if !transient {
+                return;
             }
-        };
-        if matches!(initial_active.as_ref(), Some(active) if active.is_empty()) {
+        }
+        if matches!(initial_active.as_ref(), Ok(active) if active.is_empty()) {
             return;
         }
+        let initial_error_state = match initial_active.as_ref() {
+            Ok(_) => None,
+            Err(err) => Some((
+                (err.kind(), err.message().to_string()),
+                self.deps.clock.now_monotonic_ms().as_u64(),
+            )),
+        };
         let this = self.clone();
         drop(spawner.spawn_cooperative(move |cancel| async move {
             let active = match initial_active {
-                Some(active) => active,
-                None => {
-                    let mut loaded = None;
-                    for attempt in 0..STARTUP_LIST_ACTIVE_OPS_MAX_RETRIES {
+                Ok(active) => active,
+                Err(_) => {
+                    let mut attempt: u32 = 0;
+                    let mut last_log = initial_error_state;
+                    let mut suppressed: u64 = 0;
+                    loop {
                         let backoff_ms = MIN_REMOTE_PUSH_BACKOFF_MS
                             .saturating_mul(1u64 << attempt.min(5))
                             .min(MAX_REMOTE_PUSH_BACKOFF_MS);
@@ -2713,33 +2719,40 @@ impl DaemonRuntime {
                             Err(PortError::new(PortErrorKind::Internal, e.to_string()))
                         });
                         match list_res {
-                            Ok(ops) => {
-                                loaded = Some(ops);
-                                break;
-                            }
+                            Ok(ops) => break ops,
                             Err(err) => {
                                 let transient = is_transient_port_error(&err);
-                                lody_telemetry::tracing::warn!(
-                                    attempt = attempt + 1,
-                                    max_attempts = STARTUP_LIST_ACTIVE_OPS_MAX_RETRIES,
-                                    retryable = transient,
-                                    error = %err,
-                                    "mcp_remote_dispatch.startup_list_active_operations_retry_failed"
-                                );
+                                let err_key = (err.kind(), err.message().to_string());
+                                let now_ms = this.deps.clock.now_monotonic_ms().as_u64();
+                                let should_log = !transient
+                                    || match last_log.as_ref() {
+                                        None => true,
+                                        Some((prev_key, prev_ms)) => {
+                                            prev_key != &err_key
+                                                || now_ms.saturating_sub(*prev_ms)
+                                                    >= STARTUP_LIST_ERROR_LOG_INTERVAL_MS
+                                        }
+                                    };
+                                if should_log {
+                                    lody_telemetry::tracing::warn!(
+                                        attempt = attempt + 1,
+                                        retryable = transient,
+                                        suppressed,
+                                        error = %err,
+                                        "mcp_remote_dispatch.startup_list_active_operations_retry_failed"
+                                    );
+                                    last_log = Some((err_key, now_ms));
+                                    suppressed = 0;
+                                } else {
+                                    suppressed = suppressed.saturating_add(1);
+                                }
                                 if !transient {
                                     return;
                                 }
+                                attempt = attempt.saturating_add(1);
                             }
                         }
                     }
-                    let Some(ops) = loaded else {
-                        lody_telemetry::tracing::warn!(
-                            max_attempts = STARTUP_LIST_ACTIVE_OPS_MAX_RETRIES,
-                            "mcp_remote_dispatch.startup_list_active_operations_exhausted"
-                        );
-                        return;
-                    };
-                    ops
                 }
             };
             if active.is_empty() || cancel.is_cancelled() {

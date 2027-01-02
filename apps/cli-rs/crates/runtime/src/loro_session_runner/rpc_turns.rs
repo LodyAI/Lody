@@ -311,7 +311,7 @@ impl LoroSessionRunner {
             .insert(trimmed.to_string());
     }
 
-    pub(super) fn is_pre_start_canceled(
+    pub(crate) fn is_pre_start_canceled(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
@@ -337,7 +337,7 @@ impl LoroSessionRunner {
             || self.is_pre_start_canceled(workspace_id, session_id, turn_id)
     }
 
-    pub(super) async fn check_fresh_meta_pre_submit_cancel(
+    pub(crate) async fn check_fresh_meta_pre_submit_cancel(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
@@ -377,12 +377,12 @@ impl LoroSessionRunner {
         if !matches {
             return false;
         }
+        self.record_pre_start_canceled(workspace_id, session_id, turn_id);
         drop(record_cancel_marker_seen(
             &self.seen_cancel_markers,
             session_id,
             Some(&resolved.marker),
         ));
-        self.record_pre_start_canceled(workspace_id, session_id, turn_id);
         let should_pause = resolved.pause_inbox && resolved.target_turn_id.is_none();
         {
             let mut guard = slot.lock();
@@ -930,12 +930,12 @@ impl LoroSessionRunner {
         pause_inbox: bool,
         marker: Option<&str>,
     ) -> CancelOutcome {
-        drop(record_cancel_marker_seen(
-            &self.seen_cancel_markers,
-            session_id,
-            marker,
-        ));
         if workspace_id.0 == "*" || workspace_id.0.is_empty() {
+            drop(record_cancel_marker_seen(
+                &self.seen_cancel_markers,
+                session_id,
+                marker,
+            ));
             return CancelOutcome::default();
         }
         let meta_opt = dp_read_session_meta_entry(
@@ -949,8 +949,30 @@ impl LoroSessionRunner {
         if let Some(ref meta) = meta_opt
             && (meta.machine_id != self.deps.machine_id.0 || meta.is_archived || meta.is_deleted)
         {
+            drop(record_cancel_marker_seen(
+                &self.seen_cancel_markers,
+                session_id,
+                marker,
+            ));
             return CancelOutcome::default();
         }
+        if let Some(req_tid) = target_turn_id
+            && !meta_opt.as_ref().is_some_and(|m| {
+                m.last_handled_user_msg_id
+                    .as_deref()
+                    .is_some_and(|id| turn_id_matches_target(id, req_tid))
+            })
+            && self
+                .settled_turn_outcome(workspace_id, session_id, req_tid)
+                .is_none()
+        {
+            self.record_pre_start_canceled(workspace_id, session_id, req_tid);
+        }
+        drop(record_cancel_marker_seen(
+            &self.seen_cancel_markers,
+            session_id,
+            marker,
+        ));
         let Some(req_tid) = target_turn_id else {
             let paused_inbox = pause_inbox;
             if paused_inbox {

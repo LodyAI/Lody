@@ -88,6 +88,31 @@ impl LoroSessionRunner {
                     marker: marker.as_deref(),
                     now_ms,
                 };
+                // Record pre-start cancellation before `precheck_slot_cancel` marks `marker` seen,
+                // closing the window where a concurrent Meta handler/drain sees the marker as
+                // already handled and launches the targeted pending turn.
+                if let Some(req_tid) = target_turn_id
+                    && !guard.state.is_archived()
+                    && !guard.ownership_lost
+                {
+                    let has_live =
+                        guard.state.is_busy() || guard.state.has_live_out_of_turn_work(now_ms);
+                    let matches_live = has_live && guard.state.cancel_target_matches(req_tid);
+                    let matches_pre_submit = !has_live
+                        && !guard.in_flight_turn_settled
+                        && guard
+                            .in_flight_turn_id
+                            .as_deref()
+                            .is_some_and(|tid| lody_kernel::turn_id_matches_target(tid, req_tid));
+                    if !matches_live
+                        && !matches_pre_submit
+                        && self
+                            .settled_turn_outcome(&ws, session_id, req_tid)
+                            .is_none()
+                    {
+                        self.record_pre_start_canceled(&ws, session_id, req_tid);
+                    }
+                }
                 let precheck = precheck_slot_cancel(
                     &mut guard,
                     &self.seen_cancel_markers,

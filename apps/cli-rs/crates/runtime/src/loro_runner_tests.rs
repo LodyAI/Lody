@@ -1596,10 +1596,29 @@ impl GatedForeignMetaDp {
         std::sync::mpsc::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
     ) {
+        self.arm_pending_gate(true)
+    }
+
+    fn arm_next_pending_gate(
+        &self,
+    ) -> (
+        std::sync::mpsc::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        self.arm_pending_gate(false)
+    }
+
+    fn arm_pending_gate(
+        &self,
+        skip_initial: bool,
+    ) -> (
+        std::sync::mpsc::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
         let (release, rx) = std::sync::mpsc::channel();
         let (entered, wait) = tokio::sync::oneshot::channel();
         *self.pending_exit_gate.lock() = Some(PendingExitGate {
-            skip_initial: true,
+            skip_initial,
             entered,
             release: rx,
         });
@@ -2518,6 +2537,112 @@ async fn cancel_after_idle_before_in_flight_guard_drops_reports_not_applied_and_
     tokio::time::timeout(bound, runner.shutdown())
         .await
         .expect("runner shut down");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn targeted_cancel_records_pre_start_before_marking_marker_seen() -> PortResult<()> {
+    let bound = Duration::from_secs(5);
+    let cases = [
+        ("s_targeted_cancel_idle_slot", true),
+        ("s_targeted_cancel_cold_empty", false),
+    ];
+    for (sid, create_slot_first) in cases {
+        let temp = tempfile::tempdir().unwrap();
+        let mid = MachineId("owner".into());
+        let mut gated_dp: Option<Arc<GatedForeignMetaDp>> = None;
+        let (hub, runner, _acp, _prompts, _term_rx, _sync, _meta, ws) =
+            setup_handoff_runner_with_dp(temp.path(), &mid, sid, |hub| {
+                let (dp, _rx, _override_rx) =
+                    GatedForeignMetaDp::new(Arc::clone(hub), "other".to_string());
+                gated_dp = Some(Arc::clone(&dp));
+                dp
+            });
+        let runner = Arc::new(runner);
+        let dp = gated_dp.expect("gated dp");
+        let turn_id = "t_cancel_before_drain";
+        let cancel_req_id = "doc-gate-cancel";
+        let marker = format!("cancel-request:{cancel_req_id}");
+        hub.update_loro_session_meta_fields(
+            &ws,
+            sid,
+            &std::collections::BTreeMap::from([("lastCanceledTurn".to_string(), json!(marker))]),
+        )?;
+        let room = lody_ports::DataPlaneRoom::Doc {
+            doc_id: format!("session-{sid}"),
+        };
+        let doc = loro::LoroDoc::new();
+        let cancel_map = doc.get_map("cancelRequest");
+        cancel_map.insert("id", cancel_req_id).expect("cancel id");
+        cancel_map.insert("turnId", turn_id).expect("cancel turnId");
+        cancel_map
+            .insert("pauseInbox", true)
+            .expect("cancel pauseInbox");
+        doc.commit();
+        let delta = doc
+            .export(loro::ExportMode::Snapshot)
+            .expect("export doc cancelRequest");
+        hub.import_room_delta(
+            &ws,
+            &room,
+            lody_ports::DataPlaneDelta::DocUpdate {
+                data_base64: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    delta,
+                ),
+            },
+        )?;
+        let slot = if create_slot_first {
+            Some(runner.slot_for(&ws, sid))
+        } else {
+            None
+        };
+        let (release_tx, entered_rx) = dp.arm_next_pending_gate();
+        let runner_cancel = Arc::clone(&runner);
+        let ws_cancel = ws.clone();
+        let marker_cancel = marker.clone();
+        let cancel_task = tokio::spawn(async move {
+            runner_cancel
+                .apply_cancel_event_targeted(
+                    &ws_cancel,
+                    sid,
+                    Some(turn_id),
+                    true,
+                    Some(marker_cancel),
+                    false,
+                )
+                .await
+        });
+
+        tokio::time::timeout(bound, entered_rx)
+            .await
+            .expect("cancel task entered dp_read_pending_turns")
+            .expect("entered channel");
+
+        let pre_start_canceled = runner.is_pre_start_canceled(&ws, sid, turn_id);
+        let check_slot = slot.unwrap_or_else(|| runner.slot_for(&ws, sid));
+        let fresh_meta = hub
+            .read_session_meta_entry(&ws, sid)?
+            .expect("session meta exists");
+        let meta_pre_submit_canceled = runner
+            .check_fresh_meta_pre_submit_cancel(&ws, sid, &fresh_meta, turn_id, &check_slot)
+            .await;
+
+        release_tx.send(()).expect("release pending gate");
+        let _outcome = tokio::time::timeout(bound, cancel_task)
+            .await
+            .expect("cancel task finished")
+            .expect("cancel task join");
+
+        assert!(
+            pre_start_canceled || meta_pre_submit_canceled,
+            "case={sid} (create_slot_first={create_slot_first}): marker was marked seen while cancel was paused in dp_read_pending_turns, allowing a racing drain to launch {turn_id} (pre_start_canceled={pre_start_canceled}, meta_pre_submit_canceled={meta_pre_submit_canceled})"
+        );
+
+        tokio::time::timeout(bound, runner.shutdown())
+            .await
+            .expect("runner shut down");
+    }
     Ok(())
 }
 

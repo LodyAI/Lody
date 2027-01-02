@@ -630,7 +630,7 @@ mod cases {
             });
         }
 
-        // 1. Transient failures on startup list_active_operations must retry with backoff and recover.
+        // 1. Transient failures past 5 attempts must keep retrying with 30s max backoff and recover.
         let clock = Arc::new(VirtualClock::new(1_760_000_000_000u64));
         let inbox = Arc::new(FaultyOpInbox::new(op.clone()));
         let pushes = Arc::new(AtomicUsize::new(0));
@@ -645,7 +645,7 @@ mod cases {
         // Arm failures after `with_data_plane` completes its initial history reconcile call.
         inbox.list_active_calls.store(0, Ordering::SeqCst);
         inbox.list_active_tx.send_replace(0);
-        *inbox.list_active_failures_remaining.lock() = 2;
+        *inbox.list_active_failures_remaining.lock() = 7;
         let mut list_rx = inbox.list_active_tx.subscribe();
         let sync_handle = Arc::new(CountingSyncHandle {
             pushes: Arc::clone(&pushes),
@@ -657,16 +657,17 @@ mod cases {
         assert_eq!(inbox.list_active_calls.load(Ordering::SeqCst), 1);
         assert_eq!(pushes.load(Ordering::SeqCst), 0);
 
-        tokio::time::advance(Duration::from_secs(1)).await;
-        wait_for_list_calls(&mut list_rx, 2).await;
-        tokio::task::yield_now().await;
-        assert_eq!(pushes.load(Ordering::SeqCst), 0);
-
-        tokio::time::advance(Duration::from_secs(2)).await;
-        wait_for_list_calls(&mut list_rx, 3).await;
+        for (step, delay_secs) in [1u64, 2, 4, 8, 16, 30, 30].into_iter().enumerate() {
+            tokio::time::advance(Duration::from_secs(delay_secs)).await;
+            wait_for_list_calls(&mut list_rx, step + 2).await;
+            tokio::task::yield_now().await;
+            if step < 6 {
+                assert_eq!(pushes.load(Ordering::SeqCst), 0);
+            }
+        }
         tokio::time::timeout(Duration::from_secs(1), push_rx.changed())
             .await
-            .expect("startup recovery retry must push after transient list errors clear")
+            .expect("startup recovery retry must push after >5 transient list errors clear")
             .expect("push signal open");
         assert_eq!(pushes.load(Ordering::SeqCst), 1);
         runtime.shutdown().await;
