@@ -972,6 +972,7 @@ export async function createCloudAcceptanceFixture(
     })
     workspaceId = wsInfo.workspaceId
     workspaceSlug = wsInfo.workspaceSlug
+    userId = wsInfo.userId
     acpEventLogPath = join(artifactDir, 'acp-events.jsonl')
     projectDir = process.env.LODY_ACCEPTANCE_PROJECT_DIR?.trim() || process.cwd()
   } else {
@@ -1852,7 +1853,7 @@ export async function createSharedAcceptanceBackend(options: {
       workspaceSlug: wsInfo.workspaceSlug,
       email: account.email,
       password: account.password,
-      userId: '',
+      userId: wsInfo.userId,
       acpEventLogPath: '',
       projectDir: process.env.LODY_ACCEPTANCE_PROJECT_DIR?.trim() || process.cwd(),
       dataDir: null,

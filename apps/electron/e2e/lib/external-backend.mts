@@ -921,7 +921,7 @@ export async function signInAndResolvePlaintextWorkspace(params: {
   caFile: string
   email: string
   password: string
-}): Promise<{ workspaceId: string; workspaceSlug: string; contentMode: string }> {
+}): Promise<{ workspaceId: string; workspaceSlug: string; contentMode: string; userId: string }> {
   const ca = await readFile(params.caFile)
   const signInRes = await httpJsonRequest({
     url: `${params.authUrl.replace(/\/+$/, '')}/api/auth/sign-in/email`,
@@ -935,6 +935,10 @@ export async function signInAndResolvePlaintextWorkspace(params: {
   })
   if (signInRes.status < 200 || signInRes.status >= 300) {
     throw new Error(`external sign-in failed with HTTP ${signInRes.status}`)
+  }
+  const userId = (JSON.parse(signInRes.body) as { user?: { id?: unknown } }).user?.id
+  if (typeof userId !== 'string' || !userId) {
+    throw new Error('external sign-in response missing user id')
   }
   const setCookies = signInRes.headers['set-cookie']
   const cookieList = Array.isArray(setCookies) ? setCookies : setCookies ? [setCookies] : []
@@ -990,5 +994,5 @@ export async function signInAndResolvePlaintextWorkspace(params: {
       `Expected external workspace contentMode === "plaintext", got "${contentMode || 'missing'}"`
     )
   }
-  return { workspaceId: id, workspaceSlug: slug, contentMode }
+  return { workspaceId: id, workspaceSlug: slug, contentMode, userId }
 }

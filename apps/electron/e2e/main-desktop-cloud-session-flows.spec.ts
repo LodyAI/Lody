@@ -252,7 +252,7 @@ async function runSessionFlowsSuite(mode: 'roost' | 'loro', testInfo: TestInfo) 
     console.log(tag, 'fork menu text:', JSON.stringify(forkMenuText))
     const forkItem = forkMenu
       .locator('[role="menuitem"], button')
-      .filter({ hasText: /New session|Standalone|Current|Fork/i })
+      .filter({ hasText: 'Fork to new session' })
       .first()
     await expect(forkItem, `Expected fork option inside menu: ${forkMenuText}`).toBeVisible({
       timeout: 5000

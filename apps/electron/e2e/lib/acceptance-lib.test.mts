@@ -386,7 +386,7 @@ test('external sign-in resolves default plaintext workspace and rejects non-plai
           'content-type': 'application/json',
           'set-cookie': 'better-auth.session_token=tok123; Path=/; HttpOnly'
         })
-        .end(JSON.stringify({ ok: true }))
+        .end(JSON.stringify({ user: { id: 'user-1' } }))
       return
     }
     if (req.url === '/api/auth/organization/list' && req.method === 'GET') {
@@ -415,7 +415,8 @@ test('external sign-in resolves default plaintext workspace and rejects non-plai
     assert.deepEqual(ws, {
       workspaceId: 'org-1',
       workspaceSlug: 'ws-one',
-      contentMode: 'plaintext'
+      contentMode: 'plaintext',
+      userId: 'user-1'
     })
 
     mode = 'encrypted'
