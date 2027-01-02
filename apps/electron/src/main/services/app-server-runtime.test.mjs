@@ -5149,7 +5149,7 @@ void test('PR1: spawned server crash respawns, reconfigures bridge with fresh ui
   assert.equal(harness.getSpawnCount(), 3)
   assert.equal(recoveryEvents.length, 0)
 
-  // Crash 3 -> circuit breaker opens, stops auto-retrying, emits onRecoveryRequired, keeps E2EE fence.
+  // Crash 3 -> circuit breaker enters cooldown (no immediate respawn), emits onRecoveryRequired, keeps E2EE fence.
   alivePid = -1
   exitHandlers[2](137, 'SIGKILL')
   await advanceFakeTimers(t, 10)
@@ -5159,6 +5159,11 @@ void test('PR1: spawned server crash respawns, reconfigures bridge with fresh ui
   assert.equal(recoveryEvents[0].fatal, false)
   assert.equal(rt.getStatus().recovery?.crashCount, 3)
   assert.equal(rt.isE2eeCutoverActive(), true)
+
+  // Advancing past the 30s cooldown retries automatically instead of staying permanently stopped.
+  await advanceFakeTimers(t, 30_000, 1000)
+  assert.equal(harness.getSpawnCount(), 4)
+  assert.equal(rt.getStatus().recovery, null)
 
   // Explicit retryBridgeRecovery resets breaker and performs full respawn/reconnect.
   const retryRes = await rt.retryBridgeRecovery()
@@ -5523,12 +5528,14 @@ void test('PR1 round-2 P1-1: transient daemon/start BUSY failure with auto-start
   assert.equal(startDaemonCalls, 3, 'initial (1) + BUSY retry (2) + succeeded retry (3)')
   assert.equal(recoveryEvents.length, 0)
 
-  // If daemon/start keeps failing, retryBridgeRecovery must NOT return { ok: true } prematurely.
+  // If daemon/start keeps failing, banner surfaces after 3 transient failures (without tripping
+  // the process-crash breaker) and retryBridgeRecovery must NOT return { ok: true } prematurely.
   failStartDaemonRemaining = 5
   alivePid = -1
   exitHandlers[1](137, 'SIGKILL')
   await advanceFakeTimers(t, 40, 10)
-  assert.equal(recoveryEvents.length, 1, 'persistent daemon/start failure must trip breaker')
+  assert.ok(recoveryEvents.length >= 1, 'persistent daemon/start failure must surface banner')
+  assert.equal(recoveryEvents[0].fatal, false)
   assert.equal((await rt.retryBridgeRecovery()).ok, false)
 
   failStartDaemonRemaining = 0

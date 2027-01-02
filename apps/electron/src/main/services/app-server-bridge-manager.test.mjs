@@ -396,13 +396,32 @@ void test('5-minute 3-crash sliding-window circuit breaker, dual crash correlati
     crashCount: 2
   })
   const tripped = plain(tracker.recordCrash('crashed'))
-  assert.deepEqual(tripped, { action: 'stop', reason: 'crashed', fatal: false, crashCount: 3 })
+  assert.deepEqual(tripped, {
+    action: 'cooldown',
+    delayMs: 30_000,
+    reason: 'crashed',
+    crashCount: 3
+  })
   assert.equal(tracker.isTripped, true)
 
-  const fatalTracker = new BridgeCrashTracker({ now: () => 0 })
-  assert.deepEqual(plain(fatalTracker.recordCrash('ENOSPC')), {
-    action: 'stop',
+  const enospcTracker = new BridgeCrashTracker({ now: () => 0 })
+  assert.deepEqual(plain(enospcTracker.recordCrash('ENOSPC')), {
+    action: 'cooldown',
+    delayMs: 30_000,
     reason: 'ENOSPC',
+    crashCount: 1
+  })
+  const emfileTracker = new BridgeCrashTracker({ now: () => 0 })
+  assert.deepEqual(plain(emfileTracker.recordCrash('EMFILE')), {
+    action: 'cooldown',
+    delayMs: 30_000,
+    reason: 'EMFILE',
+    crashCount: 1
+  })
+  const fatalTracker = new BridgeCrashTracker({ now: () => 0 })
+  assert.deepEqual(plain(fatalTracker.recordCrash('protocol_mismatch')), {
+    action: 'stop',
+    reason: 'protocol_mismatch',
     fatal: true,
     crashCount: 1
   })

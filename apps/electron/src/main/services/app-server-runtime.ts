@@ -827,6 +827,9 @@ export class AppServerRuntime {
   private agentIntentSeq = 0
   private lastStopIntentSeq = 0
   private readonly serverCrashTracker: BridgeCrashTracker
+  private readonly recoveryBackoffMs: readonly number[]
+  private transientRecoveryFailures = 0
+  private stableResetTimer: ReturnType<typeof setTimeout> | null = null
   private unsubscribeEarlyPortAcquire: (() => void) | null = null
   private readonly pendingPortAcquires = new Map<
     number,
@@ -998,6 +1001,7 @@ export class AppServerRuntime {
     this.onRecoveryRequired = options.onRecoveryRequired
     this.onRecoveryStateChanged = options.onRecoveryStateChanged
     this.onAgentSubsystemStateChanged = options.onAgentSubsystemStateChanged
+    this.recoveryBackoffMs = options.recoveryBackoffMs ?? [250, 1000, 3000]
     this.serverCrashTracker = new BridgeCrashTracker({
       ...(options.recoveryNow ? { now: options.recoveryNow } : {}),
       ...(options.recoveryBackoffMs ? { backoffMs: options.recoveryBackoffMs } : {})
@@ -1216,6 +1220,32 @@ export class AppServerRuntime {
     this.scheduleServerRecovery(reason)
   }
 
+  private clearStableResetTimer(): void {
+    if (this.stableResetTimer !== null) {
+      clearTimeout(this.stableResetTimer)
+      this.stableResetTimer = null
+    }
+  }
+
+  private scheduleStableReset(): void {
+    this.clearStableResetTimer()
+    this.stableResetTimer = setTimeout(() => {
+      this.stableResetTimer = null
+      if (this.state.kind !== 'active') return
+      this.serverCrashTracker.reset()
+    }, 60_000)
+    this.stableResetTimer.unref?.()
+  }
+
+  private isServerCrashReason(reason: string): boolean {
+    return (
+      reason.startsWith('app_server_exited:') ||
+      reason === 'app_server_respawn_failed' ||
+      reason === 'app_server_respawn_timeout' ||
+      reason === 'spawn_pid_mismatch'
+    )
+  }
+
   private scheduleServerRecovery(reason: string): void {
     const state = this.state
     if (state.kind !== 'active' || isHostPreempted(state)) {
@@ -1230,24 +1260,64 @@ export class AppServerRuntime {
     if (state.recovery.kind === 'scheduled') {
       return
     }
-    const decision = this.serverCrashTracker.recordCrash(reason)
-    if (decision.action === 'stop') {
-      const event: BridgeRecoveryEvent = {
-        reason: decision.reason,
-        fatal: decision.fatal,
-        crashCount: decision.crashCount,
-        detail: reason
+
+    let delayMs: number
+    let logCount: number
+    if (!this.isServerCrashReason(reason)) {
+      // Transient reconnect/restore failures never consume process-crash budget.
+      this.transientRecoveryFailures += 1
+      logCount = this.transientRecoveryFailures
+      const idx = Math.min(this.transientRecoveryFailures - 1, this.recoveryBackoffMs.length - 1)
+      delayMs = Math.min(this.recoveryBackoffMs[idx] ?? 3000, 30_000)
+      if (this.transientRecoveryFailures >= 3) {
+        const event: BridgeRecoveryEvent = {
+          reason,
+          fatal: false,
+          crashCount: this.transientRecoveryFailures,
+          detail: reason
+        }
+        this.logWarn('[app-server-runtime] transient recovery failures; retrying with cap', event)
+        this.setRecoveryRequired(state, event)
+        this.onRecoveryRequired?.(event)
       }
-      this.logWarn('[app-server-runtime] app-server recovery circuit breaker opened', event)
-      this.setRecoveryRequired(state, event)
-      this.onRecoveryRequired?.(event)
-      return
+    } else {
+      this.clearStableResetTimer()
+      const decision = this.serverCrashTracker.recordCrash(reason)
+      logCount = decision.crashCount
+      if (decision.action === 'stop') {
+        const event: BridgeRecoveryEvent = {
+          reason: decision.reason,
+          fatal: decision.fatal,
+          crashCount: decision.crashCount,
+          detail: reason
+        }
+        this.logWarn('[app-server-runtime] app-server recovery circuit breaker opened', event)
+        this.setRecoveryRequired(state, event)
+        this.onRecoveryRequired?.(event)
+        return
+      }
+      delayMs = decision.delayMs
+      if (decision.action === 'cooldown') {
+        const event: BridgeRecoveryEvent = {
+          reason: decision.reason,
+          fatal: false,
+          crashCount: decision.crashCount,
+          detail: reason
+        }
+        this.logWarn(
+          '[app-server-runtime] app-server recovery breaker cooling down before retry',
+          event
+        )
+        this.setRecoveryRequired(state, event)
+        this.onRecoveryRequired?.(event)
+      }
     }
+
     const gen = state.generation
     this.logWarn('[app-server-runtime] scheduling app-server recovery', {
       reason,
-      delayMs: decision.delayMs,
-      crashCount: decision.crashCount
+      delayMs,
+      crashCount: logCount
     })
     const timer = setTimeout(() => {
       const current = this.state
@@ -1263,7 +1333,7 @@ export class AppServerRuntime {
       void this.triggerServerRecovery(gen, reason, true).catch((error) => {
         this.logWarn('[app-server-runtime] app-server recovery failed', error)
       })
-    }, decision.delayMs)
+    }, delayMs)
     timer.unref?.()
     state.recovery = { kind: 'scheduled', timer }
   }
@@ -1534,7 +1604,9 @@ export class AppServerRuntime {
           if (!postState.ok) {
             return postState
           }
+          this.transientRecoveryFailures = 0
           this.setRecoveryRequired(state, null)
+          this.scheduleStableReset()
           return { ok: true }
         }
       }
@@ -1727,6 +1799,8 @@ export class AppServerRuntime {
     if (active) {
       this.clearRecoveryTimer(active)
     }
+    this.clearStableResetTimer()
+    this.transientRecoveryFailures = 0
     this.serverCrashTracker.reset()
     try {
       if (active) {
@@ -2722,6 +2796,8 @@ export class AppServerRuntime {
       this.state.kind === 'starting' && this.state.generation === gen ? this.state.promise : null
     const previousRecovery = this.state.kind === 'active' ? this.state.recoveryRequired : null
 
+    this.clearStableResetTimer()
+    this.transientRecoveryFailures = 0
     this.serverCrashTracker.reset()
     const resolveConfig = async (): Promise<AppServerBridgeConfig> => {
       const currentState = this.activeState
@@ -3524,6 +3600,8 @@ export class AppServerRuntime {
       this.clearRecoveryTimer(active)
     }
     this.clearEarlyPortBroker()
+    this.clearStableResetTimer()
+    this.transientRecoveryFailures = 0
     this.serverCrashTracker.reset()
     const startupRelease =
       reason === 'app_quit' && previousState.kind === 'starting' && previousState.releaseSpawn
