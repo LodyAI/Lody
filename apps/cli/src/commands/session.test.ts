@@ -3001,6 +3001,23 @@ describe('cancelSessionTurn live activeTurnId resolution', () => {
     };
     await expect(cancel(unsynced(false).manager)).resolves.toEqual(stoppedRes);
 
+    liveReply = {
+      ...liveReply,
+      error:
+        'machine_rpc_unavailable: Machine RPC request stream is missing; the CLI is not accepting RPC requests.',
+    };
+    await expect(cancel(unsynced(false).manager)).resolves.toEqual(stoppedRes);
+    await expect(
+      cancel(unsynced(false, unfinished('assistant-running')).manager, 'stale')
+    ).resolves.toEqual({
+      ...stoppedRes,
+      expectedTurnId: 'stale',
+      activeTurnId: 'assistant-running',
+    });
+    await expect(cancel(unsynced(false, unfinished('assistant-running')).manager)).rejects.toThrow(
+      'machine_rpc_unavailable'
+    );
+
     liveReply = { ...liveReply, error: 'permission_denied: access refused' };
     const denied = unsynced(false);
     await expect(cancel(denied.manager)).rejects.toThrow('permission_denied: access refused');

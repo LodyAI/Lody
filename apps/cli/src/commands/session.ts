@@ -7254,18 +7254,20 @@ export async function cancelSessionTurn(args: {
     }
   };
 
-  const isLiveStatusUnansweredOrTimeout = (live: SessionLiveStatusResponse | null): boolean =>
+  const isLiveStatusUnreachable = (live: SessionLiveStatusResponse | null): boolean =>
     !live ||
     (!live.success &&
       (live.error === 'e2ee_query_failed: Encrypted machine request timed out.' ||
-        live.error.startsWith('timeout:')));
+        live.error.startsWith('timeout:') ||
+        live.error === 'machine_rpc_unavailable' ||
+        live.error.startsWith('machine_rpc_unavailable:')));
 
   const resolveTurnIdFromLiveResponse = async (live: SessionLiveStatusResponse | null) => {
     if (!live || !live.success) {
       const failure = new Error(
         live?.error ?? `Machine ${session.machineId} did not answer the live-status request.`
       );
-      if (isLiveStatusUnansweredOrTimeout(live)) {
+      if (isLiveStatusUnreachable(live)) {
         return {
           kind: 'stopped' as const,
           result: await confirmAlreadyStoppedFromSyncedHistory(failure),
