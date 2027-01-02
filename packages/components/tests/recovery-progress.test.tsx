@@ -4,10 +4,8 @@ import { createRoot } from 'react-dom/client';
 import { Provider, createStore } from 'jotai';
 import { expect, it } from 'vitest';
 import { setXWingHpkeWasmEnabled } from '@lody/e2ee-core/internal';
-import {
-  RecoveryVaultSection,
-  preferredRecoveryUnlock,
-} from '../src/components/settings/e2ee/recovery-vault-section';
+import { preferredRecoveryUnlock } from '../src/components/settings/e2ee/preferred-recovery-unlock';
+import { RecoveryVaultSection } from '../src/components/settings/e2ee/recovery-vault-section';
 import {
   E2eeRecoveryHostContext,
   type RecoveryPort,

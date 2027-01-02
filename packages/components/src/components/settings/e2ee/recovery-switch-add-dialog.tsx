@@ -12,14 +12,10 @@ import { AlertDialog } from '@/ui/dialog';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { RecoveryNewPasswordFields } from './recovery-new-password-fields';
+import { validRecoveryPasswordInput } from './recovery-password';
 import type { RecoveryUnlockMethod } from './recovery-port';
 
 export type SwitchAddChoice = 'replace' | 'add';
-
-export const MIN_PASSWORD_CHARS = 12;
-export const validRecoveryPasswordInput = (value: string) =>
-  [...value.normalize('NFC')].length >= MIN_PASSWORD_CHARS &&
-  new TextEncoder().encode(value.normalize('NFC')).byteLength <= 1024;
 
 const styles = stylex.create({
   form: { display: 'flex', flexDirection: 'column', gap: space[4] },
