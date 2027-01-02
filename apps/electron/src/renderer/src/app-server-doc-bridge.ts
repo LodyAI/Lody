@@ -498,10 +498,10 @@ const E2EE_METHOD_ROUTES: Readonly<Record<string, E2eeMethodHandler>> = {
     ([, expectedRequestId]) => ({ expectedRequestId })
   ),
   memberJoinRequests: memberRoute('desktop_member_join_requests', emptyPayload),
-  approveMemberJoin: memberRoute('desktop_approve_member_join', ([, requestId, mode]) => ({
-    requestId,
-    mode
-  })),
+  approveMemberJoin: memberRoute(
+    'desktop_approve_member_join',
+    ([, requestId, mode, keyPackageHex]) => ({ requestId, mode, keyPackageHex })
+  ),
   rejectMemberJoin: memberRoute('desktop_reject_member_join', ([, requestId]) => ({ requestId })),
   memberKeyDeliveries: memberRoute('desktop_member_key_deliveries', emptyPayload),
   retryMemberKeyDelivery: memberRoute('desktop_retry_member_key_delivery', ([, requestId]) => ({

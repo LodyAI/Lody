@@ -8,6 +8,7 @@ import { radius, space, text as type } from '@lody/ui/tokens/scales.stylex';
 import jsQR from 'jsqr';
 import QRCode from 'qrcode';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { cameraSupported } from '@/lib/camera-supported';
 import { getSiteLocalizedUrl } from '@/lib/lody-urls';
 import { openExternalUrl } from '@/lib/native-browser';
 import { useTranslation } from 'react-i18next';
@@ -130,15 +131,23 @@ const styles = stylex.create({
 });
 
 /** QR modules drawn as one SVG path: no canvas, so it renders anywhere the page does. */
-export function LedgerQrCode(props: { payload: string; size: number; label: string }) {
+export function LedgerQrCode(props: {
+  payload: string;
+  size: number;
+  label: string;
+  /** Survives a mark drawn over its middle. */
+  redundant?: boolean;
+}) {
   const { path, count } = useMemo(() => {
-    const { modules } = QRCode.create(props.payload, { errorCorrectionLevel: 'M' });
+    const { modules } = QRCode.create(props.payload, {
+      errorCorrectionLevel: props.redundant ? 'H' : 'M',
+    });
     let d = '';
     for (let row = 0; row < modules.size; row++)
       for (let column = 0; column < modules.size; column++)
         if (modules.get(row, column)) d += `M${column} ${row}h1v1h-1z`;
     return { path: d, count: modules.size };
-  }, [props.payload]);
+  }, [props.payload, props.redundant]);
   return (
     <svg
       role="img"
@@ -246,10 +255,14 @@ async function openScanCamera() {
 
 /** Reads QR frames until one decodes, then releases the camera. A denied, absent or
  * busy camera reports `unavailable`; callers keep a manual fallback. The stream is
- * reopened when the page returns from the background or the track ends. */
-export function useQrCamera(active: boolean, onCode: (text: string) => void) {
+ * reopened when the page returns from the background or the track ends. A caller that
+ * answers `false` keeps the camera on, for a code that may not be the wanted one.
+ * `retry` asks for the camera once more: a computer's page stays visible while the person
+ * changes its settings. */
+export function useQrCamera(active: boolean, onCode: (text: string) => void | false) {
   const video = useRef<HTMLVideoElement>(null);
   const [state, setState] = useState<CameraState>('idle');
+  const [attempt, setAttempt] = useState(0);
   const latest = useRef(onCode);
   latest.current = onCode;
   useEffect(() => {
@@ -283,9 +296,9 @@ export function useQrCamera(active: boolean, onCode: (text: string) => void) {
       document.removeEventListener('visibilitychange', wake);
     };
     const found = (text: string) => {
+      if (latest.current(text) === false) return;
       stop();
       setState('idle');
-      latest.current(text);
     };
     const readWithJsQr = (element: HTMLVideoElement) => {
       const scale = Math.min(1, SCAN_MAX_SIDE / Math.max(element.videoWidth, element.videoHeight));
@@ -377,8 +390,8 @@ export function useQrCamera(active: boolean, onCode: (text: string) => void) {
     document.addEventListener('visibilitychange', wake);
     start();
     return stop;
-  }, [active]);
-  return { video, state };
+  }, [active, attempt]);
+  return { video, state, retry: () => setAttempt((count) => count + 1) };
 }
 
 function VerifyDialog(props: {
@@ -391,8 +404,6 @@ function VerifyDialog(props: {
   const { t } = useTranslation();
   const [result, setResult] = useState<DialogResult | null>(null);
   const [camera, setCamera] = useState(false);
-  const cameraSupported =
-    typeof navigator !== 'undefined' && typeof navigator.mediaDevices?.getUserMedia === 'function';
   const { video, state } = useQrCamera(props.open && camera, (scannedText) => {
     // The verdict is what matters; the raw payload is not worth showing.
     setCamera(false);
@@ -442,7 +453,7 @@ function VerifyDialog(props: {
                 </span>
                 {t('e2ee.verify.scanTheirs')}
               </h3>
-              {cameraSupported &&
+              {cameraSupported() &&
                 (camera ? (
                   <video ref={video} muted playsInline {...stylex.props(styles.video)} />
                 ) : (

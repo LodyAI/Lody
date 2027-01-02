@@ -134,6 +134,7 @@ type VerifiedRequest = {
   readonly pairingString: string;
   readonly nativeRequestId: string;
   readonly deviceName: string;
+  readonly approximateLocation: string | null;
   readonly requestedAt: number;
   readonly workspaces: readonly ApprovableWorkspace[];
   readonly unavailable: readonly { readonly workspaceId: string; readonly name: string }[];
@@ -206,7 +207,7 @@ const hasPendingApprovedSiblings = (
         item.approval === 'approved'
     )
   );
-const shouldReleaseSettledPartialApproval = (
+const isSettledPartialApproval = (
   state: E2eeAccountPairingRequestState | null | undefined
 ): boolean =>
   Boolean(
@@ -221,6 +222,8 @@ const shouldReleaseSettledPartialApproval = (
 const RELAY_TIMEOUT_MS = 15_000;
 /** Bound for the best-effort `cancelled` notice sent after a local cancellation. */
 const CANCEL_NOTICE_TIMEOUT_MS = 5_000;
+/** A device that keeps asking announces itself again this soon after it withdrew. */
+const RENEWAL_GAP_MS = 30_000;
 const bounded = <A>(work: Effect.Effect<A, unknown>, ms: number) =>
   work.pipe(Effect.timeoutOrElse({ duration: ms, orElse: () => Effect.fail(refuse('network')) }));
 const original = (context: AutomaticPairingContext) =>
@@ -247,8 +250,9 @@ export function makeAutomaticPairingRuntime(options: {
    * runtime's `status`, `open` and `refresh`. Only its answer ends a request as lost;
    * every other failure, including transport and timeouts, leaves the request as it was. */
   readonly accessLoss: (error: unknown) => 'e2ee_device_revoked' | 'e2ee_member_removed' | null;
-  /** Advisory background hint only, after retained local identity verification. */
-  readonly notifyPending?: (id: string) => void;
+  /** Advisory background hint only, after retained local identity verification. The name is
+   * the device's own, unverified: it only says which kind of device asks. */
+  readonly notifyPending?: (id: string, deviceName: string) => void;
   readonly crypto: Crypto;
   readonly now?: () => number;
   readonly run: <A>(work: Effect.Effect<A, unknown>) => Promise<A>;
@@ -263,6 +267,11 @@ export function makeAutomaticPairingRuntime(options: {
   const requesting = new Map<string, RequesterEntry>();
   const approving = new Map<string, ApproverEntry>();
   const notified = new Map<string, number>();
+  /** The announcements as last listed, and since when one is withdrawn. */
+  const listed = new Map<
+    string,
+    { context: AutomaticPairingContext; gone?: number; replaces?: string }
+  >();
   /** Requests whose announcement the relay accepted; only these get terminal notices. */
   const announced = new Set<string>();
   const stopApprovalNotices = Deferred.makeUnsafe<void>();
@@ -297,23 +306,16 @@ export function makeAutomaticPairingRuntime(options: {
     siblingSettlement = null;
     current.cancel();
   };
-  const releaseSettledPartialApproval = (
-    lookupId: string,
-    state: E2eeAccountPairingRequestState | null | undefined
-  ) =>
-    shouldReleaseSettledPartialApproval(state) && runtime.cancelAccountPairing
-      ? Effect.asVoid(
-          Effect.result(
-            promise(() => runtime.cancelAccountPairing!({ expectedLookupId: lookupId }))
-          )
-        )
-      : Effect.void;
   const ensureSiblingSettlement = (
-    lookupId: string,
-    expiresAt: number,
-    primaryWorkspaceId: string
+    value: RequesterEntry,
+    state: E2eeAccountPairingRequestState | null | undefined
   ) => {
     if (closed || !runtime.accountPairingRequest) return;
+    const lookupId = requesterLookupIdOf(value.state);
+    const { expiresAt, workspaceId: primaryWorkspaceId } = value.context;
+    if (!lookupId || state?.lookupId !== lookupId || !isRequesterAdmitted(value.state)) return;
+    if (!hasPendingApprovedSiblings(state, primaryWorkspaceId) && !isSettledPartialApproval(state))
+      return;
     if (siblingSettlement?.lookupId === lookupId) return;
     stopSiblingSettlement();
     const cancelSignal = Deferred.makeUnsafe<void>();
@@ -330,12 +332,19 @@ export function makeAutomaticPairingRuntime(options: {
     void options
       .run(
         Effect.gen(function* () {
-          for (let attempt = 0; attempt < siblingMaxAttempts; attempt++) {
+          let interval = siblingIntervalMs;
+          let attempts = 0;
+          while (attempts < siblingMaxAttempts) {
+            if (cancelled || closed || (account && options.account() !== account)) return;
+            const remaining = expiresAt - (yield* now);
+            if (remaining <= 0) return;
+            yield* Effect.raceFirst(
+              siblingSleep(Math.min(interval, remaining)),
+              Deferred.await(cancelSignal)
+            );
             if (cancelled || closed || (account && options.account() !== account)) return;
             if ((yield* now) >= expiresAt) return;
-            yield* Effect.raceFirst(siblingSleep(siblingIntervalMs), Deferred.await(cancelSignal));
-            if (cancelled || closed || (account && options.account() !== account)) return;
-            if ((yield* now) >= expiresAt) return;
+            attempts++;
             const next = yield* Effect.result(promise(() => runtime.accountPairingRequest!()));
             if (cancelled || closed || (account && options.account() !== account)) return;
             if (Result.isFailure(next)) {
@@ -343,11 +352,15 @@ export function makeAutomaticPairingRuntime(options: {
               continue;
             }
             const current = next.success;
-            if (!current || (current.lookupId && current.lookupId !== lookupId)) return;
-            if (!hasPendingApprovedSiblings(current, primaryWorkspaceId)) {
-              yield* releaseSettledPartialApproval(lookupId, current);
-              return;
-            }
+            if (current?.lookupId !== lookupId) return;
+            if (hasPendingApprovedSiblings(current, primaryWorkspaceId)) {
+              interval = siblingIntervalMs;
+            } else if (isSettledPartialApproval(current)) {
+              // An omission may be an unticked workspace or an admission still being retried.
+              // Back off until the original deadline without spending the install retry budget.
+              interval = Math.min(interval * 2, 30_000);
+              attempts = 0;
+            } else return;
           }
         })
       )
@@ -479,6 +492,7 @@ export function makeAutomaticPairingRuntime(options: {
   const reviewApprover = (value: ApproverEntry): E2eeAutomaticPairingReview => {
     const state = value.state;
     const verified = state._tag === 'Verified' || state._tag === 'Authorizing' ? state : null;
+    const replaces = listed.get(value.context.id)?.replaces;
     return {
       id: value.context.id,
       workspaceId: value.context.workspaceId,
@@ -486,10 +500,12 @@ export function makeAutomaticPairingRuntime(options: {
       deviceName: verified?.deviceName ?? value.context.deviceName,
       expiresAt: value.context.expiresAt,
       phase: approverPhaseOf(state),
+      ...(replaces ? { replaces } : {}),
       ...(verified
         ? {
             requestId: verified.nativeRequestId,
             requestedAt: verified.requestedAt,
+            approximateLocation: verified.approximateLocation,
             workspaces: verified.workspaces.map((item) => ({ ...item })),
             unavailable: verified.unavailable.map((item) => ({ ...item })),
           }
@@ -739,12 +755,7 @@ export function makeAutomaticPairingRuntime(options: {
         promise(() => runtime.accountPairingRequest?.() ?? Promise.resolve(null))
       );
       yield* updateKeys(value);
-      const lookupId = requesterLookupIdOf(value.state);
-      if (lookupId && Result.isSuccess(latest)) {
-        if (hasPendingApprovedSiblings(latest.success, value.context.workspaceId))
-          ensureSiblingSettlement(lookupId, value.context.expiresAt, value.context.workspaceId);
-        else yield* releaseSettledPartialApproval(lookupId, latest.success);
-      }
+      if (Result.isSuccess(latest)) ensureSiblingSettlement(value, latest.success);
       return snapshotRequester(value);
     }
     if (value.state._tag === 'Terminal') return snapshotRequester(value);
@@ -761,7 +772,6 @@ export function makeAutomaticPairingRuntime(options: {
       );
     const completeJoinedWorkspace = (state: E2eeAccountPairingRequestState) =>
       Effect.gen(function* () {
-        const lookupId = requesterLookupIdOf(value.state) ?? state.lookupId;
         // Settings can approve the displayed code without ever opening the inbox.
         // Only this waiting entry binds the host's original to its discovery id.
         if (
@@ -781,11 +791,7 @@ export function makeAutomaticPairingRuntime(options: {
         }
         toAdmittedSyncing(value);
         yield* updateKeys(value);
-        if (lookupId) {
-          if (hasPendingApprovedSiblings(state, hint.workspaceId))
-            ensureSiblingSettlement(lookupId, value.context.expiresAt, hint.workspaceId);
-          else yield* releaseSettledPartialApproval(lookupId, state);
-        }
+        ensureSiblingSettlement(value, state);
         return snapshotRequester(value);
       });
     if (value.state._tag === 'Preparing') {
@@ -809,7 +815,25 @@ export function makeAutomaticPairingRuntime(options: {
           }
           targetOnly = true;
         }
-        if (retained?.status === 'waiting') return yield* Effect.fail(refuse('pairing-elsewhere'));
+        if (retained?.status === 'waiting') {
+          const expectedLookupId = retained.lookupId;
+          if (
+            !expectedLookupId ||
+            !runtime.cancelAccountPairing ||
+            retained.direction !== 'requester-shows' ||
+            !isSettledPartialApproval(retained) ||
+            ![...requesting.values()].some(
+              (other) =>
+                isRequesterAdmitted(other.state) &&
+                requesterLookupIdOf(other.state) === expectedLookupId
+            )
+          )
+            return yield* Effect.fail(refuse('pairing-elsewhere'));
+          yield* check();
+          yield* promise(() => runtime.cancelAccountPairing!({ expectedLookupId }));
+          stopSiblingSettlement(expectedLookupId);
+          yield* check();
+        }
         advanceRequester(value, 'Preparing', {
           _tag: 'Preparing',
           attempted: true,
@@ -914,20 +938,21 @@ export function makeAutomaticPairingRuntime(options: {
     return snapshotRequester(value);
   });
 
+  /** Each workspace's outcome, or null when the request ended before anything was signed. */
   const approveTick = Effect.fnUntraced(function* (value: ApproverEntry) {
     if (
       value.state._tag !== 'Authorizing' ||
       !runtime.approveAccountPairing ||
       (yield* expiresApprover(value))
     )
-      return;
+      return null;
     const authState = value.state;
     const row = yield* relay.read(value.context.id);
     if (!row) return yield* Effect.fail(refuse('pairing-tampered'));
     yield* checked(value.context, row);
     if (row.state === 'declined' || row.state === 'cancelled') {
       settleApproverTerminal(value, row.state);
-      return;
+      return null;
     }
     const result = yield* promise(() =>
       runtime.approveAccountPairing!({
@@ -941,11 +966,13 @@ export function makeAutomaticPairingRuntime(options: {
       (w) => w.workspaceId === value.context.workspaceId
     )?.outcome;
     if (outcome === 'admitted') {
-      yield* relay.exchange({ id: value.context.id, terminal: 'approved' });
       settleApproverTerminal(value, 'joined');
+      // The device is in. This only clears the announcement, which expires by itself.
+      yield* Effect.ignore(relay.exchange({ id: value.context.id, terminal: 'approved' }));
     } else if (value.state._tag === 'Authorizing') {
       advanceApprover(value, 'Authorizing', { ...value.state, phase: 'syncing' });
     }
+    return result;
   });
 
   const approverTick = Effect.fnUntraced(function* (
@@ -1062,6 +1089,25 @@ export function makeAutomaticPairingRuntime(options: {
     return yield* value.gate.withPermit(requesterTick(value));
   });
 
+  /** Remembers a newly listed announcement and the one it renews. Whoever saw that one in
+   * the window, or was notified of it, knows of this one. */
+  const remember = (context: AutomaticPairingContext) => {
+    const before = [...listed.values()].find(
+      (item) =>
+        item.gone !== undefined &&
+        item.context.workspaceId === context.workspaceId &&
+        item.context.deviceName === context.deviceName &&
+        // Answered here, that device was made to ask again.
+        approving.get(item.context.id)?.state._tag !== 'Terminal'
+    );
+    if (!before) return void listed.set(context.id, { context });
+    const { id } = before.context;
+    const shown = approving.has(id);
+    listed.delete(id);
+    listed.set(context.id, { context, replaces: shown ? id : before.replaces });
+    if (notified.delete(id) || shown) notified.set(context.id, context.expiresAt);
+  };
+
   const pending = Effect.fnUntraced(function* () {
     yield* check();
     if (!runtime.inspectAccountPairing || !runtime.approveAccountPairing) return [];
@@ -1079,21 +1125,31 @@ export function makeAutomaticPairingRuntime(options: {
       yield* expiresRequester(value);
     }
     for (const [id, expiry] of notified) if (expiry <= clock) notified.delete(id);
-    const rows = (yield* relay.pending()).slice(0, 10);
+    const rows = (yield* relay.pending()).slice(0, 10).flatMap((source) => {
+      const { data } = AutomaticPairingContextSchema.safeParse(source.context);
+      return data ? [{ source, c: data }] : [];
+    });
+    const read = yield* now;
+    for (const [id, item] of listed) {
+      if (rows.some(({ c }) => c.id === id)) {
+        delete item.gone;
+        continue;
+      }
+      item.gone ??= read;
+      if (read - item.gone > RENEWAL_GAP_MS || item.context.expiresAt <= read) listed.delete(id);
+    }
     const result: E2eeAutomaticPairingReview[] = [];
-    for (const source of rows) {
-      const parsed = AutomaticPairingContextSchema.safeParse(source.context);
+    for (const { source, c } of rows) {
       if (
-        !parsed.success ||
-        parsed.data.accountId !== account ||
-        parsed.data.expiresAt <= (yield* now) ||
-        parsed.data.expiresAt > (yield* now) + 600_000
+        c.accountId !== account ||
+        c.expiresAt <= (yield* now) ||
+        c.expiresAt > (yield* now) + 600_000
       )
         continue;
-      const c = parsed.data;
       if ([...requesting.values()].some((value) => value.context.id === c.id)) continue;
       const hint = workspace(c.workspaceId);
       if (!hint || hint.genesisHash !== c.genesisHash) continue;
+      if (!listed.has(c.id)) remember(c);
       const attempt = yield* Effect.result(
         Effect.gen(function* () {
           let value = approving.get(c.id);
@@ -1114,7 +1170,7 @@ export function makeAutomaticPairingRuntime(options: {
               if (notified.size < 10 && !notified.has(c.id)) {
                 notified.set(c.id, c.expiresAt);
                 try {
-                  options.notifyPending?.(c.id);
+                  options.notifyPending?.(c.id, c.deviceName);
                 } catch {
                   /* Notifications never gate approval. */
                 }
@@ -1163,6 +1219,7 @@ export function makeAutomaticPairingRuntime(options: {
           pairingString,
           nativeRequestId: preview.requestId,
           deviceName: preview.deviceName,
+          approximateLocation: preview.approximateLocation,
           requestedAt: preview.requestedAt,
           workspaces: [
             own,
@@ -1353,7 +1410,7 @@ export function makeAutomaticPairingRuntime(options: {
               !(value.state._tag === 'Authorizing' && value.state.phase === 'waiting'))
           )
             return yield* Effect.fail(refuse('pairing-tampered'));
-          yield* value.gate.withPermit(
+          return yield* value.gate.withPermit(
             Effect.gen(function* () {
               if (yield* expiresApprover(value))
                 return yield* Effect.fail(refuse('pairing-expired'));
@@ -1371,7 +1428,7 @@ export function makeAutomaticPairingRuntime(options: {
                   phase: 'waiting',
                 });
               }
-              yield* approveTick(value);
+              return yield* approveTick(value);
             })
           );
         })
@@ -1406,6 +1463,7 @@ export function makeAutomaticPairingRuntime(options: {
       approving.clear();
       announced.clear();
       notified.clear();
+      listed.clear();
       listeners.clear();
       syncReadWatches();
     },

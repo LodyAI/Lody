@@ -338,6 +338,16 @@ const shellStyles = stylex.create({
     fontVariantNumeric: 'tabular-nums',
     color: themeColors.mutedForeground,
   },
+  /** The plan gives way before the workspace's name does. */
+  switcherPlan: { flexShrink: 9999 },
+  /** A name with a line under it, as tall as the two need. */
+  switcherLines: {
+    display: 'grid',
+    minWidth: 0,
+    gridTemplateColumns: 'minmax(0, 1fr)',
+    paddingBlock: themeSpace[1.5],
+  },
+  switcherDetail: { color: themeColors.mutedForeground },
   /** Right-aligned circular unread badge on navigation rows (e.g. Bot). */
   navUnreadBadge: {
     marginLeft: 'auto',
@@ -671,6 +681,8 @@ export type LoroSidebarWorkspace = {
   encrypted?: boolean;
   /** Where the workspace lives or why it cannot open, in place of its plan. */
   note?: string;
+  /** What opening it takes first, on its own line under the name. */
+  detail?: ReactNode;
   /** Takes the workspace off the list, from its right-click menu. Its files stay. */
   onRemove?: () => void;
 };
@@ -938,6 +950,7 @@ export interface LoroSidebarProps {
 
   onWorkspaceSelected?: (workspaceId: string) => void;
   onCreateWorkspaceClicked?: () => void;
+  /** The switcher offers to invite people only where this is given. */
   onInviteClicked?: () => void;
   onLinkRepoClicked?: () => void;
   onHomeClicked?: () => void;
@@ -2140,6 +2153,12 @@ export const LoroSidebar = memo(function LoroSidebar({
                       !desktop && workspaceSlug
                         ? `/${encodeURIComponent(workspaceSlug)}/chat`
                         : undefined;
+                    const name = (
+                      <span {...stylex.props(themeStyles.row2)}>
+                        <span {...stylex.props(themeStyles.layout)}>{ws.name}</span>
+                        {ws.encrypted ? <EncryptedWorkspaceMark /> : null}
+                      </span>
+                    );
                     // The avatar carries identity, so the check moves to the
                     // row's trailing edge. ps-2/pe-8 replace the ps-8 selection
                     // indent: the 20px avatar and the action rows' 20px icon
@@ -2226,8 +2245,11 @@ export const LoroSidebar = memo(function LoroSidebar({
                             <span
                               className={cn(
                                 SIDEBAR_CAPTION_TEXT_CLASS,
-                                stylex.props(shellStyles.switcherMeta).className,
-                                stylex.props(shellStyles.clipped).className
+                                stylex.props(
+                                  shellStyles.switcherMeta,
+                                  shellStyles.clipped,
+                                  shellStyles.switcherPlan
+                                ).className
                               )}
                             >
                               {typeof ws.memberCount === 'number'
@@ -2248,10 +2270,22 @@ export const LoroSidebar = memo(function LoroSidebar({
                           ) : null
                         }
                       >
-                        <span {...stylex.props(themeStyles.row2)}>
-                          <span {...stylex.props(themeStyles.layout)}>{ws.name}</span>
-                          {ws.encrypted ? <EncryptedWorkspaceMark /> : null}
-                        </span>
+                        {ws.detail ? (
+                          <span {...stylex.props(shellStyles.switcherLines)}>
+                            {name}
+                            <span
+                              className={cn(
+                                SIDEBAR_CAPTION_TEXT_CLASS,
+                                stylex.props(shellStyles.clipped, shellStyles.switcherDetail)
+                                  .className
+                              )}
+                            >
+                              {ws.detail}
+                            </span>
+                          </span>
+                        ) : (
+                          name
+                        )}
                       </Menu.RadioItem>
                     );
 
@@ -2284,13 +2318,15 @@ export const LoroSidebar = memo(function LoroSidebar({
           </Menu.Item>
           {workspaceCloudActionsEnabled ? (
             <>
-              <Menu.Item
-                xstyle={shellStyles.switcherGap}
-                icon={Users}
-                onClick={() => onInviteClicked?.()}
-              >
-                {mergedLabels.inviteMembers}
-              </Menu.Item>
+              {onInviteClicked ? (
+                <Menu.Item
+                  xstyle={shellStyles.switcherGap}
+                  icon={Users}
+                  onClick={() => onInviteClicked()}
+                >
+                  {mergedLabels.inviteMembers}
+                </Menu.Item>
+              ) : null}
               <Menu.Item
                 xstyle={shellStyles.switcherGap}
                 icon={Link2}
@@ -2319,8 +2355,8 @@ export const LoroSidebar = memo(function LoroSidebar({
             icon={Archive}
             data-rail-workspace-archive=""
             onPointerEnter={preloadArchiveRoute}
- onFocus={preloadArchiveRoute}
- onClick={() => onArchiveClicked?.()}
+            onFocus={preloadArchiveRoute}
+            onClick={() => onArchiveClicked?.()}
           >
             {t('archive.title', 'Archive')}
           </Menu.Item>
@@ -3214,8 +3250,8 @@ export const LoroSidebar = memo(function LoroSidebar({
                   }
                   title={activeNav === 'archive' ? t('archive.leave', 'Leave Archive') : undefined}
                   active={activeNav === 'archive'}
- onPointerEnter={preloadArchiveRoute}
- onFocus={preloadArchiveRoute}
+                  onPointerEnter={preloadArchiveRoute}
+                  onFocus={preloadArchiveRoute}
                   onClick={
                     activeNav === 'archive'
                       ? () => {

@@ -282,8 +282,12 @@ export interface ChatLandingViewProps {
   footerSelector?: ReactNode;
   /** Node displayed below the input box (e.g., machine, agent) */
   bottomBar?: ReactNode;
+  /** Workspace prompts independent of the desktop composer and its error fallback. */
+  homeNotices?: ReactNode;
   /** Persistent notice rendered above the composer (e.g. free-plan limits). */
   composerNotice?: ReactNode;
+  /** Wait for the first notices before showing the centred greeting and boards. */
+  settling?: boolean;
   /** Inline composer status, used for validation and local context errors. */
   composerStatusMessage?: ReactNode;
   composerStatusTone?: 'error' | 'warning' | 'info';
@@ -428,7 +432,9 @@ export function ChatLandingView({
   topSelector,
   footerSelector,
   bottomBar,
+  homeNotices,
   composerNotice,
+  settling = false,
   composerStatusMessage,
   composerStatusTone = 'info',
   contextSwitch,
@@ -657,6 +663,7 @@ export function ChatLandingView({
       <div {...stylex.props(styles.fallbackDetail)}>{composerCrashed}</div>
       <textarea
         id={promptId}
+        data-keyboard-nav="composer"
         ref={promptRef as Ref<HTMLTextAreaElement>}
         value={submissionPending ? '' : promptValue}
         onChange={(event) => onPromptChange(event.target.value)}
@@ -801,10 +808,12 @@ export function ChatLandingView({
           </ErrorBoundary>
         )
       }
+      homeNotices={homeNotices}
       composer={composerNode}
       noMachineHint={noMachineHintNode}
       agentConfigHint={agentConfigHintNode}
       leftSidebarExpandSlot={leftSidebarExpandSlot}
+      settling={settling}
     />
   );
 }

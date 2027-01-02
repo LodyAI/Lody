@@ -11,6 +11,7 @@ import {
   currentWorkspaceSlugAtom,
 } from '@/atoms';
 import { runtimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
+import { localAgentEnabledAtom } from '@/atoms/local-probe';
 import { developerModeEnabledAtom, lodyAgentBetaEnabledAtom } from '@/atoms/settings';
 import { installCloudHttpPort } from '@/lib/cloud-http-port';
 import {
@@ -483,11 +484,17 @@ function MachinesCatalogFixture({
   allPrivate = false,
   initialSelectedMachineId = previewSourceId,
   tab = 'machines',
+  encrypted = false,
+  empty = false,
 }: {
   /** The page to open over the machine fixture (Machines, Projects or AI Providers). */
   tab?: SettingsTabId;
   allPrivate?: boolean;
   initialSelectedMachineId?: MachineId | null;
+  /** An encrypted workspace, with a host that can turn on agents on this computer. */
+  encrypted?: boolean;
+  /** No machine is connected. */
+  empty?: boolean;
 }) {
   useLayoutEffect(() => {
     const originalFetch = window.fetch;
@@ -521,8 +528,26 @@ function MachinesCatalogFixture({
       ...parent,
       kind: 'cloud' as const,
       cloudApi: allPrivate ? privatePreviewCloudApi : previewCloudApi,
+      // Partial host: only what turning agents on and connecting a machine asks for.
+      ...(encrypted && {
+        e2eeWorkspaces: {
+          runtime: {
+            status: async () => ({ hasDeviceCredential: true }),
+            prepareLocalAgent: async () => ({
+              pairingSessionId: 'preview',
+              protection: 'file',
+              admitted: false,
+            }),
+            admitLocalAgent: async () => ({ admitted: true, ready: true }),
+            beginRemoteMachinePairing: async () => {},
+            inspectRemoteMachinePairing: async () => {},
+            approveRemoteMachinePairing: async () => {},
+            cancelRemoteMachinePairing: async () => {},
+          },
+        } as never,
+      }),
     }),
-    [parent, allPrivate]
+    [parent, allPrivate, encrypted]
   );
   const [store] = useState(() => {
     const next = createStore();
@@ -567,7 +592,7 @@ function MachinesCatalogFixture({
     const runtime = {
       workspaceId: previewWorkspaceId,
       workspaceSlug: 'lody',
-      contentMode: 'plaintext',
+      contentMode: encrypted ? 'e2ee' : 'plaintext',
       accountId: previewOwnerId,
       repo: {
         openFlockDoc: async () => ({
@@ -630,12 +655,12 @@ function MachinesCatalogFixture({
     next.set(
       machineMetaCacheAtom,
       Object.fromEntries(
-        [...previewMachines, ...(allPrivate ? [] : [previewTeammateMachine])].map((machine) => [
-          getMachineRoomId(machine.id),
-          machine,
-        ])
+        (empty ? [] : [...previewMachines, ...(allPrivate ? [] : [previewTeammateMachine])]).map(
+          (machine) => [getMachineRoomId(machine.id), machine]
+        )
       )
     );
+    next.set(localAgentEnabledAtom, encrypted);
     next.set(lodyPresenceSyncStateAtom, 'synced');
     next.set(lodyPresenceNowMsAtom, getServerNow());
     next.set(
@@ -723,6 +748,7 @@ function SettingsModalStory({
   solo = false,
   noneShared = false,
   machinesListOnly = false,
+  noMachines = false,
   encrypted = false,
   queriesOverride,
 }: {
@@ -735,6 +761,7 @@ function SettingsModalStory({
   noneShared?: boolean;
   /** Start on the Machines fleet list instead of opening a specific machine detail. */
   machinesListOnly?: boolean;
+  noMachines?: boolean;
   encrypted?: boolean;
   queriesOverride?: Record<string, unknown>;
 }) {
@@ -753,6 +780,8 @@ function SettingsModalStory({
             initialSelectedMachineId={
               machinesListOnly || tab !== 'machines' ? null : previewSourceId
             }
+            encrypted={encrypted}
+            empty={noMachines}
           />
         ) : (
           <CloudPreviewPlatform queriesOverride={queriesOverride}>
@@ -853,6 +882,36 @@ export const MachinesSoloWorkspace: Story = {
  * than claiming no machine is connected. */
 export const MachinesNoneShared: Story = {
   render: () => <SettingsModalStory tab="machines" noneShared />,
+};
+
+/** The desktop app, whose agents run no workspace that this story opens. */
+const agentsOffHere = () => {
+  window.__LODY_ELECTRON__ = true;
+  window.ipc = {
+    invoke: async (channel) =>
+      channel === 'cli.getState'
+        ? { phase: 'running', localAgentEnabled: true, runtime: { connectedWorkspaces: [] } }
+        : undefined,
+    on: () => () => {},
+    send: () => {},
+  };
+  return () => {
+    delete window.__LODY_ELECTRON__;
+    delete window.ipc;
+  };
+};
+
+/** An encrypted workspace with other machines, while this computer runs no agents for it: they
+ * can be turned on here after Hide on Home, too. */
+export const MachinesAgentsOff: Story = {
+  beforeEach: agentsOffHere,
+  render: () => <SettingsModalStory tab="machines" solo encrypted machinesListOnly />,
+};
+
+/** The same before any machine runs agents. */
+export const MachinesAgentsOffEmpty: Story = {
+  beforeEach: agentsOffHere,
+  render: () => <SettingsModalStory tab="machines" solo encrypted noMachines machinesListOnly />,
 };
 
 export const PromptsTab: Story = {

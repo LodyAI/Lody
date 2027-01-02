@@ -1,23 +1,32 @@
 import * as stylex from '@stylexjs/stylex';
-import { useEffect, useRef, useState } from 'react';
-import { toast } from '@/lib/toast';
+import { FileKey, Fingerprint, KeyRound, LaptopMinimal, LifeBuoy, LockKeyhole } from 'lucide-react';
+import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Alert } from '@lody/ui/alert';
 import { Button } from '@lody/ui/button';
-import { Dialog } from '@/ui/dialog';
-import { Field as UiField } from '@lody/ui/field';
-import { Input } from '@lody/ui/input';
-import { Spinner } from '@lody/ui/spinner';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { space, text as type } from '@lody/ui/tokens/scales.stylex';
-import { E2eeDiagnosticCode } from '@/components/e2ee-diagnostic-code';
-import { E2eeLostAllRecovery, type E2eeLostAllRecoveryProps } from './e2ee-lost-all-recovery';
+import { text as type } from '@lody/ui/tokens/scales.stylex';
+import type { RecoveryUnlockMethod } from '@/components/settings/e2ee/recovery-port';
+import { useIsHandheldScanner } from '@/hooks/use-mobile';
+import { useStepTrail } from '@/hooks/use-step-trail';
+import { isElectronRenderer } from '@/lib/electron';
+import { hasWorkspaceRole } from '@/lib/has-workspace-role';
+import { getLodyOrigin } from '@/lib/lody-urls';
+import { openExternalUrl } from '@/lib/native-browser';
+import { E2eeGuideSteps } from '../e2ee/e2ee-guide-steps';
+import { E2eePairingPage } from '../e2ee/e2ee-pairing-page';
+import { E2eeProblemLine } from '../e2ee/e2ee-problem-line';
+import { E2eeRecoveryChoice } from '../e2ee/e2ee-recovery-choice';
+import { E2eeRestoredStep } from '../e2ee/e2ee-restored-step';
+import { E2eeSetupList } from '../e2ee/e2ee-setup-list';
+import { E2eeStep } from '../e2ee/e2ee-step';
+import { E2eeTypeRecoveryStep } from '../e2ee/e2ee-type-recovery-step';
+import { E2eeWaitingLine } from '../e2ee/e2ee-waiting-line';
+import { E2eeWhoCanHelpStep } from '../e2ee/e2ee-who-can-help-step';
+import { passkeyMayOpen, type E2eeDeviceRecovery } from './e2ee-device-recovery';
+import { opensHere } from './e2ee-opens-here';
+import { E2eeRemovalConfirm } from './e2ee-removal-confirm';
+import { restoreFromBackup, type RestoreOutcome } from './e2ee-restore-from-backup';
 import type { E2eeWorkspaceRemoval } from './e2ee-workspace-removal';
-
-/** After this long the submit button explains that the server is still answering. */
-export const LOST_ACCESS_SLOW_MS = 10_000;
-/** After this long a removal stops waiting: the workspace list decides, else unknown. */
-export const LOST_ACCESS_BOUND_MS = 30_000;
 
 export interface E2eeLostAccessProps {
   workspaceId: string;
@@ -25,477 +34,370 @@ export interface E2eeLostAccessProps {
   /** The account role from the workspace list. It only chooses which path to show;
    * the server checks ownership and billing on submit. Undefined while unknown. */
   accountRole: string | undefined;
+  /** Who is signed in here. */
+  me?: { id: string; name?: string | null; email?: string };
   /** Present where this host can restore from a backup. */
-  recovery?: Omit<E2eeLostAllRecoveryProps, 'workspaceId' | 'onNoBackup'>;
+  recovery?: E2eeDeviceRecovery;
+  /** A browser whose host opens the person's recovery in a window of its own. Resolves to
+   * whether that let this device in. */
+  onBrowserRecovery?: () => Promise<boolean>;
   /** Absent on hosts without account workspaces (local-only). */
   removal?: E2eeWorkspaceRemoval;
-  /** Leave the waiting page; the pending request and this device's keys stay. */
-  onBackToWorkspaces: () => void;
+  /** Leave the waiting page; the pending request and this device's keys stay. Absent where
+   * no other workspace opens here. */
+  onBackToWorkspaces?: () => void;
+  onOpenWorkspace?: (workspaceId: string) => void;
+  onCreateWorkspace?: () => void;
   /** The workspace is no longer on this account: go somewhere usable. */
   onRemoved: () => void;
 }
 
-type Step = 'restore' | 'lost' | 'confirm';
-type Refusal = 'not-owner' | 'billing' | 'other';
-type Phase =
-  | { kind: 'idle' }
-  | { kind: 'submitting'; slow: boolean }
-  | { kind: 'unknown' }
-  | { kind: 'refused'; reason: Refusal; detail?: string }
-  | { kind: 'removed' };
-
-/** A definite server refusal, or null when the outcome is unknown (transport failure,
- * timeout, unclassified server error). Only the server's answer refuses; a missing
- * status never does. */
-export function workspaceRemovalRefusal(
-  error: unknown
-): { reason: Refusal; detail?: string } | null {
-  if (!error || typeof error !== 'object') return null;
-  const value = error as { status?: unknown; code?: unknown; message?: unknown };
-  const status = typeof value.status === 'number' ? value.status : undefined;
-  const code = typeof value.code === 'string' ? value.code : '';
-  const message = typeof value.message === 'string' ? value.message : '';
-  if (status === undefined) return null;
-  if (/billing|subscription/i.test(`${code} ${message}`))
-    return { reason: 'billing', ...(code || message ? { detail: code || message } : {}) };
-  if (status === 403) return { reason: 'not-owner' };
-  if (status >= 400 && status < 500 && status !== 408 && status !== 429)
-    return { reason: 'other', ...(code || message ? { detail: code || message } : {}) };
-  return null;
-}
-
+type Step = 'ask' | 'typed' | 'browser' | 'restored' | 'help' | 'locked' | 'delete';
 const styles = stylex.create({
-  root: { display: 'flex', flexDirection: 'column', gap: space[3], textAlign: 'start' },
-  heading: { margin: 0, fontSize: type.headlineSize, fontWeight: 600 },
-  subheading: { margin: 0, fontSize: type.subheadlineSize, fontWeight: 600 },
-  body: { margin: 0 },
-  lead: { margin: 0, color: colors.secondaryLabel, fontSize: type.subheadlineSize },
-  field: { display: 'flex', flexDirection: 'column', gap: space[1] },
-  actions: {
-    display: 'flex',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    gap: space[2],
-    flexWrap: 'wrap',
+  lead: {
+    margin: 0,
+    color: colors.secondaryLabel,
+    fontSize: type.subheadlineSize,
+    lineHeight: type.subheadlineLeading,
   },
-  end: { display: 'flex', gap: space[2], flexWrap: 'wrap', marginInlineStart: 'auto' },
+  // Room for what a restore says, so that the choices never move under the pointer.
+  status: { minHeight: `calc(3 * ${type.subheadlineLeading})` },
 });
 
-/** "Cannot approve on another device": restore from a configured backup first, then
- * say plainly that the content cannot be recovered, and only then offer the ordinary
- * owner deletion or member leave. Every removal outcome is reported as the server or
- * the workspace list confirms it; an unanswered one stays unknown. */
-export function E2eeLostAccess(props: E2eeLostAccessProps) {
-  const { t } = useTranslation();
-  const [step, setStep] = useState<Step>(props.recovery ? 'restore' : 'lost');
-  const [kind, setKind] = useState<'delete' | 'leave'>('delete');
-  const name = props.workspaceName ?? '';
-  const owner =
-    props.accountRole === undefined
-      ? undefined
-      : props.accountRole.split(',').some((role) => role.trim() === 'owner');
-
-  if (step === 'restore')
-    return (
-      <div data-testid="e2ee-lost-access-restore" {...stylex.props(styles.root)}>
-        {props.recovery ? (
-          <E2eeLostAllRecovery
-            workspaceId={props.workspaceId}
-            {...props.recovery}
-            onNoBackup={() => setStep('lost')}
-            onBack={props.onBackToWorkspaces}
-          />
-        ) : null}
-      </div>
-    );
-
-  if (step === 'confirm' && props.removal)
-    return (
-      <RemovalConfirm
-        kind={kind}
-        workspaceId={props.workspaceId}
-        workspaceName={name}
-        removal={props.removal}
-        onCancel={() => setStep('lost')}
-        onLeaveInstead={() => setKind('leave')}
-        onRemoved={props.onRemoved}
-      />
-    );
-
-  return (
-    <div data-testid="e2ee-lost-access-lost" {...stylex.props(styles.root)}>
-      <h3 {...stylex.props(styles.heading)}>
-        {t('e2ee.lostAccess.lost.title', { workspace: name })}
-      </h3>
-      <p {...stylex.props(styles.body)}>{t('e2ee.lostAccess.lost.body')}</p>
-      <Alert.Root>
-        <Alert.Description>{t('e2ee.lostAccess.lost.otherDevice')}</Alert.Description>
-      </Alert.Root>
-      {!props.recovery && <p {...stylex.props(styles.lead)}>{t('e2ee.lostAccess.noRestore')}</p>}
-      {owner === undefined ? (
-        <div {...stylex.props(styles.root)}>
-          <p {...stylex.props(styles.lead)}>{t('e2ee.lostAccess.roleUnknown')}</p>
-          {(props.removal || props.recovery?.onCheck) && (
-            <div>
-              <Button
-                variant="secondary"
-                size="small"
-                data-testid="e2ee-lost-access-check-again"
-                onClick={() => {
-                  props.removal?.refresh();
-                  props.recovery?.onCheck?.();
-                }}
-              >
-                {t('e2ee.failure.action.refresh')}
-              </Button>
-            </div>
-          )}
-        </div>
-      ) : (
-        <>
-          <h4
-            {...stylex.props(styles.subheading)}
-            data-lost-access-role={owner ? 'owner' : 'member'}
-          >
-            {t(owner ? 'e2ee.lostAccess.owner.title' : 'e2ee.lostAccess.member.title')}
-          </h4>
-          <p {...stylex.props(styles.lead)}>
-            {t(
-              owner
-                ? 'e2ee.lostAccess.owner.help'
-                : props.removal?.canLeave
-                  ? 'e2ee.lostAccess.member.help'
-                  : 'workspace.danger.leaveWorkspace.encryptedMemberGuidance'
-            )}
-          </p>
-        </>
-      )}
-      <div {...stylex.props(styles.actions)}>
-        {props.recovery && (
-          <Button variant="link" onClick={() => setStep('restore')}>
-            {t('e2ee.lostAccess.tryRestore')}
-          </Button>
-        )}
-        <div {...stylex.props(styles.end)}>
-          <Button variant="secondary" onClick={props.onBackToWorkspaces}>
-            {t('e2ee.lostAccess.back')}
-          </Button>
-          {owner !== undefined && props.removal && (owner || props.removal.canLeave) && (
-            <Button
-              variant="secondary"
-              tone="destructive"
-              data-testid={owner ? 'e2ee-lost-access-delete' : 'e2ee-lost-access-leave'}
-              onClick={() => {
-                setKind(owner ? 'delete' : 'leave');
-                setStep('confirm');
-              }}
-            >
-              {t(owner ? 'e2ee.lostAccess.delete' : 'e2ee.lostAccess.leave')}
-            </Button>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function RemovalConfirm({
-  kind,
+/** No other device is at hand: one question finds what still helps. It names every recovery
+ * method that may work here, and only the press on one starts it. Then come the people who
+ * can help, and only an owner whom nobody can help is offered the ordinary deletion. Going
+ * back changes nothing: the pending request, this device's keys and any recovery material
+ * stay as they were. */
+export function E2eeLostAccess({
   workspaceId,
   workspaceName,
+  accountRole,
+  me,
+  recovery,
+  onBrowserRecovery,
   removal,
-  onCancel,
-  onLeaveInstead,
+  onOpenWorkspace,
+  onCreateWorkspace,
   onRemoved,
-}: {
-  kind: 'delete' | 'leave';
-  workspaceId: string;
-  workspaceName: string;
-  removal: E2eeWorkspaceRemoval;
-  onCancel: () => void;
-  onLeaveInstead: () => void;
-  onRemoved: () => void;
+  onBack,
+  onBackToWorkspaces,
+  restored,
+  code,
+}: E2eeLostAccessProps & {
+  /** Back from the first step. */
+  onBack: () => void;
+  /** What a recovery that started on the page before came to so far. */
+  restored?: RestoreOutcome;
+  /** This device's own code, for a browser that asks for it. */
+  code?: ReactNode;
 }) {
   const { t } = useTranslation();
-  const [typed, setTyped] = useState('');
-  const [phase, setPhase] = useState<Phase>({ kind: 'idle' });
-  const submitting = phase.kind === 'submitting';
-  const live = useRef(true);
-  const attempt = useRef(0);
-  const timers = useRef<ReturnType<typeof setTimeout>[]>([]);
-  const clearTimers = () => {
-    for (const timer of timers.current) clearTimeout(timer);
-    timers.current = [];
+  const handheld = useIsHandheldScanner();
+  const others = removal?.people?.(workspaceId).filter(({ userId }) => userId !== me?.id) ?? [];
+  const listsPeople = Boolean(removal?.people?.(workspaceId).length);
+  const isOwner = accountRole !== undefined && hasWorkspaceRole(accountRole, 'owner');
+  const helpStep = isOwner && listsPeople && others.length === 0 ? 'locked' : 'help';
+  const mayRecover = recovery ? recovery.plan?.hasVault !== false : Boolean(onBrowserRecovery);
+  /** With a single answer left, there is nothing to ask. */
+  const first = mayRecover || onBackToWorkspaces ? 'ask' : helpStep;
+  const trail = useStepTrail<Step>(restored?.results ? 'restored' : restored ? 'ask' : first);
+  /** The last recovery tried here; until then the one from the page before counts. */
+  const [tried, setTried] = useState<{ outcome?: RestoreOutcome }>();
+  /** Once this workspace opens here, nothing is left to try, or to go back to. */
+  const opened = [tried?.outcome, restored].find((item) => opensHere(item, workspaceId));
+  const outcome = opened ?? (tried ? tried.outcome : restored);
+  const [opening, setOpening] = useState<RecoveryUnlockMethod | null>(null);
+  const workspace = workspaceName || t('e2ee.join.unnamed');
+  const email = me?.email || t('e2ee.letIn.sameAccount');
+  const error = outcome && !outcome.results ? outcome.error : null;
+  const device = handheld ? 'phone' : 'computer';
+
+  /** A failure belongs to the step it happened at; what was restored stays true. */
+  const forgetFailure = () => {
+    if (!outcome?.results) setTried({});
   };
-  useEffect(() => {
-    live.current = true;
-    return () => {
-      live.current = false;
-      clearTimers();
-    };
-  }, []);
-  // A confirmed removal stands even if refreshing the list fails afterwards.
-  const refreshList = () => {
-    try {
-      removal.refresh();
-    } catch (error) {
-      console.warn('Workspace list refresh failed', error);
-    }
+  const go = (step: Step, over?: Step) => {
+    forgetFailure();
+    trail.go(step, over);
   };
-  const removed = () => {
-    clearTimers();
-    setPhase({ kind: 'removed' });
-    refreshList();
+  const back = () => {
+    forgetFailure();
+    (trail.back ?? onBack)();
   };
-  /** The dialog is gone, so nothing but a toast can say it worked. */
-  const removedAfterClose = () => {
-    toast.success(
-      t(kind === 'delete' ? 'e2ee.lostAccess.deleted' : 'e2ee.lostAccess.left', {
-        workspace: workspaceName,
-      })
-    );
-    refreshList();
+  const restore = async (method: RecoveryUnlockMethod, password?: string) => {
+    if (!recovery || opening) return;
+    setOpening(method);
+    setTried({});
+    let shown = false;
+    const next = await restoreFromBackup(recovery.restore, method, password, (soFar) => {
+      setTried({ outcome: soFar });
+      // Once: whoever goes back meanwhile stays there until all is done.
+      if (!shown) trail.go('restored');
+      shown = true;
+    });
+    setOpening(null);
+    setTried({ outcome: next });
+    if (next.results) trail.go('restored');
+    // Whatever stopped a passkey or a file, the other ways on stand beside it.
+    else trail.go(method === 'password' ? 'typed' : 'ask', 'restored');
   };
-  /** The workspace list settles an unanswered or failed request. */
-  const reconcile = async (own: number, refusal: ReturnType<typeof workspaceRemovalRefusal>) => {
-    const listed = await removal.listed(workspaceId);
-    if (!live.current && attempt.current === own) {
-      if (listed === false) removedAfterClose();
-      else
-        toast.error(
-          t(
-            refusal
-              ? refusal.reason === 'billing'
-                ? 'e2ee.lostAccess.refused.billing'
-                : 'e2ee.lostAccess.refused.other'
-              : 'e2ee.lostAccess.unknown'
+  const restoreInWindow = async () => {
+    if (!(await onBrowserRecovery?.())) return;
+    // Only the workspace itself can say how much that window opened.
+    setTried({ outcome: { results: [], progress: 'running' } });
+    trail.go('restored');
+  };
+  const methods = recovery?.plan?.methods;
+  const here = recovery && passkeyMayOpen(recovery);
+  // This app cannot use a passkey on Windows and Linux; a browser there can.
+  const inBrowser = !here && methods?.hasPasskey !== false && isElectronRenderer() && code;
+  const listed = methods && !here && !inBrowser;
+  const onlyPassword = listed && methods.hasPassword && !methods.hasFile;
+  const passwordMayOpen = recovery && mayRecover && methods?.hasPassword !== false;
+  const fileMayOpen = recovery && mayRecover && methods?.hasFile !== false;
+  /** The account's only method is a passkey, which nothing here can use. */
+  const passkeyElsewhere =
+    recovery && mayRecover && !here && !inBrowser && !passwordMayOpen && !fileMayOpen;
+  const help = () => go(helpStep);
+
+  const quiet = (label: string, onClick: () => void, testId?: string) => (
+    <Button
+      variant="ghost"
+      size="small"
+      data-testid={testId}
+      disabled={opening !== null}
+      onClick={onClick}
+    >
+      {t(label)}
+    </Button>
+  );
+
+  // Restoring can still fail after its first results are here.
+  const step = opened
+    ? 'restored'
+    : trail.step === 'restored' && !outcome?.results
+      ? 'ask'
+      : trail.step;
+  const view = (): ReactNode => {
+    switch (step) {
+      case 'ask': {
+        const passkey = mayRecover && (here || inBrowser) && (
+          <E2eeRecoveryChoice
+            icon={Fingerprint}
+            title={t('e2ee.recovery.passkey')}
+            text={!here && t('e2ee.away.recovery.inBrowser')}
+            method={here ? 'passkey' : undefined}
+            disabled={opening !== null}
+            onClick={
+              here
+                ? () => void restore('passkey')
+                : () => {
+                    void openExternalUrl(`${getLodyOrigin()}/login`);
+                    go('browser');
+                  }
+            }
+          />
+        );
+        return (
+          <E2eeStep testId="e2ee-lost-access-ask" title={t('e2ee.away.ask.title')}>
+            <E2eeSetupList testId="e2ee-lost-access-choices">
+              {/* That window names the methods itself. */}
+              {!recovery && onBrowserRecovery && (
+                <E2eeRecoveryChoice
+                  icon={KeyRound}
+                  title={t('e2ee.away.ask.recovery')}
+                  text={t('e2ee.away.ask.recoveryHelp')}
+                  disabled={opening !== null}
+                  onClick={() => void restoreInWindow()}
+                />
+              )}
+              {here && passkey}
+              {passwordMayOpen && (
+                <E2eeRecoveryChoice
+                  icon={LockKeyhole}
+                  title={t('e2ee.recovery.passwordLabel')}
+                  method="password"
+                  disabled={opening !== null}
+                  onClick={() => go('typed')}
+                />
+              )}
+              {fileMayOpen && (
+                <E2eeRecoveryChoice
+                  icon={FileKey}
+                  title={t('e2ee.recovery.file')}
+                  method="file"
+                  disabled={opening !== null}
+                  // The host's file chooser needs the press itself.
+                  onClick={() => void restore('file')}
+                />
+              )}
+              {!here && passkey}
+              {/* The page before is where another device lets this one in. */}
+              <E2eeRecoveryChoice
+                icon={LaptopMinimal}
+                title={t('e2ee.away.ask.device', { workspace })}
+                text={t('e2ee.away.ask.deviceOpens', { workspace })}
+                disabled={opening !== null}
+                onClick={onBack}
+              />
+              <E2eeRecoveryChoice
+                icon={LifeBuoy}
+                title={t('e2ee.away.ask.none')}
+                text={t(
+                  helpStep === 'help' ? 'e2ee.away.ask.whoCanHelp' : 'e2ee.away.ask.noneHelp'
+                )}
+                disabled={opening !== null}
+                onClick={help}
+              />
+            </E2eeSetupList>
+            {mayRecover && (
+              <div {...stylex.props(styles.status)}>
+                {opening ? (
+                  <E2eeWaitingLine>{t('e2ee.lostAll.unlocking')}</E2eeWaitingLine>
+                ) : error ? (
+                  <E2eeProblemLine>{t(error)}</E2eeProblemLine>
+                ) : (
+                  passkeyElsewhere && (
+                    <p {...stylex.props(styles.lead)}>{t('e2ee.recovery.passkeyOnlyElsewhere')}</p>
+                  )
+                )}
+              </div>
+            )}
+          </E2eeStep>
+        );
+      }
+      case 'typed': {
+        const useFile = listed && methods.hasFile;
+        return (
+          <E2eeTypeRecoveryStep
+            workspaceName={workspace}
+            busy={opening !== null}
+            error={error}
+            onPassword={(password) => void restore('password', password)}
+            otherLabel={t(
+              onlyPassword
+                ? 'e2ee.away.ask.whoCanHelp'
+                : useFile
+                  ? 'e2ee.failure.action.recovery'
+                  : 'e2ee.away.typed.other'
+            )}
+            onOther={onlyPassword ? help : useFile ? () => void restore('file') : () => go('ask')}
+          />
+        );
+      }
+      case 'browser':
+        return (
+          <E2eeStep
+            testId="e2ee-lost-access-browser"
+            title={t('e2ee.away.browser.title', { workspace })}
+            note={t('e2ee.away.browser.note')}
+            links={quiet('e2ee.away.browser.fails', () => go('ask'))}
+          >
+            <E2eeGuideSteps
+              steps={[
+                t('e2ee.away.browser.signIn', { email }),
+                t('e2ee.away.browser.open', { workspace }),
+                t('e2ee.away.browser.paste'),
+              ]}
+            />
+            {code}
+          </E2eeStep>
+        );
+      case 'restored':
+        return (
+          <E2eeRestoredStep
+            results={outcome?.results ?? []}
+            progress={outcome?.results && outcome.progress}
+            workspaceId={workspaceId}
+            workspaceName={workspace}
+            busy={recovery?.checking}
+            onOpen={(open) => recovery?.onRecovered(open)}
+            onOpenOther={onOpenWorkspace}
+            onCheck={() => recovery?.onCheck?.()}
+            onAgain={() => go('ask', 'restored')}
+            onHelp={help}
+          />
+        );
+      case 'help':
+        if (accountRole === undefined)
+          return (
+            <E2eeStep
+              testId="e2ee-who-can-help"
+              title={t('e2ee.away.unknownRole.title')}
+              text={t('e2ee.away.unknownRole.text', { workspace })}
+              actions={
+                <Button
+                  size="large"
+                  data-testid="e2ee-lost-access-check-again"
+                  onClick={() => {
+                    removal?.refresh();
+                    recovery?.onCheck?.();
+                  }}
+                >
+                  {t('e2ee.lostAccess.retry')}
+                </Button>
+              }
+            />
+          );
+        return (
+          <E2eeWhoCanHelpStep
+            workspaceName={workspace}
+            role={accountRole}
+            me={me?.name || email}
+            others={others}
+            handheld={handheld}
+            onNobody={() => go('locked')}
+          />
+        );
+      case 'locked':
+        return (
+          <E2eeStep
+            testId="e2ee-lost-access-lost"
+            title={t('e2ee.away.locked.title', { workspace })}
+            text={t(`e2ee.away.locked.text.${device}`)}
+            note={t('e2ee.away.locked.note')}
+            actions={
+              <>
+                {onCreateWorkspace && (
+                  <Button size="large" onClick={onCreateWorkspace}>
+                    {t('e2ee.away.locked.create')}
+                  </Button>
+                )}
+                {onBackToWorkspaces && (
+                  <Button
+                    size="large"
+                    variant={onCreateWorkspace ? 'secondary' : 'primary'}
+                    onClick={onBackToWorkspaces}
+                  >
+                    {t('e2ee.away.locked.later')}
+                  </Button>
+                )}
+              </>
+            }
+            links={
+              removal &&
+              quiet('e2ee.lostAccess.delete', () => go('delete'), 'e2ee-lost-access-delete')
+            }
+          />
+        );
+      case 'delete':
+        return (
+          removal && (
+            <E2eeRemovalConfirm
+              workspaceId={workspaceId}
+              workspaceName={workspaceName ?? ''}
+              removal={removal}
+              onCancel={() => go('locked')}
+              onRemoved={onRemoved}
+            />
           )
         );
     }
-    if (!live.current || attempt.current !== own) return;
-    if (listed === false) return removed();
-    clearTimers();
-    setPhase(refusal ? { kind: 'refused', ...refusal } : { kind: 'unknown' });
   };
-  const submit = () => {
-    const own = ++attempt.current;
-    clearTimers();
-    setPhase({ kind: 'submitting', slow: false });
-    timers.current.push(
-      setTimeout(() => {
-        if (live.current && attempt.current === own) setPhase({ kind: 'submitting', slow: true });
-      }, LOST_ACCESS_SLOW_MS),
-      setTimeout(() => {
-        if (live.current && attempt.current === own) void reconcile(own, null);
-      }, LOST_ACCESS_BOUND_MS)
-    );
-    void removal.submit(kind, workspaceId).then(
-      () => {
-        // A late success is still the truth, even after the page reported unknown.
-        if (live.current) removed();
-        else removedAfterClose();
-      },
-      (error: unknown) => {
-        if (attempt.current !== own) return;
-        void reconcile(own, workspaceRemovalRefusal(error));
-      }
-    );
-  };
-
-  if (phase.kind === 'removed')
-    return (
-      <div data-testid="e2ee-lost-access-removed" {...stylex.props(styles.root)}>
-        <h3 {...stylex.props(styles.heading)}>
-          {t(kind === 'delete' ? 'e2ee.lostAccess.deleted' : 'e2ee.lostAccess.left', {
-            workspace: workspaceName,
-          })}
-        </h3>
-        <Alert.Root tone="success">
-          <Alert.Description>{t('e2ee.lostAccess.removedFromList')}</Alert.Description>
-        </Alert.Root>
-        {kind === 'delete' && (
-          <p {...stylex.props(styles.lead)}>{t('e2ee.lostAccess.cleanupPending')}</p>
-        )}
-        <div {...stylex.props(styles.actions)}>
-          <div {...stylex.props(styles.end)}>
-            <Button onClick={onRemoved}>{t('e2ee.lostAccess.continue')}</Button>
-          </div>
-        </div>
-      </div>
-    );
-
-  const nameMatches =
-    kind === 'leave' || (workspaceName.trim().length > 0 && typed === workspaceName);
   return (
-    <div
-      data-testid="e2ee-lost-access-confirm"
-      data-lost-access-phase={phase.kind}
-      {...stylex.props(styles.root)}
-    >
-      <h3 {...stylex.props(styles.heading)}>
-        {t(kind === 'delete' ? 'e2ee.lostAccess.confirmDelete' : 'e2ee.lostAccess.confirmLeave', {
-          workspace: workspaceName,
-        })}
-      </h3>
-      {kind === 'delete' ? (
-        <>
-          <Alert.Root tone="danger">
-            <Alert.Description>
-              {t('workspace.danger.deleteWorkspace.encryptedLoss')}
-            </Alert.Description>
-            <Alert.Description>
-              {t('workspace.danger.deleteWorkspace.encryptedDownloaded')}
-            </Alert.Description>
-          </Alert.Root>
-          <p {...stylex.props(styles.lead)}>{t('e2ee.lostAccess.cleanupNotice')}</p>
-          <div {...stylex.props(styles.field)}>
-            <UiField.Label htmlFor="e2ee-lost-access-name">
-              {t('workspace.danger.deleteWorkspace.typeToConfirm', { workspace: workspaceName })}
-            </UiField.Label>
-            <Input
-              id="e2ee-lost-access-name"
-              value={typed}
-              disabled={submitting}
-              onChange={(event) => setTyped(event.target.value)}
-              placeholder={t('workspace.danger.deleteWorkspace.inputPlaceholder')}
-            />
-          </div>
-        </>
-      ) : (
-        <p {...stylex.props(styles.lead)}>
-          {t('workspace.danger.leaveWorkspace.encryptedDescription')}
-        </p>
-      )}
-      {phase.kind === 'unknown' && (
-        <Alert.Root tone="warning" data-testid="e2ee-lost-access-unknown">
-          <Alert.Description>
-            {t('e2ee.lostAccess.unknown', { workspace: workspaceName })}
-          </Alert.Description>
-        </Alert.Root>
-      )}
-      {phase.kind === 'refused' && (
-        <Alert.Root tone="danger" data-testid="e2ee-lost-access-refused">
-          <Alert.Description>
-            {t(
-              phase.reason === 'not-owner'
-                ? kind === 'delete'
-                  ? 'e2ee.lostAccess.refused.notOwner'
-                  : 'e2ee.lostAccess.refused.leave'
-                : phase.reason === 'billing'
-                  ? 'e2ee.lostAccess.refused.billing'
-                  : 'e2ee.lostAccess.refused.other'
-            )}
-          </Alert.Description>
-          {phase.detail && <E2eeDiagnosticCode code={phase.detail} />}
-        </Alert.Root>
-      )}
-      {submitting && phase.slow && (
-        <p role="status" {...stylex.props(styles.lead)}>
-          {t('e2ee.lostAccess.slow')}
-        </p>
-      )}
-      <div {...stylex.props(styles.actions)}>
-        {phase.kind === 'refused' &&
-          phase.reason === 'not-owner' &&
-          kind === 'delete' &&
-          removal.canLeave && (
-            <Button
-              variant="link"
-              onClick={() => {
-                setPhase({ kind: 'idle' });
-                onLeaveInstead();
-              }}
-            >
-              {t('e2ee.lostAccess.leave')}
-            </Button>
-          )}
-        <div {...stylex.props(styles.end)}>
-          <Button variant="secondary" onClick={onCancel}>
-            {t('common.cancel')}
-          </Button>
-          <Button
-            variant="destructive"
-            data-testid="e2ee-lost-access-submit"
-            disabled={submitting || !nameMatches}
-            onClick={submit}
-          >
-            {submitting ? (
-              <>
-                <Spinner size="small" />
-                {t('common.processing')}
-              </>
-            ) : phase.kind === 'unknown' || phase.kind === 'refused' ? (
-              t('e2ee.lostAccess.retry')
-            ) : (
-              t(
-                kind === 'delete'
-                  ? 'workspace.danger.deleteWorkspace.confirmButton'
-                  : 'workspace.danger.leaveWorkspace.confirmButton'
-              )
-            )}
-          </Button>
-        </div>
-      </div>
-    </div>
+    <E2eePairingPage step={step} onBack={opened ? undefined : back}>
+      {view()}
+    </E2eePairingPage>
   );
 }
-
-/** The waiting pages' single way out when no other device can approve: a button that
- * opens the steps above. Closing it changes nothing: the pending request, this
- * device's keys and any recovery material stay as they were. */
-export function E2eeLostAccessEntry({
-  disabled,
-  onOpenChange,
-  entryLabel,
-  entryVariant = 'secondary',
-  ...props
-}: E2eeLostAccessProps & {
-  disabled?: boolean;
-  onOpenChange?: (open: boolean) => void;
-  entryLabel?: string;
-  entryVariant?: 'secondary' | 'link' | 'ghost';
-}) {
-  const { t } = useTranslation();
-  const [open, setOpen] = useState(false);
-  const change = (next: boolean) => {
-    setOpen(next);
-    onOpenChange?.(next);
-  };
-  const label =
-    entryLabel ?? t(props.recovery ? 'e2ee.lostAccess.entryWithRecovery' : 'e2ee.lostAccess.entry');
-  return (
-    <>
-      <Button
-        variant={entryVariant}
-        data-testid="e2ee-lost-access-entry"
-        disabled={disabled}
-        onClick={() => change(true)}
-      >
-        {label}
-      </Button>
-      <Dialog.Root open={open} onOpenChange={change}>
-        <Dialog.Content width={520} xstyle={themeStyles.glyph} data-e2ee-pairing-surface="">
-          <Dialog.Title>{t('e2ee.lostAccess.title')}</Dialog.Title>
-          <E2eeLostAccess
-            {...props}
-            {...(props.recovery
-              ? {
-                  recovery: {
-                    ...props.recovery,
-                    onRecovered: () => {
-                      change(false);
-                      props.recovery!.onRecovered();
-                    },
-                  },
-                }
-              : {})}
-          />
-        </Dialog.Content>
-      </Dialog.Root>
-    </>
-  );
-}
-
-const themeStyles = stylex.create({
-  glyph: { maxHeight: '90dvh', overflowY: 'auto' },
-});

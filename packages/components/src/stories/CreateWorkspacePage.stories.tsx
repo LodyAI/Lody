@@ -2,6 +2,7 @@ import type { Meta, StoryObj } from '@storybook/react';
 import { fn } from 'storybook/test';
 
 import { CreateWorkspacePage } from '@/components/pages/create-workspace-page';
+import { ForceMobileLayoutProvider } from '@/hooks/use-mobile';
 import referrerAvatar from './site-workspace/cat.webp';
 
 const storyAvatarUrl = () =>
@@ -21,6 +22,7 @@ const meta = {
     workspaceSlug: '',
     slugAvailable: false,
     canResetSlug: false,
+    hasExistingWorkspaces: true,
     onWorkspaceNameChange: fn(),
     onWorkspaceSlugChange: fn(),
     onResetWorkspaceSlug: fn(),
@@ -33,10 +35,36 @@ type Story = StoryObj<typeof meta>;
 
 export const Empty: Story = {};
 
+/** Someone who expected to find a workspace here. */
+export const NotInAnyWorkspace: Story = {
+  args: {
+    hasExistingWorkspaces: false,
+    slugErrorType: 'required',
+    onSwitchAccount: fn(),
+  },
+};
+
+export const NotInAnyWorkspaceOnPhone: Story = {
+  args: NotInAnyWorkspace.args,
+  render: (args) => (
+    <ForceMobileLayoutProvider force>
+      <CreateWorkspacePage {...args} />
+    </ForceMobileLayoutProvider>
+  ),
+};
+
 export const Ready: Story = {
   args: {
     workspaceName: 'Lody',
     workspaceSlug: 'lody',
+    slugAvailable: true,
+  },
+};
+
+export const LongName: Story = {
+  args: {
+    workspaceName: 'International Research and Development Cooperative of Northern Provinces',
+    workspaceSlug: 'international-research-and-development-cooperative',
     slugAvailable: true,
   },
 };

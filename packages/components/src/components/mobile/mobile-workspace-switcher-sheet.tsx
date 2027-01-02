@@ -1,12 +1,15 @@
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, Plus, ScanLine, Users } from 'lucide-react';
+import { Check, Monitor, Plus, Smartphone, Users, type LucideIcon } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 
+import { E2eeNotOpenHere } from '@/components/e2ee/e2ee-not-open-here';
 import { EncryptedWorkspaceMark } from '@/components/e2ee/encrypted-workspace-mark';
+import { useMayInvite } from '@/hooks/use-may-invite';
 
 import { Drawer, DrawerClose, DrawerContent, DrawerDescription, DrawerTitle } from '@/ui/drawer';
 import { WorkspaceAvatar } from '@/components/workspace-avatar';
+import { text } from '@lody/ui/tokens/scales.stylex';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeFontWeight, themeRadius, themeSpace } from '../../style/theme-scale.stylex';
 import { sheetSurface } from './sheet-surface';
@@ -25,7 +28,6 @@ export type MobileWorkspaceSwitcherSheetLabels = {
   title?: string;
   description?: string;
   workspacesHeading?: string;
-  scanToJoin?: string;
   createWorkspace?: string;
   inviteMembers?: string;
 };
@@ -37,13 +39,16 @@ export type MobileWorkspaceSwitcherSheetProps = {
      signed-in user's email. */
   userEmail?: string | null;
   workspaces: MobileWorkspaceSwitcherWorkspace[];
+  /** The encrypted ones no other device has let this phone into yet. */
+  unopened?: readonly { workspaceId: string }[];
   onSelect: (workspaceId: string) => void;
-  /** Optional QR scan-to-join action for encrypted workspaces. When omitted
-     the row is hidden. */
-  onScanToJoin?: () => void;
+  /** Lets a phone or a computer in from here. Each row is hidden when omitted. */
+  onAddPhone?: () => void;
+  onAddComputer?: () => void;
   /** Optional create-workspace action. When omitted the row is hidden. */
   onCreateWorkspace?: () => void;
-  /** Optional invite-members action. When omitted the row is hidden. */
+  /** Optional invite-members action. When omitted, or not this person's to do in an encrypted
+     workspace, the row is hidden. */
   onInviteMembers?: () => void;
   labels?: MobileWorkspaceSwitcherSheetLabels;
 };
@@ -129,15 +134,8 @@ const styles = stylex.create({
     },
   },
   /** The row's content column. */
-  rowBody: {
-    display: 'flex',
-    minWidth: 0,
-    flexGrow: 1,
-    flexShrink: 1,
-    flexBasis: '0%',
-    alignItems: 'center',
-    gap: themeSpace[1.5],
-  },
+  rowText: { minWidth: 0, flexGrow: 1, flexShrink: 1, flexBasis: '0%' },
+  rowBody: { display: 'flex', alignItems: 'center', gap: themeSpace[1.5] },
   /** The row's name. */
   rowLabel: {
     overflow: 'hidden',
@@ -145,6 +143,19 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     fontSize: '0.95rem',
     fontWeight: themeFontWeight.medium,
+  },
+  rowDetail: {
+    display: 'block',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    color: themeColors.mutedForeground,
+  },
+  /** What a tap does, on a workspace that is not open on this phone yet. */
+  open: {
+    flexShrink: 0,
+    fontSize: text.bodySize,
+    fontWeight: themeFontWeight.medium,
+    color: themeColors.mutedForeground,
   },
   /** The mark in front of a create / invite action. */
   actionGlyph: {
@@ -178,19 +189,24 @@ export function MobileWorkspaceSwitcherSheet({
   onOpenChange,
   userEmail,
   workspaces,
+  unopened = [],
   onSelect,
-  onScanToJoin,
+  onAddPhone,
+  onAddComputer,
   onCreateWorkspace,
   onInviteMembers,
   labels = {},
 }: MobileWorkspaceSwitcherSheetProps) {
   const { t } = useTranslation();
   const maxHeight = useFoldAwareSheetHeight(80);
+  const mayInvite = useMayInvite();
+  const leaveTo = (next: () => void) => () => {
+    onOpenChange(false);
+    next();
+  };
   const title = labels.title ?? t('organization.switchWorkspace', 'Switch workspace');
   const description = labels.description;
   const workspacesHeading = labels.workspacesHeading ?? t('organization.workspaces', 'Workspaces');
-  const scanToJoinLabel =
-    labels.scanToJoin ?? t('e2ee.scanJoin.action', 'Scan the code on your computer');
   const createWorkspaceLabel =
     labels.createWorkspace ?? t('organization.createNew', 'Create workspace');
   const inviteMembersLabel =
@@ -214,86 +230,64 @@ export function MobileWorkspaceSwitcherSheet({
 
             <div {...stylex.props(styles.heading)}>{workspacesHeading}</div>
             <ul {...stylex.props(styles.list)}>
-              {workspaces.map((workspace) => (
-                <li key={workspace.id}>
-                  <SheetRow
-                    onClick={() => {
-                      onOpenChange(false);
-                      onSelect(workspace.id);
-                    }}
-                    active={workspace.isActive}
-                    leading={<WorkspaceLeadingAvatar workspace={workspace} />}
-                    trailing={
-                      workspace.isActive ? (
-                        <Check {...stylex.props(styles.checkGlyph)} aria-hidden="true" />
-                      ) : null
-                    }
-                  >
-                    <span {...stylex.props(styles.rowLabel)}>{workspace.name}</span>
-                    {workspace.encrypted ? <EncryptedWorkspaceMark /> : null}
-                  </SheetRow>
-                </li>
-              ))}
+              {workspaces.map((workspace) => {
+                const notOpenHere = unopened.some((item) => item.workspaceId === workspace.id);
+                return (
+                  <li key={workspace.id}>
+                    <SheetRow
+                      onClick={leaveTo(() => onSelect(workspace.id))}
+                      active={workspace.isActive}
+                      leading={<WorkspaceLeadingAvatar workspace={workspace} />}
+                      detail={
+                        notOpenHere ? (
+                          <E2eeNotOpenHere workspaceId={workspace.id} device="phone" />
+                        ) : undefined
+                      }
+                      trailing={
+                        workspace.isActive ? (
+                          <Check {...stylex.props(styles.checkGlyph)} aria-hidden="true" />
+                        ) : notOpenHere ? (
+                          <span {...stylex.props(styles.open)}>{t('common.open')}</span>
+                        ) : null
+                      }
+                    >
+                      <span {...stylex.props(styles.rowLabel)}>{workspace.name}</span>
+                      {workspace.encrypted ? <EncryptedWorkspaceMark /> : null}
+                    </SheetRow>
+                  </li>
+                );
+              })}
             </ul>
 
-            {onScanToJoin || onCreateWorkspace || onInviteMembers ? (
+            {onAddPhone || onAddComputer || onCreateWorkspace || (onInviteMembers && mayInvite) ? (
               <div {...stylex.props(styles.actions)}>
-                {onScanToJoin ? (
-                  <SheetRow
-                    onClick={() => {
-                      onOpenChange(false);
-                      onScanToJoin();
-                    }}
-                    leading={
-                      <span {...stylex.props(styles.actionGlyph)}>
-                        <ScanLine
-                          {...stylex.props(sheetSurface.glyph16)}
-                          strokeWidth={1.8}
-                          aria-hidden="true"
-                        />
-                      </span>
-                    }
-                  >
-                    <span {...stylex.props(styles.rowLabel)}>{scanToJoinLabel}</span>
-                  </SheetRow>
+                {onAddPhone ? (
+                  <ActionRow
+                    icon={Smartphone}
+                    label={t('e2ee.addPhone.action')}
+                    onClick={leaveTo(onAddPhone)}
+                  />
+                ) : null}
+                {onAddComputer ? (
+                  <ActionRow
+                    icon={Monitor}
+                    label={t('e2ee.setup.addComputer')}
+                    onClick={leaveTo(onAddComputer)}
+                  />
                 ) : null}
                 {onCreateWorkspace ? (
-                  <SheetRow
-                    onClick={() => {
-                      onOpenChange(false);
-                      onCreateWorkspace();
-                    }}
-                    leading={
-                      <span {...stylex.props(styles.actionGlyph)}>
-                        <Plus
-                          {...stylex.props(sheetSurface.glyph16)}
-                          strokeWidth={1.8}
-                          aria-hidden="true"
-                        />
-                      </span>
-                    }
-                  >
-                    <span {...stylex.props(styles.rowLabel)}>{createWorkspaceLabel}</span>
-                  </SheetRow>
+                  <ActionRow
+                    icon={Plus}
+                    label={createWorkspaceLabel}
+                    onClick={leaveTo(onCreateWorkspace)}
+                  />
                 ) : null}
-                {onInviteMembers ? (
-                  <SheetRow
-                    onClick={() => {
-                      onOpenChange(false);
-                      onInviteMembers();
-                    }}
-                    leading={
-                      <span {...stylex.props(styles.actionGlyph)}>
-                        <Users
-                          {...stylex.props(sheetSurface.glyph16)}
-                          strokeWidth={1.8}
-                          aria-hidden="true"
-                        />
-                      </span>
-                    }
-                  >
-                    <span {...stylex.props(styles.rowLabel)}>{inviteMembersLabel}</span>
-                  </SheetRow>
+                {onInviteMembers && mayInvite ? (
+                  <ActionRow
+                    icon={Users}
+                    label={inviteMembersLabel}
+                    onClick={leaveTo(onInviteMembers)}
+                  />
                 ) : null}
               </div>
             ) : null}
@@ -323,17 +317,43 @@ function WorkspaceLeadingAvatar({ workspace }: { workspace: MobileWorkspaceSwitc
   );
 }
 
+function ActionRow({
+  icon: Icon,
+  label,
+  onClick,
+}: {
+  icon: LucideIcon;
+  label: ReactNode;
+  onClick: () => void;
+}) {
+  return (
+    <SheetRow
+      onClick={onClick}
+      leading={
+        <span {...stylex.props(styles.actionGlyph)}>
+          <Icon {...stylex.props(sheetSurface.glyph16)} strokeWidth={1.8} aria-hidden="true" />
+        </span>
+      }
+    >
+      <span {...stylex.props(styles.rowLabel)}>{label}</span>
+    </SheetRow>
+  );
+}
+
 /* Tappable row shared by the workspace items + the create / invite
    actions. Keeps the padding / hover treatment consistent across both
    sections so the sheet reads as one menu. */
 function SheetRow({
   children,
+  detail,
   leading,
   trailing,
   onClick,
   active,
 }: {
   children: ReactNode;
+  /** A quiet second line. */
+  detail?: ReactNode;
   leading: ReactNode;
   trailing?: ReactNode;
   onClick: () => void;
@@ -346,7 +366,10 @@ function SheetRow({
       {...stylex.props(styles.row, active && styles.rowActive)}
     >
       {leading}
-      <span {...stylex.props(styles.rowBody)}>{children}</span>
+      <span {...stylex.props(styles.rowText)}>
+        <span {...stylex.props(styles.rowBody)}>{children}</span>
+        {detail ? <span {...stylex.props(styles.rowDetail)}>{detail}</span> : null}
+      </span>
       {trailing}
     </button>
   );

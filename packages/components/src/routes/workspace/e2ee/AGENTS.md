@@ -45,14 +45,16 @@ is never relaxed to admit them. Only an availability failure (untyped transport
 errors, or a portable `network`/`closed`) leaves the verified view offline; a typed
 validation, local or authorization failure shows its failure instead.
 
-A device waiting for approval always has one way out, `E2eeLostAccessEntry`
-(`components/pages/e2ee-lost-access.tsx`), beside the unchanged pairing flow. It
-offers restore through the host's `RecoveryPort` first, never promising recovery
-without a configured backup. It then states that the content cannot be recovered,
-and only then offers account removal through `e2ee-workspace-removal.ts`. The Owner
-can delete the encrypted workspace. Other members cannot leave it themselves
-(`canLeave` is `false`); the page tells them to ask an owner or admin to remove them. The
-listed account role only chooses which one to show; the server's ownership and
+A device waiting for approval has one way out, `E2eeLostAccess`
+(`components/pages/e2ee-lost-access.tsx`), behind a quiet link on its first step and guide.
+It asks what the person still has, unless only one answer is left. It names every recovery
+method that may work there and starts one only when it is pressed. Restore through the
+host's `RecoveryPort` is offered unless the plan says the account has no backup. Otherwise it
+names who can remove and invite a member again. An Owner, whom nobody can invite back, learns
+what a teammate can still save; only the last step, which says that Lody has no copy of the
+key, links to deletion through `e2ee-workspace-removal.ts`. Other members cannot leave the
+workspace themselves. A device whose own join request was allowed is sent back to its
+invitation first (`E2eeFinishJoining`). The listed account role only chooses which one to show; the server's ownership and
 billing checks decide. Closing these steps never cancels the request or
 touches keys or recovery material. A removal is reported as done only when the
 server answers success or both the organization list and encrypted directory omit the

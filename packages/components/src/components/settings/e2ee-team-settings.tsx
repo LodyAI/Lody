@@ -14,7 +14,7 @@ import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { getServerNow } from '@lody/shared';
 import type { E2eeMemberKeyDelivery, E2eeWorkspaceRuntime } from '@lody/platform';
-import type { E2eeMemberOffer, E2eeMemberReplies } from '@lody/cloud-api';
+import type { E2eeMemberReplies } from '@lody/cloud-api';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
@@ -24,20 +24,22 @@ import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { useReferralPolicyRefresh } from '@/hooks/use-referral-policy-refresh';
 import { needsSeatInvitePreviewRefresh } from '@/hooks/use-seat-invite-preview-refresh';
-import { getAppShareUrl } from '@/lib/app-location';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import {
   decodeMemberKeyPackage,
   generateMemberLinkSecret,
+  memberSafetyNumber,
   verifyMemberJoinRequestMac,
 } from '@lody/e2ee-client/member';
 import {
-  deleteMemberInviteLinkSecret,
-  memberJoinPath,
+  readMemberInviteLink,
   readMemberInviteLinkSecret,
-  saveMemberInviteLinkSecret,
+  retireMemberInviteLink,
+  saveMemberInviteLink,
 } from '@/lib/e2ee-member-offer';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
+import { memberInvitationUrl } from '@/lib/member-invitation-url';
+import { E2eeCodeToCompare } from '@/components/e2ee/e2ee-code-to-compare';
 import { SeatCostNotice, SeatAdmissionActions, isSeatAdmissionReady } from './invite-member-dialog';
 
 type Runtime = Pick<
@@ -206,9 +208,6 @@ const joiningDeviceId = (keyPackageHex: string): string | undefined => {
     return undefined;
   }
 };
-
-export const memberInvitationUrl = (offer: E2eeMemberOffer, linkSecret?: string) =>
-  getAppShareUrl(memberJoinPath(offer, linkSecret));
 
 export type MemberJoinTrustState = 'verified' | 'tampered' | 'unverified';
 
@@ -551,7 +550,7 @@ function TeamSession({
       let linkSecret: string | undefined;
       if (mode === 'link') {
         linkSecret = generateMemberLinkSecret();
-        saveMemberInviteLinkSecret(workspaceId, offer.token, linkSecret, offer.expiresAt);
+        saveMemberInviteLink(offer, linkSecret);
       }
       if (current()) {
         if (mode === 'email') setEmail('');
@@ -663,13 +662,16 @@ function TeamSession({
                   </span>
                 )}
                 {trust === 'unverified' && (
-                  <span data-testid="e2ee-join-unverified-hint" {...stylex.props(styles.label)}>
-                    {t(
-                      request.source === 'email'
-                        ? 'e2ee.team.requestTrustEmailDetail'
-                        : 'e2ee.team.requestTrustUnverifiedDetail'
-                    )}
-                  </span>
+                  <>
+                    <span data-testid="e2ee-join-unverified-hint" {...stylex.props(styles.label)}>
+                      {t(
+                        request.source === 'email'
+                          ? 'e2ee.team.requestTrustEmailDetail'
+                          : 'e2ee.team.requestTrustUnverifiedDetail'
+                      )}
+                    </span>
+                    <E2eeCodeToCompare code={memberSafetyNumber(request.keyPackageHex)} />
+                  </>
                 )}
                 {request.state === 'pending' && request.memberLimitReached ? (
                   <span data-testid="e2ee-join-member-limit" {...stylex.props(styles.memberLimit)}>
@@ -789,7 +791,13 @@ function TeamSession({
                       disabled={busy}
                       onClick={() =>
                         void perform(async () => {
-                          await runtime.rejectMemberJoin!(workspaceId, request.requestId);
+                          const { state } = await runtime.rejectMemberJoin!(
+                            workspaceId,
+                            request.requestId
+                          );
+                          // This device signed the approval before, so nothing was refused.
+                          if (state === 'allowed' && current())
+                            setMessage(t('e2ee.team.alreadyAllowed'));
                           await refresh();
                         })
                       }
@@ -983,12 +991,14 @@ function TeamSession({
           <div {...stylex.props(styles.section)}>
             <h3 {...stylex.props(styles.sectionHeading)}>{t('e2ee.team.activeInvitations')}</h3>
             {data.invitations.map((offer) => {
-              const storedSecret =
-                offer.mode === 'link'
-                  ? (readMemberInviteLinkSecret(workspaceId, offer.token) ?? undefined)
-                  : undefined;
-              const missingLinkSecret = offer.mode === 'link' && !storedSecret;
-              const inviteUrl = missingLinkSecret ? null : memberInvitationUrl(offer, storedSecret);
+              // This list is the server's, and could lead people into another workspace. A link is
+              // only handed out as this device signed it; an email invitation trusts the server.
+              const own =
+                offer.mode === 'link' ? readMemberInviteLink(workspaceId, offer.token) : null;
+              const missingLinkSecret = offer.mode === 'link' && !own;
+              const inviteUrl = missingLinkSecret
+                ? null
+                : memberInvitationUrl(own?.offer ?? offer, own?.secret);
               return (
                 <div key={offer.token} {...stylex.props(styles.listRow)}>
                   <span {...stylex.props(styles.identity, styles.label)}>
@@ -1040,7 +1050,8 @@ function TeamSession({
                       onClick={() =>
                         void perform(async () => {
                           await runtime.revokeMemberInvitation!(workspaceId, offer.token);
-                          deleteMemberInviteLinkSecret(workspaceId, offer.token);
+                          // The secret stays: it still checks requests that came through this link.
+                          retireMemberInviteLink(workspaceId, offer.token);
                           if (current())
                             setLink((prev) => (prev?.token === offer.token ? null : prev));
                           await refresh();

@@ -1,4 +1,4 @@
-import { E2eeDeviceRequestsButton } from '@/components/pages/e2ee-automatic-pairing';
+import { E2eeDeviceRequestsButton } from '@/components/pages/e2ee-device-requests-button';
 import type { CSSProperties, ReactNode } from 'react';
 import { Menu } from 'lucide-react';
 import { cn } from '@lody/views/lib/cn';
@@ -152,7 +152,7 @@ export function BaseHeader({
         {title}
       </h2>
 
-      {isMobile && <E2eeDeviceRequestsButton {...stylex.props(themeStyles.layout)} />}
+      {isMobile && <E2eeDeviceRequestsButton xstyle={themeStyles.layout} />}
 
       {/* Actions */}
       {actions && <div {...stylex.props(styles.actions)}>{actions}</div>}

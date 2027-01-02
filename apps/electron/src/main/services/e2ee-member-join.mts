@@ -472,6 +472,26 @@ export function makeDesktopMemberApprovals(input: {
         input.ledgerSigner
       )
     }),
+    /** `committed`: this request is already an active member in the verified ledger. `open`:
+     * the last admission signed here for it may still be appended (the ledger holds nothing
+     * after its parent). */
+    admission: Effect.fnUntraced(function* (requestId: string) {
+      const view = yield* input.current()
+      if (view.inspectState().members.has(requestId)) return 'committed' as const
+      const last = yield* sql(() =>
+        db
+          .prepare(
+            'SELECT record FROM member_admissions WHERE request_id=? ORDER BY rowid DESC LIMIT 1'
+          )
+          .get(requestId)
+      )
+      if (!last) return 'none' as const
+      if (!(last.record instanceof Uint8Array)) return yield* Effect.fail(fail('corrupt'))
+      const { body } = ok(decodeRecord(last.record))
+      return body.type === 'ordinary' && view.head.equals(body.previousHash)
+        ? ('open' as const)
+        : ('none' as const)
+    }),
     /** Unattended automatic admission is disabled; explicit approval only. */
     prepare: Effect.fnUntraced(function* (
       keyPackageHex: string,

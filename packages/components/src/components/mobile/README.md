@@ -18,7 +18,8 @@ directory index. Stories: `src/stories/Mobile*.stories.tsx`.
   actions to Today and Settings; the connection/pull pill mounts inside the
   middle flex slot (never overlapping leading or trailing discs), and the Chat
   filter pill bar (including the Archived toggle) expands above the scroll
-  region. Scan-to-join lives in `mobile-workspace-switcher-sheet.tsx`, Add
+  region. Adding a phone or a computer to encrypted workspaces lives in
+  `mobile-workspace-switcher-sheet.tsx`, Add
   project sits on the Projects sub-tab row, and Schedules creation reuses the
   bottom compose button. Its Add project and private-resource Help sheets opt into
   [DrawerContent](../../ui/drawer.tsx)'s `bottomPadding="safeArea"`; the sheet owns

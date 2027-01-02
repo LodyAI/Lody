@@ -1117,8 +1117,8 @@ describe('approval coverage across workspaces', () => {
       workspaceId: string
     ) => Effect.Effect<Effect.Effect<void, never> | void, unknown>;
     firstKeyDeliveryWaitMs?: number;
-    /** How many approver appends fail with an unknown outcome before they succeed. */
-    failAppends?: number;
+    /** Simulate an unknown outcome for this workspace's first admission. */
+    failFirstAppend?: string;
     now?: () => number;
     phone?: string;
     relayFailure?: (call: 'submit' | 'decline') => unknown;
@@ -1173,9 +1173,10 @@ describe('approval coverage across workspaces', () => {
     const failingInstalls = new Map<string, number>();
     let identities = 0,
       signs = 0,
-      failAppends = options.failAppends ?? 0;
+      failFirstAppend = options.failFirstAppend;
     const appended: { record: Uint8Array; evidence: Uint8Array }[] = [];
     const installed: string[] = [];
+    const bothInstalled = Deferred.makeUnsafe<void>();
     const requester = makeAccountPairing({
       store: memoryStore(),
       now: options.now ?? (() => 0),
@@ -1202,6 +1203,8 @@ describe('approval coverage across workspaces', () => {
                   return Effect.fail(new Error('synthetic transient install failure'));
                 }
                 installed.push(workspaceId);
+                if (installed.length === 2)
+                  return Effect.asVoid(Deferred.succeed(bothInstalled, undefined));
                 return Effect.void;
               }),
             admissionSigner: () => Effect.succeed(fill(0x70)),
@@ -1233,9 +1236,9 @@ describe('approval coverage across workspaces', () => {
             append: (_requestId, record, _credentialHash, evidence) =>
               Effect.suspend(() => {
                 appended.push({ record, evidence });
-                return failAppends-- > 0
-                  ? Effect.fail(new Error('synthetic unknown append outcome'))
-                  : Effect.void;
+                if (workspaceId !== failFirstAppend) return Effect.void;
+                failFirstAppend = undefined;
+                return Effect.fail(new Error('synthetic unknown append outcome'));
               }),
             access: () =>
               around(
@@ -1251,6 +1254,7 @@ describe('approval coverage across workspaces', () => {
     return {
       requester,
       approver,
+      bothInstalled,
       requests,
       declined,
       allow: (pairingString: string) =>
@@ -1278,7 +1282,7 @@ describe('approval coverage across workspaces', () => {
     );
 
   it('signs a new admission for a new request of the same keys instead of resubmitting an earlier record with new evidence', async () => {
-    const harness = setup({ approverHas: ['w1'], failAppends: 1 });
+    const harness = setup({ approverHas: ['w1'], failFirstAppend: 'w1' });
     const approve = async () => {
       const state = await Effect.runPromise(harness.requester.requestAccountPairing({}));
       await Effect.runPromise(
@@ -1566,9 +1570,17 @@ describe('approval coverage across workspaces', () => {
     harness: ReturnType<typeof setup>,
     options: {
       loseFirstApprovalReply?: boolean;
+      /** The announcement cannot be marked approved. */
+      failApprovedNotice?: boolean;
       /** A host whose request names only this workspace, whatever the runtime asks. */
       onlyRequest?: string;
       siblingRetry?: Parameters<typeof makeAutomaticPairingRuntime>[0]['siblingRetry'];
+      now?: () => number;
+      /** The computer's window, and the notifications it gets instead. */
+      window?: Pick<
+        Parameters<typeof makeAutomaticPairingRuntime>[0],
+        'canPresent' | 'notifyPending'
+      >;
     } = {}
   ) => {
     const rows = new Map<string, E2eeAutomaticPairingRecord>();
@@ -1577,7 +1589,9 @@ describe('approval coverage across workspaces', () => {
         Effect.sync(() => structuredClone([...rows.values()].filter((r) => r.state === 'pending'))),
       read: (id) => Effect.sync(() => structuredClone(rows.get(id) ?? null)),
       exchange: (command) =>
-        Effect.sync(() => {
+        Effect.suspend(() => {
+          if (options.failApprovedNotice && command.terminal === 'approved')
+            return Effect.fail(new Error('synthetic relay failure'));
           let row = rows.get(command.id);
           if (!row) {
             if (!command.context) throw new Error('missing discovery original');
@@ -1588,7 +1602,7 @@ describe('approval coverage across workspaces', () => {
             rows.set(command.id, row);
           }
           if (command.terminal) row.state = command.terminal;
-          return structuredClone(row);
+          return Effect.succeed(structuredClone(row));
         }),
     };
     const signed: string[][] = [];
@@ -1607,7 +1621,7 @@ describe('approval coverage across workspaces', () => {
       canPresent: () => true,
       accessLoss: exactAccessLoss,
       crypto,
-      now: () => 0,
+      now: options.now ?? (() => 0),
       run: Effect.runPromise,
     };
     const phone = makeAutomaticPairingRuntime({
@@ -1636,6 +1650,7 @@ describe('approval coverage across workspaces', () => {
     });
     const desktop = makeAutomaticPairingRuntime({
       ...common,
+      ...options.window,
       deviceName: 'Synthetic desktop',
       runtime: {
         inspectAccountPairing: (value: string) =>
@@ -1695,10 +1710,34 @@ describe('approval coverage across workspaces', () => {
         { workspaceId: 'w1', name: 'w1' },
         { workspaceId: 'w2', name: 'w2' },
       ]);
-      await pair.desktop.approveAutomaticPairing!(review.id);
+      expect(await pair.desktop.approveAutomaticPairing!(review.id)).toEqual({
+        workspaces: [
+          { workspaceId: 'w1', outcome: 'admitted' },
+          { workspaceId: 'w2', outcome: 'admitted' },
+        ],
+      });
       expect(pair.signed).toEqual([['w1', 'w2']]);
       expect((await pair.phone.automaticPairingState('w1'))?.phase).toBe('joined');
       expect([...harness.installed].sort()).toEqual(['w1', 'w2']);
+    } finally {
+      pair.phone.disposeAutomaticPairing();
+      pair.desktop.disposeAutomaticPairing();
+    }
+  });
+
+  it('reports who got in even when the announcement cannot be marked approved', async () => {
+    const harness = setup({ approverHas: ['w1', 'w2'] });
+    const pair = automatic(harness, { failApprovedNotice: true });
+    try {
+      const { review } = await pair.review();
+      expect(await pair.desktop.approveAutomaticPairing!(review.id, ['w1', 'w2'])).toEqual({
+        workspaces: [
+          { workspaceId: 'w1', outcome: 'admitted' },
+          { workspaceId: 'w2', outcome: 'admitted' },
+        ],
+      });
+      // The row is still pending at the relay, and must not ask again here.
+      expect(await pair.desktop.pendingAutomaticPairing()).toEqual([]);
     } finally {
       pair.phone.disposeAutomaticPairing();
       pair.desktop.disposeAutomaticPairing();
@@ -1810,6 +1849,66 @@ describe('approval coverage across workspaces', () => {
     }
   });
 
+  it('tells of a device once while it keeps asking under new announcements, and again after a gap', async () => {
+    let time = 0;
+    let visible = false;
+    const notices: string[] = [];
+    const now = () => time;
+    const pair = automatic(setup({ approverHas: ['w1', 'w2'], now }), {
+      now,
+      window: { canPresent: () => visible, notifyPending: (id) => void notices.push(id) },
+    });
+    const listed = async () => (await pair.desktop.pendingAutomaticPairing())[0];
+    /** Its page withdraws the last announcement, still valid, and makes a new one `gap` later. */
+    const asksAgain = async (gap: number) => {
+      time += 300_000;
+      await pair.phone.cancelAutomaticPairing('w1');
+      await listed();
+      time += gap;
+      await pair.phone.startAutomaticPairing('w1');
+      return listed();
+    };
+    try {
+      await pair.phone.startAutomaticPairing('w1');
+      await listed();
+      expect(notices).toHaveLength(1);
+      await asksAgain(2000);
+      expect(notices).toHaveLength(1);
+      // The window learns which question it may have closed already.
+      visible = true;
+      const first = await listed();
+      expect(first!.replaces).toBeUndefined();
+      const second = await asksAgain(2000);
+      expect(second!.replaces).toBe(first!.id);
+      // Whoever saw it there is not notified of the next one either.
+      visible = false;
+      await asksAgain(2000);
+      expect(notices).toHaveLength(1);
+      await asksAgain(60_000);
+      expect(notices).toHaveLength(2);
+      visible = true;
+      expect((await listed())!.replaces).toBeUndefined();
+    } finally {
+      pair.phone.disposeAutomaticPairing();
+      pair.desktop.disposeAutomaticPairing();
+    }
+  });
+
+  it('answers no outcome when the new device cancelled before anything was signed', async () => {
+    const harness = setup({ approverHas: ['w1', 'w2'] });
+    const pair = automatic(harness);
+    try {
+      const { review } = await pair.review();
+      await pair.phone.cancelAutomaticPairing('w1');
+      expect(await pair.desktop.approveAutomaticPairing!(review.id)).toBeNull();
+      expect(pair.signed).toEqual([]);
+      expect(harness.installed).toEqual([]);
+    } finally {
+      pair.phone.disposeAutomaticPairing();
+      pair.desktop.disposeAutomaticPairing();
+    }
+  });
+
   it('preserves preview.unavailable on the review returned by verifyAutomaticPairingCode', async () => {
     const harness = setup({ approverHas: ['w1'] });
     const pair = automatic(harness);
@@ -1825,7 +1924,7 @@ describe('approval coverage across workspaces', () => {
     }
   });
 
-  it('settles partial approvals once approved workspaces join so an omitted workspace pairs immediately without pairing-elsewhere', async () => {
+  it('leaves an unticked workspace out and lets it pair immediately in a new request', async () => {
     const harness = setup({ approverHas: ['w1', 'w2'] });
     const pair = automatic(harness);
     try {
@@ -1833,8 +1932,8 @@ describe('approval coverage across workspaces', () => {
       await pair.desktop.approveAutomaticPairing!(first.review.id, ['w1']);
       expect((await pair.phone.automaticPairingState('w1'))?.phase).toBe('joined');
       const settled = await Effect.runPromise(harness.requester.accountPairingRequest());
-      expect(settled?.status).not.toBe('waiting');
       expect(coverageOf(settled)).toEqual({ w1: 'joined/approved', w2: 'pending/omitted' });
+      expect(harness.installed).toEqual(['w1']);
 
       const second = await pair.review('w2');
       await pair.desktop.approveAutomaticPairing!(second.review.id, ['w2']);
@@ -1846,47 +1945,58 @@ describe('approval coverage across workspaces', () => {
     }
   });
 
-  it('keeps retrying a transiently failing approved sibling in the background after the primary workspace joins', async () => {
-    const harness = setup({ approverHas: ['w1', 'w2'] });
-    harness.failingInstalls.set('w2', 1);
-    let sleepCalls = 0;
-    const waitStarted = Deferred.makeUnsafe<void>();
-    const releaseSleep = Deferred.makeUnsafe<void>();
-    const pair = automatic(harness, {
-      siblingRetry: {
-        intervalMs: 1,
-        maxAttempts: 5,
-        sleep: () =>
-          Effect.gen(function* () {
-            sleepCalls++;
-            yield* Deferred.succeed(waitStarted, undefined);
-            yield* Deferred.await(releaseSleep);
-          }),
-      },
-    });
-    try {
-      const { review, shown } = await pair.review('w1');
-      await pair.desktop.approveAutomaticPairing!(review.id, ['w1', 'w2']);
-      expect((await pair.phone.automaticPairingState('w1'))?.phase).toBe('joined');
-      expect(harness.installed).toEqual(['w1']);
+  it.each(['admission', 'install'])(
+    'finishes a sibling after a failed %s even if the requester already opened the primary workspace',
+    async (failure) => {
+      const harness = setup({
+        approverHas: ['w1', 'w2'],
+        failFirstAppend: failure === 'admission' ? 'w2' : undefined,
+      });
+      if (failure === 'install') harness.failingInstalls.set('w2', 1);
+      const waitStarted = Deferred.makeUnsafe<void>();
+      const releaseSleep = Deferred.makeUnsafe<void>();
+      const pair = automatic(harness, {
+        siblingRetry: {
+          intervalMs: 1,
+          maxAttempts: 5,
+          sleep: () =>
+            Effect.gen(function* () {
+              yield* Deferred.succeed(waitStarted, undefined);
+              yield* Deferred.await(releaseSleep);
+            }),
+        },
+      });
+      try {
+        const { review, shown } = await pair.review('w1');
+        const first = await pair.desktop.approveAutomaticPairing!(review.id, ['w1', 'w2']);
+        expect((await pair.phone.automaticPairingState('w1'))?.phase).toBe('joined');
+        expect(harness.installed).toEqual(['w1']);
 
-      await Effect.runPromise(Deferred.await(waitStarted));
-      expect(sleepCalls).toBe(1);
-      await Effect.runPromise(Deferred.succeed(releaseSleep, undefined));
-
-      for (let i = 0; i < 20 && harness.installed.length < 2; i++) {
-        await Promise.resolve();
+        if (failure === 'admission') {
+          expect(first?.workspaces).toContainEqual({ workspaceId: 'w2', outcome: 'not-admitted' });
+          if (!review.requestId) throw new Error('Missing verified request ID');
+          const retried = await Effect.runPromise(
+            harness.approver.approveAccountPairing({
+              requestId: review.requestId,
+              pairingString: shown,
+              workspaceIds: ['w1', 'w2'],
+            })
+          );
+          expect(retried.workspaces.map((item) => item.outcome)).toEqual(['admitted', 'admitted']);
+        }
+        await Effect.runPromise(Deferred.await(waitStarted));
+        await Effect.runPromise(Deferred.succeed(releaseSleep, undefined));
+        await Effect.runPromise(Deferred.await(harness.bothInstalled));
+        expect([...harness.installed].sort()).toEqual(['w1', 'w2']);
+        expect((await Effect.runPromise(harness.requester.accountPairingRequest()))?.status).toBe(
+          'joined'
+        );
+      } finally {
+        pair.phone.disposeAutomaticPairing();
+        pair.desktop.disposeAutomaticPairing();
       }
-      expect([...harness.installed].sort()).toEqual(['w1', 'w2']);
-      expect((await Effect.runPromise(harness.requester.accountPairingRequest()))?.status).toBe(
-        'joined'
-      );
-      expect(sleepCalls).toBe(1);
-    } finally {
-      pair.phone.disposeAutomaticPairing();
-      pair.desktop.disposeAutomaticPairing();
     }
-  });
+  );
 });
 
 describe('account pairing approval v2 (formats-v1 §17.2)', () => {

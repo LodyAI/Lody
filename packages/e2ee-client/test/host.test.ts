@@ -463,12 +463,14 @@ describe('vault replacement resilience under per-workspace access loss', () => {
       replaceAccountVault({
         workspaces: [
           {
+            id: 'a',
             name: 'A',
             setup: () => Effect.fail(new PersonalAccessLoss({ code: 'e2ee_device_revoked' })),
             revokeOtherRecoveryDevices: () =>
               Effect.die('revoked workspace A must not be retried in revoke phase'),
           },
           {
+            id: 'b',
             name: 'B',
             setup: () =>
               Effect.sync(() => {
@@ -488,7 +490,7 @@ describe('vault replacement resilience under per-workspace access loss', () => {
           }),
       })
     );
-    expect(replaced).toEqual({ outcome: 'Committed' });
+    expect(replaced).toEqual({ outcome: 'Committed', proven: ['b'] });
     expect({ bSetup, bRevoke, finished }).toEqual({ bSetup: 1, bRevoke: 1, finished: 1 });
 
     // (b) abandonVaultReplacement skips revoked/unauthorized workspace A and exits replacing
@@ -527,11 +529,13 @@ describe('vault replacement resilience under per-workspace access loss', () => {
         replaceAccountVault({
           workspaces: [
             {
+              id: 'a',
               name: 'A',
               setup: () => Effect.fail(new Error('503 Service Unavailable')),
               revokeOtherRecoveryDevices: () => Effect.succeed({ outcome: 'Committed' }),
             },
             {
+              id: 'b',
               name: 'B',
               setup: () => Effect.succeed({ outcome: 'Committed', status: { recoverable: true } }),
               revokeOtherRecoveryDevices: () => Effect.succeed({ outcome: 'Committed' }),
@@ -551,6 +555,7 @@ describe('vault replacement resilience under per-workspace access loss', () => {
       replaceAccountVault({
         workspaces: [
           {
+            id: 'a',
             name: 'A',
             setup: () => Effect.succeed({ outcome: 'Pending', status: { recoverable: false } }),
             revokeOtherRecoveryDevices: () => Effect.succeed({ outcome: 'Committed' }),

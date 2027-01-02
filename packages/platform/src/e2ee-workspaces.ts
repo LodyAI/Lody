@@ -289,10 +289,13 @@ export interface E2eeWorkspaceRuntime
    * already accepted, so a reopened join page can show it joined at once; the page still
    * claims to confirm. `submitted === false` says the request was persisted locally before
    * the initial relay submit succeeded and must be resubmitted idempotently. Hosts that
-   * omit either field keep the ordinary resume. */
+   * omit either field keep the ordinary resume. `safetyNumber` comes from the retained
+   * package itself, never from a relay reply: the applicant reads it out to an approver
+   * who cannot check the request. */
   pendingMemberJoin?(workspaceId: string): Promise<{
     offer: import('@lody/cloud-api').E2eeMemberOffer;
     requestId: string | null;
+    safetyNumber?: string;
     joined?: boolean;
     submitted?: boolean;
     upgradeRequired?: boolean;
@@ -322,7 +325,13 @@ export interface E2eeWorkspaceRuntime
   memberKeyDeliveries?(workspaceId: string): Promise<{ items: E2eeMemberKeyDelivery[] }>;
   /** Retry a failed delivery now, skipping its backoff; returns the new state. */
   retryMemberKeyDelivery?(workspaceId: string, requestId: string): Promise<E2eeMemberKeyDelivery>;
-  rejectMemberJoin?(workspaceId: string, requestId: string): Promise<{ state: 'rejected' }>;
+  /** `allowed`: this device signed the admission of this request before, and the ledger has not
+   * decided it. Those bytes may still be appended, so nothing was refused; approving again
+   * settles them. */
+  rejectMemberJoin?(
+    workspaceId: string,
+    requestId: string
+  ): Promise<{ state: 'rejected' | 'allowed' }>;
   revokeMemberInvitation?(workspaceId: string, token: string): Promise<{ revoked: true }>;
   claimMemberJoin?(
     workspaceId: string,

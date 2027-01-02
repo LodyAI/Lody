@@ -37,7 +37,7 @@ import { Tooltip } from '@lody/ui/tooltip';
 import { useState, type ReactNode } from 'react';
 import { Dialog } from '@lody/ui/dialog';
 import { CompactSection, CompactRow } from '../compact-layout';
-import { E2eeWaitingRequestsCallout } from '@/components/pages/e2ee-instant-qr';
+import { E2eeWaitingRequestsCallout } from '@/components/pages/e2ee-waiting-requests-callout';
 
 const MONO = 'ui-monospace, SFMono-Regular, Menlo, monospace';
 

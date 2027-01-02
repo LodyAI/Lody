@@ -19,8 +19,15 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
     fontSize: text.subheadlineSize,
     lineHeight: 1.7,
+    listStyleType: 'disc',
   },
-  rotate: { display: 'flex', alignItems: 'center', gap: space[2], fontSize: text.subheadlineSize },
+  rotate: {
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: space[2],
+    fontSize: text.subheadlineSize,
+  },
+  rotateHelp: { display: 'block', color: colors.secondaryLabel },
 });
 import type { LedgerMemberOverview } from '@/lib/e2ee-ledger-overview';
 
@@ -42,6 +49,8 @@ export interface E2eeMemberManagement {
 export function E2eeMemberActions(props: {
   member: LedgerMemberOverview;
   name: string;
+  /** Names the workspace whose key a removal can change. */
+  workspaceName?: string | undefined;
   management: E2eeMemberManagement;
   /** Runs the key replacement chosen with a removal. The removal drops this row, so the
    * caller owns its progress and what a failure leaves on screen. */
@@ -228,7 +237,14 @@ export function E2eeMemberActions(props: {
                 data-testid="e2ee-member-remove-rotate"
                 onCheckedChange={(checked) => setRotateAfter(checked === true)}
               />
-              {t('e2ee.members.rotateWithRemoval')}
+              <span>
+                {t('e2ee.members.rotateWithRemoval', {
+                  workspace: props.workspaceName || t('e2ee.join.unnamed'),
+                })}
+                <span {...stylex.props(styles.rotateHelp)}>
+                  {t('e2ee.members.rotateWithRemovalHelp')}
+                </span>
+              </span>
             </label>
           )}
           <Dialog.Footer>

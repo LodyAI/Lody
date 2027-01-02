@@ -860,6 +860,7 @@ async function memberIpcFixture(options = {}) {
           return { workspaceId: 'team', genesisHash: '11'.repeat(32), mode: 'link' }
         }),
       pendingClose: () => Effect.succeed(undefined),
+      memberAdmission: () => Effect.succeed('none'),
       open: () => Effect.succeed({ hasCurrentKey: true }),
       ingestLedgerRecords: () => Effect.void,
       status: () => Effect.succeed({ hasCurrentKey: true }),
@@ -1450,7 +1451,7 @@ class ObservedLedgerStorage {
  * `reportedStatus` lets the relay's delivery-state claims lag the ledger. */
 async function twoDeviceMemberJoin(
   t,
-  { latency = () => Effect.void, reportedStatus = (value) => value } = {}
+  { latency = () => Effect.void, reportedStatus = (value) => value, seats = () => ({}) } = {}
 ) {
   const logs = []
   const capture = { ...console, info: (...entry) => logs.push(entry) }
@@ -1583,17 +1584,27 @@ async function twoDeviceMemberJoin(
             .map((request) => ({
               ...request,
               applicantName: 'Member',
-              applicantEmail: 'm@x.test'
+              applicantEmail: 'm@x.test',
+              memberLimitReached: seats().memberLimitReached
             })),
           hasMore: false,
-          seatPreview: { status: 'not_billed', reason: 'covered' }
+          seatPreview: seats().paymentAction
+            ? { status: 'billed', paymentAction: seats().paymentAction }
+            : { status: 'not_billed', reason: 'covered' }
         })),
       memberRead: ({ requestId }) =>
         relayed('owner', 'memberRead', () => ({ ...requests.get(requestId) })),
+      memberReject: ({ requestId }) =>
+        relayed('owner', 'memberReject', () => {
+          requests.get(requestId).state = 'rejected'
+          return { state: 'rejected' }
+        }),
       appendRecord: (pending) =>
         relayed('owner', 'appendRecord', () => {
           records.push(Buffer.from(pending.recordHex, 'hex'))
-          for (const request of requests.values()) request.state = 'committed'
+          const { members } = view().inspectState()
+          for (const request of requests.values())
+            if (members.has(request.requestId)) request.state = 'committed'
           return { status: 'committed' }
         }),
       history: () => history('owner'),

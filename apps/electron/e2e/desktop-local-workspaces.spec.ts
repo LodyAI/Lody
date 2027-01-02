@@ -153,13 +153,15 @@ test('local workspaces: start without an account, use folders, then move to an e
       'true'
     )
     await shot('move')
-    await create.getByRole('button', { name: 'Create workspace', exact: true }).click()
+    await create.getByRole('button', { name: 'Create Notes', exact: true }).click()
+    // Recovery is offered before the workspace opens, and can wait.
+    await d.page.getByTestId('e2ee-recovery-setup-skip').click({ timeout: 40000 })
     // The question comes by itself; the daemon can only encrypt after the answer.
     const allow = d.page.getByRole('alertdialog')
-    await expect(allow).toContainText('Allow Lody on this computer', { timeout: 40000 })
+    await expect(allow).toContainText('Let agents run on this computer', { timeout: 40000 })
     await expect(d.page.getByTestId('local-workspace-moving')).toContainText('to start the move')
     await shot('allow')
-    await allow.getByRole('button', { name: 'Allow', exact: true }).click()
+    await allow.getByRole('button', { name: 'Turn on', exact: true }).click()
     const cloud = await ready((id) => id !== '' && !isLocal(id))
     await expect(d.page.getByTestId('local-workspace-moved')).toContainText(await realpath(moved), {
       timeout: 60000

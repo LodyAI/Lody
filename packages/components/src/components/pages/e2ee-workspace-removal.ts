@@ -2,23 +2,29 @@ import { useMemo } from 'react';
 import { useIsLocalComposition } from '@/lib/app-composition';
 import { useOrganization } from '@/hooks/useOrganization';
 import { cloudOperations } from '@/lib/cloud-api-operations';
-import { useCloudPlatformClient } from '../../providers/cloud-platform-api';
+import {
+  useCloudPlatformClient,
+  useOptionalCloudPlatformQuery,
+} from '../../providers/cloud-platform-api';
 import { useAuthClient } from '../../providers/convex-provider';
 
-/** The account workspace removals the lost-access page may start. Neither
- * needs this device's encryption keys; the server checks ownership and billing on
- * every call, so the page's role reading is only a hint for which one to offer. */
+/** Someone in the workspace, as the account's own list names them. Display only. */
+export type E2eeWorkspacePerson = { userId: string; role: string; name?: string; email?: string };
+
+/** What the signed-in account can still do about a workspace this device cannot open. None
+ * of it needs this device's encryption keys; the server checks ownership and billing on
+ * every call, so the page's role reading is only a hint for what to offer. */
 export interface E2eeWorkspaceRemoval {
-  /** Whether non-owner self-leave is supported by the backend for encrypted workspaces. */
-  readonly canLeave?: boolean;
-  /** Owner deletion or member leave through the signed-in account. Rejects with
-   * the server's error, or with a transport error whose outcome is unknown. */
-  submit(kind: 'delete' | 'leave', workspaceId: string): Promise<void>;
+  /** Owner deletion through the signed-in account. Rejects with the server's error, or
+   * with a transport error whose outcome is unknown. */
+  submit(workspaceId: string): Promise<void>;
   /** Whether the account still lists the workspace: true listed, false gone, null
    * when the list itself could not be read. Answers a removal with an unknown result. */
   listed(workspaceId: string): Promise<boolean | null>;
   /** Best-effort refresh of the account's workspace list after a confirmed removal. */
   refresh(): void;
+  /** Who is in the workspace; empty while the account's list does not say. */
+  people?(workspaceId: string): readonly E2eeWorkspacePerson[];
 }
 
 /** Undefined in a local workspace, which has no account workspaces to remove. */
@@ -33,17 +39,14 @@ function useCloudWorkspaceRemoval(): E2eeWorkspaceRemoval {
   const { deleteOrganization, refetchOrganizations } = useOrganization();
   const authClient = useAuthClient();
   const cloudClient = useCloudPlatformClient();
+  const { data: directory } = useOptionalCloudPlatformQuery(
+    cloudOperations.e2eeMembers.workspaces,
+    {}
+  );
   return useMemo(
     () => ({
-      canLeave: false,
-      submit: async (kind, workspaceId) => {
-        if (kind === 'delete') {
-          await deleteOrganization(workspaceId, { isEncrypted: true });
-          return;
-        }
-        throw new Error(
-          'Non-owner members cannot leave an encrypted workspace directly; ask an owner or admin to remove you from Encryption Settings.'
-        );
+      submit: async (workspaceId) => {
+        await deleteOrganization(workspaceId, { isEncrypted: true });
       },
       listed: async (workspaceId) => {
         try {
@@ -63,7 +66,11 @@ function useCloudWorkspaceRemoval(): E2eeWorkspaceRemoval {
           .then(() => refetchOrganizations())
           .catch((error: unknown) => console.warn('Workspace list refresh failed', error));
       },
+      people: (workspaceId) =>
+        (directory?.find(({ id }) => id === workspaceId)?.members ?? []).map(
+          ({ userId, role, user }) => ({ userId, role, name: user.name, email: user.email })
+        ),
     }),
-    [authClient, cloudClient, deleteOrganization, refetchOrganizations]
+    [authClient, cloudClient, deleteOrganization, directory, refetchOrganizations]
   );
 }

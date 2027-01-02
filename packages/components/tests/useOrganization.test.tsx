@@ -422,9 +422,7 @@ describe('useOrganization setActive dedupe', () => {
     await render('old-workspace', 0, true);
     organizationMocks.deleteEncrypted.mockRejectedValueOnce(new Error('lost reply'));
     await act(async () => {
-      await expect(latestRemoval!.submit('delete', 'successor-workspace')).rejects.toThrow(
-        'lost reply'
-      );
+      await expect(latestRemoval!.submit('successor-workspace')).rejects.toThrow('lost reply');
     });
     expect(organizationMocks.deleteEncrypted).toHaveBeenCalledWith({
       workspaceId: 'successor-workspace',

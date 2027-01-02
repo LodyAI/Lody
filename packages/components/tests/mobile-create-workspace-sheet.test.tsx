@@ -13,6 +13,11 @@ import {
   listPendingE2eeWorkspaces,
   savePendingE2eeWorkspace,
 } from '../src/lib/e2ee-workspace-storage';
+import {
+  E2eeRecoveryHostContext,
+  type RecoveryPort,
+} from '../src/components/settings/e2ee/recovery-port';
+import { syntheticRecoveryPort } from '../src/stories/synthetic-recovery-port';
 
 const state = vi.hoisted(() => ({
   createPrepared: vi.fn(),
@@ -20,26 +25,24 @@ const state = vi.hoisted(() => ({
   serverCreate: vi.fn(),
   onCreated: vi.fn(),
   onOpenChange: vi.fn(),
+  dismiss: () => {},
 }));
-const labels: Record<string, string> = {
-  'common.cancel': 'Cancel',
-  'common.create': 'Create',
-};
+const labels: Record<string, string> = { 'organization.createWorkspaceNamed': 'Create' };
 
 const flags = vi.hoisted(() => ({
   creationEnabled: true,
   canCreateFree: true,
   slugUnavailable: false,
 }));
-vi.mock('jotai', () => ({ useAtomValue: () => flags.creationEnabled }));
+vi.mock('jotai', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('jotai')>()),
+  useAtomValue: () => flags.creationEnabled,
+}));
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (key: string, fallback?: unknown) =>
       labels[key] ?? (typeof fallback === 'string' ? fallback : key),
   }),
-}));
-vi.mock('@/atoms/settings', () => ({
-  e2eeWorkspaceCreationFeatureEnabledAtom: 'enabled',
 }));
 const account = vi.hoisted(() => ({
   id: 'account-A',
@@ -50,7 +53,10 @@ const account = vi.hoisted(() => ({
 vi.mock('@/hooks/useStableSession', () => ({
   useStableSession: () => ({ error: account.sessionError }),
 }));
-vi.mock('@/lib/e2ee-account', () => ({ useE2eeAccountId: () => account.id }));
+// As the real one: a closed sheet reads no account.
+vi.mock('@/lib/e2ee-account', () => ({
+  useE2eeAccountId: (enabled = true) => (enabled ? account.id : null),
+}));
 vi.mock('@/hooks/use-authenticated-convex', () => ({
   useAuthenticatedConvex: () => ({
     isAuthenticated: account.convexAuthenticated,
@@ -67,7 +73,10 @@ vi.mock('@/lib/utils', () => ({
 }));
 const platform = vi.hoisted(() => ({ e2eeWorkspaces: undefined as unknown }));
 vi.mock('@lody/platform/react', () => ({
-  useCloudQuery: () => ({ canCreateFree: flags.canCreateFree }),
+  useCloudQuery: (operation: { name: string }) =>
+    operation.name === 'auth:isWorkspaceSlugAvailable'
+      ? { available: !flags.slugUnavailable }
+      : { canCreateFree: flags.canCreateFree },
   usePlatform: () => platform,
   usePlatformSession: () => account.session,
 }));
@@ -96,27 +105,11 @@ vi.mock('../src/hooks/useOrganization', () => ({
     deleteOrganization: vi.fn(async () => undefined),
   }),
 }));
-vi.mock('../src/hooks/useWorkspaceSlugField', async () => {
-  const { useCallback, useState } = await import('react');
-  return {
-    useWorkspaceSlugField: () => {
-      const [slug, setSlug] = useState('');
-      const resetSlug = useCallback(() => setSlug(''), []);
-      const taken = flags.slugUnavailable || slug === 'taken-slug';
-      return {
-        slug,
-        setSlug,
-        resetSlug,
-        canReset: false,
-        isChecking: false,
-        isAvailable: !taken,
-        error: taken ? 'unavailable' : slug ? null : 'required',
-      };
-    },
-  };
-});
 vi.mock('@/ui/drawer', () => ({
-  Drawer: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+  Drawer: (props: { children: React.ReactNode; onOpenChange: (open: boolean) => void }) => {
+    state.dismiss = () => props.onOpenChange(false);
+    return <>{props.children}</>;
+  },
   DrawerContent: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
   DrawerDescription: ({ children }: { children: React.ReactNode }) => <p>{children}</p>,
   DrawerTitle: ({ children }: { children: React.ReactNode }) => <h2>{children}</h2>,
@@ -154,9 +147,12 @@ vi.mock('@lody/ui/alert', () => ({
 
 let container: HTMLDivElement;
 let root: Root;
+/** Without one, an encrypted workspace opens right after it was created. */
+let recovery: RecoveryPort | undefined;
 
 beforeEach(() => {
   localStorage.clear();
+  recovery = undefined;
   flags.creationEnabled = true;
   flags.canCreateFree = true;
   flags.slugUnavailable = false;
@@ -203,41 +199,90 @@ const typeInto = (field: HTMLInputElement, value: string) =>
     field.dispatchEvent(new Event('input', { bubbles: true }));
   });
 
-async function renderSheet() {
+async function renderSheet(open = true) {
   await act(async () => {
     root.render(
-      <MobileCreateWorkspaceSheet
-        open
-        onOpenChange={state.onOpenChange}
-        onCreated={state.onCreated}
-      />
+      <E2eeRecoveryHostContext.Provider value={recovery ? { port: recovery } : null}>
+        <MobileCreateWorkspaceSheet
+          open={open}
+          onOpenChange={state.onOpenChange}
+          onCreated={state.onCreated}
+        />
+      </E2eeRecoveryHostContext.Provider>
     );
   });
 }
 
 describe('mobile encrypted workspace sheet', () => {
-  it('discloses the encrypted mode costs like desktop and holds "required" until a name is typed', async () => {
+  it('moves Next to the slug and never creates while confirming IME text', async () => {
+    await renderSheet();
+    await typeInto(nameField(), 'Acme');
+    await act(async () => nameField().focus());
+    const enter = (isComposing: boolean) =>
+      act(async () => {
+        document.activeElement!.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Enter', isComposing, bubbles: true })
+        );
+      });
+    await enter(true);
+    expect(document.activeElement).toBe(nameField());
+    await enter(false);
+    expect(document.activeElement).toBe(slugField());
+    await enter(true);
+    expect(document.activeElement).toBe(slugField());
+    expect(button('Create')?.disabled).toBe(false);
+    expect(state.onCreated).not.toHaveBeenCalled();
+  });
+
+  it('explains encryption up front and waits for a pause before flagging a short slug', async () => {
     await renderSheet();
     const encryptedChoice = container.querySelector<HTMLButtonElement>(
       '[data-testid="mobile-create-workspace-encrypted"]'
     )!;
+    expect(container.textContent).toContain('e2ee.create.label');
     expect(container.textContent).toContain('e2ee.create.encryptedPoint1');
-    expect(container.textContent).not.toContain('e2ee.create.lossWarning');
     expect(container.textContent).not.toContain('organization.workspaceSlugError.required');
 
     await act(async () => encryptedChoice.click());
     expect(encryptedChoice.getAttribute('aria-checked')).toBe('true');
-    expect(container.textContent).toContain('e2ee.create.lossWarning');
 
-    await typeInto(nameField(), '工作区');
-    expect(container.textContent).toContain('organization.workspaceSlugError.required');
+    vi.useFakeTimers();
+    try {
+      await typeInto(nameField(), 'A');
+      await act(async () => {
+        vi.advanceTimersByTime(350);
+      });
+      await typeInto(nameField(), 'Ac');
+      await act(async () => {
+        vi.advanceTimersByTime(250);
+      });
+      expect(slugField().value).toBe('ac');
+      expect(container.textContent).not.toContain('organization.workspaceSlugError');
+      expect(slugField().getAttribute('aria-invalid')).toBeNull();
+      expect(button('Create')!.disabled).toBe(true);
+      await act(async () => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(container.textContent).toContain('organization.workspaceSlugError.invalidLength');
+      expect(slugField().getAttribute('aria-invalid')).toBe('true');
+      await typeInto(nameField(), 'Acme');
+      expect(container.textContent).not.toContain('organization.workspaceSlugError');
+      expect(container.querySelector('[role="status"]')?.textContent).toBe('');
+      expect(button('Create')!.disabled).toBe(false);
+      await act(async () => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(container.querySelector('[role="status"]')?.textContent).toBe('Available');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('preserves pending intent on transient failure, keeps the form editable, and shows saved requests UI', async () => {
     state.createPrepared.mockRejectedValue(new Error('reply lost'));
     await renderSheet();
     await typeInto(nameField(), 'Private');
-    await typeInto(slugField(), 'private');
+    await typeInto(slugField(), 'private-team');
     await act(async () => {
       container
         .querySelector<HTMLButtonElement>('[data-testid="mobile-create-workspace-encrypted"]')!
@@ -249,7 +294,11 @@ describe('mobile encrypted workspace sheet', () => {
     });
     const saved = listPendingE2eeWorkspaces(localStorage, 'account-A');
     expect(saved).toHaveLength(1);
-    expect(saved[0]).toMatchObject({ accountId: 'account-A', name: 'Private', slug: 'private' });
+    expect(saved[0]).toMatchObject({
+      accountId: 'account-A',
+      name: 'Private',
+      slug: 'private-team',
+    });
     expect(nameField().disabled).toBe(false);
     expect(container.textContent).toContain('e2ee.create.failed');
     expect(container.querySelector('[data-testid="e2ee-creation-requests"]')).not.toBeNull();
@@ -277,7 +326,7 @@ describe('mobile encrypted workspace sheet', () => {
     state.createPrepared.mockRejectedValue(new Error('e2ee_creation_cancelled'));
     await renderSheet();
     await typeInto(nameField(), 'Private');
-    await typeInto(slugField(), 'private');
+    await typeInto(slugField(), 'private-team');
     await act(async () => {
       container
         .querySelector<HTMLButtonElement>('[data-testid="mobile-create-workspace-encrypted"]')!
@@ -308,6 +357,27 @@ describe('mobile encrypted workspace sheet', () => {
     expect(state.onCreated).toHaveBeenCalledWith('recovered');
   });
 
+  it('keeps the form while a leftover request takes the last free workspace, then opens it', async () => {
+    savePendingE2eeWorkspace(localStorage, {
+      accountId: 'account-A',
+      requestId: 'leftover-1',
+      name: 'Recovered',
+      slug: 'recovered',
+    });
+    const reply = Promise.withResolvers<{ workspaceId: string; slug: string } | null>();
+    state.reconcilePending.mockReturnValue(reply.promise);
+    await renderSheet();
+    flags.canCreateFree = false;
+    await renderSheet();
+    // A session check starts the resume again.
+    account.sessionError = new Error('temporary network drop');
+    await renderSheet();
+    expect(state.reconcilePending).toHaveBeenCalledTimes(2);
+    expect(nameField()).not.toBeNull();
+    await act(async () => reply.resolve({ workspaceId: 'ws-recovered', slug: 'recovered' }));
+    expect(state.onCreated).toHaveBeenCalledExactlyOnceWith('recovered');
+  });
+
   it('preserves pending intent on timeout, unlocks the sheet, and reuses the same requestId on retry', async () => {
     const seenRequestIds: string[] = [];
     state.createPrepared.mockImplementation(
@@ -319,7 +389,7 @@ describe('mobile encrypted workspace sheet', () => {
     );
     await renderSheet();
     await typeInto(nameField(), 'Private');
-    await typeInto(slugField(), 'private');
+    await typeInto(slugField(), 'private-team');
     await act(async () => {
       container
         .querySelector<HTMLButtonElement>('[data-testid="mobile-create-workspace-encrypted"]')!
@@ -344,7 +414,7 @@ describe('mobile encrypted workspace sheet', () => {
       await Promise.resolve();
     });
     expect(seenRequestIds).toEqual([saved[0]!.requestId, saved[0]!.requestId]);
-    expect(state.onCreated).toHaveBeenCalledWith('private');
+    expect(state.onCreated).toHaveBeenCalledWith('private-team');
   });
 
   it('waits for Convex auth readiness before reconciling a leftover pending request', async () => {
@@ -400,7 +470,7 @@ describe('mobile encrypted workspace sheet', () => {
     );
     await renderSheet();
     await typeInto(nameField(), 'Private');
-    await typeInto(slugField(), 'private');
+    await typeInto(slugField(), 'private-team');
     await act(async () => {
       container
         .querySelector<HTMLButtonElement>('[data-testid="mobile-create-workspace-encrypted"]')!
@@ -418,10 +488,96 @@ describe('mobile encrypted workspace sheet', () => {
     expect(requestIds).toHaveLength(2);
     expect(new Set(requestIds).size).toBe(1);
     expect(state.onOpenChange).toHaveBeenCalledWith(false);
-    expect(state.onCreated).toHaveBeenCalledExactlyOnceWith('private');
+    expect(state.onCreated).toHaveBeenCalledExactlyOnceWith('private-team');
     // Reopening the sheet starts fresh.
+    await renderSheet(false);
+    await renderSheet();
     expect(container.textContent).not.toContain('e2ee.create.failed');
     expect(nameField().value).toBe('');
+  });
+
+  const privateWorkspace = { workspaceId: 'ws-private', name: 'Private', slug: 'private-team' };
+  const withoutRecovery: RecoveryPort['plan'] = async () => ({
+    hasVault: false,
+    replacing: false,
+    covered: [{ id: 'ws-private', name: 'Private', status: { kind: 'notSet' } }],
+    uncovered: [],
+  });
+  const recoveryStep = () => container.querySelector('[data-testid="e2ee-recovery-setup"]');
+  const createPrivate = async () => {
+    await renderSheet();
+    await typeInto(nameField(), 'Private');
+    await typeInto(slugField(), privateWorkspace.slug);
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="mobile-create-workspace-encrypted"]')!
+        .click();
+    });
+    await act(async () => button('Create')!.click());
+  };
+
+  it('offers recovery before the workspace opens, and opens it once when the sheet is closed', async () => {
+    const saved =
+      Promise.withResolvers<Awaited<ReturnType<NonNullable<RecoveryPort['createWithPasskey']>>>>();
+    recovery = syntheticRecoveryPort({
+      plan: withoutRecovery,
+      createWithPasskey: () => saved.promise,
+    });
+    state.createPrepared.mockResolvedValue(privateWorkspace);
+    await createPrivate();
+    expect(nameField()).toBeNull();
+    expect(state.onCreated).not.toHaveBeenCalled();
+
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="e2ee-recovery-setup-continue"]')!
+        .click();
+    });
+    await act(async () => state.dismiss());
+    expect(state.onOpenChange).toHaveBeenCalledExactlyOnceWith(false);
+    expect(state.onCreated).toHaveBeenCalledExactlyOnceWith(privateWorkspace.slug);
+
+    // The system prompt is answered while the sheet slides away.
+    await renderSheet(false);
+    expect(recoveryStep()).not.toBeNull();
+    await act(async () =>
+      saved.resolve({
+        outcome: 'created',
+        vaultId: 'vault-1',
+        backup: { outcome: 'Committed', recoverable: true },
+      })
+    );
+    expect(state.onCreated).toHaveBeenCalledTimes(1);
+    expect(state.createPrepared).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not offer recovery for the workspace of an account that left', async () => {
+    recovery = syntheticRecoveryPort({ plan: withoutRecovery });
+    state.createPrepared.mockResolvedValue(privateWorkspace);
+    await createPrivate();
+    expect(recoveryStep()).not.toBeNull();
+
+    account.id = 'account-B';
+    account.session = { status: 'authenticated', user: { id: account.id } } as PlatformSessionState;
+    await renderSheet();
+    expect(recoveryStep()).toBeNull();
+    expect(nameField()).not.toBeNull();
+
+    await act(async () => state.dismiss());
+    await renderSheet(false);
+    expect(recoveryStep()).toBeNull();
+    expect(state.onCreated).not.toHaveBeenCalled();
+  });
+
+  it('opens a workspace whose sheet was closed before the creation replied', async () => {
+    const reply = Promise.withResolvers<typeof privateWorkspace>();
+    state.createPrepared.mockReturnValue(reply.promise);
+    await createPrivate();
+    await act(async () => state.dismiss());
+    await renderSheet(false);
+    expect(state.onCreated).not.toHaveBeenCalled();
+    await act(async () => reply.resolve(privateWorkspace));
+    expect(state.onCreated).toHaveBeenCalledExactlyOnceWith(privateWorkspace.slug);
   });
 
   it('does not auto-reconcile or hijack navigation after a timed-out request once the user edits the sheet', async () => {

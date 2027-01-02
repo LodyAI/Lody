@@ -564,6 +564,9 @@ impl E2eeCloudRpcPort for SharedPairingCloud {
                     self.members.lock().machines.admitted(session);
                 }
                 if let Some(evidence) = &evidence_hex {
+                    if std::mem::take(&mut self.members.lock().withhold_next_admission) {
+                        return Err(PortError::new(PortErrorKind::Unavailable, "network down"));
+                    }
                     let gate = self.members.lock().admission_gate.take();
                     if let Some((entered, release)) = gate {
                         entered.notify_one();

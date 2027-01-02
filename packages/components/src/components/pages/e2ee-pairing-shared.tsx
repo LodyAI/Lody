@@ -7,7 +7,7 @@ import { holdPrivateTelemetrySurface } from '@/lib/posthog-privacy';
 export const isWebE2eeShell = () => !isElectronRenderer() && !isNativeAppShell();
 
 /** Pauses session recording while a pairing secret or approval is on screen. */
-export function usePairingPrivacy() {
+function usePairingPrivacy() {
   useLayoutEffect(() => {
     const release = holdPrivateTelemetrySurface();
     // Layout cleanup precedes host removal. Restart recording only after the
@@ -33,5 +33,3 @@ export function useSecondsLeft(expiresAt: number | undefined) {
   }, [expiresAt]);
   return expiresAt === undefined ? null : Math.max(0, Math.ceil((expiresAt - now) / 1000));
 }
-export const clock = (seconds: number) =>
-  `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;

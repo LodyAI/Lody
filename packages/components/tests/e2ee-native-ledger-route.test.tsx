@@ -2,9 +2,10 @@
 vi.mock('@/lib/desktop-window', () => ({ desktopWindowId: () => '' }));
 // The security-code card links to public docs; the route never opens it here.
 vi.mock('@/lib/native-browser', () => ({ openExternalUrl: async () => true }));
-import { addPhonePromptOffered } from '../src/lib/e2ee-add-phone-prompt';
+import { readE2eeSetup } from '../src/lib/e2ee-setup-state';
 import { unexpectedE2eeWorkspaceOperation } from './fixtures/e2ee-workspaces';
-import { approverHost, NOW } from './e2ee-account-pairing-test-helpers';
+import { keyPackage } from './fixtures/member-key-package';
+import { approverHost, CODE, NOW, shownPairingCode } from './e2ee-account-pairing-test-helpers';
 import { ForceDesktopLayoutProvider } from '../src/hooks/use-mobile';
 import {
   AuthenticatedConvexContext,
@@ -32,7 +33,13 @@ import type {
 import { PersonalHostError } from '@lody/e2ee-client';
 import { makeAutomaticPairingRuntime } from '@lody/e2ee-client/automatic-pairing';
 import { Effect, Result } from 'effect';
-import type { E2eeWorkspaceLedgerHead, E2eeWorkspaceHistoryPage } from '@lody/cloud-api';
+import type { Atom } from 'jotai';
+import type {
+  E2eeMemberOffer,
+  E2eeMemberRequest,
+  E2eeWorkspaceLedgerHead,
+  E2eeWorkspaceHistoryPage,
+} from '@lody/cloud-api';
 const fixture = vi.hoisted(() => ({
   port: undefined as PlatformE2eeWorkspaces | undefined,
   session: { status: 'authenticated', user: { id: 'account', name: 'A', email: 'a@example.test' } },
@@ -43,6 +50,8 @@ const fixture = vi.hoisted(() => ({
   realTeam: false,
   workspaces: { status: 'loading' } as WorkspacesState,
   navigation: [] as unknown[],
+  /** What the relay says of the request this device sent with an invitation. */
+  joinState: undefined as E2eeMemberRequest['state'] | undefined,
   management: undefined as
     | {
         setRole: (membershipId: string, role: 'admin' | 'member') => Promise<void>;
@@ -58,23 +67,44 @@ vi.mock('@tanstack/react-router', () => ({
   useNavigate: () => (target: unknown) => {
     fixture.navigation.push(target);
   },
+  Navigate: (target: unknown) => {
+    fixture.navigation.push(target);
+    return null;
+  },
 }));
 vi.mock('@lody/platform/react', () => ({
   usePlatform: () => ({ e2eeWorkspaces: fixture.port }),
   usePlatformSession: () => fixture.session,
   usePlatformWorkspaces: () => fixture.workspaces,
+  useCloudQueryState: (_operation: unknown, args: unknown) => ({
+    data: args !== 'skip' && fixture.joinState ? { state: fixture.joinState } : undefined,
+    error: null,
+  }),
 }));
-vi.mock('jotai', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('jotai')>()),
-  useSetAtom: () => fixture.clear,
-  useAtomValue: () => fixture.cachedUser,
-}));
+vi.mock('jotai', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('jotai')>();
+  return {
+    ...actual,
+    useSetAtom: () => fixture.clear,
+    // The mocked atoms below are strings.
+    useAtomValue: (atom: string | Atom<unknown>) =>
+      typeof atom === 'string' ? fixture.cachedUser : actual.useAtomValue(atom),
+  };
+});
 vi.mock('react-i18next', () => {
   const t = (key: string) => key;
   return { useTranslation: () => ({ t }) };
 });
-vi.mock('@/atoms', () => ({ setWorkspaceContextAtom: 'workspace', userAtom: 'user' }));
+vi.mock('@/atoms', () => ({
+  setWorkspaceContextAtom: 'workspace',
+  userAtom: 'user',
+  currentWorkspaceSlugAtom: 'slug',
+}));
 vi.mock('@/atoms/runtime', () => ({ activeWorkspaceRuntimeAtom: 'runtime' }));
+// The way from an allowed device to its settings needs a router and every settings atom.
+vi.mock('@/hooks/use-open-settings', () => ({
+  useOpenSettings: () => ({ openSettings: () => {} }),
+}));
 vi.mock('@/components/pages/e2ee-workspace-control-page', () => ({
   E2eeWorkspaceControlPage: ({
     history,
@@ -159,9 +189,11 @@ import {
 } from '../src/lib/e2ee-workspace-storage';
 import { hostLedgerHistory } from '../src/lib/e2ee-ledger-history';
 import { Route } from '../src/routes/workspace/e2ee/$workspaceId';
+import { E2eeAutomaticPairingInbox } from '../src/components/pages/e2ee-automatic-pairing-inbox';
 import { E2eeWorkspaceConsole } from '../src/components/pages/e2ee-workspace-console';
 import { writePreferredWorkspaceSlug } from '../src/lib/workspace';
 import { useE2eeAccountId } from '../src/lib/e2ee-account';
+import { memberJoinPath } from '../src/lib/e2ee-member-offer';
 import { e2eeAccessLoss } from '../src/lib/e2ee-member-removal';
 import { createCloudE2eeWorkspaces } from '../src/providers/cloud-e2ee-workspaces';
 // The portable host's own strict page capture: what a Web or mobile runtime accepts.
@@ -237,6 +269,7 @@ beforeEach(() => {
   fixture.realTeam = false;
   fixture.workspaces = { status: 'loading' };
   fixture.navigation = [];
+  fixture.joinState = undefined;
   fixture.management = undefined;
   container = document.createElement('div');
   document.body.append(container);
@@ -246,6 +279,67 @@ afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();
 });
+type HostRuntime = NonNullable<PlatformE2eeWorkspaces['runtime']>;
+/** The application's real coordinator over a host, as the cloud provider builds it. */
+const coordinate = (host: HostRuntime) => {
+  const relayed = new Map<string, unknown>();
+  const automatic = makeAutomaticPairingRuntime({
+    runtime: host,
+    relay: {
+      pending: () => Effect.succeed([]),
+      read: () => Effect.succeed(null),
+      exchange: (command) => {
+        if (command.context) relayed.set(command.id, command.context);
+        return Effect.succeed({
+          id: command.id,
+          state: command.terminal ?? 'pending',
+          context: relayed.get(command.id),
+        } as never);
+      },
+    },
+    account: () => 'account',
+    workspaces: () => [{ workspaceId, name: 'Protected', genesisHash }],
+    deviceName: 'Synthetic phone',
+    canPresent: () => true,
+    accessLoss: e2eeAccessLoss,
+    crypto: globalThis.crypto,
+    run: Effect.runPromise,
+  });
+  // The page's coordinator calls are the completion signals awaited below.
+  const pending = new Set<Promise<unknown>>();
+  const tracked = Object.fromEntries(
+    Object.entries(automatic).map(([name, method]) => [
+      name,
+      (...args: unknown[]) => {
+        const result = (method as (...input: unknown[]) => unknown)(...args);
+        if (result instanceof Promise) {
+          pending.add(result);
+          void result.then(
+            () => pending.delete(result),
+            () => pending.delete(result)
+          );
+        }
+        return result;
+      },
+    ])
+  );
+  const settle = async () => {
+    for (let turn = 0; turn < 20; turn++) await act(async () => {});
+    while (pending.size > 0)
+      await act(async () => {
+        await Promise.allSettled([...pending]);
+      });
+    await act(async () => {});
+  };
+  return { automatic, runtime: { ...host, ...tracked } as HostRuntime, settle };
+};
+/** A plain browser asks nothing of the person's devices until they say it is their own. */
+const confirmOwnBrowser = async () => {
+  const confirm = container.querySelector<HTMLButtonElement>(
+    '[data-testid="e2ee-browser-consent-confirm"]'
+  );
+  await act(async () => confirm!.click());
+};
 it.each([false, true])(
   'shows local verified state before network, including damaged renderer markers (%s)',
   async (damaged) => {
@@ -409,11 +503,12 @@ it.each([
   }
 );
 
-// Both a new desktop and a creator switching engines can lack a device binding.
-it.each([false, true])('requests pairing without a binding (pin=%s)', async (pinned) => {
-  if (pinned) saveE2eeGenesisPin(localStorage, 'account', workspaceId, genesisHash);
-  const started: Array<{ pairingString?: string }> = [];
-  fixture.port = {
+/** A desktop that never opened this workspace; `started` hears whom it asks to let it in. */
+const strangerPort = (
+  started: string[],
+  runtime: Partial<NonNullable<PlatformE2eeWorkspaces['runtime']>> = {}
+) =>
+  ({
     deleteWorkspace: unexpectedE2eeWorkspaceOperation,
     create: async () => {
       throw new Error('unused');
@@ -436,41 +531,88 @@ it.each([false, true])('requests pairing without a binding (pin=%s)', async (pin
       nextCursor: null,
     }),
     runtime: {
+      ...runtime,
       open: async () => {
         throw new Error("Error invoking remote method 'e2ee.open': Error: e2ee_missing-binding");
       },
       close: async () => {},
       status: async () => local.status,
-      accountPairingRequest: async () => null,
-      requestAccountPairing: async (input: { pairingString?: string }) => {
-        started.push(input);
+      automaticPairingState: async () => null,
+      startAutomaticPairing: async (id: string) => {
+        started.push(id);
         return {
-          direction: 'requester-shows',
-          pairingString: '50M6-HA79-55MT',
+          id: 'synthetic-auto',
+          workspaceId,
+          workspaceName: 'Native',
+          deviceName: 'Desk',
+          pairingString: CODE,
           expiresAt: Date.now() + 600_000,
-          status: 'waiting',
-          workspaces: [{ workspaceId, name: 'Native', state: 'pending' }],
+          phase: 'waiting',
         };
       },
     },
-  } as unknown as PlatformE2eeWorkspaces;
+  }) as unknown as PlatformE2eeWorkspaces;
+// Neither a desktop that never joined this workspace nor a creator switching engines has a
+// device binding here. Their next step is approval from another device, never the "local
+// identity is unavailable" recovery with its archive-and-reset actions.
+it.each([false, true])('asks the other devices without a binding (pin=%s)', async (pinned) => {
+  if (pinned) saveE2eeGenesisPin(localStorage, 'account', workspaceId, genesisHash);
+  const started: string[] = [];
+  fixture.port = strangerPort(started);
   const Component = Route.options.component as () => ReturnType<typeof createElement>;
   await act(async () => root.render(createElement(Component)));
-  expect(container.querySelector('[data-testid="e2ee-device-approval-guide"]')).not.toBeNull();
+  expect(container.querySelector('[data-testid="e2ee-open-here"]')).not.toBeNull();
   expect(container.textContent).not.toContain('e2ee.identity.lostTitle');
-  // Account pairing needs no developer mode or beta switch: the entry is part of
-  // the default approval guide, and starting it shows this device's pairing code.
-  const request = container.querySelector('[data-testid="e2ee-account-pairing-request"]');
-  expect(request).not.toBeNull();
-  const start = [...request!.querySelectorAll('button')].find(
-    (button) => button.textContent === 'e2ee.accountPair.request.start'
-  );
-  if (start) await act(async () => start.click());
-  expect(started).toEqual([{ pairingString: undefined }]);
-  expect(container.querySelector('[data-testid="e2ee-account-pairing-string"]')?.textContent).toBe(
-    '50M6-HA79-55MT'
-  );
+  // It needs no developer mode or beta switch.
+  expect(started).toEqual([workspaceId]);
+  expect(await shownPairingCode()).toBe(CODE);
 });
+
+it.each([
+  // Whoever was let in after leaving the invitation may have no other device to ask.
+  ['committed', true],
+  // The account is a member through another device, and this request still waits or is over.
+  ['pending', false],
+  ['rejected', false],
+] as const)(
+  'finishes an invitation this device asked with only once it was allowed (%s)',
+  async (state, allowed) => {
+    const started: string[] = [];
+    const offer: E2eeMemberOffer = {
+      version: 2,
+      workspaceId,
+      genesisHash,
+      endorser: '22'.repeat(32),
+      token: '33'.repeat(32),
+      mode: 'link',
+      expiresAt: 2000,
+      checkpointPosition: 258,
+      checkpointHash: '44'.repeat(32),
+    };
+    fixture.port = strangerPort(started, {
+      pendingMemberJoin: async () => ({ offer, requestId: '55'.repeat(16) }),
+    });
+    fixture.joinState = state;
+    const Component = Route.options.component as () => ReturnType<typeof createElement>;
+    await act(async () => root.render(createElement(Component)));
+    await act(async () => {});
+    if (allowed) {
+      const [path, hash] = memberJoinPath(offer).split('#');
+      expect(path).toBe(`/join/${offer.token}`);
+      expect(fixture.navigation).toContainEqual({
+        to: '/join/$token',
+        params: { token: offer.token },
+        hash,
+        replace: true,
+      });
+      // Nobody is asked to let this device in.
+      expect(started).toEqual([]);
+    } else {
+      expect(fixture.navigation).toEqual([]);
+      expect(started).toEqual([workspaceId]);
+    }
+  }
+);
 
 it('opens the local ledger with an expired renderer snapshot and offline main identity, then reconnects', async () => {
   fixture.session.status = 'loading';
@@ -793,6 +935,7 @@ it('turns a live device revocation into local cleanup and re-pairing guidance, n
   // A revoked device lands on the approval guide, with re-pairing guidance.
   const guide = container.querySelector('[data-testid="e2ee-device-approval-guide"]');
   expect(guide?.getAttribute('data-control-state')).toBe('approval-required');
+  await confirmOwnBrowser();
   expect(guide?.textContent).toContain('e2ee.approvalGuide.revoked');
 });
 
@@ -848,31 +991,8 @@ it.each(['automatic', 'scanned'] as const)(
       },
       accountPairingRequest: async () => null,
       cancelAccountPairing: async () => {},
-    } as unknown as NonNullable<PlatformE2eeWorkspaces['runtime']>;
-    const relayed = new Map<string, unknown>();
-    // The application's real coordinator over this host, as the cloud provider builds it.
-    const automatic = makeAutomaticPairingRuntime({
-      runtime: host,
-      relay: {
-        pending: () => Effect.succeed([]),
-        read: () => Effect.succeed(null),
-        exchange: (command) => {
-          if (command.context) relayed.set(command.id, command.context);
-          return Effect.succeed({
-            id: command.id,
-            state: command.terminal ?? 'pending',
-            context: relayed.get(command.id),
-          } as never);
-        },
-      },
-      account: () => 'account',
-      workspaces: () => [{ workspaceId, name: 'Protected', genesisHash }],
-      deviceName: 'Synthetic phone',
-      canPresent: () => true,
-      accessLoss: e2eeAccessLoss,
-      crypto: globalThis.crypto,
-      run: Effect.runPromise,
-    });
+    } as unknown as HostRuntime;
+    const { automatic, runtime, settle } = coordinate(host);
     try {
       if (joinedBy === 'automatic') {
         // Earlier in this app session the automatic request completed.
@@ -886,39 +1006,13 @@ it.each(['automatic', 'scanned'] as const)(
         await automatic.cancelAutomaticPairing(workspaceId);
         revoked = false;
       }
-      // The page's coordinator calls are the completion signals awaited below.
-      const pending = new Set<Promise<unknown>>();
-      const tracked = Object.fromEntries(
-        Object.entries(automatic).map(([name, method]) => [
-          name,
-          (...args: unknown[]) => {
-            const result = (method as (...input: unknown[]) => unknown)(...args);
-            if (result instanceof Promise) {
-              pending.add(result);
-              void result.then(
-                () => pending.delete(result),
-                () => pending.delete(result)
-              );
-            }
-            return result;
-          },
-        ])
-      );
-      const settle = async () => {
-        for (let turn = 0; turn < 20; turn++) await act(async () => {});
-        while (pending.size > 0)
-          await act(async () => {
-            await Promise.allSettled([...pending]);
-          });
-        await act(async () => {});
-      };
-      fixture.port.runtime = { ...host, ...tracked };
+      fixture.port.runtime = runtime;
       revoked = true;
       const Component = Route.options.component as () => ReturnType<typeof createElement>;
       await act(async () => root.render(createElement(Component)));
       await settle();
-      expect(container.textContent).toContain('e2ee.auto.revoked.title');
-      expect(container.textContent).not.toContain('e2ee.auto.syncing.title');
+      expect(container.textContent).toContain('e2ee.openHere.revoked.title');
+      expect(container.textContent).not.toContain('e2ee.openHere.keys.title');
       expect(requests).toBe(0);
       const again = container.querySelector<HTMLButtonElement>(
         '[data-testid="e2ee-auto-pair-again"]'
@@ -927,9 +1021,10 @@ it.each(['automatic', 'scanned'] as const)(
       // Pairing again is a new request, never the revoked credential's old approval.
       await act(async () => again!.click());
       await settle();
-      expect(container.textContent).not.toContain('e2ee.auto.revoked.title');
-      expect(container.textContent).not.toContain('e2ee.auto.syncing.title');
-      expect(container.textContent).toContain('e2ee.auto.waiting.title');
+      expect(container.textContent).not.toContain('e2ee.openHere.revoked.title');
+      expect(container.textContent).not.toContain('e2ee.openHere.keys.title');
+      expect(container.querySelector('[data-testid="e2ee-open-here"]')).not.toBeNull();
+      expect(await shownPairingCode()).toBe('50M6-HA79-55MT-KTHA-DANE-PAVB-NF38');
       expect(requests).toBe(1);
     } finally {
       automatic.disposeAutomaticPairing();
@@ -961,6 +1056,7 @@ it('stops reopening a host that keeps refusing a revoked identity and offers re-
   await act(async () => root.render(createElement(Component)));
   for (let turn = 0; turn < 20; turn++) await act(async () => {});
   expect(opens).toBe(2);
+  await confirmOwnBrowser();
   const guide = container.querySelector('[data-testid="e2ee-device-approval-guide"]');
   expect(guide?.textContent).toContain('e2ee.approvalGuide.revoked');
 });
@@ -1185,7 +1281,7 @@ it('opens the workspace by itself once account pairing joins this device to it, 
   };
   fixture.port = displayPort(async () => [] as never);
   let joined = false;
-  fixture.port.runtime = {
+  const { automatic, runtime, settle } = coordinate({
     open: async () => {
       if (!joined)
         throw new Error("Error invoking remote method 'e2ee.open': Error: e2ee_missing-binding");
@@ -1217,86 +1313,62 @@ it('opens the workspace by itself once account pairing joins this device to it, 
         ],
       };
     },
-  } as unknown as NonNullable<PlatformE2eeWorkspaces['runtime']>;
+  } as unknown as HostRuntime);
+  fixture.port.runtime = runtime;
   const Component = Route.options.component as () => ReturnType<typeof createElement>;
   await act(async () => root.render(createElement(Component)));
-  await act(async () => {});
+  await settle();
+  automatic.disposeAutomaticPairing();
   expect(fixture.navigation).toEqual([
     { to: '/$workspaceName/chat', params: { workspaceName: 'protected-home' } },
   ]);
-  expect(addPhonePromptOffered(localStorage, 'account', workspaceId)).toBe(true);
+  expect(readE2eeSetup(localStorage, 'account', workspaceId).arrival).toBe('linked');
+});
+
+// A device that lost its access pairs again with a new request: the one that let it in
+// before still reads as joined, and would leave it waiting for nothing.
+it('asks anew after a revocation instead of counting the earlier request that joined', async () => {
+  fixture.port = displayPort(async () => [] as never);
+  delete fixture.port.memberProfiles;
+  const request = {
+    lookupId: 'c3'.repeat(16),
+    direction: 'requester-shows',
+    pairingString: null as string | null,
+    expiresAt: Date.now() + 600_000,
+    status: 'joined',
+    workspaces: [{ workspaceId, name: 'Protected', state: 'joined' }],
+  };
+  let last = request;
+  const { automatic, runtime, settle } = coordinate({
+    open: async () => {
+      throw new Error("Error invoking remote method 'e2ee.open': Error: e2ee_device_revoked");
+    },
+    status: async () => local.status,
+    close: async () => {},
+    accountPairingRequest: async () => last,
+    requestAccountPairing: async ({ expiresAt }: { expiresAt: number }) => {
+      last = {
+        lookupId: 'd4'.repeat(16),
+        direction: 'requester-shows',
+        pairingString: CODE,
+        expiresAt,
+        status: 'waiting',
+        workspaces: [{ workspaceId, name: 'Protected', state: 'pending' }],
+      };
+      return last;
+    },
+  } as unknown as HostRuntime);
+  fixture.port.runtime = runtime;
+  const Component = Route.options.component as () => ReturnType<typeof createElement>;
+  await act(async () => root.render(createElement(Component)));
+  await settle();
+  automatic.disposeAutomaticPairing();
+  expect(await shownPairingCode()).toBe(CODE);
 });
 
 // The host records a join even when its best-effort key round failed, so joined
 // can precede the current epoch key. Content must not open on a joined device
 // that cannot decrypt the current epoch.
-it('waits for the current key after account pairing joins this device, and opens the workspace once the key is installed', async () => {
-  fixture.workspaces = {
-    status: 'ready',
-    activeWorkspaceId: workspaceId,
-    workspaces: [{ id: workspaceId, slug: 'protected-home', name: 'Protected', role: 'member' }],
-  };
-  fixture.port = displayPort(async () => [] as never);
-  let joined = false;
-  let keyInstalled = false;
-  const status = () => ({
-    ...local.status,
-    hasCurrentKey: keyInstalled,
-    writeEpoch: keyInstalled ? 0 : null,
-    hasDeviceCredential: true,
-  });
-  const keyRefreshes: Array<{ keyMode?: string } | undefined> = [];
-  let installKey!: () => void;
-  const keyInstall = new Promise<void>((resolve) => {
-    installKey = resolve;
-  });
-  fixture.port.runtime = {
-    open: async () => {
-      if (!joined)
-        throw new Error("Error invoking remote method 'e2ee.open': Error: e2ee_missing-binding");
-      return status();
-    },
-    refresh: async (_: string, options?: { keyMode?: string }) => {
-      keyRefreshes.push(options);
-      if (options?.keyMode !== 'receive' && options?.keyMode !== 'full')
-        throw new Error('native key installation was not requested');
-      await keyInstall;
-      keyInstalled = true;
-      return status();
-    },
-    status: async () => status(),
-    ledgerView: async () => ({ ...local, status: status() }),
-    ingestLedgerRecords: async () => status(),
-    recordCreated: async () => {
-      throw new PersonalHostError({ code: 'unsupported' });
-    },
-    close: async () => {},
-    requestAccountPairing: async () => {
-      throw new Error('retained request must not be replaced');
-    },
-    accountPairingRequest: async () => {
-      joined = true;
-      return {
-        direction: 'requester-shows',
-        pairingString: '50M6-HA79-55MT',
-        expiresAt: Date.now() + 600_000,
-        status: 'joined',
-        workspaces: [{ workspaceId, name: 'Protected', state: 'joined' }],
-      };
-    },
-  } as unknown as NonNullable<PlatformE2eeWorkspaces['runtime']>;
-  const Component = Route.options.component as () => ReturnType<typeof createElement>;
-  await act(async () => root.render(createElement(Component)));
-  await act(async () => {});
-  expect(fixture.navigation).toEqual([]);
-  expect(keyRefreshes).toEqual([{ keyMode: 'receive' }]);
-  await act(async () => installKey());
-  await act(async () => {});
-  expect(fixture.navigation).toEqual([
-    { to: '/$workspaceName/chat', params: { workspaceName: 'protected-home' } },
-  ]);
-});
-
 it.each(['held-native-round', 'late-key-notification'])(
   'keeps automatic syncing until the key arrives, then navigates without another click (%s)',
   async (mode) => {
@@ -1364,7 +1436,7 @@ it.each(['held-native-round', 'late-key-notification'])(
     await act(async () => root.render(createElement(Component)));
     await act(async () => {});
     expect(fixture.navigation).toEqual([]);
-    expect(container.textContent).toContain('e2ee.auto.syncing.title');
+    expect(container.textContent).toContain('e2ee.openHere.keys.title');
     expect(container.querySelector('[data-control-state]')).toBeNull();
     await act(async () => {
       if (mode === 'held-native-round') key.resolve();
@@ -1413,17 +1485,19 @@ const keyRequestPort = (refresh: (options?: { keyMode?: string }) => Promise<voi
       throw new PersonalHostError({ code: 'unsupported' });
     },
     close: async () => {},
-    requestAccountPairing: async () => {
+    startAutomaticPairing: async () => {
       throw new Error('retained request must not be replaced');
     },
-    accountPairingRequest: async () => {
+    automaticPairingState: async () => {
       joined = true;
       return {
-        direction: 'requester-shows',
-        pairingString: '50M6-HA79-55MT',
+        id: 'synthetic-auto',
+        workspaceId,
+        workspaceName: 'Protected',
+        deviceName: 'Synthetic phone',
         expiresAt: Date.now() + 600_000,
-        status: 'joined',
-        workspaces: [{ workspaceId, name: 'Protected', state: 'joined' }],
+        pairingString: null,
+        phase: 'joined',
       };
     },
   } as unknown as NonNullable<PlatformE2eeWorkspaces['runtime']>;
@@ -1442,7 +1516,8 @@ it('receives the approved device key after a transient reader handoff without sh
     await act(async () => root.render(createElement(Component)));
     await act(async () => {});
     expect(fixture.navigation).toEqual([]);
-    expect(container.textContent).not.toContain('e2ee.accountPair.request.keyFailed');
+    expect(container.querySelector('[data-testid="e2ee-keys-on-the-way"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="e2ee-keys-again"]')).toBeNull();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(300);
     });
@@ -1471,20 +1546,38 @@ it('offers manual key receipt retry after exhausting the bounded automatic recov
       await vi.advanceTimersByTimeAsync(61_100);
     });
     expect(fixture.navigation).toEqual([]);
-    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
-      'e2ee.accountPair.request.keyFailed'
-    );
     unavailable = false;
-    const retry = [...container.querySelectorAll('button')].find(
-      (button) => button.textContent === 'e2ee.accountPair.request.keyRetry'
-    );
-    await act(async () => retry?.click());
+    const retry = container.querySelector<HTMLButtonElement>('[data-testid="e2ee-keys-again"]');
+    await act(async () => retry!.click());
     expect(fixture.navigation).toEqual([
       { to: '/$workspaceName/chat', params: { workspaceName: 'protected-home' } },
     ]);
   } finally {
     vi.useRealTimers();
     diagnostics.mockRestore();
+  }
+});
+
+it('asks for the keys again on request while the first round is still unanswered', async () => {
+  fixture.session.user.id = 'account-key-slow';
+  let rounds = 0;
+  keyRequestPort(() => (++rounds === 1 ? new Promise(() => {}) : Promise.resolve()));
+  vi.useFakeTimers();
+  try {
+    const Component = Route.options.component as () => ReturnType<typeof createElement>;
+    await act(async () => root.render(createElement(Component)));
+    await act(async () => {});
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    expect(fixture.navigation).toEqual([]);
+    const again = container.querySelector<HTMLButtonElement>('[data-testid="e2ee-keys-again"]');
+    await act(async () => again!.click());
+    expect(fixture.navigation).toEqual([
+      { to: '/$workspaceName/chat', params: { workspaceName: 'protected-home' } },
+    ]);
+  } finally {
+    vi.useRealTimers();
   }
 });
 
@@ -1573,6 +1666,67 @@ it.each([
   await act(async () => container.querySelector<HTMLButtonElement>('[data-back]')!.click());
   expect(fixture.navigation).toEqual([target]);
 });
+
+// Two encrypted workspaces that both wait for this device led from one to the other and back.
+it.each([
+  ['does not open here either', 'missing-binding', false],
+  ['opens here', null, true],
+  ['nobody could check', 'network', true],
+] as const)(
+  'offers to leave for another encrypted workspace only where it leads anywhere: one that %s',
+  async (_, refusal, leads) => {
+    fixture.session.user.id = `account-leaves-${refusal}`;
+    const other = { id: 'workspace-other', slug: 'other-vault', name: 'Vault' };
+    fixture.workspaces = {
+      status: 'ready',
+      activeWorkspaceId: workspaceId,
+      workspaces: [
+        { id: workspaceId, slug: 'protected-home', name: 'Protected' },
+        { ...other, genesisHash: '22'.repeat(32) },
+      ].map((item) => ({ genesisHash, role: 'member', contentMode: 'e2ee', ...item })),
+    } as WorkspacesState;
+    fixture.port = displayPort(async () => [] as never);
+    delete fixture.port.memberProfiles;
+    fixture.port.runtime = {
+      open: async () => {
+        throw new Error("Error invoking remote method 'e2ee.open': Error: e2ee_missing-binding");
+      },
+      close: async () => {},
+      readIdentity: async (input: { workspaceId: string }) => {
+        if (input.workspaceId === workspaceId) throw new Error('e2ee_missing-binding');
+        if (refusal === 'network') throw new TypeError('Failed to fetch');
+        if (refusal) throw new Error(`e2ee_${refusal}`);
+        return { workspaceId: input.workspaceId, genesisHash: '22'.repeat(32) };
+      },
+      automaticPairingState: async () => ({
+        id: 'synthetic-auto',
+        workspaceId,
+        workspaceName: 'Protected',
+        deviceName: 'Desk',
+        pairingString: CODE,
+        expiresAt: Date.now() + 600_000,
+        phase: 'waiting',
+      }),
+      startAutomaticPairing: async () => {
+        throw new Error('must resume the waiting request');
+      },
+    } as unknown as HostRuntime;
+    const Component = Route.options.component as () => ReturnType<typeof createElement>;
+    await act(async () => root.render(createElement(Component)));
+    await act(async () => {});
+    const find = (id: string) => container.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+    expect(find('e2ee-open-here')).not.toBeNull();
+    expect(find('e2ee-pairing-back') !== null).toBe(leads);
+    await act(async () => find('e2ee-lost-access-entry')!.click());
+    expect(container.textContent!.includes('e2ee.away.ask.device')).toBe(leads);
+    if (!leads) return;
+    await act(async () => find('e2ee-pairing-back')!.click());
+    await act(async () => find('e2ee-pairing-back')!.click());
+    expect(fixture.navigation).toEqual([
+      { to: '/$workspaceName/chat', params: { workspaceName: other.slug } },
+    ]);
+  }
+);
 
 it('shows verified history during a slow or failed directory and recovers labels on refresh', async () => {
   const pending =
@@ -1777,7 +1931,7 @@ it.each(['signed out', 'session replaced', 'exhausted', 'timeout', 'denied', 'un
       await renderCreatorAuth();
     }
     expect(reads).toEqual(end === 'denied' ? [workspaceId] : []);
-    expect(container.querySelector('[data-testid="e2ee-auto-pair-code"]')).toBeNull();
+    expect(await shownPairingCode()).toBeUndefined();
   }
 );
 
@@ -1863,9 +2017,7 @@ it.each(['single page', 'matching suffix', 'fork'] as const)(
     }
     await act(async () => suffix.resolve());
     if (branch !== 'fork') {
-      expect(container.querySelector('[data-testid="e2ee-auto-pair-code"]')?.textContent).toBe(
-        pairingString
-      );
+      expect(await shownPairingCode()).toBe(pairingString);
       expect(requests).toEqual([workspaceId]);
     } else {
       expect(container.querySelector('[data-control-state]')?.textContent).toBe('failed');
@@ -2086,11 +2238,13 @@ it('publishes admitted members immediately without retiring the control reader',
         ? []
         : [
             {
+              workspaceId,
               requestId: '0b'.repeat(16),
               source: 'link',
               state: 'pending',
               applicantName: 'New member',
               signingPublicKey: '44'.repeat(32),
+              keyPackageHex: keyPackage.keyPackageHex,
             },
           ],
       invitations: [],
@@ -2109,9 +2263,11 @@ it('publishes admitted members immediately without retiring the control reader',
   try {
     await act(async () => root.render(createElement(Component)));
     expect(renderedRoles()).toBe('owner');
-    const approve = container.querySelector<HTMLButtonElement>('[data-testid="e2ee-join-approve"]');
-    expect(approve).not.toBeNull();
-    await act(async () => approve!.click());
+    const press = (testId: string) =>
+      act(async () =>
+        document.querySelector<HTMLButtonElement>(`[data-testid="${testId}"]`)!.click()
+      );
+    await press('e2ee-join-approve');
     expect(renderedRoles()).toBe('member,owner');
     expect(container.textContent).toContain('Admitted profile');
     expect(container.querySelector('[data-testid="e2ee-join-request"]')).toBeNull();
@@ -2324,12 +2480,18 @@ it('adds a phone from the Encryption page and stays in Settings', async () => {
         createElement(
           ForceDesktopLayoutProvider,
           null,
-          createElement(E2eeWorkspaceConsole, { workspaceId, presentation: 'encryption' })
+          // The app mounts one inbox around every page; the card only starts it.
+          createElement(
+            E2eeAutomaticPairingInbox,
+            { runtime: fixture.port!.runtime, opens: [{ workspaceId, name: 'Protected' }] },
+            createElement(E2eeWorkspaceConsole, { workspaceId, presentation: 'encryption' })
+          )
         )
       )
     );
     await settle();
     await click('e2ee-add-phone');
+    await click('e2ee-add-phone-has-lody');
     await act(async () => vi.advanceTimersByTime(3000));
     await settle();
     expect(host.approved).toEqual([]);
@@ -2398,7 +2560,7 @@ it.each([
   }
 );
 
-it('renders automatic pairing before public describe/history settle and retries empty mailbox after Instant QR join', async () => {
+it('renders automatic pairing before public describe/history settle and retries an empty mailbox after joining', async () => {
   vi.useFakeTimers();
   try {
     fixture.session.user.id = 'account-instant-fast';
@@ -2449,19 +2611,6 @@ it('renders automatic pairing before public describe/history settle and retries 
           phase: 'preparing',
         }),
         automaticPairingState: async () => null,
-        requestAccountPairing: async () => {
-          throw new Error('unused');
-        },
-        accountPairingRequest: async () =>
-          joined
-            ? {
-                direction: 'approver-shows',
-                pairingString: '50M6-HA79-55MT',
-                expiresAt: Date.now() + 600_000,
-                status: 'joined',
-                workspaces: [{ workspaceId, name: 'Protected', state: 'joined' }],
-              }
-            : null,
         refresh: async (_id: string, options?: { keyMode?: string }) => {
           if (options?.keyMode !== 'receive' && options?.keyMode !== 'full')
             throw new Error('expected a key round');
@@ -2477,19 +2626,19 @@ it('renders automatic pairing before public describe/history settle and retries 
     await act(async () => root.render(createElement(Component)));
     await act(async () => {});
     // Automatic pairing UI renders immediately even though describe() & history() have not settled!
-    expect(container.querySelector('[data-testid="e2ee-awaiting-device"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="e2ee-open-here"]')).not.toBeNull();
 
-    // Now simulate Instant QR / account-pairing join where mailbox key arrives on the 2nd check (after 300ms retry).
-    delete (fixture.port.runtime as Record<string, unknown>).startAutomaticPairing;
-    delete (fixture.port.runtime as Record<string, unknown>).automaticPairingState;
-    (fixture.port.runtime as Record<string, unknown>).accountPairingRequest = async () => {
+    // Now simulate a join where the mailbox key arrives on the 2nd check (after 300ms retry).
+    fixture.port.runtime!.automaticPairingState = async () => {
       joined = true;
       return {
-        direction: 'approver-shows',
-        pairingString: '50M6-HA79-55MT',
+        id: 'auto-1',
+        workspaceId,
+        workspaceName: 'Protected',
+        deviceName: 'Phone',
+        pairingString: null,
         expiresAt: Date.now() + 600_000,
-        status: 'joined',
-        workspaces: [{ workspaceId, name: 'Protected', state: 'joined' }],
+        phase: 'joined',
       };
     };
     fixture.port.describe = displayPort(async () => [] as never).describe;

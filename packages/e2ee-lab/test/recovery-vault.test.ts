@@ -809,7 +809,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
             expect(recoveryDevices()).toContain(oldR);
             expect(finished).toBe(0);
             failEnvelope(false);
-            expect(yield* run()).toEqual({ outcome: 'Committed' });
+            expect(yield* run()).toEqual({ outcome: 'Committed', proven: ['synthetic'] });
             expect(finished).toBe(1);
             const remaining = recoveryDevices();
             expect(remaining).toHaveLength(1);
@@ -825,7 +825,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
             expect(refused).toMatchObject({ _tag: 'Failure', failure: { code: 'unauthorized' } });
             // Rerunning after completion signs nothing new.
             const before = f.records.length;
-            expect(yield* run()).toEqual({ outcome: 'Committed' });
+            expect(yield* run()).toEqual({ outcome: 'Committed', proven: ['synthetic'] });
             expect(f.records).toHaveLength(before);
             const restored = yield* newOwner.restoreFromRecovery({
               personal: { ...f.personal, encryptionPublicKey: f.personal.enc },
@@ -999,6 +999,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
               replaceAccountVault({
                 workspaces: [
                   {
+                    id: 'synthetic',
                     name: 'synthetic workspace',
                     setup: r.newOwner.setup,
                     revokeOtherRecoveryDevices: r.newOwner.revokeOtherRecoveryDevices,
@@ -1015,7 +1016,7 @@ describe('encrypted recovery vault and genuine workflow', () => {
             expect(r.recoveryDevices()).not.toContain(r.oldR);
             expect(finished).toBe(0);
             r.failEnvelope(false);
-            expect(yield* run()).toEqual({ outcome: 'Committed' });
+            expect(yield* run()).toEqual({ outcome: 'Committed', proven: ['synthetic'] });
             expect(r.recoveryDevices()).toHaveLength(1);
             expect(finished).toBe(1);
           })
@@ -1216,7 +1217,10 @@ describe('encrypted recovery vault and genuine workflow', () => {
             expect(r.recoveryDevices()).toHaveLength(2);
             expect(finished).toBe(0);
             r.holdEnvelope(false);
-            expect(yield* r.replace(r.newOwner, finish)).toEqual({ outcome: 'Committed' });
+            expect(yield* r.replace(r.newOwner, finish)).toEqual({
+              outcome: 'Committed',
+              proven: ['synthetic'],
+            });
             expect(r.recoveryDevices()).toHaveLength(1);
           })
         )

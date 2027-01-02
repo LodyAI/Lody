@@ -89,8 +89,9 @@ and [platform rules](../platform/AGENTS.md) before changing these boundaries.
   for a manual retry ([schedule](README.md#member-key-delivery)). An open on
   an active member's non-recovery device schedules one delayed background installing key
   round, even before the current key is installed: it receives and installs before it
-  distributes. At most one is in flight, spaced by an interval; it borrows the reader
-  only while it runs and only reports failure.
+  distributes.
+  A created link returns the offer signed here, never the relay's copy. Refusing
+  answers `allowed`, and refuses nothing, while the admission signed here may still be appended.
   Unattended automatic approval is disabled on both portable and desktop hosts:
   `approveMemberJoin` accepts only `'explicit'` and refuses `'automatic'` with
   `invalid-input`. Retained joins, links and lists still read offers without signatures,
@@ -117,12 +118,10 @@ and [platform rules](../platform/AGENTS.md) before changing these boundaries.
   verified under the entered 128-bit code; the relay never carries that code, and a
   wrong code ends nothing. Under an approver-shown code, scanning
   only submits a request: it signs the ticked workspaces after an explicit click.
-  Approvers publish only once every admitted workspace has its
-  invitation, so `omitted` coverage is exact. Offline account pairing stays
-  `waiting` until all requested workspaces join (supporting multiple approvers);
-  single-approver automatic pairing releases its underlying request once every
-  approved workspace settles and retries remaining approved siblings in bounded
-  background work after the opened workspace joins.
+  Offline pairing supports multiple approvers. Automatic pairing keeps checking
+  partial approvals until expiry: `omitted` can change on retry. A new request
+  may replace only this coordinator's own partial request once all approved
+  workspaces settle, by exact lookup ID.
 - Requester listings open only the workspaces a request names. Cached history saves
   downloads, never verification.
 

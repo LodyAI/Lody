@@ -103,7 +103,7 @@ mac:
   extendInfo:
     NSDocumentsFolderUsageDescription: Application requests access to the user's Documents folder.
     NSDownloadsFolderUsageDescription: Application requests access to the user's Downloads folder.
-    NSCameraUsageDescription: Lody uses the camera only when you scan another member's ledger verification QR code.
+    NSCameraUsageDescription: Lody uses the camera only when you scan a QR code, to let in your new computer or check another member's ledger.
     NSLocalNetworkUsageDescription: Lody and the agents it runs connect to devices and services on your local network.
     NSUserNotificationAlertStyle: banner
     SUFeedURL: https://github.com/LodyAI/Lody/releases/latest/download/appcast.xml

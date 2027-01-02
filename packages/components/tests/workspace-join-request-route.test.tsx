@@ -26,6 +26,8 @@ const mocks = vi.hoisted(() => ({
     sendVerificationEmail: vi.fn().mockResolvedValue({ data: null, error: null }),
   },
   signOutWithoutRedirect: vi.fn().mockResolvedValue({ ok: true }),
+  /** What a browser gets only once it is signed in. */
+  joinRuntime: undefined as undefined | object,
 }));
 
 vi.mock('@tanstack/react-router', () => ({
@@ -37,7 +39,7 @@ vi.mock('@tanstack/react-router', () => ({
 }));
 
 vi.mock('@lody/platform/react', () => ({
-  usePlatform: () => ({ e2eeWorkspaces: undefined }),
+  usePlatform: () => ({ e2eeWorkspaces: { runtime: mocks.joinRuntime } }),
   useCloudMutation: () => mocks.submit,
   useCloudQuery: (...args: unknown[]) => mocks.query(...args),
   useCloudQueryState: (...args: unknown[]) => ({
@@ -48,7 +50,8 @@ vi.mock('@lody/platform/react', () => ({
   usePlatformCapability: () => true,
 }));
 
-vi.mock('../src/hooks/useStableSession', () => ({
+vi.mock('../src/hooks/useStableSession', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/hooks/useStableSession')>()),
   useStableSession: () => ({ data: mocks.session, ...mocks.sessionFlags }),
 }));
 
@@ -56,7 +59,8 @@ vi.mock('../src/providers/convex-provider', () => ({
   useAuthClient: () => mocks.authClient,
 }));
 
-vi.mock('../src/lib/auth', () => ({
+vi.mock('../src/lib/auth', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/lib/auth')>()),
   signOutWithoutRedirect: (...args: unknown[]) => mocks.signOutWithoutRedirect(...args),
 }));
 
@@ -66,6 +70,28 @@ import { WorkspaceJoinRequestRoute } from '../src/routes/join/$token';
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
 
+const linkSecret = 'c3ludGhldGljLXNlY3JldA';
+const pressIn = (container: HTMLElement, label: string) =>
+  act(async () => {
+    const button = [...container.querySelectorAll('button')].find(
+      ({ textContent }) => textContent === label
+    );
+    if (!button) throw new Error(`missing “${label}” in: ${container.textContent}`);
+    button.click();
+  });
+/** The page offers the app first; this browser is only used once the person says it is theirs. */
+const joinInThisBrowser = async (container: HTMLElement) => {
+  await pressIn(container, 'Use this browser instead');
+  await pressIn(container, 'Yes, it’s mine');
+};
+const signedInBrowser = {
+  pendingMemberJoin: async () => null,
+  prepareMemberJoin: async () => {
+    throw new Error('not asked to join');
+  },
+  claimMemberJoin: async () => ({ state: 'pending', ready: false }),
+};
+
 describe('WorkspaceJoinRequestRoute', () => {
   afterEach(() => {
     vi.clearAllMocks();
@@ -73,7 +99,9 @@ describe('WorkspaceJoinRequestRoute', () => {
     mocks.session = null;
     mocks.sessionFlags = { isPending: false, isRetrying: false, isOptimistic: false };
     mocks.token = 'open-token';
+    mocks.joinRuntime = undefined;
     window.location.hash = '';
+    window.sessionStorage.clear();
   });
 
   it.each(['ordinary', 'encrypted'])(
@@ -114,22 +142,21 @@ describe('WorkspaceJoinRequestRoute', () => {
               }
       );
       mocks.token = first === 'ordinary' ? 'open-token' : offer.token;
-      window.location.hash =
-        first === 'ordinary' ? '' : 'e2ee=' + encodeURIComponent(JSON.stringify(offer));
+      const link = (value: typeof offer) =>
+        `e2ee=${encodeURIComponent(JSON.stringify(value))}&s=${linkSecret}`;
+      window.location.hash = first === 'ordinary' ? '' : link(offer);
       const container = document.createElement('div');
       document.body.append(container);
       const root = createRoot(container);
       try {
         await act(async () => root.render(<WorkspaceJoinRequestRoute />));
         mocks.token = next.token;
-        window.location.hash = 'e2ee=' + encodeURIComponent(JSON.stringify(next));
+        window.location.hash = link(next);
         await act(async () => root.render(<WorkspaceJoinRequestRoute />));
         expect(container.textContent).toContain('team-b');
         expect(container.textContent).not.toContain('team-a');
-        const signIn = [...container.querySelectorAll('button')].find(
-          (button) => button.textContent === 'Sign in or register'
-        )!;
-        await act(async () => signIn.click());
+        await joinInThisBrowser(container);
+        await pressIn(container, 'Sign in or register');
         expect(mocks.navigate.mock.calls.at(-1)?.[0].search.redirect).toBe(
           `/join/${next.token}#e2ee=${encodeURIComponent(JSON.stringify(next))}`
         );
@@ -359,19 +386,19 @@ describe('WorkspaceJoinRequestRoute', () => {
     try {
       await act(async () => root.render(<WorkspaceJoinRequestRoute />));
       expect(
-        [...container.querySelectorAll('button')].find((b) => b.textContent === 'Verify email')
+        [...container.querySelectorAll('button')].find((b) => b.textContent === 'Send the email')
       ).toBeUndefined();
-      expect(container.textContent).not.toContain('Verify your email');
+      expect(container.textContent).not.toContain('Confirm your email address first');
       expect(mocks.signOutWithoutRedirect).not.toHaveBeenCalled();
 
       mocks.session = { user: { id: 'user-1', email: 'member@example.com', emailVerified: true } };
       mocks.sessionFlags = { isPending: false, isRetrying: false, isOptimistic: false };
       await act(async () => root.render(<WorkspaceJoinRequestRoute />));
       expect(
-        [...container.querySelectorAll('button')].find((b) => b.textContent === 'Verify email')
+        [...container.querySelectorAll('button')].find((b) => b.textContent === 'Send the email')
       ).toBeUndefined();
       expect(
-        [...container.querySelectorAll('button')].find((b) => b.textContent === 'Open Lody Desktop')
+        [...container.querySelectorAll('button')].find((b) => b.textContent === 'Open in Lody')
       ).toBeDefined();
     } finally {
       await act(async () => root.unmount());
@@ -392,9 +419,9 @@ describe('WorkspaceJoinRequestRoute', () => {
       checkpointPosition: 0,
       checkpointHash: '11'.repeat(32),
     };
-    const secret = 'AbCdEfGhIjKlMnOpQrStUv';
     mocks.token = offer.token;
-    window.location.hash = `e2ee=${encodeURIComponent(JSON.stringify(offer))}&s=${secret}`;
+    mocks.joinRuntime = signedInBrowser;
+    window.location.hash = `e2ee=${encodeURIComponent(JSON.stringify(offer))}&s=${linkSecret}`;
     mocks.session = { user: { id: 'user-1', email: 'member@example.com', emailVerified: false } };
     mocks.sessionFlags = { isPending: false, isRetrying: false, isOptimistic: false };
     mocks.query.mockReturnValue({
@@ -410,11 +437,8 @@ describe('WorkspaceJoinRequestRoute', () => {
     const root = createRoot(container);
     try {
       await act(async () => root.render(<WorkspaceJoinRequestRoute />));
-      const verifyButton = [...container.querySelectorAll('button')].find(
-        (b) => b.textContent === 'Verify email'
-      )!;
-      expect(verifyButton).toBeDefined();
-      await act(async () => verifyButton.click());
+      await joinInThisBrowser(container);
+      await pressIn(container, 'Send the email');
       expect(mocks.signOutWithoutRedirect).not.toHaveBeenCalled();
       expect(mocks.authClient.sendVerificationEmail).toHaveBeenCalledOnce();
       const call = mocks.authClient.sendVerificationEmail.mock.calls[0]![0] as {
@@ -423,7 +447,7 @@ describe('WorkspaceJoinRequestRoute', () => {
       };
       expect(call.email).toBe('member@example.com');
       expect(call.callbackURL).toContain('/email-verified');
-      expect(call.callbackURL).not.toContain(secret);
+      expect(call.callbackURL).not.toContain(linkSecret);
     } finally {
       await act(async () => root.unmount());
       container.remove();
@@ -466,6 +490,7 @@ describe('WorkspaceJoinRequestRoute', () => {
     const originalAuthClient = mocks.authClient;
     mocks.authClient = makeProxy('') as typeof mocks.authClient;
     mocks.token = offer.token;
+    mocks.joinRuntime = signedInBrowser;
     window.location.hash = `e2ee=${encodeURIComponent(JSON.stringify(offer))}`;
     mocks.session = { user: { id: 'user-1', email: 'proxy@example.com', emailVerified: false } };
     mocks.sessionFlags = { isPending: false, isRetrying: false, isOptimistic: false };
@@ -482,11 +507,8 @@ describe('WorkspaceJoinRequestRoute', () => {
     const root = createRoot(container);
     try {
       await act(async () => root.render(<WorkspaceJoinRequestRoute />));
-      const verifyButton = [...container.querySelectorAll('button')].find(
-        (b) => b.textContent === 'Verify email'
-      )!;
-      expect(verifyButton).toBeDefined();
-      await act(async () => verifyButton.click());
+      await joinInThisBrowser(container);
+      await pressIn(container, 'Send the email');
       expect(mocks.signOutWithoutRedirect).not.toHaveBeenCalled();
       expect(proxyCalls.map((entry) => entry.path)).toEqual([
         '/getSession',

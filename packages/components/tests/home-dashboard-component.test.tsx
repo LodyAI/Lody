@@ -128,7 +128,7 @@ describe('HomeDashboard', () => {
       onBoardChange?: (board: HomeBoard | null) => void;
       animate?: boolean;
       /** A landing stage of this many pixels, the rest of its group taking `rest`. */
-      stage?: { height: number; rest: number };
+      stage?: { height: number; rest: number; notices?: number };
     } = {}
   ) => {
     const { rows = [], stage, animate = false, ...rest } = extra;
@@ -146,7 +146,9 @@ describe('HomeDashboard', () => {
     act(() => {
       root.render(
         stage ? (
-          <LandingStageContext.Provider value={landingStage(stage.height, stage.rest)}>
+          <LandingStageContext.Provider
+            value={landingStage(stage.height, stage.rest, stage.notices)}
+          >
             {dashboard}
           </LandingStageContext.Provider>
         ) : (
@@ -159,9 +161,11 @@ describe('HomeDashboard', () => {
    * jsdom lays nothing out: a stage and group that report the given sizes. Like a real group,
    * it is shorter by what the dashboard hangs below it (its negative bottom margin).
    */
-  const landingStage = (height: number, groupHeight: number): LandingStage => {
+  const landingStage = (height: number, groupHeight: number, noticeHeight = 0): LandingStage => {
     const stage = document.createElement('div');
     const group = document.createElement('div');
+    const notices = document.createElement('div');
+    Object.defineProperty(notices, 'offsetHeight', { value: noticeHeight });
     Object.defineProperty(stage, 'clientHeight', { value: height });
     Object.defineProperty(group, 'offsetHeight', {
       get: () => {
@@ -169,7 +173,7 @@ describe('HomeDashboard', () => {
         return groupHeight + (Number.isFinite(hang) ? hang : 0);
       },
     });
-    return { stage, group };
+    return { stage, group, notices };
   };
   const q = (selector: string) => container.querySelector<HTMLElement>(selector);
   const byTestId = (id: string) => q(`[data-testid="${id}"]`);
@@ -291,6 +295,12 @@ describe('HomeDashboard', () => {
       expect(byTestId('home-now-running')?.querySelectorAll('[data-session]')).toHaveLength(3);
       expect(byTestId('home-now-running-toggle')).not.toBeNull();
       expect(byTestId('home-dashboard')?.hasAttribute('data-auto-folded')).toBe(false);
+
+      // A setup card shares this scroll region. It must not be covered by an open board.
+      render({ rows, defaultBoard: 'now', stage: { height: 420, rest: 100, notices: 260 } });
+      expect(byTestId('home-now')).toBeNull();
+      render({ rows, defaultBoard: 'now', stage: { height: 420, rest: 100 } });
+      expect(byTestId('home-now')).not.toBeNull();
 
       // No room: folded into the line, without forgetting that now was open.
       render({

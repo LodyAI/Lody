@@ -1,10 +1,22 @@
 import { describe, expect, it } from 'vitest';
 import {
+  generateWorkspaceSlug,
   getPreferredWorkspaceSlug,
   getWorkspaceSlugRuleError,
   isNavigableWorkspaceSlug,
   isUsableWorkspaceSlug,
 } from '../src/lib/workspace';
+
+it('suggests usable, repeatable handles even when the name cannot be used directly', () => {
+  for (const name of ['设计团队', '团队A', 'workspace', 'docs', `${'a'.repeat(39)} team`]) {
+    expect(isUsableWorkspaceSlug(generateWorkspaceSlug(name))).toBe(true);
+  }
+  expect(generateWorkspaceSlug(' 设计团队 ')).toBe(generateWorkspaceSlug('设计团队'));
+  expect(generateWorkspaceSlug('设计团队')).not.toBe(generateWorkspaceSlug('工程团队'));
+  expect(generateWorkspaceSlug('Studio Café')).toBe('studio-cafe');
+  expect(generateWorkspaceSlug('A')).toBe('a');
+  expect(generateWorkspaceSlug('  ')).toBe('');
+});
 
 describe('getPreferredWorkspaceSlug', () => {
   it('prefers active workspace over remembered workspace', () => {

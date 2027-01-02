@@ -47,10 +47,10 @@ before touching gestures.
   the workspace stack keeps `/chat` base context mounted under drawers.
 - The sticky home header is ONE row (workspace | search/status | today/settings):
   search fades over `HEADER_SEARCH_EXIT_MS` before the status/pull pill mounts
-  inside that middle slot, never overlapping controls. Scan-to-join lives in the
-  workspace switcher, Archive in the Chat filter bar (`firstGroupTrailing`), Add
-  project on the Projects sub-tab row, and Schedules creation on the compose
-  button.
+  inside that middle slot, never overlapping controls. Adding a phone or a computer
+  lives in the workspace switcher, Archive in the Chat filter bar
+  (`firstGroupTrailing`), Add project on the Projects sub-tab row, and Schedules
+  creation on the compose button.
 - `capGroupPreviews` caps each bucket at `MOBILE_CHAT_PREVIEW_MAX_ROOTS` with a
   Show more/Show less stepper; workspace home passes it, the in-project list
   does

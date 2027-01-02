@@ -1,19 +1,28 @@
+import { useBrowserRecovery } from '@/hooks/use-browser-recovery';
+import { useDocumentVisible } from '@/hooks/use-document-visible';
 import { useE2eeDeviceNotes } from '@/hooks/use-e2ee-device-notes';
-import { offerAddPhonePrompt } from '@/lib/e2ee-add-phone-prompt';
+import { useEncryptedWorkspaceAccess } from '@/hooks/use-encrypted-workspace-access';
+import { useIsHandheldScanner } from '@/hooks/use-mobile';
+import { useNameList } from '@/hooks/use-name-list';
+import { recordE2eeArrival } from '@/lib/e2ee-setup-state';
+import { setE2eeWorkspaceAccess } from '@/lib/e2ee-workspace-access';
+import { toast } from '@/lib/toast';
 import { colors as uiColors } from '@lody/ui/tokens/colors.stylex';
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { themeSpace as appSpace } from '../../style/theme-scale.stylex';
 import * as stylex from '@stylexjs/stylex';
+import { E2eeFinishJoining } from '@/components/e2ee/e2ee-finish-joining';
 import { E2eeAutomaticPairingPage } from '@/components/pages/e2ee-automatic-pairing';
 import {
   E2eeRemoteMachineDisclosure,
   E2eeRemoteMachinePairing,
 } from '@/components/pages/e2ee-remote-machine-pairing';
-import { E2eeAddDeviceCard } from '@/components/pages/e2ee-instant-qr';
+import { E2eeAddDeviceCard } from '@/components/pages/e2ee-add-device-card';
 import { E2eeIdentityRecovery } from '@/components/pages/e2ee-identity-recovery';
 
 import { E2eeTeamSettingsHost } from '@/components/settings/e2ee-team-settings';
 import { desktopWindowId } from '@/lib/desktop-window';
+import { notifyE2eeLedgerChanged } from '../../providers/e2ee-runtime-notifications';
 import { createWorkspaceRuntimeRetirements } from '../../providers/workspace-runtime-retirements';
 import { readEncryptedLocalIdentity, type E2eeLocalDataScope } from '@/lib/e2ee-local-data';
 import {
@@ -38,11 +47,13 @@ import { Alert } from '@lody/ui/alert';
 import { useSetAtom } from 'jotai';
 import { RouteMessage } from '@/components/route-message';
 import { useE2eeRecoverySection } from '@/components/settings/e2ee/recovery-host';
+import type { LedgerDevices } from '@/components/settings/e2ee/backed-up-elsewhere';
 import {
   RecoverySectionPlacementContext,
   useRecoveryPort,
+  type RecoveryPlan,
 } from '@/components/settings/e2ee/recovery-port';
-import { E2eeLostAccessEntry, type E2eeLostAccessProps } from './e2ee-lost-access';
+import type { E2eeLostAccessProps } from './e2ee-lost-access';
 import type { E2eeWorkspaceRemoval } from './e2ee-workspace-removal';
 import { useTranslation } from 'react-i18next';
 import { usePlatform, usePlatformSession, usePlatformWorkspaces } from '@lody/platform/react';
@@ -58,11 +69,9 @@ import { setWorkspaceContextAtom } from '@/atoms';
 import { mintAdmittedWorkspaceTicket } from '@/atoms/workspace-context';
 import { runtimeInitializingAtom } from '@/atoms/control-connection';
 import { useE2eeAccountId } from '@/lib/e2ee-account';
-import {
-  E2eeAccountPairingKeyRetry,
-  E2eeAccountPairingRequest,
-} from '@/components/pages/e2ee-account-pairing';
+import { E2eeAccountPairingKeyRetry } from '@/components/pages/e2ee-account-pairing-key-retry';
 import { isElectronRenderer } from '@/lib/electron';
+import { lacksWasmCrypto } from '@/lib/lacks-wasm-crypto';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { E2eeDeviceApprovalGuide } from '@/components/pages/e2ee-device-approval-guide';
 import { E2eeLedgerAudit } from '@/components/pages/e2ee-ledger-audit';
@@ -95,7 +104,7 @@ import {
   e2eeControlDiagnostics,
   type E2eeControlFailure,
 } from '@/lib/e2ee-control-failure';
-import { isWebAssemblyCryptoAvailable, ledgerStateDigest } from '@lody/e2ee-core/protocol';
+import { ledgerStateDigest } from '@lody/e2ee-core/protocol';
 import { useOptionalAuthenticatedConvex } from '../../hooks/use-authenticated-convex';
 import {
   E2EE_WORKSPACE_ACTION_TIMEOUT_MS,
@@ -112,12 +121,15 @@ const retiredReaders = createWorkspaceRuntimeRetirements();
 type AccountPairingJoin = {
   request?: Promise<boolean>;
   failed?: boolean;
-  automatic?: boolean;
+  /** The person's own recovery opened it, and they go on to this part of it. */
+  restored?: 'chat' | 'devices';
   cancel?: () => void;
 };
 const ACCOUNT_PAIRING_KEY_RETRY_MS = [300, 600, 1200, 2000, 4000, 8000, 15000, 30000] as const;
 const accountPairingJoins = new Map<string, AccountPairingJoin>();
 let accountPairingAccount: string | null | undefined;
+/** Long enough to read two sentences with a few names. */
+const OPENED_TOAST_MS = 10_000;
 
 export interface E2eeWorkspaceConsoleProps {
   workspaceId: string;
@@ -138,6 +150,8 @@ export interface E2eeWorkspaceConsoleProps {
     ComponentProps<typeof E2eeTeamSettingsHost>,
     'onOpenBilling' | 'onRefreshBilling'
   >;
+  /** `encryption`: tells the recovery section about a backup made on another device. */
+  ledgerDevices?: LedgerDevices;
   /** Opens another workspace's own recovery settings. */
   onOpenOtherWorkspace?: (workspaceId: string) => void;
   /** Host-owned content, wrapped in `E2eeConsoleSection`. */
@@ -160,6 +174,7 @@ export function E2eeWorkspaceConsole({
   openSection,
   membersFallback,
   teamBilling,
+  ledgerDevices,
   onOpenOtherWorkspace,
   sections,
   onCheckForUpdates,
@@ -169,6 +184,7 @@ export function E2eeWorkspaceConsole({
   const { t } = useTranslation();
   const session = usePlatformSession();
   const workspaces = usePlatformWorkspaces();
+  const { unopened } = useEncryptedWorkspaceAccess();
   const accountId = useE2eeAccountId();
   const port = platform.e2eeWorkspaces;
   const deviceNotes = useE2eeDeviceNotes(workspaceId);
@@ -179,21 +195,6 @@ export function E2eeWorkspaceConsole({
   // mobile webview) while the recovery switch is on.
   const recoveryPort = useRecoveryPort();
   const DefaultRecoverySection = useE2eeRecoverySection();
-  const [passkeyAvailable, setPasskeyAvailable] = useState(false);
-  useEffect(() => {
-    setPasskeyAvailable(false);
-    if (!recoveryPort) return undefined;
-    let live = true;
-    void recoveryPort.passkeyAvailable().then(
-      (available) => {
-        if (live) setPasskeyAvailable(available);
-      },
-      () => undefined
-    );
-    return () => {
-      live = false;
-    };
-  }, [recoveryPort]);
   useLayoutEffect(() => {
     // The full-screen page has no workspace; Settings stays inside the open one.
     if (presentation === 'page') clearWorkspace({ slug: null, workspaceId: null });
@@ -202,8 +203,6 @@ export function E2eeWorkspaceConsole({
   const [directoryRevision, setDirectoryRevision] = useState(0);
   // The joining device starts on the approval guide; details reveal the full ledger page.
   const [showDetails, setShowDetails] = useState(false);
-  // The person chose code pairing over the automatic request; scoped to one workspace.
-  const [manualPairingFor, setManualPairingFor] = useState<string | null>(null);
   // A revoked identity is reopened once without it; a second refusal is final.
   const revokedRetry = useRef<string | null>(null);
   useEffect(() => {
@@ -211,9 +210,41 @@ export function E2eeWorkspaceConsole({
     window.addEventListener('online', reconnect);
     return () => window.removeEventListener('online', reconnect);
   }, []);
+  /** What the account's backup can do on this device. A plan nobody read rules nothing out. */
+  const [backup, setBackup] = useState<{
+    accountId?: string | null;
+    passkeyAvailable?: boolean;
+    plan?: RecoveryPlan;
+  }>({});
+  const ownBackup = backup.accountId === accountId ? backup : undefined;
+  const visible = useDocumentVisible();
+  useEffect(() => {
+    if (!recoveryPort || presentation !== 'page' || !visible) return undefined;
+    let live = true;
+    const know = (answer: Pick<typeof backup, 'passkeyAvailable' | 'plan'>) => {
+      if (live)
+        setBackup((known) => ({
+          ...(known.accountId === accountId ? known : undefined),
+          accountId,
+          ...answer,
+        }));
+    };
+    void recoveryPort.passkeyAvailable().then(
+      (passkeyAvailable) => know({ passkeyAvailable }),
+      () => undefined
+    );
+    void recoveryPort.plan().then(
+      (plan) => know({ plan }),
+      () => undefined
+    );
+    return () => {
+      live = false;
+    };
+    // Asked again once the connection is back, and whenever the person comes back to this
+    // page: recovery may have been set up on another device meanwhile.
+  }, [accountId, generation, presentation, recoveryPort, visible]);
   const identity = JSON.stringify([accountId, workspaceId]);
   const scope = JSON.stringify([accountId, workspaceId, generation]);
-  const manualPairing = manualPairingFor === identity;
   const scopeRef = useRef(scope);
   const readOwner = useRef<{ publish?: () => Promise<void>; authChanged?: () => void } | null>(
     null
@@ -264,6 +295,7 @@ export function E2eeWorkspaceConsole({
     let readerGenesis: string | undefined;
     let cleanup: E2eeLocalDataScope | null = null;
     let nativeFailure: E2eeControlFailure | null = null;
+    let pairsMeanwhile = false;
     const retirement = retiredReaders.create(
       () => ({
         native:
@@ -312,7 +344,7 @@ export function E2eeWorkspaceConsole({
     const initialAuth = liveAuth.current.auth;
     void (async () => {
       try {
-        if (!isElectronRenderer() && !isWebAssemblyCryptoAvailable()) {
+        if (lacksWasmCrypto()) {
           throw new E2eeWebAssemblyUnavailableError();
         }
         const retained = readEncryptedLocalIdentity(accountId, workspaceId);
@@ -397,6 +429,7 @@ export function E2eeWorkspaceConsole({
               runtime.startAutomaticPairing &&
               (!pin || nativeFailure.code === 'device-revoked')
             ) {
+              pairsMeanwhile = true;
               setState((previous) =>
                 previous.scope === scope
                   ? { ...previous, loading: false, failure: nativeFailure }
@@ -740,11 +773,12 @@ export function E2eeWorkspaceConsole({
             );
           return;
         }
+        let failure = classifyE2eeControlFailure(error);
+        // Pairing waits for the connection by itself; without this history it loses nothing.
+        if (pairsMeanwhile && nativeFailure && failure.kind === 'network') failure = nativeFailure;
         if (!disposed)
           setState((previous) =>
-            previous.scope === scope
-              ? { ...previous, loading: false, failure: classifyE2eeControlFailure(error) }
-              : previous
+            previous.scope === scope ? { ...previous, loading: false, failure } : previous
           );
       }
     })();
@@ -789,6 +823,12 @@ export function E2eeWorkspaceConsole({
     };
   }, [scope, authenticated, port, workspaceId, directoryRevision]);
   const current = state.identity === identity ? state : null;
+  const settledRead = Boolean(current && current.scope === scope && !current.loading);
+  // Reading again, as when the connection comes back, must not start over the step someone
+  // is in the middle of: until it is done, the last finished read decides what shows.
+  const [finishedRead, setFinishedRead] = useState<typeof current>(null);
+  if (settledRead && finishedRead !== current) setFinishedRead(current);
+  const lastRead = finishedRead?.identity === identity ? finishedRead : null;
   const currentHistory = current?.history ?? null;
   const displayedHistory = useMemo(
     () =>
@@ -800,10 +840,11 @@ export function E2eeWorkspaceConsole({
         : null,
     [currentHistory, audited, identity]
   );
-  const workspaceSlug =
+  const listedWorkspace =
     workspaces.status === 'ready'
-      ? workspaces.workspaces.find((workspace) => workspace.id === workspaceId)?.slug
-      : null;
+      ? workspaces.workspaces.find((workspace) => workspace.id === workspaceId)
+      : undefined;
+  const workspaceSlug = listedWorkspace?.slug;
   const authorizedPersonal = Boolean(
     current?.scope === scope &&
     !current.failure &&
@@ -857,14 +898,19 @@ export function E2eeWorkspaceConsole({
       params: { workspaceName: workspaceSlug },
     });
   };
+  const others =
+    workspaces.status === 'ready'
+      ? workspaces.workspaces.filter(
+          ({ id, slug }) => id !== workspaceId && slug && isNavigableWorkspaceSlug(slug)
+        )
+      : [];
+  const opensHere = others.filter(
+    ({ id }) => !unopened.some((workspace) => workspace.workspaceId === id)
+  );
   const backToWorkspaces = () => {
     // Prefer an ordinary workspace; if this account only has encrypted workspaces,
     // return to this authorized workspace or another navigable workspace instead of
     // kicking the user to workspace creation.
-    const others =
-      workspaces.status === 'ready'
-        ? workspaces.workspaces.filter((item) => item.id !== workspaceId)
-        : [];
     const ordinarySlug = getPreferredOrdinaryWorkspaceSlug(
       workspaces.status === 'ready'
         ? others.find((item) => item.id === workspaces.activeWorkspaceId)
@@ -880,14 +926,23 @@ export function E2eeWorkspaceConsole({
       openCurrentWorkspace();
       return;
     }
-    const otherSlug = others.find(
-      (item): item is typeof item & { slug: string } =>
-        typeof item.slug === 'string' && isNavigableWorkspaceSlug(item.slug)
-    )?.slug;
+    const otherSlug = (opensHere[0] ?? others[0])?.slug;
     void navigate(
       otherSlug
         ? { to: '/$workspaceName/chat', params: { workspaceName: otherSlug } }
         : { to: '/workspace/create', search: { allowExisting: true } }
+    );
+  };
+  /** The way out of a page that waits for another device. A workspace that does not open here
+   * either would only lead to a page like this one, and from there back again. */
+  const leave = opensHere.length > 0 ? backToWorkspaces : undefined;
+  const openOtherWorkspace = (id: string) => {
+    const slug =
+      workspaces.status === 'ready' && workspaces.workspaces.find((item) => item.id === id)?.slug;
+    void navigate(
+      slug && isNavigableWorkspaceSlug(slug)
+        ? { to: '/$workspaceName/chat', params: { workspaceName: slug } }
+        : { to: '/workspace/e2ee/$workspaceId', params: { workspaceId: id } }
     );
   };
   const loadMore = async () => {
@@ -992,14 +1047,19 @@ export function E2eeWorkspaceConsole({
     })();
     observeKeyRequest(join.request);
   };
-  const onAccountPairingJoined = (automatic = false) => {
-    if (!accountPairingJoins.has(identity)) accountPairingJoins.set(identity, {});
-    if (automatic) accountPairingJoins.get(identity)!.automatic = true;
+  const onAccountPairingJoined = (restored?: AccountPairingJoin['restored']) => {
+    const join = accountPairingJoins.get(identity) ?? {};
+    if (restored) join.restored = restored;
+    accountPairingJoins.set(identity, join);
     refresh();
   };
+  const openBrowserRecovery = useBrowserRecovery(port?.runtime, workspaceId, () =>
+    onAccountPairingJoined('chat')
+  );
   const retryAccountPairingKey = () => {
     const join = accountPairingJoins.get(identity);
-    if (!join?.failed) return;
+    // Without the credential no key can come yet, so a new read is all there is to try.
+    if (!join || !joinedCredential) return refresh();
     requestAccountPairingKey(join);
     rerender();
   };
@@ -1019,7 +1079,6 @@ export function E2eeWorkspaceConsole({
   // read: access that arrives while the person is here only offers to open it. It runs
   // before the pairing effect below, which clears a finished join and opens the chat.
   const entryDecided = useRef<string | null>(null);
-  const settledRead = Boolean(current && current.scope === scope && !current.loading);
   // The runtime opens a workspace with any retained key, so one still waiting for the
   // newest key is managed in Settings too.
   const works = Boolean(
@@ -1055,16 +1114,52 @@ export function E2eeWorkspaceConsole({
     workspaceSlug,
     workspaces.status,
   ]);
+  const refusal = settledRead ? current?.failure : undefined;
+  const access = joinedCredential
+    ? 'open'
+    : refusal?.kind === 'approval-required'
+      ? refusal.code.includes('revoked')
+        ? 'refused'
+        : 'missing'
+      : undefined;
+  // Menus and Home name the workspaces that still wait for this device.
+  useEffect(() => {
+    if (accountId && access) setE2eeWorkspaceAccess(accountId, workspaceId, access);
+  }, [access, accountId, workspaceId]);
+  const phone = useIsHandheldScanner();
+  const listed = useNameList();
+  /** Another device let this one in: says so, with everything that device ticked. */
+  const announceOpened = async () => {
+    const request = await port?.runtime?.accountPairingRequest?.().catch(() => null);
+    const joined = request?.workspaces.filter((item) => item.state === 'joined') ?? [];
+    const opened = joined.some((item) => item.workspaceId === workspaceId)
+      ? joined
+      : [{ name: listedWorkspace?.name || t('e2ee.join.unnamedFirst') }];
+    toast.success(
+      t('e2ee.openHere.opened.computer', { count: opened.length, workspaces: listed(opened) }),
+      { duration: OPENED_TOAST_MS }
+    );
+  };
   useEffect(() => {
     const join = accountPairingJoins.get(identity);
     if (!join || !joinedCredential || !workspaceSlug) return;
-    if (joinedKey) {
+    // Whoever restored it opens it with the keys it has; an older one shows older work.
+    if (joinedKey || (join.restored && works)) {
       join.cancel?.();
       accountPairingJoins.delete(identity);
-      if (accountId) offerAddPhonePrompt(localStorage, accountId, workspaceId);
+      if (accountId) recordE2eeArrival(localStorage, accountId, workspaceId, 'linked');
       if (presentation !== 'page') return;
       admitCurrentWorkspace(workspaceSlug);
-      void navigate({ to: '/$workspaceName/chat', params: { workspaceName: workspaceSlug } });
+      const params = { workspaceName: workspaceSlug };
+      if (join.restored === 'devices')
+        void navigate({
+          to: '/$workspaceName/settings/encryption',
+          params,
+          search: { section: 'devices' },
+        });
+      else void navigate({ to: '/$workspaceName/chat', params });
+      // On a phone the toast covers what Home shows first, and Home says as much.
+      if (!join.restored && !phone) void announceOpened();
       return;
     }
     if (!join.request) requestAccountPairingKey(join);
@@ -1080,12 +1175,15 @@ export function E2eeWorkspaceConsole({
     port,
     presentation,
     setRuntimeInitializing,
+    works,
     workspaceId,
   ]);
   const manageMember = async (work?: () => Promise<void>) => {
     const owner = readOwner.current;
     if (!owner?.publish || scopeRef.current !== scope) throw new Error('e2ee_not_open');
     await work?.();
+    // Home, behind Settings, tells from the same ledger what is still open.
+    if (accountId) notifyE2eeLedgerChanged(accountId, workspaceId);
     if (scopeRef.current !== scope || readOwner.current !== owner) return;
     // A management result already advanced the native ledger. Read and verify it
     // on this reader; rebuilding the effect creates an unnecessary no-reader gap.
@@ -1132,7 +1230,11 @@ export function E2eeWorkspaceConsole({
     return (
       <Alert.Root tone="danger" data-testid="e2ee-member-removed">
         <Alert.Title>{t('e2ee.members.removedTitle')}</Alert.Title>
-        <Alert.Description>{t('e2ee.members.removed')}</Alert.Description>
+        <Alert.Description>
+          {t('e2ee.members.removed', {
+            workspace: listedWorkspace?.name || t('e2ee.join.unnamed'),
+          })}
+        </Alert.Description>
       </Alert.Root>
     );
   if (current?.removed)
@@ -1141,107 +1243,109 @@ export function E2eeWorkspaceConsole({
         gate={null}
         testId="e2ee-member-removed"
         title={t('e2ee.members.removedTitle')}
-        description={t('e2ee.members.removed')}
+        description={t('e2ee.members.removed', {
+          workspace: listedWorkspace?.name || t('e2ee.join.unnamed'),
+        })}
         actionLabel={t('e2ee.lostAccess.back')}
         onRetry={backToWorkspaces}
       />
     );
-  const listedWorkspace =
-    workspaces.status === 'ready'
-      ? workspaces.workspaces.find((workspace) => workspace.id === workspaceId)
-      : undefined;
+  const runtime = port?.runtime;
   const lostAccess: Omit<E2eeLostAccessProps, 'workspaceId'> = {
     workspaceName: listedWorkspace?.name,
     // Only a hint for which path to offer; the server checks it on submit.
     accountRole: listedWorkspace?.role,
-    ...(recoveryPort
-      ? {
-          recovery: {
-            passkeyAvailable,
+    me: authenticated ? session.user : undefined,
+    // A browser whose host opens recovery in a window of its own uses that one.
+    recovery:
+      recoveryPort && !runtime?.openBrowserRecovery
+        ? {
+            passkeyAvailable: ownBackup?.passkeyAvailable === true,
+            plan: ownBackup?.plan,
             restore: recoveryPort.restore,
-            onRecovered: () => onAccountPairingJoined(false),
-            onCheck: refresh,
-          },
-        }
-      : {}),
-    ...(workspaceRemoval ? { removal: workspaceRemoval } : {}),
-    onBackToWorkspaces: backToWorkspaces,
+            onRecovered: (open) => onAccountPairingJoined(open ?? 'chat'),
+            onCheck: () => onAccountPairingJoined('chat'),
+            checking: current?.loading,
+          }
+        : undefined,
+    removal: workspaceRemoval,
+    onBackToWorkspaces: leave,
+    onOpenWorkspace: openOtherWorkspace,
+    onCreateWorkspace: () =>
+      void navigate({
+        to: '/workspace/create',
+        search: { allowExisting: true, fromRecovery: workspaceId },
+      }),
     onRemoved: backToWorkspaces,
   };
   // A signed-in device without an approved identity here sees the next step first;
   // the ledger, diagnostics and failures stay one click away in the full page.
+  const revoked = lastRead?.failure?.code === 'device-revoked';
   const awaitingApproval = Boolean(
     presentation === 'page' &&
-    port?.runtime &&
+    runtime &&
     accountId &&
-    current?.scope === scope &&
-    !current.loading &&
+    lastRead &&
     // Only "this device needs approval" (new, lost or revoked identity); every other
     // failure keeps the full page with its repair actions.
-    (!current.failure || current.failure.kind === 'approval-required') &&
-    !current.custodyFailure &&
+    (!lastRead.failure || lastRead.failure.kind === 'approval-required') &&
+    !lastRead.custodyFailure &&
     // A creation pin identifies the ledger, not a device binding in the new engine.
     // Keep the early unpinned path separate: pinned creators must verify continuity first.
-    ((!current.history?.locallyPinned && current.nativeStatus?.deviceKind !== 'personal') ||
+    ((!lastRead.history?.locallyPinned && lastRead.nativeStatus?.deviceKind !== 'personal') ||
       (authenticated &&
-        current.failure?.code === 'missing-binding' &&
-        current.history?.locallyPinned &&
-        !current.history.continuityPending &&
-        current.history.upgradeRequiredAt === undefined &&
-        (port.runtime.startAutomaticPairing || port.runtime.requestAccountPairing)) ||
-      (current.failure?.kind === 'approval-required' && current.failure.code === 'device-revoked'))
+        lastRead.failure?.code === 'missing-binding' &&
+        lastRead.history?.locallyPinned &&
+        !lastRead.history.continuityPending &&
+        lastRead.history.upgradeRequiredAt === undefined &&
+        runtime.startAutomaticPairing) ||
+      revoked)
   );
-  if (
-    presentation === 'page' &&
-    (awaitingApproval ||
-      (accountPairingJoins.get(identity)?.automatic &&
-        !joinedKey &&
-        !current?.failure &&
-        !current?.custodyFailure)) &&
-    !showDetails &&
-    !manualPairing &&
-    port?.runtime?.startAutomaticPairing &&
-    accountId
-  )
-    return (
-      <E2eeAutomaticPairingPage
-        // A revocation found after this page joined (by scan or automatically) starts
-        // it over, so no local "joined" outlives the loss.
-        key={current?.failure?.code === 'device-revoked' ? `${identity}:revoked` : identity}
-        runtime={port.runtime}
-        workspaceId={workspaceId}
-        onJoined={() => onAccountPairingJoined(true)}
-        keyFailure={accountPairingKeyFailed}
-        onRetryKeys={retryAccountPairingKey}
-        onBack={backToWorkspaces}
-        onManual={() => setManualPairingFor(identity)}
-        lostAccess={lostAccess}
-      />
-    );
-  const machineRuntime = port?.runtime;
-  if (awaitingApproval && !showDetails && port?.runtime && accountId)
-    return (
-      <E2eeDeviceApprovalGuide
-        lostAccess={<E2eeLostAccessEntry {...lostAccess} workspaceId={workspaceId} />}
-        reason={current?.failure?.code === 'device-revoked' ? 'revoked' : 'new'}
-        onRefresh={refresh}
-        onShowDetails={() => setShowDetails(true)}
-        onBack={backToWorkspaces}
-        {...(manualPairing && port.runtime.startAutomaticPairing
-          ? { onAutomatic: () => setManualPairingFor(null) }
-          : {})}
-        pairing={
-          <E2eeAccountPairingRequest
-            key={identity + ':account-pairing'}
-            runtime={port.runtime}
+  if (presentation === 'page' && !showDetails && runtime && accountId) {
+    // Let in, it stays until the workspace opens.
+    const joining =
+      accountPairingJoins.has(identity) && !current?.failure && !current?.custodyFailure;
+    // An invitation never leads back a device that was let in and then revoked.
+    const invited = revoked || joining ? undefined : workspaceId;
+    if (runtime.startAutomaticPairing && (awaitingApproval || joining))
+      return (
+        <E2eeFinishJoining key={identity} workspaceId={invited}>
+          <E2eeAutomaticPairingPage
+            // A revocation found after this page joined (by scan or automatically) starts
+            // it over, so no local "joined" outlives the loss.
+            key={revoked ? `${identity}:revoked` : identity}
+            runtime={runtime}
             workspaceId={workspaceId}
-            // Web asks first: a browser is often shared or public.
-            autoStart={isElectronRenderer() || isNativeAppShell()}
             onJoined={onAccountPairingJoined}
+            keyFailure={accountPairingKeyFailed}
+            onRetryKeys={retryAccountPairingKey}
+            onBack={leave}
+            lostAccess={lostAccess}
+            startInRecovery={initialTab === 'recovery'}
+            // It leads to the sign-in page.
+            onSwitchAccount={() => void platform.identity.signOut()}
           />
-        }
-      />
-    );
+        </E2eeFinishJoining>
+      );
+    // This host can approve other devices, but not ask to be let in.
+    if (awaitingApproval)
+      return (
+        <E2eeFinishJoining key={identity} workspaceId={invited}>
+          <E2eeDeviceApprovalGuide
+            workspaceName={listedWorkspace?.name}
+            lostAccess={{ ...lostAccess, workspaceId, onBrowserRecovery: openBrowserRecovery }}
+            startInRecovery={initialTab === 'recovery'}
+            reason={revoked ? 'revoked' : 'new'}
+            // A browser is often shared or public.
+            asksFirst={!isElectronRenderer() && !isNativeAppShell()}
+            refreshing={current?.loading}
+            onRefresh={refresh}
+            onShowDetails={() => setShowDetails(true)}
+            onBack={leave}
+          />
+        </E2eeFinishJoining>
+      );
+  }
   const notices = (
     <>
       {current?.offline && (
@@ -1348,11 +1452,7 @@ export function E2eeWorkspaceConsole({
       }
       accountId={accountId}
       workspaceId={workspaceId}
-      workspaceName={
-        workspaces.status === 'ready'
-          ? workspaces.workspaces.find((workspace) => workspace.id === workspaceId)?.name
-          : undefined
-      }
+      workspaceName={listedWorkspace?.name}
       presentation={presentation}
       {...(initialTab ? { initialSection: initialTab } : {})}
       openSection={
@@ -1414,7 +1514,7 @@ export function E2eeWorkspaceConsole({
           usually asks for approval on its own. */}
       {port?.runtime && accountId && current?.history?.locallyPinned && (
         <E2eeConsoleSection tab="devices">
-          <E2eeAddDeviceCard key={identity + ':account-pairing'} runtime={port.runtime} />
+          <E2eeAddDeviceCard />
         </E2eeConsoleSection>
       )}
       {DefaultRecoverySection && (
@@ -1430,14 +1530,14 @@ export function E2eeWorkspaceConsole({
                       authorizedPersonal && workspaceSlug ? openCurrentWorkspace : undefined,
                     onBackToWorkspaces: backToWorkspaces,
                   }
-                : { workspaceId, onOpenOtherWorkspace }
+                : { workspaceId, ledgerDevices, onOpenOtherWorkspace }
             }
           >
             <DefaultRecoverySection key={accountId ?? ''} accountId={accountId} />
           </RecoverySectionPlacementContext>
         </E2eeConsoleSection>
       )}
-      {machineRuntime?.beginRemoteMachinePairing &&
+      {runtime?.beginRemoteMachinePairing &&
         current?.history?.locallyPinned &&
         current.scope === scope &&
         !current.failure &&
@@ -1449,7 +1549,7 @@ export function E2eeWorkspaceConsole({
                 <E2eeRemoteMachinePairing
                   key={identity + ':remote-machine'}
                   workspaceId={workspaceId}
-                  runtime={machineRuntime}
+                  runtime={runtime}
                   visible={open}
                 />
               )}

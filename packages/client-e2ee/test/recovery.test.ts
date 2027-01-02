@@ -620,6 +620,7 @@ function replacementFixture(options?: { readonly passkey?: E2eePasskeyPort }) {
   const indexByVault = new Map<string, RecoveryVaultCiphertextDto | null>();
   let currentVault: string | null = null;
   let replacingVault: string | null = null;
+  let listed = [{ id: 'w1', name: 'Alpha', genesisHash: 'a'.repeat(64) }];
   const vaultEntries = (id: string) => {
     let map = entriesByVault.get(id);
     if (!map) {
@@ -637,8 +638,7 @@ function replacementFixture(options?: { readonly passkey?: E2eePasskeyPort }) {
       } = JSON.parse(String(init?.body));
       mutations.push(path);
       let value: unknown;
-      if (path === 'e2eeMembers:workspaces')
-        value = [{ id: 'w1', name: 'Alpha', genesisHash: 'a'.repeat(64) }];
+      if (path === 'e2eeMembers:workspaces') value = listed;
       else if (path === 'e2eeRecoveryVault:hasAccountVault')
         value = { exists: currentVault !== null };
       else if (path === 'e2eeRecoveryVault:replacementState')
@@ -693,6 +693,10 @@ function replacementFixture(options?: { readonly passkey?: E2eePasskeyPort }) {
     setState: (next: { current: string | null; replacing: string | null }) => {
       currentVault = next.current;
       replacingVault = next.replacing;
+    },
+    /** What the service says from now on that this account has. */
+    list: (next: typeof listed) => {
+      listed = next;
     },
     entriesByVault,
     indexByVault,
@@ -786,7 +790,7 @@ it('one-step replaces vaults across file->password->passkey->file and resumes mi
       compromised: false,
     })
   );
-  expect(r1).toEqual({ outcome: 'Committed' });
+  expect(r1).toEqual({ outcome: 'Committed', proven: ['w1'] });
   const v2 = f.state().current!;
   expect(v2).not.toBe(v1);
   expect(f.state().replacing).toBeNull();
@@ -802,7 +806,7 @@ it('one-step replaces vaults across file->password->passkey->file and resumes mi
       compromised: false,
     })
   );
-  expect(r2).toEqual({ outcome: 'Committed' });
+  expect(r2).toEqual({ outcome: 'Committed', proven: ['w1'] });
   const v3 = f.state().current!;
   expect(v3).not.toBe(v2);
   expect((await Effect.runPromise(engine.plan())).methods).toEqual({
@@ -867,7 +871,7 @@ it('one-step replaces vaults across file->password->passkey->file and resumes mi
   });
   const continuePromise = port.replacement!.continue({ compromised: false, method: 'file' });
   expect(chooseCalledSync).toBe(true);
-  expect(await continuePromise).toEqual({ outcome: 'Committed' });
+  expect(await continuePromise).toEqual({ outcome: 'Committed', proven: ['w1'] });
   expect(f.state()).toEqual({ current: v4, replacing: null });
 
   file1.fill(0);
@@ -1005,10 +1009,52 @@ it('commits an empty rev-0 index on 0-covered-workspaces file replacement so Con
       compromised: false,
     })
   );
-  expect(replaced).toEqual({ outcome: 'Committed' });
+  expect(replaced).toEqual({ outcome: 'Committed', proven: [] });
   expect(f.state().current).not.toBe(v1);
   expect(f.state().replacing).toBeNull();
   expect(f.indexByVault.get(f.state().current!)).toBeTruthy();
+  engine.dispose();
+});
+
+it('does not name a workspace as proven that the service drops from its list for the replacement', async () => {
+  const f = replacementFixture();
+  const both = ['w1', 'w2'].map((id) => ({ id, name: id, genesisHash: 'a'.repeat(64) }));
+  for (const { id } of both) await seedReadyPin('abc', id);
+  f.list(both);
+  const engine = makeRecoveryWorkspaces({
+    platform: 'web',
+    accountId: 'abc',
+    sessionId: 'login',
+    currentSession: () => ({ accountId: 'abc', sessionId: 'login' }),
+    enabled: () => true,
+    client: f.client,
+    commands: {
+      restore: async () => {
+        throw new Error('unused');
+      },
+      setup: async () => ({ outcome: 'Committed', recoverable: true }),
+      revokeOtherRecoveryDevices: async () => ({ outcome: 'Committed' }),
+      ledgerDevices: async () => [],
+      abandonRecovery: async () => ({ outcome: 'Committed' }),
+    },
+  });
+  const replace = () =>
+    Effect.runPromise(
+      engine.replaceVault({
+        create: { method: 'file', saveAndRead: async (b) => b.slice() },
+        compromised: false,
+      })
+    );
+  const old = (await Effect.runPromise(engine.create(async (b) => b.slice()))).vaultId;
+  const plan = await Effect.runPromise(engine.plan());
+  expect(plan.covered.map(({ id }) => id)).toEqual(['w1', 'w2']);
+
+  f.list(both.slice(1));
+  expect(await replace()).toEqual({ outcome: 'Committed', proven: ['w2'] });
+  expect(f.state()).toEqual({ current: expect.not.stringContaining(old), replacing: null });
+
+  f.list(both);
+  expect(await replace()).toEqual({ outcome: 'Committed', proven: ['w1', 'w2'] });
   engine.dispose();
 });
 

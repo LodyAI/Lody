@@ -2681,6 +2681,12 @@ export const makeDesktopE2eeRuntimeHost = Effect.fn('DesktopE2eeRuntimeHost.open
             entry.memberApprovals.prepare(keyPackageHex, automatic)
           )
         ),
+      memberAdmission: (workspaceId: string, requestId: string) =>
+        run(
+          Effect.flatMap(openWorkspace(workspaceId), (entry) =>
+            entry.memberApprovals.admission(requestId)
+          )
+        ),
       inspectMemberAdmission: (workspaceId: string, keyPackageHex: string) =>
         run(
           Effect.flatMap(openWorkspace(workspaceId), (entry) =>

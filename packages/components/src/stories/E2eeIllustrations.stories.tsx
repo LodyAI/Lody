@@ -1,18 +1,11 @@
 import type { Meta, StoryObj } from '@storybook/react';
-import {
-  E2eeDevicePairArt,
-  E2eeMemberWaitingArt,
-  E2eeShieldKeyArt,
-} from '../components/e2ee/e2ee-illustrations';
+import { E2eeOtherScreenArt } from '../components/e2ee/e2ee-illustrations';
 
 function Board() {
   return (
     <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 40, padding: 32 }}>
-      <E2eeShieldKeyArt attention />
-      <E2eeShieldKeyArt size={40} />
-      <E2eeMemberWaitingArt />
-      <E2eeDevicePairArt />
-      <E2eeDevicePairArt width={196} transferring />
+      <E2eeOtherScreenArt showing="code" />
+      <E2eeOtherScreenArt showing="allow" />
     </div>
   );
 }
