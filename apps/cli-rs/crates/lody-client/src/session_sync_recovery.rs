@@ -456,7 +456,7 @@ pub(crate) struct DrainRoostRecoveryOutcome {
     pub cleared_turn_ids: Vec<String>,
 }
 
-enum PendingDispatchMetaAction {
+pub(crate) enum PendingDispatchMetaAction {
     Done,
     NeedsMetaUpload,
     RetryLater,
@@ -464,19 +464,16 @@ enum PendingDispatchMetaAction {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn publish_pending_dispatch_meta_cas(
+pub(crate) async fn publish_pending_dispatch_meta_cas_with_client(
     ns: &Namespace,
+    repo_client: &loro_repo_client::RepoClient,
     workspace_id: &WorkspaceId,
     session_id: &SessionId,
-    catalog_coord: Option<&Arc<WorkspaceCatalogCoordinator>>,
     disp: &PendingRoostDispatchRecord,
     now_ms: u64,
     encrypted: bool,
     local_owner_hex: Option<&str>,
 ) -> PendingDispatchMetaAction {
-    let Some(cat) = catalog_coord else {
-        return PendingDispatchMetaAction::SkipWithoutRetry;
-    };
     let roost_id = session_roost_id(workspace_id, session_id);
     let roost = ns.roost(roost_id.clone());
     let roost_room = RoomKey::new(RoomKind::RoostStream, roost_id);
@@ -498,12 +495,23 @@ async fn publish_pending_dispatch_meta_cas(
         Ok(set) => set,
         Err(_) => return PendingDispatchMetaAction::RetryLater,
     };
+    let recorded_phys = match disp.physical_turn_id.as_deref() {
+        Some(tid) if !tid.trim().is_empty() => Some(tid.trim().to_ascii_lowercase()),
+        _ => {
+            let key_b64 =
+                crate::rpc::roost_write::roost_binding_key_b64("message", turn_id, "primary");
+            crate::rpc::roost_write::read_recorded_once_turn_id(&roost, &key_b64)
+                .await
+                .ok()
+                .flatten()
+                .map(|tid| tid.to_ascii_lowercase())
+        }
+    };
     // Suppression is temporary. An in-flight retry or failed cleanup can
     // hide the only candidate without retiring it.
-    if disp
-        .physical_turn_id
+    if recorded_phys
         .as_ref()
-        .is_some_and(|tid| suppressed.contains(&tid.to_ascii_lowercase()))
+        .is_some_and(|tid| suppressed.contains(tid))
     {
         return PendingDispatchMetaAction::RetryLater;
     }
@@ -528,13 +536,8 @@ async fn publish_pending_dispatch_meta_cas(
     if target_resolved.eliminated_business_ids.contains(turn_id) {
         return PendingDispatchMetaAction::Done;
     }
-    let target_primary_lower = disp
-        .physical_turn_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase)
-        .or_else(|| target_resolved.authoritative.get(turn_id).cloned());
+    let target_primary_lower =
+        recorded_phys.or_else(|| target_resolved.authoritative.get(turn_id).cloned());
     let Some(ref target_tid) = target_primary_lower else {
         return PendingDispatchMetaAction::RetryLater;
     };
@@ -555,8 +558,7 @@ async fn publish_pending_dispatch_meta_cas(
     let mut pull_state = MonotonicLatestPullState::default();
     for _attempt in 0..S3_S4_CAS_RETRIES {
         let Ok((room_tx_id, meta_rows)) =
-            crate::rpc::load_meta_docs_cas_with_client(cat.repo_client(), workspace_id, &[&doc_id])
-                .await
+            crate::rpc::load_meta_docs_cas_with_client(repo_client, workspace_id, &[&doc_id]).await
         else {
             return PendingDispatchMetaAction::RetryLater;
         };
@@ -601,12 +603,10 @@ async fn publish_pending_dispatch_meta_cas(
 
         let decision = match cur_latest {
             None => MonotonicLatestDecision::SetLatest,
-            Some(other_biz) if meta_fields_mark_turn_retired(&fields, &other_biz) => {
-                MonotonicLatestDecision::SetLatest
-            }
             Some(other_biz) => {
+                let other_retired = meta_fields_mark_turn_retired(&fields, &other_biz);
                 let pull_room = roost_room.clone();
-                match evaluate_monotonic_latest_user_msg_for_other_biz(
+                let eval = evaluate_monotonic_latest_user_msg_for_other_biz(
                     &roost,
                     &other_biz,
                     target_primary_lower.as_deref(),
@@ -645,8 +645,42 @@ async fn publish_pending_dispatch_meta_cas(
                         }
                     },
                 )
-                .await
-                {
+                .await;
+                match eval {
+                    Ok(MonotonicLatestDecision::SetLatest) if other_retired => {
+                        // Even when `other_biz` is already retired (`lastHandledUserMsgId`), an
+                        // older replayed turn (`target_primary_lower < other_tid`) MUST NOT regress
+                        // `:meta.latestUserMsgId` back to the older turn; bumping
+                        // `messageQueueUpdatedAt` below still wakes the daemon to execute `turn_id`.
+                        let other_is_strictly_newer = if let Some(ref target_lower) =
+                            target_primary_lower
+                            && let Ok(suppressed) =
+                                crate::roost_index_client::load_suppressed_turn_ids(&roost).await
+                            && let Ok(resolved) =
+                                crate::roost_index_client::resolve_authoritative_primary_turn_ids(
+                                    &roost,
+                                    &HashSet::from([other_biz.clone()]),
+                                    &HashMap::new(),
+                                    &lody_mobile_projection::RoostProjectionOptions {
+                                        encrypted,
+                                        local_owner_hex: owner_lower.clone(),
+                                        suppressed_turn_ids: suppressed,
+                                        authoritative_primary_by_business_id: None,
+                                    },
+                                )
+                                .await
+                            && let Some(other_tid) = resolved.authoritative.get(&other_biz)
+                        {
+                            other_tid.as_str() > target_lower.as_str()
+                        } else {
+                            false
+                        };
+                        if other_is_strictly_newer {
+                            MonotonicLatestDecision::KeepNewer
+                        } else {
+                            MonotonicLatestDecision::SetLatest
+                        }
+                    }
                     Ok(decision) => decision,
                     Err(RoostReadError::ReceiveHalted) => {
                         return PendingDispatchMetaAction::SkipWithoutRetry;
@@ -654,21 +688,24 @@ async fn publish_pending_dispatch_meta_cas(
                     Err(RoostReadError::Port(err)) if err.kind == PortErrorKind::Forbidden => {
                         return PendingDispatchMetaAction::SkipWithoutRetry;
                     }
+                    Err(_) if other_retired => MonotonicLatestDecision::SetLatest,
                     Err(_) => return PendingDispatchMetaAction::RetryLater,
                 }
             }
         };
 
-        match decision {
-            MonotonicLatestDecision::SetLatest => {}
+        let set_latest = match decision {
+            MonotonicLatestDecision::SetLatest => true,
             MonotonicLatestDecision::KeepNewer => {
-                // A strictly newer active turn already won `:meta.latestUserMsgId`; do not regress it.
-                return PendingDispatchMetaAction::Done;
+                // Keep the strictly newer active `latestUserMsgId` intact, but still bump
+                // monotonic `messageQueueUpdatedAt` / `lastUserActivityAt` so an idle daemon
+                // wakes up, scans `{ws}:sh:{sid}`, and executes this older unexecuted turn.
+                false
             }
             MonotonicLatestDecision::UnverifiedMissing => {
                 return PendingDispatchMetaAction::RetryLater;
             }
-        }
+        };
 
         let Ok(v_updated) = wire_value_from_json(&json!(next_updated)) else {
             return PendingDispatchMetaAction::RetryLater;
@@ -676,14 +713,16 @@ async fn publish_pending_dispatch_meta_cas(
         let Ok(v_activity) = wire_value_from_json(&json!(next_activity)) else {
             return PendingDispatchMetaAction::RetryLater;
         };
-        let Ok(v_latest) = wire_value_from_json(&Value::String(turn_id.to_string())) else {
-            return PendingDispatchMetaAction::RetryLater;
-        };
-        let ops = vec![
+        let mut ops = vec![
             set_doc_meta_field(&doc_id, "messageQueueUpdatedAt", v_updated),
             set_doc_meta_field(&doc_id, "lastUserActivityAt", v_activity),
-            set_doc_meta_field(&doc_id, "latestUserMsgId", v_latest),
         ];
+        if set_latest {
+            let Ok(v_latest) = wire_value_from_json(&Value::String(turn_id.to_string())) else {
+                return PendingDispatchMetaAction::RetryLater;
+            };
+            ops.push(set_doc_meta_field(&doc_id, "latestUserMsgId", v_latest));
+        }
         let pre = WritePrecondition::Cas {
             expected_room_tx_id: room_tx_id,
         };
@@ -694,6 +733,33 @@ async fn publish_pending_dispatch_meta_cas(
         }
     }
     PendingDispatchMetaAction::RetryLater
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_pending_dispatch_meta_cas(
+    ns: &Namespace,
+    workspace_id: &WorkspaceId,
+    session_id: &SessionId,
+    catalog_coord: Option<&Arc<WorkspaceCatalogCoordinator>>,
+    disp: &PendingRoostDispatchRecord,
+    now_ms: u64,
+    encrypted: bool,
+    local_owner_hex: Option<&str>,
+) -> PendingDispatchMetaAction {
+    let Some(cat) = catalog_coord else {
+        return PendingDispatchMetaAction::SkipWithoutRetry;
+    };
+    publish_pending_dispatch_meta_cas_with_client(
+        ns,
+        cat.repo_client(),
+        workspace_id,
+        session_id,
+        disp,
+        now_ms,
+        encrypted,
+        local_owner_hex,
+    )
+    .await
 }
 
 /// Checks whether `{ws}:sh:{sid}` has any retryable (non-403, non-in-flight) durable pending

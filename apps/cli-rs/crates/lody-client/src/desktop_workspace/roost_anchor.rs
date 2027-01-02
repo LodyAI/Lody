@@ -4,7 +4,7 @@
 //! through `lody_mc_biz_v1` to the verified 32-char lowercase hex physical `TurnId` without
 //! scanning from the tail page or falling back to a full-stream catch-up/replay.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use lody_mobile_projection::roost_history::{RoostIndexTurnInfo, inspect_roost_turn_for_index};
@@ -19,11 +19,11 @@ use super::{
     DesktopWindow, invalid_input, map_read_err, open_roost, validate_roost_session_id,
     validate_workspace_id,
 };
+use crate::owed_dispatch::next_hidden_suppressed;
 use crate::roost_index_client::{
-    CorruptIndex, McBizIndex, advance_next_index, next_suppressed, read_biz_entries_batch,
-    read_roost_event_cursor,
+    CorruptIndex, McBizIndex, advance_next_index, read_biz_entries_batch, read_roost_event_cursor,
 };
-use crate::rpc::roost_write::is_hex_bytes;
+use crate::rpc::roost_write::{is_hex_bytes, load_roost_writer_identity};
 use crate::session_sync_roost::{RoostReadError, fetch_roost_turns_batch};
 
 const MAX_ANCHOR_ID_BYTES: usize = 512;
@@ -78,7 +78,11 @@ fn is_legacy_compact_assistant(content: &Value) -> bool {
         })
 }
 
-async fn pick_live_primary(roost: &RoostHandle, group: &McBizIndex) -> PortResult<String> {
+async fn pick_live_primary(
+    roost: &RoostHandle,
+    group: &McBizIndex,
+    local_owner_hex: Option<&str>,
+) -> PortResult<String> {
     let superseded: HashSet<String> = group
         .superseded_turn_ids
         .iter()
@@ -118,7 +122,9 @@ async fn pick_live_primary(roost: &RoostHandle, group: &McBizIndex) -> PortResul
             .rev()
             .cloned()
             .collect();
-        let suppressed = next_suppressed(roost, &batch).await.map_err(map_read_err)?;
+        let suppressed = next_hidden_suppressed(roost, &batch, &HashMap::new(), local_owner_hex)
+            .await
+            .map_err(map_read_err)?;
         probed = probed.saturating_add(batch.len());
         if let Some(winner) = batch.into_iter().find(|tid| !suppressed.contains(tid)) {
             if !is_hex_bytes(&winner, 16) {
@@ -138,7 +144,11 @@ async fn pick_live_primary(roost: &RoostHandle, group: &McBizIndex) -> PortResul
     ))
 }
 
-async fn resolve_anchor_point_lookup(roost: &RoostHandle, id: &str) -> PortResult<String> {
+async fn resolve_anchor_point_lookup(
+    roost: &RoostHandle,
+    id: &str,
+    local_owner_hex: Option<&str>,
+) -> PortResult<String> {
     let legacy_base = synthetic_legacy_base(id);
     let mut query_ids = Vec::with_capacity(2);
     query_ids.push(id.to_owned());
@@ -172,7 +182,7 @@ async fn resolve_anchor_point_lookup(roost: &RoostHandle, id: &str) -> PortResul
         },
     };
 
-    let winner = pick_live_primary(roost, &group).await?;
+    let winner = pick_live_primary(roost, &group, local_owner_hex).await?;
     let mut turns = fetch_roost_turns_batch(roost, vec![winner.clone()], ReadMode::LocalOnly)
         .await
         .map_err(map_read_err)?;
@@ -264,7 +274,12 @@ impl DesktopWindow {
                     .map_err(map_read_err)?;
             }
 
-            let anchor = resolve_anchor_point_lookup(&open.roost, id).await?;
+            let local_owner_hex = load_roost_writer_identity(self.runtime())
+                .await
+                .ok()
+                .map(|(_, hex)| hex);
+            let anchor =
+                resolve_anchor_point_lookup(&open.roost, id, local_owner_hex.as_deref()).await?;
             authorize_local_plaintext_check(self, ws, sid).await?;
             let rev_after = read_roost_event_cursor(&open.roost)
                 .await
@@ -564,7 +579,7 @@ mod tests {
             st.suppress(&t2);
         }
         assert_eq!(
-            resolve_anchor_point_lookup(&roost, "dup")
+            resolve_anchor_point_lookup(&roost, "dup", None)
                 .await
                 .expect("dup winner"),
             t1
@@ -583,13 +598,13 @@ mod tests {
             st.set_biz("plain-u", vec![t_user], Vec::new());
         }
         assert_eq!(
-            resolve_anchor_point_lookup(&roost, "assistant:cmp-1")
+            resolve_anchor_point_lookup(&roost, "assistant:cmp-1", None)
                 .await
                 .expect("legacy synthetic assistant"),
             t_cmp
         );
         assert_eq!(
-            resolve_anchor_point_lookup(&roost, "assistant:plain-u")
+            resolve_anchor_point_lookup(&roost, "assistant:plain-u", None)
                 .await
                 .expect_err("must not alias standard user")
                 .kind,
@@ -603,7 +618,7 @@ mod tests {
             st.set_biz("assistant:cmp-1", vec![t_exact.clone()], vec![t_exact]);
         }
         assert_eq!(
-            resolve_anchor_point_lookup(&roost, "assistant:cmp-1")
+            resolve_anchor_point_lookup(&roost, "assistant:cmp-1", None)
                 .await
                 .expect_err("deleted exact entry must not fall back")
                 .kind,
@@ -620,7 +635,7 @@ mod tests {
             st.set_biz("many-supp", many, Vec::new());
         }
         assert_eq!(
-            resolve_anchor_point_lookup(&roost, "many-supp")
+            resolve_anchor_point_lookup(&roost, "many-supp", None)
                 .await
                 .expect_err("probe cap")
                 .kind,
@@ -636,7 +651,7 @@ mod tests {
             );
         }
         assert_eq!(
-            resolve_anchor_point_lookup(&roost, "bad-biz")
+            resolve_anchor_point_lookup(&roost, "bad-biz", None)
                 .await
                 .expect_err("corrupt biz")
                 .kind,

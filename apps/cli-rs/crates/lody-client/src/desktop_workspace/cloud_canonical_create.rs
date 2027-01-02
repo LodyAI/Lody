@@ -12,8 +12,7 @@ use super::{
 };
 use crate::{
     catalog_sync::{map_to_flock_rows, scan_flock_room_all},
-    commands::is_precondition_failed,
-    rooms::{machine_flock_id, session_doc, session_doc_id, wire_value_from_json},
+    rooms::{machine_flock_id, session_doc, session_doc_id},
     rpc::{
         collab::session_mcp_selection,
         now_epoch_ms, now_iso, read_machine_rows, read_session_doc_root,
@@ -25,11 +24,7 @@ use crate::{
             ROOST_RECOVERY_PULL_TIMEOUT_MS, RoostUserTurnLookup, lookup_roost_user_turn,
             pull_room_strict_bounded,
         },
-        roost_upload_confirm::RoostUploadOutcome,
-        roost_write::{
-            RoostInitialTurnWriteOutcome, dispatch_roost_initial_turn_rpc,
-            normalize_roost_input_config, write_and_sync_roost_initial_turn,
-        },
+        roost_write::normalize_roost_input_config,
         turns_helpers::{init_new_session_doc_cas, resolve_agent_identity},
     },
 };
@@ -41,15 +36,10 @@ use lody_ports::{
     EntitlementStatus, MachineId, PlatformCapability, PortError, PortErrorKind, PortResult,
     SessionId, UserId, WorkspaceId,
 };
-use loro_repo_client::{
-    ReadMode,
-    loro_repo_types::{RoomKey, WritePrecondition, repo_meta::upsert_doc},
-};
+use loro_repo_client::{ReadMode, loro_repo_types::RoomKey};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-
-const META_CAS_RETRIES: usize = 6;
 
 /// Authorized creation origin for plaintext cloud canonical `input/submit`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -602,12 +592,13 @@ impl DesktopWindow {
         self.next_plaintext_cloud_verify(ws, user).await?;
         init_new_session_doc_cas(&doc, ReadMode::LocalOnly, sid, None, None, None).await?;
 
-        let write_outcome = Box::pin(write_and_sync_roost_initial_turn(
+        let sealed = Box::pin(crate::rpc::post_seal::prepare_roost_create_turn(
             runtime,
             ws,
             &ns,
             sid,
             &doc,
+            &catalog,
             &sessions,
             remote_configured,
             &machine_id,
@@ -618,106 +609,10 @@ impl DesktopWindow {
             &input.composed_text,
             &normalized_input_config,
             None,
-            &fields,
+            fields,
         ))
         .await?;
-
-        let confirmed_cfg = match write_outcome {
-            RoostInitialTurnWriteOutcome::Confirmed { normalized_cfg } => normalized_cfg,
-            RoostInitialTurnWriteOutcome::Unconfirmed => {
-                return Ok(SendTurnResult::Unknown {
-                    id: input.input_id,
-                    reason: None,
-                });
-            }
-        };
-
-        let wire_fields = fields
-            .iter()
-            .map(|(k, v)| Ok((k.clone(), wire_value_from_json(v)?)))
-            .collect::<PortResult<Vec<_>>>()?;
-
-        let mut published = false;
-        let mut expected_tx = scan.room_tx_id;
-        for attempt in 0..META_CAS_RETRIES {
-            self.next_plaintext_cloud_verify(ws, user).await?;
-            if attempt > 0 {
-                let fresh_scan =
-                    scan_flock_room_all(runtime.repo_client(), ws, RoomKey::meta()).await?;
-                let fresh_rows = map_to_flock_rows(&fresh_scan.rows);
-                if is_doc_soft_deleted(&fresh_rows, &doc_id)
-                    || session_present(&fresh_rows, &doc_id)
-                {
-                    return Ok(SendTurnResult::Unknown {
-                        id: input.input_id,
-                        reason: None,
-                    });
-                }
-                expected_tx = fresh_scan.room_tx_id;
-            }
-            let ops = upsert_doc(
-                doc_id.clone(),
-                wire_fields.clone(),
-                std::iter::empty::<String>(),
-            );
-            let precondition = WritePrecondition::Cas {
-                expected_room_tx_id: expected_tx,
-            };
-            match ns.meta().batch(ops, Some(precondition)).await {
-                Ok(_) => {
-                    published = true;
-                    break;
-                }
-                Err(err) if is_precondition_failed(&err) => continue,
-                Err(_) => {
-                    return Ok(SendTurnResult::Unknown {
-                        id: input.input_id,
-                        reason: None,
-                    });
-                }
-            }
-        }
-        if !published {
-            return Ok(SendTurnResult::Unknown {
-                id: input.input_id,
-                reason: None,
-            });
-        }
-
-        let (meta_upload, rpc_accepted) = dispatch_roost_initial_turn_rpc(
-            runtime,
-            ws,
-            &ns,
-            sid,
-            &sessions,
-            &machine_id,
-            &input.input_id,
-            &user.0,
-            &iso,
-            &confirmed_cfg,
-        )
-        .await;
-        drop(catalog.flush_after_mutation().await);
-        lody_telemetry::tracing::debug!(
-            target: "lody_diagnostics::pipeline",
-            stage = "create_publish",
-            session_id = %sid.0,
-            input_id = %input.input_id,
-            published,
-            meta_upload = ?meta_upload,
-            rpc_accepted,
-            "pipeline stage"
-        );
-        if meta_upload != RoostUploadOutcome::Confirmed {
-            return Ok(SendTurnResult::Unknown {
-                id: input.input_id,
-                reason: None,
-            });
-        }
-        sessions.clear_uncertain_input(sid, &input.input_id);
-        Ok(SendTurnResult::Accepted {
-            id: input.input_id,
-            rpc_accepted: Some(rpc_accepted),
-        })
+        let outcome = Box::pin(crate::rpc::post_seal::finish_roost_create_session(sealed)).await;
+        Ok(outcome.into_send_turn_result(input.input_id))
     }
 }

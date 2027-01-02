@@ -494,6 +494,7 @@ impl Access<'_> {
             expected_room_tx_id: revision,
         };
         if ns.meta().batch(ops, Some(precondition)).await.is_err() {
+            self.runtime.owed_owner().schedule_session(self.ws, sid);
             return Ok(false);
         }
         let (upload, _) = dispatch_roost_initial_turn_rpc(
@@ -509,10 +510,26 @@ impl Access<'_> {
             &prepared.config,
         )
         .await;
-        drop(catalog.flush_after_mutation().await);
+        if let Err(err) = catalog.flush_after_mutation().await {
+            lody_telemetry::tracing::warn!(
+                workspace_id = %self.ws.0,
+                session_id = %sid.0,
+                error = %err,
+                "catalog flush after cloud_create publish failed"
+            );
+        }
         if upload != RoostUploadOutcome::Confirmed {
+            if matches!(upload, RoostUploadOutcome::OfflineOrTimeout { .. }) {
+                self.runtime.owed_owner().schedule_session(self.ws, sid);
+            }
             return Ok(false);
         }
+        let roost = ns.roost(session_roost_id(self.ws, sid));
+        drop(crate::owed_dispatch::remove_pending_create_row(&roost, &proof.input).await);
+        self.runtime
+            .owed_owner()
+            .maybe_remove_session_index(self.ws, sid, &ns)
+            .await;
         sessions.clear_uncertain_input(sid, &proof.input);
         Ok(true)
     }
