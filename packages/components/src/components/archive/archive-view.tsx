@@ -1,3 +1,4 @@
+import { useRailPageHeader } from '../workspace-frame';
 import { useMySessionScope } from '@/hooks/use-visible-session-metas';
 import { isSessionInMyScope } from '@/lib/session-visibility';
 import { getLatestPullRequestInfo } from '@/components/sessions/session-list-rows';
@@ -1753,6 +1754,7 @@ export function ArchiveSessionList({
 }
 
 export function ArchiveView() {
+  const railHeader = useRailPageHeader();
   const { t } = useTranslation();
   const listScopeId = useId();
   const router = useRouter();
@@ -2402,7 +2404,7 @@ export function ArchiveView() {
 
   const archiveContent = (
     <div {...stylex.props(styles.content)}>
-      <div {...stylex.props(styles.toolbarBand)}>{archiveToolbar}</div>
+      <div {...stylex.props(styles.toolbarBand, railHeader?.firstRow)}>{archiveToolbar}</div>
       {groupedSessions.length === 0 || filteredArchivedSessions.length === 0 ? (
         <div {...stylex.props(styles.empty)}>
           <Archive {...stylex.props(styles.emptyGlyph)} />

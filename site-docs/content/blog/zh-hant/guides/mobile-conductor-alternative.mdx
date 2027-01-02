@@ -35,7 +35,7 @@ Conductor 本機 Mac 版免費，約 $50/月 的 Pro 方案買的是託管雲端
 | **Worktree** | 依工作區隔離 | 依任務隔離 | 依執行緒隔離或原地編輯 | GitHub/GitLab 自動隔離；本機資料夾依需求開啟 |
 | **Agent** | Claude Code、Codex、Antigravity、Cursor、OpenCode | Claude Code、Codex、OpenCode、Grok、Gemini CLI | Claude Code、Codex、Cursor、Copilot、Antigravity | Claude Code、Codex、Antigravity、[ACP Agent](/zh-hant/docs/ai-providers/) |
 | **中繼 / 隱私** | Meta / Conductor Cloud | 直連 / 自行管理 | 直連 LAN/Tailscale；T3 Connect 走 Cloudflare Tunnels（非端對端加密） | 託管 TLS 中繼（伺服器可讀；不用於模型訓練） |
-| **定價** | 本機 Mac 免費；雲端與 iOS 約 $50/月 | 免費（BYOK） | 免費（BYOK） | 免費（200 個工作階段，單工作階段 30 次使用者提問）或 [Plus](/zh-hant/price/)（$8–10/月） |
+| **定價** | 本機 Mac 免費；雲端與 iOS 約 $50/月 | 免費（BYOK） | 免費（BYOK） | 免費（2 個工作區、每工作區 200 個工作階段、不限對話輪次）或 [Plus](/zh-hant/price/)（$8–10/月） |
 
 ### 在 T3 Code、Orca、Conductor 與 Lody 之間怎麼選
 
@@ -55,7 +55,7 @@ Lody 在 `~/.lody/repos/<repoId>/worktrees/<sessionId>` 下檢出的是標準本
 
 使用託管工作區時，你的程式碼目錄、API Key 與 OAuth 權杖始終留在本機。同步的對話紀錄與在手機打開的 diff 會走 TLS 傳輸，並以伺服器可讀形式存放在 Lody 伺服器上，好讓手機隨時載入歷史。我們不會拿使用者資料訓練模型，工作區或帳號資料隨時可刪（[隱私權政策](/zh-hant/privacy/)）。如果公司規範嚴禁任何伺服器可讀的中繼，選 T3 Code + Tailscale 或 Orca。
 
-託管免費方案提供 2 個工作區、每工作區最多 200 個現有工作階段、單工作階段 30 次使用者提問，並包含行動端。封存會清掉該工作階段的 worktree 資料夾並從側邊欄隱藏，同時保留歷史紀錄；要空出 200 個名額，必須**刪除**舊工作階段。Plus（年繳 $8/席位/月或月繳 $10/月）解除這兩項限制。
+託管免費方案提供 2 個工作區、每個工作區最多 200 個現有工作階段、每個工作階段不限對話輪次、最多 3 位團隊成員，並包含行動裝置存取。封存會清掉該工作階段的 worktree 資料夾並從側邊欄隱藏，同時保留歷史紀錄；要空出 200 個名額，必須**刪除**舊工作階段。Plus（年繳 $8/席位/月或月繳 $10/月）解除工作區、工作階段與成員數量上限。
 
 ## 在 iOS 與 Android 上解除平行 Worktree 阻塞
 
@@ -78,6 +78,8 @@ Lody 在 `~/.lody/repos/<repoId>/worktrees/<sessionId>` 下檢出的是標準本
 Agent 停在工具核准時，點開推播就能看到確切的指令與 diff，直接在手機上核准或拒絕。搭車時手機斷訊，主機背景服務上的執行不會中斷，排隊送出的回覆等訊號回來自動補發；如果是主機中途離線，任務會暫停直到背景服務重新連線。
 
 手機上點 **+ New** 也能直接在任何在線的 Mac、Windows 或 Linux 主機上開新的 worktree，在 [diff 檢視器](/zh-hant/docs/diff-viewer/)裡留行內留言，或在同一台機器上[把卡住的對話從 Claude Code 交棒給 Codex](/zh-hant/blog/guides/switch-claude-code-codex-antigravity/)。交接會傳遞你的需求摘要與近期對話輪次，並保留磁碟上的未提交變更——拿來收尾一條失敗測試很順手，但若是牽扯甚廣的多檔大重構，沒辦法把所有深層上下文完整帶過去。
+
+想深入比較各種手機遠端控制方案（包括 Claude Code `/rc`、ChatGPT 桌面版配對、Tailscale 上的 SSH + `tmux`、Happy，以及無人值守的安全權限設定），請參閱[用手機遠端控制 Claude Code 與 Codex](/zh-hant/blog/guides/remote-control-claude-code-codex-from-phone/)。
 
 <div className="guide-media-grid">
   <figure className="guide-media">
@@ -139,3 +141,9 @@ pnpm install --frozen-lockfile && pnpm db:push
 - 無介面 Linux 主機記得跑 `loginctl enable-linger "$USER"`，防止 SSH 登出後 `lody daemon` 被系統終止（[機器與連線](/zh-hant/docs/machines/)）。
 
 桌面版、行動端與 CLI 安裝檔都在[下載頁面](/zh-hant/download/)，原始碼在 [GitHub](https://github.com/LodyAI/Lody)。
+
+## 相關指南
+
+- [用手機遠端控制 Claude Code 與 Codex](/zh-hant/blog/guides/remote-control-claude-code-codex-from-phone/) — 比較官方遠端應用、SSH + tmux、Happy 與 Lody，掌握行動端審查 Diff 與核准流程。
+- [如何在 Lody 中編排調度任意程式設計 Agent](/zh-hant/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/) — 在單一對話中指揮多個不同 Agent 或平行工作樹子工作階段協同推進任務。
+- [在 Claude Code、Codex 與 Antigravity 之間切換](/zh-hant/blog/guides/switch-claude-code-codex-antigravity/) — 遇到額度上限或想換模型時，在同一段對話與工作樹中無縫切換 Agent。

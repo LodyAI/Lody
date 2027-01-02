@@ -1,7 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test } from '../harness/fixtures.js';
-import { botUrlPattern, enableBotMode, openBotRoute } from '../support/pages/bot-page.js';
+import {
+  botNavigationRow,
+  botUrlPattern,
+  enableBotMode,
+  navigationSection,
+  openBotRoute,
+} from '../support/pages/bot-page.js';
 
 const CUSTOM_AGENT_NAME = 'Custom Scripted ACP Agent';
 const BOT_NAME = 'Atlas Bot';
@@ -12,7 +18,7 @@ const SPECIALIST_UNSUPPORTED_NOTICE =
   'No machine with Lody Agent available. Configure Lody Agent in Settings first.';
 
 test(
-  'enable Bot mode beta flags, filter unsupported custom ACP agents in onboarding, and collapse the sidebar Bots section',
+  'enable Bot mode beta flags, filter unsupported custom ACP agents in onboarding, and switch between the Bot and Session lists',
   {
     tag: ['@lody', '@essence', '@P1', '@runtime-simulator', '@isolated', '@LODY-BOT-001'],
   },
@@ -37,9 +43,8 @@ test(
       .toBe(true);
 
     const botNav = desktop.page.getByRole('button', { name: 'Bot', exact: true });
-    const specialistSection = desktop.page.locator('[data-sidebar-specialist-bots]');
+    const createButton = desktop.page.locator('[data-rail-create]');
     await expect(botNav).toBeHidden();
-    await expect(specialistSection).toBeHidden();
 
     const settings = await desktop.openSettings('about');
     await expect(settings.locator('[data-settings-tab-id="bot"]')).toHaveCount(0);
@@ -100,40 +105,22 @@ test(
 
     await desktop.returnHome();
     await expect(botNav).toBeVisible({ timeout: 10_000 });
-    await expect(specialistSection).toBeVisible({ timeout: 10_000 });
 
-    const collapseToggle = specialistSection.locator('[data-sidebar-specialist-bots-toggle]');
-    const emptyCreateButton = specialistSection.locator('[data-sidebar-specialist-bots-empty]');
-    await expect(collapseToggle).toHaveAttribute('aria-expanded', 'true');
-    await expect(emptyCreateButton).toBeVisible();
-    await collapseToggle.click();
-    await expect(collapseToggle).toHaveAttribute('aria-expanded', 'false');
-    await expect(emptyCreateButton).toBeHidden();
-    expect(
-      await desktop.page.evaluate(() =>
-        localStorage.getItem('lody-sidebar-specialist-bots-collapsed')
-      )
-    ).toBe('1');
-    await collapseToggle.click();
-    await expect(collapseToggle).toHaveAttribute('aria-expanded', 'true');
-    expect(
-      await desktop.page.evaluate(() =>
-        localStorage.getItem('lody-sidebar-specialist-bots-collapsed')
-      )
-    ).toBe('0');
-
-    await specialistSection.locator('[data-sidebar-create-specialist-bot]').click();
-    const specialistDialog = desktop.page.getByTestId('specialist-bot-dialog');
-    await expect(specialistDialog).toBeVisible({ timeout: 10_000 });
-    await specialistDialog.locator('[data-specialist-name-input]').fill('Release Bot');
-    await specialistDialog.locator('[data-specialist-wizard-next]').click();
-    await specialistDialog.locator('[data-specialist-wizard-next]').click();
-    await expect(
-      specialistDialog.getByText(SPECIALIST_UNSUPPORTED_NOTICE, { exact: true })
-    ).toBeVisible();
-    await expect(specialistDialog.locator('[data-specialist-submit-btn]')).toBeDisabled();
-    await specialistDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
-    await expect(specialistDialog).toBeHidden({ timeout: 10_000 });
+    // The rail keeps both lists one click away; without a Bot its list leads to creating one.
+    const sessionNewChatButton = desktop.page
+      .locator('[data-rail-list="session"]')
+      .getByRole('button', { name: 'New chat', exact: true });
+    await botNav.click();
+    await expect(desktop.page).toHaveURL(/#\/local\/bots\/new(?:\?.*)?$/u, { timeout: 15_000 });
+    await expect(desktop.page.locator('[data-bot-navigation-empty]')).toBeVisible();
+    await expect(sessionNewChatButton).toHaveCount(0);
+    await expect(createButton).toBeVisible();
+    await navigationSection(desktop.page, 'session').click();
+    await expect(sessionNewChatButton).toBeVisible({ timeout: 10_000 });
+    await createButton.click();
+    await expect(desktop.page.getByRole('menuitem', { name: 'New chat' })).toBeVisible();
+    await desktop.page.keyboard.press('Escape');
+    await expect(desktop.page.locator('[data-bot-navigation-empty]')).toBeHidden();
 
     const cleanupSettings = await desktop.openSettings('about');
     await cleanupSettings.getByRole('switch', { name: 'Lody Agent', exact: true }).click();
@@ -153,7 +140,6 @@ test(
     ).toBeHidden();
     await desktop.closeSettings();
     await expect(botNav).toBeHidden();
-    await expect(specialistSection).toBeHidden();
 
     await desktop.page.evaluate(
       async (id) => await window.__LODY_E2E_BRIDGE__?.deleteAgentConfig(id),
@@ -252,8 +238,21 @@ test(
     await expect(settings).toBeHidden({ timeout: 10_000 });
 
     await expect(topBar).toContainText(updatedName, { timeout: 10_000 });
-    const primaryNav = desktop.page.getByRole('button', { name: updatedName, exact: true }).first();
-    await expect(primaryNav).toBeVisible({ timeout: 10_000 });
+    const primaryNav = botNavigationRow(desktop.page, primaryBot.id);
+    await expect(primaryNav).toContainText(updatedName, { timeout: 10_000 });
+
+    await desktop.page.locator('[data-sidebar-specialist-bots-empty]').click();
+    const specialistDialog = desktop.page.getByTestId('specialist-bot-dialog');
+    await expect(specialistDialog).toBeVisible({ timeout: 10_000 });
+    await specialistDialog.locator('[data-specialist-name-input]').fill('Release Bot');
+    await specialistDialog.locator('[data-specialist-wizard-next]').click();
+    await specialistDialog.locator('[data-specialist-wizard-next]').click();
+    await expect(
+      specialistDialog.getByText(SPECIALIST_UNSUPPORTED_NOTICE, { exact: true })
+    ).toBeVisible();
+    await expect(specialistDialog.locator('[data-specialist-submit-btn]')).toBeDisabled();
+    await specialistDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(specialistDialog).toBeHidden({ timeout: 10_000 });
 
     const specialistBot = await desktop.seedBot({
       kind: 'specialist',
@@ -261,9 +260,7 @@ test(
       visibility: 'private',
       agentConfigId: seededAgent.id,
     });
-    const specialistRow = desktop.page.locator(
-      `[data-sidebar-specialist-bot-row="${specialistBot.id}"]`
-    );
+    const specialistRow = botNavigationRow(desktop.page, specialistBot.id);
     await expect(specialistRow).toBeVisible({ timeout: 10_000 });
     await specialistRow.click();
     await expect(desktop.page).toHaveURL(botUrlPattern(specialistBot.id), { timeout: 15_000 });
@@ -273,7 +270,10 @@ test(
     await expect(desktop.page).toHaveURL(botUrlPattern(primaryBot.id), { timeout: 15_000 });
     await expect(topBar).toContainText(updatedName, { timeout: 10_000 });
 
-    await desktop.page.locator('[data-bot-topbar-new-chat]').click();
+    await expect(topBar.getByText('New chat', { exact: true })).toHaveCount(0);
+    const resetSettings = await desktop.openSettings('bot');
+    await resetSettings.locator('[data-bot-settings-new-chat]').click();
+    await expect(resetSettings).toBeHidden();
     await expect
       .poll(
         async () => {

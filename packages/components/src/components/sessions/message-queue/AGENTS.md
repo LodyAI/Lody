@@ -31,8 +31,10 @@ has nothing to show; never with a gap, and never inside the input area.
 
 Rows are inset tiles without hairline dividers; desktop rows share a 16 px index
 gutter, touch rows drop it. Actions always end the row and stay on the message line, because a separate action
-line looked detached and cost a full row per item. Mobile, native Capacitor (iOS/Android), and coarse-pointer rows — including in wide landscape viewports — as well as any sheet
-narrower than 520 px, fold them into one More button (a real 40 × 36 px box on 36 px touch rows)
+line looked detached and cost a full row per item. A wide desktop row shows only its
+primary action (Steer, Send or Send now) beside one More button; every other action,
+including Send now next to Steer, lives in that menu, with Delete last after a separator. Mobile, native Capacitor (iOS/Android), and coarse-pointer rows — including in wide landscape viewports — as well as any sheet
+narrower than 520 px, fold the primary action in too, leaving one More button (a real 40 × 36 px box on 36 px touch rows)
 whose menu preserves Steer, move-to-top, details, edit and delete when applicable. One-line
 previews use ellipsis, not `display: -webkit-box`: that display ignores the clamp
 inside the touch grid on iOS and the sheet paints the extra height black. The
@@ -66,6 +68,10 @@ wait for remote synchronization. One row is edited at a time, and the edited row
 offers no drag, steer, move or delete. The composer confirms deletion by row id,
 keeps the lock through removal and restores the previous draft on success.
 [Decision](../../../../../../.agents/notes/implemented/feature/2026-11-27-queued-message-composer-edit.md).
+
+Retire only the legacy input selected for Send or Steer. Pause a different input
+observed at removal. Keep unconfirmed saved edits recoverable in the queue sheet
+without retry or automatic delivery. [Limits](../../../../../../.agents/docs/sessions-live-status.md#concurrent-legacy-edits).
 
 Details show the full message and frozen run config. External-origin rows show their source tag and details origin without a human sender avatar. Avatars appear only when
 another member queued here; the difference tag only outside phones and sheets

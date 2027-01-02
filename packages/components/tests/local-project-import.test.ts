@@ -22,6 +22,7 @@ import {
   pickProjectGroupFolder,
   prepareLocalProject,
   registerProjectGroupDirectories,
+  renameLocalProject,
   prepareAndWriteLocalProject,
   selectAndWriteLocalProject,
   setLocalProjectStandaloneVisibility,
@@ -133,6 +134,15 @@ describe('local project registration and standalone display', () => {
     expect(runtime.read()).toEqual({ ...hidden, standaloneVisible: true });
     expect(runtime.rows.size).toBe(1);
     expect((await prepareAndWriteLocalProject({ ...args, runtime })).status).toBe('existing');
+  });
+  it('renames only the display name and refuses a project that is gone', async () => {
+    const runtime = runtimeWithResponse(prepared(true), existing);
+    const rename = { runtime, machineId, localProjectId: existing.id, name: 'My app' };
+    await renameLocalProject(rename);
+    expect(runtime.read()).toEqual({ ...existing, name: 'My app' });
+    runtime.rows.clear();
+    await expect(renameLocalProject(rename)).rejects.toThrow('unavailable');
+    expect(runtime.rows.size).toBe(0);
   });
   it('keeps visible entries visible when added to a group, retaining their history', async () => {
     const runtime = runtimeWithResponse(prepared(false), existing);

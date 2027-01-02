@@ -26,11 +26,20 @@ import {
   todayPinnedAtom,
   todayPinnedTargetAtom,
 } from '../src/atoms/sidebar-state';
+import { botModeBetaEnabledAtom, developerModeEnabledAtom } from '../src/atoms/settings';
 import { WORKSPACE_FOCUS_SCOPES } from '../src/atoms/focus-layer';
 import { WebWorkspaceLayout } from '../src/components/web-workspace-layout';
 import { COMPACT_NAVIGATION_CLOSE_SETTLE_MS } from '../src/components/compact-navigation-dialog';
 import { compactDesktopLayoutAtom, syncCompactDesktopLayoutAtom } from '../src/atoms/layout-state';
 import { useOpenToday } from '../src/components/today/use-open-today';
+import {
+  beginSidebarLayoutTransition,
+  isSidebarLayoutTransitioning,
+  resetSidebarLayoutTransitionForTests,
+} from '../src/lib/sidebar-layout-transition';
+import { CollapsedSidebarHistoryControls } from '../src/components/sidebar-history-controls';
+import { DesktopComposerFooterStrip } from '../src/components/sessions/desktop-composer-footer-strip';
+import { WorkingGrid } from '../src/ui/working-grid';
 
 const layout = vi.hoisted(() => ({ compact: false }));
 const navigations = vi.hoisted((): unknown[] => []);
@@ -44,6 +53,10 @@ vi.mock('@tanstack/react-router', () => ({
   },
 }));
 vi.mock('../src/hooks/use-keyboard-navigation', () => ({ useKeyboardNavigation: () => {} }));
+vi.mock('../src/inbox', () => ({
+  WorkspaceInboxProvider: ({ children }: React.PropsWithChildren) => children,
+  GlobalInboxIsland: () => null,
+}));
 vi.mock('../src/hooks/use-mobile', () => ({
   useIsCompactDesktop: () => layout.compact,
   useIsMobile: () => false,
@@ -75,6 +88,7 @@ describe('desktop sidebar toggle', () => {
     layout.compact = false;
     navigations.length = 0;
     delete window.__LODY_VERTICAL_DIVISION__;
+    resetSidebarLayoutTransitionForTests();
   });
 
   function render(node: React.ReactNode) {
@@ -83,6 +97,49 @@ describe('desktop sidebar toggle', () => {
     root = createRoot(container);
     flushSync(() => root?.render(node));
   }
+
+  function columnOrder() {
+    return Array.from(
+      container!.querySelectorAll('[data-sidebar-identity], [data-testid="today-column"]'),
+      (node) => (node.hasAttribute('data-sidebar-identity') ? 'list' : 'today')
+    );
+  }
+
+  it('keeps pinned Today before the list as the desktop rail collapses and reopens the list', async () => {
+    const store = createStore();
+    store.set(developerModeEnabledAtom, true);
+    store.set(botModeBetaEnabledAtom, true);
+    store.set(todayPinnedAtom, false);
+    store.set(sidebarCollapsedAtom, false);
+    try {
+      await act(async () =>
+        render(
+          <Provider store={store}>
+            <WebWorkspaceLayout>
+              <button>Content</button>
+            </WebWorkspaceLayout>
+          </Provider>
+        )
+      );
+      const list = container!.querySelector('[data-sidebar-identity]');
+      await act(async () => store.set(todayPinnedAtom, true));
+      expect(columnOrder()).toEqual(['today', 'list']);
+      const today = container!.querySelector('[data-testid="today-column"]');
+      await act(async () => store.set(sidebarCollapsedAtom, true));
+      expect(container!.querySelector('[data-testid="today-column"]')).toBe(today);
+      await act(async () => store.set(sidebarCollapsedAtom, false));
+      expect(columnOrder()).toEqual(['today', 'list']);
+      expect(container!.querySelector('[data-testid="today-column"]')).toBe(today);
+      await act(async () => store.set(todayPinnedAtom, false));
+      expect(columnOrder()).toEqual(['list']);
+      expect(container!.querySelector('[data-sidebar-identity]')).toBe(list);
+    } finally {
+      await act(async () => {
+        store.set(botModeBetaEnabledAtom, false);
+        store.set(developerModeEnabledAtom, false);
+      });
+    }
+  });
 
   it('shows the pinned Today column beside the sidebar, never in compact navigation, even with legacy opt-outs', async () => {
     window.localStorage.setItem('lody-experimental-features-enabled', 'false');
@@ -100,7 +157,7 @@ describe('desktop sidebar toggle', () => {
           </Provider>
         )
       );
-      expect(container!.querySelector('[data-testid="today-column"]')).not.toBeNull();
+      expect(columnOrder()).toEqual(['list', 'today']);
       await act(async () => store.set(todayPinnedAtom, false));
       expect(container!.querySelector('[data-testid="today-column"]')).toBeNull();
       await act(async () => store.set(todayPinnedAtom, true));
@@ -538,6 +595,271 @@ describe('desktop sidebar toggle', () => {
       }
     } finally {
       for (const unsub of unsubs) unsub();
+    }
+  });
+
+  it('keeps sidebar marginRight and transform synchronized across repeated expand and collapse cycles', async () => {
+    const store = createStore();
+    store.set(sidebarLastWidthAtom, 300);
+    store.set(sidebarCollapsedAtom, true);
+    render(
+      <Provider store={store}>
+        <WebWorkspaceLayout>
+          <div data-content="" />
+        </WebWorkspaceLayout>
+      </Provider>
+    );
+
+    const wrapper =
+      container!.querySelector<HTMLElement>('[data-sidebar-identity]')!.parentElement!;
+    const dispatchTransformEvent = (
+      type: 'transitionstart' | 'transitionend' | 'transitioncancel'
+    ) => {
+      const event = new Event(type, { bubbles: true });
+      Object.defineProperty(event, 'propertyName', { value: 'transform' });
+      wrapper.dispatchEvent(event);
+    };
+
+    expect(wrapper.style.marginRight).toBe('-300px');
+    expect(wrapper.style.transform).toBe('translateX(-300px)');
+    expect(wrapper.style.transitionProperty).toBe('transform');
+
+    // Expand → settle → collapse → settle (repeated twice, matching the reported desktop toggle cycle).
+    for (let cycle = 0; cycle < 2; cycle += 1) {
+      flushSync(() => store.set(sidebarCollapsedAtom, false));
+      dispatchTransformEvent('transitionstart');
+      expect(wrapper.style.marginRight).toBe('0px');
+      expect(wrapper.style.transform).toBe('translateX(0px)');
+      expect(isSidebarLayoutTransitioning()).toBe(true);
+      dispatchTransformEvent('transitionend');
+      expect(isSidebarLayoutTransitioning()).toBe(false);
+
+      flushSync(() => store.set(sidebarCollapsedAtom, true));
+      dispatchTransformEvent('transitionstart');
+      expect(wrapper.style.marginRight).toBe('-300px');
+      expect(wrapper.style.transform).toBe('translateX(-300px)');
+      expect(isSidebarLayoutTransitioning()).toBe(true);
+      dispatchTransformEvent('transitionend');
+      expect(wrapper.style.marginRight).toBe('-300px');
+      expect(wrapper.style.transform).toBe('translateX(-300px)');
+      expect(isSidebarLayoutTransitioning()).toBe(false);
+    }
+
+    // Mid-transition cancellation while opening still lands on the collapsed footprint.
+    flushSync(() => store.set(sidebarCollapsedAtom, false));
+    dispatchTransformEvent('transitionstart');
+    expect(isSidebarLayoutTransitioning()).toBe(true);
+    flushSync(() => store.set(sidebarCollapsedAtom, true));
+    dispatchTransformEvent('transitioncancel');
+    expect(wrapper.style.marginRight).toBe('-300px');
+    expect(wrapper.style.transform).toBe('translateX(-300px)');
+    expect(isSidebarLayoutTransitioning()).toBe(false);
+
+    // Same invariant holds with the desktop Bot navigation rail active.
+    await act(async () => {
+      store.set(developerModeEnabledAtom, true);
+      store.set(botModeBetaEnabledAtom, true);
+    });
+    try {
+      await act(async () => store.set(sidebarCollapsedAtom, false));
+      expect(wrapper.style.marginRight).toBe('0px');
+      expect(wrapper.style.transform).toBe('translateX(0px)');
+      await act(async () => store.set(sidebarCollapsedAtom, true));
+      expect(wrapper.style.marginRight).toBe('-300px');
+      expect(wrapper.style.transform).toBe('translateX(-300px)');
+    } finally {
+      await act(async () => {
+        store.set(botModeBetaEnabledAtom, false);
+        store.set(developerModeEnabledAtom, false);
+      });
+    }
+  });
+
+  it('signals sidebar layout transition on transform events, pauses WorkingGrid animations, and clears on unmount', () => {
+    const store = createStore();
+    store.set(sidebarCollapsedAtom, false);
+
+    const gridAnims: Array<{ cancelled: boolean }> = [];
+    const nonGridAnims: Array<{ cancelled: boolean }> = [];
+    const originalAnimate = Element.prototype.animate;
+    const originalIO = globalThis.IntersectionObserver;
+    let ioCallback: IntersectionObserverCallback | null = null;
+
+    Element.prototype.animate = function (this: Element) {
+      const record = { cancelled: false };
+      if (this.closest('[data-working-grid]')) {
+        gridAnims.push(record);
+      } else {
+        nonGridAnims.push(record);
+      }
+      return {
+        cancel() {
+          record.cancelled = true;
+        },
+        finished: Promise.resolve(),
+        startTime: 0,
+      } as unknown as Animation;
+    };
+    globalThis.IntersectionObserver = class {
+      constructor(cb: IntersectionObserverCallback) {
+        ioCallback = cb;
+      }
+      observe(target: Element) {
+        ioCallback?.([{ target, isIntersecting: true } as IntersectionObserverEntry], this);
+      }
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof IntersectionObserver;
+
+    const originalRaf = globalThis.requestAnimationFrame;
+    const originalCancelRaf = globalThis.cancelAnimationFrame;
+    let queuedFrame: FrameRequestCallback | null = null;
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      queuedFrame = cb;
+      return 1;
+    }) as typeof requestAnimationFrame;
+    globalThis.cancelAnimationFrame = (() => {
+      queuedFrame = null;
+    }) as typeof cancelAnimationFrame;
+
+    try {
+      render(
+        <Provider store={store}>
+          <WebWorkspaceLayout>
+            <WorkingGrid />
+          </WebWorkspaceLayout>
+        </Provider>
+      );
+
+      expect(isSidebarLayoutTransitioning()).toBe(false);
+      expect(gridAnims.length).toBeGreaterThan(0);
+      expect(gridAnims.every((anim) => !anim.cancelled)).toBe(true);
+
+      const sidebar = container!.querySelector<HTMLElement>('[data-sidebar-identity]')!;
+      const wrapper = sidebar.parentElement!;
+
+      flushSync(() => store.set(sidebarCollapsedAtom, true));
+      const startEvent = new Event('transitionstart', { bubbles: true });
+      Object.defineProperty(startEvent, 'propertyName', { value: 'transform' });
+      wrapper.dispatchEvent(startEvent);
+
+      expect(isSidebarLayoutTransitioning()).toBe(true);
+      expect(gridAnims.every((anim) => anim.cancelled)).toBe(true);
+      expect(nonGridAnims).toHaveLength(0);
+
+      const beforeResume = gridAnims.length;
+      const endEvent = new Event('transitionend', { bubbles: true });
+      Object.defineProperty(endEvent, 'propertyName', { value: 'transform' });
+      wrapper.dispatchEvent(endEvent);
+      expect(isSidebarLayoutTransitioning()).toBe(false);
+
+      queuedFrame?.(16);
+      expect(gridAnims.length).toBeGreaterThan(beforeResume);
+      expect(gridAnims.slice(beforeResume).every((anim) => !anim.cancelled)).toBe(true);
+
+      // Unmounting while a transform transition is active releases the signal immediately.
+      const restartEvent = new Event('transitionstart', { bubbles: true });
+      Object.defineProperty(restartEvent, 'propertyName', { value: 'transform' });
+      wrapper.dispatchEvent(restartEvent);
+      expect(isSidebarLayoutTransitioning()).toBe(true);
+      flushSync(() => root?.unmount());
+      root = undefined;
+      expect(isSidebarLayoutTransitioning()).toBe(false);
+    } finally {
+      Element.prototype.animate = originalAnimate;
+      globalThis.IntersectionObserver = originalIO;
+      globalThis.requestAnimationFrame = originalRaf;
+      globalThis.cancelAnimationFrame = originalCancelRaf;
+    }
+  });
+
+  it('defers composer footer budget measurements during sidebar transition without re-rendering the enclosing page', () => {
+    const store = createStore();
+    store.set(todayPinnedAtom, false);
+    store.set(sidebarCollapsedAtom, false);
+
+    let resizeCallback: ResizeObserverCallback | null = null;
+    const originalRO = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      constructor(cb: ResizeObserverCallback) {
+        resizeCallback = cb;
+      }
+      observe() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+
+    let pageRenders = 0;
+    const observedWidths: number[] = [];
+
+    function MockPage() {
+      pageRenders += 1;
+      return (
+        <div>
+          <CollapsedSidebarHistoryControls />
+          <DesktopComposerFooterStrip
+            enabled
+            rowStyle={false}
+            controlsStyle={false}
+            controls={<span>Run Config</span>}
+            renderUsage={(budget) => {
+              if (budget) observedWidths.push(budget.containerWidth);
+              return <span data-budget-width={budget?.containerWidth ?? 0} />;
+            }}
+          />
+        </div>
+      );
+    }
+
+    try {
+      render(
+        <Provider store={store}>
+          <MockPage />
+        </Provider>
+      );
+
+      expect(pageRenders).toBe(1);
+      expect(container!.querySelector('button[aria-label="commands.sidebar.toggle"]')).toBeNull();
+
+      // Toggling sidebar visibility updates the leaf controls without re-rendering MockPage.
+      flushSync(() => store.set(sidebarCollapsedAtom, true));
+      expect(pageRenders).toBe(1);
+      expect(
+        container!.querySelector('button[aria-label="commands.sidebar.toggle"]')
+      ).not.toBeNull();
+
+      // During a sidebar transition, intermediate ResizeObserver frames do not trigger state commits.
+      const rowEl = container!.querySelector<HTMLElement>('[data-budget-width]')!.parentElement!;
+      let liveWidth = 900;
+      rowEl.getBoundingClientRect = () =>
+        ({
+          width: liveWidth,
+          height: 32,
+          top: 0,
+          left: 0,
+          right: liveWidth,
+          bottom: 32,
+        }) as DOMRect;
+
+      const finishTransition = beginSidebarLayoutTransition(0);
+      const countBefore = observedWidths.length;
+      for (const stepWidth of [950, 1020, 1100, 1180]) {
+        liveWidth = stepWidth;
+        flushSync(() => {
+          resizeCallback?.(
+            [{ contentRect: { width: stepWidth } } as ResizeObserverEntry],
+            {} as ResizeObserver
+          );
+        });
+      }
+      expect(observedWidths.length).toBe(countBefore);
+      expect(pageRenders).toBe(1);
+
+      // Completing the transition performs one final measurement without re-rendering MockPage.
+      flushSync(() => finishTransition());
+      expect(observedWidths.at(-1)).toBe(1180);
+      expect(pageRenders).toBe(1);
+    } finally {
+      globalThis.ResizeObserver = originalRO;
     }
   });
 });

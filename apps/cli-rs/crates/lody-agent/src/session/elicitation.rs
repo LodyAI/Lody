@@ -25,6 +25,7 @@ pub(crate) struct AskUserQuestionElicitation {
     pub(crate) custom_field_keys: Vec<Option<String>>,
     pub(crate) mapped_fields: Option<(Vec<ElicitationChoiceField>, bool)>,
     pub(crate) auto_resolution_ms: Option<i64>,
+    pub(crate) is_async: bool,
 }
 
 fn is_enum_option(value: &Value) -> bool {
@@ -330,6 +331,7 @@ fn parse_droid_elicitation(
         custom_field_keys: Vec::new(),
         mapped_fields: Some((fields, true)),
         auto_resolution_ms: None,
+        is_async: false,
     })
 }
 
@@ -431,6 +433,7 @@ fn parse_antigravity_elicitation(
         custom_field_keys: Vec::new(),
         mapped_fields: Some((fields, false)),
         auto_resolution_ms: None,
+        is_async: false,
     })
 }
 
@@ -639,6 +642,10 @@ pub(crate) fn parse_ask_user_question_elicitation(
     } else {
         None
     };
+    let is_async = params
+        .pointer("/_meta/codex/delivery")
+        .and_then(Value::as_str)
+        == Some("async");
     Some(AskUserQuestionElicitation {
         meta: json!({
             "source": if is_lody_form { "lody" } else { "claude" },
@@ -654,6 +661,7 @@ pub(crate) fn parse_ask_user_question_elicitation(
         },
         mapped_fields: None,
         auto_resolution_ms,
+        is_async,
     })
 }
 
@@ -710,6 +718,16 @@ pub(crate) fn build_bridged_permission_fields(
             .and_then(Value::as_object_mut)
     {
         lody_elic.insert("autoResolveAfterSeconds".to_owned(), json!(ms / 1_000));
+    }
+    if elicitation.is_async
+        && let Some(meta_obj) = meta.as_object_mut()
+    {
+        let codex_entry = meta_obj
+            .entry("codex".to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(codex_obj) = codex_entry.as_object_mut() {
+            codex_obj.insert("delivery".to_owned(), json!("async"));
+        }
     }
     (tool_call_id, title, options, meta)
 }

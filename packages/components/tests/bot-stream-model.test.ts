@@ -17,6 +17,7 @@ import { toggleBotReadGroupExpanded } from '../src/components/bot/bot-read-bubbl
 import {
   buildBotUserReactionsByTurnId,
   buildBotVirtualRows,
+  latestBotMessagePreview,
   resolveActiveBotStatus,
   type BotVirtualRow,
 } from '../src/components/bot/bot-stream-model';
@@ -124,6 +125,23 @@ const summarizeRows = (rows: readonly BotVirtualRow[], includeStart = true) =>
   });
 
 describe('bot-stream-model', () => {
+  it('pairs the sidebar preview with the latest visible bubble or human message', () => {
+    const user = makeMessage('question', 'user', [text('Run **tests**\nplease')]);
+    const reply = makeMessage('reply', 'assistant', [
+      makeBubble('first', 'Starting'),
+      makeBubble('second', 'All `14` passed', { createdAt: 1760100000000 }),
+      text('internal output'),
+    ]);
+    expect(
+      latestBotMessagePreview([user, reply, makeMessage('tool', 'assistant', [toolCall()])])
+    ).toEqual({ body: 'All 14 passed', timestamp: 1760100000000 });
+    expect(latestBotMessagePreview([reply, user])).toEqual({
+      body: 'Run tests please',
+      timestamp: user.timestamp,
+    });
+    expect(latestBotMessagePreview([])).toBeNull();
+  });
+
   it('emits one virtual row per bot_message (hiding raw text, thoughts, and tool calls) and indexes only non-empty bubbles for search', () => {
     const turnWithBubbles = wrap(
       makeMessage('coord-turn-1', 'assistant', [
@@ -697,6 +715,10 @@ describe('bot-stream-model', () => {
       'sys-prog-agent',
       'assistant:a-summary-1:bubble:summary-1',
     ]);
+
+    expect(
+      latestBotMessagePreview([botSummaryTurn, agentTriggerTurn, externalTriggerTurn])
+    ).toEqual({ body: '刚收到 Neo 转来的核查结论。', timestamp: botSummaryTurn.timestamp });
 
     // Dispatch triggered by a hidden agent turn must not attach a salute onto the prior human message.
     const reactions = buildBotUserReactionsByTurnId(stream);

@@ -124,6 +124,7 @@ interface LodyOptions {
   ) => Promise<void>;
   onFatalAuthFailure?: (error: Error) => void;
   onStorageWriteFailure?: (error: Error) => void;
+  onDuplicateMachineChange?: (duplicate: boolean) => void;
   onInboxAvailabilityChange?: (message: string | undefined) => void;
   /** Drain this owner on confirmed member removal or device revocation.
    * `member-removed` ends the account's membership; `device-revoked` retires only
@@ -416,6 +417,7 @@ export class Lody {
           localMachineId: options.machineId,
           ownerHistoryRouter,
           onStorageWriteFailure: options.onStorageWriteFailure,
+          onDuplicateMachineChange: options.onDuplicateMachineChange,
         })
     ).catch(async (error) => {
       resolveRemovalOwner(null);
@@ -1078,6 +1080,12 @@ export class Lody {
     this.runtime.setBotCollabRequests(service);
   }
 
+  createBotCollabAttachmentPort():
+    | import('@/bot/bot-collab-attachments').BotCollabAttachmentPort
+    | undefined {
+    return this.runtime.createBotCollabAttachmentPort();
+  }
+
   enqueueSessionCheck(sessionId: SessionId): void {
     this.runtime.enqueueSessionCheck(sessionId);
   }
@@ -1147,6 +1155,12 @@ export class Lody {
 
   hasAutomationSessionWork(sessionId: SessionId): boolean {
     return this.runtime.getMessageHandler()?.hasAutomationSessionWork(sessionId) ?? true;
+  }
+
+  sessionInteractions(sessionId: SessionId, command: import('@lody/shared').InteractionCommand) {
+    const handler = this.runtime.getMessageHandler();
+    if (!handler) throw new Error('Session owner unavailable');
+    return handler.sessionInteractions(sessionId, command);
   }
 
   getAutomationSessionAuthority() {

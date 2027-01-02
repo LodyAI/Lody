@@ -1787,7 +1787,7 @@ impl E2eeRemoteRpcGateway {
         let is_journaled_dispatch =
             request.method == "session/dispatch-turn" && admission == RpcAdmission::JournaledDirect;
 
-        // Fail-closed: reject all 10 E2eeLocalOnlyMethods and any unlisted method before touching
+        // Reject excluded and unlisted methods before touching
         // stores, except `session/dispatch-turn` on the journaled direct channel (`expiresAt = 0`).
         if !is_journaled_dispatch && is_e2ee_local_only_method(&request.method) {
             return Err(PortError::new(

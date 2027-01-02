@@ -57,8 +57,8 @@ export class MachineRuntime {
     request: import('@lody/shared/local-machine-rpc').LocalMachineRpcRequest,
     context?: EncryptedFeatureContext
   ) {
-    // Sorbet's credential/Provider stores and machine Git host stores are the
-    // owner's: every method, read or write, needs the verified signer context.
+    // Sorbet's credential/Provider stores, machine Git host stores and memory repos are
+    // the owner's: every method, read or write, needs the verified signer context.
     if (
       (request.method.startsWith('sorbet/') ||
         request.method === 'machine/git-host-control' ||
@@ -68,6 +68,8 @@ export class MachineRuntime {
       throw new Error('e2ee_feature_unavailable');
     // Owner-only policy entries must execute as this machine's own membership. The
     // receiver already refuses members fast; this is the last gate before side effects.
+    // `context.requester` names a signer only for Session, project and plugin work, so a
+    // machine-scoped method must never be gated on it.
     if (e2eeRpcPolicy(request.method)?.ownerOnly === true && context?.machineOwner !== true)
       throw new Error('Verified machine owner required');
     if (
@@ -190,6 +192,9 @@ export class MachineRuntime {
       throw new Error('e2ee_feature_unavailable');
     return this.dispatchLocalMachineRpc(request, context?.signal, {
       allowMachineOwnerGitHubCredentials: context?.machineOwner === true,
+      ...(context?.requester?.accountId
+        ? { verifiedActorUserId: context.requester.accountId }
+        : {}),
     });
   }
   async workflowProjectExists(id: string) {
@@ -528,7 +533,7 @@ export class MachineRuntime {
   async dispatchLocalMachineRpc(
     message: LocalMachineRpcRequestValidated,
     signal?: AbortSignal,
-    options?: { allowMachineOwnerGitHubCredentials?: boolean }
+    options?: { allowMachineOwnerGitHubCredentials?: boolean; verifiedActorUserId?: string }
   ): Promise<LocalMachineRpcResponse> {
     if (
       this.options.handlerConfig.encryptedWorkspace &&
@@ -549,6 +554,12 @@ export class MachineRuntime {
     service: import('@/bot/bot-collab-request-service').BotCollabRequestService | undefined
   ): void {
     this.handler?.setBotCollabRequests(service);
+  }
+
+  createBotCollabAttachmentPort():
+    | import('@/bot/bot-collab-attachments').BotCollabAttachmentPort
+    | undefined {
+    return this.handler?.createBotCollabAttachmentPort();
   }
 
   enqueueSessionCheck(sessionId: SessionId): void {

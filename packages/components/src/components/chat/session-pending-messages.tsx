@@ -1,3 +1,4 @@
+import { ownerInputVisible } from '@/lib/session-queue-owner';
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { useAtomValue } from 'jotai';
 import {
@@ -13,9 +14,10 @@ import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useTranslation } from 'react-i18next';
-import type { SessionId, WorkspaceId } from '@lody/shared';
+import { getServerNow, type SessionId, type WorkspaceId } from '@lody/shared';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { getRpcDeliveredTurnKey, rpcDeliveredTurnsAtom } from '@/atoms/session-dispatch-delivery';
+import { UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS } from '@/lib/session-dispatch-state';
 import { DEFAULT_CONVERSATION_FONT_SIZE, type ConversationFontSize } from '@/atoms/settings';
 import { conversationTextFontSizeStyle } from '@/components/ai-gui/conversation-font-size-classes';
 import { useIsMessageSendingVisible } from '@/components/ai-gui/message-send-status-context';
@@ -40,9 +42,10 @@ import { toIntlLocale } from '@/lib/intl-locale';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
 import type { SessionNavigationTarget } from '@/lib/session-navigation';
 import type { PendingSessionSend } from '@/lib/session-pending-sends';
-import { isQueueBoundSend } from '@/lib/session-send-status';
+import { isQueueBoundSend, isSavedQueueEdit, localInputRevision } from '@/lib/session-send-status';
 import { Button } from '@lody/ui/button';
 import { Progress } from '@lody/ui/progress';
+import { Spinner as LoadingSpinner } from '@lody/ui/spinner';
 import { Spinner } from '@/ui/spinner';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeRadius, themeSpace } from '../../style/theme-scale.stylex';
@@ -50,6 +53,11 @@ import { themeRadius, themeSpace } from '../../style/theme-scale.stylex';
 const empty: readonly PendingSessionSend[] = [];
 const emptySnapshot = () => empty;
 const emptySubscribe = () => () => {};
+/**
+ * A retry whose cause persists fails again within milliseconds. Keep the
+ * loading state visible at least this long so the click visibly registers.
+ */
+const RETRY_FEEDBACK_MS = 600;
 
 /**
  * Attachments share a card across uploading, stopped, ready and failed states. The
@@ -559,6 +567,12 @@ export function PendingMessageRow({
 }) {
   const { t, i18n } = useTranslation();
   const isMobile = useIsMobile();
+  const [retrying, setRetrying] = useState(false);
+  useEffect(() => {
+    if (!retrying) return undefined;
+    const timer = setTimeout(() => setRetrying(false), RETRY_FEEDBACK_MS);
+    return () => clearTimeout(timer);
+  }, [retrying]);
   const text = record.entry.items
     ?.flatMap((item) => (item.type === 'text' ? [item.text] : []))
     .join('\n');
@@ -567,9 +581,9 @@ export function PendingMessageRow({
   });
   const failed = Boolean(record.error);
   const acceptedInput = Boolean(record.inputState);
-  const delivered = useAtomValue(rpcDeliveredTurnsAtom).has(
-    getRpcDeliveredTurnKey(record.sessionId, record.id)
-  );
+  const rpcDelivery = useAtomValue(rpcDeliveredTurnsAtom);
+  const delivered =
+    !record.owner && rpcDelivery.has(getRpcDeliveredTurnKey(record.sessionId, record.id));
   const showSendingSpinner = useIsMessageSendingVisible(
     record.id,
     acceptedInput && !delivered && !failed
@@ -729,16 +743,31 @@ export function PendingMessageRow({
           {failed && !reasonOnACard ? <PendingFailureNotice reason={record.error!} clamp /> : null}
           {!acceptedInput || failed ? (
             <div {...stylex.props(styles.pendingActions)}>
-              <Button size="small" variant="ghost" disabled={busy} onClick={onCancel}>
+              <Button size="small" variant="ghost" disabled={busy || retrying} onClick={onCancel}>
                 {t(acceptedInput ? 'sessions.removeLocalInput' : 'sessions.cancelPendingSend')}
               </Button>
               {failed && onEdit ? (
-                <Button size="small" variant="secondary" disabled={busy} onClick={onEdit}>
+                <Button
+                  size="small"
+                  variant="secondary"
+                  disabled={busy || retrying}
+                  onClick={onEdit}
+                >
                   {t('sessions.editPendingSend')}
                 </Button>
               ) : null}
               {failed ? (
-                <Button size="small" disabled={busy} onClick={onRetry}>
+                <Button
+                  size="small"
+                  disabled={busy || retrying}
+                  aria-busy={retrying}
+                  onClick={() => {
+                    if (busy || retrying) return;
+                    setRetrying(true);
+                    onRetry();
+                  }}
+                >
+                  {retrying ? <LoadingSpinner size="small" /> : null}
                   {t('sessions.retryPendingSend')}
                 </Button>
               ) : null}
@@ -780,12 +809,19 @@ export function useSessionPendingMessages({
     pendingSends?.getSnapshot ?? emptySnapshot,
     emptySnapshot
   );
+  const ownerStore = sends.some(
+    (send) => send.sessionId === sessionId && (send.operation || isSavedQueueEdit(send))
+  )
+    ? runtime?.peekSessionStore?.(sessionId)
+    : undefined;
   // A string snapshot: the view changes at token rate, the landed set rarely.
   const readLanded = () =>
     history
       ? sends
           .filter((send) => {
             if (send.sessionId !== sessionId) return false;
+            if (send.owner || isSavedQueueEdit(send))
+              return !!ownerStore && ownerInputVisible(send, ownerStore);
             const index = history.indexOf(send.id);
             return index >= 0 && history.turn(index) !== undefined;
           })
@@ -793,8 +829,15 @@ export function useSessionPendingMessages({
           .join('\n')
       : '';
   const subscribeHistory = useCallback(
-    (onChange: () => void) => history?.subscribe(onChange) ?? (() => {}),
-    [history]
+    (onChange: () => void) => {
+      const offHistory = history?.subscribe(onChange);
+      const offControls = ownerStore?.subscribe(onChange);
+      return () => {
+        offControls?.();
+        offHistory?.();
+      };
+    },
+    [history, ownerStore]
   );
   const landedKey = useSyncExternalStore(subscribeHistory, readLanded, readLanded);
   useEffect(() => {
@@ -833,7 +876,8 @@ export function useSessionPendingMessages({
   const rows = useMemo(
     () =>
       pending.map((send) => ({
-        id: send.id,
+        id: send.owner && !send.operation ? 'local:' + send.id : send.id,
+        revisionId: localInputRevision(send),
         accepted: Boolean(send.inputState),
         content: (
           <PendingMessageRow
@@ -882,6 +926,35 @@ export function useSessionPendingMessages({
       ) : null,
     [heldRows, failureNotice, t]
   );
+  let unlandedDispatchAtMs: number | null = null;
+  for (const send of pending) {
+    if (!send.inputState || send.error || send.delivery.kind !== 'dispatch') continue;
+    const parsed = send.entry.timestamp ? Date.parse(send.entry.timestamp) : Number.NaN;
+    if (
+      Number.isFinite(parsed) &&
+      (unlandedDispatchAtMs === null || parsed > unlandedDispatchAtMs)
+    ) {
+      unlandedDispatchAtMs = parsed;
+    }
+  }
+  const [expiredUnlandedDispatch, setExpiredUnlandedDispatch] = useState<number | null>(null);
+  useEffect(() => {
+    if (unlandedDispatchAtMs === null) return undefined;
+    const remaining =
+      unlandedDispatchAtMs + UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS - getServerNow();
+    if (remaining <= 0 || remaining > UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS) {
+      setExpiredUnlandedDispatch(unlandedDispatchAtMs);
+      return undefined;
+    }
+    const timer = setTimeout(() => setExpiredUnlandedDispatch(unlandedDispatchAtMs), remaining);
+    return () => clearTimeout(timer);
+  }, [unlandedDispatchAtMs]);
+  const nowMs = getServerNow();
+  const hasUnlandedDispatch =
+    unlandedDispatchAtMs !== null &&
+    expiredUnlandedDispatch !== unlandedDispatchAtMs &&
+    nowMs >= unlandedDispatchAtMs &&
+    nowMs - unlandedDispatchAtMs < UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS;
   return {
     localUserMessages,
     isSending: pending.some(
@@ -892,6 +965,7 @@ export function useSessionPendingMessages({
         send.delivery.kind === 'dispatch' &&
         !delivered.has(getRpcDeliveredTurnKey(send.sessionId, send.id))
     ),
+    hasUnlandedDispatch,
     trailingContent,
     content: pending.length ? (
       <section aria-label={t('sessions.pendingSends', { count: pending.length })}>

@@ -27,6 +27,11 @@ lives in its `README.md`.
 5. **Before send.** One hook rewrites the ranges that need rewriting, and the
    resulting spans are frozen into the message.
 
+The Codex picker scans `~/.codex/skills` for user skills and
+`~/.codex/skills/.system` separately for built-in skills. For a Codex-Magpie
+profile, it keeps ordinary user skills and applies profile-local overrides to the
+two gateway-linked Magpie skills.
+
 ## Scheduled task prompts
 
 `ScheduleMentionForm` connects the shared mention input to `ScheduleForm`'s prompt
@@ -98,10 +103,12 @@ A committed mention is an inline decorator node that renders the chip through
 never occupy invisible character boxes. Chips paint one selected surface while
 text uses the native range selection, and pointer drags or Shift-click do not
 activate their preview. The owner still holds a plain string and UTF-16 ranges;
-`ui/mention/composer-document.ts` converts between that model and the editor's
-single paragraph. Callers read and write text and caret only through
-`ui/mention/composer-input.ts`. A composer without mention sources keeps a plain
-`@lody/ui` textarea, which that API serves too.
+`ui/mention/composer-document.ts` converts between that model and Lexical.
+In drafts with [Markdown quotes](../../packages/components/src/ui/mention/README.md),
+paragraph boundaries encode the same single newline as inline breaks. Callers
+read and write text and caret only through `ui/mention/composer-input.ts`.
+A composer without mention sources or quote styling keeps a plain `@lody/ui`
+textarea, which that API serves too.
 
 ## Ranking
 
@@ -159,6 +166,21 @@ bill a mention aimed somewhere else. The fetch timestamp rides on the cached ent
 (like the file source's `fetchedAt`) so it survives the IndexedDB round trip;
 stored beside the entry instead, every reload would look unfetched and refetch on
 the first `@`.
+
+## Skills preload
+
+Skills do not wait for menu activation. A composer with a skill source, and the
+before-send expansion hook in the same tree, preload `useProjectSkills` as soon
+as the source is known. Hooks for one cache key share a single in-flight load,
+and a memory-cache hit seeds the first paint as `refreshing`, so the `$` menu
+shows cached skills while the fingerprint validation runs in the background.
+A cold cache still reports `loading` until the first RPC result arrives; the
+desktop settings tab and mobile skills sheet keep their own open-time loads.
+A successful validation stays fresh for 60 seconds, so rapid session or project
+switching reuses the cached entry instead of rescanning; an explicit refresh
+bypasses that window. This intentionally trades the old "no skills RPC until
+asked" rule for an instant `$` menu; coalescing keeps it to one validation per
+source rather than one per composer.
 
 ## Drafts, hydration, and the reasons behind them
 

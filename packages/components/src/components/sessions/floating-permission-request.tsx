@@ -1,3 +1,4 @@
+import { hasSeparatePlanItem, resolvePlanExitMarkdown } from '../ai-gui/plan-surface';
 import {
   useCallback,
   useEffect,
@@ -42,14 +43,24 @@ import {
   type PermissionQuestionKind,
   type PermissionRequest,
 } from '@/lib/permission-request-presentation';
+import {
+  clearAskUserQuestionDraft,
+  formatRecoveredQuestionDraftText,
+  getAskUserQuestionDraft,
+  hasRecoverableQuestionDraftText,
+  markAskUserQuestionDraftEngaged,
+  setAskUserQuestionDraft,
+} from '@/lib/ask-user-question-drafts';
+import { restorePendingSendDraftToSessionCaches } from './session-chat-input-area';
 import { AskUserQuestionCard } from './ask-user-question-card';
 import {
+  findPendingAsyncAskUserQuestions,
+  findPendingAskUserQuestions,
   findPendingPermissions,
   hasPendingAskUserQuestion,
   hasPendingPermissionRequest,
   isSessionActiveForPendingRequests,
   RequestPositionControl,
-  RequestQueueStrip,
   usePendingRequestQueue,
   type PendingAskUserQuestion,
   type PendingPermission,
@@ -89,6 +100,16 @@ const styles = stylex.create({
   permissionBody: {
     marginInline: themeSpace[3],
     marginBottom: themeSpace[2],
+  },
+  questionHeaderStrip: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: '2px',
+    marginBottom: space[1],
+    fontSize: text.footnoteSize,
+    color: colors.tertiaryLabel,
+    fontVariantNumeric: 'tabular-nums',
   },
   /**
    * It stands in the composer's place, so it is the composer's rung and scale:
@@ -275,6 +296,8 @@ export interface PermissionPromptProps {
   position?: RequestPosition;
   /** Stop the agent instead of answering. */
   onStop?: () => void;
+  /** True while a stop request is in flight for the active turn. */
+  isStopping?: boolean;
   /** Take keyboard focus on arrival when nothing else holds it. */
   autoFocus?: boolean;
   className?: string;
@@ -302,6 +325,7 @@ export function PermissionPrompt({
   isReady = true,
   position,
   onStop,
+  isStopping = false,
   autoFocus = false,
   className,
 }: PermissionPromptProps) {
@@ -551,11 +575,21 @@ export function PermissionPrompt({
                 variant="ghost"
                 size="small"
                 icon
-                aria-label={t('sessions.permission.stop', 'Stop the agent')}
-                title={t('sessions.permission.stop', 'Stop the agent')}
+                disabled={isStopping || !isReady}
+                aria-busy={isStopping}
+                aria-label={
+                  isStopping
+                    ? t('sessions.stopping', 'Stopping…')
+                    : t('sessions.permission.stop', 'Stop the agent')
+                }
+                title={
+                  isStopping
+                    ? t('sessions.stopping', 'Stopping…')
+                    : t('sessions.permission.stop', 'Stop the agent')
+                }
                 onClick={onStop}
               >
-                <CircleStop aria-hidden="true" />
+                {isStopping ? <Spinner size="small" /> : <CircleStop aria-hidden="true" />}
               </Button>
             ) : null}
           </div>
@@ -643,9 +677,17 @@ export function PermissionPrompt({
         <div {...stylex.props(styles.footer)}>{families.map(renderFamily)}</div>
       ) : onStop ? (
         <div {...stylex.props(styles.footer)}>
-          <Button variant="secondary" size="small" disabled={!isReady} onClick={onStop}>
-            <CircleStop aria-hidden="true" />
-            {t('sessions.permission.stop', 'Stop the agent')}
+          <Button
+            variant="secondary"
+            size="small"
+            disabled={!isReady || isStopping}
+            aria-busy={isStopping}
+            onClick={onStop}
+          >
+            {isStopping ? <Spinner size="small" /> : <CircleStop aria-hidden="true" />}
+            {isStopping
+              ? t('sessions.stopping', 'Stopping…')
+              : t('sessions.permission.stop', 'Stop the agent')}
           </Button>
         </div>
       ) : null}
@@ -684,6 +726,7 @@ const QUESTION_KEYS: Record<PermissionQuestionKind, string> = {
 };
 
 export interface FloatingPermissionRequestProps {
+  interactions?: import('./use-pending-interactions').InteractionQueue;
   onRespond?: () => void;
   onResolved?: (
     requestId: string,
@@ -691,6 +734,8 @@ export interface FloatingPermissionRequestProps {
     outcome: Parameters<ReturnType<typeof usePermissionResponse>['respondToPermission']>[2],
     turnId?: string
   ) => void;
+  /** Recover non-secret typed text when a question closes before user submit/cancel. */
+  onRecoveredDraft?: (text: string) => void;
   /** Mobile session drawers render outside the workspace keyboard padding. */
   liftAboveKeyboard?: boolean;
   sessionId: SessionId;
@@ -698,8 +743,13 @@ export interface FloatingPermissionRequestProps {
   sessionHistory: PendingPermissionHistorySource;
   /** Stop the agent instead of answering; the composer holding Stop is hidden. */
   onStop?: () => void;
+  /** True while a stop request is in flight for the active turn. */
+  isStopping?: boolean;
+  /** Take keyboard focus on arrival when nothing else holds it (defaults to true). */
+  autoFocus?: boolean;
 }
 
+const requestKey = (entry: PendingPermission) => entry.interactionId ?? entry.permission.requestId;
 type Sending = { requestId: string; optionId: string } | null;
 type SendError = { requestId: string; message: string } | null;
 
@@ -714,30 +764,103 @@ type SendError = { requestId: string; message: string } | null;
  * them, and answering one brings up the next in the same place.
  */
 export function FloatingPermissionRequest({
+  interactions,
   onRespond,
   onResolved,
+  onRecoveredDraft,
   liftAboveKeyboard = false,
   sessionId,
   sessionStatus,
   sessionHistory,
   onStop,
+  isStopping = false,
+  autoFocus = true,
 }: FloatingPermissionRequestProps) {
   const { t } = useTranslation();
   const { respondToPermission, isReady } = usePermissionResponse();
   const askQuestionScrollRef = useRef<HTMLDivElement>(null);
   const [sending, setSending] = useState<Sending>(null);
   const [sendError, setSendError] = useState<SendError>(null);
+  const resolvedByUserRef = useRef<Set<string>>(new Set());
+  const prevPendingQuestionsRef = useRef<{ sessionId: SessionId; requestIds: Set<string> }>({
+    sessionId,
+    requestIds: new Set(),
+  });
 
   const pendingList = useMemo(() => {
-    if (!isSessionActiveForPendingRequests(sessionStatus)) return [];
+    if (interactions) return interactions.pending;
+    if (!isSessionActiveForPendingRequests(sessionStatus)) {
+      return sessionStatus?.type === 'idle' ? findPendingAsyncAskUserQuestions(sessionHistory) : [];
+    }
     return findPendingPermissions(sessionHistory);
-  }, [sessionStatus, sessionHistory]);
+  }, [interactions, sessionStatus, sessionHistory]);
+
+  const currentQuestionIds = useMemo(
+    () =>
+      new Set(
+        pendingList
+          .filter((entry): entry is PendingAskUserQuestion => entry.askQuestionMeta !== null)
+          .map((entry) => entry.permission.requestId)
+      ),
+    [pendingList]
+  );
+
+  useEffect(() => {
+    const prev = prevPendingQuestionsRef.current;
+    if (prev.sessionId !== sessionId) {
+      prevPendingQuestionsRef.current = { sessionId, requestIds: new Set(currentQuestionIds) };
+      return;
+    }
+    if (interactions && (interactions.loading || interactions.failed)) {
+      return;
+    }
+    const disappeared = [...prev.requestIds].filter((id) => !currentQuestionIds.has(id));
+    const nextRequestIds = new Set(currentQuestionIds);
+    if (disappeared.length > 0) {
+      const stillPendingInHistory = !interactions
+        ? new Set(
+            findPendingAskUserQuestions(sessionHistory).map((entry) => entry.permission.requestId)
+          )
+        : null;
+      for (const reqId of disappeared) {
+        const userKey = `${sessionId}:${reqId}`;
+        if (resolvedByUserRef.current.has(userKey)) {
+          resolvedByUserRef.current.delete(userKey);
+          clearAskUserQuestionDraft(sessionId, reqId);
+          continue;
+        }
+        if (stillPendingInHistory?.has(reqId)) {
+          nextRequestIds.add(reqId);
+          continue;
+        }
+        const stored = getAskUserQuestionDraft(sessionId, reqId);
+        if (!stored) continue;
+        clearAskUserQuestionDraft(sessionId, reqId);
+        if (!hasRecoverableQuestionDraftText(stored.meta, stored.drafts)) continue;
+        const text = formatRecoveredQuestionDraftText(stored.meta, stored.drafts);
+        if (!text) continue;
+        if (onRecoveredDraft) {
+          onRecoveredDraft(text);
+        } else {
+          restorePendingSendDraftToSessionCaches(sessionId, {
+            text,
+            mentions: [],
+            images: [],
+            files: [],
+            commentReferences: [],
+            visualAnnotationReferences: [],
+          });
+        }
+      }
+    }
+    prevPendingQuestionsRef.current = { sessionId, requestIds: nextRequestIds };
+  }, [currentQuestionIds, interactions, onRecoveredDraft, sessionHistory, sessionId]);
 
   useKeyboardAwareScrollIntoView(askQuestionScrollRef);
 
   const { current, position } = usePendingRequestQueue(
     pendingList,
-    (entry) => entry.permission.requestId
+    (entry) => entry.interactionId ?? entry.permission.requestId
   );
 
   const respond = useCallback(
@@ -747,14 +870,19 @@ export function FloatingPermissionRequest({
       outcome: Parameters<typeof respondToPermission>[2]
     ) => {
       if (!isReady || sending) return;
+      const userKey = `${sessionId}:${entry.permission.requestId}`;
       onRespond?.();
-      setSending({ requestId: entry.permission.requestId, optionId });
+      setSending({ requestId: requestKey(entry), optionId });
       setSendError(null);
+      resolvedByUserRef.current.add(userKey);
       try {
-        await respondToPermission(sessionId, entry.permission.requestId, outcome, {
-          turnId: entry.turnId,
-          prompt: extractPermissionResponsePrompt(entry.toolCall) ?? null,
-        });
+        if (interactions) await interactions.respond(entry, outcome);
+        else
+          await respondToPermission(sessionId, entry.permission.requestId, outcome, {
+            turnId: entry.turnId,
+            prompt: extractPermissionResponsePrompt(entry.toolCall) ?? null,
+          });
+        clearAskUserQuestionDraft(sessionId, entry.permission.requestId);
         onResolved?.(
           entry.permission.requestId,
           entry.askQuestionMeta !== null ? 'elicitation' : 'permission',
@@ -762,9 +890,10 @@ export function FloatingPermissionRequest({
           entry.turnId
         );
       } catch (error) {
+        resolvedByUserRef.current.delete(userKey);
         console.error('Failed to respond to permission request:', error);
         setSendError({
-          requestId: entry.permission.requestId,
+          requestId: requestKey(entry),
           message: t(
             'sessions.permission.sendFailed',
             "Your answer didn't reach the agent. Try again."
@@ -774,15 +903,64 @@ export function FloatingPermissionRequest({
         setSending(null);
       }
     },
-    [isReady, onResolved, onRespond, respondToPermission, sending, sessionId, t]
+    [interactions, isReady, onResolved, onRespond, respondToPermission, sending, sessionId, t]
   );
 
-  if (!current) return null;
+  if (!current) {
+    if (!interactions?.waiting) return null;
+    return (
+      <div {...stylex.props(styles.permissionBody)}>
+        <ConversationColumn>
+          <div {...stylex.props(styles.questionHeaderStrip)} role="status">
+            {interactions.loading ? (
+              <Spinner size="small" />
+            ) : interactions.failed ? (
+              t('sessions.permission.unavailable', 'Could not load the request from the agent.')
+            ) : (
+              t('sessions.permission.checking', 'Waiting for the agent’s request…')
+            )}
+            <Button variant="ghost" size="small" onClick={interactions.retry}>
+              {t('common.retry', 'Retry')}
+            </Button>
+            {onStop ? (
+              <Button variant="ghost" size="small" disabled={isStopping} onClick={onStop}>
+                {t('sessions.permission.stop', 'Stop the agent')}
+              </Button>
+            ) : null}
+          </div>
+        </ConversationColumn>
+      </div>
+    );
+  }
 
-  const requestId = current.permission.requestId;
+  // The transcript normally renders the plan above the prompt. If that turn
+  // is still missing, the person must be able to review what they approve.
+  const plan =
+    current.interactionId && current.toolCall.kind === 'switch_mode'
+      ? resolvePlanExitMarkdown(current.toolCall)
+      : null;
+  const showPlan =
+    plan &&
+    !sessionHistory?.some((turn) => {
+      if (turn?.id !== current.turnId) return false;
+      const items = (turn.items ?? []) as MessageContent[];
+      return (
+        hasSeparatePlanItem(items) ||
+        items.some(
+          (item) =>
+            item.type === 'tool_call' &&
+            item.toolCallId === current.toolCall.toolCallId &&
+            resolvePlanExitMarkdown(item) === plan
+        )
+      );
+    });
+  const requestId = requestKey(current);
   const sendingOptionId = sending?.requestId === requestId ? sending.optionId : null;
   const error = sendError?.requestId === requestId ? sendError.message : null;
   const isCurrentQuestion = current.askQuestionMeta !== null;
+  const stopLabel = isStopping
+    ? t('sessions.stopping', 'Stopping…')
+    : t('sessions.permission.stop', 'Stop the agent');
 
   // Keep each pending form mounted across request navigation. Only the current
   // one is visible and answerable; removing a request releases its local draft.
@@ -798,26 +976,45 @@ export function FloatingPermissionRequest({
         viewportRef={askQuestionScrollRef}
       >
         <ConversationColumn>
-          <RequestQueueStrip position={position} />
+          {position || onStop ? (
+            <div {...stylex.props(styles.questionHeaderStrip)}>
+              {position ? <RequestPositionControl position={position} /> : null}
+              {onStop ? (
+                <Button
+                  variant="ghost"
+                  size="small"
+                  icon
+                  disabled={isStopping || !isReady}
+                  aria-busy={isStopping}
+                  aria-label={stopLabel}
+                  title={stopLabel}
+                  onClick={onStop}
+                >
+                  {isStopping ? <Spinner size="small" /> : <CircleStop aria-hidden="true" />}
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
           {pendingList
             .filter((entry): entry is PendingAskUserQuestion => entry.askQuestionMeta !== null)
             .map((entry) => {
-              const isCurrent = entry.permission.requestId === requestId;
+              const isCurrent = requestKey(entry) === requestId;
               return (
                 <div
-                  key={`${sessionId}:${entry.permission.requestId}`}
+                  key={`${sessionId}:${entry.interactionId ?? entry.permission.requestId}`}
                   hidden={!isCurrent}
                   inert={!isCurrent}
                 >
                   <QuestionRequest
+                    sessionId={sessionId}
                     entry={entry}
                     isReady={isReady && isCurrent}
                     sendingOptionId={
-                      sending?.requestId === entry.permission.requestId ? sending.optionId : null
+                      sending?.requestId === requestKey(entry) ? sending.optionId : null
                     }
-                    error={
-                      sendError?.requestId === entry.permission.requestId ? sendError.message : null
-                    }
+                    error={sendError?.requestId === requestKey(entry) ? sendError.message : null}
+                    isHeld={interactions?.isHeld(entry) ?? false}
+                    onHold={interactions?.hold}
                     onRespond={respond}
                   />
                 </div>
@@ -828,6 +1025,16 @@ export function FloatingPermissionRequest({
       {!isCurrentQuestion ? (
         <div {...stylex.props(styles.permissionBody)}>
           <ConversationColumn>
+            {showPlan ? (
+              <div
+                {...stylex.props(styles.subject)}
+                tabIndex={0}
+                role="region"
+                aria-label={t('sessions.permission.subject', 'What the agent wants to do')}
+              >
+                <span {...stylex.props(styles.subjectBody)}>{plan}</span>
+              </div>
+            ) : null}
             <PermissionPrompt
               key={`${sessionId}:${requestId}`}
               toolCall={current.toolCall}
@@ -837,7 +1044,8 @@ export function FloatingPermissionRequest({
               error={error}
               position={position}
               onStop={onStop}
-              autoFocus
+              isStopping={isStopping}
+              autoFocus={autoFocus}
               onSelect={(optionId) => {
                 void respond(current, optionId, { outcome: 'selected', optionId });
               }}
@@ -855,16 +1063,22 @@ const getOptionIdByKind = (
 ): string | null => options.find(predicate)?.optionId ?? null;
 
 function QuestionRequest({
+  sessionId,
   entry,
   isReady,
   sendingOptionId,
   error,
+  isHeld,
+  onHold,
   onRespond,
 }: {
+  sessionId: SessionId;
   entry: PendingAskUserQuestion;
   isReady: boolean;
   sendingOptionId: string | null;
   error: string | null;
+  isHeld: boolean;
+  onHold?: (entry: PendingPermission) => void;
   onRespond: (
     entry: PendingPermission,
     optionId: string,
@@ -872,6 +1086,7 @@ function QuestionRequest({
   ) => Promise<void>;
 }) {
   const { permission, askQuestionMeta: meta } = entry;
+  const stored = getAskUserQuestionDraft(sessionId, permission.requestId);
   const { answerOptionId, cancelOptionId } = useMemo(() => {
     const options = permission.options;
     const answer =
@@ -899,6 +1114,23 @@ function QuestionRequest({
         isReady,
         disabled: false,
         error,
+        initialDrafts: stored?.drafts,
+        initialPageIndex: stored?.pageIndex,
+        autoResolvePaused: Boolean(stored?.engaged || isHeld),
+        onDraftsChange: (drafts, pageIndex) => {
+          setAskUserQuestionDraft(sessionId, permission.requestId, {
+            sessionId,
+            requestId: permission.requestId,
+            meta,
+            drafts: [...drafts],
+            pageIndex,
+            engaged: true,
+          });
+        },
+        onUserActivity: () => {
+          markAskUserQuestionDraftEngaged(sessionId, permission.requestId, meta);
+          onHold?.(entry);
+        },
         isPendingSubmit: sendingOptionId !== null && sendingOptionId === answerOptionId,
         isPendingCancel: sendingOptionId !== null && sendingOptionId === cancelOptionId,
         onSubmit: (answers: AskUserQuestionAnswers) => {

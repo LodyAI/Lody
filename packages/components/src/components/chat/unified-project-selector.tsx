@@ -191,16 +191,8 @@ const styles = stylex.create({
     transitionDuration: '150ms',
     transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
   },
-  /** The first property-row face: the pointer's fill, and the same while open. */
-  triggerPropertyRowHover: {
-    backgroundColor: {
-      default: 'transparent',
-      ':hover': themeColors.hover,
-      ':is([data-state="open"])': themeColors.hover,
-    },
-  },
   /**
-   * The second property-row face: a faint ink wash instead of the pointer's
+   * The property-row face: a faint ink wash instead of the pointer's
    * fill. In a dark scope it uses the existing faint white ink wash.
    */
   triggerPropertyRowInk: {
@@ -212,7 +204,7 @@ const styles = stylex.create({
           '@media (hover: hover)': 'color-mix(in oklab, var(--color-white) 8%, transparent)',
         },
       },
-      ':is([data-state="open"])': {
+      ':is([aria-expanded="true"])': {
         default: 'hsl(var(--foreground) / 0.05)',
         [DARK_SCOPE]: 'color-mix(in oklab, var(--color-white) 8%, transparent)',
       },
@@ -227,7 +219,11 @@ const styles = stylex.create({
     gap: themeSpace[1.5],
     borderRadius: themeRadius.md,
     paddingInline: themeSpace[2],
-    color: { default: 'hsl(var(--foreground) / 0.8)', ':hover': themeColors.foreground },
+    color: {
+      default: 'hsl(var(--foreground) / 0.8)',
+      ':hover': themeColors.foreground,
+      ':is([aria-expanded="true"])': themeColors.foreground,
+    },
     transitionProperty:
       'color, background-color, border-color, text-decoration-color, fill, stroke',
     transitionDuration: '150ms',
@@ -942,7 +938,7 @@ export function UnifiedProjectSelectorView({
                   !isPropertyRow && contextPill.interactive,
                   !isPropertyRow && open && contextPill.open,
                   isPropertyRow && styles.triggerPropertyRow,
-                  isPropertyRow && styles.triggerPropertyRowHover,
+                  isPropertyRow && styles.triggerPropertyRowInk,
                   !isPropertyRow && styles.triggerChip,
                   !isPropertyRow && selectedPrivateSharing && styles.triggerChipShared,
                   value.kind === 'none' && styles.triggerEmpty
@@ -961,49 +957,19 @@ export function UnifiedProjectSelectorView({
                 {triggerIcon}
               </span>
               <span {...stylex.props(styles.triggerLabel)}>{triggerLabel}</span>
+              {isPropertyRow ? (
+                <ChevronDown {...stylex.props(styles.triggerChevron)} aria-hidden="true" />
+              ) : null}
             </button>
           }
-        >
-          <button
-            type="button"
-            className={[
-              stylex.props(
-                !isPropertyRow && contextPill.surface,
-                !isPropertyRow && composerSurface.contextLabel,
-                !isPropertyRow && contextPill.interactive,
-                !isPropertyRow && open && contextPill.open,
-                isPropertyRow && styles.triggerPropertyRow,
-                isPropertyRow && styles.triggerPropertyRowInk,
-                !isPropertyRow && styles.triggerChip,
-                !isPropertyRow && selectedPrivateSharing && styles.triggerChipShared,
-                value.kind === 'none' && styles.triggerEmpty
-              ).className,
-              className,
-            ]
-              .filter(Boolean)
-              .join(' ')}
-          >
-            <span
-              {...stylex.props(
-                styles.triggerGlyph,
-                !isPropertyRow && value.kind !== 'none' && styles.triggerGlyphFade
-              )}
-            >
-              {triggerIcon}
-            </span>
-            <span {...stylex.props(styles.triggerLabel)}>{triggerLabel}</span>
-            {isPropertyRow ? (
-              <ChevronDown {...stylex.props(styles.triggerChevron)} aria-hidden="true" />
-            ) : null}
-          </button>
-        </Menu.Trigger>
+        />
         <Menu.Content
           side={contentSide}
           align="start"
           collisionAvoidance={
             contentSide === 'bottom'
               ? undefined
-              : { side: 'none', align: 'none', fallbackAxisSide: 'none' }
+              : { side: 'none', align: 'shift', fallbackAxisSide: 'none' }
           }
           xstyle={styles.content}
           className={contentClassName}

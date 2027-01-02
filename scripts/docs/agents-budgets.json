@@ -24,6 +24,8 @@
     ".github/AGENTS.md": 1250,
     "packages/components/src/lib/AGENTS.md": 1470,
     "packages/components/src/components/AGENTS.md": 1345,
+    "packages/components/src/components/bot/AGENTS.md": 1500,
+    "apps/cli/src/bot/AGENTS.md": 1400,
     "packages/components/src/components/chat/AGENTS.md": 1250,
     "packages/components/src/components/mobile/AGENTS.md": 1225,
     "packages/components/src/components/onboarding/AGENTS.md": 1400,
@@ -38,10 +40,10 @@
     "apps/cli/src/agent/AGENTS.md": 1430,
     "packages/components/src/components/schedules/AGENTS.md": 1245,
     "packages/components/src/components/ai-gui/AGENTS.md": 1340,
-    "packages/components/src/components/mentions/AGENTS.md": 1300,
+    "packages/components/src/components/mentions/AGENTS.md": 1380,
     "packages/components/src/components/sessions/AGENTS.md": 1420,
     "packages/shared/src/node/AGENTS.md": 1880,
-    "packages/components/src/components/settings/AGENTS.md": 1400,
+    "packages/components/src/components/settings/AGENTS.md": 1450,
     "apps/cli/src/lib/pr-poller/AGENTS.md": 1260
   }
 }

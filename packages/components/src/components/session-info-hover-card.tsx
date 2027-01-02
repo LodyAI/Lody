@@ -927,11 +927,10 @@ export function SessionInfoHoverCard({
 }
 
 /**
- * The sidebar's hover card shell, shared by conversation rows and machine group
- * headers so only one card is ever open across both. The first hover warms up
- * (~650ms) before opening; while the pointer keeps hitting cards, later opens
- * are instant. A short close grace lets the cursor travel from the trigger into
- * the card without it closing.
+ * The sidebar's hover card shell for conversation rows, keeping at most one
+ * card open at a time. The first hover warms up (~650ms) before opening; while
+ * the pointer keeps hitting cards, later opens are instant. A short close grace
+ * lets the cursor travel from the trigger into the card without it closing.
  *
  * At rest, no Base UI `PreviewCard` mounts — only the plain trigger wrapper
  * renders, and it also serves as the row's `useInteractionArm` boundary so
@@ -944,7 +943,6 @@ export function SidebarHoverCard({
   disabled,
   menuOpen = false,
   content,
-  triggerClassName,
 }: {
   /** The trigger. Hovering it opens the card. */
   children: ReactNode;
@@ -952,8 +950,6 @@ export function SidebarHoverCard({
   disabled?: boolean;
   menuOpen?: boolean;
   content: ReactNode | (() => ReactNode);
-  /** Layout of the hover area around `children` (e.g. to fill a flex row). */
-  triggerClassName?: string;
 }) {
   const { armed, armHandlers } = useInteractionArm();
   const [open, setOpen] = useState(false);
@@ -1075,7 +1071,6 @@ export function SidebarHoverCard({
     <InteractionArmedProvider value={armed}>
       <div
         ref={triggerRef}
-        className={triggerClassName}
         onPointerEnter={requestOpen}
         onPointerLeave={scheduleClose}
         onPointerDown={handlePointerDown}

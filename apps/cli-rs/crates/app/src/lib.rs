@@ -224,8 +224,14 @@ pub enum AppCommand {
     },
     RegisterWorkspaceProject {
         workspace_id: WorkspaceId,
-        name: String,
+        /// Absent: a registered project keeps its name, a new one takes its folder's.
+        name: Option<String>,
         root_path: PathBuf,
+    },
+    RenameProject {
+        workspace_id: WorkspaceId,
+        local_project_id: LocalProjectId,
+        name: String,
     },
     DeleteProject {
         workspace_id: WorkspaceId,
@@ -493,6 +499,7 @@ impl AppCommand {
             | Self::CheckoutProjectBranch { workspace_id, .. }
             | Self::RegisterWorkspaceProject { workspace_id, .. }
             | Self::DeleteProject { workspace_id, .. }
+            | Self::RenameProject { workspace_id, .. }
             | Self::WithdrawQueuedInput { workspace_id, .. }
             | Self::ReportPreviewCandidate { workspace_id, .. } => Some(workspace_id),
             Self::ConfigureBackendProfile { .. }
@@ -664,6 +671,13 @@ pub enum AppQuery {
         workspace_id: WorkspaceId,
         session_ids: Vec<String>,
     },
+    /// The human CLI reads a single, consistent transcript, outside MCP's response budget.
+    GetCliSessionHistory {
+        workspace_id: WorkspaceId,
+        session_id: SessionId,
+        /// None is an explicit request for the full transcript.
+        limit: Option<usize>,
+    },
     McpGetSessionHistory {
         workspace_id: WorkspaceId,
         params: McpSessionHistoryQuery,
@@ -760,6 +774,7 @@ impl AppQuery {
             | Self::GetSessionHistory { workspace_id, .. }
             | Self::McpListSessions { workspace_id, .. }
             | Self::McpGetSessionStatuses { workspace_id, .. }
+            | Self::GetCliSessionHistory { workspace_id, .. }
             | Self::McpGetSessionHistory { workspace_id, .. }
             | Self::McpCatalog { workspace_id, .. }
             | AppQuery::McpOperationGet {
@@ -896,6 +911,7 @@ pub enum AppResponse {
     },
     ProjectRegistered(LocalProjectRecord),
     ProjectDeleted(LocalProjectRecord),
+    ProjectRenamed(LocalProjectRecord),
     ProjectAddPrepared(PreparedProjectAdd),
     ProjectRemovalPreflight(LocalProjectRemovalPreflight),
     BrowseRootsListed(BrowseRootsInfo),
@@ -1183,6 +1199,13 @@ pub fn enforce_command_policy(caller: &VerifiedPrincipal, cmd: &AppCommand) -> P
 }
 
 pub fn enforce_query_policy(caller: &VerifiedPrincipal, query: &AppQuery) -> PortResult<()> {
+    if matches!(query, AppQuery::GetCliSessionHistory { .. }) && !caller.has_local_host_authority()
+    {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "CLI transcript reads require local host authority",
+        ));
+    }
     if matches!(
         query,
         AppQuery::ResolveProjectWorkspace { .. } | AppQuery::ListProjectCatalog { .. }
@@ -1406,6 +1429,13 @@ pub trait LocalE2eeControlPort: Send + Sync {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum SessionInteractionCommand {
+    List,
+    Respond(Value),
+    Hold(Value),
+}
+
 pub trait ApplicationService: Send + Sync {
     fn execute(&self, caller: &VerifiedPrincipal, cmd: AppCommand) -> PortResult<AppResponse>;
     fn query(&self, caller: &VerifiedPrincipal, query: AppQuery) -> PortResult<AppResponse>;
@@ -1570,6 +1600,18 @@ pub trait ApplicationService: Send + Sync {
             disk: None,
             lifecycle: MachineLifecycleCapability::unsupported_for_mode("unknown"),
         })
+    }
+    fn session_interactions(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _command: &SessionInteractionCommand,
+    ) -> PortResult<Value> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "Session interactions unavailable",
+        ))
     }
     fn session_live_status(
         &self,

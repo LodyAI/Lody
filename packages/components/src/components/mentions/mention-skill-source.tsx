@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { useAtomValue } from 'jotai';
 import {
+  CODEX_USER_SKILL_DIR,
   MAGPIE_CODEX_SKILLS,
   compareProjectSkillScope,
   getRegisteredGlobalSkillDirs,
@@ -193,7 +194,8 @@ function isSkillMentionDirAllowed(dir: string, allowedDirs: ReadonlySet<string>)
     return true;
   }
   for (const allowedDir of allowedDirs) {
-    if (dir.startsWith(`${allowedDir}/`)) {
+    // The Codex root and gateway-specific entries have different owners.
+    if (allowedDir !== CODEX_USER_SKILL_DIR && dir.startsWith(`${allowedDir}/`)) {
       return true;
     }
   }
@@ -217,7 +219,7 @@ export function getAllowedSkillMentionDirs(
     agent.agentType === 'codex' &&
     (Boolean(skillAgent.magpieGatewayUrl) || skillAgent.accountKind === 'gateway');
   return new Set([
-    ...(isMagpieCodex ? MAGPIE_CODEX_SKILLS.map((name) => '~/.codex/skills/' + name) : []),
+    ...(isMagpieCodex ? MAGPIE_CODEX_SKILLS.map((name) => `${CODEX_USER_SKILL_DIR}/${name}`) : []),
     ...getRegisteredSkillDirs([agent]),
     ...getRegisteredGlobalSkillDirs([agent]),
     ...getRegisteredSystemSkillDirs([agent]),
@@ -360,12 +362,12 @@ export function hasProjectSkillSource(source: MentionProjectSource | undefined):
 /** The skill rewrites for a given text, bound to the current project's skills. */
 export function useSkillMentionRewrites(
   source: MentionProjectSource | undefined,
-  skillAgent: SkillMentionAgent | undefined,
-  promptValue: string
+  skillAgent: SkillMentionAgent | undefined
 ): (text: string) => TextRewrite[] {
   const enableSkillMentions = hasProjectSkillSource(source) || Boolean(skillAgent?.machineId);
-  const enabled = enableSkillMentions && promptValue.includes(SKILL_MENTION_TRIGGER);
-  const { skillItems } = useMentionProjectSkills(source, enabled, skillAgent);
+  // Preload alongside the composer so before-send expansion reads the shared
+  // catalog instead of starting a second fetch once the draft contains `$`.
+  const { skillItems } = useMentionProjectSkills(source, enableSkillMentions, skillAgent);
   const allowedDirs = React.useMemo(() => getAllowedSkillMentionDirs(skillAgent), [skillAgent]);
 
   return React.useCallback(
@@ -430,9 +432,10 @@ export function mergeMentionSkillState(
  *   the separate global fetch because its own scan already includes that
  *   machine's globals (avoids double-listing).
  *
- * Gated by `enabled` so we only scan/fetch once the user actually engages a
- * skill-menu route (or a draft already contains a `$` token), mirroring the
- * display tab's lazy SWR.
+ * Preloads whenever `enabled` and a source are available: the composer starts
+ * the scan when it mounts, before the user opens the skill menu. `useProjectSkills`
+ * shares one in-flight load per cache key and seeds from its memory cache, so
+ * the mention, rewrite, and settings consumers do not each scan.
  */
 export function useMentionProjectSkills(
   source: MentionProjectSource | undefined,

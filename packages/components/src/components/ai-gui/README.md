@@ -35,7 +35,7 @@ the reasoning behind those rules.
   work) and a hover preview; `conversation-outline-arrival-intent.ts` decides when
   a pointer heading for a tick counts as arrival.
 - `markdown-renderer.tsx` renders finished text with react-markdown and a
-  streaming turn with `@lobehub/streamdown`. Finished static text uses
+  streaming turn with `@lobehub/streamdown`. Finished assistant text uses
   `lib/markdown-parse-cache.ts` to reuse only the raw syntax tree across remounts.
   Each parser configuration retains at most 64 entries, 1,048,576 source characters
   and 8,192 AST nodes; an input above 131,072 characters is not retained. Each
@@ -49,6 +49,9 @@ the reasoning behind those rules.
   `lib/session-chat-search.ts`'s CommonMark/GFM text extraction, preserving literal
   punctuation in prose and code while removing parsed formatting delimiters.
   [Decision and synthetic acceptance evidence](../../../../../.agents/notes/implemented/bug-fix/2026-10-07-session-search-literal-punctuation.md).
+  User bubbles use `user-message-markdown.tsx` to protect send-time spans during
+  parsing and restore interactive chips with their attachment and quote targets.
+  Matched user messages show the original text so search offsets stay valid.
   Conversation paragraphs use start alignment during and after streaming; see
   [conversation Markdown alignment](../../../../../.agents/notes/implemented/simplification/2026-09-29-remove-cjk-markdown-justification.md).
   Rendering and search extraction share CJK-friendly emphasis parsing, so bold
@@ -71,7 +74,15 @@ the reasoning behind those rules.
   `message-quote-markdown.ts`, `message-quote-navigation.ts`, and `markdown-table.tsx`.
   GitHub reference chips pair their body and localized `aria-label` structurally
   through `useGitHubReferenceChip` rather than emitting an inline visually-hidden
-  text node. See the
+  text node. A pull request chip takes the shared status icon, colour and label
+  (`getGitHostPresentation`) once its status is known; otherwise it keeps the plain
+  icon and stays an ordinary link. Chips only declare their PR in
+  `lib/pull-request-link-status.ts`. One `PullRequestLinkStatusHost` in the workspace
+  layout answers for all of them: from Session metadata where a visible Session
+  tracks the PR, else through `useRepoPullRequests`, which reads hosted repositories
+  by number in one batch and machine or public ones from their recent and open lists
+  (an older merged or closed PR there keeps the plain icon). Read-only shares mount no
+  host and ask nothing. See the
   [selection copy decision](../../../../../.agents/notes/implemented/feature/2026-12-22-markdown-selection-copy.md).
   `markdown-code-block.tsx` owns fenced
   blocks, wrap, and Markdown-fence preview (`markdown-code-highlight.ts` the Highlights
@@ -175,6 +186,16 @@ the reasoning behind those rules.
 - `session-file-card.tsx`, `session-file-preview-dialog.tsx`, and
   [session-files-rendering.md](session-files-rendering.md) own attachment and
   image-preview rendering.
+
+## Queued inputs
+
+Queue badges and unread anchors share the loaded history index. A pending or seen
+input behind a running turn waits until an assistant claims its ID. Even an empty
+assistant row counts before the first token. Renderers can hide that row without
+losing its `userTurnId`. Keep Steer separate. For versioned inputs, preserve
+`queueRevisionId` and use the queue owner's delivery evidence for the badge.
+Static readers use the same rules on their supplied messages and placeholders.
+The lookup must never fetch older pages or hydrate message bodies.
 
 ## Spacing and themes
 
@@ -502,6 +523,11 @@ owns native range retention, history leases, and incomplete-copy protection.
 follow suppression; `markdown-renderer.tsx` holds selected prose presentation.
 Session data and action controls continue updating. This is independent of
 `message-selection.tsx`, which selects messages for image sharing.
+
+The [composer](../../ui/mention/README.md) and user bubble hide the `> ` prefix.
+The display source ends a quote at the first unmarked line so the following
+question stays outside it. Copy and search use the original Markdown. Typed
+quotes carry no source link.
 
 The chat quote action floats above the first visible selected line on desktop,
 centered on that line, and stays beneath modal backdrops and panels. It measures

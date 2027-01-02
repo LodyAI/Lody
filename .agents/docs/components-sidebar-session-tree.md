@@ -192,6 +192,42 @@ indent, a selection checkbox in the same slot, a chevron that has to sit outside
 button and lift above the edge-back swipe zone) is different enough that the change is a
 separate one to make.
 
+## The Bot task board
+
+The [task board](../../packages/components/src/components/bot/bot-task-board-model.ts)
+lists tasks rather than Sessions, but nests them by the same parent rule: detached
+conversations stand alone, reparented ones follow the new parent, Tabs map to their
+owner, archived ancestors are passed over, and a missing parent or a cycle leaves a
+top-level row. Fold state is the sidebar's own atom, and a folded row draws the
+sidebar's folded-children status.
+
+It differs in seven ways:
+
+- **Depth.** It draws up to four levels (`buildNestedSessionTree`), because a Worker's
+  own Workers matter there; deeper tasks join the last level.
+- **A tinted band with guide lines.** Indentation alone left parent and sub-task looking
+  alike. All sub-tasks of a top-level task share one full-width band under it, so both end
+  on the same edge, and faint elbows tie each one to its parent's disclosure. A sub-task
+  keeps its parent's two lines, 16px further right per level, so time, pull requests and
+  Accept stay in the same place on every row. An earlier one-line form grew a second line
+  only for some sub-tasks, which made the list look irregular. A sub-task names its
+  repository or machine only when it differs from its parent's.
+- **Disclosure.** It leads the row, in a column that stays empty without sub-tasks, so all
+  titles of one level start on the section heading's text edge.
+- **Status.** Rows draw the Sidebar's end slot. Only a task without sub-tasks under In
+  progress leaves out the working mark, since the heading already says so.
+- **Section.** A tree stands in the section of its most urgent open task, as a task with
+  several conversations already did. Following the parent, as the Status view does, would
+  hide a running or waiting sub-task under To review. Each row keeps its own acceptance:
+  the section count covers only tasks whose own state is that section's, and accepting a
+  parent accepts nothing below it. Accept all in the To review heading takes exactly the
+  tasks that count covers, folded ones included.
+- **Accepted and ignored tasks** are listed apart like settled rows, without a
+  placeholder parent; an open task under an accepted one moves up to the next open
+  ancestor or to top level.
+- **Grouped tasks.** A task holding several conversations nests only when all of them
+  belong under one other task. Conversations inside one task are indented in its details.
+
 ## Proposed: projects as the sidebar unit
 
 The sidebar's main session tree still uses the conversation as its unit, while the

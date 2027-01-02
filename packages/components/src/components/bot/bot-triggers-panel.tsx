@@ -71,7 +71,7 @@ import {
 import { useTranslation } from 'react-i18next';
 import { v4 as uuid } from 'uuid';
 import { currentWorkspaceIdAtom } from '@/atoms';
-import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
+import { allSessionsIncludingArchivedAtom, sessionMetaAtomFamily } from '@/atoms/doc-meta';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import {
@@ -99,6 +99,7 @@ import {
   type ConnectorItemStatus,
   type ConnectorItemStatusTone,
 } from './bot-connector-shared';
+import { BotChannelConversations, listBotChannelConversations } from './bot-channel-conversations';
 import { ConnectorBrandLogo } from './connector-brand-logo';
 import { useBotRunConfigSummary } from './bot-run-config';
 import { shouldPollBotConnection, useBotConnectorDaemonState } from './use-bot-connectors';
@@ -1685,6 +1686,12 @@ export function BotConnectorsPanel({
   const machines = useAtomValue(getMachineMetaMapAtom);
   const schedules = useSchedules();
 
+  const allSessions = useAtomValue(allSessionsIncludingArchivedAtom);
+  const channelConversations = useMemo(
+    () => listBotChannelConversations(allSessions, resolvedBot?.id),
+    [allSessions, resolvedBot?.id]
+  );
+
   const [view, setView] = useState<PanelView>({ kind: 'list' });
   const [busyId, setBusyId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -2190,6 +2197,14 @@ export function BotConnectorsPanel({
         />
       ) : (
         <div {...stylex.props(connectorStyles.bodyScroll)}>
+          {view.kind === 'list' && onOpenSession ? (
+            <BotChannelConversations
+              conversations={channelConversations}
+              connections={mountedConnections}
+              now={stableNow}
+              onOpenSession={onOpenSession}
+            />
+          ) : null}
           {view.kind === 'list' ? (
             totalMountedCount === 0 ? (
               <div {...stylex.props(styles.emptyBox)}>

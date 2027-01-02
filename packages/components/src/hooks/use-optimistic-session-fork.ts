@@ -4,7 +4,7 @@ import { SessionForkOperationSchema, type SessionId, type SessionMeta } from '@l
 import type { WorkspaceRuntime } from '@/atoms/runtime';
 import type { RoomSyncState } from '@/lib/room-sync-state';
 import { createForkPreviewConversationView, type ConversationView } from '@/lib/conversation-view';
-import { useConversationVersion } from '@/hooks/use-conversation-view';
+import { useConversationVersion, useTurnRange } from '@/hooks/use-conversation-view';
 import {
   acceptOptimisticFork,
   buildOptimisticForkMeta,
@@ -91,6 +91,9 @@ export type OptimisticForkChatSurface = {
   gateSend(): Promise<boolean>;
 };
 
+/** Tail turns hydrated on the real view before handing off from fork preview. */
+const FORK_HANDOFF_TAIL_TURNS = 40;
+
 export function useOptimisticForkChatSurface({
   sessionId,
   runtime,
@@ -105,12 +108,23 @@ export function useOptimisticForkChatSurface({
   const tRef = useRef(t);
   tRef.current = t;
   const rawConversationVersion = useConversationVersion(rawConversationView);
-  const hasRealForkHistory = useMemo(
+  const hasRealForkDirectory = useMemo(
     () => sessionDocReady && hasForkOriginNotice(rawConversationView, sessionId),
     // `rawConversationVersion` is the reactive change signal for `rawConversationView`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [rawConversationView, rawConversationVersion, sessionDocReady, sessionId]
   );
+  // Pre-hydrate the real view's initial tail window while the preview stays on
+  // screen, so handing off from preview to real history never flashes placeholders.
+  const rawTurnCount = rawConversationView?.turnCount ?? 0;
+  const rawTailFrom = Math.max(0, rawTurnCount - FORK_HANDOFF_TAIL_TURNS);
+  const rawTailHydrated = useTurnRange(
+    optimisticFork && hasRealForkDirectory ? rawConversationView : null,
+    rawTailFrom,
+    rawTurnCount,
+    { extendToPrecedingUserTurn: true }
+  );
+  const hasRealForkHistory = hasRealForkDirectory && (!optimisticFork || rawTailHydrated);
 
   const sourceSessionId =
     optimisticFork && !hasRealForkHistory ? optimisticFork.sourceSessionId : null;

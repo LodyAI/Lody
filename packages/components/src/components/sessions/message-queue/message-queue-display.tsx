@@ -42,7 +42,7 @@ import { ScheduledQueueRow, type ScheduledQueueItem } from './scheduled-queue-ro
 import { PendingQueueRow } from './pending-queue-row';
 import type { QueuedRunConfigSummary } from './queued-message-details';
 import type { PendingSessionSend } from '@/lib/session-pending-sends';
-import { deriveSessionSendProgress } from '@/lib/session-send-status';
+import { deriveSessionSendProgress, isSavedQueueEdit } from '@/lib/session-send-status';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { queueSurface, useQueueDockMode } from './surface';
 import {
@@ -78,6 +78,8 @@ export type MessageQueueDisplayProps = {
   sendWhileIdle?: boolean;
   /** Row currently handing off to the execution owner (interrupting / finalizing). */
   pendingSendCid?: string | null;
+  /** Additional rows whose Send / Steer submission is currently in flight. */
+  pendingSendCids?: ReadonlySet<string>;
   renderItemFooter?: (item: MessageQueueItem) => ReactNode;
   /** A sender face per row; omitted when the queue has a single sender. */
   renderSenderAvatar?: (item: MessageQueueItem) => ReactNode;
@@ -252,6 +254,7 @@ export function MessageQueueDisplay({
   nativeSteerAvailable = false,
   sendWhileIdle = false,
   pendingSendCid = null,
+  pendingSendCids,
   renderItemFooter,
   renderSenderAvatar,
   describeRunConfig,
@@ -285,10 +288,15 @@ export function MessageQueueDisplay({
   const pendingEdits = usePendingQueueEdits(sessionId);
   const pendingActions = usePendingQueueActions();
   const rowCount = items.length + pending.length + dedicatedScheduled.length;
-  const failedCount = pending.filter((record) => Boolean(record.error)).length;
+  const sending = pending.filter((record) => !isSavedQueueEdit(record));
+  const failedCount = sending.filter((record) => record.error).length;
   const onlyScheduled = items.length + pending.length === 0 && dedicatedScheduled.length > 0;
+  const allPaused =
+    items.length + pending.length > 0 && sending.length === 0 && items.every((item) => item.paused);
+  const queuedCount = allPaused ? 0 : items.length + sending.length;
+  const pausedCount = items.length + pending.length - queuedCount;
   const scheduledFailedCount = dedicatedScheduled.filter((item) => item.state === 'failed').length;
-  const preparingCount = pending.length - failedCount;
+  const preparingCount = sending.length - failedCount;
 
   const itemIds = useMemo(() => ordinaryItems.map((item) => item.$cid), [ordinaryItems]);
   const canReorder = ordinaryItems.length > 1;
@@ -361,7 +369,7 @@ export function MessageQueueDisplay({
         showSteerAction={showSteerAction}
         nativeSteerAvailable={nativeSteerAvailable}
         sendWhileIdle={sendWhileIdle}
-        sending={pendingSendCid === item.$cid}
+        sending={pendingSendCid === item.$cid || Boolean(pendingSendCids?.has(item.$cid))}
         canReorder={canReorder}
         isEditing={editingCid === item.$cid}
         editBlocked={editBlocked}
@@ -448,15 +456,23 @@ export function MessageQueueDisplay({
             {title ??
               (onlyScheduled
                 ? t('sessions.messageQueue.scheduledTitle', 'Scheduled')
-                : t('sessions.messageQueue.upNext', 'Up next'))}
+                : allPaused
+                  ? t('sessions.messageQueue.pausedTitle', 'Paused drafts')
+                  : t('sessions.messageQueue.upNext', 'Up next'))}
           </span>
           {!title && !onlyScheduled && (
             <span {...stylex.props(styles.count)}>
               {[
-                items.length + pending.length > 0
+                queuedCount > 0
                   ? t('sessions.messageQueue.queuedCount', {
-                      count: items.length + pending.length,
+                      count: queuedCount,
                       defaultValue: '{{count}} queued',
+                    })
+                  : null,
+                pausedCount > 0
+                  ? t('sessions.messageQueue.pausedCount', {
+                      count: pausedCount,
+                      defaultValue: '{{count}} paused',
                     })
                   : null,
                 dedicatedScheduled.length > 0
@@ -470,7 +486,7 @@ export function MessageQueueDisplay({
                 .join(' · ')}
             </span>
           )}
-          {!expanded && (pending.length > 0 || scheduledFailedCount > 0) ? (
+          {!expanded && (sending.length > 0 || scheduledFailedCount > 0) ? (
             <span role="status" {...stylex.props(styles.status)}>
               {failedCount > 0 ? (
                 <span {...stylex.props(styles.failed)}>

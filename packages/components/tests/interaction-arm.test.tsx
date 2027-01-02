@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
-import { act, type ReactNode } from 'react';
+import { act, useState, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { InteractionArmedProvider, useInteractionArm } from '../src/ui/interaction-arm';
-import { ContextMenu, Popover, Tooltip } from '../src/ui/armed-overlays';
+import { ContextMenu, Menu, Popover, Tooltip } from '../src/ui/armed-overlays';
 
 let root: Root;
 let container: HTMLDivElement;
@@ -55,6 +55,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   container.remove();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -227,5 +228,135 @@ describe('interaction-armed overlays', () => {
       subItem!.click();
     });
     expect(moved).toBe(1);
+  });
+
+  it('opens an unarmed uncontrolled Popover on the first click without swallowing it', () => {
+    vi.useFakeTimers();
+    act(() =>
+      root.render(
+        <Row>
+          <Popover.Root>
+            <Popover.Trigger render={<button type="button" className="author" />}>
+              Author
+            </Popover.Trigger>
+            <Popover.Content>Sender details</Popover.Content>
+          </Popover.Root>
+        </Row>
+      )
+    );
+
+    const trigger = container.querySelector<HTMLButtonElement>('button.author')!;
+    act(() => {
+      trigger.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+      trigger.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+      trigger.click();
+    });
+    expect(document.body.textContent).toContain('Sender details');
+
+    // Subsequent row arming must not remount the popover root and close it.
+    act(() => {
+      vi.runAllTimers();
+    });
+    expect(row().dataset.armed).toBe('true');
+    expect(document.body.textContent).toContain('Sender details');
+    vi.useRealTimers();
+  });
+
+  it('opens an unarmed controlled Popover nested inside a Tooltip on the first click', () => {
+    vi.useFakeTimers();
+    function ControlledTurnConfig() {
+      const [open, setOpen] = useState(false);
+      return (
+        <Row>
+          <Popover.Root open={open} onOpenChange={setOpen}>
+            <Tooltip.Provider>
+              <Tooltip.Root>
+                <Tooltip.Trigger
+                  render={
+                    <Popover.Trigger
+                      render={
+                        <button type="button" className="turn-config">
+                          Info
+                        </button>
+                      }
+                    />
+                  }
+                />
+                <Tooltip.Content>View turn configuration</Tooltip.Content>
+              </Tooltip.Root>
+            </Tooltip.Provider>
+            <Popover.Content>Turn configuration panel</Popover.Content>
+          </Popover.Root>
+        </Row>
+      );
+    }
+
+    act(() => root.render(<ControlledTurnConfig />));
+    const trigger = container.querySelector<HTMLButtonElement>('button.turn-config')!;
+    act(() => {
+      trigger.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+      trigger.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+      trigger.click();
+    });
+    expect(document.body.textContent).toContain('Turn configuration panel');
+
+    act(() => {
+      vi.runAllTimers();
+    });
+    expect(document.body.textContent).toContain('Turn configuration panel');
+    vi.useRealTimers();
+  });
+
+  it('opens an unarmed Menu on the first click and keeps it open after arming', () => {
+    vi.useFakeTimers();
+    act(() =>
+      root.render(
+        <Row>
+          <Menu.Root>
+            <Menu.Trigger className="download">Download</Menu.Trigger>
+            <Menu.Content>
+              <Menu.Item>SVG</Menu.Item>
+            </Menu.Content>
+          </Menu.Root>
+        </Row>
+      )
+    );
+
+    const trigger = container.querySelector<HTMLButtonElement>('button.download')!;
+    act(() => {
+      trigger.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+      trigger.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+      trigger.click();
+    });
+    expect(document.querySelector('[role="menuitem"]')?.textContent).toBe('SVG');
+
+    act(() => {
+      vi.runAllTimers();
+    });
+    expect(document.querySelector('[role="menuitem"]')?.textContent).toBe('SVG');
+    vi.useRealTimers();
+  });
+
+  it('replays pointer entry onto a newly armed edge Tooltip trigger', () => {
+    vi.useFakeTimers();
+    act(() =>
+      root.render(
+        <Row>
+          <CopyButton />
+        </Row>
+      )
+    );
+
+    const trigger = copyButton();
+    act(() => {
+      trigger.dispatchEvent(
+        new MouseEvent('pointerover', { bubbles: true, clientX: 12, clientY: 12 })
+      );
+      vi.runAllTimers();
+    });
+
+    expect(row().dataset.armed).toBe('true');
+    expect(document.body.textContent).toContain('Copy message');
+    vi.useRealTimers();
   });
 });

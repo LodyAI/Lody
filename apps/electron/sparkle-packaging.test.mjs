@@ -13,7 +13,7 @@ import {
   resolveCloudElectronPackageEnvironment,
   resolveCloudElectronUpdateConfig,
   resolveCloudSparkleAppcastUrl,
-  resolveSparkleRebuildArch
+  requireAppleSiliconMacPackaging
 } from './sparkle-packaging.mjs'
 import { resolvePackagedSparkleAppcastUrl } from './sparkle-after-pack.mjs'
 import {
@@ -187,9 +187,18 @@ void test('detects mac packaging and the native addon architecture', () => {
   assert.equal(isMacPackaging(['--mac', '--arm64', '--x64'], 'linux'), true)
   assert.equal(isMacPackaging(['--win'], 'darwin'), false)
   assert.equal(isMacPackaging(['--dir'], 'darwin'), true)
-  assert.equal(resolveSparkleRebuildArch(['--mac', '--arm64', '--x64'], 'arm64'), 'universal')
-  assert.equal(resolveSparkleRebuildArch(['--mac', '--x64'], 'arm64'), 'x64')
-  assert.equal(resolveSparkleRebuildArch(['--mac'], 'arm64'), 'arm64')
+  assert.equal(requireAppleSiliconMacPackaging(['--mac', '--arm64'], 'x64'), 'arm64')
+  assert.equal(requireAppleSiliconMacPackaging(['--mac'], 'arm64'), 'arm64')
+  for (const [args, hostArch] of [
+    [['--mac', '--arm64', '--x64'], 'arm64'],
+    [['--mac', '--x64'], 'arm64'],
+    [['--mac', '--universal'], 'arm64'],
+    [['--mac'], 'x64']
+  ])
+    assert.throws(
+      () => requireAppleSiliconMacPackaging(args, hostArch),
+      /Intel is no longer supported/u
+    )
 })
 
 void test('binds staging and production packages to their required update channels', () => {
@@ -304,13 +313,6 @@ void test('derives the Sparkle feed from the selected cloud update channel', () 
     }),
     'https://updates.example.com/production/arm64/appcast.xml'
   )
-  assert.equal(
-    resolveCloudSparkleAppcastUrl({
-      updateBaseUrl: 'https://updates.example.com/production',
-      architecture: 'x64'
-    }),
-    'https://updates.example.com/production/x64/appcast.xml'
-  )
   assert.throws(() => resolveCloudSparkleAppcastUrl(), /VITE_ELECTRON_UPDATE_URL is required/u)
   assert.equal(
     resolveCloudSparkleAppcastUrl({ updateBaseUrl: 'http://127.0.0.1:4371/staging' }),
@@ -326,7 +328,7 @@ void test('derives the Sparkle feed from the selected cloud update channel', () 
         updateBaseUrl: 'https://updates.example.com/production',
         architecture: 'universal'
       }),
-    /requires an arm64 or x64 target/u
+    /requires an arm64 target/u
   )
 })
 
@@ -341,29 +343,22 @@ void test('selects the packaged Sparkle feed from the actual builder architectur
   )
   assert.equal(
     resolvePackagedSparkleAppcastUrl({
-      environment: 'production',
-      updateBaseUrl: 'https://updates.example.com/production',
-      arch: 'x64'
-    }),
-    'https://updates.example.com/production/x64/appcast.xml'
-  )
-  assert.equal(
-    resolvePackagedSparkleAppcastUrl({
       environment: 'staging',
       updateBaseUrl: 'https://updates.example.com/staging',
       arch: 'arm64'
     }),
     'https://updates.example.com/staging/appcast.xml'
   )
-  assert.throws(
-    () =>
-      resolvePackagedSparkleAppcastUrl({
-        environment: 'production',
-        updateBaseUrl: 'https://updates.example.com/production',
-        arch: 'universal'
-      }),
-    /requires an arm64 or x64 target/u
-  )
+  for (const arch of ['x64', 'universal'])
+    assert.throws(
+      () =>
+        resolvePackagedSparkleAppcastUrl({
+          environment: 'production',
+          updateBaseUrl: 'https://updates.example.com/production',
+          arch
+        }),
+      /requires an arm64 target/u
+    )
 })
 
 void test('resolveLinuxNightlyArtifactArch selects canonical installer labels', () => {

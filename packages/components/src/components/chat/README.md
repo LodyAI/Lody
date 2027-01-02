@@ -28,7 +28,8 @@ see [attachment rendering](../ai-gui/session-files-rendering.md#upload-to-histor
 `useSessionPendingMessages` separates ready accepted inputs into individually keyed
 UI rows and leaves attachment preparation in the trailing slot. It retains local
 bodies until matching formal history is hydrated; only real owner receipts mark
-delivery. The wrapper component keeps the standalone pending-message surface.
+delivery. It also checks [legacy queue edits](../../../../../.agents/docs/sessions-live-status.md#concurrent-legacy-edits)
+against hydrated history. Recovery actions stay in the queue sheet.
 
 The composer sharing reminder follows the selected machine and projects, and only
 offers sharing to their owner. Private resources elsewhere in the workspace do
@@ -68,6 +69,8 @@ while the rest steps back (`home/focus-motion.ts`). [Why](../../../../../.agents
 
 ## Why the rules read the way they do
 
+- **Markdown quotes.** Landing and session prompts use the [mention editor](../../ui/mention/README.md)
+  for live quote styling and continuation. The draft and submission keep the original Markdown.
 - **Composer measurement outside layout.** `chat-composer.tsx` uses
   `textarea-measurement.ts` to measure a hidden fixed textarea with resolved text
   and box metrics. The live textarea receives its final height once. Resetting

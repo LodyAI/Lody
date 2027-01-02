@@ -200,7 +200,15 @@ function stageStreamsPilotWorkspace({
   if (!fsImpl.existsSync(stageScript)) {
     return null
   }
-  const result = spawn('python3', [stageScript, 'cli'], {
+  const cleanMode =
+    typeof env.LODY_STREAMS_PILOT_CLEAN === 'string' &&
+    ['1', 'true'].includes(env.LODY_STREAMS_PILOT_CLEAN.trim().toLowerCase())
+  const targetDir = env.CARGO_TARGET_DIR?.trim()
+    ? path.resolve(env.CARGO_TARGET_DIR.trim())
+    : path.join(repoRoot, 'apps', 'cli-rs', 'target')
+  const reusableOutDir = cleanMode ? null : path.join(targetDir, 'streams-pilot-stage', 'cli')
+  const args = reusableOutDir ? [stageScript, 'cli', '--out', reusableOutDir] : [stageScript, 'cli']
+  const result = spawn('python3', args, {
     cwd: repoRoot,
     encoding: 'utf8',
     env
@@ -216,7 +224,7 @@ function stageStreamsPilotWorkspace({
   }
   return {
     manifestPath: path.join(stagedWorkspace, 'Cargo.toml'),
-    cleanupDir: path.dirname(path.dirname(stagedWorkspace))
+    cleanupDir: cleanMode ? path.dirname(path.dirname(stagedWorkspace)) : null
   }
 }
 
@@ -235,8 +243,7 @@ export function buildAndStageAppServerForMatrix(options) {
   const fsImpl = options.fsImpl ?? fs
   const allTargets = resolveRustBuildTargets({
     target: options.target,
-    buildScript: options.buildScript,
-    hostArch: process.arch
+    buildScript: options.buildScript
   })
   const hasPackagedTargets = allTargets.some((entry) =>
     APP_SERVER_PACKAGING_PLATFORMS.includes(entry.platform)

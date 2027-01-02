@@ -6,7 +6,7 @@ import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { mainPageAtWindowEdgeAtom, showNavigationSidebarAtom } from '@/atoms/layout-state';
-import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
+import { useMacWindowControlsOverPage } from '@/hooks/use-mac-window-controls';
 import {
   WINDOW_DRAG_EXEMPT_CLASS,
   useMacTrafficLightRowPadStyle,
@@ -14,11 +14,11 @@ import {
   useWindowsCaptionPadStyle,
   useWindowsCaptionRowPadStyle,
 } from '@/ui/window-drag-region';
-import { isNativeAppShell } from '@/lib/native-platform';
 import { Button } from '@lody/ui/button';
 import { Menu } from '@/ui/menu';
 import { Tooltip } from '@lody/ui/tooltip';
 import { cn } from '@lody/views/lib/cn';
+import { useRailPageHeader } from '../workspace-frame';
 import { SidebarHistoryControls } from '../sidebar-history-controls';
 
 type ArchiveScope = 'my' | 'team';
@@ -148,7 +148,7 @@ export function WebArchiveScreen({
   // Hidden sidebar and no pinned Today in front: this page owns the window's left edge.
   const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
   const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
-  const isElectronFullscreen = useElectronFullscreen();
+  const railHeader = useRailPageHeader();
   const windowDragStyle = useWindowDragRegionStyle();
   const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
   const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({
@@ -158,8 +158,7 @@ export function WebArchiveScreen({
   const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
   // Traffic lights auto-hide in native fullscreen — no inset to reserve then.
   // Mirrors the same derivation in session-detail.tsx.
-  const hasMacOSTitlebarInset =
-    !isNativeAppShell() && isMacOSElectronRenderer() && !isElectronFullscreen;
+  const hasMacOSTitlebarInset = useMacWindowControlsOverPage();
 
   const scopeLabel =
     archiveScope === 'my'
@@ -177,7 +176,8 @@ export function WebArchiveScreen({
             windowDragStyle,
             windowsCaptionPadStyle,
             windowsCaptionRowPadStyle,
-            macTrafficLightRowPadStyle
+            macTrafficLightRowPadStyle,
+            railHeader?.header
           )}
         >
           {isLeftSidebarHidden ? (
@@ -235,7 +235,7 @@ export function WebArchiveScreen({
             </>
           ) : (
             <>
-              {onBack ? (
+              {onBack && !railHeader ? (
                 <Button
                   type="button"
                   variant="ghost"
@@ -249,7 +249,9 @@ export function WebArchiveScreen({
                   <ArrowLeft {...stylex.props(styles.glyph)} strokeWidth={1.5} aria-hidden="true" />
                 </Button>
               ) : null}
-              <h1 {...stylex.props(styles.title)}>{t('archive.title', 'Archive')}</h1>
+              <h1 {...stylex.props(styles.title, railHeader?.title)}>
+                {t('archive.title', 'Archive')}
+              </h1>
               <div {...stylex.props(styles.spacer)} />
               <div {...stylex.props(styles.scope)}>
                 <Menu.Root>

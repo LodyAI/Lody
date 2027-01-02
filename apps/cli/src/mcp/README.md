@@ -168,7 +168,7 @@ annotations. `lody-mcp-server.test.ts` guards the exact published names and the 
 
 The built-in `lody` server publishes the
 [Skills extension](https://skills.extensions.modelcontextprotocol.io/) from
-[one bundled catalog](skills/server.ts) covering `lody-automations`, `genui`, and `lody`.
+[one bundled catalog](skills/server.ts) covering `lody-automations`, `lody-connectors`, `genui`, and `lody`.
 `skills/list` and `skills/get` return
 frontmatter and complete file manifests with SHA-256 digests and UTF-8 byte lengths.
 `resources/read` returns individual files. The App's modern HTTP handler advertises
@@ -194,7 +194,13 @@ The [ACP startup owner](../agent/agent-client.ts) passes the built-in server thr
 standard `mcpServers`, using the existing HTTP or stdio transport. The Agent owns
 its MCP connection and Skills extension consumption. ACP carries no additional skill
 metadata; Lody does not open a second client, install local snapshots, modify native
-plugin configuration or inject the guide into prompts.
+plugin configuration or inject skill bodies into prompts. Because `genui` is emitted
+as assistant Markdown with no published MCP tool in `tools/list`, and external ACP
+runtimes often neither call `skills/list` at startup nor surface MCP `instructions`
+eagerly, the first prompt of an ACP session (`firstAcpTurn`) carries one owner-approved
+pointer sentence (`LODY_GENUI_INSTRUCTIONS`) naming the standard
+`skill://genui/SKILL.md` MCP resource for in-chat interactive or visual answers
+([decision](../../../../.agents/notes/implemented/feature/2027-01-01-genui-first-turn-discovery.md)).
 
 Automatic summary discovery requires an MCP host implementing the Skills extension.
 Supporting MCP tools or ACP alone does not establish that support. Hosts without the
@@ -365,7 +371,8 @@ See [session relations](../../../../specs/session-relations.md).
   failures and explicit validation errors retain their existing non-retryable classification.
 - Daemon-hosted Session and catalog reads, including `lody_session_create_options`,
   `lody_session_list`, and `lody_session_status_many`, use the daemon replica. They do not
-  call Streams for the request. Background catalog sync stays with the daemon. Create
+  force a metadata or catalog sync. [List refresh](#session-list-observations) is bounded.
+  Background catalog sync stays with the daemon. Create
   options return local machines, agent configs, projects, and the current work context
   when those rows are present. The `current` field includes `agentRoleId` when the
   Session has one. This field does not include the Role name or prompt prefix. While
@@ -390,6 +397,31 @@ See [session relations](../../../../specs/session-relations.md).
   (24 hours by default, configurable up to 7 days), always rechecking the fixed target
   Turn before writing.
 
+## Session list observations
+
+A page is ordered by activity and id. An unfiltered page needs live data only for
+the returned rows. With a busy or idle filter, read candidates in order until one
+extra match establishes the cursor. Each scan takes a fresh presence view. The
+bound daemon reads its own execution state directly. Remote live RPC batches
+divide the remaining 10 s RPC budget among the remaining batches. Connection
+setup and local reads have their own costs. Unanswered calls leave other evidence
+intact.
+
+`session-execution.ts` inspects the queue and the latest assistant's shallow
+fields when live signals are insufficient. Two tail rows normally decide the
+answer. A trailing run of other roles requires looking farther back. A finished
+assistant ends the search even if an earlier reply looks incomplete. Status
+requests still read activity and report the latest failure independently.
+
+The manager reads idle native Sessions through the engine and unowned plaintext
+Loro Sessions from a consistent SQLite snapshot. Concurrent reads of the same
+verified snapshot share one projection. A list borrows an active wrapper without
+resetting its idle clock. Lists rotate up to eight remote refresh candidates per scan and yield between small
+groups. Direct history and status requests can still join a room when those slots
+are full. Remote Roost list reads never wait for a backfill or extend a room's idle
+deadline. A cold remote replica may remain stale until a later refresh or a direct
+read. See the [ownership decision](../../../../.agents/notes/implemented/bug-fix/2026-11-02-cross-machine-read-room-lifetime.md).
+
 ## Role dispatch
 
 - `session_create` and `session_create_many` resolve an explicit Agent Role id directly from
@@ -403,6 +435,12 @@ See [session relations](../../../../specs/session-relations.md).
   ([note](../../../../.agents/notes/implemented/bug-fix/2026-09-28-mcp-cross-machine-agent-role.md)).
 
 ## Chat configuration
+
+A single `lody_session_chat` can quote up to three messages. Each quote includes
+recorded authorship when available. Over 2,000 Unicode code points, Lody keeps
+the first and last 1,000 and marks the gap with its size and source reference.
+This retains closing constraints without silently presenting a partial quote as
+complete. Unreadable messages remain marked as unverified.
 
 - Chat follow-ups inherit omitted mode/model/options from the target's last model turn
   (else its last matching turn). Explicit fields and category options

@@ -81,7 +81,10 @@ import {
   type ImagePreviewPortalAnchorRef,
 } from '@/components/shared/zoomable-image-viewer';
 import { resolveImageFileNameFromSrc } from '@/lib/image-preview-export';
-import { useIsMessageSendingVisible } from './message-send-status-context';
+import {
+  SessionInputEvidenceContext,
+  useIsMessageSendingVisible,
+} from './message-send-status-context';
 import {
   CONVERSATION_OVERSCAN,
   NativeTextSelectionHoldContext,
@@ -117,7 +120,9 @@ import {
   isAcpThoughtLevelConfigOption,
   isAcpPlanModeConfigOption,
   isSessionHistoryDelivered,
+  sessionInputEvidence,
   isSessionHistoryStatusAwaitingStart,
+  resolveActiveAssistantTurnId,
   resolveSessionHistoryStatus,
   type AcpConfigOptionValue,
   type MessageContent,
@@ -227,6 +232,7 @@ import {
 import { Spinner } from '@/ui/spinner';
 import { ScrollToLatestButton } from '../shared/scroll-to-latest-button';
 import { MarkdownRenderer } from './markdown-renderer';
+import { prepareUserMessageMarkdown } from './user-message-markdown';
 import { CarbonInProgress } from '@/components/icons/carbon-in-progress';
 import { getGoalStatusPresentation } from '@/lib/session-goal-status';
 import { detectToolCallJsonText } from '@/lib/tool-call-json-text';
@@ -246,6 +252,7 @@ import {
 } from './assistant-message-render-items';
 import {
   buildAssistantTurnRenderLayout,
+  hasCollapsibleFinalAssistantContent,
   isCommandToolCall,
   isVisibleActivity,
   type AssistantActivityRenderItem,
@@ -352,10 +359,7 @@ import type {
   ScheduleProposalMeta,
 } from '@lody/shared';
 import type { ComposerInlineAttachmentChipDetail } from '@lody/plugin-sdk/client';
-import {
-  MessageTextWithChips,
-  type MessageInlineAttachmentChipItem,
-} from '@/components/mentions/message-text-chips';
+import type { MessageInlineAttachmentChipItem } from '@/components/mentions/message-text-chips';
 import { getMentionKindIcon, MENTION_ICON_CLASS_NAME } from '@/components/mentions/mention-chips';
 import {
   applyQuoteSourceHighlight,
@@ -1234,12 +1238,17 @@ const viewStyles = stylex.create({
     alignItems: 'center',
     justifyContent: 'center',
     borderRadius: themeRadius.sm,
-    color: themeColors.mutedForeground,
-    ...TRANSITION_COLORS,
-    ':hover': {
-      backgroundColor: 'hsl(var(--hover) / 0.5)',
-      color: themeColors.foreground,
+    backgroundColor: {
+      default: null,
+      ':hover': 'hsl(var(--hover) / 0.5)',
+      ':is([aria-expanded="true"])': 'hsl(var(--hover) / 0.5)',
     },
+    color: {
+      default: themeColors.mutedForeground,
+      ':hover': themeColors.foreground,
+      ':is([aria-expanded="true"])': themeColors.foreground,
+    },
+    ...TRANSITION_COLORS,
     /* The Tailwind `focus-visible:ring-1` this button used to carry declared a
        full box-shadow in the utilities layer, which erased the global inset
        focus ring. The button owned no ring of its own — it showed NO focus
@@ -1919,6 +1928,8 @@ type ChatVirtualRow =
 export interface SessionChatStreamHandle {
   scrollToBottom: () => void;
   scrollToIndex: (index: number, smooth?: boolean) => void;
+  /** Bring a mounted element or range inside the stream into view through the scroll engine. */
+  revealContent: (content: Range | Element, options?: { smooth?: boolean }) => void;
   /**
    * Hold the user message `messageId` at the top of the viewport, with room
    * reserved below it for the reply, as soon as its row is rendered.
@@ -1994,20 +2005,30 @@ export type GoalCommand = SessionGoalCommand;
 
 export type VisibleTurnRange = { from: number; to: number };
 
-/** Exposes row identity at the measurement boundary without inspecting message DOM. */
+const EMPTY_SELECTABLE_ROWS_REF: { readonly current: readonly SelectableConversationRow[] } = {
+  current: [],
+};
+const ZERO_LEADING_REF: { readonly current: number } = { current: 0 };
+
+/**
+ * Exposes row identity at the measurement boundary without inspecting message DOM.
+ * `rowsRef` and `leadingRef` are read imperatively during render so per-token
+ * row array rebuilds do not broadcast context updates to every mounted row;
+ * only changes to `held` invalidate subscribers.
+ */
 const NativeSelectionRowsContext = createContext<{
-  rows: readonly SelectableConversationRow[];
-  leading: number;
+  rowsRef: { readonly current: readonly SelectableConversationRow[] };
+  leadingRef: { readonly current: number };
   held: ReadonlySet<string>;
-}>({ rows: [], leading: 0, held: new Set() });
+}>({ rowsRef: EMPTY_SELECTABLE_ROWS_REF, leadingRef: ZERO_LEADING_REF, held: new Set() });
 // Keys of the list rows that are not conversation rows (the engine keys every row).
 const LEADING_ROW_KEY = '\u0000leading';
 const AGENT_ACTIVITY_ROW_KEY = '\u0000agent-activity';
 const TRAILING_ROW_KEY = '\u0000trailing';
 
 function ConversationVirtualRow({ index, ...props }: ConversationRowComponentProps) {
-  const { rows, leading, held } = useContext(NativeSelectionRowsContext);
-  const row = rows[index - leading];
+  const { rowsRef, leadingRef, held } = useContext(NativeSelectionRowsContext);
+  const row = rowsRef.current[index - leadingRef.current];
   // Row tooltips, popovers and context menus mount on the first hover or focus
   // (see `ui/interaction-arm.tsx`): they were over a third of a switch's mounts.
   const { armed, armHandlers } = useInteractionArm();
@@ -2035,6 +2056,8 @@ export interface UnreadEntryAnchor {
 export interface SessionChatStreamViewProps {
   /** Optional for static readers; the connected stream supplies its windowed history. */
   conversationView?: ConversationView | null;
+  /** The connected stream includes empty assistant rows. Static readers supply only items. */
+  queuedUserTurnIds?: ReadonlySet<string>;
   initialWindowReady?: boolean;
   /**
    * The stream is on screen. A hidden surface kept mounted under
@@ -2058,7 +2081,7 @@ export interface SessionChatStreamViewProps {
   /** Scrolls as the first conversation row (for example, Session provenance). */
   leadingContent?: ReactNode;
   /** UI-only accepted inputs; never added to history, outline, export or dispatch facts. */
-  localUserMessages?: readonly { id: string; content: ReactNode }[];
+  localUserMessages?: readonly { id: string; revisionId?: string; content: ReactNode }[];
   /** Attachment preparation and action errors after the message rows. */
   trailingContent?: ReactNode;
   emptyState?: ReactNode;
@@ -2167,40 +2190,50 @@ const LiveTurnContext = createContext<LiveTurnContextValue | null>(null);
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 const QueuedUserTurnIdsContext = createContext<ReadonlySet<string>>(EMPTY_STRING_SET);
 
+function streamEntry(item: ChatStreamItem) {
+  if (item.type === 'message') return item.message;
+  if (item.type === 'placeholder') return item.row;
+  return undefined;
+}
+
+// The live index includes empty replies that already claim their input before
+// the first token. Static streams use the same rules on the rows they have.
 export function collectQueuedBehindActiveAssistantIds(
-  items: readonly ChatStreamItem[]
+  rows: readonly TurnIndexRow[] | readonly ChatStreamItem[]
 ): ReadonlySet<string> {
   const queued = new Set<string>();
-  let hasUnfinishedAssistant = false;
-  for (const item of items) {
-    if (item.type === 'placeholder') {
-      if (item.row.role === 'assistant') {
-        hasUnfinishedAssistant = item.row.finished !== true && typeof item.row.endedAt !== 'number';
-      }
-      continue;
-    }
-    if (item.type !== 'message') continue;
-    const { message } = item;
-    if (message.role === 'assistant') {
-      hasUnfinishedAssistant = message.finished !== true && typeof message.endedAt !== 'number';
-      continue;
-    }
-    if (message.role !== 'user' || !hasUnfinishedAssistant) continue;
-    if (message.inputConfig?._lodyDeliveryKind === 'steer') continue;
-    if (isSessionHistoryStatusAwaitingStart(resolveSessionHistoryStatus(message))) {
-      queued.add(message.id);
+  let active = false;
+  for (const item of rows) {
+    const row = 'role' in item ? item : streamEntry(item);
+    if (row?.role === 'assistant') {
+      active = resolveActiveAssistantTurnId([row]) !== undefined;
+      if (row.userTurnId) queued.delete(row.userTurnId);
+    } else if (row?.role === 'user') {
+      const status = resolveSessionHistoryStatus(row);
+      const waiting = active && isSessionHistoryStatusAwaitingStart(status);
+      if (!waiting && status !== 'processing') continue;
+      if (row.inputConfig?._lodyDeliveryKind === 'steer') continue;
+      if (waiting) queued.add(row.id);
+      else active = true;
     }
   }
-  return queued;
+  return queued.size ? queued : EMPTY_STRING_SET;
+}
+
+function userEntry(row: ChatVirtualRow | undefined) {
+  const entry =
+    row?.type === 'placeholder' || row?.type === 'standard' ? streamEntry(row.item) : undefined;
+  return entry?.role === 'user' ? entry : undefined;
 }
 
 const isTrailingAwaitingUserRow = (row: ChatVirtualRow | undefined): boolean => {
-  if (row?.type !== 'standard' || row.item.type !== 'message') return false;
-  const { message } = row.item;
-  if (message.role !== 'user') return false;
-  if (message.inputConfig?._lodyDeliveryKind === 'steer') return false;
-  const status = resolveSessionHistoryStatus(message);
-  return status === 'pending_apply' || isSessionHistoryStatusAwaitingStart(status);
+  const entry = userEntry(row);
+  if (!entry) return false;
+  const status = resolveSessionHistoryStatus(entry);
+  return (
+    (status === 'pending_apply' || isSessionHistoryStatusAwaitingStart(status)) &&
+    entry.inputConfig?._lodyDeliveryKind !== 'steer'
+  );
 };
 
 /** Callers that do not track live sync report no live window. */
@@ -3073,18 +3106,12 @@ export const buildChatVirtualRows = ({
       const segmentSubagentTasks = isLastSegment ? subagentTasks : EMPTY_SUBAGENT_TASKS;
       const hasRunningSubagentTasks = segmentSubagentTasks.some(isSubagentTaskRunning);
 
-      let hasVisibleFinalContent = false;
-      for (
-        let blockIndex = segmentStart;
-        isTurnFinished && blockIndex < segmentEnd;
-        blockIndex += 1
-      ) {
-        const block = blocks[blockIndex];
-        if (block && !segment.workBlockKeys.has(block.key)) {
-          hasVisibleFinalContent = true;
-          break;
-        }
-      }
+      const hasVisibleFinalContent =
+        isTurnFinished &&
+        hasCollapsibleFinalAssistantContent(blocks, segment.workBlockKeys, [
+          segmentStart,
+          segmentEnd,
+        ]);
       const shouldUseWorkedGroup =
         (segment.workBlockKeys.size > 0 || (isTurnFinished && segmentSubagentTasks.length > 0)) &&
         (!isTurnFinished || hasVisibleFinalContent);
@@ -3436,6 +3463,7 @@ const CONVERSATION_VIEWPORT_STYLE = {
 } as const;
 
 export const SCROLL_TO_LATEST_THRESHOLD_PX = 120;
+export const SCROLL_TO_LATEST_HIDE_THRESHOLD_PX = 48;
 
 const SCROLL_TO_LATEST_EXIT_MS = 140;
 const SCROLL_TO_LATEST_REDUCED_EXIT_MS = 20;
@@ -3446,6 +3474,8 @@ const SCROLL_TO_LATEST_REDUCED_EXIT_MS = 20;
  * either the reader has scrolled meaningfully away from the bottom or temporary
  * disclosure-collapse reply room is holding follow open near the end of a long
  * conversation. Residual sent-message reply room never counts as content below.
+ * Once visible, hysteresis keeps the button steady until within 48px of the
+ * bottom or until follow re-arms, avoiding oscillation near 120px while streaming.
  */
 export function shouldShowScrollToLatestFab({
   scrollHeight,
@@ -3454,6 +3484,7 @@ export function shouldShowScrollToLatestFab({
   replyRoomHeight = 0,
   disclosureSpace = false,
   isSticky,
+  currentlyVisible = false,
 }: {
   scrollHeight: number;
   clientHeight: number;
@@ -3461,6 +3492,7 @@ export function shouldShowScrollToLatestFab({
   replyRoomHeight?: number;
   disclosureSpace?: boolean;
   isSticky: boolean;
+  currentlyVisible?: boolean;
 }): boolean {
   if (isSticky) return false;
   if (
@@ -3481,7 +3513,10 @@ export function shouldShowScrollToLatestFab({
     return true;
   }
   const distanceFromBottom = effectiveScrollHeight - Math.max(0, scrollTop) - clientHeight;
-  return distanceFromBottom > SCROLL_TO_LATEST_THRESHOLD_PX;
+  const threshold = currentlyVisible
+    ? SCROLL_TO_LATEST_HIDE_THRESHOLD_PX
+    : SCROLL_TO_LATEST_THRESHOLD_PX;
+  return distanceFromBottom > threshold;
 }
 
 function ScrollToLatestFab({
@@ -3590,6 +3625,7 @@ export const SessionChatStreamView = forwardRef<
       items,
       sessionId,
       conversationView,
+      queuedUserTurnIds: indexedQueue,
       initialWindowReady = true,
       isVisible = true,
       unreadEntry = null,
@@ -3778,8 +3814,23 @@ export const SessionChatStreamView = forwardRef<
       // A placeholder must not evict the only available body of a local input.
       const merged = rows.map((row): ChatVirtualRow => {
         const message = local.get(row.key);
+        // An older hydrated body with this ID cannot consume the new
+        // local revision. Keep both accessible until the owner resolves it.
+        if (
+          message?.revisionId &&
+          row.type !== 'placeholder' &&
+          !(
+            row.type === 'standard' &&
+            row.item.type === 'message' &&
+            row.item.message.role === 'user' &&
+            row.item.message.queueRevisionId === message.revisionId
+          )
+        ) {
+          local.set(row.key, { ...message, id: 'local:' + message.id });
+          return row;
+        }
         local.delete(row.key);
-        return message && row.type === 'placeholder'
+        return message && (row.type === 'placeholder' || message.revisionId)
           ? {
               type: 'local-user',
               key: row.key,
@@ -3810,29 +3861,19 @@ export const SessionChatStreamView = forwardRef<
       lastAssistantMessageId,
       messageFileDiffEntriesByTurn,
     ]);
+    const queuedUserTurnIds = useMemo(
+      () => indexedQueue ?? collectQueuedBehindActiveAssistantIds(items),
+      [indexedQueue, items]
+    );
     const lastAgentSwitchedTurnIndex = useMemo(() => {
       for (let i = items.length - 1; i >= 0; i -= 1) {
         const item = items[i];
-        if (item?.type === 'message' && isAgentSwitchedEntry(item.message)) {
-          return item.turnIndex;
-        }
-        if (item?.type === 'placeholder' && isAgentSwitchedEntry(item.row)) {
+        if (item && item.type !== 'empty' && isAgentSwitchedEntry(streamEntry(item))) {
           return item.turnIndex;
         }
       }
       return -1;
     }, [items]);
-    const queuedBehindActiveTurnKey = useMemo(() => {
-      const ids = collectQueuedBehindActiveAssistantIds(items);
-      return ids.size === 0 ? '' : [...ids].join('\n');
-    }, [items]);
-    const queuedBehindActiveTurnIds = useMemo<ReadonlySet<string>>(
-      () =>
-        queuedBehindActiveTurnKey
-          ? new Set(queuedBehindActiveTurnKey.split('\n'))
-          : EMPTY_STRING_SET,
-      [queuedBehindActiveTurnKey]
-    );
     const isScrollToLatestWorking = Boolean(agentActivityLabel && agentActivityShimmer);
     const preferFollowOnUnread =
       liveTurnActivity === 'working' ||
@@ -3851,21 +3892,8 @@ export const SessionChatStreamView = forwardRef<
       let rowKey: string | null = null;
       for (let i = virtualRows.length - 1; i >= 0; i -= 1) {
         const row = virtualRows[i]!;
-        if (
-          row.type === 'standard' &&
-          row.item.type === 'message' &&
-          row.item.message.role === 'user'
-        ) {
-          if (queuedBehindActiveTurnIds.has(row.item.message.id)) {
-            continue;
-          }
-          rowKey = row.key;
-          break;
-        }
-        if (row.type === 'placeholder' && row.item.row.role === 'user') {
-          if (queuedBehindActiveTurnIds.has(row.item.row.id)) {
-            continue;
-          }
+        const entry = userEntry(row);
+        if (entry && !queuedUserTurnIds.has(entry.id)) {
           rowKey = row.key;
           break;
         }
@@ -3875,7 +3903,7 @@ export const SessionChatStreamView = forwardRef<
         rowKey,
         synced: unreadEntry.synced,
       };
-    }, [preferFollowOnUnread, queuedBehindActiveTurnIds, unreadEntry, virtualRows]);
+    }, [preferFollowOnUnread, queuedUserTurnIds, unreadEntry, virtualRows]);
     const lastLiveAnchorRowIndex = useMemo(() => {
       let index = virtualRows.length - 1;
       while (index >= 0 && isTrailingAwaitingUserRow(virtualRows[index])) {
@@ -4107,15 +4135,18 @@ export const SessionChatStreamView = forwardRef<
     }, [clearNativeTextSelection, scrollStreamToBottom]);
     // Every row reads this context. `holds` is a fresh Map per render, so key the
     // held set by its ids: a new set per render re-rendered every row, ~10 times
-    // per session switch.
+    // per session switch. `rows` and `leading` ride refs so streaming tokens do
+    // not notify every mounted row when nothing is held.
     const heldTurnIdsKey = [...nativeTextSelection.holds.keys()].join('\0');
     const heldTurnIds = useMemo(
       () => new Set(heldTurnIdsKey === '' ? [] : heldTurnIdsKey.split('\0')),
       [heldTurnIdsKey]
     );
+    const selectableRowsRef = useLatestRef(selectableRows);
+    const leadingRowCountRef = useLatestRef(leadingRowCount);
     const nativeSelectionRows = useMemo(
-      () => ({ rows: selectableRows, leading: leadingRowCount, held: heldTurnIds }),
-      [selectableRows, leadingRowCount, heldTurnIds]
+      () => ({ rowsRef: selectableRowsRef, leadingRef: leadingRowCountRef, held: heldTurnIds }),
+      [selectableRowsRef, leadingRowCountRef, heldTurnIds]
     );
 
     // ---- Outline rail ------------------------------------------------------
@@ -4168,10 +4199,13 @@ export const SessionChatStreamView = forwardRef<
       const isAtEnd = maxScrollOffset > 0 && vlist.scrollOffset >= maxScrollOffset - 2;
       // O(log rounds) offset lookups, and setState bails out when the round is
       // unchanged — which it is for the overwhelming majority of scroll events.
+      // `scrollRowToTop` places jumped rows at `screenY = contentOffset` (below
+      // the top padding / mobile frosted header), where the item-space reading
+      // line is `(scrollOffset - contentOffset) + contentOffset = scrollOffset`.
       const next = resolveActiveOutlineIndex(
         outlineAnchors,
         (rowIndex) => vlist.getItemOffset(rowIndex + leadingRowCount),
-        vlist.scrollOffset - vlist.contentOffset,
+        vlist.scrollOffset,
         isAtEnd
       );
       setActiveOutlineIndex(next);
@@ -4278,7 +4312,7 @@ export const SessionChatStreamView = forwardRef<
         replyRoom?.hasAttribute('data-conversation-disclosure-space') ?? false;
       const below = scrollHeight - scrollTop - clientHeight - replyRoomHeight;
       setHasContentBelow(below > 1);
-      setCanShowScrollToLatest(
+      setCanShowScrollToLatest((currentlyVisible) =>
         shouldShowScrollToLatestFab({
           scrollHeight,
           clientHeight,
@@ -4286,6 +4320,7 @@ export const SessionChatStreamView = forwardRef<
           replyRoomHeight,
           disclosureSpace,
           isSticky: isStickyRef.current,
+          currentlyVisible,
         })
       );
     }, [isStickyRef, scrollViewportElement]);
@@ -4701,10 +4736,23 @@ export const SessionChatStreamView = forwardRef<
       [disposeQuoteJump, ensureAssistantQuoteTargetExpanded]
     );
 
+    const revealContent = useCallback(
+      (content: Range | Element, options?: { smooth?: boolean }) => {
+        listRef.current?.revealContent(content, { smooth: options?.smooth ?? false });
+      },
+      []
+    );
+
     useImperativeHandle(
       ref,
-      () => ({ scrollToBottom, scrollToIndex, anchorMessage, navigateToQuoteSource }),
-      [scrollToBottom, scrollToIndex, anchorMessage, navigateToQuoteSource]
+      () => ({
+        scrollToBottom,
+        scrollToIndex,
+        revealContent,
+        anchorMessage,
+        navigateToQuoteSource,
+      }),
+      [scrollToBottom, scrollToIndex, revealContent, anchorMessage, navigateToQuoteSource]
     );
 
     useEffect(() => {
@@ -4851,15 +4899,16 @@ export const SessionChatStreamView = forwardRef<
     );
 
     const noMessagesLabel = t('sessions.noMessages');
-    const galleryEntries = useMemo(
-      () =>
-        collectSessionImageGalleryEntries(
-          items.flatMap((item) => (item.type === 'message' ? [item.message] : [])),
-          sessionId
-        ),
-      [items, sessionId]
-    );
     const [activeImageKey, setActiveImageKey] = useState<string | null>(null);
+    // Lazily collect gallery entries only while the image lightbox is open so
+    // streaming tokens do not scan every hydrated message item on every delta.
+    const galleryEntries = useMemo(() => {
+      if (!activeImageKey) return EMPTY_GALLERY_ENTRIES;
+      return collectSessionImageGalleryEntries(
+        items.flatMap((item) => (item.type === 'message' ? [item.message] : [])),
+        sessionId
+      );
+    }, [activeImageKey, items, sessionId]);
     const activeGalleryEntries = useMemo(() => {
       if (!activeImageKey) return EMPTY_GALLERY_ENTRIES;
 
@@ -5097,7 +5146,7 @@ export const SessionChatStreamView = forwardRef<
         <SessionChatActionContext.Provider value={chatActionContextValue}>
           <StreamImageContexts preview={imagePreviewContextValue} sessionId={sessionId}>
             <LiveTurnContext.Provider value={liveTurnContextValue}>
-              <QueuedUserTurnIdsContext.Provider value={queuedBehindActiveTurnIds}>
+              <QueuedUserTurnIdsContext.Provider value={queuedUserTurnIds}>
                 <QuoteSourceNavigatorProvider
                   navigator={navigateToQuoteSource}
                   expandedTarget={quoteExpandedTarget}
@@ -7114,14 +7163,26 @@ const UserMessageRowView = ({
   // flip syncs back (the machine may run the whole turn before it can see the
   // entry to flip it).
   const rpcDeliveredTurns = useAtomValue(rpcDeliveredTurnsAtom);
-  const rpcDelivered = rpcDeliveredTurns.has(getRpcDeliveredTurnKey(sessionId, message.id));
-  const queuedBehindActiveTurnIds = useContext(QueuedUserTurnIdsContext);
-  const isPendingApply = message.status === 'pending_apply' && !rpcDelivered;
-  const isDeliveryUnknown = message.status === 'delivery_unknown';
+  const controls = useContext(SessionInputEvidenceContext);
+  const versioned = message.queueRevisionId !== undefined;
+  const evidence =
+    controls && message.queueRevisionId
+      ? sessionInputEvidence(controls, message.id, message.queueRevisionId)
+      : undefined;
+  const rpcDelivered =
+    !versioned && rpcDeliveredTurns.has(getRpcDeliveredTurnKey(sessionId, message.id));
+  const queuedUserTurnIds = useContext(QueuedUserTurnIdsContext);
+  const isPendingApply = versioned
+    ? evidence?.delivery === 'confirming'
+    : message.status === 'pending_apply' && !rpcDelivered;
+  const isDeliveryUnknown = versioned
+    ? evidence?.status === 'delivery_unknown'
+    : message.status === 'delivery_unknown';
   // A forced machine update cancelled this turn; Continue resends it as a new
   // message instead of replaying it automatically.
   const isUpdateInterrupted =
-    message.status === 'canceled' && message.cancellationReason === 'machine_update';
+    (versioned ? evidence?.status : message.status) === 'canceled' &&
+    message.cancellationReason === 'machine_update';
   const recoveryLabel = isUpdateInterrupted
     ? t('sessions.messageStatus.interruptedByUpdate', 'Interrupted by update')
     : isDeliveryUnknown
@@ -7134,31 +7195,35 @@ const UserMessageRowView = ({
   // recovery entry point: clicking it opens a confirmation dialog that resends
   // the SAME content as a NEW message — the old turn never revives.
   const sessionMeta = useAtomValue(sessionMetaAtomFamily(getSessionRoomId(sessionId)));
-  const isUndelivered = isUndeliveredUserTurnEntry(
-    sessionMeta?.lastMissingHistoryUserMsgId,
-    message,
-    sessionMeta?.missingHistoryUserMsgIds
-  );
+  const isUndelivered = versioned
+    ? evidence?.delivery === 'rejected'
+    : isUndeliveredUserTurnEntry(
+        sessionMeta?.lastMissingHistoryUserMsgId,
+        message,
+        sessionMeta?.missingHistoryUserMsgIds
+      );
   const isQueuedBehindActiveTurn =
     !isPendingApply &&
     !isDeliveryUnknown &&
     !isUndelivered &&
     !isUpdateInterrupted &&
-    queuedBehindActiveTurnIds.has(message.id);
+    (versioned ? evidence?.delivery === 'waiting' : queuedUserTurnIds.has(message.id));
   const isSteered =
     !isPendingApply &&
     !isQueuedBehindActiveTurn &&
     !isDeliveryUnknown &&
     !isUndelivered &&
     !isUpdateInterrupted &&
-    message.inputConfig?._lodyDeliveryKind === 'steer';
+    (versioned
+      ? evidence?.delivery === 'accepted'
+      : message.inputConfig?._lodyDeliveryKind === 'steer');
   const isDelivered =
     !isPendingApply &&
     !isQueuedBehindActiveTurn &&
-    (isSessionHistoryDelivered(message) || rpcDelivered);
+    (versioned ? evidence?.delivered === true : isSessionHistoryDelivered(message) || rpcDelivered);
   const pinCtx = useSessionPin();
   const showSendingSpinner =
-    useIsMessageSendingVisible(message.id) &&
+    useIsMessageSendingVisible(message.id, versioned ? !evidence?.delivered : undefined) &&
     !isDelivered &&
     !isQueuedBehindActiveTurn &&
     !isUndelivered &&
@@ -7318,7 +7383,7 @@ const UserMessageRowView = ({
             <span {...stylex.props(conversationSurface.metadataTimestamp)}>{timestampLabel}</span>
           ) : null}
           {isUndelivered || isDeliveryUnknown || isUpdateInterrupted ? (
-            onResendUndelivered ? (
+            onResendUndelivered && !(versioned && isDeliveryUnknown) ? (
               <button
                 type="button"
                 {...stylex.props(viewStyles.recoveryButton)}
@@ -11234,7 +11299,7 @@ const renderUserContent = (
   switch (content.type) {
     case 'text':
       return (
-        <UserPlainTextBlock
+        <UserMessageTextBlock
           messageId={options.messageId}
           text={content.text}
           spans={content.spans}
@@ -11445,7 +11510,7 @@ export const MarkdownBlock = memo(function MarkdownBlock({
   );
 });
 
-const UserPlainTextBlock = ({
+const UserMessageTextBlock = ({
   messageId,
   text,
   spans,
@@ -11489,6 +11554,26 @@ const UserPlainTextBlock = ({
   // The slice remaps its spans onto the text it produced; the full text keeps
   // the originals.
   const renderedSpans = isFullTextVisible ? spans : renderSlice.spans;
+  const truncated = !isFullTextVisible && /\S/u.test(text[renderedText.length] ?? '');
+  const userMarkdown = useMemo(
+    () =>
+      prepareUserMessageMarkdown({
+        text: renderedText,
+        spans: renderedSpans,
+        truncated,
+        messageId,
+        inlineAttachments,
+        inlineAttachmentChipDetail,
+      }),
+    [
+      renderedText,
+      renderedSpans,
+      truncated,
+      messageId,
+      inlineAttachments,
+      inlineAttachmentChipDetail,
+    ]
+  );
 
   return (
     <div {...stylex.props(conversationSurface.bubbleRow)}>
@@ -11510,22 +11595,15 @@ const UserPlainTextBlock = ({
           data-search-block-id={searchBlockId}
           data-message-quote-text=""
         >
-          {/* Search wins over chips: both want to split the same string, and a
-              match that lands inside a chip has nowhere to paint. Chips come
-              back the moment the search closes. */}
-          {isSearchActive || !renderedSpans?.length ? (
-            searchBlockId ? (
-              <SearchHighlightedText blockId={searchBlockId} text={renderedText} />
-            ) : (
-              renderedText
-            )
+          {/* The search index uses the original text, including Markdown syntax and rewrites. */}
+          {searchBlockId && searchMatch?.resultIds.length ? (
+            <SearchHighlightedText blockId={searchBlockId} text={renderedText} />
           ) : (
-            <MessageTextWithChips
+            <MarkdownRenderer
               text={renderedText}
-              spans={renderedSpans}
-              inlineAttachments={inlineAttachments}
-              inlineAttachmentChipDetail={inlineAttachmentChipDetail}
-              messageId={messageId}
+              size={fontSize}
+              flush
+              userMarkdown={userMarkdown}
             />
           )}
         </div>

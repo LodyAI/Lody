@@ -74,6 +74,16 @@ function openDb(): Promise<IDBDatabase> {
   });
 }
 
+export function peekPrCacheEntry(
+  workspaceId: string,
+  repoFullName: string,
+  prNumber: number,
+  repositoryId?: number
+): PrCacheEntry | null {
+  const key = getPrCacheKey(workspaceId, repoFullName, prNumber, repositoryId);
+  return memoryCache.get(key) ?? null;
+}
+
 export async function readPrCacheEntry(
   workspaceId: string,
   repoFullName: string,

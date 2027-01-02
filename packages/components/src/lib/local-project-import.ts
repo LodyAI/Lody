@@ -20,7 +20,7 @@ export type AddLocalProjectResult = {
   inspection?: ProjectLocalMemberProbe;
 };
 
-type NativeLocalProjectDirectorySelection =
+export type NativeLocalProjectDirectorySelection =
   | { machineId: string; rootPath: string }
   | { errorCode: string; message: string; rootPath: string }
   | null;
@@ -88,6 +88,28 @@ export async function setLocalProjectStandaloneVisibility(args: {
       if (((row.value as LocalProjectMeta).standaloneVisible !== false) === args.visible)
         return undefined;
       return { ...(current as LocalProjectMeta), standaloneVisible: args.visible };
+    }
+  );
+}
+
+/** Changes only the name Lody shows; the folder on disk is untouched. */
+export async function renameLocalProject(args: {
+  runtime: Pick<LocalProjectImportRuntime, 'workspaceId'> & {
+    writer: Pick<WorkspaceRuntime['writer'], 'flockRowUpdate'>;
+  };
+  machineId: MachineId;
+  localProjectId: LocalProjectId;
+  name: string;
+}): Promise<void> {
+  const key = machineFlockKeys.localProject(args.localProjectId);
+  await args.runtime.writer.flockRowUpdate(
+    getMachineFlockDocId(args.runtime.workspaceId, args.machineId),
+    key,
+    (current) => {
+      const row = parseMachineFlockRow(key, current);
+      if (!row || row.key[0] !== 'localProject') throw new Error('Local project is unavailable');
+      if ((row.value as LocalProjectMeta).name === args.name) return undefined;
+      return { ...(current as LocalProjectMeta), name: args.name };
     }
   );
 }

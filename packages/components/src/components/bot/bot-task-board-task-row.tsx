@@ -1,5 +1,7 @@
+import { startSessionMentionDrag } from '@/lib/session-mention-drag';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
+import { Popover } from '@lody/ui/popover';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import type { SessionPullRequestView } from '@lody/shared';
@@ -12,7 +14,6 @@ import {
   FolderOpen,
   GitBranch,
   Laptop,
-  MessagesSquare,
   Pencil,
   Play,
   RotateCcw,
@@ -20,20 +21,27 @@ import {
 } from 'lucide-react';
 import { memo, type MouseEvent, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { SessionRowStatusIndicator } from '@/components/sidebar-row-shared';
+import {
+  mergeSidebarGroupActivities,
+  SessionRowStatusIndicator,
+  SidebarRowEndSlot,
+  summarizeSidebarGroupActivity,
+} from '@/components/sidebar-row-shared';
 import { useStableNow } from '@/hooks/use-stable-now';
 import { formatCompactRelativeTime } from '@/lib/format-relative-time';
 import { Menu } from '@/ui/menu';
+import { StaticWorkingMark } from '@/ui/working-status-mark';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { botSurface } from './bot-surface';
 import {
+  buildBotTaskMemberTree,
   isSafeExternalUrl,
   type BotTaskBoardRow,
   type BotTaskBoardSessionMember,
   type BotTaskConversationContext,
 } from './bot-task-board-model';
 import { BotTaskBoardPrStack } from './bot-task-board-pr-stack';
-import { BotTaskBoardListRow } from './bot-task-board-row';
+import { BotTaskBoardListRow, type BotTaskTreePlace } from './bot-task-board-row';
 
 const NARROW_BOARD = '@container board (max-width: 440px)';
 
@@ -43,25 +51,18 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: 4,
     minWidth: 0,
-    color: colors.tertiaryLabel,
+    color: colors.secondaryLabel,
   },
   glyph: { flexShrink: 0 },
+  handedOver: { flexShrink: 0, color: colors.tertiaryLabel },
   truncate: {
     minWidth: 0,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
   },
-  memberCount: {
-    display: { default: 'inline-flex', [NARROW_BOARD]: 'none' },
-    alignItems: 'center',
-    gap: 3,
-    fontSize: text.captionSize,
-    lineHeight: text.captionLeading,
-    fontVariantNumeric: 'tabular-nums',
-    color: colors.tertiaryLabel,
-  },
   fullUpdate: {
+    whiteSpace: 'pre-wrap',
     margin: 0,
     fontSize: text.footnoteSize,
     lineHeight: text.subheadlineLeading,
@@ -112,6 +113,7 @@ const styles = stylex.create({
     color: colors.label,
     textDecoration: 'none',
   },
+  conversationLevel: (depth: number) => ({ paddingInlineStart: 10 + depth * 16 }),
   conversationTitle: { flex: 1, fontWeight: 500 },
   role: { flexShrink: 0, maxWidth: '30%', color: colors.secondaryLabel },
   conversationMeta: {
@@ -187,8 +189,67 @@ function useTaskUpdate(
   }
 }
 
+type SessionStatusFlags = Pick<
+  BotTaskBoardSessionMember,
+  'isWorking' | 'isWaitingPermission' | 'hasUnreadMessages' | 'sendState'
+> & { hasFailedTurn?: boolean };
+
+const memberStatusFlags = (member: BotTaskBoardSessionMember): SessionStatusFlags => ({
+  isWorking: member.isWorking,
+  isWaitingPermission: member.isWaitingPermission,
+  hasUnreadMessages: member.hasUnreadMessages,
+  hasFailedTurn: member.hasUnseenFailedTurn,
+  sendState: member.sendState,
+});
+
+/** A task without a conversation has only the stage its Bot reports. */
+const taskStatusFlags = (row: BotTaskBoardRow): SessionStatusFlags[] =>
+  row.members.length > 0 ? row.members.map(memberStatusFlags) : [row];
+
+/**
+ * The Sidebar's own trailing mark. The lead conversation speaks for the row; the
+ * others it groups and the tasks folded under it add to that mark exactly as a
+ * folded Sidebar row adds its hidden children.
+ */
+function TaskStatusMark({
+  row,
+  foldedRows,
+  sectionSaysWorking,
+}: {
+  row: BotTaskBoardRow;
+  foldedRows: readonly BotTaskBoardRow[];
+  /** A task on its own under In progress needs no mark repeating the heading. */
+  sectionSaysWorking: boolean;
+}) {
+  const [lead, ...others] = taskStatusFlags(row);
+  return (
+    <SidebarRowEndSlot
+      sessionId={row.session?.id}
+      isWorking={lead!.isWorking && !sectionSaysWorking}
+      isWaitingPermission={lead!.isWaitingPermission}
+      hasFailedTurn={lead!.hasFailedTurn}
+      hasUnreadMessages={lead!.hasUnreadMessages}
+      // The task's own request for the user, which no conversation status covers.
+      needsAttention={[row, ...foldedRows].some(
+        (task) => task.bucket === 'needsYou' && !task.isIgnored && !task.hasFailedTurn
+      )}
+      foldedChildrenActivity={mergeSidebarGroupActivities(
+        summarizeSidebarGroupActivity(
+          sectionSaysWorking ? others.map((flags) => ({ ...flags, isWorking: false })) : others
+        ),
+        summarizeSidebarGroupActivity(foldedRows.flatMap(taskStatusFlags))
+      )}
+    />
+  );
+}
+
+const NO_FOLDED_ROWS: readonly BotTaskBoardRow[] = [];
+
 export const ProjectTaskRow = memo(function ProjectTaskRow({
   row,
+  tree,
+  foldedRows = NO_FOLDED_ROWS,
+  parentOrigin,
   conversationContext,
   getSessionHref,
   onOpenSession,
@@ -202,6 +263,11 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
   onPrefillCoordinatorPrompt,
 }: {
   row: BotTaskBoardRow;
+  tree?: BotTaskTreePlace;
+  /** Every task hidden under this row while its tree is folded. */
+  foldedRows?: readonly BotTaskBoardRow[];
+  /** Where the parent task runs; a sub-task names its own place only when it differs. */
+  parentOrigin?: BotTaskBoardRow['origin'];
   conversationContext: BotTaskConversationContext | null;
   getSessionHref: (sessionId: string) => string;
   onOpenSession: (sessionId: string) => void;
@@ -230,15 +296,71 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
     row.session?.id ?? row.members[0]?.session.id ?? row.contextSessionId ?? null;
   const jumpTurnId = conversationContext?.turnId ?? null;
   const origin = row.origin ?? null;
+  const nested = (tree?.depth ?? 0) > 0;
+  const standsAlone = !nested && !tree?.childCount;
+  const showOrigin = nested
+    ? origin?.kind !== parentOrigin?.kind ||
+      origin?.label !== parentOrigin?.label ||
+      origin?.detail !== parentOrigin?.detail
+    : !update;
   const OriginIcon = origin ? ORIGIN_ICONS[origin.kind] : null;
   const originTooltip = origin?.detail ? `${origin.label} · ${origin.detail}` : origin?.label;
-  const linkedLabel =
+  const linked =
     row.members.length > 1
-      ? t('bot.board.linkedConversationsCount', 'Linked conversations ({{count}})', {
+      ? {
           count: row.members.length,
-        })
+          label: t('bot.board.linkedConversationsCount', 'Linked conversations ({{count}})', {
+            count: row.members.length,
+          }),
+        }
       : undefined;
 
+  const proposed = !isIgnored && row.stage === 'proposed';
+  const canAdjust = proposed && onPrefillCoordinatorPrompt;
+  const canIgnore = needsYou && onIgnoreTask;
+  const more =
+    canAdjust || canIgnore ? (
+      <Menu.Root>
+        <Menu.Trigger
+          render={
+            <Button
+              icon
+              size="mini"
+              variant="ghost"
+              aria-label={t('common.more', 'More')}
+              data-bot-task-board-more={row.workItemId}
+            />
+          }
+        >
+          <Ellipsis size={14} aria-hidden="true" />
+        </Menu.Trigger>
+        <Menu.Content align="end">
+          {canAdjust ? (
+            <Menu.Item
+              icon={Pencil}
+              onClick={() =>
+                onPrefillCoordinatorPrompt(
+                  t('bot.board.adjustPromptPrefix', 'About {{task}}: ', { task: taskRef })
+                )
+              }
+            >
+              {t('bot.board.adjustTask', 'Adjust')}
+            </Menu.Item>
+          ) : null}
+          {canIgnore ? (
+            <Menu.Item
+              icon={EyeOff}
+              data-bot-task-board-ignore={row.workItemId}
+              onClick={() => onIgnoreTask(row)}
+            >
+              {t('bot.board.ignore', 'Ignore')}
+            </Menu.Item>
+          ) : null}
+        </Menu.Content>
+      </Menu.Root>
+    ) : null;
+
+  // The one next step a task offers, always in the same place on its row.
   let actions: ReactNode = null;
   if (isIgnored) {
     actions = onRestoreTask ? (
@@ -248,88 +370,36 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
         data-bot-task-board-restore={row.workItemId}
         onClick={() => onRestoreTask(row)}
       >
-        <RotateCcw size={11} aria-hidden="true" />
+        <RotateCcw size={12} aria-hidden="true" />
         {t('bot.board.restore', 'Restore')}
       </Button>
     ) : null;
-  } else if (row.stage === 'proposed' && onSendCoordinatorPrompt) {
-    const canIgnore = needsYou && onIgnoreTask;
-    actions = (
-      <>
-        <Button
-          size="mini"
-          variant="primary"
-          onClick={() =>
-            onSendCoordinatorPrompt(
-              t('bot.board.confirmStartPrompt', 'Confirm and start {{task}}.', { task: taskRef })
-            )
-          }
-        >
-          <Play size={10} aria-hidden="true" />
-          {t('bot.board.confirmStart', 'Confirm & start')}
-        </Button>
-        {onPrefillCoordinatorPrompt || canIgnore ? (
-          <Menu.Root>
-            <Menu.Trigger
-              render={
-                <Button
-                  icon
-                  size="mini"
-                  variant="ghost"
-                  aria-label={t('common.more', 'More')}
-                  data-bot-task-board-more={row.workItemId}
-                />
-              }
-            >
-              <Ellipsis size={14} aria-hidden="true" />
-            </Menu.Trigger>
-            <Menu.Content align="end">
-              {onPrefillCoordinatorPrompt ? (
-                <Menu.Item
-                  icon={Pencil}
-                  onClick={() =>
-                    onPrefillCoordinatorPrompt(
-                      t('bot.board.adjustPromptPrefix', 'About {{task}}: ', { task: taskRef })
-                    )
-                  }
-                >
-                  {t('bot.board.adjustTask', 'Adjust')}
-                </Menu.Item>
-              ) : null}
-              {canIgnore ? (
-                <Menu.Item
-                  icon={EyeOff}
-                  data-bot-task-board-ignore={row.workItemId}
-                  onClick={() => onIgnoreTask(row)}
-                >
-                  {t('bot.board.ignore', 'Ignore')}
-                </Menu.Item>
-              ) : null}
-            </Menu.Content>
-          </Menu.Root>
-        ) : null}
-      </>
-    );
-  } else if (needsYou && onIgnoreTask) {
+  } else if (proposed && onSendCoordinatorPrompt) {
     actions = (
       <Button
         size="mini"
-        variant="ghost"
-        data-bot-task-board-ignore={row.workItemId}
-        onClick={() => onIgnoreTask(row)}
+        variant="secondary"
+        onClick={() =>
+          onSendCoordinatorPrompt(
+            t('bot.board.confirmStartPrompt', 'Confirm and start {{task}}.', { task: taskRef })
+          )
+        }
       >
-        {t('bot.board.ignore', 'Ignore')}
+        <Play size={12} aria-hidden="true" />
+        {t('bot.board.confirmStart', 'Confirm & start')}
       </Button>
     );
-  } else if (row.bucket === 'review' && row.stage !== 'proposed') {
+  } else if (row.bucket === 'review') {
     if (row.members.length > 0 && onAcceptTasks) {
       actions = (
         <Button
           size="mini"
           variant="secondary"
+          title={t('bot.board.acceptAndArchive', 'Accept & archive chats')}
+          data-bot-task-board-accept={row.workItemId}
           onClick={() => onAcceptTasks(row.members.map((member) => member.session.id))}
         >
-          <Check size={11} aria-hidden="true" />
+          <Check size={12} aria-hidden="true" />
           {t('bot.board.accept', 'Accept')}
         </Button>
       );
@@ -338,26 +408,40 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
         <Button
           size="mini"
           variant="secondary"
+          data-bot-task-board-accept={row.workItemId}
           onClick={() => onCompleteStandalone(row.workItemId)}
         >
-          <Check size={11} aria-hidden="true" />
+          <Check size={12} aria-hidden="true" />
           {t('bot.board.markDone', 'Done')}
         </Button>
       );
     }
   }
 
+  const notes = [
+    ...new Set([row.summary?.trim(), row.progressNote?.trim(), update].filter(Boolean)),
+  ];
   const isDirect = row.collaborationMode === 'direct';
   const hasRefs = isDirect || row.externalRefs.length > 0;
   const hasConversations = row.members.length > 0 || Boolean(row.contextSessionId);
+  // Opening the row shows its conversation, so details exist only for what that leaves out.
+  const hasOwnNotes = Boolean(
+    row.summary?.trim() || row.progressNote?.trim() || (needsYou && row.pendingAction?.trim())
+  );
   const details =
-    update || hasRefs || hasConversations ? (
+    hasRefs || hasOwnNotes || linked || (!primarySessionId && notes.length > 0) ? (
       <>
-        {update ? (
-          <p data-text-selectable="" {...stylex.props(styles.fullUpdate)}>
-            {update}
-          </p>
+        {origin && OriginIcon ? (
+          <span {...stylex.props(styles.origin)} title={originTooltip}>
+            <OriginIcon size={13} aria-hidden="true" {...stylex.props(styles.glyph)} />
+            <span {...stylex.props(styles.truncate)}>{originTooltip}</span>
+          </span>
         ) : null}
+        {notes.map((note) => (
+          <p key={note} data-text-selectable="" {...stylex.props(styles.fullUpdate)}>
+            {note}
+          </p>
+        ))}
         {hasRefs ? (
           <div {...stylex.props(styles.refs)}>
             {isDirect ? (
@@ -395,10 +479,11 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
             {...stylex.props(styles.conversations, botSurface.subtleFill)}
           >
             {row.members.length > 0 ? (
-              row.members.map((member) => (
+              buildBotTaskMemberTree(row.members).map(({ member, depth }) => (
                 <MemberConversationLink
                   key={member.session.id}
                   member={member}
+                  depth={depth}
                   taskTitle={title}
                   taskOriginLabel={origin?.label ?? null}
                   now={now}
@@ -423,6 +508,18 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
       </>
     ) : null;
 
+  const statusMark = isQuiet ? null : (
+    <TaskStatusMark
+      row={row}
+      foldedRows={foldedRows}
+      sectionSaysWorking={standsAlone && row.bucket === 'working'}
+    />
+  );
+  const time =
+    row.latestMessageAt > 0 ? (
+      <span>{formatCompactRelativeTime(row.latestMessageAt, now)}</span>
+    ) : null;
+
   return (
     <BotTaskBoardListRow
       data-project-task-card={row.workItemId}
@@ -431,28 +528,18 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
       title={title}
       titleTooltip={update ? `${title}\n${update}` : title}
       quiet={isQuiet}
+      mention={primarySessionId ? { sessionId: primarySessionId, title } : undefined}
       onOpen={primarySessionId ? () => onOpenSession(primarySessionId) : undefined}
       onLocate={jumpTurnId && onJumpToMessage ? () => onJumpToMessage(jumpTurnId) : undefined}
       locateTurnId={jumpTurnId ?? undefined}
       status={
         <>
-          {isQuiet ? null : (
-            <SessionRowStatusIndicator
-              isWorking={row.isWorking}
-              isWaitingPermission={row.isWaitingPermission}
-              needsAttention={needsYou && !row.hasFailedTurn}
-              hasUnreadMessages={row.hasUnreadMessages}
-              hasFailedTurn={row.hasFailedTurn}
-              sendState={row.sendState}
-            />
-          )}
-          {row.latestMessageAt > 0 ? (
-            <span>{formatCompactRelativeTime(row.latestMessageAt, now)}</span>
-          ) : null}
+          {time}
+          {statusMark}
         </>
       }
       context={
-        origin && OriginIcon ? (
+        showOrigin && origin && OriginIcon ? (
           <span
             {...stylex.props(styles.origin)}
             title={originTooltip}
@@ -463,38 +550,37 @@ export const ProjectTaskRow = memo(function ProjectTaskRow({
           </span>
         ) : null
       }
+      badge={
+        row.isHandedOver ? (
+          <span {...stylex.props(styles.handedOver)} data-bot-task-handed-over="">
+            {t('bot.board.createdByYou', 'Created by you')}
+          </span>
+        ) : null
+      }
       update={update}
       updateTone={isIgnored ? 'default' : isError ? 'error' : needsYou ? 'strong' : 'default'}
       subEnd={
-        row.pullRequests.length > 0 || linkedLabel ? (
-          <>
-            {linkedLabel ? (
-              <span {...stylex.props(styles.memberCount)} title={linkedLabel}>
-                <MessagesSquare size={11} aria-hidden="true" />
-                {row.members.length}
-              </span>
-            ) : null}
-            {row.pullRequests.length > 0 ? (
-              <BotTaskBoardPrStack row={row} onOpenPr={onOpenPr} />
-            ) : null}
-          </>
-        ) : null
+        row.pullRequests.length > 0 ? <BotTaskBoardPrStack row={row} onOpenPr={onOpenPr} /> : null
       }
+      more={more}
       actions={actions}
       details={details}
-      detailsLabel={linkedLabel}
+      linked={linked}
+      tree={tree}
     />
   );
 });
 
 function ConversationLink({
   sessionId,
+  depth = 0,
   href,
   title,
   onOpen,
   children,
   ...rest
 }: {
+  depth?: number;
   sessionId: string;
   href: string;
   title?: string;
@@ -511,12 +597,24 @@ function ConversationLink({
     onOpen(sessionId);
   };
   return (
-    <a
-      {...rest}
-      href={href}
-      title={title}
-      onClick={handleClick}
-      {...stylex.props(styles.conversation, botSurface.subtleHover)}
+    <Popover.Close
+      nativeButton={false}
+      render={
+        <a
+          {...rest}
+          href={href}
+          title={title}
+          onClick={handleClick}
+          onDragStart={(event) =>
+            startSessionMentionDrag(event, { sessionId, title, placeable: false })
+          }
+          {...stylex.props(
+            styles.conversation,
+            depth > 0 && styles.conversationLevel(depth),
+            botSurface.subtleHover
+          )}
+        />
+      }
     >
       {children}
       <ChevronRight
@@ -525,12 +623,13 @@ function ConversationLink({
         color={colors.tertiaryLabel}
         {...stylex.props(styles.glyph)}
       />
-    </a>
+    </Popover.Close>
   );
 }
 
 function MemberConversationLink({
   member,
+  depth,
   taskTitle,
   taskOriginLabel,
   now,
@@ -538,6 +637,7 @@ function MemberConversationLink({
   onOpen,
 }: {
   member: BotTaskBoardSessionMember;
+  depth: number;
   taskTitle: string;
   taskOriginLabel: string | null;
   now: Date;
@@ -555,18 +655,22 @@ function MemberConversationLink({
   return (
     <ConversationLink
       sessionId={member.session.id}
+      depth={depth}
       href={href}
       title={[sessionTitle, place].filter(Boolean).join('\n')}
       onOpen={onOpen}
       data-bot-task-board-member-id={member.session.id}
     >
-      <SessionRowStatusIndicator
-        isWorking={member.isWorking}
-        isWaitingPermission={member.isWaitingPermission}
-        hasUnreadMessages={member.hasUnreadMessages}
-        hasFailedTurn={member.hasFailedTurn}
-        sendState={member.sendState}
-      />
+      {member.isWorking && !member.isWaitingPermission && member.sendState !== 'failed' ? (
+        <StaticWorkingMark label={t('sessions.working', 'Working')} />
+      ) : (
+        <SessionRowStatusIndicator
+          isWaitingPermission={member.isWaitingPermission}
+          hasUnreadMessages={member.hasUnreadMessages}
+          hasFailedTurn={member.hasUnseenFailedTurn}
+          sendState={member.sendState}
+        />
+      )}
       {member.role ? (
         <span {...stylex.props(styles.truncate, styles.role)}>{member.role}</span>
       ) : null}

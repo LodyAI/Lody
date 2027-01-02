@@ -102,28 +102,12 @@ export function assertLinuxGlibcFloor(
 /**
  * Resolves the Rust target descriptors for a CI Electron matrix entry.
  */
-export function resolveRustBuildTargets({ target, buildScript, hostArch = process.arch } = {}) {
-  const normalizedHostArch = hostArch === 'x64' ? 'x64' : 'arm64'
-  if (target === 'mac-arm64' || buildScript === 'build:mac:arm64:release') {
+export function resolveRustBuildTargets({ target, buildScript } = {}) {
+  if (
+    target === 'mac-arm64' ||
+    (target === 'mac' && ['build:mac:arm64:release', 'build:mac:staging'].includes(buildScript))
+  ) {
     return [{ platform: 'darwin', arch: 'arm64', triple: 'aarch64-apple-darwin' }]
-  }
-  if (target === 'mac-x64' || buildScript === 'build:mac:x64:release') {
-    return [{ platform: 'darwin', arch: 'x64', triple: 'x86_64-apple-darwin' }]
-  }
-  if (target === 'mac' && buildScript === 'build:mac:release') {
-    return [
-      { platform: 'darwin', arch: 'arm64', triple: 'aarch64-apple-darwin' },
-      { platform: 'darwin', arch: 'x64', triple: 'x86_64-apple-darwin' }
-    ]
-  }
-  if (target === 'mac' && buildScript === 'build:mac:staging') {
-    return [
-      {
-        platform: 'darwin',
-        arch: normalizedHostArch,
-        triple: rustTargetTripleFor('darwin', normalizedHostArch)
-      }
-    ]
   }
   if (target === 'win' || buildScript === 'build:win:release') {
     return [{ platform: 'win32', arch: 'x64', triple: 'x86_64-pc-windows-msvc' }]
@@ -439,7 +423,7 @@ export function buildAndStageRustBinaryForMatrix({
   if (!stageDir?.trim()) {
     throw new Error(`[${logPrefix}] stageDir is required`)
   }
-  const allTargets = resolveRustBuildTargets({ target, buildScript, hostArch: process.arch })
+  const allTargets = resolveRustBuildTargets({ target, buildScript })
   const targets = platforms
     ? allTargets.filter((entry) => platforms.includes(entry.platform))
     : allTargets

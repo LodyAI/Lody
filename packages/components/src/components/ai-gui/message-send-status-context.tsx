@@ -1,3 +1,4 @@
+import type { SessionInputDocument } from '@lody/shared';
 import { createContext, useContext, useEffect, useState } from 'react';
 
 /**
@@ -6,6 +7,9 @@ import { createContext, useContext, useEffect, useState } from 'react';
  * confirmed by the server via waitUntilSynced().
  */
 export const MessageSendStatusContext = createContext<ReadonlySet<string>>(new Set());
+
+/** A versioned turn ignores legacy delivery indicators even while its control facts are in flight. */
+export const SessionInputEvidenceContext = createContext<SessionInputDocument | null>(null);
 
 /**
  * Returns true after 500ms of sending, avoiding flashes for fast delivery.

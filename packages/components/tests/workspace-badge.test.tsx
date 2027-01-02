@@ -162,6 +162,19 @@ describe('workspace badge reconciliation', () => {
     expect(store.get(createWorkspaceBadgeAtom('owner'))).toEqual({ unread: 0, waiting: 0 });
   });
 
+  it('counts only the parent until a child detaches and keeps its original opener', async () => {
+    const parent = session('parent');
+    const child = session('child', { openedBySessionId: parent.id });
+    setSessions(parent, child);
+    await mount();
+    expect(dock).toBe('1');
+    const read = { ...parent, lastReadAt: 200 };
+    await act(async () => setSessions(read, child));
+    expect(dock).toBe('');
+    await act(async () => setSessions(read, { ...child, parentConversationId: null }));
+    expect(dock).toBe('1');
+  });
+
   it('rolls child and side-chat unread/waiting into one closed parent row', async () => {
     const parent = session('root', { isTabClosed: true });
     const child = session('child', { parentSessionId: parent.id });

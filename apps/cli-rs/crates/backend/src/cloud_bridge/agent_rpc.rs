@@ -116,6 +116,7 @@ fn is_supported_method(method: &str) -> bool {
             | "android-emulator/control"
             | "session/cancel"
             | "session/steer"
+            | "session/queue-operation"
             | "session/withdraw-input"
             | "session/terminate"
             | "session/edit-and-resend"
@@ -526,10 +527,7 @@ impl CloudCoordinator {
             refresh_cancels,
         } = receiver;
         if offset.is_none() {
-            let Ok(made) = client
-                .put(&stream)
-                .bearer_auth(token)
-                .header("Content-Type", "application/json")
+            let Ok(made) = crate::rpc_streams_http::json_stream_put(client, &stream, token)
                 .header("Stream-TTL", "86400")
                 .send()
                 .await
@@ -888,6 +886,7 @@ impl CloudCoordinator {
                 "session/dispatch-turn"
                 | "session/cancel"
                 | "session/steer"
+                | "session/queue-operation"
                 | "session/withdraw-input"
                 | "session/terminate"
                 | "session/edit-and-resend" => {

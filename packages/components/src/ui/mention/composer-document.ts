@@ -1,4 +1,5 @@
 import {
+  $addUpdateTag,
   $createLineBreakNode,
   $createParagraphNode,
   $createRangeSelection,
@@ -6,6 +7,7 @@ import {
   $getNearestNodeFromDOMNode,
   $getRoot,
   $getSelection,
+  $getState,
   $isElementNode,
   $isLineBreakNode,
   $isNodeSelection,
@@ -16,13 +18,30 @@ import {
   HISTORY_MERGE_TAG,
   HISTORY_PUSH_TAG,
   SKIP_DOM_SELECTION_TAG,
+  $setState,
+  addClassNamesToElement,
+  createState,
+  removeClassNamesFromElement,
+  COMMAND_PRIORITY_HIGH,
+  CONTROLLED_TEXT_INSERTION_COMMAND,
+  COPY_COMMAND,
+  CUT_COMMAND,
+  CUT_TAG,
+  DELETE_CHARACTER_COMMAND,
+  INSERT_LINE_BREAK_COMMAND,
+  INSERT_PARAGRAPH_COMMAND,
+  PASTE_COMMAND,
+  RootNode,
   type ElementNode,
   type LexicalEditor,
   type LexicalNode,
   type PointType,
+  type RangeSelection,
   type TextNode,
 } from 'lexical';
 import type { HistoryState } from '@lexical/history';
+import * as stylex from '@stylexjs/stylex';
+import { quoteStyles, readQuotedPromptLines } from './markdown-quotes';
 import { dropOverlappingRanges } from '@lody/shared';
 import {
   applyMentionSplice,
@@ -38,7 +57,7 @@ import {
 
 /**
  * The one boundary between the composer's string model (text plus UTF-16,
- * half-open mention ranges) and its Lexical document: a single paragraph of
+ * half-open mention ranges) and its Lexical document: paragraphs of
  * text, line breaks and mention nodes. Every offset and programmatic edit the
  * composer computes goes through these functions, so the string, ranges,
  * selection and `@lexical/history` cannot disagree.
@@ -110,6 +129,12 @@ export type ComposerTransactionOptions = {
   /** When false, attaches `SKIP_DOM_SELECTION_TAG` so background updates do not steal focus. */
   readonly focusDomSelection?: boolean;
 };
+
+// The prefix belongs to the source, not the editable character stream.
+// Paragraph state follows Lexical's undo history without adding caret stops.
+const quotePrefix = createState('markdownQuotePrefix', {
+  parse: (value) => (typeof value === 'string' ? value : ''),
+});
 
 const isOffset = (value: unknown): value is number =>
   typeof value === 'number' && Number.isInteger(value) && value >= 0;
@@ -192,9 +217,9 @@ export function $readComposerValue<
   let text = '';
   const mentions: M[] = [];
   $paragraphs().forEach((paragraph, index) => {
-    // The editor keeps one paragraph; tolerate more by joining them with a
-    // newline so no input is lost if one ever appears.
+    // Paragraph boundaries and inline breaks each represent one newline.
     if (index > 0) text += '\n';
+    text += $getState(paragraph, quotePrefix);
     for (const child of paragraph.getChildren()) {
       if ($isLineBreakNode(child)) {
         text += '\n';
@@ -221,11 +246,12 @@ function $nodeStartOffset(node: LexicalNode): number {
   for (let index = 0; index < paragraphs.length; index += 1) {
     const paragraph = paragraphs[index]!;
     if (index > 0) offset += 1;
+    offset += $getState(paragraph, quotePrefix).length;
+    if (paragraph.is(node)) return offset;
     for (const child of paragraph.getChildren()) {
       if (child.is(node)) return offset;
       offset += nodeLength(child);
     }
-    if (paragraph.is(node)) return offset - paragraph.getTextContentSize();
   }
   return offset;
 }
@@ -254,7 +280,9 @@ export function $pointToOffset(point: PointType): number {
 }
 
 function paragraphLength(paragraph: ElementNode): number {
-  return paragraph.getChildren().reduce((sum, child) => sum + nodeLength(child), 0);
+  return paragraph
+    .getChildren()
+    .reduce((sum, child) => sum + nodeLength(child), $getState(paragraph, quotePrefix).length);
 }
 
 function $paragraphStartOffset(target: ElementNode): number {
@@ -263,7 +291,7 @@ function $paragraphStartOffset(target: ElementNode): number {
   for (let index = 0; index < paragraphs.length; index += 1) {
     const paragraph = paragraphs[index]!;
     if (index > 0) offset += 1;
-    if (paragraph.is(target)) return offset;
+    if (paragraph.is(target)) return offset + $getState(paragraph, quotePrefix).length;
     offset += paragraphLength(paragraph);
   }
   return offset;
@@ -287,6 +315,9 @@ export function $offsetToPoint(rawOffset: number): PointTarget {
   for (let index = 0; index < paragraphs.length; index += 1) {
     const paragraph = paragraphs[index]!;
     if (index > 0) base += 1;
+    base += $getState(paragraph, quotePrefix).length;
+    // Every position in the hidden prefix maps to the first visible caret.
+    offset = Math.max(offset, base);
     const children = paragraph.getChildren();
     let accumulated = base;
     for (let childIndex = 0; childIndex < children.length; childIndex += 1) {
@@ -319,13 +350,29 @@ export function $offsetToPoint(rawOffset: number): PointTarget {
   return { key: last.getKey(), offset: last.getChildrenSize(), type: 'element' };
 }
 
+// A whole quoted line includes its Markdown marker when copied, cut or
+// replaced. A collapsed caret and partial selections stay in the content.
+function $selectedQuote(selection: RangeSelection, start: number, end: number) {
+  if (start === end) return null;
+  const first = selection.isBackward() ? selection.focus : selection.anchor;
+  const node = first.getNode();
+  const paragraph = $isElementNode(node) ? node : node.getParent();
+  if (!paragraph || !$getState(paragraph, quotePrefix)) return null;
+  return start === $paragraphStartOffset(paragraph) && end >= start + paragraph.getTextContentSize()
+    ? paragraph
+    : null;
+}
+
 /** The current selection as composer-string offsets, or null without one. */
 export function $readSelectionOffsets(): SelectionOffsets | null {
   const selection = $getSelection();
   if ($isRangeSelection(selection)) {
     const anchor = $pointToOffset(selection.anchor);
     const focus = $pointToOffset(selection.focus);
-    return { start: Math.min(anchor, focus), end: Math.max(anchor, focus) };
+    const start = Math.min(anchor, focus);
+    const end = Math.max(anchor, focus);
+    const quote = $selectedQuote(selection, start, end);
+    return { start: quote ? start - $getState(quote, quotePrefix).length : start, end };
   }
   if ($isNodeSelection(selection)) {
     const nodes = selection.getNodes();
@@ -354,6 +401,7 @@ export function $readMentionOffsets(): Record<string, SelectionOffsets> {
   let text = 0;
   $paragraphs().forEach((paragraph, index) => {
     if (index > 0) text += 1;
+    text += $getState(paragraph, quotePrefix).length;
     for (const child of paragraph.getChildren()) {
       const length = nodeLength(child);
       if ($isMentionNode(child)) offsets[child.getKey()] = { start: text, end: text + length };
@@ -684,4 +732,208 @@ export function rebaseComposerTransaction(
     rebasedSplices.push(rebased);
   }
   return { ...tx, splices: rebasedSplices };
+}
+
+// Native insertText can deliver several lines in one TextNode. A chip's
+// expanded text is opaque even if it contains line breaks.
+function hasEmbeddedBreak(node: LexicalNode): node is TextNode {
+  return $isTextNode(node) && node.getTextContent().includes('\n');
+}
+
+/**
+ * A quote needs a block box so its rail also follows soft wraps. Give each
+ * line in a quoted draft a paragraph without replacing text or chip nodes.
+ * This runs in the edit's own transaction, including paste and owner writes.
+ */
+function $normalizeQuotedDraft() {
+  const paragraphs = $paragraphs();
+  const hadQuotes = paragraphs.some((p) => $getState(p, quotePrefix));
+  if (!hadQuotes && !$getRoot().getTextContent().includes('>')) return;
+  const { text, mentions } = $readComposerValue();
+  const lines = readQuotedPromptLines(text, mentions);
+  if (!lines && !hadQuotes) return;
+
+  // Keep the caret and any backward selection in source coordinates while
+  // moving prefixes between text and paragraph state.
+  const selection = $getSelection();
+  let range: SelectionOffsets | null = null;
+  const readRange = () =>
+    $isRangeSelection(selection)
+      ? { start: $pointToOffset(selection.anchor), end: $pointToOffset(selection.focus) }
+      : null;
+  for (const paragraph of paragraphs) {
+    if (
+      !paragraph.getChildren().some((child) => $isLineBreakNode(child) || hasEmbeddedBreak(child))
+    )
+      continue;
+    range ??= readRange();
+    let line = paragraph;
+    const nextLine = () => {
+      const next = $createParagraphNode();
+      line.insertAfter(next);
+      line = next;
+    };
+    for (const child of paragraph.getChildren()) {
+      if ($isLineBreakNode(child)) {
+        child.remove();
+        nextLine();
+        continue;
+      }
+      if (line !== paragraph) line.append(child);
+      if (hasEmbeddedBreak(child)) {
+        const [first, ...rest] = child.getTextContent().split('\n');
+        child.setTextContent(first!);
+        for (const part of rest) {
+          nextLine();
+          if (part) line.append($createTextNode(part));
+        }
+      }
+    }
+  }
+  for (const [index, paragraph] of $paragraphs().entries()) {
+    const previous = $getState(paragraph, quotePrefix);
+    const line = lines?.[index];
+    const prefix = line ? text.slice(line.start, line.contentStart) : '';
+    if (prefix === previous) continue;
+    range ??= readRange();
+    // A fence edited above the line can turn a quote back into literal text.
+    if (prefix.length < previous.length) {
+      paragraph.splice(0, 0, [$createTextNode(previous.slice(prefix.length))]);
+    } else {
+      let remaining = prefix.length - previous.length;
+      for (const child of paragraph.getChildren()) {
+        if (!remaining || !$isTextNode(child)) break;
+        const content = child.getTextContent();
+        if (content.length > remaining) {
+          child.setTextContent(content.slice(remaining));
+          break;
+        }
+        remaining -= content.length;
+        child.remove();
+      }
+      const first = paragraph.getFirstChild();
+      if ($isMentionNode(first)) $ensureMentionCaretTarget(first);
+    }
+    $setState(paragraph, quotePrefix, prefix);
+  }
+  if (range) $setSelectionOffsets(range.start, range.end);
+}
+
+function $quoteAtCaret() {
+  const selection = $getSelection();
+  if (!$isRangeSelection(selection) || !selection.isCollapsed()) return null;
+  const anchor = selection.anchor.getNode();
+  const paragraph = $isElementNode(anchor) ? anchor : anchor.getParent();
+  if (!paragraph) return null;
+  const prefix = $getState(paragraph, quotePrefix);
+  return prefix ? { paragraph, prefix, selection } : null;
+}
+
+// Escape leaves the entire block intact, even with the caret in the middle.
+// Reuse the first unquoted line when there is one, without editing the draft.
+export function $markdownQuoteExit(): ComposerSpliceEdit | { caret: number } | null {
+  const quote = $quoteAtCaret();
+  if (!quote) return null;
+  const { paragraph, prefix } = quote;
+  if (!paragraph.getTextContent().trim()) {
+    const start = $paragraphStartOffset(paragraph);
+    return {
+      replaceStart: start - prefix.length,
+      replaceEnd: start + paragraph.getTextContentSize(),
+      text: '',
+    };
+  }
+  let next = paragraph.getNextSibling();
+  while (next && $getState(next, quotePrefix)) next = next.getNextSibling();
+  return $isElementNode(next) ? { caret: $paragraphStartOffset(next) } : { text: '\n' };
+}
+
+function $exitQuote(paragraph: ElementNode) {
+  $addUpdateTag(HISTORY_PUSH_TAG);
+  $setState(paragraph, quotePrefix, '');
+  return true;
+}
+
+function $continueMarkdownQuote() {
+  const quote = $quoteAtCaret();
+  if (!quote) return false;
+  const { paragraph, prefix, selection } = quote;
+  if (!paragraph.getTextContent().trim()) {
+    paragraph.clear();
+    paragraph.selectStart();
+    return $exitQuote(paragraph);
+  }
+  selection.insertRawText('\n' + prefix);
+  return true;
+}
+
+function $clearSelectedQuote() {
+  const selection = $getSelection();
+  if (!$isRangeSelection(selection) || selection.isCollapsed()) return false;
+  const anchor = $pointToOffset(selection.anchor);
+  const focus = $pointToOffset(selection.focus);
+  const paragraph = $selectedQuote(selection, Math.min(anchor, focus), Math.max(anchor, focus));
+  if (paragraph) $setState(paragraph, quotePrefix, '');
+  return false; // Let the ordinary edit replace the selected content.
+}
+
+function $backspaceQuote(backward: boolean) {
+  $clearSelectedQuote();
+  if (!backward) return false;
+  const quote = $quoteAtCaret();
+  if (!quote || $pointToOffset(quote.selection.anchor) !== $paragraphStartOffset(quote.paragraph))
+    return false;
+  return $exitQuote(quote.paragraph);
+}
+
+// Lexical's native clipboard sees only visible text. Copy complete quote
+// lines with their source prefix, leaving partial text selections literal.
+function $copyQuotes(event: ClipboardEvent | KeyboardEvent | null, cut = false) {
+  if (!event || !('clipboardData' in event) || !event.clipboardData) return false;
+  const selection = $getSelection();
+  if (!$isRangeSelection(selection) || selection.isCollapsed()) return false;
+  if (!$paragraphs().some((p) => $getState(p, quotePrefix))) return false;
+  const { text } = $readComposerValue();
+  const range = $readSelectionOffsets();
+  if (!range) return false;
+  event.preventDefault();
+  event.clipboardData.setData('text/plain', text.slice(range.start, range.end));
+  if (cut) {
+    $addUpdateTag(CUT_TAG);
+    $clearSelectedQuote();
+    selection.removeText();
+  }
+  return true;
+}
+
+/** Installed once alongside the editor, before the initial draft is measured. */
+export function registerMarkdownQuotes(editor: LexicalEditor) {
+  const { className } = stylex.props(quoteStyles.block, quoteStyles.draft);
+  editor.registerNodeTransform(RootNode, $normalizeQuotedDraft);
+  editor.registerCommand(
+    CONTROLLED_TEXT_INSERTION_COMMAND,
+    $clearSelectedQuote,
+    COMMAND_PRIORITY_HIGH
+  );
+  editor.registerCommand(PASTE_COMMAND, $clearSelectedQuote, COMMAND_PRIORITY_HIGH);
+  editor.registerCommand(DELETE_CHARACTER_COMMAND, $backspaceQuote, COMMAND_PRIORITY_HIGH);
+  editor.registerCommand(COPY_COMMAND, (event) => $copyQuotes(event), COMMAND_PRIORITY_HIGH);
+  editor.registerCommand(CUT_COMMAND, (event) => $copyQuotes(event, true), COMMAND_PRIORITY_HIGH);
+  editor.registerCommand(INSERT_LINE_BREAK_COMMAND, $continueMarkdownQuote, COMMAND_PRIORITY_HIGH);
+  editor.registerCommand(INSERT_PARAGRAPH_COMMAND, $continueMarkdownQuote, COMMAND_PRIORITY_HIGH);
+  editor.registerUpdateListener(({ editorState, dirtyElements }) => {
+    if (!dirtyElements.size) return;
+    editorState.read(() => {
+      for (const paragraph of $paragraphs()) {
+        // Undo can restore paragraph state with only the root marked dirty.
+        const element = editor.getElementByKey(paragraph.getKey());
+        if (!element) continue;
+        const quoted = !!$getState(paragraph, quotePrefix);
+        if (quoted === element.hasAttribute('data-markdown-quote')) continue;
+        element.toggleAttribute('data-markdown-quote', quoted);
+        if (quoted) addClassNamesToElement(element, className);
+        else removeClassNamesFromElement(element, className);
+      }
+    });
+  });
 }

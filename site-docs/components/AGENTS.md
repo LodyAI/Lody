@@ -32,9 +32,9 @@ Screenshot notes live in
   show the top of the App in the first viewport. Use a native picture source
   for portrait screens so a small phone does not fetch a desktop screenshot.
 - Keep the hero level on load, hover and scroll. Pick the saved theme in
-  first-paint CSS so only the visible picture loads initially. Warm both themes'
-  gallery posters before the section comes into view on phones and at idle
-  after load on desktop. Skip warming on data saver or 2G. Load the Memphis
+  first-paint CSS so only the visible picture loads initially. Warm gallery
+  posters at idle as the gallery approaches on all devices, selected theme first.
+  Skip warming on data saver, 2G or 3G. Load the Memphis
   theme on the first tap on either closing jellyfish. Three taps on the same
   jellyfish toggle the theme after the glitch. Keep native screenshots,
   gallery links and the enlarged view in the same theme.
@@ -50,7 +50,7 @@ Screenshot notes live in
 - The hero and closing section share `landing-hero-download.tsx` and
   `landing-platform-download.ts`. The unhydrated primary link opens the
   localized all-platform page. Keep one download action, with other platforms
-  and Intel Mac as text links. Link to GitHub in the header and beside
+  as a text link; macOS is Apple silicon only. Link to GitHub in the header and beside
   the hero download. Keep the Web App,
   X and Discord links in the footer, and the install command at `#connect`.
 - Featured agent marks follow the order of `BUILTIN_OPTIONS` in the

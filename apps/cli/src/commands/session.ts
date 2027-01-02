@@ -39,7 +39,10 @@ import {
   normalizeMcpServerIdSelection,
   resolveSessionConversationConfig,
 } from '@lody/shared';
-import type { SessionLiveActivity } from '@lody/shared/local-machine-rpc';
+import type {
+  SessionLiveActivity,
+  SessionLiveStatusResponse,
+} from '@lody/shared/local-machine-rpc';
 import {
   getMachineRoomId,
   machineSupportsE2eeRoostStreams,
@@ -68,6 +71,7 @@ import {
 } from '@/mcp/entity-selector';
 import {
   MachineOfflineError,
+  classifyMachinePresence,
   readMachinePresence,
   type MachinePresence,
 } from './session-machine-presence';
@@ -178,6 +182,7 @@ import {
   type ProjectRef,
   type SessionHistory,
   type SessionHistoryInput,
+  SessionDispatchTurnResponseSchema,
   type SessionHistoryBackendKind,
   type SessionQuotaKind,
   type SessionTurnInputConfig,
@@ -194,6 +199,7 @@ import { setCliAnalyticsUserId } from '@/lib/analytics/posthog';
 import { createCliDailyActiveTracker } from './analytics-events';
 import {
   dispatchLocalControl,
+  localMachineRpc,
   withWorkspaceManager as withCommandWorkspaceManager,
   withMachineRpcClient,
   ensureWorkspaceMetaSynced,
@@ -214,7 +220,11 @@ import {
   type AuthContext,
   type CommonCommandOptions,
 } from '@/lib/command-runtime';
-import { LoroDocumentManager, type SessionDocument } from '@/lib/loro/doc';
+import {
+  LoroDocumentManager,
+  type MachinePresenceView,
+  type SessionDocument,
+} from '@/lib/loro/doc';
 import {
   archiveLocalSessionViaRustIpc,
   assertSupportedLocalIpcOptions,
@@ -874,7 +884,9 @@ export function selectSessionTranscriptEntries(
   entries: SessionTranscriptEntry[],
   options: { all?: boolean; limit?: number; reverse?: boolean }
 ): SessionTranscriptEntry[] {
-  const selected = options.all ? [...entries] : entries.slice(-1 * (options.limit ?? 50));
+  const selected = options.all
+    ? [...entries]
+    : entries.slice(-(options.limit ?? DEFAULT_SESSION_HISTORY_LIMIT));
   if (options.reverse) {
     selected.reverse();
   }
@@ -1556,11 +1568,11 @@ export async function settleAfterArchive(
             async (doc) => {
               const backend = await createSessionBackend(doc, meta);
               if ((await backend.getMessageQueue()).length) return false;
-              return !isSessionGoalActive(
-                (await backend.readLatestGoal()) ?? (meta as SessionLegacyMetaFields).latestGoal
-              );
+              const goal = await backend.readLatestGoal();
+              if (doc.isDestroyed || manager.isSessionDocCleaning(meta.id)) return false;
+              return !isSessionGoalActive(goal ?? (meta as SessionLegacyMetaFields).latestGoal);
             },
-            { remoteSyncTimeoutMs: 0, localOnly: true }
+            { list: 'replica' }
           );
           if (!idle) continue groups;
         }
@@ -3514,7 +3526,11 @@ async function assertMachineAccess(args: {
   }
 }
 
+// A local flush is sufficient for the bound daemon, never for a remote RPC.
+type DispatchHistory = 'resident' | 'synced' | 'pending';
+
 async function dispatchTurnFastPath(args: {
+  history: DispatchHistory;
   auth: AuthContext;
   manager: LoroDocumentManager;
   workspaceId: WorkspaceId;
@@ -3526,12 +3542,8 @@ async function dispatchTurnFastPath(args: {
   inputOrigin: 'human' | 'agent';
   inputConfig: SessionTurnInputConfig | undefined;
 }): Promise<boolean> {
-  const { localHost } = await resolveDaemonTarget({
-    auth: args.auth,
-    manager: args.manager,
-    workspaceId: args.workspaceId,
-    machineId: args.machineId,
-  });
+  // Recheck the daemon binding after sync in case workspace access changed.
+  const { localHost } = await resolveDaemonTarget(args);
   if (localHost) {
     await localHost.dispatchSession(
       args.sessionId,
@@ -3546,23 +3558,44 @@ async function dispatchTurnFastPath(args: {
     );
     return true;
   }
-  if (!args.inputConfig) {
-    return false;
-  }
+  const { auth, machineId, workspaceId, sessionId, userTurnId, userId, inputOrigin, inputConfig } =
+    args;
+  if (args.history === 'resident' || !inputConfig) return false;
   try {
-    const receipt = await withMachineRpcClient(
-      args,
-      async (client) =>
-        await client.requestSessionDispatchTurn({
-          sessionId: args.sessionId,
-          userTurnId: args.userTurnId,
-          userId: args.userId,
+    let receipt;
+    if (args.history === 'synced') {
+      receipt = await withMachineRpcClient(args, (client) =>
+        client.requestSessionDispatchTurn({
+          sessionId,
+          userTurnId,
+          userId,
+          inputOrigin,
+          inputConfig,
           timestamp: args.timestamp,
-          inputOrigin: args.inputOrigin,
-          inputConfig: args.inputConfig!,
-          timeoutMs: 15_000,
         })
-    );
+      );
+    } else {
+      // With no sync confirmation, only the sender's own daemon may recover
+      // the committed input. Never give it an alternative copy of the prompt.
+      if (
+        inputOrigin !== 'human' ||
+        auth.machineId !== machineId ||
+        auth.userId !== userId ||
+        args.manager.isEncryptedWorkspace()
+      )
+        return false;
+      receipt = SessionDispatchTurnResponseSchema.parse(
+        await localMachineRpc(
+          {
+            method: 'session/dispatch-turn',
+            workspaceId,
+            machineId,
+            params: { sessionId, userTurnId, requireHistory: true },
+          },
+          { timeoutMs: 15_000 }
+        )
+      );
+    }
     return (
       receipt?.accepted === true &&
       receipt.sessionId === args.sessionId &&
@@ -3595,63 +3628,66 @@ async function writeDispatchPointer(args: {
 async function persistDispatchedSessionWrite(args: {
   sameReplica: boolean;
   manager: LoroDocumentManager;
-  sessionDoc: SessionDocument;
+  backend: SessionBackend;
+  sessionId: SessionId;
   reason: string;
-}): Promise<void> {
+}): Promise<DispatchHistory> {
+  const { manager, backend, reason } = args;
   if (args.sameReplica) {
-    if (typeof args.manager.repo.flush === 'function') await args.manager.repo.flush();
-    return;
+    await manager.repo.flush?.();
+    return 'resident';
   }
-  await confirmDispatchSyncedBestEffort({
-    manager: args.manager,
-    sessionDoc: args.sessionDoc,
-    reason: args.reason,
-  });
+  if (await confirmDispatchSyncedBestEffort(args)) return 'synced';
+
+  // Flush the original operations before a local handoff. Retry replication
+  // once, without appending a second turn or rolling back the activation.
+  const logger = getLogger('session');
+  try {
+    await backend.flushLocalWrites();
+  } catch (error) {
+    logger.warn('Local session handoff flush failed: ' + formatErrorMessage(error));
+  }
+  try {
+    if (!manager.isTransportConnected()) return 'pending';
+    if (backend.kind === 'loro') {
+      await manager.syncRemoteDocOrThrow(getSessionRoomId(args.sessionId), {
+        reason: reason + ':retry',
+        timeoutMs: 2_000,
+        retainLoadedDocs: true,
+      });
+      return 'synced';
+    }
+    return (await backend.waitUntilSynced({ timeoutMs: 2_000 })) ? 'synced' : 'pending';
+  } catch (error) {
+    logger.debug('Session history sync retry deferred: ' + formatErrorMessage(error));
+    return 'pending';
+  }
 }
 
 /**
- * Best-effort confirmation that the durable dispatch write reached Loro Streams.
- *
- * We still AWAIT it so the push completes before {@link withWorkspaceManager}
- * tears the one-shot transport down; otherwise the write strands locally and the
- * daemon can only re-materialize the turn from the Operation store after its
- * ~60s claim expires (slower session start). But a failed/timed-out confirmation
- * is NOT fatal and NEVER throws: the durable dispatch pointer plus the SQLite
- * Operation are the delivery truth, and the repo transport reconciles on its own
- * schedule. Treating a transient sync blip as a hard error previously caused the
- * caller's catch to delete an already-dispatched session out from under the
- * running turn (and drop its generated title). Log and let the command succeed.
+ * Await confirmation before the one-shot transport closes. Only history
+ * authorizes a prompt-bearing RPC. A later metadata timeout cannot undo it.
+ * After publication the pointer and Operation own delivery, even on failure.
  */
 export async function confirmDispatchSyncedBestEffort(args: {
   manager: Pick<LoroDocumentManager, 'waitUntilMetaSynced'>;
-  sessionDoc: Pick<SessionDocument, 'waitUntilSynced'>;
+  backend: Pick<SessionBackend, 'waitUntilSynced'>;
   reason: string;
-  logger?: Pick<ReturnType<typeof getLogger>, 'warn'>;
-}): Promise<void> {
-  const logger = args.logger ?? getLogger('session');
+}): Promise<boolean> {
+  let synced = false;
   try {
-    const synced = await args.sessionDoc.waitUntilSynced();
-    if (!synced) {
-      logger.warn(
-        `Session dispatch not yet confirmed by Loro Streams (${args.reason}:doc); ` +
-          `the durable dispatch pointer will converge on reconnect.`
-      );
-      return;
-    }
-    // Best effort, on the synchronous tail of create: keep the short default
-    // wait instead of the failing confirmation budget.
-    if (!(await args.manager.waitUntilMetaSynced({ reason: `${args.reason}:meta` }))) {
-      logger.warn(
-        `Session dispatch not yet confirmed by Loro Streams (${args.reason}:meta); ` +
-          `the durable dispatch pointer will converge on reconnect.`
-      );
-    }
+    synced = await args.backend.waitUntilSynced();
+    if (synced && (await args.manager.waitUntilMetaSynced({ reason: args.reason + ':meta' })))
+      return true;
+    getLogger('session').warn(
+      'Session dispatch sync deferred (' + args.reason + (synced ? ':meta)' : ':doc)')
+    );
   } catch (error) {
-    logger.warn(
-      `Session dispatch confirmation did not complete (${args.reason}); ` +
-        `the durable dispatch pointer will converge on reconnect: ${formatErrorMessage(error)}`
+    getLogger('session').warn(
+      'Session dispatch sync deferred (' + args.reason + '): ' + formatErrorMessage(error)
     );
   }
+  return synced;
 }
 
 async function listMachineMetasForWorkspace(manager: LoroDocumentManager): Promise<MachineMeta[]> {
@@ -5633,13 +5669,15 @@ export async function createSessionResult(
       workspaceId: workspace.id as WorkspaceId,
       machineId: targetMachine.id,
     });
-    await persistDispatchedSessionWrite({
+    const history = await persistDispatchedSessionWrite({
       sameReplica: daemonTarget.sameReplica,
       manager,
-      sessionDoc,
+      backend,
+      sessionId,
       reason: `session.create:${sessionId}`,
     });
     await dispatchTurnFastPath({
+      history,
       auth,
       manager,
       workspaceId: workspace.id as WorkspaceId,
@@ -6067,7 +6105,8 @@ export async function sendSessionChatResult(
     persistDispatchedSessionWrite({
       sameReplica: daemonTarget.sameReplica,
       manager,
-      sessionDoc,
+      backend,
+      sessionId,
       reason: `session.chat:${sessionId}:${userTurnId}`,
     });
   const steerInputConfig =
@@ -6206,8 +6245,9 @@ export async function sendSessionChatResult(
     if (!delegatedRequester) sessionDoc.recordHumanInputReceipt(userTurnId, requesterUserId);
     await writeDispatchPointer({ manager, sessionId, userTurnId });
     dispatched = true;
-    await persistWrite();
+    const history = await persistWrite();
     const machineAccepted = await dispatchTurnFastPath({
+      history,
       auth,
       manager,
       workspaceId: workspace.id as WorkspaceId,
@@ -6219,6 +6259,9 @@ export async function sendSessionChatResult(
       inputOrigin: delegatedRequester ? 'agent' : 'human',
       inputConfig: userTurn.inputConfig,
     });
+    if (history === 'pending' && !machineAccepted && ordinaryDelivery === 'dispatched') {
+      ordinaryDelivery = 'queued';
+    }
     if (
       orchestration?.deliveryMode === 'interrupt' &&
       ordinaryDelivery === 'queued' &&
@@ -6388,6 +6431,13 @@ export type SessionLiveStatusBatchItem = {
 
 /** Reuse one Machine RPC client for every Session owned by that Machine. */
 export async function readSessionLiveStatusesMany(args: {
+  /** One presence view and one live-status budget for the whole list, across batches.
+   * Only detailed status requests need the owner's activity history and queue. */
+  list?: {
+    readonly machines: MachinePresenceView;
+    readonly startedAt: number;
+    readonly batchesLeft: number;
+  };
   auth: AuthContext;
   workspaceId: WorkspaceId;
   sessions: ReadonlyArray<Pick<SessionMeta, 'id' | 'machineId'>>;
@@ -6395,24 +6445,13 @@ export async function readSessionLiveStatusesMany(args: {
     repo?: Pick<LoroDocumentManager['repo'], 'getDocMeta'>;
   };
 }): Promise<Map<SessionId, SessionLiveStatusBatchItem>> {
-  const environment = getSessionCommandEnvironment();
-  if (environment) {
-    const output = new Map<SessionId, SessionLiveStatusBatchItem>();
-    for (const session of args.sessions) {
-      output.set(
-        session.id,
-        session.machineId === environment.auth.machineId
-          ? await environment.host.readLiveStatus(session.id)
-          : {
-              sessionId: session.id,
-              machinePresence: 'offline',
-              fresh: false,
-              reason: 'Machine unavailable in local workspace',
-            }
-      );
-    }
-    return output;
-  }
+  const { localHost, isLocalEnvironment } = await resolveDaemonTarget({
+    auth: args.auth,
+    workspaceId: args.workspaceId,
+    machineId: args.auth.machineId,
+    manager: args.manager,
+  });
+  const wantActivity = !args.list;
   const groups = new Map<MachineId, Array<Pick<SessionMeta, 'id' | 'machineId'>>>();
   for (const session of args.sessions) {
     const group = groups.get(session.machineId) ?? [];
@@ -6420,80 +6459,98 @@ export async function readSessionLiveStatusesMany(args: {
     groups.set(session.machineId, group);
   }
   const output = new Map<SessionId, SessionLiveStatusBatchItem>();
+  const unavailable = (sessionId: SessionId, machinePresence: MachinePresence, error: unknown) => {
+    output.set(sessionId, {
+      sessionId,
+      machinePresence,
+      fresh: false,
+      reason: formatErrorMessage(error),
+    });
+  };
+  // In-process and remote snapshots have the same contract. One failed call
+  // cannot erase successful siblings or turn uncertain presence into offline.
+  const observe = async (
+    sessionId: SessionId,
+    presence: MachinePresence,
+    request: () => Promise<SessionLiveStatusResponse | null>
+  ) => {
+    try {
+      const response = await request();
+      output.set(sessionId, {
+        sessionId,
+        machinePresence: response ? 'online' : presence,
+        fresh: response?.success === true,
+        ...(response ? { state: response.state } : {}),
+        ...(response?.success ? { observedAt: response.observedAtMs } : {}),
+        ...(response?.success === false ? { reason: response.error } : {}),
+        ...(response?.success && response.activity ? { activity: response.activity } : {}),
+      });
+    } catch (error) {
+      unavailable(sessionId, presence, error);
+    }
+  };
   await Promise.all(
     [...groups].map(async ([machineId, sessions]) => {
-      let presence: MachinePresence;
-      try {
-        presence = await ensureTargetMachineNotOffline({ ...args, machineId });
-      } catch (error) {
-        const reason = formatErrorMessage(error);
-        // Definite presence absence, or this machine's own runtime being down, is offline;
-        // a presence read failure proves nothing about the target.
-        const failedPresence: MachinePresence =
-          error instanceof MachineOfflineError || machineId === args.auth.machineId
-            ? 'offline'
-            : 'unknown';
-        for (const session of sessions) {
-          output.set(session.id, {
-            sessionId: session.id,
-            machinePresence: failedPresence,
-            fresh: false,
-            reason,
-          });
-        }
+      // Never route a different Machine or an unverified workspace through this host.
+      const local = localHost?.readLiveStatus;
+      if (machineId === args.auth.machineId && local) {
+        for (const { id } of sessions) await observe(id, 'online', () => local(id, wantActivity));
         return;
       }
-      const unknownPresence = presence === 'unknown';
-      // Older daemons reject the activity flag, so only ask machines advertising it.
-      const includeActivity = await args.manager.repo
-        ?.getDocMeta(getMachineRoomId(machineId))
-        .then((record) =>
-          machineSupportsProtocolCapability(
-            record?.meta as MachineMeta,
-            MACHINE_PROTOCOL_CAPABILITIES.sessionLiveActivity
-          )
-        )
-        .catch(() => false);
+      if (isLocalEnvironment) {
+        for (const { id } of sessions)
+          unavailable(id, 'offline', 'Machine unavailable in local workspace');
+        return;
+      }
+      let presence: MachinePresence;
       try {
-        const responses = await withMachineRpcClient(
-          { auth: args.auth, workspaceId: args.workspaceId, machineId },
-          async (client) =>
-            await Promise.all(
-              sessions.map(async (session) => ({
-                session,
-                response: await client.requestSessionLiveStatus({
-                  sessionId: session.id,
-                  timeoutMs: 10_000,
-                  ...(includeActivity ? { includeActivity: true } : {}),
-                }),
-              }))
-            )
-        );
-        for (const { session, response } of responses) {
-          output.set(session.id, {
-            sessionId: session.id,
-            machinePresence: unknownPresence && response === null ? 'unknown' : 'online',
-            fresh: response?.success === true,
-            ...(response?.state ? { state: response.state } : {}),
-            ...(response?.success === true && typeof response.observedAtMs === 'number'
-              ? { observedAt: response.observedAtMs }
-              : {}),
-            ...(!response?.success && response?.error ? { reason: response.error } : {}),
-            ...(response?.success === true && response.activity
-              ? { activity: response.activity }
-              : {}),
-          });
+        if (args.list && machineId !== args.auth.machineId) {
+          presence = classifyMachinePresence(args.list.machines, machineId);
+          if (presence === 'offline') throw new MachineOfflineError({ machineId });
+        } else {
+          presence = await ensureTargetMachineNotOffline({ ...args, machineId });
         }
       } catch (error) {
-        const reason = formatErrorMessage(error);
-        for (const session of sessions) {
-          output.set(session.id, {
-            sessionId: session.id,
-            machinePresence: presence,
-            fresh: false,
-            reason,
-          });
-        }
+        const offline = error instanceof MachineOfflineError || machineId === args.auth.machineId;
+        for (const { id } of sessions) unavailable(id, offline ? 'offline' : 'unknown', error);
+        return;
+      }
+      // Share unused time with later batches. A single stalled owner should
+      // not use the entire budget before other Machines have been queried.
+      const timeoutMs = args.list
+        ? Math.ceil((10_000 - (performance.now() - args.list.startedAt)) / args.list.batchesLeft)
+        : 10_000;
+      if (timeoutMs <= 0) return;
+      // Older daemons reject the activity flag, so only ask machines advertising it.
+      const includeActivity =
+        wantActivity &&
+        (await args.manager.repo
+          ?.getDocMeta(getMachineRoomId(machineId))
+          .then((record) =>
+            machineSupportsProtocolCapability(
+              record?.meta as MachineMeta,
+              MACHINE_PROTOCOL_CAPABILITIES.sessionLiveActivity
+            )
+          )
+          .catch(() => false));
+      try {
+        await withMachineRpcClient(
+          { auth: args.auth, workspaceId: args.workspaceId, machineId },
+          (client) =>
+            Promise.all(
+              sessions.map(({ id }) =>
+                observe(id, presence, () =>
+                  client.requestSessionLiveStatus({
+                    sessionId: id,
+                    timeoutMs,
+                    ...(includeActivity ? { includeActivity: true } : {}),
+                  })
+                )
+              )
+            )
+        );
+      } catch (error) {
+        for (const { id } of sessions) if (!output.has(id)) unavailable(id, presence, error);
       }
     })
   );
@@ -7076,11 +7133,7 @@ const sessionChatCommand = new Command('chat')
             deliveryMode,
           });
           if (outputMode === 'human') {
-            console.log(
-              response.delivery
-                ? `${response.userTurnId}\ndelivery: ${response.delivery}`
-                : response.userTurnId
-            );
+            console.log(`${response.userTurnId}\ndelivery: ${response.delivery}`);
           } else {
             printJson(response);
           }
@@ -7653,6 +7706,45 @@ const sessionObserveCommand = new Command('observe')
     }
   );
 
+async function readCliTranscript(
+  sessionId: SessionId,
+  linkWorkspaceId: string | undefined,
+  options: HistoryOptions
+) {
+  if (options.all && options.limit !== undefined)
+    throw new Error('Pass either --limit or --all, not both.');
+  const selection = options.all
+    ? { all: true as const }
+    : { limit: options.limit ?? DEFAULT_SESSION_HISTORY_LIMIT };
+  const range = { ...selection, reverse: options.reverse };
+  const rustTarget = await resolveRustLocalControlTarget(options.workspace, { linkWorkspaceId });
+  if (rustTarget) return historyLocalSessionViaRustIpc(rustTarget, sessionId, range);
+
+  const auth = getAuthContextOrThrow();
+  const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
+    workspace: options.workspace,
+    linkWorkspaceId,
+    offline: options.offline,
+    reason: 'session.history.resolve:' + sessionId,
+  });
+  return withWorkspaceManager(
+    auth,
+    workspace,
+    async (manager) => {
+      await syncSessionReadData(
+        manager,
+        sessionId,
+        options.offline,
+        'session.history:' + sessionId
+      );
+      await resolveSessionMetaOrThrow(manager, sessionId);
+      const backend = await openSessionReadPort(manager, sessionId);
+      return { workspaceId: workspace.id, ...(await readSessionTranscript(backend, range)) };
+    },
+    { offline: options.offline }
+  );
+}
+
 const sessionHistoryCommand = new Command('history')
   .description('Read visible session transcript history')
   .option('--workspace <selector>', 'Target workspace id, slug, or name')
@@ -7671,96 +7763,27 @@ const sessionHistoryCommand = new Command('history')
   .action(async (sessionIdArg: string | undefined, options: HistoryOptions) => {
     await runSessionCommand(options, async () => {
       const outputMode = resolveStructuredOutputMode(options);
-      if (options.all && typeof options.limit === 'number') {
-        throw new Error('Pass either --limit or --all, not both.');
-      }
-
       const { sessionId, linkWorkspaceId } = resolveCliSessionTarget(sessionIdArg);
-      const rustTarget = await resolveRustLocalControlTarget(options.workspace, {
+      const { workspaceId, total, hasMore, entries } = await readCliTranscript(
+        sessionId,
         linkWorkspaceId,
-      });
-      if (rustTarget) {
-        const { workspaceId, total, hasMore, entries } = await historyLocalSessionViaRustIpc(
-          rustTarget,
-          sessionId,
-          { all: options.all, limit: options.limit, reverse: options.reverse }
-        );
-        if (outputMode === 'json') {
-          printJson({
-            ok: true,
-            workspaceId,
-            sessionId,
-            ...(total === undefined ? {} : { total }),
-            hasMore,
-            returned: entries.length,
-            entries,
-          });
-          return;
-        }
-        if (outputMode === 'jsonl') {
-          for (const entry of entries) {
-            printJson({ workspaceId, sessionId, ...entry });
-          }
-          return;
-        }
-        console.log(renderSessionTranscript(entries));
-        return;
-      }
-
-      const auth = getAuthContextOrThrow();
-
-      const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
-        workspace: options.workspace,
-        linkWorkspaceId,
-        offline: options.offline,
-        reason: `session.history.resolve:${sessionId}`,
-      });
-      await withWorkspaceManager(
-        auth,
-        workspace,
-        async (manager) => {
-          await syncSessionReadData(
-            manager,
-            sessionId,
-            options.offline,
-            `session.history:${sessionId}`
-          );
-          await resolveSessionMetaOrThrow(manager, sessionId);
-          const backend = await openSessionReadPort(manager, sessionId);
-          const { total, hasMore, entries } = await readSessionTranscript(backend, {
-            all: options.all,
-            limit: options.limit,
-            reverse: options.reverse,
-          });
-
-          if (outputMode === 'json') {
-            printJson({
-              ok: true,
-              workspaceId: workspace.id,
-              sessionId,
-              ...(total === undefined ? {} : { total }),
-              hasMore,
-              returned: entries.length,
-              entries,
-            });
-            return;
-          }
-
-          if (outputMode === 'jsonl') {
-            for (const entry of entries) {
-              printJson({
-                workspaceId: workspace.id,
-                sessionId,
-                ...entry,
-              });
-            }
-            return;
-          }
-
-          console.log(renderSessionTranscript(entries));
-        },
-        { offline: options.offline }
+        options
       );
+      if (outputMode === 'json') {
+        printJson({
+          ok: true,
+          workspaceId,
+          sessionId,
+          total,
+          hasMore,
+          returned: entries.length,
+          entries,
+        });
+      } else if (outputMode === 'jsonl') {
+        for (const entry of entries) printJson({ workspaceId, sessionId, ...entry });
+      } else {
+        console.log(renderSessionTranscript(entries));
+      }
     });
   });
 

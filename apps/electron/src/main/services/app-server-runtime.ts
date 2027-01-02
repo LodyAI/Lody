@@ -156,6 +156,7 @@ export interface HostControlLike {
 export interface AuthIdentitySource {
   getCachedSessionIdentity(): { userId: string | null; generation: number }
   getVerifiedSessionAccountId?(): string | null
+  getCachedBootstrapSession?(): { token: string; userId: string | null } | null
   subscribeCachedSessionIdentity?(listener: () => void): () => void
   getSessionToken?(options?: unknown, signal?: AbortSignal): Promise<string | null>
   getBootstrapSession?(
@@ -571,7 +572,10 @@ export class AppServerRuntime {
           'LODY_SERVER_URL',
           'SITE_URL',
           'LODY_LORO_STREAMS_BASE_URL',
-          'LODY_DESKTOP_SELFHOST_ORIGIN'
+          'LODY_DESKTOP_SELFHOST_ORIGIN',
+          // Only this desktop may lend its Host lease, and only through the overrides below.
+          'LODY_HOST_LEASE_INSTANCE_ID',
+          'LODY_HOST_LEASE_PID'
         ]) {
           delete spawnEnv[key]
         }

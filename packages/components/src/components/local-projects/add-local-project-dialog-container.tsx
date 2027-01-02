@@ -1,4 +1,4 @@
-import { useCallback, useMemo } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useAtomValue } from 'jotai';
 import { toast } from '@/lib/toast';
@@ -29,6 +29,8 @@ import {
   type RemoteDirectoryPickerMachine,
 } from './add-local-project-dialog';
 import { buildAddLocalProjectMachineOptions } from './local-project-machine-options';
+import { canAddProjectsToPickerMachine } from './use-remote-directory-picker';
+import { useSystemFolderPicker } from './use-system-folder-picker';
 
 function normalizeResponse<T>(
   response: LocalProjectControlResponse | null,
@@ -267,6 +269,25 @@ export interface AddLocalProjectDialogContainerProps {
   onLocated?: (info: { machineId: MachineId; localProjectId: LocalProjectId }) => void;
 }
 
+/**
+ * Where adding a folder starts: in the operating system's own dialog when the
+ * folder can only be on this computer, in the picker otherwise.
+ */
+export function resolveAddFolderRoute({
+  machines,
+  initialMachineId,
+  systemMachineId,
+}: {
+  machines: readonly RemoteDirectoryPickerMachine[];
+  initialMachineId?: MachineId | null;
+  systemMachineId: MachineId | null;
+}): 'system' | 'dialog' {
+  if (!systemMachineId) return 'dialog';
+  if (initialMachineId) return initialMachineId === systemMachineId ? 'system' : 'dialog';
+  const addable = machines.filter((machine) => canAddProjectsToPickerMachine(machine));
+  return addable.length === 1 && addable[0]?.id === systemMachineId ? 'system' : 'dialog';
+}
+
 export function AddLocalProjectDialogContainer({
   open,
   onOpenChange,
@@ -276,15 +297,43 @@ export function AddLocalProjectDialogContainer({
 }: AddLocalProjectDialogContainerProps) {
   const isMobile = useIsMobile();
   const controller = useAddLocalProjectController(onAdded, onLocated);
+  const { machines, machinesLoading } = controller;
+  const systemPicker = useSystemFolderPicker({
+    addProject: controller.ops.addProject,
+    onAdded: controller.onAdded,
+    onLocateRegistered: controller.onLocateRegistered,
+  });
+
+  // Settled once per opening, when the machines are known, so a machine that
+  // comes online later never swaps one dialog for the other.
+  const [route, setRoute] = useState<'system' | 'dialog' | null>(null);
+  if (!open && route !== null) setRoute(null);
+  if (open && route === null && !machinesLoading) {
+    setRoute(
+      resolveAddFolderRoute({
+        machines,
+        initialMachineId,
+        systemMachineId: systemPicker?.machineId ?? null,
+      })
+    );
+  }
+  useEffect(() => {
+    if (route !== 'system') return;
+    onOpenChange(false);
+    systemPicker?.open();
+    // Only the routing decision opens the dialog; `open` ignores a repeat.
+    // oxlint-disable-next-line react-hooks/exhaustive-deps
+  }, [route]);
 
   return (
     <AddLocalProjectDialog
-      open={open}
+      open={open && route !== 'system'}
       onOpenChange={onOpenChange}
       isMobile={isMobile}
-      machines={controller.machines}
-      machinesLoading={controller.machinesLoading}
+      machines={machines}
+      machinesLoading={machinesLoading}
       initialMachineId={initialMachineId}
+      systemPicker={systemPicker}
       ops={controller.ops}
       onAdded={controller.onAdded}
       onLocateRegistered={controller.onLocateRegistered}

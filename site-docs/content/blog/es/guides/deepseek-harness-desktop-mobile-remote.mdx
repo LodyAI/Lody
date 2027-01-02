@@ -1,13 +1,13 @@
 ---
 title: "DeepSeek Harness en escritorio, móvil y hosts compartidos"
 date: 2026-12-28
-description: "Descarga la aplicación oficial de escritorio de DeepSeek Harness, conecta tu móvil a dsh web con Tailscale y emparejamiento por QR, o compara ds-harness-remote, Liveshare y Lody."
+description: "Descarga la app de escritorio de DeepSeek Harness, conecta tu móvil con Tailscale y QR o compara ds-harness-remote, Liveshare y Lody."
 image: /_docs-assets/deepseek-harness-remote/cover.jpg
 imageAlt: "Diagrama de una estación de trabajo ejecutando DeepSeek Harness conectada a un móvil, un segundo ordenador y un compañero de equipo."
 tag: Guía
 ---
 
-*Nota de transparencia: desarrollamos Lody.*
+*Última revisión: diciembre de 2026. Nota de transparencia: desarrollamos Lody.*
 
 ¿Necesitas DeepSeek Harness (`@deepseek-ai/dsh`) en local en un solo equipo? Instala la **aplicación oficial de escritorio** desde la [página de descargas de DeepSeek](https://www.deepseek.com/en/download/) (macOS, Windows y Linux x64 AppImage; los enlaces de iOS y Android de esa página son para la app de chat de DeepSeek, no para un cliente remoto de Harness).
 
@@ -327,3 +327,9 @@ Diferencias clave frente a Claude Code y Codex sobre ACP (matriz completa en [So
 - **Clientes y modo solo local:** Los clientes de escritorio, CLI, iOS y Android tienen licencia Apache 2.0. Los instaladores precompilados de escritorio usan espacios de trabajo alojados; compilar el target `local` desde [LodyAI/Lody](https://github.com/LodyAI/Lody) funciona en local sin cuenta en la nube y sin límites de sesiones.
 - **Privacidad de la sincronización alojada:** El emparejamiento multihost, el acceso móvil y el uso compartido en vivo en equipo usan espacios de trabajo alojados. En los **espacios de trabajo alojados estándar** (usados en esta guía), las transcripciones sincronizadas y los diffs viajan por TLS y se almacenan de forma legible por el servidor en los servidores de Lody ([Política de privacidad](/es/privacy/)). Los espacios de trabajo cifrados son independientes y Plus no los activa automáticamente ([Precios](/es/price/)). El backend de sincronización aún no se puede autoalojar.
 - **Precios:** Los tokens de API del modelo los factura directamente tu proveedor (BYOK). El plan alojado **Free** incluye 2 espacios de trabajo, 200 sesiones por espacio de trabajo, turnos ilimitados, acceso móvil y hasta 3 miembros. **Plus** cuesta 8 $/asiento/mes con facturación anual (10 $/asiento/mes mensual) y elimina los límites de sesiones y miembros; los compañeros adicionales en Plus se facturan por asiento ([Precios](/es/price/)).
+
+## Guías relacionadas
+
+- [Controla Claude Code y Codex desde tu móvil](/es/blog/guides/remote-control-claude-code-codex-from-phone/) — Compara apps oficiales, SSH + tmux, Happy y Lody para revisar diffs y aprobar permisos.
+- [Cambiar entre Claude Code, Codex y Antigravity](/es/blog/guides/switch-claude-code-codex-antigravity/) — Continúa en la misma conversación y worktree cuando alcanzas el límite de uso.
+- [Cómo orquestar cualquier agente de código en Lody](/es/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/) — Coordina varios agentes o sesiones paralelas en worktrees aislados desde un solo chat.

@@ -158,12 +158,9 @@ import {
   terminalDockCanCreateAtom,
   terminalDockOpenAtom,
 } from '@/components/terminal/terminal-controller';
-import { isElectronRenderer, isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
-import {
-  useMacTrafficLightRowPadStyle,
-  useWindowsCaptionPadStyle,
-  useWindowsCaptionRowPadStyle,
-} from '@/ui/window-drag-region';
+import { useMacWindowControlsOverPage } from '@/hooks/use-mac-window-controls';
+import { isElectronRenderer } from '@/lib/electron';
+import { useWindowsCaptionPadStyle } from '@/ui/window-drag-region';
 import {
   getZenAwarePanelToggleState,
   mainPageAtWindowEdgeAtom,
@@ -210,6 +207,11 @@ import {
 } from '@/atoms/doc-meta';
 import { sessionLiveStatusAtomFamily } from '@/atoms/presence';
 import { sessionProjectMemberSelectionAtomFamily } from '@/atoms/session-project-member-selection';
+import {
+  BotFollowingButton,
+  BotHostCrumb,
+  useHostBotId,
+} from '@/components/bot/bot-hosted-session';
 import { SessionTabBar, type ViewerTabItem } from './session-tab-bar';
 import {
   getSideChatLauncherState,
@@ -459,7 +461,10 @@ import {
 import { useCodeCollabRequestedRole } from '@/hooks/use-code-collab-requested-role';
 import { resolveEffectiveCodeCollabWorkspaceId } from '@/lib/code-collab-workspace-id';
 import { LoadingPlaceholder } from '@/components/loading-placeholder';
-import { DesktopSessionDetailLayout } from './desktop-session-detail-layout';
+import {
+  DesktopSessionDetailLayout,
+  useDesktopConversationHeaderStyle,
+} from './desktop-session-detail-layout';
 import { TerminalDockHost } from '@/components/terminal-dock-host';
 import {
   resolveSessionDetailPresenceState,
@@ -954,7 +959,7 @@ const detailStyles = stylex.create({
       insetBlock: 0,
       left: 0,
       zIndex: 21,
-      width: '1px',
+      width: 'var(--lody-pane-divider-width, 1px)',
       pointerEvents: 'none',
       backgroundColor: 'hsl(var(--border) / 0.7)',
       transformOrigin: 'left',
@@ -1006,13 +1011,6 @@ const detailStyles = stylex.create({
     overflow: 'hidden',
   },
   sideTabBar: {
-    height: '44px',
-    borderBottomWidth: '1px',
-    borderBottomStyle: 'solid',
-    borderBottomColor: {
-      default: 'hsl(var(--border) / 0.5)',
-      [stylex.when.ancestor('[data-lody-action-active="true"]')]: 'hsl(var(--primary))',
-    },
     backgroundColor: 'hsl(var(--background))',
   },
   parentActiveScope: {
@@ -1020,9 +1018,6 @@ const detailStyles = stylex.create({
       default: null,
       [stylex.when.ancestor('[data-lody-action-active="true"]')]: 'inset 0 -1px 0 var(--primary)',
     },
-  },
-  topBarHeight: {
-    height: '44px',
   },
   topBarMacInset: {
     paddingInlineStart: '4.5rem',
@@ -1352,6 +1347,42 @@ function SessionChatSurface({
   );
 }
 
+/**
+ * Isolates left-sidebar visibility and macOS titlebar inset subscriptions so
+ * toggling the navigation sidebar only re-renders the tab bar instead of the
+ * enclosing `SessionDetail` tree.
+ */
+function SessionDetailTopBar({
+  hostBotId,
+  xstyle,
+  ...tabBarProps
+}: Omit<Parameters<typeof SessionTabBar>[0], 'leftSlot'> & {
+  hostBotId?: string | null;
+}) {
+  const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
+  const hasMacOSTitlebarInset = useMacWindowControlsOverPage();
+  const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
+  const leftSidebarExpandButton = isLeftSidebarHidden ? (
+    <SidebarHistoryControls onToggleSidebar={() => showNavigationSidebar()} />
+  ) : null;
+  return (
+    <SessionTabBar
+      {...tabBarProps}
+      leftSlot={
+        hostBotId ? (
+          <>
+            {leftSidebarExpandButton}
+            <BotHostCrumb botId={hostBotId} />
+          </>
+        ) : (
+          leftSidebarExpandButton
+        )
+      }
+      xstyle={[xstyle, isLeftSidebarHidden && hasMacOSTitlebarInset && detailStyles.topBarMacInset]}
+    />
+  );
+}
+
 const SessionDetail = ({
   sessionId,
   urlTab,
@@ -1384,21 +1415,8 @@ const SessionDetail = ({
   const setZenLayoutMode = useSetAtom(zenLayoutModeAtom);
   const hidesBillingUi = isMobile || isNativeAppShell();
   const { openSettings } = useOpenSettings();
-  const isElectronFullscreen = useElectronFullscreen();
   const windowsCaptionPadStyle = useWindowsCaptionPadStyle();
-  const windowsCaptionRowPadStyle = useWindowsCaptionRowPadStyle();
-  const windowsCaptionBorderedRowPadStyle = useWindowsCaptionRowPadStyle({
-    bottomBorder: true,
-  });
-  const macTrafficLightRowPadStyle = useMacTrafficLightRowPadStyle({
-    insideWorkspaceFrame: true,
-    includeDesktopWeb: true,
-  });
-  const macTrafficLightBorderedRowPadStyle = useMacTrafficLightRowPadStyle({
-    bottomBorder: true,
-    insideWorkspaceFrame: true,
-    includeDesktopWeb: true,
-  });
+  const headerStyle = useDesktopConversationHeaderStyle();
   const [desktopToolbarContainer, setDesktopToolbarContainer] = useState<HTMLElement | null>(null);
   const chatRefsMap = useRef<
     Map<string, SessionChatInterfaceHandle | DraftSessionChatInterfaceHandle | null>
@@ -1664,9 +1682,6 @@ const SessionDetail = ({
   const workspaceSlug = routeTargetWorkspaceSlug ?? atomWorkspaceSlug;
   const pendingSessionLink = useAtomValue(pendingSessionLinkAtom);
   const clearPendingSessionLink = useSetAtom(pendingSessionLinkAtom);
-  // Hidden sidebar and no pinned Today in front: this page owns the window's left edge.
-  const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
-  const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
   const exportAllowed = useWorkspaceFeature('export');
   const previewAllowed = useWorkspaceFeature('remote-preview');
   const runtimeInitializing = useAtomValue(runtimeInitializingAtom);
@@ -2252,11 +2267,15 @@ const SessionDetail = ({
   // Active session doc sync state for the visible top headers. The header
   // spinner only covers active catch-up (degraded states surface in the
   // composer status strip), with a short delay against session-switch flicker.
+  // Match `SessionChatInterface`: never acquire or sync a fork target room
+  // while its `session/fork` RPC is still in flight (`requesting`).
+  const activeTabOptimisticFork = useOptimisticForkRecord(activeSessionTabId ?? sessionId);
+  const isActiveTabOptimisticForkRequesting = activeTabOptimisticFork?.status.kind === 'requesting';
   const {
     syncState: activeSessionDocSyncState,
     forkBlockedByAgentSwitch: activeTabDocForkBlockedByAgentSwitch,
   } = useSessionDocSyncState(activeSessionTabId ?? sessionId, {
-    enabled: activeSessionTabId !== null,
+    enabled: activeSessionTabId !== null && !isActiveTabOptimisticForkRequesting,
   });
   const activeSessionDocIsSyncing = useDelayedFlag(
     activeSessionTabId !== null && isSyncingRoomSyncState(activeSessionDocSyncState),
@@ -2397,7 +2416,9 @@ const SessionDetail = ({
       fileDiffsByTurn,
     },
   } = useSessionDiffSummary(activeSessionTabId ?? sessionId, {
-    enabled: activeSessionTabId !== null || activeDraftTab !== null || isEmptyConversation,
+    enabled:
+      !isActiveTabOptimisticForkRequesting &&
+      (activeSessionTabId !== null || activeDraftTab !== null || isEmptyConversation),
     fileProvider: activeSessionFileProvider,
     fileProviderPending: activeSessionDiffOrTreePending,
     refreshChanges: isChangesSidebarActive || mobileDiffState?.view === 'files',
@@ -5050,12 +5071,10 @@ const SessionDetail = ({
         const resolution = await resolveSessionFileProviderOpenPath(
           activeSessionFileProvider,
           openingPath
-        ).catch(
-          (): SessionFileProviderOpenPathResolution => ({
-            path: openingPath,
-            redirected: false,
-          })
-        );
+        ).catch((): SessionFileProviderOpenPathResolution => ({
+          path: openingPath,
+          redirected: false,
+        }));
         if (request !== fileLinkRequestSeqsRef.current.get(destinationKey)) return;
         const resolvedFilePath = resolution.path;
 
@@ -5153,12 +5172,10 @@ const SessionDetail = ({
           const resolution = await resolveSessionFileProviderOpenPath(
             activeSessionFileProvider,
             tab.filePath
-          ).catch(
-            (): SessionFileProviderOpenPathResolution => ({
-              path: tab.filePath,
-              redirected: false,
-            })
-          );
+          ).catch((): SessionFileProviderOpenPathResolution => ({
+            path: tab.filePath,
+            redirected: false,
+          }));
           if (!resolution.redirected || resolution.path === tab.filePath) {
             return { tab, next: tab };
           }
@@ -5734,22 +5751,18 @@ const SessionDetail = ({
     });
     const combined: SessionSidePanelTabItem[] = [
       ...instanceTabs,
-      ...visibleSideSessions.map(
-        (sideSession): SessionSidePanelTabItem => ({
-          id: getSideSessionPanelTabId(sideSession.id),
-          label: sideSession.title?.trim() || t('sessions.detailTabs.sideSession', 'Side Chat'),
-          kind: 'session',
-          closeable: !isWorkspaceArchived,
-          pending: closingSideSessionIds.has(sideSession.id),
-        })
-      ),
-      ...viewerTabItems.map(
-        (tab): SessionSidePanelTabItem => ({
-          ...tab,
-          kind: tab.type === 'url' ? 'browser' : tab.type,
-          closeable: true,
-        })
-      ),
+      ...visibleSideSessions.map((sideSession): SessionSidePanelTabItem => ({
+        id: getSideSessionPanelTabId(sideSession.id),
+        label: sideSession.title?.trim() || t('sessions.detailTabs.sideSession', 'Side Chat'),
+        kind: 'session',
+        closeable: !isWorkspaceArchived,
+        pending: closingSideSessionIds.has(sideSession.id),
+      })),
+      ...viewerTabItems.map((tab): SessionSidePanelTabItem => ({
+        ...tab,
+        kind: tab.type === 'url' ? 'browser' : tab.type,
+        closeable: true,
+      })),
     ];
     return orderSidePanelTabs(combined, sidePanelTabOrder);
   }, [
@@ -6451,12 +6464,20 @@ const SessionDetail = ({
         : null,
     [activeSideSessionId, visibleSideSessions]
   );
-  useEffect(() => {
-    if (!effectiveActiveSideSessionId || mountedSideSessionIds.has(effectiveActiveSideSessionId)) {
-      return;
-    }
-    setMountedSideSessionIds((current) => new Set(current).add(effectiveActiveSideSessionId));
-  }, [effectiveActiveSideSessionId, mountedSideSessionIds]);
+  // Mount a newly selected Side Chat in the same commit (matching
+  // `mountedChatSessionIds` for top child tabs) so opening it never paints a
+  // blank frame before mounting.
+  if (
+    !isMobile &&
+    effectiveActiveSideSessionId !== null &&
+    !mountedSideSessionIds.has(effectiveActiveSideSessionId)
+  ) {
+    setMountedSideSessionIds((current) =>
+      current.has(effectiveActiveSideSessionId)
+        ? current
+        : new Set(current).add(effectiveActiveSideSessionId)
+    );
+  }
   useEffect(() => {
     if (
       !docMetaCacheReady ||
@@ -7426,6 +7447,7 @@ const SessionDetail = ({
     }`
   );
 
+  const hostBotId = useHostBotId();
   const sidebarToggleButton = useMemo(
     () => (
       <Button
@@ -7735,7 +7757,6 @@ const SessionDetail = ({
         saveRequestSeq={viewerTabSaveStates[tab.id]?.saveRequestSeq ?? 0}
         copyMarkdownRequestSeq={viewerTabSaveStates[tab.id]?.copyMarkdownRequestSeq ?? 0}
         sessionLinksEnabled={!!handleNavigateSession}
-        defaultHtmlPreview={isMobile}
         defaultReadOnly={isMobile}
         preferNativeMarkdownSelection={isMobile}
         onAddSelectionToChat={
@@ -8805,6 +8826,18 @@ const SessionDetail = ({
                     onToggleVisualAnnotationInChat={(reference) =>
                       handleTogglePreviewAnnotationInChat(activeBrowserSession.id, reference)
                     }
+                    onAddSelectionToChat={
+                      activeBrowserSession.isArchived
+                        ? undefined
+                        : (selection) => {
+                            const chat = chatRefsMap.current.get(activeBrowserSession.id);
+                            return !closedConversationIds.has(activeBrowserSession.id) &&
+                              chat &&
+                              'addDocumentSelection' in chat
+                              ? chat.addDocumentSelection(selection)
+                              : false;
+                          }
+                    }
                     leadingSlot={
                       <Button
                         type="button"
@@ -8952,10 +8985,6 @@ const SessionDetail = ({
       </PrLinkProvider>
     );
   }
-
-  // Traffic lights auto-hide in native fullscreen — no inset to reserve then.
-  const hasMacOSTitlebarInset =
-    !isNativeAppShell() && isMacOSElectronRenderer() && !isElectronFullscreen;
 
   // Viewers and side chats render their own absolutely positioned surfaces on
   // top; the fixed-panel body only shows when neither owns the panel.
@@ -9126,6 +9155,18 @@ const SessionDetail = ({
         onToggleVisualAnnotationInChat={(reference) =>
           handleTogglePreviewAnnotationInChat(browserSession.id, reference)
         }
+        onAddSelectionToChat={
+          browserSession.isArchived
+            ? undefined
+            : (selection) => {
+                const chat = chatRefsMap.current.get(browserSession.id);
+                return !closedConversationIds.has(browserSession.id) &&
+                  chat &&
+                  'addDocumentSelection' in chat
+                  ? chat.addDocumentSelection(selection)
+                  : false;
+              }
+        }
       />
     );
   };
@@ -9173,13 +9214,9 @@ const SessionDetail = ({
     ? { main: 64, sidebar: 36 }
     : { main: 56, sidebar: 44 };
 
-  // The hidden sidebar's own header controls: Toggle, Back and Forward.
-  const leftSidebarExpandButton = isLeftSidebarHidden ? (
-    <SidebarHistoryControls onToggleSidebar={() => showNavigationSidebar()} />
-  ) : null;
-
   const desktopHeaderToolbar = (
     <>
+      <BotFollowingButton session={activeSession} />
       <div ref={setDesktopToolbarContainer} />
       {currentWorkspaceId && (
         <PluginSessionActions session={eventRefs(currentWorkspaceId, activeSession).session} />
@@ -9196,7 +9233,7 @@ const SessionDetail = ({
       ? { ...activeSession, isTabClosed: false }
       : activeSession;
   const tabBar = (
-    <SessionTabBar
+    <SessionDetailTopBar
       variant="session"
       parentSession={tabBarParentSession}
       childSessions={visibleChildSessions}
@@ -9211,19 +9248,11 @@ const SessionDetail = ({
       onTabRestore={handleTabRestore}
       onTabReorder={handleSessionTabReorder}
       onMentionSession={handleInsertDroppedSessionMention}
-      leftSlot={leftSidebarExpandButton}
+      hostBotId={hostBotId}
       rightSlot={desktopHeaderToolbar}
       xstyle={[
-        detailStyles.topBarHeight,
+        headerStyle,
         detailStyles.parentActiveScope,
-        isLeftSidebarHidden && hasMacOSTitlebarInset && detailStyles.topBarMacInset,
-        // The macOS traffic lights sit over the LEFT sidebar (or, when it is
-        // collapsed, over the horizontally-cleared `pl-[4.5rem]` gap below),
-        // never over this top bar. The row begins below WorkspaceCard's thin
-        // top rim, so its frame-aware pad lifts controls onto the same y=23
-        // centreline without removing their visual clearance from the card.
-        macTrafficLightRowPadStyle,
-        windowsCaptionRowPadStyle,
         !isSidebarVisible && windowsCaptionPadStyle,
       ]}
     />
@@ -9604,8 +9633,7 @@ const SessionDetail = ({
   });
 
   // White reading surface (not bg-sidebar): the file editor/monaco canvas is
-  // pure white, so a gray panel shell left a two-tone mismatch. Full-bleed
-  // panel with a left hairline against the conversation.
+  // pure white, so a gray panel shell left a two-tone mismatch.
   const desktopSecondaryPanel = (
     <div
       data-lody-session-tab-region="side-panel"
@@ -9648,11 +9676,8 @@ const SessionDetail = ({
         endSlot={sidebarToggleButton}
         xstyle={[
           detailStyles.sideTabBar,
-          // Right panel is never under the macOS traffic lights (top-left) —
-          // it must not reserve the titlebar inset the left sidebar needs. It
-          // still shares the traffic-light centerline with the main tab bar.
-          macTrafficLightBorderedRowPadStyle,
-          windowsCaptionBorderedRowPadStyle,
+          headerStyle,
+          detailStyles.parentActiveScope,
           windowsCaptionPadStyle,
         ]}
       />

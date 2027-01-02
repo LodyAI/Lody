@@ -1,4 +1,5 @@
 import { leaseMetaPeer, destroyWorkspaceRepo } from '@lody/shared/meta-peer-lease';
+import { deferred } from '@/utils/managed-runtime';
 import { cliStreamsHost } from '@/utils/streams-attribution';
 import { streamsClientHeader } from '@lody/shared/streams-attribution';
 import type { PluginRuntime } from '../../plugins/plugin-runtime';
@@ -14,19 +15,34 @@ import {
 import { isNativeMigrationDeferred } from '@lody/shared/native-legacy-backlog';
 import { createHistoryWriter } from '@lody/shared/history-writer';
 import { createSessionControlPlaneMirror } from '@lody/shared/session-control-plane';
-import { isNativeSessionDocId } from '@lody/shared/native-workspace-meta-ipc';
+import { isNativeFlockDocId, isNativeSessionDocId } from '@lody/shared/native-workspace-meta-ipc';
 import { Cause, Effect, Semaphore } from 'effect';
 import { isDeepStrictEqual } from 'node:util';
 import { reportIfLoroMemoryLimit } from './wasm-memory-recovery';
+import { reportIfWasmFault } from './wasm-runtime-health';
 import type { CliE2eeWorkspaceLegacy } from '../e2ee/workspace-legacy';
 import { projectRunMetaPatch } from '@/session/project-run-state';
 import type { LodyRateLimitsCapability } from 'acp-extension-core';
 import { terminalNotificationSchema, type TerminalNotification } from '@lody/shared/notifications';
 import { createSessionAgentWrites, type SessionAgentWrites } from './session-agent-writes';
 import { WorkspaceCatalogSyncLegacy } from './workspace-catalog-sync-legacy';
-import { createSessionBackend, disposeSessionBackend } from '@/session/session-backend';
+import {
+  createSessionBackend,
+  disposeSessionBackend,
+  queueSourceFingerprint,
+} from '@/session/session-backend';
+import {
+  isLoroSessionBusy,
+  isSessionReplicaBusy,
+  SESSION_LIST_REFRESH_LIMIT,
+  type SessionListRead,
+} from '@/session/session-execution';
 import { getLoroSessionHistoryStreamId } from '@lody/shared';
-import { nativeNamespaceRemote, type NativeRoostRepoClient } from '@lody/shared/node/native-repo';
+import {
+  nativeNamespaceRemote,
+  pullNativeRooms,
+  type NativeRoostRepoClient,
+} from '@lody/shared/node/native-repo';
 import {
   createNativeRoostSessionServices,
   guardRemoteEncryptedNativeRoostServices,
@@ -108,6 +124,7 @@ import {
   shouldRenewAcpCapabilityFetchTime,
   isAliveDocMetaRecord,
   isLoroRepoDocDeleted,
+  hasOwnedInputMarker,
   hasPendingUserTurnActivation,
   NEW_SESSION_HISTORY_BACKEND,
   LEGACY_SESSION_HISTORY_BACKEND,
@@ -125,7 +142,6 @@ import {
   readMachineFlockRowsFromFlock,
   getMachineFlockAgentConfigs,
   isBuiltinAgentType,
-  resolveSessionHistoryStatus,
   writeMachineFlockRowToFlock,
   clearProviderRateLimitsFromFlock,
   writeSorbetStoreMirrorToFlock,
@@ -200,6 +216,7 @@ import {
   setFieldTo,
   type LoroSessionData,
   type SessionTurn,
+  type SessionTurnRead,
 } from '@lody/shared/session-data';
 import { sanitizeUrlForLogging } from '@/utils/log-sanitize';
 import { resolveProxyAgent } from '@/utils/proxy';
@@ -207,6 +224,8 @@ import type { RateLimit } from 'acp-extension-core';
 import type { RemoteCursorStore } from '@loro-dev/streams-crdt';
 import {
   createCliSqliteRepoStore,
+  readDurableUpdate,
+  createStoredSessionListReader,
   cliMetaPeers,
   getLoroRepoStorageBaseDir,
   hasPersistedCatalogRemoteState,
@@ -234,7 +253,7 @@ import {
   getBoundMachineAgentStore,
   openMachineAgentRows,
 } from '@/lib/machine-agent-rows';
-import type { MachineAgentStore } from '@/lib/machine-agent-store';
+import { MachineAgentPublishBreaker, type MachineAgentStore } from '@/lib/machine-agent-store';
 import { installCliHttpGlobalDispatcher } from '@/utils/http-transport';
 import { DocumentReadDeadline } from '@/utils/document-read';
 import { createCliStreamsTransport } from './streams-transport';
@@ -577,6 +596,26 @@ export type LoroRepoPersistReason =
  * attempt can finish and land in the replica.
  */
 export const TRANSIENT_DOC_ROOM_RETAIN_MS = 150_000;
+
+type SessionRoomBridge = {
+  /** Settles after release, including pre-join cancellation or a failed sync. */
+  readonly done: Promise<void>;
+  readonly cancel: () => void;
+  /** Only the first foreground read can spend the bridge's wait budget. */
+  readonly waitForSync: (timeoutMs: number) => Promise<void>;
+};
+
+type TransientSessionRead =
+  | { readonly remoteSyncTimeoutMs: number }
+  | SessionListRead
+  | { readonly snapshot: true };
+
+// A foreground read lends only its initialized replica. Stop admitting readers
+// before draining the current ones, then the sole owner can destroy the wrapper.
+type TransientSessionView = {
+  readonly ready: Promise<SessionDocument | undefined>;
+  readonly readers: Set<Promise<boolean>>;
+};
 
 /**
  * The first frame outside the manager in a stack captured synchronously on entry,
@@ -2364,6 +2403,7 @@ export class LoroDocumentManager {
       sessionHistoryFactory?: SessionBackendFactory;
       ownerHistoryRouter?: SessionBackendFactory;
       onStorageWriteFailure?: (error: Error) => void;
+      onDuplicateMachineChange?: (duplicate: boolean) => void;
     } = {}
   ): Promise<LoroDocumentManager> {
     // Configure the CLI's global HTTP dispatcher once (proxy/H2/diagnostics). This
@@ -2527,6 +2567,7 @@ export class LoroDocumentManager {
       // Streams sink is attached later by the remote bridge.
       presenceRuntime = await createCliPresenceRuntimeLegacy(workspaceId, {
         minimal: !!options.encryptedWorkspace,
+        onDuplicateMachineChange: options.onDuplicateMachineChange,
       });
       const machineMonitorRuntime = new CliMachineMonitorRuntime({ workspaceId, logger });
       const promptSuggestions = new CliPromptSuggestions(workspaceId, logger);
@@ -2773,15 +2814,10 @@ export class LoroDocumentManager {
         logger: this.logger,
         isDocActive: (docId) => {
           const sessionId = getSessionIdFromRoomId(docId);
-          if (
-            sessionId &&
-            (this.sessions.has(sessionId) ||
-              this.pendingSessionDocs.has(sessionId) ||
-              this.sessionDocCleanup.has(sessionId))
-          ) {
-            return true;
-          }
-          return this.localDocRoomBridges.has(docId);
+          return (
+            this.isTransientDocOwned(docId, sessionId) ||
+            (sessionId !== null && this.sessionDocCleanup.has(sessionId))
+          );
         },
       });
     } else {
@@ -3121,6 +3157,7 @@ export class LoroDocumentManager {
       (sessionId !== null &&
         (this.sessions.has(sessionId) || this.pendingSessionDocs.has(sessionId))) ||
       this.localDocRoomBridges.has(docId) ||
+      this.listRefreshes.has(docId) ||
       this.localRendererDocRooms.has(docId)
     );
   }
@@ -3387,6 +3424,37 @@ export class LoroDocumentManager {
       readTimeoutEnv('LODY_LORO_SYNC_MACHINE_FLOCK_TIMEOUT_MS', SYNC_CONFIRMATION_TIMEOUT_MS);
     const timeoutMessage = `Timeout waiting for Flock document sync (doc=${flockDocId})`;
 
+    if (this.nativeRepoClient && isNativeFlockDocId(this.workspaceId, flockDocId)) {
+      const hasRemote =
+        nativeNamespaceRemote(this.nativeRepoClient, this.workspaceId) !== undefined;
+      if (!hasRemote) {
+        if (
+          options.requireRemoteConfirmation &&
+          (this.streamsTokens !== null || this.remoteStreamsGeneration > 0)
+        ) {
+          throw new FlockSyncUnavailableError({
+            message: 'No remote Streams route confirmed Flock synchronization',
+            reason: 'no-route',
+          });
+        }
+        return;
+      }
+      await this.repo.openFlockDoc(flockDocId);
+      const pulled = await pullNativeRooms(
+        this.nativeRepoClient,
+        this.workspaceId,
+        [{ kind: 'flock', id: flockDocId }],
+        timeoutMs
+      );
+      if (!pulled) {
+        throw new FlockSyncUnavailableError({
+          message: `Flock document sync failed for ${flockDocId} (${reason}): native pull did not complete`,
+          reason: 'no-route',
+        });
+      }
+      return;
+    }
+
     let activeSync = this.activeFlockDocSyncs.get(flockDocId);
     if (!activeSync) {
       const generation = this.remoteStreamsGeneration;
@@ -3520,18 +3588,13 @@ export class LoroDocumentManager {
   private pendingSessionDocs = new Map<SessionId, Promise<SessionDocument>>();
   private readonly localDocRoomHydrateQueue = new ConcurrentQueue<string>(4);
   private readonly localDocOwnershipChains = new Map<string, Promise<void>>();
-  private localDocRoomBridgeGeneration = 0;
+  private storedListReader?: ReturnType<typeof createStoredSessionListReader>;
+  private nextListRefresh = 0;
+  private readonly transientSessionViews = new Map<SessionId, TransientSessionView>();
   private cleaningUp = false;
-  private localDocRoomBridges = new Map<
-    string,
-    {
-      sub: RepoRoomSubscription | null;
-      cancel: () => void;
-      canceled: Promise<void>;
-      /** A read already waited its full bound for this room's first sync. */
-      syncWaitExpired?: boolean;
-    }
-  >();
+  private readonly localDocRoomBridges = new Map<string, SessionRoomBridge>();
+  // A canceled SDK join still occupies its slot until the late lease returns.
+  private readonly listRefreshes = new Set<string>();
   private localFlockRoomBridges = new Map<
     string,
     {
@@ -3539,99 +3602,27 @@ export class LoroDocumentManager {
     }
   >();
   /** Doc rooms a local renderer currently subscribes to; their docs stay loaded. */
-  private readonly localRendererDocRooms = new Set<string>();
+  private readonly localRendererDocRooms = new Map<string, symbol>();
 
   private handleLocalDocRoomJoin(docId: string): void {
-    this.localRendererDocRooms.add(docId);
+    const ticket = Symbol();
+    this.localRendererDocRooms.set(docId, ticket);
     const sessionId = getSessionIdFromRoomId(docId);
-    if (
-      !sessionId ||
-      this.cleaningUp ||
-      this.sessions.has(sessionId) ||
-      this.pendingSessionDocs.has(sessionId) ||
-      this.localDocRoomBridges.has(docId)
-    ) {
-      return;
-    }
-
-    let cancel!: () => void;
-    const canceled = new Promise<void>((resolve) => {
-      cancel = resolve;
-    });
-    const bridge = { sub: null as RepoRoomSubscription | null, cancel, canceled };
-    const generation = this.localDocRoomBridgeGeneration;
-    this.localDocRoomBridges.set(docId, bridge);
-
+    if (!sessionId || this.cleaningUp || this.localDocRoomBridges.has(docId)) return;
     void this.localDocRoomHydrateQueue
-      .enqueue(
-        docId,
-        async () =>
-          await this.withLocalDocOwnership(docId, async () => {
-            if (
-              this.cleaningUp ||
-              generation !== this.localDocRoomBridgeGeneration ||
-              this.localDocRoomBridges.get(docId) !== bridge ||
-              this.sessions.has(sessionId) ||
-              this.pendingSessionDocs.has(sessionId)
-            ) {
-              return;
-            }
-
-            let sub: RepoRoomSubscription | null = null;
-            let timer: NodeJS.Timeout | undefined;
-            const bound = new Promise<'stop'>((resolve) => {
-              timer = setTimeout(() => resolve('stop'), TRANSIENT_DOC_ROOM_RETAIN_MS);
-              timer.unref?.();
-            });
-            const canceled = bridge.canceled.then(() => 'stop' as const);
-            try {
-              const joinPromise = this.repo.joinDocRoom(docId);
-              void joinPromise.catch(() => {});
-              const joined = await Promise.race([
-                joinPromise.then((room) => ({ kind: 'joined' as const, room })),
-                canceled.then((stop) => ({ kind: stop })),
-                bound.then((stop) => ({ kind: stop })),
-              ]);
-              if (joined.kind === 'stop') {
-                void joinPromise.then(
-                  (lateSub) => {
-                    lateSub.unsubscribe();
-                  },
-                  () => {}
-                );
-                return;
-              }
-              sub = joined.room;
-              if (
-                this.cleaningUp ||
-                generation !== this.localDocRoomBridgeGeneration ||
-                this.localDocRoomBridges.get(docId) !== bridge ||
-                this.sessions.has(sessionId) ||
-                this.pendingSessionDocs.has(sessionId)
-              ) {
-                return;
-              }
-              bridge.sub = sub;
-              // One cloud reconciliation is sufficient. A later active turn is
-              // owned by SessionDispatchWatcher/SessionDocument; keeping this raw
-              // subscription forever would recreate the historical-room leak.
-              await Promise.race([streamsRoomBinding(sub).firstSyncedWithRemote, canceled, bound]);
-            } catch (error: unknown) {
-              this.logger.debug(
-                `[${sessionId}] Local data-plane session cloud reconcile failed: ${formatErrorMessage(error)}`
-              );
-            } finally {
-              clearTimeout(timer);
-              sub?.unsubscribe();
-              if (this.localDocRoomBridges.get(docId) === bridge) {
-                this.localDocRoomBridges.delete(docId);
-              }
-            }
-          })
-      )
+      .enqueue(docId, async () => {
+        // Take the ownership lane only to acquire the bridge. A slow cloud join
+        // must not hold the lane needed by a known-id read or local activation.
+        const bridge = await this.withLocalDocOwnership(docId, async () =>
+          this.localRendererDocRooms.get(docId) === ticket
+            ? this.observeSessionRoom(sessionId, docId, 'renderer')
+            : undefined
+        );
+        await bridge?.done;
+      })
       .catch((error: unknown) => {
         this.logger.debug(
-          `[${sessionId}] Local data-plane session cloud reconcile queue failed: ${formatErrorMessage(error)}`
+          `[${sessionId}] Local data-plane session cloud reconcile failed: ${formatErrorMessage(error)}`
         );
       });
   }
@@ -3639,29 +3630,11 @@ export class LoroDocumentManager {
   private handleLocalDocRoomLeave(docId: string): void {
     this.localRendererDocRooms.delete(docId);
     const sessionId = getSessionIdFromRoomId(docId);
-    if (!sessionId || this.cleaningUp) {
-      return;
-    }
-    this.cancelLocalDocRoomBridge(docId);
-    const generation = this.localDocRoomBridgeGeneration;
+    if (!sessionId || this.cleaningUp) return;
+    const bridge = this.localDocRoomBridges.get(docId);
+    if (bridge) return bridge.cancel();
     void this.localDocRoomHydrateQueue
-      .enqueue(
-        docId,
-        async () =>
-          await this.withLocalDocOwnership(docId, async () => {
-            if (
-              this.cleaningUp ||
-              generation !== this.localDocRoomBridgeGeneration ||
-              this.sessions.has(sessionId) ||
-              this.pendingSessionDocs.has(sessionId) ||
-              this.localDocRoomBridges.has(docId) ||
-              this.localRendererDocRooms.has(docId)
-            ) {
-              return;
-            }
-            await this.unloadDocRoom(docId);
-          })
-      )
+      .enqueue(docId, () => this.releaseTransientDoc(docId))
       .catch((error: unknown) => {
         this.logger.debug(
           `[${sessionId}] Failed to release local data-plane session doc: ${formatErrorMessage(error)}`
@@ -3685,14 +3658,92 @@ export class LoroDocumentManager {
     return result;
   }
 
-  private cancelLocalDocRoomBridge(docId: string): void {
-    const bridge = this.localDocRoomBridges.get(docId);
-    if (!bridge) {
+  /**
+   * One reservation per document, from before join through first sync. A
+   * renderer, a scan and a direct read share it. No scan waits for admission.
+   * Only the registered owner can unsubscribe or request eviction. A late
+   * join must return its own handle without touching a replacement.
+   */
+  private observeSessionRoom(
+    sessionId: SessionId,
+    docId: string,
+    source: 'renderer' | 'list' | 'direct'
+  ): SessionRoomBridge | undefined {
+    const existing = this.localDocRoomBridges.get(docId);
+    if (existing) return existing;
+    if (
+      this.cleaningUp ||
+      this.sessions.has(sessionId) ||
+      this.pendingSessionDocs.has(sessionId) ||
+      (source === 'list' &&
+        (this.listRefreshes.has(docId) || this.listRefreshes.size >= SESSION_LIST_REFRESH_LIMIT))
+    )
       return;
-    }
-    this.localDocRoomBridges.delete(docId);
-    bridge.cancel();
-    bridge.sub?.unsubscribe();
+
+    const { promise: done, resolve } = deferred<void>();
+    let room: RepoRoomSubscription | undefined;
+    let waitExpired = false;
+    const bridge: SessionRoomBridge = {
+      done,
+      waitForSync: async (timeoutMs) => {
+        if (waitExpired || timeoutMs <= 0) return;
+        try {
+          await withTimeout(
+            done,
+            timeoutMs,
+            `Timeout waiting for transient session doc sync (room=${docId})`
+          );
+        } catch (error) {
+          waitExpired = true;
+          this.logger.debug(
+            `[${sessionId}] Transient session read continues from the local replica: ${formatErrorMessage(error)}`
+          );
+        }
+      },
+      cancel: () => {
+        if (this.localDocRoomBridges.get(docId) !== bridge) return;
+        this.localDocRoomBridges.delete(docId);
+        clearTimeout(timer);
+        try {
+          room?.unsubscribe();
+        } catch (error) {
+          this.logger.debug(
+            `[${sessionId}] Failed to release transient room: ${formatErrorMessage(error)}`
+          );
+        } finally {
+          resolve();
+        }
+      },
+    };
+    this.localDocRoomBridges.set(docId, bridge);
+    if (source === 'list') this.listRefreshes.add(docId);
+    const timer = setTimeout(bridge.cancel, TRANSIENT_DOC_ROOM_RETAIN_MS);
+    timer.unref?.();
+    const reconcile = async () => {
+      try {
+        const joined = await this.repo.joinDocRoom(docId);
+        if (this.localDocRoomBridges.get(docId) !== bridge) {
+          joined.unsubscribe();
+          return;
+        }
+        room = joined;
+        const binding = streamsRoomBinding(joined);
+        if (binding.status === 'detached' && !this.localRendererDocRooms.has(docId)) return;
+        await Promise.race([binding.firstSyncedWithRemote, done]);
+      } finally {
+        // Unloading during a pending SDK join can trigger a rebind. Even a
+        // canceled join must give back its handle before we check ownership.
+        if (source === 'list') this.listRefreshes.delete(docId);
+        bridge.cancel();
+        await this.releaseTransientDoc(docId);
+      }
+    };
+    void reconcile().catch((error: unknown) => {
+      reportIfLoroMemoryLimit(error);
+      reportIfWasmFault(error);
+      this.logger.debug(`[${sessionId}] Session room refresh failed: ${formatErrorMessage(error)}`);
+    });
+    return bridge;
   }
 
   private handleLocalFlockRoomJoin(flockDocId: string): void {
@@ -3866,6 +3917,57 @@ export class LoroDocumentManager {
     return promise;
   }
 
+  /**
+   * A one-shot CLI can commit to the same SQLite store while the daemon has
+   * the room open. Merge the original operations, never reconstruct a second
+   * input from an RPC payload. A later Streams replay is then idempotent.
+   */
+  async recoverPersistedUserTurn(
+    sessionDoc: SessionDocument,
+    userTurnId: string,
+    signal?: AbortSignal
+  ): Promise<SessionTurn | undefined> {
+    const { sessionId, roomId } = sessionDoc;
+    const current = () =>
+      !signal?.aborted &&
+      !this.cleaningUp &&
+      this.peekSessionDoc(sessionId) === sessionDoc &&
+      !this.isSessionDocCleaning(sessionId);
+    const userTurn = (read: SessionTurnRead) =>
+      read.state === 'ready' && read.turn.role === 'user' ? read.turn : undefined;
+    const backend = sessionDoc.getSessionBackend();
+    if (!current() || !backend || this.isEncryptedWorkspace()) return;
+    const existing = await backend.readTurn(userTurnId);
+    if (!current()) return;
+    if (existing.state !== 'missing') return userTurn(existing);
+
+    const live = sessionDoc.handle?.doc;
+    if (!live || backend.kind !== 'loro' || this.externalMetadata || !this.sqliteRepoStore) return;
+    const update = readDurableUpdate(this.sqliteRepoStore, roomId, live, (snapshot) => {
+      const reader = createLoroSessionData({ sessionId, doc: snapshot });
+      try {
+        return !!userTurn(reader.history.readTurn(userTurnId));
+      } finally {
+        reader.dispose();
+      }
+    });
+    if (!update) return;
+    live.import(update);
+    const merged = userTurn(await backend.readTurn(userTurnId));
+    if (!current() || !merged) return;
+    // An import wakes the renderer, but is not a local edit for the Streams
+    // subscription. Reconcile the live room against its remote frontier.
+    if (this.remoteStreamsAttached) {
+      void this.syncRemoteDocOrThrow(roomId, {
+        reason: 'cli-history-handoff',
+        retainLoadedDocs: true,
+      }).catch((error) =>
+        this.logger.warn('Session history handoff sync deferred: ' + formatErrorMessage(error))
+      );
+    }
+    return merged;
+  }
+
   async getOrCreateSessionDoc(
     sessionId: SessionId,
     options: { historyBackend?: SessionHistoryBackendKind; skipAutoRead?: boolean } = {}
@@ -3877,7 +3979,7 @@ export class LoroDocumentManager {
     const docId = getSessionRoomId(sessionId);
     // An activated SessionDocument owns the live cloud room from here on. Stop
     // any one-shot renderer reconciliation without unloading the shared doc.
-    this.cancelLocalDocRoomBridge(docId);
+    this.localDocRoomBridges.get(docId)?.cancel();
     const existing = this.sessions.get(sessionId);
     if (existing && (existing.isDestroyed || this.sessionDocCleanup.has(sessionId))) {
       try {
@@ -3997,106 +4099,98 @@ export class LoroDocumentManager {
     if (this.cleaningUp) {
       throw new Error('Workspace document manager is closing');
     }
-    const active = this.sessions.get(sessionId);
-    if (active && !active.isDestroyed && !this.sessionDocCleanup.has(sessionId)) {
-      this.sessionDocLastAccessMs.set(sessionId, Date.now());
-      return await (await createSessionBackend(active)).readHistory();
-    }
-
-    const pending = this.pendingSessionDocs.get(sessionId);
-    if (pending) {
-      const pendingDoc = await pending;
-      if (this.cleaningUp) {
-        throw new Error('Workspace document manager is closing');
-      }
-      if (!pendingDoc.isDestroyed && !this.sessionDocCleanup.has(sessionId)) {
-        return await (await createSessionBackend(pendingDoc)).readHistory();
-      }
-    }
-
-    const cleanupInFlight = this.sessionDocCleanup.get(sessionId);
-    if (cleanupInFlight) {
-      await cleanupInFlight.catch(() => undefined);
-      if (this.cleaningUp) {
-        throw new Error('Workspace document manager is closing');
-      }
-    }
-
-    const docId = getSessionRoomId(sessionId);
-    // A temporary snapshot destroys (and therefore unloads) its SessionDocument.
-    // Cancel any renderer-only cloud bridge first, then serialize the complete
-    // open/read/destroy lifecycle with raw leave and live SessionDocument takeover.
-    this.cancelLocalDocRoomBridge(docId);
-    return await this.trackTransientSessionOp(() =>
-      this.withLocalDocOwnership(docId, async () => {
-        if (this.cleaningUp) {
-          throw new Error('Workspace document manager is closing');
-        }
-        const sessionDoc = new SessionDocument(
-          this.repo,
-          sessionId,
-          (snapshotDocId) => this.unloadDocRoom(snapshotDocId),
-          this.logger,
-          this.sessionBackendFactory(sessionId),
-          this.encryptedWorkspace?.repositoryDirectory,
-          undefined,
-          undefined,
-          undefined,
-          undefined,
-          this.workspaceId,
-          this.encryptedWorkspace?.verifyEncryptedUserPrimary
-        );
-        const meta = await this.repo.getDocMeta(docId);
-        const sessionMeta = !isLoroRepoDocDeleted(meta)
-          ? (meta?.meta as Partial<SessionMeta> | undefined)
-          : undefined;
-        const historyBackend = sessionMeta?.historyBackend;
-        this.assertHistoryBackend(historyBackend);
-        if (
-          historyBackend === 'roost' &&
-          this.nativeRoost &&
-          !this.usesPrivateSessionProvider(sessionId) &&
-          !this.offline &&
-          !this.isRemotePlaintextSessionMeta(sessionMeta) &&
-          !this.cleaningUp &&
-          nativeNamespaceRemote(this.nativeRoost.client, this.workspaceId)
-        ) {
-          await this.pullNativeRoostHistory(sessionId, {
-            signal: this.cleanupAbortController.signal,
-          }).catch((error: unknown) => {
-            this.logger.debug(
-              `[${sessionId}] Cold native Roost history pull skipped for snapshot: ${formatErrorMessage(error)}`
-            );
-          });
-        }
-        if (this.cleaningUp) {
-          throw new Error('Workspace document manager is closing');
-        }
-        await sessionDoc.init({
-          skipAutoRead: true,
-          ...(historyBackend ? { historyBackend } : {}),
-        });
-        try {
-          return await (await createSessionBackend(sessionDoc)).readHistory();
-        } finally {
-          try {
-            await sessionDoc.destroy({ preserveStatus: true });
-          } catch (error) {
-            if (this.encryptedWorkspace && sessionDoc.getSessionBackend()?.kind === 'roost') {
-              this.recordEncryptedRoostHandleError(error);
-            }
-            throw error;
-          }
-        }
-      })
+    await this.sessionDocCleanup.get(sessionId)?.catch(() => undefined);
+    return this.readSessionDocTransiently(
+      sessionId,
+      async (doc) => (await createSessionBackend(doc)).readHistory(),
+      { snapshot: true }
     );
+  }
+
+  /** Scope the presence view and refresh plan to the authorized candidates of
+   * one scan. Rotate across scans so older rooms also get a chance to sync. */
+  async prepareSessionList(candidates: readonly SessionMeta[], localMachineId: MachineId) {
+    const remote = candidates.filter((session) => session.machineId !== localMachineId);
+    const refresh = new Set<SessionId>();
+    for (let i = 0; i < Math.min(SESSION_LIST_REFRESH_LIMIT, remote.length); i++) {
+      const candidate = remote[(this.nextListRefresh + i) % remote.length];
+      if (candidate) refresh.add(candidate.id);
+    }
+    if (remote.length) this.nextListRefresh = (this.nextListRefresh + refresh.size) % remote.length;
+    const unknown: MachinePresenceView = { online: new Set(), synced: false };
+    const machines = remote.length
+      ? await this.getMachinePresenceView({ timeoutMs: 0 }).catch(() => unknown)
+      : unknown;
+    const readBusy = (session: SessionMeta) =>
+      this.isListedSessionBusy(session, localMachineId, {
+        list: refresh.has(session.id) ? 'refresh' : 'replica',
+      }).catch((error) => {
+        // An unreadable item contributes no replica evidence. Its live signals
+        // and the other list entries remain independent.
+        reportIfLoroMemoryLimit(error);
+        reportIfWasmFault(error);
+        return false;
+      });
+    return { machines, readBusy };
+  }
+
+  /** Never activate idle sessions. Only a cold plaintext Loro session can
+   * use durable storage in place of the authoritative live replica. */
+  private async isListedSessionBusy(
+    session: SessionMeta,
+    localMachineId: MachineId,
+    read: SessionListRead
+  ): Promise<boolean> {
+    const docId = getSessionRoomId(session.id);
+    if (session.machineId === localMachineId) {
+      const idle = await this.openIdleSessionReader(session.id);
+      if (idle) return isSessionReplicaBusy(idle, read);
+    }
+    const inspect = async (doc: SessionDocument) => {
+      if (doc.historyBackend === 'loro' && doc.handle)
+        return isLoroSessionBusy(session.id, doc.handle.doc, doc.sessionData);
+      return isSessionReplicaBusy(await createSessionBackend(doc, session), read);
+    };
+
+    // History may still be waiting for its first sync or for Roost backfill.
+    // Borrow its wrapper without taking the exclusive open/unload lane.
+    const view = this.transientSessionViews.get(session.id);
+    if (view) {
+      const doc = await view.ready;
+      if (doc && this.transientSessionViews.get(session.id) === view) {
+        const result = inspect(doc);
+        view.readers.add(result);
+        try {
+          return await result;
+        } finally {
+          view.readers.delete(result);
+        }
+      }
+    }
+    if (
+      this.sqliteRepoStore &&
+      !this.externalMetadata &&
+      !this.encryptedWorkspace &&
+      resolveSessionHistoryBackendKind(session) === 'loro' &&
+      !this.isTransientDocOwned(docId, session.id) &&
+      !this.localDocOwnershipChains.has(docId)
+    ) {
+      this.storedListReader ??= createStoredSessionListReader(this.sqliteRepoStore);
+      const busy = await this.storedListReader(session.id);
+      if (busy !== undefined) {
+        if (read.list === 'refresh') this.observeSessionRoom(session.id, docId, 'list');
+        return busy;
+      }
+    }
+    return this.readSessionDocTransiently(session.id, inspect, read);
   }
 
   /**
    * Observation read of a Session doc without adopting it into the shared
    * `sessions` cache. A cached or initializing doc is read in place. Otherwise
    * a temporary wrapper reads the local replica and is destroyed afterwards.
-   * The cloud room is joined outside that wrapper and waited on for at most
+   * A full export owns its wrapper's normal sync. For other reads the cloud
+   * room is joined outside that wrapper and waited on for at most
    * `remoteSyncTimeoutMs` (0 reads the replica as it is). It is then retained
    * until its first sync completes or {@link TRANSIENT_DOC_ROOM_RETAIN_MS}
    * elapses, so a slow first sync still reaches the replica for the next read
@@ -4106,17 +4200,39 @@ export class LoroDocumentManager {
   async readSessionDocTransiently<T>(
     sessionId: SessionId,
     read: (sessionDoc: SessionDocument) => Promise<T>,
-    options:
-      | { remoteSyncTimeoutMs: number; localOnly?: false }
-      | { localOnly: true; remoteSyncTimeoutMs: 0 }
+    options: TransientSessionRead
   ): Promise<T> {
     if (this.cleaningUp) {
       throw new Error('Workspace document manager is closing');
     }
-    if (this.sessions.has(sessionId) || this.pendingSessionDocs.has(sessionId)) {
-      return await read(await this.getOrCreateSessionDoc(sessionId));
-    }
+    const readOwner = async () => {
+      if (!('list' in options)) return read(await this.getOrCreateSessionDoc(sessionId));
+      // Polling a list must neither renew the idle GC clock nor reopen an
+      // owner being retired. Only an execution or direct read can adopt it.
+      const owner =
+        this.peekSessionDoc(sessionId) ?? (await this.pendingSessionDocs.get(sessionId));
+      if (!owner || owner.isDestroyed || this.isSessionDocCleaning(sessionId))
+        throw new Error('Session document is closing');
+      return read(owner);
+    };
+    if (this.sessions.has(sessionId) || this.pendingSessionDocs.has(sessionId)) return readOwner();
+    // Exports keep the wrapper's normal sync and report disposal failures.
+    // Direct reads use the shared bridge. Lists only inspect the replica.
+    const snapshot = 'snapshot' in options;
+    const remoteSyncTimeoutMs = snapshot
+      ? undefined
+      : 'list' in options
+        ? 0
+        : options.remoteSyncTimeoutMs;
     const docId = getSessionRoomId(sessionId);
+    const ready = deferred<SessionDocument | undefined>();
+    const view: TransientSessionView = { ready: ready.promise, readers: new Set() };
+    if (!this.transientSessionViews.has(sessionId)) this.transientSessionViews.set(sessionId, view);
+    const unpublish = () => {
+      if (this.transientSessionViews.get(sessionId) === view)
+        this.transientSessionViews.delete(sessionId);
+      ready.resolve(undefined);
+    };
     const temporary = await this.trackTransientSessionOp(() =>
       this.withLocalDocOwnership(docId, async () => {
         if (this.cleaningUp) {
@@ -4124,17 +4240,16 @@ export class LoroDocumentManager {
         }
         // A live owner may have adopted the doc while this read waited.
         if (this.sessions.has(sessionId) || this.pendingSessionDocs.has(sessionId)) return null;
+        this.transientSessionViews.set(sessionId, view);
+        if (snapshot) this.localDocRoomBridges.get(docId)?.cancel();
+        let room: SessionRoomBridge | undefined;
         const sessionDoc = new SessionDocument(
           this.repo,
           sessionId,
-          // A local renderer or a retained room still uses the loaded doc.
+          // A bridge schedules its own release behind this observation.
           async (readDocId) => {
-            if (
-              this.localRendererDocRooms.has(readDocId) ||
-              this.localDocRoomBridges.has(readDocId)
-            )
-              return;
-            await this.unloadDocRoom(readDocId);
+            if (!room && !this.isTransientDocOwned(readDocId, sessionId))
+              await this.unloadDocRoom(readDocId);
           },
           this.logger,
           this.sessionBackendFactory(sessionId),
@@ -4142,7 +4257,7 @@ export class LoroDocumentManager {
           undefined,
           undefined,
           undefined,
-          options.remoteSyncTimeoutMs,
+          remoteSyncTimeoutMs,
           this.workspaceId,
           this.encryptedWorkspace?.verifyEncryptedUserPrimary
         );
@@ -4152,183 +4267,62 @@ export class LoroDocumentManager {
           : undefined;
         const historyBackend = sessionMeta?.historyBackend;
         this.assertHistoryBackend(historyBackend);
-        if (
-          historyBackend === 'roost' &&
-          this.nativeRoost &&
-          !this.usesPrivateSessionProvider(sessionId) &&
-          !this.offline &&
-          !this.isRemotePlaintextSessionMeta(sessionMeta) &&
-          !options.localOnly &&
-          options.remoteSyncTimeoutMs > 0 &&
-          !this.cleaningUp &&
-          nativeNamespaceRemote(this.nativeRoost.client, this.workspaceId)
-        ) {
-          await this.pullNativeRoostHistory(sessionId, {
-            timeoutMs: options.remoteSyncTimeoutMs,
-            signal: this.cleanupAbortController.signal,
-          }).catch((error: unknown) => {
-            this.logger.debug(
-              `[${sessionId}] Transient native Roost pull continues from local replica: ${formatErrorMessage(error)}`
-            );
-          });
-        }
         if (this.cleaningUp) {
           throw new Error('Workspace document manager is closing');
         }
         await sessionDoc.init({
           skipAutoRead: true,
-          remoteSync: false,
+          remoteSync: snapshot,
           ...(historyBackend ? { historyBackend } : {}),
         });
-        // A room retained by an earlier read is still in its first sync. Wait on it
-        // unless a read already waited its full bound: a status read that never
-        // waited must not leave the next history read on an empty replica, while a
-        // stuck sync must not add latency to every read.
-        const retained = this.localDocRoomBridges.get(docId);
-        const room =
-          this.cleaningUp || options.localOnly
-            ? null
-            : await this.joinTransientDocRoom(sessionId, docId);
-        const syncRoom = retained ? (retained.syncWaitExpired ? null : retained.sub) : room;
-        let syncWaitExpired = false;
-        let outcome: { ok: true; value: T } | { ok: false; error: unknown };
+        ready.resolve(sessionDoc);
         try {
-          if (syncRoom && options.remoteSyncTimeoutMs > 0 && !this.cleaningUp) {
-            const abortSignal = this.cleanupAbortController.signal;
-            let onAbort: (() => void) | undefined;
-            const cleanupAbortPromise = new Promise<void>((_, reject) => {
-              onAbort = () => reject(new Error('Workspace document manager is closing'));
-              if (abortSignal.aborted) onAbort();
-              else abortSignal.addEventListener('abort', onAbort, { once: true });
-            });
-            try {
-              await withTimeout(
-                Promise.race([
-                  streamsRoomBinding(syncRoom).firstSyncedWithRemote,
-                  cleanupAbortPromise,
-                ]),
-                options.remoteSyncTimeoutMs,
-                `Timeout waiting for transient session doc sync (room=${docId})`
-              ).catch((error: unknown) => {
-                const pending = this.localDocRoomBridges.get(docId);
-                if (pending?.sub === syncRoom) pending.syncWaitExpired = true;
-                else if (syncRoom === room) syncWaitExpired = true;
-                this.logger.debug(
-                  `[${sessionId}] Transient session read continues from the local replica: ${formatErrorMessage(error)}`
-                );
-              });
-            } finally {
-              if (onAbort) abortSignal.removeEventListener('abort', onAbort);
-            }
-          }
-          if (this.cleaningUp) {
-            throw new Error('Workspace document manager is closing');
-          }
-          outcome = { ok: true, value: await read(sessionDoc) };
-        } catch (error) {
-          outcome = { ok: false, error };
-        }
-        // Registered before the wrapper is destroyed, so its unload is skipped
-        // and the in-flight first sync is not aborted.
-        if (room && !this.cleaningUp)
-          this.retainTransientDocRoom(sessionId, docId, room, { syncWaitExpired });
-        else if (room) room.unsubscribe();
-        // The read already completed; a failed wrapper cleanup only leaves the
-        // doc loaded for its next holder and must not replace that result.
-        await sessionDoc.destroy({ preserveStatus: true }).catch((error: unknown) => {
-          if (this.encryptedWorkspace && sessionDoc.getSessionBackend()?.kind === 'roost') {
-            this.recordEncryptedRoostHandleError(error);
-          }
-          this.logger.debug(
-            `[${sessionId}] Transient session doc cleanup failed: ${formatErrorMessage(error)}`
-          );
-        });
-        return outcome;
-      })
-    );
-    if (!temporary) return await read(await this.getOrCreateSessionDoc(sessionId));
-    if (!temporary.ok) throw temporary.error;
-    return temporary.value;
-  }
-
-  private async joinTransientDocRoom(
-    sessionId: SessionId,
-    docId: string
-  ): Promise<RepoRoomSubscription | null> {
-    let room: RepoRoomSubscription;
-    try {
-      room = await this.repo.joinDocRoom(docId);
-    } catch (error) {
-      this.logger.debug(
-        `[${sessionId}] Transient session read uses the local replica; room join failed: ${formatErrorMessage(error)}`
-      );
-      return null;
-    }
-    // Without an attached transport there is nothing to sync or retain.
-    if (streamsRoomBinding(room).status === 'detached') {
-      room.unsubscribe();
-      return null;
-    }
-    return room;
-  }
-
-  /**
-   * Keeps a transient read's room until its first sync or a bound. It shares the
-   * renderer bridge registry, so a live `getOrCreateSessionDoc`, renderer leave
-   * and manager cleanup all cancel it. The doc is unloaded afterwards unless
-   * another holder appeared.
-   */
-  private retainTransientDocRoom(
-    sessionId: SessionId,
-    docId: string,
-    room: RepoRoomSubscription,
-    options: { syncWaitExpired: boolean }
-  ): void {
-    if (this.cleaningUp || this.localDocRoomBridges.has(docId)) {
-      room.unsubscribe();
-      return;
-    }
-    let cancel!: () => void;
-    const canceled = new Promise<void>((resolve) => {
-      cancel = resolve;
-    });
-    const bridge = { sub: room, cancel, canceled, syncWaitExpired: options.syncWaitExpired };
-    this.localDocRoomBridges.set(docId, bridge);
-    const generation = this.localDocRoomBridgeGeneration;
-    let timer: NodeJS.Timeout | undefined;
-    const bound = new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, TRANSIENT_DOC_ROOM_RETAIN_MS);
-      timer.unref?.();
-    });
-    void Promise.race([streamsRoomBinding(room).firstSyncedWithRemote, canceled, bound])
-      .catch((error: unknown) => {
-        this.logger.debug(
-          `[${sessionId}] Transient session room sync failed: ${formatErrorMessage(error)}`
-        );
-      })
-      .finally(() => {
-        clearTimeout(timer);
-        room.unsubscribe();
-        if (this.localDocRoomBridges.get(docId) !== bridge) return;
-        this.localDocRoomBridges.delete(docId);
-        void this.withLocalDocOwnership(docId, async () => {
           if (
-            this.cleaningUp ||
-            generation !== this.localDocRoomBridgeGeneration ||
-            this.sessions.has(sessionId) ||
-            this.pendingSessionDocs.has(sessionId) ||
-            this.localDocRoomBridges.has(docId) ||
-            this.localRendererDocRooms.has(docId)
+            historyBackend === 'roost' &&
+            this.nativeRoost &&
+            !this.usesPrivateSessionProvider(sessionId) &&
+            !this.offline &&
+            !this.isRemotePlaintextSessionMeta(sessionMeta) &&
+            remoteSyncTimeoutMs !== 0 &&
+            !this.cleaningUp &&
+            nativeNamespaceRemote(this.nativeRoost.client, this.workspaceId)
           ) {
-            return;
+            await this.pullNativeRoostHistory(sessionId, {
+              timeoutMs: remoteSyncTimeoutMs,
+              signal: this.cleanupAbortController.signal,
+            }).catch((error: unknown) => {
+              this.logger.debug(
+                `[${sessionId}] Transient native Roost pull continues from local replica: ${formatErrorMessage(error)}`
+              );
+            });
           }
-          await this.unloadDocRoom(docId);
-        }).catch((error: unknown) => {
-          this.logger.debug(
-            `[${sessionId}] Failed to release transient session doc: ${formatErrorMessage(error)}`
-          );
-        });
-      });
+          if (!snapshot) {
+            room =
+              'list' in options && options.list === 'replica'
+                ? this.localDocRoomBridges.get(docId)
+                : this.observeSessionRoom(sessionId, docId, 'list' in options ? 'list' : 'direct');
+          }
+          if ('remoteSyncTimeoutMs' in options)
+            await room?.waitForSync(options.remoteSyncTimeoutMs);
+          if (this.cleaningUp) throw new Error('Workspace document manager is closing');
+          return { value: await read(sessionDoc) };
+        } finally {
+          unpublish();
+          if (view.readers.size) await Promise.allSettled(view.readers);
+          // A failed cleanup must not mask a completed read or its original error.
+          await sessionDoc.destroy({ preserveStatus: true }).catch((error: unknown) => {
+            if (this.encryptedWorkspace && sessionDoc.getSessionBackend()?.kind === 'roost') {
+              this.recordEncryptedRoostHandleError(error);
+            }
+            if (snapshot) throw error;
+            this.logger.debug(
+              `[${sessionId}] Transient session doc cleanup failed: ${formatErrorMessage(error)}`
+            );
+          });
+        }
+      })
+    ).finally(unpublish);
+    return temporary ? temporary.value : readOwner();
   }
 
   async createClientPluginSession(
@@ -4732,8 +4726,19 @@ export class LoroDocumentManager {
     return agentConfigId;
   }
 
+  private machineAgentPublishBreaker: MachineAgentPublishBreaker | null = null;
+
   /** Daemon only: this process alone owns the machine's Agents and publishes them. */
   attachMachineAgentStore(store: MachineAgentStore): void {
+    this.machineAgentPublishBreaker?.cleanUp();
+    this.machineAgentPublishBreaker = new MachineAgentPublishBreaker({
+      workspaceId: this.workspaceId,
+      machineId: store.machineId,
+      logger: this.logger,
+      onScheduledCheck: () => {
+        void this.publishMachineAgents({ fromTimer: true });
+      },
+    });
     bindMachineAgentStore(this.repo, store);
     store.onChange(() => {
       void this.publishMachineAgents();
@@ -4745,17 +4750,28 @@ export class LoroDocumentManager {
   }
 
   /** Runs after every store change and whenever someone else changed the published rows. */
-  async publishMachineAgents(): Promise<void> {
+  async publishMachineAgents(
+    options: { readonly fromTimer?: boolean; readonly localMutation?: boolean } = {}
+  ): Promise<void> {
     const store = this.getMachineAgentStore();
     if (!store || this.cleaningUp) return;
     try {
       const handle = await this.repo.openFlockDoc(
         getMachineFlockDocId(this.workspaceId, store.machineId)
       );
-      if (this.cleaningUp || !store.publish(handle.flock)) return;
+      if (this.cleaningUp) return;
+      const breaker = this.machineAgentPublishBreaker;
+      // Plan + breaker decision + write run synchronously with no `await` in between.
+      const changed = breaker
+        ? breaker.runPlan(store, handle.flock, store.planPublish(handle.flock), options)
+        : store.publish(handle.flock);
+      if (!changed) return;
       await this.repo.flush();
       this.markMachineFlockDocDirty(store.machineId, { reason: 'machine-agents-publish' });
     } catch (error) {
+      if (options.fromTimer) {
+        this.machineAgentPublishBreaker?.rearmHalfOpenProbeOnError();
+      }
       this.logger.warn(
         `[${this.workspaceId}] Could not publish this machine's Agents: ${formatErrorMessage(error)}`
       );
@@ -4778,7 +4794,7 @@ export class LoroDocumentManager {
     );
     const legacyConfigs = await this.listImportedAgentRecords(store.machineId);
     store.completeMigration(handle.flock, { localAgentTypes, legacyConfigs });
-    await this.publishMachineAgents();
+    await this.publishMachineAgents({ localMutation: true });
     await this.removeImportedAgentRecords();
     if (store.importsSharedAgents) return [];
     return Object.values(
@@ -5102,7 +5118,9 @@ export class LoroDocumentManager {
 
   async cleanUp(options: { fast?: boolean; preserveSessionStatus?: boolean } = {}) {
     this.cleaningUp = true;
+    this.storedListReader = undefined;
     this.cleanupAbortController.abort();
+    for (const bridge of this.localDocRoomBridges.values()) bridge.cancel();
     const failures: Error[] = [];
     let nonDeferrableFailureCount = 0;
     const recordFailure = (
@@ -5129,10 +5147,6 @@ export class LoroDocumentManager {
       await this.catalogSync?.close();
     } catch (error) {
       recordFailure('Catalog subscriptions', error);
-    }
-    this.localDocRoomBridgeGeneration += 1;
-    for (const docId of [...this.localDocRoomBridges.keys()]) {
-      this.cancelLocalDocRoomBridge(docId);
     }
     try {
       await this.localLoroDataPlaneServer?.disposeLegacy();
@@ -5177,6 +5191,8 @@ export class LoroDocumentManager {
     }
     this.detachMachineFlockMetaRoomSyncedListener?.();
     this.detachMachineFlockMetaRoomSyncedListener = null;
+    this.machineAgentPublishBreaker?.cleanUp();
+    this.machineAgentPublishBreaker = null;
     await this.sqliteRepoMaintenance?.close();
     await this.machineFlockSync.cleanUp();
     await this.connectionRecovery.cleanUp();
@@ -5236,7 +5252,6 @@ export class LoroDocumentManager {
         }
       }
     }
-    this.localDocRoomBridges.clear();
     for (const bridge of this.localFlockRoomBridges.values()) {
       bridge.sub?.unsubscribe();
     }
@@ -6183,6 +6198,13 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     return {
       session: state.session,
       mq: state.mq as SessionDocMeta['mq'],
+      // These roots follow the owner independently of history. Observation
+      // never makes a versioned row executable by the legacy watcher.
+      inputQueue: state.inputQueue,
+      inputQueueHeads: state.inputQueueHeads,
+      inputQueueClaims: state.inputQueueClaims,
+      inputQueueReceipts: state.inputQueueReceipts,
+      inputQueueOffers: state.inputQueueOffers,
       humanInputReceipts: state.humanInputReceipts as SessionDocMeta['humanInputReceipts'],
       cancelRequest: state.cancelRequest as SessionDocMeta['cancelRequest'],
       forkOperation: state.forkOperation as SessionDocMeta['forkOperation'],
@@ -6512,36 +6534,6 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       () => undefined
     );
     return next;
-  }
-
-  async markHistoryAsSeen(turnId: string): Promise<void> {
-    this.logger.debug(`Marking session ${this.sessionId} history as seen`);
-    if (this.sessionBackendInstance?.kind === 'roost') {
-      await this.sessionBackendInstance.applyHistoryAction({
-        kind: 'user-status',
-        turnId,
-        status: 'seen',
-      });
-      return;
-    }
-    if (!this.sessionDataInstance) throw new Error('SessionDocument not initialized');
-    this.agentWrites.markTurnSeen(turnId);
-  }
-
-  async markLatestUserHistoryAsSeenIfNeeded(): Promise<void> {
-    const history = this.sessionBackendInstance?.history ?? this.sessionDataInstance?.history;
-    if (!history) {
-      throw new Error('SessionDocument not initialized');
-    }
-
-    const count = await history.count();
-    for (let position = count - 1; position >= 0; position -= 1) {
-      const read = await history.readAt(position);
-      if (read.state !== 'ready' || read.turn.role !== 'user') continue;
-      if (resolveSessionHistoryStatus(read.turn) !== 'pending') return;
-      await this.markHistoryAsSeen(read.turn.id);
-      return;
-    }
   }
 
   async clearAcpRuntimeConfig(
@@ -7077,17 +7069,29 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     return (this.mirror.getState().mq ?? []) as MessageQueueItem[];
   }
 
+  // A legacy copy can sync after a versioned claim, even before history.
+  // Keep the copy visible without dispatching or retiring it on host rollback.
+  private reservedQueueInput(item: MessageQueueItem, meta?: SessionMeta): boolean {
+    const id = item.userTurnId?.trim() || `queued-${item.$cid}`;
+    return this.hasOwnedInput(id, meta);
+  }
+
+  hasOwnedInput(id: string, meta?: SessionMeta): boolean {
+    if (hasOwnedInputMarker(meta, id)) return true;
+    const original = id.startsWith('queue-resend:') ? id.slice('queue-resend:'.length) : id;
+    return this.handle?.doc.getMap('inputQueueHeads').get(original) !== undefined;
+  }
+
   async peekReadyMessageQueue(): Promise<MessageQueueItem | null> {
     if (!this.mirror) {
       return null;
     }
 
+    if (!this.mirror.getState().mq?.length) return null;
+    const meta = await this.getMetaState();
+    if (!this.mirror || this.isDestroyed) return null;
     const queue = (this.mirror.getState().mq ?? []) as MessageQueueItem[];
-    if (queue.length === 0) {
-      return null;
-    }
-
-    const first = queue.find((item) => !item.paused);
+    const first = queue.find((item) => !item.paused && !this.reservedQueueInput(item, meta));
     if (first?.isEditing) {
       // The editing client may never get a chance to clear `isEditing` (hard close,
       // crash, killed tab). Treat `editingStartedAt` as a lease; once it expires we
@@ -7117,7 +7121,7 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
   async popMessageQueue(): Promise<MessageQueueItem | null> {
     const first = await this.peekReadyMessageQueue();
     if (!first) return null;
-    await this.removeMessageQueueItem(first.$cid);
+    await this.removeMessageQueueItem(first.$cid, first);
     return first;
   }
 
@@ -7226,13 +7230,24 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     return outcome;
   }
 
-  async removeMessageQueueItem(cid: string): Promise<void> {
-    if (!this.mirror) {
+  async removeMessageQueueItem(cid: string, expected?: MessageQueueItem): Promise<void> {
+    const meta = expected && (await this.getMetaState());
+    if (!this.mirror || this.isDestroyed) {
       throw new Error('SessionDocument not initialized');
     }
 
     this.mirror.setState((prev) => {
       const mq = (prev.mq ?? []) as MessageQueueItem[];
+      const current = expected && mq.find((item) => item.$cid === cid);
+      if (
+        current &&
+        (this.reservedQueueInput(current, meta) ||
+          current.isEditing !== expected.isEditing ||
+          current.editingStartedAt !== expected.editingStartedAt ||
+          queueSourceFingerprint(current) !== queueSourceFingerprint(expected))
+      ) {
+        throw new Error('Queue promotion revision changed');
+      }
       // @ts-ignore - mq is read-only in type but writable at runtime
       prev.mq = mq.filter((item: MessageQueueItem) => item.$cid !== cid);
       return prev;
@@ -7310,14 +7325,15 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     this.historyAutoReadHandle?.dispose();
     this.historyAutoReadHandle = null;
 
-    const status = await this.getStatus();
-    if (
-      !options.preserveStatus &&
-      (status?.type === 'running' ||
+    if (!options.preserveStatus) {
+      const status = await this.getStatus();
+      if (
+        status?.type === 'running' ||
         status?.type === 'requestPermission' ||
-        status?.type === 'initializing')
-    ) {
-      await this.setStatus(SessionStatusFactory.idle());
+        status?.type === 'initializing'
+      ) {
+        await this.setStatus(SessionStatusFactory.idle());
+      }
     }
     // Release the repo room BEFORE evicting the doc. loro-repo binds the
     // `LoroDoc` instance into a room's transport attachment once, at attach

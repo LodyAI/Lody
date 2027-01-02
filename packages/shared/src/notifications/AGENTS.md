@@ -22,8 +22,8 @@
   contains status, project, PR, distinct scheduled task name and an optional reply
   excerpt on a new line. Pass the exact assistant entry to
   `resolveNotificationPresentation`. Session metadata selects the last nonempty
-  `bot_message.body` for Bots or top-level assistant text for ordinary Sessions.
-  Limit it to 200 Unicode code points (400 UTF-16
+  `bot_message.body` with a nonblank message ID for Bots or top-level assistant
+  text for ordinary Sessions. Limit it to 200 Unicode code points (400 UTF-16
   units on the wire). Exclude private Bot text, thoughts, tools and child output.
   Permission/question/attention copy ignores excerpts. Keep conversationTitle
   and scheduleName separate. Success omits status; absent body context gets an

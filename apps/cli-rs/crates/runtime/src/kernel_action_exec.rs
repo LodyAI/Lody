@@ -6,8 +6,9 @@ use crate::loro_prompt_blocks::{
 };
 use crate::loro_session_runner::steer_config::ActiveTurnConfig;
 use crate::session_history_sink::{
-    LoroHistorySink, PendingPermMeta, SessionHistorySink, ToolCallDetailInput,
-    execute_native_completion_sink, map_native_activity,
+    AsyncElicitationMeta, LoroHistorySink, PendingPermMeta, SessionHistorySink,
+    ToolCallDetailInput, cancel_async_elicitations, execute_native_completion_sink,
+    map_native_activity, spawn_cancel_async_elicitations,
 };
 use lody_app::McpHttpEndpointConfig;
 use lody_kernel::{
@@ -120,6 +121,7 @@ impl Drop for InFlightTurnGuard {
         let mut guard = self.slot.lock();
         guard.in_flight_turn_id = None;
         guard.in_flight_human_requester = None;
+        guard.input_owner = None;
         guard.sync_work_hold(&self.session_id);
     }
 }
@@ -151,6 +153,11 @@ pub(crate) struct SessionSlot {
     pub drain_active_tx: watch::Sender<bool>,
     pub cancel_waiters: Vec<oneshot::Sender<()>>,
     pub pending_perm_meta: BTreeMap<String, PendingPermMeta>,
+    pub async_elicitations: BTreeMap<String, AsyncElicitationMeta>,
+    /// Serialize publication with incoming answers, including retries that
+    /// arrive before the first ACP delivery has returned its receipt.
+    pub interaction_gate: Arc<tokio::sync::Mutex<()>>,
+    pub interaction_receipts: std::collections::VecDeque<[u8; 32]>,
     pub was_grok_always_approve: bool,
     pub pending_native_completion: Option<PendingNativeCompletion>,
     pub native_watch_tx: watch::Sender<(NativeSessionActivity, bool)>,
@@ -159,6 +166,9 @@ pub(crate) struct SessionSlot {
     pub active_assistant_id: Option<String>,
     pub in_flight_turn_id: Option<String>,
     pub in_flight_human_requester: Option<lody_ports::UserId>,
+    /// Original assistant and user for a run with at least one owned input.
+    /// The engine revalidates ownership on every durable transition.
+    pub input_owner: Option<(String, String)>,
     pub pre_submit_canceled_turn_id: Option<String>,
     pub ownership_lost: bool,
     /// `stop_session_runtime` is cancelling this slot's turn and will evict it.
@@ -209,6 +219,9 @@ impl SessionSlot {
             drain_active_tx,
             cancel_waiters: Vec::new(),
             pending_perm_meta: BTreeMap::new(),
+            async_elicitations: BTreeMap::new(),
+            interaction_gate: Default::default(),
+            interaction_receipts: Default::default(),
             was_grok_always_approve: false,
             pending_native_completion: None,
             native_watch_tx,
@@ -217,6 +230,7 @@ impl SessionSlot {
             active_assistant_id: None,
             in_flight_turn_id: None,
             in_flight_human_requester: None,
+            input_owner: None,
             pre_submit_canceled_turn_id: None,
             ownership_lost: false,
             stopping: false,
@@ -326,11 +340,38 @@ impl SessionSlot {
         }
     }
 
+    pub(crate) fn has_live_async_elicitations(&self) -> bool {
+        let Some(warm) = &self.warm else {
+            return false;
+        };
+        if warm.exited.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.async_elicitations
+            .values()
+            .any(|entry| entry.agent_instance_id == warm.instance_id)
+    }
+
+    pub(crate) fn drain_async_elicitations_for_agent(
+        &mut self,
+        agent_instance_id: Option<&str>,
+    ) -> Vec<(String, AsyncElicitationMeta)> {
+        let keys: Vec<String> = self
+            .async_elicitations
+            .iter()
+            .filter(|(_, entry)| agent_instance_id.is_none_or(|id| entry.agent_instance_id == id))
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| self.async_elicitations.remove(&k).map(|v| (k, v)))
+            .collect()
+    }
+
     pub(crate) async fn retire_warm_from_slot(
         slot: &Arc<Mutex<SessionSlot>>,
         expected_instance_id: Option<&str>,
     ) {
-        let (pump, warm) = {
+        let (pump, warm, drained_async) = {
             let mut guard = slot.lock();
             let matches = match expected_instance_id {
                 Some(id) => guard.warm.as_ref().is_some_and(|w| w.instance_id == id),
@@ -339,8 +380,16 @@ impl SessionSlot {
             if !matches {
                 return;
             }
-            (guard.idle_pump.take(), guard.warm.take())
+            let warm = guard.warm.take();
+            let drained_async = match (expected_instance_id, &warm) {
+                (Some(id), _) => guard.drain_async_elicitations_for_agent(Some(id)),
+                (None, _) => guard.drain_async_elicitations_for_agent(None),
+            };
+            (guard.idle_pump.take(), warm, drained_async)
         };
+        if !drained_async.is_empty() {
+            cancel_async_elicitations(drained_async).await;
+        }
         if let Some(p) = pump {
             p.stop_notify.notify_one();
             drop(p.join.await);
@@ -361,7 +410,7 @@ impl SessionSlot {
         expected_instance_id: Option<&str>,
         timeout: Duration,
     ) {
-        let (pump, warm) = {
+        let (pump, warm, drained_async) = {
             let mut guard = slot.lock();
             let matches = match expected_instance_id {
                 Some(id) => guard.warm.as_ref().is_some_and(|w| w.instance_id == id),
@@ -370,8 +419,23 @@ impl SessionSlot {
             if !matches {
                 return;
             }
-            (guard.idle_pump.take(), guard.warm.take())
+            let warm = guard.warm.take();
+            let drained_async = match expected_instance_id {
+                Some(id) => guard.drain_async_elicitations_for_agent(Some(id)),
+                None => guard.drain_async_elicitations_for_agent(None),
+            };
+            (guard.idle_pump.take(), warm, drained_async)
         };
+        if !drained_async.is_empty()
+            && tokio::time::timeout(timeout, cancel_async_elicitations(drained_async))
+                .await
+                .is_err()
+        {
+            lody_telemetry::tracing::warn!(
+                timeout_ms = timeout.as_millis() as u64,
+                "loro_runner.cancel_async_elicitations timed out; continuing without blocking slot"
+            );
+        }
         if let Some(p) = pump {
             p.stop_notify.notify_one();
             drop(p.join.await);
@@ -399,7 +463,7 @@ impl SessionSlot {
     }
 
     pub(crate) fn detach_warm_from_slot(slot: &Arc<Mutex<SessionSlot>>, agent_instance_id: &str) {
-        let (pump, warm) = {
+        let (pump, warm, drained_async) = {
             let mut guard = slot.lock();
             if guard
                 .warm
@@ -408,8 +472,10 @@ impl SessionSlot {
             {
                 return;
             }
-            (guard.idle_pump.take(), guard.warm.take())
+            let drained_async = guard.drain_async_elicitations_for_agent(Some(agent_instance_id));
+            (guard.idle_pump.take(), guard.warm.take(), drained_async)
         };
+        spawn_cancel_async_elicitations(drained_async);
         if let Some(p) = pump {
             p.stop_notify.notify_one();
             p.join.abort();
@@ -447,6 +513,8 @@ impl SessionSlot {
         {
             // Retire dead warm handle inside kernel phase if still cached.
             if let Some(w) = self.warm.take() {
+                let drained_async = self.drain_async_elicitations_for_agent(Some(&w.instance_id));
+                spawn_cancel_async_elicitations(drained_async);
                 w.active_generation.store(0, Ordering::SeqCst);
                 spawn_background_port_terminate(
                     Arc::clone(&w.port),
@@ -744,8 +812,16 @@ pub(crate) fn collect_grok_always_approve_permissions(
     (items, port)
 }
 
+/// The last storage and slot check happens inside the provider worker.
+/// Only a verified cancellation can settle without invoking the provider.
+pub(crate) enum InputCallDenied {
+    Canceled,
+    Unverified,
+}
+
 pub(crate) enum DispatchPromptOutcome {
     Started,
+    Withheld,
     RetryPreEvent(&'static str, Vec<KernelEvent>),
     FailedDropWarm(&'static str, Vec<KernelEvent>),
     FailedKeepWarm(&'static str, Vec<KernelEvent>),
@@ -793,6 +869,7 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
     replay_prompt_text: Option<&str>,
     goal_control: Option<&lody_ports::AcpGoalPromptControl>,
     decorations: &crate::prompt_provenance::TurnPromptDecorations,
+    input_guard: Option<impl FnOnce() -> Result<(), InputCallDenied> + Send + 'static>,
 ) -> DispatchPromptOutcome {
     let workspace_id = &sink.workspace_id;
     let session_id = sink.session_id.as_str();
@@ -828,27 +905,51 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
             }
             let rejected =
                 crate::turn_robustness::apply_turn_config_options_with_warnings(&port, turn).await;
-            if !rejected.is_empty() {
+            let effective_agent_type = turn
+                .agent_type
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(meta.agent_type.as_str());
+            let warning_keys = crate::turn_robustness::filter_user_visible_config_warnings(
+                effective_agent_type,
+                turn,
+                &rejected,
+            );
+            if !warning_keys.is_empty() {
                 crate::turn_robustness::record_config_warning_notice(
                     sink,
                     &turn.turn_id,
-                    &rejected,
+                    &warning_keys,
                 )
                 .await;
             }
             slot.lock().active_turn_config = Some(ActiveTurnConfig::from_turn(turn));
             let port_send = Arc::clone(&port);
             let goal_control_owned = goal_control.cloned();
-            tokio::task::spawn_blocking(move || match goal_control_owned.as_ref() {
-                Some(control) => crate::session_goal::send_goal_prompt_to_port(
-                    &port_send,
-                    control,
-                    &prompt_blocks,
-                ),
-                None => port_send.send_prompt_blocks(&prompt_blocks),
+            match tokio::task::spawn_blocking(move || {
+                if let Some(check) = input_guard {
+                    check()?;
+                }
+                Ok(match goal_control_owned.as_ref() {
+                    Some(control) => crate::session_goal::send_goal_prompt_to_port(
+                        &port_send,
+                        control,
+                        &prompt_blocks,
+                    ),
+                    None => port_send.send_prompt_blocks(&prompt_blocks),
+                })
             })
             .await
-            .unwrap_or_else(|e| Err(PortError::new(PortErrorKind::Internal, format!("{e}"))))
+            {
+                Ok(Ok(result)) => result,
+                Ok(Err(InputCallDenied::Unverified)) => return DispatchPromptOutcome::Withheld,
+                Ok(Err(InputCallDenied::Canceled)) => Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "Turn canceled before dispatch",
+                )
+                .with_acp_failure(lody_ports::AcpFailure::TurnCancelled)),
+                Err(err) => Err(PortError::new(PortErrorKind::Internal, err.to_string())),
+            }
         }
         Err(err) => Err(err),
     };

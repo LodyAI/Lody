@@ -177,7 +177,7 @@ async function rustFixture(run) {
   });
 }
 
-test('checks the Rust daemon on its four platforms without a Node runtime or Windows', async () => {
+test('checks the Rust daemon on its three platforms without a Node runtime or Windows', async () => {
   await rustFixture(async (options, requests) => {
     assert.deepEqual(await checkSourceDaemonInstaller(options), {
       status: 'ready',
@@ -187,11 +187,10 @@ test('checks the Rust daemon on its four platforms without a Node runtime or Win
     const metadata = requests.filter((request) => request.includes('/api/install/'));
     assert.deepEqual(metadata.map((request) => request.split('/').at(-1)).sort(), [
       'darwin-arm64?runtime=rust',
-      'darwin-x64?runtime=rust',
       'linux-arm64?runtime=rust',
       'linux-x64?runtime=rust',
     ]);
-    assert.equal(requests.filter((request) => request.endsWith('/lody.gz')).length, 4);
+    assert.equal(requests.filter((request) => request.endsWith('/lody.gz')).length, 3);
     assert.equal(
       requests.some((request) => request.includes('node.gz')),
       false

@@ -361,6 +361,8 @@ fn encrypted_machine_protocol_capabilities() -> Value {
     if let Some(map) = caps.as_object_mut() {
         map.remove("providerSetup");
         map.remove("magpieImport");
+        map.remove("sessionQueueOperations");
+        map.remove("sessionInputOwnership");
     }
     caps["e2eeSessionEditAndResend"] = json!(1);
     caps["e2eeRoostStreams"] = json!(1);
@@ -398,11 +400,14 @@ fn default_machine_protocol_capabilities() -> Value {
         "codeCollabAllChangesScope": 1,
         "codeCollabDiffBlobs": 1,
         "sessionLiveActivity": 1,
+        "pendingInteractions": 2,
         "machineDiskStatus": 1,
         "sessionInputWithdraw": 1,
         "verifiedSessionControl": 1,
         "sessionInputAcceptance": 1,
         "sessionInputDispatch": 1,
+        "sessionQueueOperations": 1,
+        "sessionInputOwnership": 1,
         "sessionHistory": 5,
         "sessionHistoryIncremental": 2,
         "sessionHistorySubscription": 1,
@@ -1669,6 +1674,23 @@ impl DataPlaneSyncPort for LoroEngineHub {
         crate::session_loro::session_preview(self, ws, sid, state)
     }
 
+    fn session_input_queue(
+        &self,
+        context: &lody_ports::input_queue::QueueContext<'_>,
+        step: lody_ports::input_queue::QueueStep<'_>,
+    ) -> PortResult<lody_ports::input_queue::QueueProgress> {
+        let result = crate::session_loro::input_queue::apply(self, context, step)?;
+        if result.changed {
+            self.notify_push_sink(
+                &context.workspace_id.0,
+                DataPlaneRoom::Doc {
+                    doc_id: format!("session-{}", context.session_id),
+                },
+            );
+        }
+        Ok(result)
+    }
+
     fn mutate_loro_session_doc(
         &self,
         workspace_id: &WorkspaceId,
@@ -2167,6 +2189,13 @@ impl DataPlaneSyncPort for LoroEngineHub {
 
     fn republish_machine_agents(&self, workspace_id: &WorkspaceId) -> PortResult<bool> {
         LoroEngineHub::republish_machine_agents(self, workspace_id)
+    }
+
+    fn republish_machine_agents_scheduled(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<lody_ports::AgentRepublishStep> {
+        LoroEngineHub::republish_machine_agents_scheduled(self, workspace_id)
     }
 
     fn delete_machine_flock_session_launch_config(

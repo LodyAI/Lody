@@ -1,9 +1,9 @@
 import {
-  canManageWorkspaceBot,
-  canReadWorkspaceBot,
-  findBotMemberChatSession,
+  canDirectChatWorkspaceBot,
   isBotSession,
   isSessionOwnedByBotWorkItems,
+  resolveBotChildSessionScopeForUser,
+  type BotChildSessionScope,
   type SessionMeta,
   type WorkspaceBot,
 } from '@lody/shared';
@@ -42,7 +42,7 @@ export function firstMarkdownLine(raw: string, maxChars?: number): string {
 export type WorkspaceBotSessionEntry = {
   readonly bot: WorkspaceBot;
   readonly session: SessionMeta;
-  readonly isOwner: boolean;
+  readonly childScope: BotChildSessionScope;
 };
 
 /**
@@ -90,13 +90,14 @@ export function useWorkspaceBotSessionIndex() {
 
     for (const bot of bots) {
       knownBotIds.add(bot.id);
-      if (!currentUserId || !canReadWorkspaceBot(bot, currentUserId)) continue;
-      const isOwner = canManageWorkspaceBot(bot, currentUserId);
-      const session = isOwner
-        ? (sessionsById.get(bot.activeSessionId) ?? null)
-        : findBotMemberChatSession(allActiveSessions, bot, currentUserId);
+      if (!currentUserId || !canDirectChatWorkspaceBot(bot, currentUserId)) continue;
+      const session = sessionsById.get(bot.activeSessionId) ?? null;
       if (!session) continue;
-      const entry: WorkspaceBotSessionEntry = { bot, session, isOwner };
+      const entry: WorkspaceBotSessionEntry = {
+        bot,
+        session,
+        childScope: resolveBotChildSessionScopeForUser(bot, currentUserId),
+      };
       allBotOwnedSessionIds.add(session.id);
       allBotEntries.push(entry);
       if (!session.isArchived) {
@@ -111,12 +112,7 @@ export function useWorkspaceBotSessionIndex() {
     ): WorkspaceBotSessionEntry | null => {
       for (const candidate of candidates) {
         if (
-          isSessionOwnedByBotWorkItems(
-            session,
-            candidate.session.id,
-            undefined,
-            candidate.isOwner ? candidate.bot.id : null
-          )
+          isSessionOwnedByBotWorkItems(session, candidate.session.id, undefined, candidate.bot.id)
         ) {
           return candidate;
         }
@@ -125,6 +121,8 @@ export function useWorkspaceBotSessionIndex() {
     };
 
     const findOwnerBot = (session: SessionMeta): WorkspaceBotSessionEntry | null => {
+      // Bot-native contexts (main chats, triggers, channels, collab requests) are never worker tasks.
+      if (isBotSession(session)) return null;
       if (session.openedByBotId && botsById.has(session.openedByBotId)) {
         return botsById.get(session.openedByBotId)!;
       }

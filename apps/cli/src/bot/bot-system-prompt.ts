@@ -116,9 +116,7 @@ export function resolveBotSystemPrompt(
         workingLines.push(`- Preferred skills: ${profile.skillNames.join(', ')}.`);
       }
       if (connectedChannels.length > 0 && !isCollabRequestContext && !isChannelContext) {
-        workingLines.push(
-          `- Connected external IM channels: ${connectedChannels.join(', ')}. External channel chats do not display Lody's internal status bar or child-session badges; Lody adds a processing emoji reaction on receipt and delivers every \`lody_bot_send_message\` call straight back to the external chat.`
-        );
+        workingLines.push(`- Connected external IM channels: ${connectedChannels.join(', ')}.`);
       }
       if (workingLines.length > 0) {
         sections.push(`Bot Scope & Capabilities\n\n${workingLines.join('\n')}`);

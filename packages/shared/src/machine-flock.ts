@@ -154,6 +154,34 @@ export type ProviderSetupFailureCode =
   | 'runtime-install-failed'
   | 'verification-failed';
 
+export const PROVIDER_SETUP_FAILURE_DETAIL_MAX_LENGTH = 240;
+
+/**
+ * Normalizes a machine-produced failure message before persisting it into a
+ * synced ProviderSetupTask row. Strips control characters, redacts URLs and
+ * credential-shaped values, and caps the length so transient auth material can
+ * never leak into Flock state.
+ */
+export const sanitizeProviderSetupFailureDetail = (raw: string | undefined): string | undefined => {
+  if (!raw) return undefined;
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f\s]+/g, ' ')
+    .replace(/\b(?:https?|wss?):\/\/\S+/gi, '[redacted-url]')
+    .replace(/\b(bearer|basic)\s+[^\s,;]+/gi, '$1 [redacted]')
+    .replace(
+      /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|token|secret|password|authorization|oauth[_-]?code)\s*([:=])\s*[^\s,;]+/gi,
+      '$1$2[redacted]'
+    )
+    .replace(
+      /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|xox[baprs]-[A-Za-z0-9-]{8,})\b/g,
+      '[redacted]'
+    )
+    .trim();
+  if (!cleaned) return undefined;
+  if (cleaned.length <= PROVIDER_SETUP_FAILURE_DETAIL_MAX_LENGTH) return cleaned;
+  return `${cleaned.slice(0, PROVIDER_SETUP_FAILURE_DETAIL_MAX_LENGTH - 1).trimEnd()}…`;
+};
+
 /**
  * Durable intent to create a managed builtin provider on one machine.
  *
@@ -172,6 +200,7 @@ export type ProviderSetupTask = {
   createdAt: number;
   updatedAt: number;
   failureCode?: ProviderSetupFailureCode;
+  failureDetail?: string;
 };
 
 /**
@@ -2260,6 +2289,13 @@ const normalizeProviderSetupTask = (value: unknown): ProviderSetupTask | undefin
   if (!isMissing(value.failureCode) && !isProviderSetupFailureCode(value.failureCode)) {
     return undefined;
   }
+  if (!isMissing(value.failureDetail) && typeof value.failureDetail !== 'string') {
+    return undefined;
+  }
+  const failureDetail =
+    typeof value.failureDetail === 'string'
+      ? sanitizeProviderSetupFailureDetail(value.failureDetail)
+      : undefined;
 
   return {
     v: 1,
@@ -2271,6 +2307,7 @@ const normalizeProviderSetupTask = (value: unknown): ProviderSetupTask | undefin
     createdAt: value.createdAt,
     updatedAt: value.updatedAt,
     ...(value.failureCode ? { failureCode: value.failureCode } : {}),
+    ...(failureDetail ? { failureDetail } : {}),
   };
 };
 

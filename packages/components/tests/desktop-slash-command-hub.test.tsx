@@ -892,6 +892,7 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
     promptShortcutSource,
     onInsertPreparedPrompt,
     onSend,
+    onOpenChange,
   }: {
     initialValue: string;
     controller: SlashHubController;
@@ -907,6 +908,7 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
       end: number
     ) => boolean;
     onSend?: (value: string) => void;
+    onOpenChange?: (open: boolean) => void;
   }) {
     const [value, setValue] = useState(initialValue);
     const [el, setEl] = useState<HTMLTextAreaElement | null>(null);
@@ -945,6 +947,7 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
           onInsertAgentRoleMention={onInsertAgentRoleMention}
           promptShortcutSource={promptShortcutSource}
           onInsertPreparedPrompt={onInsertPreparedPrompt}
+          onOpenChange={onOpenChange}
         />
       </div>
     );
@@ -1793,5 +1796,62 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
     // A heavily picked local exact match still never passes the agent's exact `/share`.
     await open('exact-command', [{ name: 'share' }]);
     expect(renderedIds().slice(0, 3)).toEqual(['command:share', 'cat:session-share', promptId]);
+  });
+
+  it('mirrors open state to data-slash-hub-open and onOpenChange, and dismisses cleanly on external focusout without mutating text', async () => {
+    const onOpenChange = vi.fn();
+    const controller: SlashHubNewChatController = {
+      surface: 'new-chat',
+      currentMachineId: machineA,
+      model: {
+        currentId: 'm1',
+        currentLabel: 'Model 1',
+        options: [
+          { value: 'm1', label: 'Model 1' },
+          { value: 'm2', label: 'Model 2' },
+        ],
+        onSelect: vi.fn(),
+      },
+    };
+    const externalButton = document.createElement('button');
+    externalButton.textContent = 'Outside';
+    document.body.appendChild(externalButton);
+    try {
+      await act(async () => {
+        root.render(
+          withTestI18n(
+            createElement(Harness, {
+              initialValue: '/model ',
+              controller,
+              onOpenChange,
+            }),
+            testI18n
+          )
+        );
+      });
+
+      const input = getInput();
+      expect(getHub()).not.toBeNull();
+      expect(input.getAttribute('data-slash-hub-open')).toBe('true');
+      expect(onOpenChange).toHaveBeenLastCalledWith(true);
+
+      input.focus();
+      await act(async () => {
+        externalButton.focus();
+        input.dispatchEvent(
+          new FocusEvent('focusout', { bubbles: true, relatedTarget: externalButton })
+        );
+        await Promise.resolve();
+      });
+
+      expect(getHub()).toBeNull();
+      expect(input.getAttribute('data-slash-hub-open')).toBeNull();
+      expect(onOpenChange).toHaveBeenLastCalledWith(false);
+      // External blur closes the menu without deleting text or stealing focus back.
+      expect(input.value).toBe('/model ');
+      expect(document.activeElement).toBe(externalButton);
+    } finally {
+      externalButton.remove();
+    }
   });
 });

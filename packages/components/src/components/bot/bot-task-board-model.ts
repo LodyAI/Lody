@@ -2,11 +2,14 @@ import {
   deriveBotWorkItemState,
   extractLinkedSessionIdsFromText,
   hasFailedLatestTurn,
+  isBotSession,
+  isChildSessionInBotScope,
   isSessionOwnedByBotWorkItems,
   normalizeBotWorkItemsMap,
   resolveEffectiveWorkItemId,
   resolveSessionPrimaryPullRequest,
   resolveSessionPullRequestViews,
+  type BotChildSessionScope,
   type BotId,
   type BotCollaborationMode,
   type BotExternalRef,
@@ -27,7 +30,13 @@ import {
   sessionHasUnreadMessages,
 } from '@/lib/session-read-receipt';
 import { getEffectiveSessionActivitySummary } from '@/components/sessions/session-list-rows';
-import { isSessionInMyScope } from '@/lib/session-visibility';
+import {
+  buildNestedSessionTree,
+  buildSidebarParentLookup,
+  resolveSidebarLogicalParentRowId,
+  type NestedSessionTreeNode,
+  type SidebarParentLookup,
+} from '@/lib/session-opened-by-tree';
 
 /**
  * Where a Bot-dispatched task runs: a local project folder on a machine, a
@@ -50,12 +59,10 @@ export function resolveBotTaskOrigin(
   const project = session.project;
   if (project?.kind === 'local') {
     const key = `${session.machineId}:${project.localProjectId}`;
-    const projectName = options?.localProjectNamesByKey?.get(key)?.trim() || project.localProjectId;
-    return {
-      kind: 'local',
-      label: projectName,
-      detail: machineName,
-    };
+    const projectName = options?.localProjectNamesByKey?.get(key)?.trim();
+    if (projectName) return { kind: 'local', label: projectName, detail: machineName };
+    // An opaque local project ID is not a useful substitute for a folder name.
+    return machineName ? { kind: 'machine', label: machineName } : null;
   }
   const rawRepo =
     project?.kind === 'github' ? project.repoFullName : (session.repoFullName ?? undefined);
@@ -76,14 +83,42 @@ export function resolveBotTaskOrigin(
   return null;
 }
 
+function isBotTaskSessionOwned(
+  session: SessionMeta,
+  options: {
+    botSessionId: string | null;
+    botId?: BotId | null;
+    hostedSessionIds?: ReadonlySet<string>;
+    workItems?: Readonly<Record<string, BotWorkItemDoc>> | null;
+  }
+): boolean {
+  return (
+    (Boolean(options.hostedSessionIds?.has(session.id)) && !isBotSession(session)) ||
+    isSessionOwnedByBotWorkItems(session, options.botSessionId, options.workItems, options.botId)
+  );
+}
+
+function isBotTaskSessionNeedsYou(
+  session: Pick<SessionMeta, 'awaitingUserSince'>,
+  activity: { isWaitingPermission: boolean },
+  sendState: SessionSendState | null
+): boolean {
+  return (
+    sendState === 'failed' ||
+    activity.isWaitingPermission ||
+    typeof session.awaitingUserSince === 'number'
+  );
+}
+
 /** Count of active Bot child tasks currently waiting on the user's attention. */
 export function countBotNeedsYouTasks(options: {
   sessions: readonly SessionMeta[];
   childSessionsByParent: Map<string, SessionMeta[]>;
   botSessionId: string | null;
   botId?: BotId | null;
+  hostedSessionIds?: ReadonlySet<string>;
   workItems?: Readonly<Record<string, BotWorkItemDoc>> | null;
-  currentUserId: string | null | undefined;
+  sessionScope: BotChildSessionScope;
   liveSessionStatuses: ReadonlyMap<string, SessionStatus>;
   sendStates: Readonly<Record<string, SessionSendState>>;
 }): number {
@@ -93,8 +128,17 @@ export function countBotNeedsYouTasks(options: {
   let count = 0;
   for (const session of options.sessions) {
     if (session.isArchived) continue;
-    if (!isSessionInMyScope(session, options.currentUserId)) continue;
-    if (!isSessionOwnedByBotWorkItems(session, botSessionId, normalizedWorkItems, botId)) continue;
+    if (!isChildSessionInBotScope(session, options.sessionScope)) continue;
+    if (
+      !isBotTaskSessionOwned(session, {
+        botSessionId,
+        botId,
+        hostedSessionIds: options.hostedSessionIds,
+        workItems: normalizedWorkItems,
+      })
+    ) {
+      continue;
+    }
     const activity = getEffectiveSessionActivitySummary(
       session,
       options.childSessionsByParent,
@@ -107,11 +151,7 @@ export function countBotNeedsYouTasks(options: {
       continue;
     }
     const sendState = options.sendStates[session.id] ?? null;
-    if (
-      sendState === 'failed' ||
-      activity.isWaitingPermission ||
-      typeof session.awaitingUserSince === 'number'
-    ) {
+    if (isBotTaskSessionNeedsYou(session, activity, sendState)) {
       count += 1;
     }
   }
@@ -316,15 +356,23 @@ export type BotTaskBoardSessionMember = {
   isWaitingPermission: boolean;
   hasUnreadMessages: boolean;
   hasFailedTurn?: boolean;
+  /** The Sidebar's failed mark: {@link hasFailedTurn} until the user has seen it. */
+  hasUnseenFailedTurn?: boolean;
   sendState: SessionSendState | null;
   liveStatus?: SessionStatus | null;
   origin?: BotTaskOrigin | null;
   latestMessageAt: number;
+  /** The board conversation this one nests under, by the Sidebar's parent rule. */
+  logicalParentId?: string | null;
   pullRequests: readonly SessionPullRequestView[];
 };
 
 export type BotTaskBoardRow = {
   workItemId: string;
+  /** The task whose conversation every member of this one belongs under. */
+  parentWorkItemId?: string | null;
+  /** The user's own conversation that this Bot follows; it also stays in the Session list. */
+  isHandedOver?: boolean;
   workItemTitle: string | null;
   stage: BotWorkItemStage;
   summary: string | null;
@@ -622,7 +670,9 @@ export function buildBotTaskBoard(options: {
   childSessionsByParent: Map<string, SessionMeta[]>;
   coordinatorSessionId: string | null;
   botId?: BotId | null;
-  currentUserId: string | null | undefined;
+  /** Conversations placed with `botId` by `resolveBotHostedSessions`: also lists what its tasks opened. */
+  hostedSessionIds?: ReadonlySet<string>;
+  sessionScope: BotChildSessionScope;
   liveSessionStatuses: ReadonlyMap<string, SessionStatus>;
   sendStates: Readonly<Record<string, SessionSendState>>;
   workItems?: Readonly<Record<string, BotWorkItemDoc>> | null;
@@ -631,6 +681,8 @@ export function buildBotTaskBoard(options: {
   /** Optional display names for machines and local projects so cross-project task cards identify where each task runs. */
   machineNamesById?: ReadonlyMap<string, string>;
   localProjectNamesByKey?: ReadonlyMap<string, string>;
+  /** Every known conversation, archived ones and Tabs included. Defaults to `sessions`. */
+  parentLookup?: SidebarParentLookup;
 }): BotTaskBoard {
   const board: BotTaskBoard = { needsYou: [], working: [], review: [], accepted: [], ignored: [] };
   const { coordinatorSessionId, botId } = options;
@@ -639,8 +691,15 @@ export function buildBotTaskBoard(options: {
   const membersByWorkItem = new Map<string, BotTaskBoardSessionMember[]>();
 
   for (const session of options.sessions) {
-    if (!isSessionInMyScope(session, options.currentUserId)) continue;
-    if (!isSessionOwnedByBotWorkItems(session, coordinatorSessionId, normalizedWorkItems, botId)) {
+    if (!isChildSessionInBotScope(session, options.sessionScope)) continue;
+    if (
+      !isBotTaskSessionOwned(session, {
+        botSessionId: coordinatorSessionId,
+        botId,
+        hostedSessionIds: options.hostedSessionIds,
+        workItems: normalizedWorkItems,
+      })
+    ) {
       continue;
     }
     const workItemId = resolveEffectiveWorkItemId(session);
@@ -656,10 +715,7 @@ export function buildBotTaskBoard(options: {
       options.liveSessionStatuses
     );
     const sendState = options.sendStates[session.id] ?? null;
-    const needsYou =
-      sendState === 'failed' ||
-      activity.isWaitingPermission ||
-      typeof session.awaitingUserSince === 'number';
+    const needsYou = isBotTaskSessionNeedsYou(session, activity, sendState);
     const memberBucket: BotTaskBoardBucket = session.isArchived
       ? 'accepted'
       : needsYou
@@ -684,6 +740,7 @@ export function buildBotTaskBoard(options: {
       isWaitingPermission: activity.isWaitingPermission,
       hasUnreadMessages: activity.hasUnreadMessages,
       hasFailedTurn: hasFailedLatestTurn(session),
+      hasUnseenFailedTurn: activity.hasFailedTurn,
       sendState,
       liveStatus,
       origin: memberOrigin,
@@ -734,12 +791,15 @@ export function buildBotTaskBoard(options: {
     }
 
     const workItemTitle = workItemDoc?.title?.trim() || lead.session.title?.trim() || null;
+    const isHandedOver =
+      options.hostedSessionIds !== undefined && !options.hostedSessionIds.has(lead.session.id);
     const isIgnored =
       bucket === 'needsYou' && isSessionBackedWorkItemIgnored(workItemDoc, latestMessageAt);
     const targetList = isIgnored ? board.ignored : board[bucket];
 
     targetList.push({
       workItemId,
+      ...(isHandedOver ? { isHandedOver } : {}),
       workItemTitle,
       stage,
       summary: workItemDoc?.summary?.trim() || null,
@@ -801,9 +861,107 @@ export function buildBotTaskBoard(options: {
     });
   }
 
+  linkTaskParents(board, options.parentLookup ?? buildSidebarParentLookup(options.sessions));
+
   for (const bucket of BOT_TASK_BOARD_BUCKETS) {
     board[bucket].sort((a, b) => b.latestMessageAt - a.latestMessageAt);
   }
   board.ignored.sort((a, b) => b.latestMessageAt - a.latestMessageAt);
   return board;
+}
+
+/** Finished and ignored tasks are listed apart, as the Sidebar lists settled ones. */
+const taskShelf = (row: BotTaskBoardRow): 'open' | 'accepted' | 'ignored' =>
+  row.isIgnored ? 'ignored' : row.bucket === 'accepted' ? 'accepted' : 'open';
+
+/**
+ * Records where each task nests. Relations are the Sidebar's: a detached
+ * conversation has no parent, a reparented one follows its new parent, a Tab
+ * stands for its owner and an archived ancestor is passed over. Only a parent on
+ * the same shelf counts.
+ *
+ * A task that groups several conversations nests only when all of them belong
+ * under one other task; otherwise the grouping the Bot chose stays top level.
+ */
+function linkTaskParents(board: BotTaskBoard, lookup: SidebarParentLookup): void {
+  const rows = [...BOT_TASK_BOARD_BUCKETS.flatMap((bucket) => board[bucket]), ...board.ignored];
+  const rowBySessionId = new Map<string, BotTaskBoardRow>();
+  for (const row of rows) {
+    for (const member of row.members) rowBySessionId.set(member.session.id, row);
+  }
+  for (const row of rows) {
+    const parents = new Set<BotTaskBoardRow | null>();
+    for (const member of row.members) {
+      const parentId = resolveSidebarLogicalParentRowId(member.session, lookup, (ancestor) => {
+        const ancestorRow = rowBySessionId.get(ancestor.id);
+        return ancestorRow ? taskShelf(ancestorRow) === taskShelf(row) : !ancestor.isArchived;
+      });
+      const parentRow = parentId ? (rowBySessionId.get(parentId) ?? null) : null;
+      member.logicalParentId = parentRow ? parentId : null;
+      if (parentRow !== row) parents.add(parentRow);
+    }
+    row.parentWorkItemId = parents.size === 1 ? ([...parents][0]?.workItemId ?? null) : null;
+  }
+}
+
+export type BotTaskTreeNode = NestedSessionTreeNode<BotTaskBoardRow>;
+export type BotTaskBoardSections = Record<BotTaskBoardBucket | 'ignored', BotTaskTreeNode[]>;
+
+/** Keeps the title readable in a side panel; deeper tasks join the last level. */
+const MAX_TASK_TREE_DEPTH = 4;
+
+export function flattenBotTaskTree(nodes: readonly BotTaskTreeNode[]): BotTaskBoardRow[] {
+  return nodes.flatMap((node) => [node.item, ...flattenBotTaskTree(node.children)]);
+}
+
+/**
+ * The board as trees. A tree stands in the section of its most urgent task, the
+ * way one task already stands in the section of its most urgent conversation, so
+ * nesting never hides a request or running work in a calmer section. Each row
+ * keeps its own `bucket`, which alone decides whether it can be accepted.
+ */
+export function buildBotTaskBoardSections(board: BotTaskBoard): BotTaskBoardSections {
+  const toTrees = (rows: readonly BotTaskBoardRow[]) =>
+    buildNestedSessionTree(
+      [...rows].sort((a, b) => b.latestMessageAt - a.latestMessageAt),
+      {
+        getId: (row) => row.workItemId,
+        getParentId: (row) => row.parentWorkItemId,
+        rank: (row) => row.latestMessageAt,
+        maxDepth: MAX_TASK_TREE_DEPTH,
+      }
+    );
+  const sections: BotTaskBoardSections = {
+    needsYou: [],
+    working: [],
+    review: [],
+    accepted: toTrees(board.accepted),
+    ignored: toTrees(board.ignored),
+  };
+  for (const tree of toTrees([...board.needsYou, ...board.working, ...board.review])) {
+    const buckets = new Set(flattenBotTaskTree([tree]).map((row) => row.bucket));
+    sections[BOT_TASK_BOARD_BUCKETS.find((bucket) => buckets.has(bucket))!].push(tree);
+  }
+  return sections;
+}
+
+/** The conversations grouped in one task, parents before what they opened. */
+export function buildBotTaskMemberTree(
+  members: readonly BotTaskBoardSessionMember[]
+): { member: BotTaskBoardSessionMember; depth: number }[] {
+  const flatten = (
+    nodes: readonly NestedSessionTreeNode<BotTaskBoardSessionMember>[],
+    depth: number
+  ): { member: BotTaskBoardSessionMember; depth: number }[] =>
+    nodes.flatMap((node) => [{ member: node.item, depth }, ...flatten(node.children, depth + 1)]);
+  return flatten(
+    buildNestedSessionTree(members, {
+      getId: (member) => member.session.id,
+      getParentId: (member) => member.logicalParentId,
+      // Members keep the order they joined the task.
+      rank: () => 0,
+      maxDepth: MAX_TASK_TREE_DEPTH,
+    }),
+    0
+  );
 }

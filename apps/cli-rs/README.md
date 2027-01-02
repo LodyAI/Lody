@@ -28,6 +28,24 @@ The runtime sets the Lody Session and workspace owner after merging launch envir
 A Tab keeps its own Session id and uses its parent as workspace owner. The adapter's
 ACP id is for protocol calls such as resume and fork. Title generation runs separately.
 
+## Steer history
+
+A running turn can accept multiple Steers. Each accepted input keeps its own
+user turn ID while the latest input owns the active invocation. The runtime
+tracks the IDs accepted in that generation and writes their terminal status
+to Loro or Roost before publishing the last input's completion pointer. An
+unrelated queued or unconfirmed input stays outside that set. The mobile
+[self-host diagnostic](../mobile/ios/apps/ios/verification/e2e/README.md#message-recovery)
+checks both histories against a real daemon and scripted ACP.
+
+## Notification previews
+
+For plaintext workspaces, the [notification dispatcher](crates/runtime/src/notifications.rs)
+reads only the completed assistant entry. In a Bot conversation the preview uses
+the last nonempty `bot_message` body. Ordinary conversations use top-level `text`.
+[Reply selection](../../.agents/notes/implemented/feature/2026-10-23-notification-reply-preview.md)
+is independent of notification eligibility.
+
 ## Code Collab v3
 
 Electron probes `code-collab/v3-context` over authenticated local IPC. The Rust
@@ -154,15 +172,174 @@ standalone binary retains the legacy local candidate interface.
 
 ## Queued turns and Stop
 
+`lody session chat <sessionId> --delivery-mode queue --prompt-file - --json`
+reads a UTF-8 prompt from standard input. Both CLIs resolve an existing session
+before admission. The `local` selector searches local workspaces only. Each lookup
+uses the account bound to that workspace. Only a missing Session permits trying
+the next workspace. A queued input keeps its `userTurnId` in history while the
+current turn runs. The editable draft queue can therefore be empty.
+
+`lody session history <sessionId> --all --json` reads the complete visible
+transcript in one authorized snapshot. The default is the latest 50 entries.
+Use `--limit` for a different count. MCP callers retain their token and page limits.
+
 The first `session/dispatch-turn` request can arrive before or after its Loro
 queue row. Once the daemon sees that row, the request only wakes the queue.
 The stored message supplies the content. Withdrawing it also retires its pending
 request, so a retry cannot submit the original text.
 
+A legacy plaintext `session/steer` can reach the Rust host before its history
+row. Loro and Roost share the Session lock and record the attempt in
+`steerOperationLedger` before calling the Agent. New receipts bind the verified
+sender, input and target. A matching retry reuses an applied result or an
+explicit refusal. After a refusal the Loro client must publish the follow-up
+before recovery can show it as queued. The Roost host owns that step. A
+conflicting retry or an uncertain delivery stays unresolved. History dispatch
+and queue promotion both honor `steerTurnStatuses` when a late row arrives.
+
+A workspace scan can finish after a newly created Session accepts input.
+Before releasing a missing Session, the daemon reads its current Meta entry.
+A live Session on this machine goes through the usual account and dispatch
+checks. An account change still retires the previous owner's work.
+
 After Stop, a request may promote only its own unpaused, unedited row at the
 front of the ready queue. The daemon checks the turn ID while holding the session
 document lock. If the row disappeared, the next draft stays in place. Natural
 completion can still advance to the next ready message.
+
+### Versioned queue operations
+
+A plaintext Rust Session owner advertises `sessionQueueOperations: 1`. A supporting
+client sends [queue operations](../../packages/shared/src/session-queue.ts) through
+`session/queue-operation`. The host verifies the caller, workspace, Session, machine
+and history backend. The Session document lock orders changes at that owner. This
+requires one active owner. It provides no cross-machine lease during reassignment.
+
+An owner also advertising `sessionInputOwnership: 1` accepts direct sends and
+Steers as `dispatch` operations. The client saves the resolved input, original
+assistant (when steering), route and operation ID before submitting. The host
+stores the revision and claim together. A repeated storage request with the same
+ID and body returns its decision. A conflicting request cannot take it over.
+Once claimed, the owner resumes from document sync or startup even if the caller
+never sees the receipt. No second execution RPC is required.
+
+The mobile SDK advertises `sessionInputProtocol: 1` through local runtime
+capabilities. This lets a native client distinguish a library that understands
+frozen requests from one that would ignore the extra fields. The target
+machine must independently advertise the relevant operation. The WebViews
+and desktop use the [shared decoder](../../packages/shared/src/session-input-delivery.ts).
+Rust [projects the same decisions](crates/lody-mobile-projection/src/session_input.rs)
+from both history backends. The projection depends only on the pure
+[port types](crates/ports/src/input_queue.rs) within the workspace. Its validated
+receipt reader checks the same claim, head and delivery for display and recovery.
+The [shared events](../../packages/shared/src/session-input-vectors.json)
+exercise missing, partial and late evidence, including a reply before the claim.
+The SDK and WebViews also verify the full frozen request on a repair.
+
+The host stores complete revisions in `inputQueue`, separate from legacy `mq`.
+`inputQueueHeads` selects the latest decision for each input. Editing with a lease
+compares the revision supplied by the client. Changing the input or pausing it
+issues a fresh revision, even if the user restores an earlier value. Before
+sending a dispatch or enqueue operation, clients persist the complete request
+and revision locally. After a lost reply they inspect that operation and can
+resubmit the identical request if the host has no record of it. Older clients
+left only a route marker in `inputQueueOffers`. For these markers, `resolveEnqueue`
+can find the recorded input or reserve the unused ID against a late delivery.
+
+`inputQueueReceipts` binds each operation ID to a request fingerprint. A consumer
+claims one revision through `inputQueueClaims` in the same durable commit as its
+receipt. Automatic and manual delivery share the following checkpoints.
+
+| Checkpoint | Evidence and recovery |
+| --- | --- |
+| `claimed` | The source remains recoverable. Only the recorded winner can advance. |
+| `history_accepted` | The destination matches the stored revision, user, timestamp, ordered blocks and resolved prompt. A Roost append can precede this checkpoint. |
+| `request_published` | Ordinary delivery conditionally publishes `queueActivation` with the operation, input and revision IDs. A Steer request names the original assistant. |
+| `queue_consumed` | The matching source has left the queue. Its receipt now tracks execution separately from storage. |
+
+If a Steer wins a queue revision, a concurrent Send can settle only when that
+Steer reaches a terminal outcome. The original target stays attached to the
+winning operation. A different target or a newer revision cannot settle it.
+
+The activation check reads the Session's base object and its per-field overrides
+in one conditional read set. Mobile can create the entire Session in the base
+object. A concurrent field change must invalidate the same check.
+
+The host binds the input to an assistant in `inputExecutions`. Steers also
+bind the active generation. Preparation can outlive the host's assignment.
+Inside the provider worker, after the last wait, the runner checks the stored
+binding, history fingerprint, current owner, cancellation and active turn again.
+A verified Stop can settle without a call. An unverifiable binding withholds
+the call and leaves recovery to the owner. The check cannot recall an external
+call that has already started.
+
+On restart `inputSubmissions` identifies interrupted work. A bound call with no result stays unknown. On Roost the owner looks up
+the submitted user entry even if a finished reply is newer. That reply alone
+cannot settle the submission. A lost reply or a later turn
+cannot authorize another call. An unbound Steer could not have reached the Agent.
+
+Only proven non-application permits one ordinary follow-up. The first cancellation
+policy controls this decision. Stop allows it. Edit & Resend preserves the input.
+The decision activates that revision even if a newer pointer exists. Applied
+Steers inherit the terminal result of their execution, including when a verdict
+arrives after the run ends. A canceled or failed start closes its input even
+when no Agent call took place. Other inputs keep their own outcomes.
+
+A paused source maps once to `queue-resend:<inputId>`. Legacy writers keep their
+own queue. The daemon skips copies of reserved IDs there. A change of owner,
+a conflicting body or an unavailable capability leaves the handoff unresolved.
+Encrypted workspaces continue to use their signed path.
+
+#### Upgrade and rollback
+
+Upgrade readers first, then the Session owner. Enable a writer only when its
+runtime and the owner both support the chosen operation. Losing either
+capability leaves an existing request frozen. Restore support before repairing
+the original operation. A release of a mobile SDK is separate from updating
+the protocol sources.
+
+Check the history format separately. Roost readers limited to wire v1 can
+retain earlier messages while rejecting wire v2 updates. Upgrade those
+readers before enabling v2 writes. On upgrade, [discard stale download
+positions](../../packages/shared/src/roost-download-state.ts) and read the
+stream again. Rolling back to a v1 reader can leave its view incomplete.
+
+The [Roost interop driver](crates/engine/tests/fixtures/ts_3878436b5_roost_interop.mjs)
+takes `--roundtrip --ts-dir <installed-3878436b5-checkout>`. It uses the
+pinned CLI to write the original history, Rust to extend it, and the pinned
+reader to verify rejection of newer batches. The current CLI then reopens
+that reader's database, replays all batches and checks the visible history,
+receipts and sealed turns against fresh Node and native readers.
+
+Older daemons can execute `latestUserMsgId` or synthesize a continuation from
+`processingUserMsgId`. Owned sends leave these legacy fields alone. They keep
+the history row `prepared` or `pending_apply` while the owner records progress
+in its receipt and `processingOwnedInputId`. Before advancing the completion
+watermark, the host remembers an already handled legacy activation in
+`settledActivationUserMsgId`.
+
+A Session queue head can arrive before its wake-up timestamp. Meta can also
+arrive before the head. Either record reserves both the original and paused
+resend IDs against legacy dispatch and status repair. If history arrives
+first, the daemons check the revision on the full entry. None of these
+signals alone authorizes a fresh claim, a negative receipt or execution.
+An older client can continue independent legacy work. Its view can omit
+frozen inputs until the supporting reader returns.
+
+The [runtime tests](crates/runtime/tests/assumptions/input_delivery.rs) exit a
+child process at each handoff, during ordinary and Steer calls, after application
+and after settlement. They reopen its stores and check Agent calls, retained
+revisions and subsequent work on each backend. [Queue tests](crates/engine/src/session_loro/input_queue.rs)
+and the [TypeScript watcher](../cli/tests/session-dispatch-watcher.test.ts)
+also cover early markers and late legacy rows. These tests model process loss.
+They cannot establish power-loss behavior of a device or exactly-once effects
+at an external provider.
+
+For legacy `mq`, both daemons pin the same source fingerprint in
+[`queuePromotionLedger`](../cli/src/session/README.md#queue-promotion). A daemon
+that takes over an interrupted promotion keeps a changed row. If an activation
+receipt arrives before history, it waits for the user entry. Older receipts
+without a fingerprint cannot prove which edit the earlier daemon observed.
 
 ## Returning to the TypeScript daemon
 
@@ -336,6 +513,21 @@ cargo tree --manifest-path apps/cli-rs/Cargo.toml -p lody --features connected
 cargo tree --manifest-path apps/cli-rs/Cargo.toml -p lody-app-server
 cargo tree --manifest-path apps/cli-rs/Cargo.toml -p lody-app-server --features connected
 ```
+
+### Encrypted Roost catch-up
+
+Run `cargo bench --locked --manifest-path apps/cli-rs/Cargo.toml -p lody-app-server --bench roost_decrypt`
+on an idle machine. This benchmark creates 2,000 Roost messages and seals each
+in a separate content-v1 envelope. The app-server hub already has the workspace
+key and has admitted the sender. The timed runs unpack, verify and decrypt the
+same envelopes through the serial and batched paths. Each run checks the
+plaintext bytes and order. The native keyring shares up to 12 worker threads
+across rooms. Private sessions still open both layers one envelope at a time.
+
+The separate empty-replica measurement includes the engine's pull from in-memory
+Streams and import into a fresh SQLite store. It also reports the total through
+reading all 2,000 messages. Neither measurement includes Electron or a network
+round trip. Local messages already in the store do not need a Streams decryption.
 
 ## Running conformance checks
 

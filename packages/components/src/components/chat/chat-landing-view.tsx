@@ -724,7 +724,7 @@ export function ChatLandingView({
         promptEnterKeyHint={promptEnterKeyHint}
         pastedTextDrafts={submissionPending ? [] : pastedTextDrafts}
         onPastedTextDraftsChange={submissionPending ? undefined : onPastedTextDraftsChange}
-        onMentionRangesChange={onMentionRangesChange}
+        onMentionRangesChange={submissionPending ? undefined : onMentionRangesChange}
         mentionActionsRef={composedMentionActionsRef}
         persistedMentions={persistedMentions}
         draftKey={draftKey}

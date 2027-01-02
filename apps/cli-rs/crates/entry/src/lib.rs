@@ -15,6 +15,7 @@ mod e2ee_pairing_ipc;
 pub mod error_map;
 mod history_ipc;
 pub mod host;
+pub mod host_lease;
 pub mod ipc;
 mod local_workspaces_ipc;
 mod machine_agent_config_ipc;
@@ -68,9 +69,10 @@ pub use host::{
     dispatch_machine_rpc_value, prepare_daemon_host_context, read_daemon_update_status,
 };
 pub use ipc::{
-    DEFAULT_DAEMON_SHUTDOWN_BUDGET, DaemonRunMetadata, DeferredRemoteSyncResolver,
-    LocalDaemonOptions, format_history_json, probe_live_daemon, query_live_daemon_machine_id,
-    resolve_local_machine_name, send_unix_http, send_unix_http_with_headers, serve_local_daemon,
+    DEFAULT_DAEMON_SHUTDOWN_BUDGET, DaemonRunMetadata, DeferredRemoteSyncOutcome,
+    DeferredRemoteSyncResolver, LocalDaemonOptions, format_history_json, probe_live_daemon,
+    query_live_daemon_machine_id, resolve_local_machine_name, send_unix_http,
+    send_unix_http_with_headers, serve_local_daemon,
 };
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, ClockPort, ErrorCode,
@@ -681,13 +683,13 @@ fn parse_cli_args_with_offer_env(
                 ))))
             }
             SessionSubcommand::Status(status_args) => {
-                session_cli::validate_status_args(&status_args)?;
+                session_cli::validate_session_id(&status_args.session_id)?;
                 Ok(DispatchPlan::OneShot(OneShotAction::SessionStatus(
                     status_args,
                 )))
             }
             SessionSubcommand::Stop(stop_args) => {
-                session_cli::validate_stop_args(&stop_args)?;
+                session_cli::validate_session_id(&stop_args.session_id)?;
                 Ok(DispatchPlan::OneShot(OneShotAction::SessionStop(stop_args)))
             }
             SessionSubcommand::History(history_args) => {
@@ -1418,15 +1420,11 @@ pub fn execute_offline_oneshot_with_data_dir(
             path, workspace, ..
         } => {
             let (workspace_id, _) = resolve_project_workspace(service, &caller, workspace)?;
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "project".to_string());
             let resp = service.execute(
                 &caller,
                 AppCommand::RegisterWorkspaceProject {
                     workspace_id: workspace_id.clone(),
-                    name,
+                    name: None,
                     root_path: path,
                 },
             )?;

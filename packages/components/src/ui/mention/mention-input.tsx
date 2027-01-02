@@ -30,10 +30,15 @@ import {
   notifyEditableHistoryChange,
   registerEditableHistoryOwner,
 } from '@/lib/editable-history-registry';
-import { isImeComposingKeyboardEvent } from '@/lib/ime';
+import {
+  clearImeCompositionEnd,
+  isImeComposingKeyboardEvent,
+  recordImeCompositionEnd,
+} from '@/lib/ime';
 import {
   $domPointToOffset,
   $ensureMentionCaretTarget,
+  $markdownQuoteExit,
   $offsetToPoint,
   $readComposerValue,
   $readMentionOffsets,
@@ -44,6 +49,7 @@ import {
   applyComposerTransaction,
   COMPOSER_HISTORY_MAX_DEPTH,
   rebaseComposerTransaction,
+  registerMarkdownQuotes,
   sanitizeComposerMentions,
   type ComposerTransaction,
 } from './composer-document';
@@ -54,6 +60,7 @@ import {
   registerComposerController,
 } from './composer-input';
 import { MentionRangeView } from './mention-chip-content';
+import { quoteStyles } from './markdown-quotes';
 import {
   areMentionsEqual,
   areStringArraysEqual,
@@ -165,9 +172,17 @@ function measureCaretRect(editor: LexicalEditor, element: HTMLElement, offset: n
   // Client rects are scaled by ancestor transforms and zoom; the CSS line height is not.
   const box = element.getBoundingClientRect();
   const scale = element.offsetHeight > 0 ? box.height / element.offsetHeight : 1;
-  const lineHeight = lineHeightOf(element) * scale;
   let rect: DOMRect | null = null;
   const range = createDomRange(editor, offset, offset);
+  // Quote gaps interrupt the editor's line grid. A paragraph's box already
+  // includes the outer editor's scroll, so snap within that box instead.
+  const start = range?.startContainer;
+  const paragraph = element.querySelector('[data-markdown-quote]')
+    ? (start instanceof Element ? start : start?.parentElement)?.closest('p')
+    : null;
+  const grid = paragraph ?? element;
+  const gridBox = paragraph?.getBoundingClientRect() ?? box;
+  const lineHeight = lineHeightOf(grid) * scale;
   // jsdom and some embedded engines lack Range geometry; fall back to the box.
   if (range && typeof range.getClientRects === 'function') {
     const rects = range.getClientRects();
@@ -176,7 +191,13 @@ function measureCaretRect(editor: LexicalEditor, element: HTMLElement, offset: n
   }
   // A collapsed range between element children (beside a chip, on an empty
   // line) has no box of its own: measure the character before it instead.
-  if (!rect && offset > 0 && range && typeof range.getClientRects === 'function') {
+  if (
+    !rect &&
+    offset > 0 &&
+    range &&
+    !(start === paragraph && range.startOffset === 0) &&
+    typeof range.getClientRects === 'function'
+  ) {
     const previous = createDomRange(editor, offset - 1, offset)?.getClientRects();
     const last = previous && previous.length > 0 ? previous[previous.length - 1] : null;
     if (last && last.height > 0) rect = new DOMRect(last.right, last.top, 0, last.height);
@@ -198,33 +219,25 @@ function measureCaretRect(editor: LexicalEditor, element: HTMLElement, offset: n
       if (last && last.height > 0) rect = new DOMRect(last.right, last.top, 0, last.height);
     }
   }
-  if (!rect) {
-    const style = window.getComputedStyle(element);
-    rect = new DOMRect(
-      box.left +
-        ((Number.parseFloat(style.paddingLeft) || 0) +
-          (Number.parseFloat(style.borderLeftWidth) || 0)) *
-          scale,
-      box.top +
-        ((Number.parseFloat(style.paddingTop) || 0) +
-          (Number.parseFloat(style.borderTopWidth) || 0) -
-          element.scrollTop) *
-          scale,
-      0,
-      lineHeight
-    );
-  }
-  // Snap onto the line grid, as a textarea's caret sits on whole line boxes:
-  // glyph boxes vary with font metrics and chips, line boxes do not.
-  const style = window.getComputedStyle(element);
+  const style = window.getComputedStyle(grid);
   const contentTop =
-    box.top +
-    ((Number.parseFloat(style.paddingTop) || 0) + (Number.parseFloat(style.borderTopWidth) || 0)) *
+    gridBox.top +
+    ((Number.parseFloat(style.paddingTop) || 0) +
+      (Number.parseFloat(style.borderTopWidth) || 0) -
+      grid.scrollTop) *
       scale;
-  const scroll = element.scrollTop * scale;
+  if (!rect) {
+    const left =
+      gridBox.left +
+      ((Number.parseFloat(style.paddingLeft) || 0) +
+        (Number.parseFloat(style.borderLeftWidth) || 0)) *
+        scale;
+    return new DOMRect(left, contentTop, 0, lineHeight);
+  }
+  // Glyph boxes vary with font metrics and chips, line boxes do not.
   const center = rect.top + rect.height / 2;
-  const line = Math.max(0, Math.floor((center - contentTop + scroll) / lineHeight));
-  const top = contentTop - scroll + line * lineHeight;
+  const line = Math.max(0, Math.floor((center - contentTop) / lineHeight));
+  const top = contentTop + line * lineHeight;
   return new DOMRect(rect.left, top, 0, lineHeight);
 }
 
@@ -362,11 +375,14 @@ interface MentionInputProps extends Omit<
   onChange?: () => void;
   /** Lines of height before the editor scrolls, as a textarea's `rows`. */
   rows?: number;
+  markdownQuotes?: boolean;
   placeholder?: string;
   autoFocus?: boolean;
   readOnly?: boolean;
   disabled?: boolean;
   required?: boolean;
+  /** Suppress the default focus ring on the editor surface. */
+  focusRing?: boolean;
   containerClassName?: string;
   xstyle?: stylex.StyleXStyles;
   containerXstyle?: stylex.StyleXStyles;
@@ -379,11 +395,14 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
     value: valueProp,
     onChange: _onChange,
     rows = 2,
+    markdownQuotes = false,
     placeholder,
     autoFocus,
     readOnly,
     disabled,
     required,
+    focusRing,
+    'aria-expanded': ariaExpandedProp,
     className,
     xstyle,
     containerXstyle,
@@ -406,15 +425,20 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
   const [element, setElement] = React.useState<InputElement | null>(null);
 
   const [history] = React.useState(createEmptyHistoryState);
-  const [editor] = React.useState(() =>
-    createEditor({
+  const [editor] = React.useState(() => {
+    const instance = createEditor({
       namespace: 'lody-composer',
+      theme: markdownQuotes
+        ? { paragraph: stylex.props(quoteStyles.paragraph).className }
+        : undefined,
       nodes: [MentionDecoratorNode],
       onError: (error) => {
         console.error(error);
       },
-    })
-  );
+    });
+    if (markdownQuotes) registerMarkdownQuotes(instance);
+    return instance;
+  });
 
   // Composing per the DOM's composition events as well as Lexical's own state:
   // Lexical marks composition only once it holds a range selection.
@@ -778,6 +802,7 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
             getSelection: readSelection,
             setSelection: writeSelection,
             isComposing: () => isComposingNow(),
+            isInMarkdownQuote: () => editor.getEditorState().read($markdownQuoteExit) !== null,
             getCaretRect: (offset) => measureCaretRect(editor, element, offset),
             getRangeRects: (start, end) => {
               const range = createDomRange(editor, start, end);
@@ -1062,16 +1087,43 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
   usePlaceholderPaint(element, className, placeholder);
   useRowsChrome(element);
 
+  // The desktop slash hub also owns Escape while open.
+  const menuOpen = context.open || ariaExpandedProp === true || ariaExpandedProp === 'true';
   const onKeyDownPrimitive = React.useCallback(
     (event: React.KeyboardEvent<InputElement>) => {
       const ctx = contextRef.current;
       if (isImeComposingKeyboardEvent(event)) {
         return;
       }
+      if (event.key !== 'Enter') {
+        clearImeCompositionEnd(element);
+      }
 
       const value = documentRef.current.text;
       const { start: cursorPosition, end: selectionEnd } = readSelection();
       const hasSelection = cursorPosition !== selectionEnd;
+      const hasModifier = event.shiftKey || event.altKey || event.metaKey || event.ctrlKey;
+      if (
+        event.key === 'Escape' &&
+        markdownQuotes &&
+        !event.defaultPrevented &&
+        !hasModifier &&
+        !menuOpen &&
+        !ctx.readonly &&
+        !ctx.disabled &&
+        editor.isEditable() &&
+        !isComposingNow() &&
+        !hasSelection
+      ) {
+        const exit = editor.getEditorState().read($markdownQuoteExit);
+        if (exit) {
+          event.preventDefault();
+          event.stopPropagation();
+          if ('caret' in exit) writeSelection(exit.caret);
+          else dispatchTransaction({ kind: 'splice', history: 'push', ...exit });
+          return;
+        }
+      }
       const horizontalMove = hasSelection ? null : getHorizontalCaretMove(event);
       // WebKit treats Home beside an inline decorator as scrolling. At a
       // line-leading atomic reference, its left edge is the only line start.
@@ -1224,8 +1276,6 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
         return ctx.getEnabledItems().find((item) => item.value === itemValue) ?? null;
       }
 
-      const hasModifier = event.shiftKey || event.altKey || event.metaKey || event.ctrlKey;
-
       /** Descend into the highlighted navigation item, if it is one and not already current. */
       function tryNavigateInto() {
         if (hasSelection || hasModifier) return false;
@@ -1372,7 +1422,15 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
         }
       }
     },
-    [dispatchTransaction, readSelection, writeSelection]
+    [
+      dispatchTransaction,
+      editor,
+      isComposingNow,
+      markdownQuotes,
+      menuOpen,
+      readSelection,
+      writeSelection,
+    ]
   );
 
   // Native, not React: chips render through portals, and React routes a
@@ -1472,12 +1530,14 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
 
   const onCompositionStartPrimitive = React.useCallback(() => {
     composingRef.current = true;
+    clearImeCompositionEnd(element);
     compositionBaseTextRef.current = documentRef.current.text;
     contextRef.current.cancelMentionPreparation();
-  }, []);
+  }, [element]);
 
   const onCompositionEndPrimitive = React.useCallback(() => {
     composingRef.current = false;
+    recordImeCompositionEnd(element);
     // Lexical commits the composed text in its own handler, which runs before
     // this one; make sure the owner received it and flush any deferred edits.
     if (!isComposingNow()) {
@@ -1487,17 +1547,21 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
         publish(documentRef.current, readSelection().end);
       }
     }
-  }, [flushPendingTransactions, isComposingNow, isPublished, publish, readSelection]);
+  }, [element, flushPendingTransactions, isComposingNow, isPublished, publish, readSelection]);
 
   const mirrorSelection = !!context.getMentionChip;
   const containerProps = stylex.props(inputStyles.container, containerXstyle);
-  const inputStyleProps = stylex.props(inputStyles.input, xstyle);
+  const inputStyleProps = stylex.props(
+    inputStyles.input,
+    xstyle,
+    markdownQuotes && quoteStyles.editor
+  );
   return (
     <div className={cn(containerProps.className, containerClassName)} style={containerProps.style}>
       <div
         role="combobox"
         id={context.inputId}
-        aria-expanded={context.open}
+        aria-expanded={menuOpen}
         aria-controls={context.listId}
         aria-labelledby={context.labelId}
         aria-autocomplete="list"
@@ -1514,6 +1578,7 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
         {...elementProps}
         ref={composedRef}
         data-composer-editor=""
+        data-no-focus-ring={focusRing === false ? '' : undefined}
         data-placeholder={placeholder}
         data-empty={paint.empty ? '' : undefined}
         data-system-selection={mirrorSelection ? '' : undefined}
@@ -1538,6 +1603,7 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
           // Some engines end a composition by blurring, without compositionend.
           const wasComposing = composingRef.current;
           composingRef.current = false;
+          clearImeCompositionEnd(element);
           setFocused(false);
           const flushed = flushPendingTransactions();
           compositionBaseTextRef.current = null;

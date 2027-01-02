@@ -18,6 +18,11 @@ conversation, and is written once every attachment is ready. The accepted cost:
 if the page closes, crashes, reloads or switches workspace during that upload,
 the message is lost. A leave confirmation is the only protection.
 
+The [local acceptance decision](../architecture/2026-10-13-backend-independent-send-acceptance.md#versioned-plaintext-inputs)
+now covers ready Roost input and versioned operations on either backend. The
+live-document path below still applies to legacy Loro sends. The global journal
+and its attachment storage remain retired.
+
 ## Problem
 
 The journal (`lody-session-send-v1`, record versions 1–4, stages

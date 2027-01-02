@@ -132,7 +132,7 @@ const buildBoard = (items: Record<string, BotWorkItemDoc>) =>
     sessions,
     childSessionsByParent: buildChildSessionsByParent(sessions),
     coordinatorSessionId: coordinatorId,
-    currentUserId: 'user-1',
+    sessionScope: { kind: 'owner_only', ownerUserId: 'user-1' },
     liveSessionStatuses: liveStatuses,
     sendStates: {},
     workItems: items,
@@ -245,7 +245,7 @@ export const Narrow: Story = {
 export const DetailsExpanded: Story = {
   play: async ({ canvasElement }) => {
     const card = canvasElement.querySelector<HTMLElement>('[data-project-task-card="wi-review"]')!;
-    await userEvent.click(card.querySelector('[data-bot-task-board-details-toggle]')!);
+    await userEvent.click(card.querySelector('[data-bot-task-board-details]')!);
   },
 };
 
@@ -255,3 +255,148 @@ export const Empty: Story = {
     taskContextByKey: null,
   },
 };
+
+const openedBy = (opener: string) => ({ openedBySessionId: opener as SessionId });
+const treeSessions: SessionMeta[] = [
+  sessions[0]!,
+  session('tree-worker', 14, { title: '设计 PR #5549 两处展示回归修复' }),
+  session('tree-review', 6, { ...openedBy('tree-worker'), title: '审核 Lody PR #5549' }),
+  session('tree-probe', 2, { ...openedBy('tree-review'), title: '复现长路径提示词被截断' }),
+  session('tree-failed', 9, {
+    ...openedBy('tree-review'),
+    title: '在 Windows 上复现',
+    lastHandledUserMsgId: 'turn-1',
+    lastFailedUserMsgId: 'turn-1',
+    lastReadAt: minutesAgo(30),
+  } as Partial<SessionMeta>),
+  session('tree-elsewhere', 11, {
+    ...openedBy('tree-worker'),
+    project: { kind: 'github', repoFullName: 'acme/docs', branch: 'main' },
+    title: '对话 PR 链接显示状态并截图验证',
+  }),
+  session('tree-asked', 25, { title: '接入并验证 Google Analytics 4 官方 MCP' }),
+  session('tree-asking', 4, { ...openedBy('tree-asked'), title: '安装 MCP 并申请授权' }),
+  session('tree-calm', 50, { title: '核查 iOS #530 子对话独立后仍显示在父对话下' }),
+  session('tree-calm-child', 70, { ...openedBy('tree-calm'), title: '补充回归测试' }),
+  session('tree-detached', 90, {
+    ...openedBy('tree-calm'),
+    title: '已独立的子对话',
+    parentConversationId: null,
+    lastReadAt: minutesAgo(100),
+  }),
+  session('tree-done', 300, {
+    title: '补齐图片上传链路',
+    isArchived: true,
+    botTaskAcceptedAt: minutesAgo(200),
+  }),
+  session('tree-done-child', 320, {
+    ...openedBy('tree-done'),
+    title: '核对上传失败提示',
+    isArchived: true,
+    botTaskAcceptedAt: minutesAgo(200),
+  }),
+];
+const treeBoard = buildBotTaskBoard({
+  sessions: treeSessions,
+  childSessionsByParent: buildChildSessionsByParent(treeSessions),
+  coordinatorSessionId: coordinatorId,
+  hostedSessionIds: new Set(treeSessions.map((item) => item.id)),
+  sessionScope: { kind: 'owner_only', ownerUserId: 'user-1' },
+  liveSessionStatuses: new Map<string, SessionStatus>([
+    ['tree-probe', { type: 'running' } as SessionStatus],
+    ['tree-asking', { type: 'requestPermission' } as SessionStatus],
+  ]),
+  sendStates: {},
+});
+
+const pullRequest = (number: number, overrides: Record<string, unknown> = {}) => ({
+  url: `https://github.com/acme/web/pull/${number}`,
+  number,
+  status: 'merged',
+  ...overrides,
+});
+const reviewSessions: SessionMeta[] = [
+  sessions[0]!,
+  session('plain-merged', 60, {
+    title: '升级图表依赖到最新版本',
+    pullRequests: [pullRequest(101)],
+  } as unknown as Partial<SessionMeta>),
+  session('plain-failing', 62, {
+    title: '修复日历在窄屏上的换行',
+    pullRequests: [pullRequest(102, { status: 'open', ci: 'f' })],
+  } as unknown as Partial<SessionMeta>),
+  session('one-child', 840, { title: '梳理订单导出流程' }),
+  session('one-child-a', 960, {
+    ...openedBy('one-child'),
+    title: '核对导出字段说明',
+  }),
+  session('many', 842, { title: '接入 Acme 天气数据源' }),
+  session('many-a', 843, {
+    ...openedBy('many'),
+    title: 'Add the weather widget to the dashboard header',
+    pullRequests: [pullRequest(103)],
+  } as unknown as Partial<SessionMeta>),
+  session('many-b', 1080, {
+    ...openedBy('many'),
+    project: { kind: 'github', repoFullName: 'acme/docs', branch: 'main' },
+    title: '更新天气组件的使用文档',
+    pullRequests: [pullRequest(104)],
+  } as unknown as Partial<SessionMeta>),
+  session('many-c', 1082, { ...openedBy('many'), title: '整理天气图标素材' }),
+  session('plain-note', 1100, { title: '报表增加货币显示切换' }),
+  session('plain-prs', 1140, {
+    title: '拆分设置页的三个表单',
+    pullRequests: [1, 2, 3].map((n) =>
+      pullRequest(110 + n, { status: 'open', ci: 's', merge: 'c' })
+    ),
+  } as unknown as Partial<SessionMeta>),
+  session('plain', 2880, { title: '检查空状态文案' }),
+];
+
+/** Finished tasks with and without sub-tasks, pull requests and a source message share one layout. */
+export const ReviewMixed: Story = {
+  args: {
+    board: buildBotTaskBoard({
+      sessions: reviewSessions,
+      childSessionsByParent: buildChildSessionsByParent(reviewSessions),
+      coordinatorSessionId: coordinatorId,
+      hostedSessionIds: new Set(reviewSessions.map((item) => item.id)),
+      sessionScope: { kind: 'owner_only', ownerUserId: 'user-1' },
+      liveSessionStatuses: new Map(),
+      sendStates: {},
+    }),
+    taskContextByKey: new Map([
+      [
+        'plain-note',
+        {
+          turnId: 'turn-plain-note',
+          latestText: '货币切换已实现，支持 GBP、EUR、CNY 等币种，切换后图表同步更新。',
+        },
+      ],
+    ]),
+  },
+};
+
+export const ReviewMixedNarrow: Story = { args: ReviewMixed.args, render: Narrow.render };
+
+/** What a Worker opened stands under it, each with its own session status and acceptance. */
+export const WorkerTree: Story = {
+  args: {
+    board: treeBoard,
+    taskContextByKey: new Map([['tree-worker', { turnId: 'turn-tree-worker' }]]),
+  },
+};
+
+/** A folded Worker carries the most urgent status it hides. */
+export const WorkerTreeFolded: Story = {
+  args: { board: treeBoard },
+  play: async ({ canvasElement }) => {
+    for (const id of ['tree-worker', 'tree-asked']) {
+      const card = canvasElement.querySelector<HTMLElement>(`[data-project-task-card="${id}"]`)!;
+      const toggle = card.querySelector('[data-bot-task-tree-toggle][aria-expanded="true"]');
+      if (toggle) await userEvent.click(toggle);
+    }
+  },
+};
+
+export const WorkerTreeNarrow: Story = { args: { board: treeBoard }, render: Narrow.render };

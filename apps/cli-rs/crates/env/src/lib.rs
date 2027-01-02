@@ -23,6 +23,11 @@ pub mod keys {
     pub const ELECTRON_RUN_AS_NODE: &str = "ELECTRON_RUN_AS_NODE";
     pub const LODY_DATA_DIR: &str = "LODY_DATA_DIR";
     pub const LODY_LOCKS_DIR: &str = "LODY_LOCKS_DIR";
+    pub const LODY_HOST_LEASE_INSTANCE_ID: &str = "LODY_HOST_LEASE_INSTANCE_ID";
+    pub const LODY_HOST_LEASE_PID: &str = "LODY_HOST_LEASE_PID";
+    pub const LODY_E2E: &str = "LODY_E2E";
+    pub const LODY_E2E_LOCAL_CLI_HOST_PORT: &str = "LODY_E2E_LOCAL_CLI_HOST_PORT";
+    pub const LODY_E2E_LOCAL_CLI_HOST_PIPE: &str = "LODY_E2E_LOCAL_CLI_HOST_PIPE";
     pub const LODY_PLATFORM: &str = "LODY_PLATFORM";
     pub const LODY_RUNTIME_BASE_URL: &str = "LODY_RUNTIME_BASE_URL";
     pub const LODY_LOG_LEVEL: &str = "LODY_LOG_LEVEL";
@@ -149,6 +154,14 @@ pub struct RuntimeSupervisorIdentity {
     pub instance_id: String,
     pub pid: u32,
     pub launch_mode: String,
+}
+
+/// Host lease holder that launched this process and lends it the lease. The process must still
+/// find this exact holder on the live Host endpoint before relying on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostLeaseLender {
+    pub instance_id: String,
+    pub pid: u32,
 }
 
 /// Mirrors `lody_ports::CHILD_CREDENTIAL_ENV_BLOCKLIST` (checked by a lody-entry test).
@@ -747,8 +760,9 @@ impl HostEnv {
     }
 
     /// Sorbet resolves its own store location: `SORBET_DATA_DIR`, then `~/.sorbet`.
-    /// Lody never chooses a custom Sorbet data directory, so the user's Sorbet
-    /// state is shared across Lody workspaces and standalone Sorbet.
+    /// Lody never chooses a custom Sorbet data directory or migrates legacy
+    /// `<LodyDataDir>/sorbet` stores, so the user's Sorbet state is shared across
+    /// Lody workspaces and standalone Sorbet.
     #[must_use]
     pub fn sorbet_data_dir(&self) -> PathBuf {
         if let Some(value) = self.inherited_env.get(keys::SORBET_DATA_DIR) {
@@ -826,6 +840,63 @@ impl HostEnv {
             pid,
             launch_mode: launch_mode.to_string(),
         })
+    }
+
+    /// The Host lease holder that launched this process: the supervisor when there is one, or
+    /// the desktop app passing its own lease to `lody-app-server`.
+    pub fn host_lease_lender(&self) -> Option<HostLeaseLender> {
+        if let Some(supervisor) = self.local_supervisor_identity() {
+            return Some(HostLeaseLender {
+                instance_id: supervisor.instance_id,
+                pid: supervisor.pid,
+            });
+        }
+        Some(HostLeaseLender {
+            instance_id: self.inherited_trimmed(keys::LODY_HOST_LEASE_INSTANCE_ID)?,
+            pid: self
+                .inherited_trimmed(keys::LODY_HOST_LEASE_PID)?
+                .parse()
+                .ok()
+                .filter(|&pid| pid > 0)?,
+        })
+    }
+
+    /// Loopback port replacing the Unix Host socket in isolated end-to-end runs.
+    pub fn e2e_host_port(&self) -> Option<u16> {
+        self.e2e_override(keys::LODY_E2E_LOCAL_CLI_HOST_PORT)?
+            .parse()
+            .ok()
+            .filter(|&port| port >= 1024)
+    }
+
+    /// Named pipe replacing the Windows Host pipe in isolated end-to-end runs.
+    pub fn e2e_host_pipe(&self) -> Option<String> {
+        self.e2e_override(keys::LODY_E2E_LOCAL_CLI_HOST_PIPE)
+            .filter(|pipe| pipe.starts_with(r"\\.\pipe\lody-e2e-"))
+    }
+
+    /// Input of the Windows Host pipe suffix, matching Node's `os.userInfo()` and `os.homedir()`:
+    /// `<uid>:<username>:<home>`, where Windows always reports uid `-1`.
+    pub fn windows_host_pipe_identity(&self) -> String {
+        format!(
+            "-1:{}:{}",
+            self.inherited_trimmed(keys::USERNAME).unwrap_or_default(),
+            self.inherited_trimmed(keys::USERPROFILE)
+                .unwrap_or_default()
+        )
+    }
+
+    fn e2e_override(&self, key: &str) -> Option<String> {
+        (self.inherited_trimmed(keys::LODY_E2E).as_deref() == Some("1"))
+            .then(|| self.inherited_trimmed(key))
+            .flatten()
+    }
+
+    fn inherited_trimmed(&self, key: &str) -> Option<String> {
+        self.inherited_env
+            .get(key)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
     }
 
     /// Whether this process was launched by Electron's desktop bootstrap flow (`LODY_ELECTRON_BOOTSTRAP=1`).

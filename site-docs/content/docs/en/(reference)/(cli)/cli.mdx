@@ -1,6 +1,6 @@
 ---
 title: CLI Reference
-description: Complete Lody CLI hub covering installation, authentication, Daemon Mode, upgrades, uninstalling, workspace bundles, desktop recovery, and diagnostics across all 28 commands.
+description: "Complete Lody CLI guide covering installation, auth, Daemon Mode, upgrades, workspace bundles, desktop recovery, and diagnostics across 28 commands."
 ---
 
 # CLI Reference
@@ -134,6 +134,12 @@ lody daemon restart
 lody daemon stop
 ```
 
+For a supervised daemon, exit code 0 means the daemon host is present.
+`Phase: starting` confirms the worker is starting. If `Phase: unknown` appears,
+check `Probe`. A `timeout` means the worker did not answer in time. An
+`instance mismatch` means the reply could not be tied to this host.
+Retry `lody daemon status` and check the logs if the problem persists.
+
 ## Upgrading & Uninstalling
 
 ### `lody upgrade`
@@ -200,7 +206,7 @@ Session execution, local project registration, machine pairing/ID restoration, G
 
 | Command | Usage & Key Flags |
 | --- | --- |
-| **`lody doctor`** | Diagnose runtime health or analyze/export sync logs: `lody doctor --sync-log [--date YYYY-MM-DD \| --file <path>] [--stream <id>] [--top 10] [--export out.jsonl.zst] [--json]` |
+| **`lody doctor`** | Diagnose runtime health or analyze/export sync logs: `lody doctor --daemon [--json]` / `lody doctor --sync-log [--date YYYY-MM-DD \| --file <path>] [--stream <id>] [--top 10] [--export out.jsonl.zst] [--json]` |
 | **`lody sync`** | Sync workspace data into local cache: `lody sync [--workspace <id> \| --all-workspace] [--json \| --jsonl]` |
 | **`lody export`** | Export user-facing session transcripts & Today notes to Markdown/files: `lody export [outputDir] [--workspace <id> \| --all-workspace] [--no-images] [--no-today] [--offline]` |
 | **`lody migrate`** | Import a frozen local OSS snapshot into an existing cloud workspace *(cloud CLI only)*: `lody migrate --from-oss [--source ~/.lody-oss] --workspace <id> [--yes]` |

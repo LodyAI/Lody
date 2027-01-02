@@ -25,6 +25,7 @@ import { PendingImageMarkupDialog } from '@/components/sessions/pending-image-ma
 
 const styles = stylex.create({
   frame: { width: 'min(100%, 960px)', height: '640px' },
+  videoPanelFrame: { width: '720px', height: '300px', overflow: 'hidden' },
 });
 
 const meta = {
@@ -369,6 +370,47 @@ export const WebmVideo: Story = {
     }),
   ],
   render: (args, { loaded }) => <SessionFileBinaryPreview {...args} bytes={loaded.bytes} />,
+};
+
+function VideoFilePanelStory({ bytes }: { bytes: Uint8Array }) {
+  const provider = useMemo(
+    () =>
+      createFakeSessionFileProvider({
+        sourceState: 'live-readonly',
+        files: [
+          { fileId: 'video', path: 'clip.webm', kind: 'binary', sourceState: 'live-readonly' },
+        ],
+        snapshots: { 'clip.webm': { kind: 'binary', bytes } },
+      }),
+    [bytes]
+  );
+  const session = {
+    id: 'storybook-video-panel',
+    machineId: 'storybook-machine',
+    userId: 'storybook-user',
+    createdAt: '2026-10-19T00:00:00Z',
+    cliType: 'codex',
+    agentType: 'codex',
+  } as unknown as SessionMeta;
+  return (
+    <div {...stylex.props(styles.videoPanelFrame)}>
+      <SessionFileContentView
+        sessionId={session.id}
+        session={session}
+        filePath="clip.webm"
+        fileId="video"
+        fileProvider={provider}
+        fileProviderRole="read"
+        active
+      />
+    </div>
+  );
+}
+
+export const VideoFilePanel: Story = {
+  args: { path: 'clip.webm' },
+  loaders: WebmVideo.loaders,
+  render: (_args, { loaded }) => <VideoFilePanelStory bytes={loaded.bytes} />,
 };
 
 export const UnsupportedVideo: Story = {

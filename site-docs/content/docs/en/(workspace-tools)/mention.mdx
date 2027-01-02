@@ -1,6 +1,6 @@
 ---
 title: Mentions (@ & $)
-description: Reference files, sessions, Agent Roles, GitHub Issues, Pull Requests, Skills, and draft attachments directly inside the Lody composer using @, $, drag-and-drop, and smart paste.
+description: "Reference files, sessions, Agent Roles, GitHub Issues, PRs, Skills, and draft attachments directly inside the Lody composer via @, $, and smart paste."
 ---
 
 # Mentions (@ & $)
@@ -50,6 +50,10 @@ Type `$` — or full-width `￥` / `¥` when typing with a Chinese or Japanese I
 
 - **Automatic paste hydration:** Pasting a GitHub reference like `#123` (in a GitHub-linked composer) or a **same-workspace Lody session URL** automatically turns it into a structured mention chip. To keep the raw text instead, paste with `Cmd/Ctrl+Shift+V`.
 - **Inline draft attachment mentions:** After attaching files or images to your current draft, you can reference those pending attachments inline inside your prompt so the agent knows which instruction applies to which file. See [Files & Image Attachments](/docs/file-attachments).
+
+## Quote text with Markdown
+
+On desktop and web, start a line with `>` and a space. A vertical bar marks the quote as you type and in the sent message. Press `Shift+Enter` to continue the quote, then press it again on an empty quote line to return to ordinary text. Press `Esc` anywhere in the quote to continue in plain text below it. The agent receives the Markdown source.
 
 ## Next
 

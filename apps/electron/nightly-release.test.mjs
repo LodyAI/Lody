@@ -7,7 +7,6 @@ import test from 'node:test'
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
 import {
   candidateProfile,
-  mergeNightlyMacUpdaterMetadata,
   stageNightlyArtifacts,
   verifyNightlyArtifacts
 } from './nightly-artifacts.mjs'
@@ -268,9 +267,7 @@ async function fixture(t, build = candidate, version = baseVersion) {
   const stem = `Lody-${fixtureProfile.version}`
   const installerNames = [
     `${stem}-arm64-nightly.dmg`,
-    `${stem}-x64-nightly.dmg`,
     `${stem}-arm64-nightly.zip`,
-    `${stem}-x64-nightly.zip`,
     `${stem}-x64-setup-nightly.exe`,
     `${stem}-x64-nightly.AppImage`,
     `${stem}-x64-nightly.deb`,
@@ -279,10 +276,9 @@ async function fixture(t, build = candidate, version = baseVersion) {
     `${stem}-arm64-nightly.deb`
   ]
   for (const name of installerNames) await writeFile(path.join(dist, name), `synthetic ${name}`)
-  for (const dmgName of [`${stem}-arm64-nightly.dmg`, `${stem}-x64-nightly.dmg`]) {
-    await writeFile(path.join(dist, `${dmgName}.blockmap`), `blockmap ${dmgName}`)
-  }
-  for (const architecture of ['arm64', 'x64']) {
+  const dmgName = `${stem}-arm64-nightly.dmg`
+  await writeFile(path.join(dist, `${dmgName}.blockmap`), `blockmap ${dmgName}`)
+  for (const architecture of ['arm64']) {
     await mkdir(path.join(dist, architecture))
     const zip = `${stem}-${architecture}-nightly.zip`
     const bytes = await readFile(path.join(dist, zip))
@@ -318,29 +314,14 @@ async function fixture(t, build = candidate, version = baseVersion) {
     )
   }
   const artifactDirectory = path.join(directory, 'artifacts')
-  for (const [target, macFiles] of [
-    ['mac-arm64', [`${stem}-arm64-nightly.zip`]],
-    ['mac-x64', [`${stem}-x64-nightly.zip`]]
-  ]) {
-    await updater(macFiles, 'nightly-mac.yml')
-    await stageNightlyArtifacts({
-      target,
-      dist,
-      output: path.join(artifactDirectory, target),
-      candidate: build,
-      baseVersion: version,
-      displayVersion,
-      baseUrl,
-      publicKey
-    })
-  }
+  await updater([`${stem}-arm64-nightly.zip`], 'nightly-mac.yml')
   await updater([`${stem}-x64-setup-nightly.exe`], 'nightly.yml')
   await updater([`${stem}-x64-nightly.AppImage`, `${stem}-x64-nightly.deb`], 'nightly-linux.yml')
   await updater(
     [`${stem}-arm64-nightly.AppImage`, `${stem}-arm64-nightly.deb`],
     'nightly-linux-arm64.yml'
   )
-  for (const target of ['win', 'linux', 'linux-arm64'])
+  for (const target of ['mac-arm64', 'win', 'linux', 'linux-arm64'])
     await stageNightlyArtifacts({
       target,
       dist,
@@ -411,31 +392,33 @@ void test('complete matrix is signed, hashed, uploaded before metadata and dedup
   assert.deepEqual(version.candidate, candidate)
   assert.equal(version.minimumStableVersion, options.minimumStableVersion)
   assert.equal(version.profile.nativeVersion, '1.0.42')
-  assert.equal(version.files.length, 8)
+  assert.equal(version.files.length, 7)
   assert.ok(!version.files.includes(`Lody-${profile.version}-android.apk`))
   for (const key of version.files) assert.ok(store.objects.has(key))
-  const mergedMacBytes = await store.get('nightly-mac.yml')
-  const mergedMac = parseYaml(mergedMacBytes.toString('utf8'))
-  assert.equal(mergedMac.version, profile.version)
+  const macBytes = await store.get('nightly-mac.yml')
+  const macUpdater = parseYaml(macBytes.toString('utf8'))
+  assert.equal(macUpdater.version, profile.version)
   assert.deepEqual(
-    mergedMac.files.map((entry) => entry.url),
-    [`Lody-${profile.version}-arm64-nightly.zip`, `Lody-${profile.version}-x64-nightly.zip`]
+    macUpdater.files.map((entry) => entry.url),
+    [`Lody-${profile.version}-arm64-nightly.zip`]
   )
-  for (const entry of mergedMac.files) {
+  for (const entry of macUpdater.files) {
     const zipBytes = await store.get(entry.url)
     assert.equal(entry.size, zipBytes.length)
     assert.equal(entry.sha512, createHash('sha512').update(zipBytes).digest('base64'))
   }
-  assert.equal(version.assets['nightly-mac.yml'].size, mergedMacBytes.length)
+  assert.equal(version.assets['nightly-mac.yml'].size, macBytes.length)
   assert.equal(
     version.assets['nightly-mac.yml'].sha256,
-    createHash('sha256').update(mergedMacBytes).digest('hex')
+    createHash('sha256').update(macBytes).digest('hex')
   )
   const macArmManifest = JSON.parse(
     await readFile(path.join(options.directory, 'mac-arm64', 'manifest.json'), 'utf8')
   )
   assert.ok(macArmManifest.files[`Lody-${profile.version}-arm64-nightly.dmg.blockmap`])
-  assert.equal(macArmManifest.files[`Lody-${profile.version}-x64-nightly.dmg.blockmap`], undefined)
+  assert.ok(
+    ![...store.objects.keys()].some((key) => /^x64\/|-x64-nightly\.(?:dmg|zip)$/u.test(key))
+  )
   const snapshot = new Map(store.objects)
   assert.equal((await publishNightlyRelease({ ...options, store })).reason, 'already-published')
   assert.deepEqual(store.objects, snapshot)
@@ -795,7 +778,7 @@ void test('Android publishes without desktop artifacts and retries independently
   const options = await fixture(t)
   const store = await preparedStore(options)
   const directory = path.join(options.directory, 'android')
-  for (const target of ['mac-arm64', 'mac-x64', 'win', 'linux', 'linux-arm64']) {
+  for (const target of ['mac-arm64', 'win', 'linux', 'linux-arm64']) {
     await rm(path.join(options.directory, target), { recursive: true })
   }
   const put = store.put
@@ -919,72 +902,121 @@ void test('missing ARM64 artifacts cannot publish any part of the desktop matrix
   assert.deepEqual([...store.objects.keys()], [NIGHTLY_VERSION_KEY])
 })
 
-void test('missing mac-x64 or cross-arch deltas and tampered updater metadata cannot publish', async (t) => {
-  const missingX64 = await fixture(t)
-  const missingStore = await preparedStore(missingX64)
-  await rm(path.join(missingX64.directory, 'mac-x64'), { recursive: true })
-  await assert.rejects(publishNightlyRelease({ ...missingX64, store: missingStore }))
-  assert.deepEqual([...missingStore.objects.keys()], [NIGHTLY_VERSION_KEY])
+void test('an Intel macOS artifact cannot enter the arm64 matrix, and tampered updater metadata cannot publish', async (t) => {
+  const intel = await fixture(t)
+  const intelDir = path.join(intel.directory, 'mac-arm64')
+  const intelManifestPath = path.join(intelDir, 'manifest.json')
+  const intelManifest = JSON.parse(await readFile(intelManifestPath, 'utf8'))
+  await writeFile(intelManifestPath, JSON.stringify({ ...intelManifest, target: 'mac-x64' }))
+  await assert.rejects(
+    verifyNightlyArtifacts({ ...intel, directory: intelDir, target: 'mac-x64' }),
+    /Unknown Nightly build target/u
+  )
 
   const strayDelta = await fixture(t)
   const arm64Dir = path.join(strayDelta.directory, 'mac-arm64')
   const x64Delta = `x64/Lody Nightly${profile.nativeVersion}-1.0.41.delta`
   await mkdir(path.join(arm64Dir, 'x64'), { recursive: true })
   await writeFile(path.join(arm64Dir, x64Delta), 'cross-arch delta')
-  const arm64ManifestPath = path.join(arm64Dir, 'manifest.json')
-  const arm64Manifest = JSON.parse(await readFile(arm64ManifestPath, 'utf8'))
-  arm64Manifest.files[x64Delta] = {
+  const strayManifestPath = path.join(arm64Dir, 'manifest.json')
+  const strayManifest = JSON.parse(await readFile(strayManifestPath, 'utf8'))
+  strayManifest.files[x64Delta] = {
     size: Buffer.byteLength('cross-arch delta'),
     sha256: await hashFile(path.join(arm64Dir, x64Delta))
   }
-  await writeFile(arm64ManifestPath, JSON.stringify(arm64Manifest))
+  await writeFile(strayManifestPath, JSON.stringify(strayManifest))
   await assert.rejects(
     verifyNightlyArtifacts({ ...strayDelta, directory: arm64Dir, target: 'mac-arm64' }),
     /Unexpected release asset/u
   )
 
-  const tamperedMeta = await fixture(t)
-  const tamperedStore = await preparedStore(tamperedMeta)
-  const x64MetaPath = path.join(tamperedMeta.directory, 'mac-x64', 'nightly-mac.yml')
-  const x64Meta = parseYaml(await readFile(x64MetaPath, 'utf8'))
-  x64Meta.files[0].sha512 = 'tampered-sha512'
-  const tamperedBytes = Buffer.from(stringifyYaml(x64Meta))
-  await writeFile(x64MetaPath, tamperedBytes)
-  const x64ManifestPath = path.join(tamperedMeta.directory, 'mac-x64', 'manifest.json')
-  const x64Manifest = JSON.parse(await readFile(x64ManifestPath, 'utf8'))
-  x64Manifest.files['nightly-mac.yml'] = {
-    size: tamperedBytes.length,
-    sha256: createHash('sha256').update(tamperedBytes).digest('hex')
+  const tampered = await fixture(t)
+  const tamperedStore = await preparedStore(tampered)
+  const metadataPath = path.join(tampered.directory, 'mac-arm64', 'nightly-mac.yml')
+  const updater = parseYaml(await readFile(metadataPath, 'utf8'))
+  updater.files[0].sha512 = 'tampered-sha512'
+  const bytes = Buffer.from(stringifyYaml(updater))
+  await writeFile(metadataPath, bytes)
+  const manifestPath = path.join(tampered.directory, 'mac-arm64', 'manifest.json')
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'))
+  manifest.files['nightly-mac.yml'] = {
+    size: bytes.length,
+    sha256: createHash('sha256').update(bytes).digest('hex')
   }
-  await writeFile(x64ManifestPath, JSON.stringify(x64Manifest))
-  await assert.rejects(publishNightlyRelease({ ...tamperedMeta, store: tamperedStore }), {
+  await writeFile(manifestPath, JSON.stringify(manifest))
+  await assert.rejects(publishNightlyRelease({ ...tampered, store: tamperedStore }), {
     code: 'ERR_ASSERTION'
   })
   assert.deepEqual([...tamperedStore.objects.keys()], [NIGHTLY_VERSION_KEY])
+})
 
-  const validArm64Meta = await readFile(
-    path.join(strayDelta.directory, 'mac-arm64', 'nightly-mac.yml'),
-    'utf8'
+void test('the first arm64-only Nightly follows an Intel release and leaves the Intel feed frozen', async (t) => {
+  const first = await fixture(t)
+  const store = await preparedStore(first)
+  await publishNightlyRelease({ ...first, store })
+  // Recreate the last release that still shipped Intel.
+  const intelFeed = Buffer.from('last Intel appcast')
+  const intelRelease = JSON.parse(await store.get('version.json'))
+  intelRelease.assets['x64/appcast.xml'] = {
+    size: intelFeed.length,
+    sha256: createHash('sha256').update(intelFeed).digest('hex')
+  }
+  await store.put('x64/appcast.xml', intelFeed)
+  await store.put('version.json', Buffer.from(JSON.stringify(intelRelease)))
+
+  const nextCandidate = {
+    ...candidate,
+    sourceSha: 'c'.repeat(40),
+    trigger: { repository: 'LodyAI/Lody', sha: 'c'.repeat(40) },
+    buildNumber: '43',
+    runId: '101'
+  }
+  const next = await fixture(t, nextCandidate)
+  const nextApi = async (endpoint) =>
+    endpoint.includes('/compare/')
+      ? { status: 'ahead', merge_base_commit: { sha: candidate.sourceSha } }
+      : { ref: 'refs/heads/main', object: { type: 'commit', sha: nextCandidate.sourceSha } }
+  await prepareNightlyBuild({ ...next, store, api: nextApi, allowBootstrap: false })
+  const result = await publishNightlyRelease({
+    ...next,
+    store,
+    api: nextApi,
+    allowBootstrap: false
+  })
+  assert.equal(result.reason, 'published')
+  assert.deepEqual(await store.get('x64/appcast.xml'), intelFeed)
+  assert.equal(JSON.parse(await store.get('version.json')).assets['x64/appcast.xml'], undefined)
+  assert.equal(
+    (await prepareNightlyPublication({ store, candidate: nextCandidate, api: nextApi })).reason,
+    'already-published'
   )
-  assert.throws(
-    () =>
-      mergeNightlyMacUpdaterMetadata({
-        arm64Yaml: validArm64Meta,
-        x64Yaml: tamperedBytes.toString('utf8'),
-        version: profile.version,
-        files: {
-          [`Lody-${profile.version}-arm64-nightly.zip`]: {
-            size: parseYaml(validArm64Meta).files[0].size,
-            sha512: parseYaml(validArm64Meta).files[0].sha512
-          },
-          [`Lody-${profile.version}-x64-nightly.zip`]: {
-            size: x64Meta.files[0].size,
-            sha512: 'expected-real-sha512'
-          }
-        }
-      }),
-    /sha512 mismatch/u
-  )
+})
+
+void test('a transaction interrupted by the last Intel release still recovers its Intel feed', async () => {
+  for (const committed of [false, true]) {
+    const withIntel = (label) => ({
+      ...metadata(label),
+      'x64/appcast.xml': Buffer.from(`${label}:x64/appcast.xml`)
+    })
+    const before = withIntel('old')
+    const after = withIntel('new')
+    const entries = Object.fromEntries(
+      Object.keys(after).map((key) => [
+        key,
+        { before: before[key].toString('base64'), after: after[key].toString('base64') }
+      ])
+    )
+    const store = memoryStore({
+      ...(committed ? after : before),
+      'nightly.yml': after['nightly.yml'],
+      [NIGHTLY_JOURNAL_KEY]: Buffer.from(JSON.stringify({ schema: 1, candidate, entries }))
+    })
+    assert.equal(
+      (await recoverNightlyMetadata(store)).state,
+      committed ? 'committed' : 'rolled-back'
+    )
+    assert.deepEqual(Object.fromEntries(store.objects), committed ? after : before)
+  }
 })
 
 void test('historical two-repository journals recover without querying either repository', async () => {

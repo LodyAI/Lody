@@ -369,6 +369,48 @@ describe('CombinedMentionTextarea mention enablement and activation', () => {
     );
   });
 
+  it('leaves a multiline quote before Escape cancels editing a sent message', async () => {
+    vi.useFakeTimers({ toFake: ['requestAnimationFrame', 'cancelAnimationFrame'] });
+    const draft = '> first\n> second\nQuestion';
+    function Editor() {
+      const [value, setValue] = useState(draft);
+      const [editing, setEditing] = useState(true);
+      return editing ? (
+        <UserMessageEditor
+          value={value}
+          onChange={setValue}
+          onCancel={() => setEditing(false)}
+          onSave={() => undefined}
+          isSaving={false}
+          conversationFontSize={13}
+        />
+      ) : null;
+    }
+    await act(async () => root.render(<Editor />));
+    const input = textarea()!;
+    const escape = (isComposing = false) =>
+      act(async () => {
+        input.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'Escape',
+            bubbles: true,
+            cancelable: true,
+            isComposing,
+          })
+        );
+      });
+    // Let the editor place its initial caret before moving into the quote.
+    await act(async () => vi.advanceTimersToNextFrame());
+    input.setSelectionRange(4);
+    await escape(true);
+    expect(input.selectionStart).toBe(4);
+    await escape();
+    expect(textarea()!.value).toBe(draft);
+    expect(input.selectionStart).toBe(draft.indexOf('Question'));
+    await escape();
+    expect(textarea()).toBeNull();
+  });
+
   it('shows platform-appropriate decorative shortcut hints and handles Escape / Ctrl+Enter', async () => {
     try {
       vi.stubGlobal('__LODY_PLATFORM__', { os: 'darwin' });
@@ -632,35 +674,38 @@ describe('CombinedMentionTextarea mention enablement and activation', () => {
     expect(commands.execute('mention.toggleSessionProjectScope')).toBe(false);
   });
 
-  it.each(['$', '￥', '¥'])('opens skills from %s and commits the dollar form', async (trigger) => {
-    for (const token of ['review', 'research']) {
-      skillItems.push({
-        token,
-        dir: '.agents/skills',
-        scope: 'project',
-        skill: {
-          id: token,
-          name: token,
-          relativePath: `.agents/skills/${token}/SKILL.md`,
-          isSymlink: false,
-        },
+  it.each(['$', '￥', '¥'])(
+    'preloads on mount, opens skills from %s and commits the dollar form',
+    async (trigger) => {
+      for (const token of ['review', 'research']) {
+        skillItems.push({
+          token,
+          dir: '.agents/skills',
+          scope: 'project',
+          skill: {
+            id: token,
+            name: token,
+            relativePath: `.agents/skills/${token}/SKILL.md`,
+            isSymlink: false,
+          },
+        });
+      }
+      await render({ value: '', skillAgent: { machineId: 'machine-1' } });
+      expect(skillScanEnabled).toContain(true);
+      await typeInto(`Use ${trigger}`);
+      expect(document.body.textContent).toContain('review');
+      expect(document.body.textContent).toContain('research');
+      await typeInto(`Use ${trigger}rev`);
+      expect(document.body.textContent).toContain('review');
+      expect(document.body.textContent).not.toContain('research');
+      await act(async () => {
+        textarea()!.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+        );
       });
+      expect(textarea()!.value.trimEnd()).toBe('Use $review');
     }
-    await render({ value: '', skillAgent: { machineId: 'machine-1' } });
-    expect(skillScanEnabled).not.toContain(true);
-    await typeInto(`Use ${trigger}`);
-    expect(document.body.textContent).toContain('review');
-    expect(document.body.textContent).toContain('research');
-    await typeInto(`Use ${trigger}rev`);
-    expect(document.body.textContent).toContain('review');
-    expect(document.body.textContent).not.toContain('research');
-    await act(async () => {
-      textarea()!.dispatchEvent(
-        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
-      );
-    });
-    expect(textarea()!.value.trimEnd()).toBe('Use $review');
-  });
+  );
 
   it.each(['$', '￥', '¥'])('keeps %s plain when skills are unavailable', async (trigger) => {
     await render({ value: '', availableCommands: [{ name: 'review', description: 'Review' }] });

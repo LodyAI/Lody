@@ -19,6 +19,8 @@ export async function listenForDesktopHost(dir) {
   const replies = new Map()
   const sockets = new Set()
   let id = 0
+  let running = true
+  let agentEnabled = true
   const server = createServer((socket) => {
     sockets.add(socket)
     socket.on('error', () => {})
@@ -74,10 +76,28 @@ export async function listenForDesktopHost(dir) {
           activeSend = send
           ready.resolve(send)
         } else if (msg.method === 'ui/mint-token') reply({ uiToken: 'test-ui', role: 'ui_client' })
-        else if (msg.method === 'daemon/status' || msg.method === 'daemon/start')
-          reply({ running: true, state: 'running', connectionEpoch: 1, version: '0.1.0' })
-        else if (msg.method === 'agentSubsystem/enable') reply({ enabled: true })
-        else if (!msg.method && role === 'desktop_host') {
+        else if (msg.method === 'daemon/status' || msg.method === 'daemon/start') {
+          if (msg.method === 'daemon/start') running = true
+          reply({
+            running,
+            state: running ? 'running' : 'stopped',
+            connectionEpoch: 1,
+            version: '0.1.0'
+          })
+        } else if (msg.method === 'daemon/stop') {
+          // Sign-out waits for both the agent and the workspace client to stop.
+          running = false
+          agentEnabled = false
+          reply({ stopped: true })
+        } else if (
+          msg.method === 'agentSubsystem/enable' ||
+          msg.method === 'agentSubsystem/disable'
+        ) {
+          agentEnabled = msg.method === 'agentSubsystem/enable'
+          reply({ enabled: agentEnabled })
+        } else if (msg.method === 'agentSubsystem/status') {
+          reply({ enabled: agentEnabled })
+        } else if (!msg.method && role === 'desktop_host') {
           replies.get(msg.id)?.resolve(msg)
           replies.delete(msg.id)
         }

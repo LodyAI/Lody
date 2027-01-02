@@ -24,7 +24,7 @@ tag: 指南
 | **隱私 / 中繼** | Anthropic / OpenAI 伺服器 | 直連 WireGuard + SSH | 端對端加密（TweetNaCl；伺服器可自架） | 託管 TLS 中繼（伺服器可讀） |
 | **推播與狀態** | 廠商推播提醒 | 需自行接 Hook | 行動端推播 | 推播、iOS 即時動態、Android 16 Live Updates |
 | **Diff 檢視** | 對話內嵌區塊 / 檔案 diff | 折行終端機（約 48 欄） | 彩色行動端 diff | 支援行級留言的 diff 檢視器 |
-| **費用** | 包含於廠商方案中 | 免費（SSH 用戶端另計） | 免費 | 免費（200 個工作階段，單工作階段 30 次使用者提問）或 [Plus](/zh-hant/price/)（$8–10/月） |
+| **費用** | 包含於廠商方案中 | 免費（SSH 用戶端另計） | 免費 | 免費（2 個工作區、每工作區 200 個工作階段、不限對話輪次）或 [Plus](/zh-hant/price/)（$8–10/月） |
 
 **依需求直達：**
 - 單機只用付費 Claude Code → 直接看**第 1 節**。
@@ -218,7 +218,7 @@ Lody 在 macOS、Linux 或 Windows 上執行一個本機背景服務，直接驅
 
 在 iOS 上，執行中的任務會常駐於動態島與鎖定畫面即時動態，搭配主畫面小工具查看工作階段進度與剩餘的 5 小時 / 7 天服務商配額。Android 16 使用 Live Updates，Android 14 與 15 退回標準通知。如果工作階段停在工具核准，點開通知就能先看完整指令與 diff 再確認。
 
-分支跑完後，可以在 [diff 檢視器](/zh-hant/docs/diff-viewer/)裡逐檔審閱，把行級留言直接帶進下一輪提問（或點 **Sync to GitHub** 推成 GitHub PR 審查留言）；要是撞上 [Claude 的 5 小時限額](/zh-hant/blog/guides/switch-claude-code-codex-antigravity/)，也能在同一台主機上把對話直接交棒給 Codex。
+分支跑完後，可以在 [diff 檢視器](/zh-hant/docs/diff-viewer/)裡逐檔審閱，把行級留言直接帶進下一輪提問（或點 **Sync to GitHub** 推成 GitHub PR 審查留言）；要是撞上 [Claude 的 5 小時限額](/zh-hant/blog/guides/switch-claude-code-codex-antigravity/)，也能在同一台主機上把對話直接交棒給 Codex。如果你同時平行執行多條隔離的 Git 分支，想設定各 worktree 專屬的連接埠／資料庫掛鉤，或比較 Conductor、T3 Code 與 Orca，請參閱[支援手機控制的 Conductor 替代方案：用 Git Worktree 平行執行 Coding Agent](/zh-hant/blog/guides/mobile-conductor-alternative/)。
 
 <div className="guide-media-grid">
   <figure className="guide-media">
@@ -264,4 +264,10 @@ loginctl enable-linger "$USER"
 
 ### 開源範圍與定價
 
-Lody 的桌面版、CLI、iOS 與 Android 應用皆以 Apache 2.0 授權開源。儲存庫內含純本機桌面/CLI 模式，不需要雲端帳號，也沒有免費方案的工作階段或輪數上限；目前只有遠端手機同步需要託管後端。託管工作區的免費方案提供 2 個工作區、每工作區最多 200 個現有工作階段、單工作階段 30 次使用者提問與行動端存取（刪除舊工作階段就能釋放 200 個名額）。**Plus**（年繳 $8/席位/月或月繳 $10/月）解除這些上限（[方案與價格](/zh-hant/price/)）。
+Lody 的桌面版、CLI、iOS 與 Android 應用皆以 Apache 2.0 授權開源。儲存庫內含純本機桌面/CLI 模式，不需要雲端帳號，也沒有免費方案的工作區或工作階段上限；目前只有遠端手機同步需要託管後端。託管工作區的免費方案提供 2 個工作區、每個工作區最多 200 個現有工作階段、每個工作階段不限對話輪次、最多 3 位團隊成員與行動裝置存取（刪除舊工作階段就能釋放 200 個名額）。**Plus**（年繳 $8/席位/月或月繳 $10/月）解除這些上限（[方案與價格](/zh-hant/price/)）。
+
+## 相關指南
+
+- [支援手機控制的 Conductor 替代方案：平行 Git Worktree](/zh-hant/blog/guides/mobile-conductor-alternative/) — 比較 macOS、Windows、Linux 與 iOS/Android 上的平行 Git worktree 協作工作區。
+- [在桌面端、手機與共享主機上使用 DeepSeek Harness](/zh-hant/blog/guides/deepseek-harness-desktop-mobile-remote/) — 了解如何設定 DeepSeek Harness、遠端連線裝置以及比較不同遠端控制方案。
+- [在 Claude Code、Codex 與 Antigravity 之間切換](/zh-hant/blog/guides/switch-claude-code-codex-antigravity/) — 遇到額度上限或想換模型時，在同一段對話與工作樹中無縫切換 Agent。

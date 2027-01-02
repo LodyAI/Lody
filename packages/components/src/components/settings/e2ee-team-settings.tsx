@@ -23,6 +23,7 @@ import { Spinner } from '@lody/ui/spinner';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { useReferralPolicyRefresh } from '@/hooks/use-referral-policy-refresh';
+import { needsSeatInvitePreviewRefresh } from '@/hooks/use-seat-invite-preview-refresh';
 import { getAppShareUrl } from '@/lib/app-location';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import {
@@ -470,6 +471,11 @@ function TeamSession({
     };
   }, [runtime, workspaceId, t]);
   const [seatPolicyRefreshKey, refreshSeatPolicy] = useState(0);
+  const [refreshingSeatPreview, setRefreshingSeatPreview] = useState(false);
+  const seatPreviewRefreshInFlight = useRef(false);
+  const seatPreviewAutoRefreshedWorkspace = useRef<string | null>(null);
+  const onRefreshBillingRef = useRef(onRefreshBilling);
+  onRefreshBillingRef.current = onRefreshBilling;
   useReferralPolicyRefresh(
     data?.seatPreview?.status === 'billed'
       ? (data.seatPreview.policyNextChangeAt ?? data.seatPreview.promoEndsAt)
@@ -479,6 +485,31 @@ function TeamSession({
   useEffect(() => {
     if (seatPolicyRefreshKey > 0) triggerReadRef.current?.();
   }, [seatPolicyRefreshKey]);
+  const triggerSeatPreviewRefresh = async () => {
+    if (!onRefreshBillingRef.current || seatPreviewRefreshInFlight.current) return;
+    seatPreviewRefreshInFlight.current = true;
+    if (current()) setRefreshingSeatPreview(true);
+    try {
+      await onRefreshBillingRef.current();
+    } catch {
+      // Best-effort: fallback notice and manual Refresh button remain available.
+    } finally {
+      try {
+        await refresh();
+      } catch {
+        // Ignore secondary read failures; background poll retries.
+      }
+      seatPreviewRefreshInFlight.current = false;
+      if (current()) setRefreshingSeatPreview(false);
+    }
+  };
+  const hasRefreshBilling = Boolean(onRefreshBilling);
+  useEffect(() => {
+    if (!hasRefreshBilling || !needsSeatInvitePreviewRefresh(data?.seatPreview)) return;
+    if (seatPreviewAutoRefreshedWorkspace.current === workspaceId) return;
+    seatPreviewAutoRefreshedWorkspace.current = workspaceId;
+    void triggerSeatPreviewRefresh();
+  }, [data?.seatPreview, hasRefreshBilling, workspaceId]);
   const hasInFlightDeliveries = deliveries.some(
     (delivery) => delivery.state === 'pending' || delivery.state === 'delivering'
   );
@@ -870,7 +901,11 @@ function TeamSession({
         {hasPendingRequests && requestsSection}
         {hasBillingNotice || hasBillingActions ? (
           <div {...stylex.props(styles.section)}>
-            <SeatCostNotice preview={data?.seatPreview} />
+            <SeatCostNotice
+              preview={data?.seatPreview}
+              onRefresh={onRefreshBilling ? () => void triggerSeatPreviewRefresh() : undefined}
+              refreshing={refreshingSeatPreview}
+            />
             {hasBillingActions && (
               <div {...stylex.props(styles.row)}>
                 <SeatAdmissionActions
@@ -894,7 +929,11 @@ function TeamSession({
             )}
           </div>
         ) : (
-          <SeatCostNotice preview={data?.seatPreview} />
+          <SeatCostNotice
+            preview={data?.seatPreview}
+            onRefresh={onRefreshBilling ? () => void triggerSeatPreviewRefresh() : undefined}
+            refreshing={refreshingSeatPreview}
+          />
         )}
         {!hasPendingRequests && requestsSection}
         {activeDeliveries.length > 0 && (

@@ -1,6 +1,6 @@
 ---
 title: Mobile Access
-description: Install Lody's 100% native iOS (Swift) and Android (Kotlin/Compose) apps for phones and tablets to run sessions, review diffs, interact with GenUI, manage PRs and Automations, edit Today notes, and configure your workspace on the go.
+description: "Install Lody native iOS and Android apps to run coding agent sessions, review diffs, approve permissions, manage PRs and Automations, and edit Today notes."
 ---
 
 # Mobile Access
@@ -13,7 +13,7 @@ Lody's **iOS** and **Android** clients are **100% native apps** — built with S
 <Tab value="iOS">
 
 - **Install:** [Download on the App Store](https://apps.apple.com/us/app/lody-run-code-agent-anywhere/id6761373528) for iPhone and iPad, or join [TestFlight](https://testflight.apple.com/join/unptfXM3) for early builds.
-- **Live Activities & Dynamic Island:** track active agent runs on your Lock Screen and Dynamic Island, and respond to actionable permission alerts without reopening the app.
+- **Live Activities & Dynamic Island:** track parallel agent runs in real time on your Lock Screen and Dynamic Island; tap a notification to jump into Lody, inspect the full command and diff, and confirm.
 - Add **Home Screen widgets** by searching for Lody and choosing **Conversation progress**, **Token usage**, or **Agent limits** in small or medium size. Tap a widget to open Lody and refresh the current standard workspace. Data is hidden after 15 minutes.
 - **Share Extension & Universal Links:** share text, URLs, screenshots, or files from any iOS app straight into Lody (even offline via the local share inbox), and tap `https://lody.ai/<workspace>/sessions/<id>` links to jump straight to the exact conversation and tab.
 - **Native iOS & iPadOS ergonomics:** Liquid Glass navigation, adaptive iPad layouts, two-finger drag selection in Archived chats, **Read-aloud** message playback (**Settings → Preferences → Read-aloud language**), and custom app icons (**Settings → Preferences**).
@@ -37,14 +37,17 @@ Lody's **iOS** and **Android** clients are **100% native apps** — built with S
 - **Conversation Tabs, Fork & mid-session switching:** open, switch, swipe-close, and restore **Conversation Tabs**; tap the Agent icon in the composer to switch providers on the same machine mid-session; or **Fork** any assistant reply into a new tab or isolated Git worktree (with **Copy context as Markdown** fallback).
 - **Prompt suggestions & Message quotes:** tap **Apply** on ghost-text follow-up suggestions, or select text inside any agent reply and tap **Quote** to attach a quoted snippet with your inline comment.
 - **Queued messages panel:** queue follow-up prompts while an agent is busy, then expand the queue panel above the composer to **Steer / Send now**, **Edit** in the main composer, reorder, or delete items.
+- If a message shows **Send failed**, tap it to retry. On iOS, use **Check delivery** for an unconfirmed Steer. **Send as new** on iOS and **Send as new message** for a recovered queue edit on Android create a separate message. The original may still arrive.
 - **Approve permissions & answer questions:** unblock waiting agents from anywhere with native permission and question sheets.
+
+Running parallel Git branches across macOS, Windows, and Linux and unblocking them from iOS or Android? See [A mobile Conductor alternative for parallel Git worktrees](/blog/guides/mobile-conductor-alternative/).
 
 ### Review code, media, PRs & Automations
 
 - **Diffs, line comments & project files:** inspect per-round [diffs](/docs/diff-viewer), leave line comments, or open **Projects → Files** to browse directory trees and preview code/text files without starting a session.
-- **Native GenUI cards:** interact with [GenUI](/docs/genui) estimators, charts, diagrams, and action buttons rendered natively with iOS and Android controls inside chat.
+- **Native GenUI cards (all 69 components):** interact with all 69 [GenUI](/docs/genui/) components—including flowcharts, tables, code diffs, timelines, estimators, charts, and action buttons—rendered natively on iOS and Android.
 - **Image stacks, native video & Share as image:** swipe through grouped agent images, pinch-zoom full-screen originals (Copy / Save / Share), play local videos in the native player, download large remote files, or select turns to export a styled **Share as image** PNG card.
-- **PRs, Live Previews & Automations:** inspect linked GitHub and GitLab PRs (including **Merge Queue `Queued`** status, Merge, Ready for review, comments, and unlink), open remote Quick Tunnel [Live Previews](/docs/preview), and monitor or resume [Auto Delivery & Automation](/docs/automations) waits right inside the conversation.
+- **Native Pull Requests Overview, Live Previews & Automations:** browse open PRs and MRs across repositories in the native Pull Requests Overview, inspect linked GitHub and GitLab PRs (including **Merge Queue `Queued`** status, Merge, Ready for review, comments, and unlink), open remote Quick Tunnel [Live Previews](/docs/preview/), and monitor or resume [Auto Delivery & Automation](/docs/automations/) waits right inside the conversation.
 
 ### Manage Today, schedules & workspace settings
 
@@ -54,7 +57,9 @@ Lody's **iOS** and **Android** clients are **100% native apps** — built with S
 
 ## Push notifications
 
-Enable push alerts under **Settings → Preferences → Notifications** so you hear right away when a turn finishes or an agent needs approval. See [Notifications](/docs/notification) for full alert routing rules.
+Enable push alerts under **Settings → Preferences → Notifications** so you hear right away when a turn finishes or an agent needs approval. See [Notifications](/docs/notification/) for full alert routing rules.
+
+Comparing Lody against Claude Code `/rc`, ChatGPT desktop pairing, SSH + `tmux` over Tailscale, and Happy? Read [Remote control Claude Code and Codex from your phone](/blog/guides/remote-control-claude-code-codex-from-phone/).
 
 <NotificationPreview locale="en" variant="mobile" />
 
@@ -82,5 +87,11 @@ Export sanitized local logs anytime from **Settings → Diagnostics** on iOS or 
   </Card>
   <Card href="/docs/machines" title="Machines & Connections">
     See how desktops, remote servers, and team-shared machines execute your mobile sessions.
+  </Card>
+  <Card href="/blog/guides/remote-control-claude-code-codex-from-phone/" title="Remote Control Claude Code & Codex from Your Phone">
+    Compare official remote apps, SSH + tmux, Happy, and Lody for mobile diffs and approvals.
+  </Card>
+  <Card href="/blog/guides/mobile-conductor-alternative/" title="Mobile Conductor Alternative for Parallel Git Worktrees">
+    Compare parallel worktree workspaces across macOS, Windows, Linux, iOS, and Android.
   </Card>
 </Cards>

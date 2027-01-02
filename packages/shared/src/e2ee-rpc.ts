@@ -35,8 +35,8 @@ export type E2eeDispatchAck = {
 import { z } from 'zod';
 import { LocalMachineRpcRequestSchema, type LocalMachineRpcRequest } from './local-machine-rpc';
 
-/** Same-machine IPC only: never admitted on the encrypted feature channel. Dispatch has
- * its own signed channel. */
+/** Excluded from the encrypted feature channel. Dispatch has its own signed
+ * channel. Queue v1 requires a plaintext workspace and its original owner. */
 type E2eeLocalOnlyMethod =
   | 'ios-simulator/agent-control'
   | 'android-emulator/agent-control'
@@ -46,6 +46,7 @@ type E2eeLocalOnlyMethod =
   | 'session/get-active-invocation-context'
   | 'file/resolve-local'
   | 'session/dispatch-turn'
+  | 'session/queue-operation'
   | 'session/preview-endpoint-acquire'
   | 'session/preview-endpoint-release'
   | 'code-collab/v3-context';
@@ -90,6 +91,9 @@ export const E2EE_RPC_POLICIES = {
   'plugin/attachment-search': machineWrite,
   'plugin/attachment-resolve': machineWrite,
   'session/live-status': sessionRead,
+  'session/list-interactions': sessionRead,
+  'session/respond-interaction': sessionControl,
+  'session/hold-interaction': sessionControl,
   'code-collab/open-diff-manifest': sessionRead,
   'code-collab/read-blob': sessionRead,
   'machine/status': machineRead,
@@ -153,6 +157,8 @@ export const E2EE_RPC_POLICIES = {
   'machine/memory': { ...machineWrite, remoteControl: true },
   'machine/memory-repo': { ...machineWrite, remoteControl: true, ownerOnly: true },
   'machine/git-host-control': { ...machineWrite, remoteControl: true },
+  'machine/bot-triggers': { ...machineWrite, remoteControl: true, ownerOnly: true },
+  'machine/bot-requests': { ...machineWrite, remoteControl: true, ownerOnly: true },
   'machine/pi-extensions': { ...machineWrite, remoteControl: true },
   'machine/acp-binary-install': { ...machineWrite, remoteControl: true },
   'machine/provider-rate-limits-refresh': { ...machineWrite, remoteControl: true },

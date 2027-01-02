@@ -258,13 +258,17 @@ export const settingsContextAtom = atom(
 
 export type SettingsActionIntent = {
   id: number;
-  action: Extract<AppActionLink, { kind: 'settings' }>;
+  // In-app creation shortcuts are not external deep-link targets.
+  action:
+    | Extract<AppActionLink, { kind: 'settings' }>
+    | { kind: 'add-provider'; tab: 'agents' }
+    | { kind: 'invite-member'; tab: 'people' };
 };
 
 let nextSettingsActionIntentId = 0;
 
 export function nextSettingsActionIntent(
-  action: Extract<AppActionLink, { kind: 'settings' }>
+  action: SettingsActionIntent['action']
 ): SettingsActionIntent {
   nextSettingsActionIntentId += 1;
   return { id: nextSettingsActionIntentId, action };
@@ -507,7 +511,8 @@ export const lodyAgentBetaEnabledAtom = atomWithStorage<boolean>(
 );
 
 export const lodyAgentFeatureEnabledAtom = atom(
-  (get) => get(developerModeEnabledAtom) && get(lodyAgentBetaEnabledAtom)
+  (get) =>
+    get(developerModeEnabledAtom) && (get(lodyAgentBetaEnabledAtom) || get(botModeBetaEnabledAtom))
 );
 
 export const BOT_MODE_BETA_STORAGE_KEY = 'lody-bot-mode-beta-enabled';
@@ -579,6 +584,20 @@ export const rustDaemonBetaEnabledAtom = atomWithStorage<boolean>(
 
 export const rustDaemonDeveloperGateAtom = atom(
   (get) => get(developerModeEnabledAtom) && get(rustDaemonBetaEnabledAtom)
+);
+
+export const BETA_MCP_INTEGRATIONS_STORAGE_KEY = 'lody-beta-mcp-integrations-enabled';
+
+/** Opt-in to show official MCP templates that are still in preview or pending provider review. */
+export const betaMcpIntegrationsBetaEnabledAtom = atomWithStorage<boolean>(
+  BETA_MCP_INTEGRATIONS_STORAGE_KEY,
+  false,
+  undefined,
+  { getOnInit: true }
+);
+
+export const betaMcpIntegrationsFeatureEnabledAtom = atom(
+  (get) => get(developerModeEnabledAtom) && get(betaMcpIntegrationsBetaEnabledAtom)
 );
 
 export type MachinePairingDialogRequest =

@@ -55,9 +55,7 @@ its first output or exit.
   not the connector package version, identifies a reused running service; capabilities
   are always probed. Execution and Control share Sorbet's own user-level data directory
   (`SORBET_DATA_DIR`, then `~/.sorbet`) across Lody workspaces; Sorbet owns its format and
-  migration, so Lody never parses or rewrites its stores. A temporary one-release migration
-  moves a legacy `<LodyDataDir>/sorbet` store when the destination has no content; remove it
-  in the next release.
+  migration, so Lody never parses or rewrites its stores.
   The `dimcode acp` builtin is user-installed. Users manage Dimcode installation and versions; Lody disables
   upstream auto-update in its child process and never downloads a fallback. Credentials
   remain in Dimcode's own configuration or provider environment. Refresh capabilities
@@ -337,8 +335,9 @@ Capability probes and real new/load/resume session snapshots use the same
 normalizer to project the builtin Antigravity quota reader. Session
 startup must not erase that declaration while updating the Provider cache;
 native Core declarations remain authoritative. Builtin quota display accepts
-only audited proxy and locale environment overrides. Credential/home overrides,
-unknown environment keys, and Magpie routing remain ineligible.
+the updater opt-out and audited proxy and locale environment overrides. Disabled
+quota windows are omitted. Credential/home overrides, unknown environment keys,
+and Magpie routing remain ineligible.
 
 Native `ask_question` forms use each `qN.title` as the prompt, numbered option
 IDs with labels in `oneOf[].title` / `items.anyOf[].title`, and a `qN_other`
@@ -549,7 +548,7 @@ commands; understood models and other capability fields remain readable.
 
 ### Session titles
 
-Except for builtin Codex, Providers advertising Core `agentCapabilities._meta.lody.sessionTitle: { version: 1 }`
+Except for builtin Codex and Sorbet, Providers advertising Core `agentCapabilities._meta.lody.sessionTitle: { version: 1 }`
 own automatic title generation. After the main ACP session initializes, dispatch
 uses its live capability to skip `title-generator.ts`; capability cache freshness
 cannot cause a duplicate process on the first launch. Probes and normal session
@@ -578,6 +577,12 @@ naming turn. Main conversation settings and Provider authentication are preserve
 After startup, Codex title configuration and prompting have a five-minute deadline;
 expiry aborts the request, attempts to terminate its isolated process tree and uses the existing
 prompt-derived fallback. [Ownership and limits](../../../../.agents/notes/implemented/architecture/2026-10-10-codex-client-titles.md).
+
+Builtin Sorbet (`Lody Agent`) also always uses `title-generator.ts`, including with an old
+title capability cache. Lody passes `--no-session-title` in its shared builtin launch spec so
+Sorbet does not advertise `sessionTitle` or summarize Role/Config prefixes into titles, and
+Lody ignores any `generated` title pushes from builtin Sorbet while still accepting `explicit`
+renames.
 
 On-demand title regeneration (`session/generate-title`) reuses the same isolated scratch ACP
 session path for every provider, even when the provider owns built-in first-turn titles. It
@@ -659,9 +664,12 @@ owner-approved standing guidance (writable for `chat`/`trigger`/`channel`, read-
 for `collab_request`), and the bootstrapped `SOUL.md` / `MEMORY.md` snapshot stays
 frozen for the lifetime of the resident ACP session to preserve prompt caching.
 
-Interactive Bots finish turns that need no chat bubble with a brief private text
-status. This gives the provider a nonempty final response. Only explicit Bot
-messages can supply a [notification excerpt](../lib/notifications/AGENTS.md).
+The [reporting guidance](../../../../.agents/notes/implemented/feature/2026-12-29-bot-visible-replies.md)
+distinguishes a finished worker turn from the outcome the user requested.
+When no bubble is needed, a brief private status gives the provider a nonempty
+final response. Only explicit Bot messages can supply a
+[notification excerpt](../lib/notifications/AGENTS.md). External chats also need
+a short acknowledgment for longer work because recipients cannot see dispatch records.
 
 Support is read from `initialize`: an object at
 `agentCapabilities.sessionCapabilities.systemPrompt` means the agent accepts append mode.

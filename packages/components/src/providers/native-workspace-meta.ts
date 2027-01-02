@@ -674,7 +674,8 @@ export interface RendererNativeRoostPort {
     readonly direction: 'latest' | 'older' | 'oldest' | 'newer';
     readonly cursor?: string;
     readonly limit: number;
-  }): Promise<SessionHistoryDirectoryPage>;
+    readonly appendTurnId?: string;
+  }): Promise<SessionHistoryDirectoryPage & { readonly appendTurn?: SessionTurn }>;
   readTurns(turnIds: readonly string[]): Promise<readonly SessionTurnRead[]>;
   readSnapshot(): Promise<SessionEntry[]>;
   readMetadata(): Promise<readonly SessionHistoryMetadata[]>;
@@ -749,6 +750,7 @@ export function createRendererNativeRoostPort(
           sessionId,
           direction: input.direction,
           ...(input.cursor ? { cursor: input.cursor } : {}),
+          ...(input.appendTurnId ? { appendTurnId: input.appendTurnId } : {}),
           limit,
         });
       } catch (error) {

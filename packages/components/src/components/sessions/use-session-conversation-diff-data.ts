@@ -137,7 +137,7 @@ const waitForDiffLoadSlot = async (): Promise<void> => {
   });
 };
 
-const readCachedResolvedData = (
+const peekCachedResolvedData = (
   cacheKey: string | null,
   normalizedPaths: string[]
 ): Record<string, FileDiffData> => {
@@ -149,9 +149,6 @@ const readCachedResolvedData = (
   if (!cachedEntry) {
     return {};
   }
-  // LRU touch
-  resolvedDiffCache.delete(cacheKey);
-  resolvedDiffCache.set(cacheKey, cachedEntry);
 
   const next: Record<string, FileDiffData> = {};
   for (const filePath of normalizedPaths) {
@@ -162,6 +159,26 @@ const readCachedResolvedData = (
   }
   return next;
 };
+
+const touchCachedResolvedData = (cacheKey: string | null): void => {
+  if (!cacheKey) return;
+  const cachedEntry = resolvedDiffCache.get(cacheKey);
+  if (!cachedEntry) return;
+  resolvedDiffCache.delete(cacheKey);
+  resolvedDiffCache.set(cacheKey, cachedEntry);
+};
+
+function providerSupportsV3ViewportBatch(
+  fileProvider: SessionFileProvider | null | undefined
+): boolean {
+  if (!fileProvider?.prefetchViewportDiffs) return false;
+  if ('supportsV3Diff' in fileProvider) {
+    return Boolean(
+      (fileProvider as SessionFileProvider & { readonly supportsV3Diff?: boolean }).supportsV3Diff
+    );
+  }
+  return true;
+}
 
 const writeCachedResolvedData = (
   cacheKey: string | null,
@@ -361,14 +378,22 @@ export const useSessionConversationDiffData = ({
       for (const controller of readControllers.current.keys()) controller.abort();
   }, [enabled, loadPaused]);
 
-  const [resolvedByPath, setResolvedByPath] = useState<Record<string, FileDiffData>>({});
+  const [resolvedByPath, setResolvedByPath] = useState<Record<string, FileDiffData>>(() =>
+    loadPaused ? {} : peekCachedResolvedData(cacheKey, normalizedPaths)
+  );
   const [loadSettlements, setLoadSettlements] = useState(0);
   const resolvedContext = useRef(loadContext);
-  const visibleResolvedByPath =
+  const contextMatches =
     resolvedContext.current === loadContext ||
-    (mode === 'conversation' && cacheKey !== null && resolvedContext.current.cacheKey === cacheKey)
-      ? resolvedByPath
-      : EMPTY_RESOLVED_DIFFS;
+    (mode === 'conversation' && cacheKey !== null && resolvedContext.current.cacheKey === cacheKey);
+  const syncCachedForRender = useMemo(() => {
+    if (contextMatches || loadPaused || cacheKey === null) {
+      return EMPTY_RESOLVED_DIFFS;
+    }
+    const cached = peekCachedResolvedData(cacheKey, normalizedPaths);
+    return Object.keys(cached).length > 0 ? cached : EMPTY_RESOLVED_DIFFS;
+  }, [cacheKey, contextMatches, loadPaused, normalizedPaths]);
+  const visibleResolvedByPath = contextMatches ? resolvedByPath : syncCachedForRender;
   const resolvedByPathRef = useRef(resolvedByPath);
   const resolvedStateVersionRef = useRef(0);
   const resolvedTransitionSeqRef = useRef(0);
@@ -422,6 +447,11 @@ export const useSessionConversationDiffData = ({
     (!useProviderDiff && !waitForProviderDiff && normalizedPaths.length > 0);
   const isPanelLoading = normalizedPaths.length > 0 && !isDiffUnavailable && !hasAllResolved;
 
+  const loadPausedRef = useRef(loadPaused);
+  loadPausedRef.current = loadPaused;
+  const normalizedPathsRef = useRef(normalizedPaths);
+  normalizedPathsRef.current = normalizedPaths;
+
   useEffect(() => {
     for (const timeoutId of retryTimeoutsRef.current.values()) {
       clearTimeout(timeoutId);
@@ -429,7 +459,20 @@ export const useSessionConversationDiffData = ({
     retryTimeoutsRef.current.clear();
     retryAttemptsRef.current.clear();
     resolvedContext.current = loadContext;
-    replaceResolvedByPath({});
+    if (loadPausedRef.current) {
+      replaceResolvedByPath({});
+      return;
+    }
+    const cachedResolvedByPath = peekCachedResolvedData(
+      loadContext.cacheKey,
+      normalizedPathsRef.current
+    );
+    if (Object.keys(cachedResolvedByPath).length > 0) {
+      touchCachedResolvedData(loadContext.cacheKey);
+      replaceResolvedByPath(cachedResolvedByPath);
+    } else {
+      replaceResolvedByPath({});
+    }
   }, [loadContext, replaceResolvedByPath]);
 
   useEffect(() => {
@@ -437,10 +480,11 @@ export const useSessionConversationDiffData = ({
       return;
     }
 
-    const cachedResolvedByPath = readCachedResolvedData(loadContext.cacheKey, normalizedPaths);
+    const cachedResolvedByPath = peekCachedResolvedData(loadContext.cacheKey, normalizedPaths);
     if (Object.keys(cachedResolvedByPath).length === 0) {
       return;
     }
+    touchCachedResolvedData(loadContext.cacheKey);
 
     scheduleResolvedByPathUpdate((prev) => {
       let changed = false;
@@ -521,11 +565,8 @@ export const useSessionConversationDiffData = ({
             oldSnapshot: { kind: 'filtered' },
             newSnapshot: { kind: 'filtered' },
           };
-          scheduleResolvedByPathUpdate((prev) => {
-            const next = { ...prev, [filePath]: data };
-            writeCachedResolvedData(cacheKey, next);
-            return next;
-          });
+          scheduleResolvedByPathUpdate((prev) => ({ ...prev, [filePath]: data }));
+          writeCachedResolvedData(cacheKey, resolvedByPathRef.current);
           logDiffPerfDuration(
             'data:filtered',
             loadStartedAt,
@@ -594,11 +635,8 @@ export const useSessionConversationDiffData = ({
         inFlightPathsRef.current.delete(filePath);
 
         if (isCurrentLoad()) {
-          scheduleResolvedByPathUpdate((prev) => {
-            const next = { ...prev, [filePath]: data };
-            writeCachedResolvedData(cacheKey, next);
-            return next;
-          });
+          scheduleResolvedByPathUpdate((prev) => ({ ...prev, [filePath]: data }));
+          writeCachedResolvedData(cacheKey, resolvedByPathRef.current);
           logDiffPerfDurationLazy(
             isReadyFileDiffData(data) ? 'data:loaded' : 'data:error',
             loadStartedAt,
@@ -649,11 +687,8 @@ export const useSessionConversationDiffData = ({
 
         if (isCurrentLoad()) {
           const data: FileDiffData = { status: 'error', message };
-          scheduleResolvedByPathUpdate((prev) => {
-            const next = { ...prev, [filePath]: data };
-            writeCachedResolvedData(cacheKey, next);
-            return next;
-          });
+          scheduleResolvedByPathUpdate((prev) => ({ ...prev, [filePath]: data }));
+          writeCachedResolvedData(cacheKey, resolvedByPathRef.current);
           logDiffPerfDuration(
             'data:error',
             loadStartedAt,
@@ -681,9 +716,7 @@ export const useSessionConversationDiffData = ({
                 if (!current || current.status !== 'error') {
                   return prev;
                 }
-                const next = { ...prev };
-                writeCachedResolvedData(cacheKey, next);
-                return next;
+                return { ...prev };
               });
             }, RETRY_DELAY_MS);
             retryTimeoutsRef.current.set(filePath, retryTimeoutId);
@@ -757,6 +790,8 @@ export const useSessionConversationDiffData = ({
     }
 
     // Load with limited concurrency to avoid request spikes.
+    const usesV3ViewportBatch =
+      batchablePaths.length > 0 && providerSupportsV3ViewportBatch(fileProvider);
     let index = 0;
     const startedPaths = new Set<string>();
     const processNext = async (): Promise<void> => {
@@ -765,7 +800,14 @@ export const useSessionConversationDiffData = ({
         const currentIndex = index++;
         const filePath = pathsToLoad[currentIndex];
         if (!filePath) continue;
-        if (loadScheduling.delayNonPriorityLoads && filePath !== priorityLoadPath) {
+        const hasCachedEntry =
+          cacheKey !== null && Boolean(peekCachedResolvedData(cacheKey, [filePath])[filePath]);
+        if (
+          loadScheduling.delayNonPriorityLoads &&
+          filePath !== priorityLoadPath &&
+          !usesV3ViewportBatch &&
+          !hasCachedEntry
+        ) {
           await waitForDiffLoadSlot();
         }
         if (cancelled) {

@@ -15,6 +15,7 @@ const styles = stylex.create({
   drag: { WebkitAppRegion: 'drag' },
   exempt: { WebkitAppRegion: 'no-drag' },
   height: { height: themeSpace[11] },
+  railHeader: { height: 34, paddingTop: 0, paddingBottom: 0, flexShrink: 0 },
   captionPad: { paddingRight: 'calc(var(--window-caption-inset-right) + 0.5rem)' },
   windowsBorder: { paddingBottom: '7px' },
   windowsPlain: { paddingBottom: themeSpace[2] },
@@ -31,6 +32,8 @@ const styles = stylex.create({
   absolute: { position: 'absolute' },
 });
 
+// The list and page controls share y=22, below the rail's window controls.
+export const RAIL_HEADER_STYLE: stylex.StyleXStyles = styles.railHeader;
 export const WINDOW_DRAG_REGION_HEIGHT_CLASS = stylex.props(styles.height).className;
 export const WINDOW_DRAG_REGION_CLASS = stylex.props(styles.drag).className;
 export const WINDOW_DRAG_EXEMPT_CLASS = stylex.props(styles.exempt).className;
@@ -70,9 +73,9 @@ export function useWindowsCaptionRowPadStyle({
   return bottomBorder ? styles.windowsBorder : styles.windowsPlain;
 }
 
-// macOS traffic lights are centered at y=23 (`trafficLightPosition.y` 16 + 7px
-// radius in apps/electron/src/main/window.ts). Desktop web shares this row
-// geometry so the sidebar and workspace headers align across the 4px frame.
+// Outside the rail, macOS traffic lights are centered at y=23 (`trafficLightPosition.y` 16 + 7px
+// radius in apps/electron/src/main/window-theme.ts). Desktop web shares this row
+// geometry so the sidebar and workspace headers align across the outer frame.
 export function useMacTrafficLightRowPadStyle({
   bottomBorder = false,
   insideWorkspaceFrame = false,
@@ -85,7 +88,7 @@ export function useMacTrafficLightRowPadStyle({
   const fullscreen = useElectronFullscreen();
   const desktopWeb = includeDesktopWeb && !isElectronRenderer() && !isNativeAppShell();
   if (!desktopWeb && (!isMacOSElectronRenderer() || fullscreen)) return undefined;
-  // Workspace rows begin below the frame's 4px top rim. Bottom padding lifts
+  // Workspace rows begin below the frame's top rim. Bottom padding lifts
   // their content back onto the fixed y=23 native centreline while retaining
   // a real gap between 28px controls and the card edge. A bordered h-11 row
   // has one fewer content pixel, so it needs one fewer padding pixel.

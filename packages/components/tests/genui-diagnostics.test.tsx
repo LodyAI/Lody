@@ -701,12 +701,33 @@ describe('createGenuiCapabilities and event-only guard', () => {
       'C:\\repo\\main.ts:5'
     );
 
+    toasts.length = 0;
     caps.openSession('sess-42');
     caps.openSession('lody://session/sess-99?workspace=ws-2');
+    caps.openSession('lody://session/sess-88');
     caps.openSession('bad session/with spaces');
+    caps.openSession('');
+    caps.openSession(null);
     expect(sessions).toEqual([
       { sessionId: 'sess-42', workspaceId: 'ws-1' },
       { sessionId: 'sess-99', workspaceId: 'ws-2' },
+      { sessionId: 'sess-88', workspaceId: 'ws-1' },
+    ]);
+    expect(toasts).toEqual([
+      { message: 'Unable to open this conversation.', tone: 'danger' },
+      { message: 'Unable to open this conversation.', tone: 'danger' },
+      { message: 'Unable to open this conversation.', tone: 'danger' },
+    ]);
+
+    const unsupportedToasts: Array<{ message: string; tone: string }> = [];
+    const unsupportedCaps = createGenuiCapabilities({
+      workspaceId: 'ws-1',
+      sendPrompt: () => {},
+      showToast: (message, tone) => void unsupportedToasts.push({ message, tone }),
+    });
+    unsupportedCaps.openSession('sess-42');
+    expect(unsupportedToasts).toEqual([
+      { message: 'Unable to open this conversation.', tone: 'danger' },
     ]);
 
     caps.openToday();
@@ -1047,6 +1068,103 @@ const [qty, setQty] = useState(3)
     });
     expect(container!.textContent).toContain('qty=5');
   });
+
+  it('dispatches host navigation from FileRef, SessionRef, and TodayRef chips and supports custom Image onClick', async () => {
+    const openedFiles: string[] = [];
+    const openedSessions: Array<{ sessionId: string; workspaceId?: string }> = [];
+    const openedToday: Array<{ workspaceId: string; userId: string; date: string; focus?: string }> =
+      [];
+    const capabilities = createGenuiCapabilities({
+      workspaceId: 'ws_alpha',
+      currentUserId: 'user_1',
+      sendPrompt: () => {},
+      openFile: (filePath) => void openedFiles.push(filePath),
+      openSession: (target) => void openedSessions.push(target),
+      openToday: (target) => void openedToday.push(target),
+    });
+
+    const DATA_PNG =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+    const code = `const [clickedShot, setClickedShot] = useState('none')
+<Column gap={8}>
+  <Text>shot={clickedShot}</Text>
+  <Carousel title="Options" itemWidth={180} gap={10}>
+    <Image
+      src="${DATA_PNG}"
+      alt="Option A"
+      aspectRatio="16/9"
+    />
+    <Image
+      src="${DATA_PNG}"
+      alt="Option B"
+      aspectRatio="16/9"
+      onClick={() => setClickedShot('b')}
+    />
+  </Carousel>
+  <Row gap={6}>
+    <FileRef path="packages/genui/src/jsx.ts" line={18} endLine={26} />
+    <SessionRef id="sess_audit_01">@Security Audit</SessionRef>
+    <TodayRef date="2027-01-01" focus="day">Release Checklist</TodayRef>
+    <FileRef path="javascript:alert(1)" label="BadFile" />
+    <TodayRef date="not-a-date" label="BadToday" />
+  </Row>
+</Column>`;
+
+    await act(async () => {
+      root?.render(
+        withTestI18n(
+          createElement(GenuiSurface, {
+            code,
+            surfaceId: 'media-carousel-refs',
+            capabilities,
+          }),
+          testI18n
+        )
+      );
+    });
+
+    expect(container!.textContent).toContain('shot=none');
+    expect(container!.querySelectorAll('[data-genui-carousel-slide]')).toHaveLength(2);
+
+    // Invalid targets render inert spans, not clickable buttons.
+    expect(container!.querySelector('button[data-genui-file-ref*="javascript"]')).toBeNull();
+    expect(container!.querySelector('span[data-genui-today-ref]')).toBeTruthy();
+
+    // Clicking selectable Image updates surface state instead of opening lightbox.
+    const imageButtons = container!.querySelectorAll('[data-genui-image]');
+    expect(imageButtons.length).toBe(2);
+    await act(async () => {
+      (imageButtons[1] as HTMLElement).click();
+    });
+    expect(container!.textContent).toContain('shot=b');
+
+    // Clicking valid ref chips dispatches host capabilities with validated targets.
+    const fileChip = container!.querySelector(
+      'button[data-genui-file-ref]'
+    ) as HTMLButtonElement | null;
+    const sessionChip = container!.querySelector(
+      'button[data-genui-session-ref]'
+    ) as HTMLButtonElement | null;
+    const todayChip = container!.querySelector(
+      'button[data-genui-today-ref]'
+    ) as HTMLButtonElement | null;
+    expect(fileChip?.textContent).toContain('jsx.ts:18–26');
+    expect(sessionChip?.textContent).toBe('Security Audit');
+    expect(todayChip?.textContent).toBe('Release Checklist');
+
+    await act(async () => {
+      fileChip!.click();
+      sessionChip!.click();
+      todayChip!.click();
+    });
+
+    expect(openedFiles).toEqual(['packages/genui/src/jsx.ts:18-26']);
+    expect(openedSessions).toEqual([{ sessionId: 'sess_audit_01', workspaceId: 'ws_alpha' }]);
+    expect(openedToday).toEqual([
+      { workspaceId: 'ws_alpha', userId: 'user_1', date: '2027-01-01', focus: 'day' },
+    ]);
+  });
 });
 
 describe('genui-html sandboxed escape hatch', () => {
@@ -1313,5 +1431,64 @@ describe('genui-html sandboxed escape hatch', () => {
     await act(async () => resumeBtn!.click());
     expect(container!.querySelectorAll('iframe')).toHaveLength(2);
     expect(container!.querySelectorAll('[data-lody-genui-html-paused]')).toHaveLength(1);
+  });
+
+  it('commits ordered DateRangePicker selections, dispatches ScheduleGrid event clicks, and renders JSX prop triggers', async () => {
+    const tracker = createGenuiStateTracker();
+    const store = createGenuiSurfaceStateStore();
+    const code = `const [trip, setTrip] = useState({ start: '2027-01-02', end: '2027-01-03', days: 2 })
+const [pickedEvent, setPickedEvent] = useState('none')
+<Column gap={10}>
+  <DateRangePicker inline start={trip.start} end={trip.end} defaultMonth="2027-01" onChange={setTrip} />
+  <ScheduleGrid
+    days={[{ key: 'sat', label: 'Sat Jan 2' }]}
+    events={[
+      { id: 'flight', day: 'sat', title: 'Flight Arrival', start: '10:00', end: '11:30', status: 'confirmed' },
+      { id: 'hotel', day: 'sat', title: 'Early Check-in', start: '11:00', end: '12:00', status: 'proposed' }
+    ]}
+    selectedId={pickedEvent}
+    onSelect={(ev) => setPickedEvent(ev.id + ':' + ev.status)}
+  />
+  <Popover trigger={<Badge tone="neutral">Trigger Badge</Badge>} title="Range Debug">
+    <Text>{trip.start}..{trip.end} ({trip.days}d) / {pickedEvent}</Text>
+  </Popover>
+</Column>`;
+
+    await act(async () => {
+      root!.render(
+        createElement(
+          GenuiStateContext.Provider,
+          { value: tracker.record },
+          withTestI18n(
+            createElement(GenuiSurface, { code, surfaceId: 'schedule@1', stateStore: store }),
+            testI18n
+          )
+        )
+      );
+    });
+
+    // Click end date first (Jan 9), then earlier start date (Jan 6) -> normalizes to 2027-01-06..2027-01-09 (4 days)
+    const jan9 = container!.querySelector<HTMLButtonElement>('[data-genui-date-cell="2027-01-09"]');
+    const jan6 = container!.querySelector<HTMLButtonElement>('[data-genui-date-cell="2027-01-06"]');
+    expect(jan9).not.toBeNull();
+    expect(jan6).not.toBeNull();
+    await act(async () => jan9!.click());
+    await act(async () => jan6!.click());
+
+    // Click the overlapping proposed event -> status reports 'conflict'
+    const hotelBtn = container!.querySelector<HTMLButtonElement>(
+      '[data-genui-schedule-event="hotel"]'
+    );
+    expect(hotelBtn).not.toBeNull();
+    expect(hotelBtn!.getAttribute('data-genui-schedule-status')).toBe('conflict');
+    await act(async () => hotelBtn!.click());
+
+    // JSX passed in `trigger={<Badge>...}` rendered inside the Popover trigger button
+    const popTrigger = container!.querySelector<HTMLButtonElement>('[data-genui-popover-trigger]');
+    expect(popTrigger?.textContent).toContain('Trigger Badge');
+
+    const note = tracker.formatNote() ?? '';
+    expect(note).toContain('"trip":{"start":"2027-01-06","end":"2027-01-09","days":4}');
+    expect(note).toContain('"pickedEvent":"hotel:conflict"');
   });
 });

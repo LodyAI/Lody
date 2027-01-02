@@ -91,6 +91,7 @@ impl ApplicationService for DaemonRuntime {
         self.ensure_connected_member_plaintext_workspace(caller, ws)?;
         use crate::e2ee_gateway::e2ee_gateway_dispatch as rpc;
         match method {
+            "session/queue-operation" => self.session_queue_operation(caller, ws, params),
             "session/dispatch-turn" => rpc::session_dispatch_turn(self, caller, ws, &params),
             "session/cancel" => rpc::session_cancel(self, caller, ws, &params),
             "session/steer" => rpc::session_steer(self, caller, ws, &params),
@@ -564,6 +565,23 @@ impl ApplicationService for DaemonRuntime {
             self.project_catalog_data_dir.as_deref(),
             include_disk,
             &self.launch_mode,
+        )
+    }
+
+    fn session_interactions(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        command: &lody_app::SessionInteractionCommand,
+    ) -> PortResult<Value> {
+        self.ensure_connected_member_plaintext_workspace(caller, workspace_id)?;
+        let runner = self.loro_runner.as_ref().ok_or_else(|| {
+            PortError::new(PortErrorKind::Unavailable, "Session runner unavailable")
+        })?;
+        self.block_on_sync(
+            "Session runner unavailable",
+            runner.session_interactions(workspace_id, &session_id.0, command),
         )
     }
 

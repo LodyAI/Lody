@@ -287,6 +287,34 @@ fn dispatch(
             context.data_dir.as_deref(),
             params,
         ),
+        "session/list-interactions"
+        | "session/respond-interaction"
+        | "session/hold-interaction" => {
+            let sid = session_id(
+                params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid_input("missing params.sessionId"))?,
+            )?;
+            let command = match method {
+                "session/respond-interaction" => lody_app::SessionInteractionCommand::Respond(
+                    params
+                        .get("reply")
+                        .cloned()
+                        .ok_or_else(|| invalid_input("missing params.reply"))?,
+                ),
+                "session/hold-interaction" => lody_app::SessionInteractionCommand::Hold(
+                    params
+                        .get("hold")
+                        .cloned()
+                        .ok_or_else(|| invalid_input("missing params.hold"))?,
+                ),
+                _ => lody_app::SessionInteractionCommand::List,
+            };
+            context
+                .service
+                .session_interactions(principal, workspace_id, &sid, &command)
+        }
         "session/live-status" => session_live_status(
             &context.service,
             &context.machine_id,

@@ -105,6 +105,7 @@ function groupFixture() {
   const manager = {
     repo,
     isEncryptedWorkspace: () => false,
+    isSessionDocCleaning: () => false,
     signMachineInput: async () => undefined,
     getAcpCapabilities: async () => ({
       availableCommands: [{ name: 'compact', description: 'Compact', kind: 'command' }],

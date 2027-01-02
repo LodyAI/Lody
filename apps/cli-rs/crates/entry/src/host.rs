@@ -947,7 +947,7 @@ pub async fn dispatch_machine_rpc_value(
             ))
         }
         "machine/status" => execute_machine_status(service, machine_id, caller, params, None).await,
-        control @ ("session/terminate" | "session/edit-and-resend") => {
+        control @ ("session/terminate" | "session/edit-and-resend" | "session/queue-operation") => {
             let (control, params) = (control.to_string(), params.clone());
             tokio::task::spawn_blocking(move || {
                 service.verified_session_control(&caller, &workspace_id, &control, params)
@@ -998,6 +998,31 @@ pub async fn dispatch_machine_rpc_value(
                     error: Some(err.to_string()),
                 }),
             }
+        }
+        "session/list-interactions"
+        | "session/respond-interaction"
+        | "session/hold-interaction" => {
+            let sid = SessionId(extract_session_id(params, session_id_hint).ok_or_else(|| {
+                PortError::new(PortErrorKind::InvalidInput, "missing params.sessionId")
+            })?);
+            let command = match method {
+                "session/respond-interaction" => lody_app::SessionInteractionCommand::Respond(
+                    params.get("reply").cloned().ok_or_else(|| {
+                        PortError::new(PortErrorKind::InvalidInput, "missing params.reply")
+                    })?,
+                ),
+                "session/hold-interaction" => lody_app::SessionInteractionCommand::Hold(
+                    params.get("hold").cloned().ok_or_else(|| {
+                        PortError::new(PortErrorKind::InvalidInput, "missing params.hold")
+                    })?,
+                ),
+                _ => lody_app::SessionInteractionCommand::List,
+            };
+            tokio::task::spawn_blocking(move || {
+                service.session_interactions(&caller, &workspace_id, &sid, &command)
+            })
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
         }
         "session/live-status" => {
             let sid_str = extract_session_id(params, session_id_hint).ok_or_else(|| {

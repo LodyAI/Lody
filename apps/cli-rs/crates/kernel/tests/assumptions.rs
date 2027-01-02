@@ -1093,6 +1093,39 @@ fn policy_and_kernel_step_enforce_retry_exclusions_perm_timeout_and_out_of_turn_
         }
     )));
 
+    // Holding a pending permission clears its deadline so AdvanceClock does not cancel it.
+    let (s, _) = step(
+        s,
+        KernelEvent::AgentRequestedPermission {
+            generation: Generation(1),
+            request_id: "req_hold".to_string(),
+            tool_call_id: "tc_hold".to_string(),
+            requested_at_ms: 1_260,
+            auto_resolve_at_ms: Some(1_290),
+        },
+    );
+    let (s, _) = step(
+        s,
+        KernelEvent::HoldPendingPermission {
+            request_id: "req_hold".to_string(),
+        },
+    );
+    assert_eq!(s.earliest_permission_deadline_ms(), None);
+    let (s, held_clock_actions) = step(s, KernelEvent::AdvanceClock { now_ms: 2_000 });
+    assert!(
+        !held_clock_actions
+            .iter()
+            .any(|a| matches!(a, KernelAction::CancelPendingPermission { request_id, .. } if request_id == "req_hold"))
+    );
+    let (s, _) = step(
+        s,
+        KernelEvent::UserRepliedPermission {
+            request_id: "req_hold".to_string(),
+            selected_option_id: Some("answer".to_string()),
+            cancelled: false,
+        },
+    );
+
     // Re-open another permission and verify CancelRequested cancels permission strictly BEFORE InterruptAgent.
     let (s, _) = step(
         s,

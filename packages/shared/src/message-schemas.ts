@@ -39,7 +39,12 @@ import {
   BotTriggerActionSchema,
   BotTriggerDocSchema,
 } from './bot-triggers';
-import { BOT_COLLAB_REQUEST_STATUSES, BotCollabRequestActionSchema } from './bot-requests';
+import {
+  BOT_COLLAB_ACTION_ERROR_CODES,
+  BOT_COLLAB_FAILURE_CODES,
+  BOT_COLLAB_REQUEST_STATUSES,
+  BotCollabAttachmentSchema,
+} from './bot-requests';
 import { BotExternalRefSchema } from './bot-work-items';
 import { AgentRoleSnapshotSchema } from './message-author';
 import {
@@ -71,7 +76,11 @@ import {
 } from './ai';
 import { SESSION_GOAL_ACTIONS } from './goal';
 import type { AgentConfigId, AgentRoleId, BotId, SessionId } from './ids';
-import type { ProjectRef } from './project';
+import {
+  LOCAL_PROJECT_NAME_MAX_LENGTH,
+  normalizeLocalProjectName,
+  type ProjectRef,
+} from './project';
 import { MAX_MESSAGE_TEXT_SPAN_MARK_LENGTH, MESSAGE_TEXT_SPAN_KINDS } from './message-text-spans';
 import { RpcSecretPublicKeyV2Schema } from './rpc-secret';
 import { LodyOperationIdSchema, LodyOperationCompletionSchema } from './session-orchestration';
@@ -95,6 +104,11 @@ const TrimmedAgentConfigIdSchema = SharedTrimmedNonEmptyStringSchema.transform(
 );
 
 export const SessionIdSchema = z.string().transform((value) => value as SessionId);
+export const NonEmptySessionIdSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .transform((value) => value as SessionId);
 const BotIdSchema = SharedTrimmedNonEmptyStringSchema.transform((value) => value as BotId);
 export const MachineIdSchema = z.string();
 export const WorkspaceIdSchema = z.string();
@@ -147,15 +161,10 @@ export const BuiltinRuntimeOverridesSchema = z
     piPath: SharedOptionalStringSchema,
     piExtensions: z
       .array(
-        z
-          .string()
-          .trim()
-          .min(1)
-          .max(PI_EXTENSION_PATH_MAX_LENGTH)
-          .refine(isValidPiExtensionPath, {
-            message:
-              'Pi extension path must be an absolute path or start with ~/ without NUL bytes or leading -',
-          })
+        z.string().trim().min(1).max(PI_EXTENSION_PATH_MAX_LENGTH).refine(isValidPiExtensionPath, {
+          message:
+            'Pi extension path must be an absolute path or start with ~/ without NUL bytes or leading -',
+        })
       )
       .max(PI_EXTENSIONS_MAX_SELECTIONS)
       .optional(),
@@ -1144,6 +1153,24 @@ export function sessionGenerateTitleFailure(
     error: { code, message },
   };
 }
+
+/** Only the local IPC transport also accepts an ID-only history handoff. */
+export const SessionDispatchTurnPayloadSchema = z
+  .object({
+    sessionId: SessionIdSchema,
+    userTurnId: SharedTrimmedNonEmptyStringSchema,
+    userId: SharedTrimmedNonEmptyStringSchema,
+    timestamp: SharedTrimmedNonEmptyStringSchema,
+    inputOrigin: z.enum(['human', 'agent']).optional(),
+    // Each transport normalizes this opaque value before offering the turn.
+    inputConfig: z.record(SharedStringSchema, z.unknown()),
+  })
+  .strict();
+
+export type SessionDispatchTurnInput = Omit<
+  z.infer<typeof SessionDispatchTurnPayloadSchema>,
+  'inputConfig'
+> & { inputConfig: SessionTurnInputConfig };
 
 /**
  * Machine RPC fast-path dispatch of a user turn (`session/dispatch-turn`).
@@ -2740,16 +2767,44 @@ export const LocalSessionControlRequestSchema = z.discriminatedUnion('type', [
       action: BotTriggerActionSchema,
     })
     .strict(),
-  z
-    .object({
-      type: z.literal('session/bot-requests'),
-      machineId: MachineIdSchema,
-      workspaceId: WorkspaceIdSchema,
-      sessionId: SessionIdSchema,
-      action: BotCollabRequestActionSchema,
-    })
-    .strict(),
 ]);
+
+export const SessionBotRequestsResponseSchema = z
+  .object({
+    type: z.literal('session/bot-requests_response'),
+    sessionId: SessionIdSchema,
+    ok: z.boolean(),
+    error: z.string().optional(),
+    code: z.enum(BOT_COLLAB_ACTION_ERROR_CODES).optional(),
+    requestId: z.string().optional(),
+    status: z.enum(BOT_COLLAB_REQUEST_STATUSES).optional(),
+    draftReplyText: z.string().optional(),
+    draftTruncated: z.boolean().optional(),
+  })
+  .strict();
+
+export const SessionBotTriggersResponseSchema = z
+  .object({
+    type: z.literal('session/bot-triggers_response'),
+    sessionId: SessionIdSchema,
+    ok: z.boolean(),
+    error: z.string().optional(),
+    triggerId: z.string().optional(),
+    connectionId: z.string().optional(),
+    matchedCount: z.number().optional(),
+    remoteBotName: z.string().optional(),
+    remoteBotId: z.string().optional(),
+    connectors: BotConnectorStatusSummarySchema.optional(),
+    pluginManifests: z.array(ConnectorPluginManifestSchema).optional(),
+    lastCheckAtByTriggerId: z.record(z.string(), z.number()).optional(),
+    triggers: z.array(BotTriggerDocSchema).optional(),
+    connections: z.array(BotConnectionDocSchema).optional(),
+    connectionRuntimeById: z.record(z.string(), BotConnectionRuntimeStatusSchema).optional(),
+    pendingPairings: z.array(BotConnectionPendingPairingSchema).optional(),
+    channelContexts: z.array(BotChannelContextSummarySchema).optional(),
+    knownGroups: z.array(BotConnectionGroupSummarySchema).optional(),
+  })
+  .strict();
 
 export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
   z
@@ -2860,46 +2915,20 @@ export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
       ),
     })
     .strict(),
-  z
-    .object({
-      type: z.literal('session/bot-triggers_response'),
-      sessionId: SessionIdSchema,
-      ok: z.boolean(),
-      error: z.string().optional(),
-      triggerId: z.string().optional(),
-      connectionId: z.string().optional(),
-      matchedCount: z.number().optional(),
-      remoteBotName: z.string().optional(),
-      remoteBotId: z.string().optional(),
-      connectors: BotConnectorStatusSummarySchema.optional(),
-      pluginManifests: z.array(ConnectorPluginManifestSchema).optional(),
-      lastCheckAtByTriggerId: z.record(z.string(), z.number()).optional(),
-      triggers: z.array(BotTriggerDocSchema).optional(),
-      connections: z.array(BotConnectionDocSchema).optional(),
-      connectionRuntimeById: z.record(z.string(), BotConnectionRuntimeStatusSchema).optional(),
-      pendingPairings: z.array(BotConnectionPendingPairingSchema).optional(),
-      channelContexts: z.array(BotChannelContextSummarySchema).optional(),
-      knownGroups: z.array(BotConnectionGroupSummarySchema).optional(),
-    })
-    .strict(),
-  z
-    .object({
-      type: z.literal('session/bot-requests_response'),
-      sessionId: SessionIdSchema,
-      ok: z.boolean(),
-      error: z.string().optional(),
-      requestId: z.string().optional(),
-      status: z.enum(BOT_COLLAB_REQUEST_STATUSES).optional(),
-      draftReplyText: z.string().optional(),
-    })
-    .strict(),
+  SessionBotTriggersResponseSchema,
 ]);
+
+const LocalProjectNameSchema = z
+  .string()
+  .transform((name) => normalizeLocalProjectName(name) ?? '')
+  .pipe(z.string().min(1).max(LOCAL_PROJECT_NAME_MAX_LENGTH));
 
 export const LocalProjectAddRequestSchema = z
   .object({
     type: z.literal('local-project/add'),
     machineId: MachineIdSchema,
     rootPath: SharedTrimmedNonEmptyStringSchema,
+    name: LocalProjectNameSchema.optional(),
     workspace: z.string().trim().min(1).optional(),
     allWorkspaces: z.boolean().optional(),
   })
@@ -2951,6 +2980,16 @@ export const LocalProjectDeleteRequestSchema = z
     workspaceId: WorkspaceIdSchema,
     localProjectId: LocalProjectIdSchema,
     requestedByUserId: z.string().trim().min(1).optional(),
+  })
+  .strict();
+
+export const LocalProjectRenameRequestSchema = z
+  .object({
+    type: z.literal('local-project/rename'),
+    machineId: MachineIdSchema,
+    workspaceId: WorkspaceIdSchema,
+    localProjectId: LocalProjectIdSchema,
+    name: LocalProjectNameSchema,
   })
   .strict();
 
@@ -3189,6 +3228,7 @@ export const LocalProjectControlRequestSchema = z.discriminatedUnion('type', [
   LocalProjectBrowseDirRequestSchema,
   LocalProjectCreateDirectoryRequestSchema,
   LocalProjectDeleteRequestSchema,
+  LocalProjectRenameRequestSchema,
   LocalProjectRemovalPreflightRequestSchema,
   LocalProjectListRequestSchema,
   LocalProjectGitStateRequestSchema,
@@ -3492,6 +3532,7 @@ const LocalProjectControlErrorResponseSchema = z
       'local-project/browse-dir',
       'local-project/create-directory',
       'local-project/delete',
+      'local-project/rename',
       'local-project/removal-preflight',
       'local-project/list',
       'local-project/git-state',
@@ -3574,6 +3615,20 @@ export const LocalProjectControlResponseSchema = z.union([
     .object({
       ok: z.literal(true),
       type: z.literal('local-project/delete'),
+      result: z
+        .object({
+          localProjectId: LocalProjectIdSchema,
+          name: SharedStringSchema,
+          rootPath: SharedStringSchema,
+          workspaceIds: z.array(WorkspaceIdSchema),
+        })
+        .strict(),
+    })
+    .strict(),
+  z
+    .object({
+      ok: z.literal(true),
+      type: z.literal('local-project/rename'),
       result: z
         .object({
           localProjectId: LocalProjectIdSchema,
@@ -4626,10 +4681,15 @@ export const SystemNoticeSchema = z.discriminatedUnion('name', [
         fromUserId: SharedOptionalStringSchema,
         fromUserName: SharedOptionalStringSchema,
         prompt: SharedStringSchema,
+        attachments: z.array(BotCollabAttachmentSchema).optional(),
+        promptFileId: SharedOptionalStringSchema,
         status: z.enum(BOT_COLLAB_REQUEST_STATUSES).optional(),
         replyText: SharedOptionalStringSchema,
+        replyFile: BotCollabAttachmentSchema.optional(),
+        repliedByOwner: z.literal(true).optional(),
         rejectionReason: SharedOptionalStringSchema,
         error: SharedOptionalStringSchema,
+        errorCode: z.enum(BOT_COLLAB_FAILURE_CODES).optional(),
         createdAt: z.number(),
       })
       .strict()

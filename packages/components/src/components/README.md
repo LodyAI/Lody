@@ -15,7 +15,7 @@ Child directories such as `sessions/`, `mobile/`, `chat/`, and `archive/` own th
 
 ## Workspace code warm-up
 
-After the workspace is ready, Web and the main Electron window [warm UI code](workspace-code-warmup.ts) one import per idle turn. Lazy page modules come from the [router](../lib/workspace-route-code.ts); independently split controls, editors and previews belong in the [surface list](workspace-surface-code.ts) for the layouts that use them. Warming code does not navigate, run route data loaders or mount the features. User navigation does not wait for the queue.
+After the workspace is ready, Web and the main Electron window [warm UI code](workspace-code-warmup.ts) one import per idle turn. Lazy page modules come from the [router](../lib/workspace-route-code.ts). The [surface list](workspace-surface-code.ts) selects independently split controls for each layout. Web also preloads Monaco, Office and PDF viewers. Electron loads these bundled viewers from disk on first use to keep their code out of chat-only windows. Warming code does not navigate, run route data loaders or mount the features. User navigation does not wait for the queue.
 
 ## About notices
 
@@ -108,6 +108,9 @@ section, so the switch never moves a conversation between sections. Under
 closes the menu, writes a read receipt for every unread row in the current task
 scope across all organize modes (including local projects, woken snoozes, open
 child Tabs, and collapsed groups), and stays disabled while nothing is unread.
+Attached sub-conversations leave unread indicators and actions to their parent,
+even when folded. They still show pending approvals, running work and failures.
+Detaching restores independent unread status using the existing read receipt.
 
 On desktop, hovering a section header or focusing its **…** button reveals the
 section menu (`sidebar-section-menu.tsx`). Its **Mark all as read** uses the same
@@ -156,10 +159,19 @@ into the neighbor the planner takes, for the sidebar and the Storybook playgroun
 
 ## Entry points and layout
 
+- Add folder on this computer opens the system's own dialog on desktop
+  (`local-projects/use-system-folder-picker.ts`), skipping the machine list when there is
+  no other machine to choose. Every other machine is browsed in
+  `local-projects/remote-file-explorer.tsx`: one click selects, two open, and Add takes
+  the selected folder or else the open one. Favorites are a preference of the device,
+  stored per machine (`atoms/folder-favorites.ts`); mobile shares them as chips.
+  `path-field.tsx` is its address bar as text: it completes folder names, reading other
+  folders through `listFolder` without moving the listing. The explorer claims its
+  shortcuts with `useKeyScope`, since the app binds the same keys to the page behind it.
 - Remote Add folder: `local-projects/use-remote-directory-picker.ts` owns navigation,
-  creation and registration state. Both layouts use `remote-directory-new-folder-control.tsx`
-  for a single-name form, shown only when the target advertises
-  `localProjectCreateDirectory`. Creation enters the new directory; Add registers it
+  creation and registration state. `remote-directory-new-folder-control.tsx` holds the
+  action and name field both layouts use: desktop names the folder in a list row, mobile
+  in a footer form, and only when the target advertises `localProjectCreateDirectory`. Creation enters the new directory; Add registers it
   separately. Errors preserve the name, and pending operations cannot be repeated.
   [Decision and verification](../../../../.agents/notes/implemented/feature/2026-10-14-remote-directory-creation.md).
 
@@ -187,7 +199,22 @@ into the neighbor the planner takes, for the sidebar and the Storybook playgroun
   the [first-paint decision](../../../../.agents/notes/implemented/feature/2026-09-26-boot-shell-first-paint.md),
   and its [layout-handoff follow-up](../../../../.agents/notes/implemented/feature/2026-10-19-boot-shell-layout-handoff.md).
 
-- Sidebar footer: Help (`?`), Archive, Settings, in that order. Help retains the
+- In desktop Bot mode, the fixed 66px navigation rail sits beside a secondary
+  list that defaults to its 240px minimum width. The frame owns the 34px toolbar so Back
+  and Forward stay put across pages and list transitions. The list toggle stays visible
+  in Bot and Sessions. The Sessions list keeps its direct New chat row at the top; the
+  circled plus appears only with the list open and shares a menu across Bot and Sessions,
+  including New chat, Bot and provider setup, folder import on desktop, and
+  invitations and GitHub connections where supported. The bottom rail holds
+  Search, Help and the workspace switcher with Archive and Settings. The current
+  cloud workspace shows its plan and member count when available.
+  Full-page destinations hide the list. On macOS the native
+  window buttons sit inside the rail with 3px gaps and 6px side insets. Pinned Today leads the list and shares
+  its top row with the fixed navigation controls. The list then starts at its first item.
+  Pinned Today, the list,
+  main page and side panel share one rounded frame, inset 5px from the top,
+  right and bottom. Pane backgrounds meet directly without a rim or divider.
+- Without the rail, the sidebar footer contains Help (`?`), Archive, Settings, in that order. Help retains the
   documentation, GitHub repository, community, GitHub Issues feedback, and bug-report menu.
   Desktop Help opens to the right of its button with bottom edges aligned; mobile Help opens upward.
   Archive is a direct
@@ -201,7 +228,7 @@ into the neighbor the planner takes, for the sidebar and the Storybook playgroun
 - [Zen layout](../../../../specs/zen-layout.md): `AppCommands` dispatches the shared
   layout action; the mounted desktop Session publishes its right-panel controls.
 
-- Sidebar Search, immediately below New Chat, opens the shared command palette
+- Without the rail, Sidebar Search, immediately below New Chat, opens the shared command palette
   through `lib/commands/palette-state.ts`; see the [sidebar search note](../../../../.agents/notes/implemented/feature/2026-09-11-sidebar-search.md).
 - Chat landing: `chat/chat-landing.tsx`.
 - Desktop Settings: [`settings/desktop-settings-modal.tsx`](settings/desktop-settings-modal.tsx)
@@ -269,9 +296,16 @@ into the neighbor the planner takes, for the sidebar and the Storybook playgroun
   [`workspace inset browser suite`](../../tests/e2e/workspace-layout-insets.spec.ts)
   checks the real composer fixtures, local inset readers, natural keyboard-padding
   transition, focus and draft retention against a running Storybook build.
-- Sidebar toggle: `WebWorkspaceLayout` retains the full-width sidebar, animates
-  its transform and the adjacent content width together, and honors reduced motion.
-  `SidebarVisibilityGate` pauses sidebar-only sources while hidden. Compact
+- Sidebar toggle: `WebWorkspaceLayout` retains the full-width sidebar, commits
+  its flex `marginRight` declaratively in one layout pass, and slides only the
+  sidebar `transform` over 220 ms on the GPU compositor (reduced motion applies
+  immediately). Native `transitionstart` / `transitionend` / `transitioncancel`
+  listeners attached through the sidebar ref callback drive
+  `sidebar-layout-transition.ts` without effect-owned DOM mutations so
+  `WorkingGrid` pauses WAAPI compositor layers and `EngineConversationScroller` /
+  `DesktopComposerFooterStrip` defer per-frame resize reactions until the slide
+  settles; `SidebarVisibilityGate` pauses sidebar-only sources while hidden, and
+  page roots isolate hidden-sidebar controls in leaf subscribers. Compact
   navigation uses [`CompactNavigationDialog`](compact-navigation-dialog.tsx) for
   focus containment, nested dismissal and return focus; its content scope is inert
   while open. See [desktop layout intent](../../../../specs/desktop-windows.md).

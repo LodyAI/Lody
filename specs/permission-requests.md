@@ -15,6 +15,21 @@ their hands already are, and they must not answer by accident.
 
 ## Contract
 
+- **The executing CLI owns the queue.** With `pendingInteractions` v1, the
+  client requests every outstanding approval, question and plan decision on
+  open and reconnect, even before the first history body arrives. With
+  `pendingInteractions` v2, `session/hold-interaction` lets the client pause a
+  provider auto-resolve deadline once the user starts interacting. Each wait
+  has its own identity. A restarted agent can reuse a request ID without
+  accepting the previous answer. Only the first valid answer can resume work.
+  An exact retry can recover its receipt while the owner retains it.
+  The conversation records decisions for review. Old clients and older CLIs
+  retain the history response path.
+- **Waiting for a person has no general timeout.** A provider can supply a
+  deadline, which pauses when the user starts interacting with the question.
+  Stop, withdrawal and turn completion close turn-scoped requests. Async
+  questions (`delivery: "async"`) survive normal turn completion while the warm
+  agent process remains live and close when that agent terminates.
 - **One live surface.** A pending request is answered in the prompt that stands
   in for the composer. The conversation shows the request's place in the turn
   ("Waiting for your answer"), never a second set of answers. Once answered, the
@@ -27,7 +42,8 @@ their hands already are, and they must not answer by accident.
   says what the answer means.
 - **Exactly what would happen.** A command shows in full, with its directory; a
   file request lists each path once; anything else shows the agent's title for
-  the call. A plan decision has no subject: the plan is the message above it.
+  the call. A plan decision shows the plan in the prompt when
+  its message is unavailable and the owner supplies the text.
 - **The suggestion.** One answer is marked as suggested: the first one-time
   refusal when the provider marks the request `defaultToNo` or leads its standard
   ACP options with a refusal, otherwise the first one-time allow. An "always" answer is never the suggestion.
@@ -63,13 +79,15 @@ their hands already are, and they must not answer by accident.
   requests preserves each form's choices, replacement answer, notes, and current
   page within the mounted session surface. Only the displayed form is answerable.
   Accepted answers, accepted cancellation, withdrawal, or surface unmount release
-  that request's local draft; persistence across app restart is not promised.
+  that request's local draft; transient UI remounts and refreshes preserve it
+  within the session cache, and unexpected closure recovers non-secret free-text
+  answers and notes into the session composer (never recovering `isSecret`
+  fields). Persistence across app restart is not promised.
 
 ## Open questions
 
 - Edit requests arrive without their diff: history drops edit `diff` content
   before storage, so the prompt can show the paths but not the change.
-- The 20-minute server timeout is not shown before it withdraws the request.
 
 ## Evidence
 

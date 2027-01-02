@@ -35,6 +35,7 @@ import {
   WORK_ITEM_ROLE_MAX_CHARS,
   WORK_ITEM_SUMMARY_MAX_CHARS,
   WORK_ITEM_TITLE_MAX_CHARS,
+  canDirectChatWorkspaceBot,
   canReadWorkspaceBot,
   extractActionLinkedSessionIds,
   extractLinkedSessionIdsFromText,
@@ -43,6 +44,9 @@ import {
   getSessionRoomId,
   isBotBackgroundContextSession,
   isBotSession,
+  isOwnedActivePrimaryBot,
+  isSessionOwnedByBotWorkItems,
+  isSharedTeamBotThread,
   normalizeBotExternalRefs,
   normalizeBotProactiveCard,
   normalizeWorkItemId,
@@ -52,6 +56,7 @@ import {
   readSessionBotContextKind,
   readSessionBotId,
   resolveBotCollabRequestKind,
+  resolveBotWorkItemsFlockBotId,
   resolveGitHubTriggerRepos,
   toRequesterVisibleCollabStatus,
   validateScheduleTrigger,
@@ -79,6 +84,7 @@ import {
   readVerifiedWorkspaceBotByIdStrict,
   readVerifiedWorkspaceBotForSessionStrict,
   readVerifiedWorkspaceBotsFromRepo,
+  syncBotRequestsFlock,
   upsertBotWorkItemInRepo,
   writeBotCollabRequestInRepo,
 } from '@/bot/bot-catalog';
@@ -825,7 +831,19 @@ const formatCollabRequestSummary = (req: BotCollabRequestDoc) => ({
   ...(req.fromUserName ? { fromUserName: req.fromUserName } : {}),
   status: toRequesterVisibleCollabStatus(req.status),
   prompt: req.prompt,
+  ...(req.attachments
+    ? {
+        attachments: req.attachments.map((item) => ({
+          fileName: item.fileName ?? item.type,
+          sizeBytes: item.sizeBytes,
+        })),
+      }
+    : {}),
   ...(req.status === 'completed' && req.replyText ? { replyText: req.replyText } : {}),
+  // The full file reaches the requesting conversation with the result.
+  ...(req.status === 'completed' && req.replyFile
+    ? { replyTextIsExcerpt: true, fullReplyFileName: req.replyFile.fileName }
+    : {}),
   ...((req.status === 'rejected' || req.status === 'cancelled') && req.rejectionReason
     ? { rejectionReason: req.rejectionReason }
     : {}),
@@ -928,13 +946,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
         `${toolLabel ?? BOT_TRIGGER_TOOL_NAME} is only available to the owner of this Bot`
       );
     }
-    const isOwnPrimaryBot = Boolean(
-      callerBot &&
-      !callerBot.isArchived &&
-      callerBot.kind === 'primary' &&
-      requesterUserId &&
-      callerBot.ownerUserId === requesterUserId
-    );
+    const isOwnPrimaryBot = isOwnedActivePrimaryBot(callerBot, requesterUserId);
     if (options.requireOwnPrimaryBot && !isOwnPrimaryBot) {
       throw new Error(
         `${toolLabel ?? BOT_REQUEST_TOOL_NAME} is only available in your Primary Bot conversation`
@@ -1155,11 +1167,10 @@ export function registerBotTools(deps: BotToolsDeps): void {
     registerSessionTool(
       BOT_SEND_MESSAGE_TOOL_NAME,
       {
-        summary:
-          'Send one Markdown chat bubble (and optional standalone next-step/decision card or attachments) to the user.',
+        summary: 'Send a visible Bot message with optional attachments or an interactive card.',
         title: 'Send message to user',
         description:
-          'Send one Markdown chat bubble to the user in this coordinator conversation, optionally attaching images, videos, or documents via zero-copy references ("image:<id>", "file:<id>") or workspace file paths, and optionally attaching a standalone interactive `card` (`title`, `summary`, `actions`) for predicted next steps or decisions. Plain assistant text and thoughts are hidden from the user; every message you want the user to read must be sent with this tool. Ready to call directly without lody_help.',
+          'Send Markdown to the current chat or configured trigger destinations. Ordinary assistant text stays hidden. Attach images, videos or documents via "image:<id>", "file:<id>" or workspace paths. A card offers actions for a decision or handoff. Ready to call without lody_help.',
         inputSchema: BotSendMessageInputSchema,
         exemptFromHelp: true,
       },
@@ -1241,6 +1252,8 @@ export function registerBotTools(deps: BotToolsDeps): void {
               resolveCallerBot: true,
             });
 
+          const sharedTeamThread = isSharedTeamBotThread(callerBot, meta);
+
           const resolvedMembers: Array<{
             sessionId: SessionId;
             role?: string;
@@ -1265,7 +1278,14 @@ export function registerBotTools(deps: BotToolsDeps): void {
             if (!memberMeta) {
               throw new Error(`Target conversation not found: ${extracted}`);
             }
-            if (meta.userId && memberMeta.userId && memberMeta.userId !== meta.userId) {
+            const ownedByCallerOrCoordinator =
+              !memberMeta.userId ||
+              (callerUserId ? memberMeta.userId === callerUserId : false) ||
+              (meta.userId ? memberMeta.userId === meta.userId : false);
+            const openedByThisSharedBot =
+              sharedTeamThread &&
+              isSessionOwnedByBotWorkItems(memberMeta, sessionId, null, callerBot?.id);
+            if (!ownedByCallerOrCoordinator && !openedByThisSharedBot) {
               throw new Error(`Cannot group a conversation owned by another user: ${extracted}`);
             }
             seenMemberIds.add(extracted);
@@ -1281,10 +1301,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
             resolvedMembers[0]?.sessionId ??
             `wi-${randomUUID().slice(0, 12)}`;
 
-          const isSharedMemberSession = Boolean(
-            callerBot && (!callerUserId || callerBot.ownerUserId !== callerUserId)
-          );
-          const botId = isSharedMemberSession ? null : (callerBot?.id ?? null);
+          const botId = resolveBotWorkItemsFlockBotId(callerBot, meta);
           const workItemStore = await (async () => {
             if (botId) {
               return {
@@ -1856,7 +1873,7 @@ export function registerBotTools(deps: BotToolsDeps): void {
             });
           }
 
-          const candidates = await (async (): Promise<BotCollabRequestDoc[]> => {
+          const readCandidates = async (): Promise<BotCollabRequestDoc[]> => {
             if (args.targetBotId) {
               const targetRead = await readVerifiedWorkspaceBotByIdStrict(
                 daemon.manager.repo,
@@ -1890,18 +1907,36 @@ export function registerBotTools(deps: BotToolsDeps): void {
                 .map((bot) => bot.id)
             );
             return allRequests.filter((req) => readableBotIds.has(req.toBotId));
-          })();
-          const matching = candidates
-            .filter(
-              (req) => req.fromUserId === requesterUserId || req.toOwnerUserId === requesterUserId
-            )
-            .sort((a, b) => b.updatedAt - a.updatedAt);
+          };
+          const filterAndSort = (candidates: readonly BotCollabRequestDoc[]) =>
+            candidates
+              .filter(
+                (req) => req.fromUserId === requesterUserId || req.toOwnerUserId === requesterUserId
+              )
+              .sort((a, b) => b.updatedAt - a.updatedAt);
+
+          if (args.action === 'list') {
+            await syncBotRequestsFlock(daemon.manager, workspaceId, 'mcp-bot-request-list').catch(
+              () => undefined
+            );
+          }
+
+          let matching = filterAndSort(await readCandidates());
 
           if (args.action === 'status') {
             if (!args.requestId) {
               throw new Error('requestId is required for action="status"');
             }
-            const found = matching.find((item) => item.id === args.requestId);
+            let found = matching.find((item) => item.id === args.requestId);
+            if (!found) {
+              await syncBotRequestsFlock(
+                daemon.manager,
+                workspaceId,
+                'mcp-bot-request-status'
+              ).catch(() => undefined);
+              matching = filterAndSort(await readCandidates());
+              found = matching.find((item) => item.id === args.requestId);
+            }
             if (!found) {
               throw new Error(`Collaboration request not found: ${args.requestId}`);
             }
@@ -1968,11 +2003,12 @@ export async function handleCatalogBots(
             if (!includeArchived && bot.isArchived) return false;
             if (kindFilter !== 'all' && bot.kind !== kindFilter) return false;
             if (queryLower) {
+              const canDirectChat = canDirectChatWorkspaceBot(bot, requesterUserId);
               const haystack = [
                 bot.name,
                 bot.description ?? '',
                 bot.id,
-                isOwn ? (bot.activeSessionId ?? '') : '',
+                canDirectChat ? (bot.activeSessionId ?? '') : '',
               ]
                 .join('\n')
                 .toLowerCase();

@@ -26,7 +26,12 @@ import {
   type AndroidEmulatorResponse,
 } from '@lody/shared';
 import { getAndroidEmulatorViewerSecretContext } from './rpc-secret';
-import { LoroStreamsRpcResponseSchema } from './rpc';
+import {
+  isSealedControlRpcMethod,
+  LoroStreamsRpcResponseSchema,
+  type SealedControlRpcMethod,
+  type SealedControlRpcResponseMap,
+} from './rpc';
 import {
   classifyJsonStreamReadFailure,
   LORO_JSON_STREAM_START_OFFSET,
@@ -43,12 +48,22 @@ import type {
   AgentConfigControlOperation,
   AgentConfigControlResult,
   AgentConfigRpcResult,
+  MachineBotRequestsRemoteControlResponse,
+  MachineBotRequestsSealedOperation,
+  MachineBotTriggersRemoteControlResponse,
+  MachineBotTriggersSealedOperation,
   MachineGitHostControlOperation,
   MachineGitHostControlResult,
   MachineGitHostRemoteControlResponse,
+  SessionBotRequestsResponse,
+  SessionBotTriggersResponse,
   SorbetRemoteControlResponse,
 } from '@lody/shared';
-import { MachineGitHostControlOperationSchema } from '@lody/shared';
+import {
+  MachineBotRequestsSealedOperationSchema,
+  MachineBotTriggersSealedOperationSchema,
+  MachineGitHostControlOperationSchema,
+} from '@lody/shared';
 import { isE2eeReadQuery, type E2eeQueryInput, type E2eeQueryResult } from '@lody/shared/e2ee-rpc';
 import {
   FileDownloadRequestSchema,
@@ -129,6 +144,7 @@ import type {
   PreviewTargetApproval,
   SessionCancelResponse,
   SessionTerminateResponse,
+  SessionDispatchTurnInput,
   SessionDispatchTurnResponse,
   SessionHistoryReadResponse,
   SessionHistoryReadQuery,
@@ -302,6 +318,13 @@ const isHistoryRequest = (request: LoroStreamsRpcRequest): request is SessionHis
   request.method === 'session/history-unsubscribe' ||
   request.method === 'session/history-write';
 
+const REDACTED_SEALED_CONTROL_LABELS: Record<SealedControlRpcMethod, string> = {
+  'machine/sorbet-control': '[REDACTED SORBET CONTROL]',
+  'machine/git-host-control': '[REDACTED GIT HOST CONTROL]',
+  'machine/bot-triggers': '[REDACTED BOT TRIGGERS]',
+  'machine/bot-requests': '[REDACTED BOT REQUESTS]',
+};
+
 const redactRpcRequestForLog = (raw: unknown): unknown => {
   if (typeof raw !== 'object' || raw === null) return raw;
   const request = raw as { method?: unknown; params?: unknown };
@@ -314,11 +337,8 @@ const redactRpcRequestForLog = (raw: unknown): unknown => {
   ) {
     return { method: request.method, params: '[REDACTED PREVIEW CONTROL]' };
   }
-  if (request.method === 'machine/sorbet-control') {
-    return { method: request.method, params: '[REDACTED SORBET CONTROL]' };
-  }
-  if (request.method === 'machine/git-host-control') {
-    return { method: request.method, params: '[REDACTED GIT HOST CONTROL]' };
+  if (typeof request.method === 'string' && isSealedControlRpcMethod(request.method)) {
+    return { method: request.method, params: REDACTED_SEALED_CONTROL_LABELS[request.method] };
   }
   if (request.method === 'machine/agent-config') {
     return { method: request.method, params: '[REDACTED AGENT CONFIG]' };
@@ -497,6 +517,22 @@ type RpcServerDeps = {
   controlGitHost?: (
     operation: MachineGitHostControlOperation
   ) => Promise<MachineGitHostControlResult>;
+  controlBotTriggers?: (
+    operation: MachineBotTriggersSealedOperation,
+    meta: {
+      readonly requestId: string;
+      readonly runtimeNonce: string;
+      readonly signal: AbortSignal;
+    }
+  ) => Promise<SessionBotTriggersResponse>;
+  controlBotRequests?: (
+    operation: MachineBotRequestsSealedOperation,
+    meta: {
+      readonly requestId: string;
+      readonly runtimeNonce: string;
+      readonly signal: AbortSignal;
+    }
+  ) => Promise<SessionBotRequestsResponse>;
   /** Absent in an encrypted workspace, whose signed channel is the only remote route. */
   controlAgentConfig?: (
     operation: AgentConfigControlOperation
@@ -632,14 +668,7 @@ type RpcServerDeps = {
    * agent turn inside this handler (it would pin a control-lane slot for the
    * turn duration).
    */
-  dispatchSessionTurn?: (args: {
-    sessionId: SessionId;
-    userTurnId: string;
-    userId: string;
-    timestamp: string;
-    inputOrigin?: 'human' | 'agent';
-    inputConfig: SessionTurnInputConfig;
-  }) => Promise<SessionDispatchTurnResponse>;
+  dispatchSessionTurn?: (args: SessionDispatchTurnInput) => Promise<SessionDispatchTurnResponse>;
   /** Encrypted Roost-backed logical history access for remote renderers. */
   /** Ordinary cloud reads need an online, operation-bound control-plane verdict. */
   authorizeSessionHistoryRead?: (args: {
@@ -896,13 +925,8 @@ export class LoroStreamsMachineRpcServer {
     this.stopController.abort();
   }
 
-  private async handleSealedControlRequest<
-    TOp,
-    TRes,
-    TResponseType extends 'machine/sorbet-control_response' | 'machine/git-host-control_response',
-  >(args: {
-    method: 'machine/sorbet-control' | 'machine/git-host-control';
-    responseType: TResponseType;
+  private async handleSealedControlRequest<M extends SealedControlRpcMethod, TOp, TRes>(args: {
+    method: M;
     label: string;
     params:
       | { action: 'prepare'; requestId: string; rpcSecretVersion?: 2 }
@@ -914,20 +938,29 @@ export class LoroStreamsMachineRpcServer {
           responseKey: Parameters<typeof encryptRpcSecret>[0];
         };
     parseOperation: (raw: unknown) => TOp;
-    execute: (operation: TOp) => Promise<TRes>;
+    execute: (
+      operation: TOp,
+      meta: {
+        readonly requestId: string;
+        readonly runtimeNonce: string;
+        readonly signal: AbortSignal;
+      }
+    ) => Promise<TRes>;
+    signal?: AbortSignal;
     requestEnvelopeSchema?: Parameters<RpcSecretRecipient['decrypt']>[2];
     responseEnvelopeSchema?: Parameters<typeof encryptRpcSecret>[3];
-  }): Promise<SorbetRemoteControlResponse | MachineGitHostRemoteControlResponse> {
+  }): Promise<SealedControlRpcResponseMap[M]> {
     const {
       method,
-      responseType,
       label,
       params,
       parseOperation,
       execute,
+      signal = this.stopController.signal,
       requestEnvelopeSchema,
       responseEnvelopeSchema,
     } = args;
+    const responseType = `${method}_response` as `${M}_response`;
     const recipientKey = `${method}:${params.requestId}`;
     if (params.action === 'prepare') {
       for (const [id, entry] of this.sealedControlRecipients) {
@@ -960,7 +993,7 @@ export class LoroStreamsMachineRpcServer {
         runtimeNonce,
         operationPublicKey: recipient.publicKey,
         expiresAt,
-      };
+      } as SealedControlRpcResponseMap[M];
     }
 
     const pending = this.sealedControlRecipients.get(recipientKey);
@@ -987,7 +1020,11 @@ export class LoroStreamsMachineRpcServer {
       pending.recipient.dispose();
     }
     const operation = parseOperation(JSON.parse(plaintext));
-    const result = await execute(operation);
+    const result = await execute(operation, {
+      requestId: params.requestId,
+      runtimeNonce: params.runtimeNonce,
+      signal,
+    });
     const resultEnvelope = await encryptRpcSecret(
       params.responseKey,
       JSON.stringify({ result }),
@@ -1002,7 +1039,7 @@ export class LoroStreamsMachineRpcServer {
       requestId: params.requestId,
       runtimeNonce: params.runtimeNonce,
       resultEnvelope,
-    };
+    } as SealedControlRpcResponseMap[M];
   }
 
   private async runLoop(): Promise<void> {
@@ -1569,7 +1606,6 @@ export class LoroStreamsMachineRpcServer {
           if (!this.deps.controlSorbet) throw new Error('Sorbet remote control unavailable.');
           const response = await this.handleSealedControlRequest({
             method: 'machine/sorbet-control',
-            responseType: 'machine/sorbet-control_response',
             label: 'Sorbet',
             params: request.params,
             parseOperation: (raw) => SorbetRemoteControlOperationSchema.parse(raw),
@@ -1583,13 +1619,42 @@ export class LoroStreamsMachineRpcServer {
           if (!this.deps.controlGitHost) throw new Error('Git host remote control unavailable.');
           const response = await this.handleSealedControlRequest({
             method: 'machine/git-host-control',
-            responseType: 'machine/git-host-control_response',
             label: 'Git host',
             params: request.params,
             parseOperation: (raw) => MachineGitHostControlOperationSchema.parse(raw),
             execute: this.deps.controlGitHost,
             requestEnvelopeSchema: MachineGitHostRequestSecretEnvelopeSchema,
             responseEnvelopeSchema: MachineGitHostResultSecretEnvelopeSchema,
+          });
+          await appendResultResponse(request.replyTo, request.id, request.method, response);
+          return;
+        }
+        case 'machine/bot-triggers': {
+          if (!this.deps.controlBotTriggers) {
+            throw new Error('Bot trigger remote control unavailable.');
+          }
+          const response = await this.handleSealedControlRequest({
+            method: 'machine/bot-triggers',
+            label: 'Bot connectors',
+            params: request.params,
+            parseOperation: (raw) => MachineBotTriggersSealedOperationSchema.parse(raw),
+            execute: this.deps.controlBotTriggers,
+            signal,
+          });
+          await appendResultResponse(request.replyTo, request.id, request.method, response);
+          return;
+        }
+        case 'machine/bot-requests': {
+          if (!this.deps.controlBotRequests) {
+            throw new Error('Bot request remote control unavailable.');
+          }
+          const response = await this.handleSealedControlRequest({
+            method: 'machine/bot-requests',
+            label: 'Bot requests',
+            params: request.params,
+            parseOperation: (raw) => MachineBotRequestsSealedOperationSchema.parse(raw),
+            execute: this.deps.controlBotRequests,
+            signal,
           });
           await appendResultResponse(request.replyTo, request.id, request.method, response);
           return;
@@ -2184,6 +2249,14 @@ export class LoroStreamsMachineRpcServer {
           await appendResultResponse(request.replyTo, request.id, request.method, response);
           return;
         }
+        case 'session/queue-operation':
+          // This legacy receiver never owns a versioned input. Even after a
+          // host downgrade, a delayed request cannot enter dispatch-turn.
+          await appendErrorResponse(request.replyTo, request.id, request.method, {
+            code: LORO_STREAMS_RPC_ERROR_CODES.methodUnavailable,
+            message: 'Session queue operations are unavailable on this machine.',
+          });
+          return;
         case 'session/dispatch-turn': {
           if (!this.deps.dispatchSessionTurn) {
             await appendErrorResponse(request.replyTo, request.id, request.method, {
@@ -3127,6 +3200,8 @@ export class LoroStreamsMachineRpcServer {
       | MachineAcpAuthenticationProgressMessage
       | SorbetRemoteControlResponse
       | MachineGitHostRemoteControlResponse
+      | MachineBotTriggersRemoteControlResponse
+      | MachineBotRequestsRemoteControlResponse
       | AgentConfigRpcResult
       | MachineRestartResponse
       | MachineUpgradeResponse

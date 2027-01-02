@@ -4,16 +4,17 @@ import {
   BOT_TRIGGER_WORK_ITEMS_RETENTION_LIMIT,
   BotTriggerPolicySchema,
   ConnectorTriggerConfigSchema,
+  canManageWorkspaceBot,
   formatBotTriggerWakePrompt,
   formatConnectorTriggerSummary,
   getServerNow,
   getSessionRoomId,
   isBotSession,
+  isLoroRepoDocDeleted,
   normalizeBotExternalRefs,
   patchSessionBotMarker,
   resolveEffectivePrimaryChatDelivery,
   schedulePolicyTriggerId,
-  verifyWorkspaceBot,
   type BotChannelSettings,
   type BotChannelSettingsPatch,
   type BotConnectionDoc,
@@ -32,6 +33,7 @@ import {
   type ConnectorPluginId,
   type ConnectorPluginStatus,
   type ConnectorTriggerConfig,
+  type MachineBotTriggersOperation,
   type MachineId,
   type NormalizedTriggerEvent,
   type SessionBotTriggersResponse,
@@ -43,7 +45,7 @@ import {
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import {
   pruneCompletedTriggerWorkItemsInRepo,
-  readWorkspaceBotByIdFromRepo,
+  readVerifiedWorkspaceBotForSessionStrict,
   resolveBotHostStatus,
 } from '@/bot/bot-catalog';
 import { enqueueBotSessionTurn } from '@/bot/bot-turn-enqueue';
@@ -60,12 +62,12 @@ import {
   collectWorkspaceHints,
   createConnectorHostContext,
   createHiddenBotContextSession,
-  extractAssistantTurnOutcome,
+  dedupeChannelAttachments,
+  readBotMessages,
   parseJsonSafely,
   pruneRowsByLimit,
   readAliveSessionMeta,
   resolveActivePrimaryBotSession,
-  resolveBotIdForSession,
   rowBelongsToBot,
   summarizeSingleLine,
   upsertBotWorkItemBestEffort,
@@ -518,26 +520,62 @@ export class BotTriggerService {
     return this.connectionRuntime.listConnectedChannels(botId);
   }
 
-  private async resolveOwnedBotId(botSessionId: SessionId): Promise<BotId | null> {
-    const botId = await resolveBotIdForSession(
-      this.deps.manager,
+  private async resolveOwnedBotId(
+    botSessionId: SessionId,
+    options?: { readonly actorUserId?: string }
+  ): Promise<BotId | null> {
+    const actorUserId = options?.actorUserId ?? this.deps.userId;
+    if (actorUserId !== this.deps.userId) {
+      throw new Error('Only the Bot owner can manage connectors');
+    }
+    const sessionRecord = await this.deps.manager.repo
+      .getDocMeta(getSessionRoomId(botSessionId))
+      .catch(() => undefined);
+    if (this.lifecycle.isDisposingOrDisposed) {
+      throw new Error('Bot trigger service is disposed');
+    }
+    if (!sessionRecord?.meta || isLoroRepoDocDeleted(sessionRecord)) {
+      throw new Error('Bot session is unavailable');
+    }
+    const sessionMeta = sessionRecord.meta as SessionMeta;
+    if (sessionMeta.machineId && sessionMeta.machineId !== this.deps.machineId) {
+      throw new Error('Bot is hosted on another machine');
+    }
+    const read = await readVerifiedWorkspaceBotForSessionStrict(
+      this.deps.manager.repo,
       this.deps.workspaceId,
-      botSessionId
+      { ...sessionMeta, id: botSessionId }
     );
     if (this.lifecycle.isDisposingOrDisposed) {
       throw new Error('Bot trigger service is disposed');
     }
-    if (botId) {
-      const [sessionRecord, bot] = await Promise.all([
-        this.deps.manager.repo.getDocMeta(getSessionRoomId(botSessionId)).catch(() => undefined),
-        readWorkspaceBotByIdFromRepo(this.deps.manager.repo, this.deps.workspaceId, botId),
-      ]);
-      const sessionMeta = sessionRecord?.meta as SessionMeta | undefined;
-      if (bot && sessionMeta?.userId && bot.ownerUserId !== sessionMeta.userId) {
+    if (read.status === 'read_error') {
+      throw new Error('Unable to verify Bot ownership');
+    }
+    if (read.status !== 'ok') {
+      throw new Error('Bot not found or ownership could not be verified');
+    }
+    const bot = read.bot;
+    if (bot) {
+      if (bot.isArchived === true) {
+        throw new Error('Bot is archived');
+      }
+      if (bot.machineId !== this.deps.machineId) {
+        throw new Error('Bot is hosted on another machine');
+      }
+      if (
+        !canManageWorkspaceBot(bot, actorUserId) ||
+        bot.ownerUserId !== this.deps.userId ||
+        (sessionMeta.userId && bot.ownerUserId !== sessionMeta.userId)
+      ) {
         throw new Error('Only the Bot owner can manage connectors');
       }
+      return bot.id;
     }
-    return botId;
+    if (sessionMeta.userId && sessionMeta.userId !== actorUserId) {
+      throw new Error('Only the Bot owner can manage connectors');
+    }
+    return null;
   }
 
   /**
@@ -815,7 +853,8 @@ export class BotTriggerService {
 
   async handleAction(
     botSessionId: SessionId,
-    action: BotTriggerAction
+    action: BotTriggerAction,
+    options?: { readonly actorUserId?: string }
   ): Promise<SessionBotTriggersResponse> {
     if (this.lifecycle.isDisposingOrDisposed) {
       return {
@@ -828,7 +867,7 @@ export class BotTriggerService {
     return await this.lifecycle.track(
       (async (): Promise<SessionBotTriggersResponse> => {
         try {
-          const botId = await this.resolveOwnedBotId(botSessionId);
+          const botId = await this.resolveOwnedBotId(botSessionId, options);
           switch (action.kind) {
             case 'status': {
               const connectors = await this.readConnectorStatuses(botSessionId);
@@ -1719,21 +1758,16 @@ export class BotTriggerService {
     }
     const { meta: primaryMeta, cliType, agentType } = primary;
 
-    const effectiveBotId =
-      botId ??
-      (await resolveBotIdForSession(this.deps.manager, this.deps.workspaceId, primarySessionId));
-    const verifiedBot =
-      resolvedVerifiedBot ??
-      (effectiveBotId
-        ? verifyWorkspaceBot(
-            await readWorkspaceBotByIdFromRepo(
-              this.deps.manager.repo,
-              this.deps.workspaceId,
-              effectiveBotId
-            ),
-            this.deps.workspaceId
-          )
-        : null);
+    let verifiedBot = resolvedVerifiedBot;
+    if (!verifiedBot) {
+      const read = await readVerifiedWorkspaceBotForSessionStrict(
+        this.deps.manager.repo,
+        this.deps.workspaceId,
+        { ...primaryMeta, id: primarySessionId }
+      );
+      verifiedBot = read.status === 'ok' ? read.bot : null;
+    }
+    const effectiveBotId = botId ?? verifiedBot?.id ?? null;
     const botMemory = verifiedBot && !verifiedBot.isArchived ? verifiedBot.memory : undefined;
     const policy = parsePolicy(row.policy_json);
     const config = parseTriggerConfig(row.config_json, this.deps.logger, row.id);
@@ -1952,12 +1986,7 @@ export class BotTriggerService {
     }
   }
 
-  /**
-   * Settles a completed background trigger run:
-   * 1. Updates the Bot WorkItem in Workspace Flock (`done` / `review` / `blocked`).
-   * 2. Posts a compact 1-line collapsible `bot_trigger_receipt` into the Bot's active primary chat
-   *    (plus inline decision card & `pendingDecisionAt` escalation when human decision is needed).
-   */
+  /** Settle the work item even when the Bot has no message to route. */
   async handleTurnOutcome(input: BotTriggerTurnOutcomeInput): Promise<boolean> {
     if (this.lifecycle.isDisposingOrDisposed) return false;
     return await this.lifecycle.track(
@@ -1999,24 +2028,38 @@ export class BotTriggerService {
           const botId = (turnRow.bot_id as BotId | null) ?? null;
           let primarySessionId = turnRow.primary_session_id as SessionId;
           if (botId) {
-            const bot = await readWorkspaceBotByIdFromRepo(
+            const hostStatus = await resolveBotHostStatus(
               this.deps.manager.repo,
               this.deps.workspaceId,
+              this.deps.machineId,
               botId
             );
-            if (bot && !bot.isArchived) {
-              primarySessionId = bot.activeSessionId;
+            if (hostStatus.kind === 'hosted' && hostStatus.bot) {
+              primarySessionId = hostStatus.bot.activeSessionId;
             }
           }
 
-          const extracted = await extractAssistantTurnOutcome(
+          const output = await readBotMessages(
             this.deps.manager,
             contextSessionId,
             input.assistantTurnId ?? `assistant:${input.turnId}`
           );
-
-          const isFailure = input.outcomeKind === 'failed' || input.outcomeKind === 'unknown';
-          const hasDecision = !isFailure && Boolean(extracted.card);
+          const messages = output ?? [];
+          const detailMarkdown =
+            messages
+              .map((m) => m.body)
+              .filter(Boolean)
+              .join('\n\n') || undefined;
+          const card = messages.reduce<BotProactiveCardSpec | undefined>(
+            (last, m) => m.card ?? last,
+            undefined
+          );
+          const attachments = dedupeChannelAttachments(messages.flatMap((m) => m.attachments));
+          const isFailure =
+            input.outcomeKind === 'failed' ||
+            input.outcomeKind === 'unknown' ||
+            (input.outcomeKind === 'succeeded' && !output);
+          const hasDecision = !isFailure && Boolean(card);
           const outcome: BotTriggerReceiptMeta['outcome'] = isFailure
             ? 'failed'
             : hasDecision
@@ -2031,17 +2074,19 @@ export class BotTriggerService {
 
           const summary = isFailure
             ? summarizeSingleLine(
-                input.errorMessage || extracted.body || `${triggerTitle} failed while running.`,
+                input.errorMessage ||
+                  (!output
+                    ? `${triggerTitle} output unavailable.`
+                    : `${triggerTitle} failed while running.`),
                 220
               )
             : summarizeSingleLine(
-                extracted.card?.title ||
-                  extracted.body ||
+                card?.title ||
+                  detailMarkdown ||
                   `${triggerTitle} processed ${turnRow.event_count} event(s).`,
                 220
               );
 
-          const detailMarkdown = extracted.body?.trim() || undefined;
           const nextStage =
             isFailure || hasDecision
               ? 'blocked'
@@ -2051,7 +2096,7 @@ export class BotTriggerService {
           const pendingAction = isFailure
             ? 'Trigger run failed — inspect details'
             : hasDecision
-              ? (extracted.card?.title || summary).slice(0, 180)
+              ? (card?.title || summary).slice(0, 180)
               : undefined;
 
           if (botId) {
@@ -2093,7 +2138,7 @@ export class BotTriggerService {
           const effectivePolicy = parsePolicy(liveTriggerRow?.policy_json ?? turnRow.policy_json);
           const deliveryTargets = effectivePolicy.deliveryTargets ?? [];
           const deliveryFailures: string[] = [];
-          if (!isFailure && deliveryTargets.length > 0) {
+          if (!isFailure && messages.length > 0 && deliveryTargets.length > 0) {
             const deliveryText = formatTriggerChannelDeliveryText({
               triggerTitle,
               summary,
@@ -2108,39 +2153,35 @@ export class BotTriggerService {
               eventCount: turnRow.event_count,
               summary,
               detailMarkdown,
-              card: extracted.card,
+              card,
               externalRefs,
             });
-            if (!deliveryText && extracted.attachments.length === 0) {
-              deliveryFailures.push('Empty trigger summary');
-            } else {
-              for (const target of deliveryTargets) {
-                const targetKey =
-                  target.kind === 'connection_chat'
-                    ? `${target.connectionId}:chat:${target.chatId}`
-                    : `${target.connectionId}:owner_dm`;
-                const targetLabel =
-                  target.kind === 'connection_chat'
-                    ? target.label?.trim() || target.chatId
-                    : `${target.connectionId} DM`;
-                try {
-                  const result = await this.connectionRuntime.deliverProactiveMessage({
-                    botSessionId: primarySessionId,
-                    botId,
-                    target,
-                    text: deliveryText,
-                    ...(deliveryCard ? { card: deliveryCard } : {}),
-                    ...(extracted.attachments.length > 0
-                      ? { attachments: extracted.attachments, sourceSessionId: contextSessionId }
-                      : {}),
-                    idempotencyKey: `trg-out:${turnRow.trigger_id}:${turnRow.user_turn_id}:${targetKey}`,
-                  });
-                  if (!result.ok) {
-                    deliveryFailures.push(`${targetLabel}: ${result.error || 'delivery failed'}`);
-                  }
-                } catch (error) {
-                  deliveryFailures.push(`${targetLabel}: ${formatErrorMessage(error)}`);
+            for (const target of deliveryTargets) {
+              const targetKey =
+                target.kind === 'connection_chat'
+                  ? `${target.connectionId}:chat:${target.chatId}`
+                  : `${target.connectionId}:owner_dm`;
+              const targetLabel =
+                target.kind === 'connection_chat'
+                  ? target.label?.trim() || target.chatId
+                  : `${target.connectionId} DM`;
+              try {
+                const result = await this.connectionRuntime.deliverProactiveMessage({
+                  botSessionId: primarySessionId,
+                  botId,
+                  target,
+                  text: deliveryText,
+                  ...(deliveryCard ? { card: deliveryCard } : {}),
+                  ...(attachments.length > 0
+                    ? { attachments, sourceSessionId: contextSessionId }
+                    : {}),
+                  idempotencyKey: `trg-out:${turnRow.trigger_id}:${turnRow.user_turn_id}:${targetKey}`,
+                });
+                if (!result.ok) {
+                  deliveryFailures.push(`${targetLabel}: ${result.error || 'delivery failed'}`);
                 }
+              } catch (error) {
+                deliveryFailures.push(`${targetLabel}: ${formatErrorMessage(error)}`);
               }
             }
           }
@@ -2153,7 +2194,7 @@ export class BotTriggerService {
             (primaryChatMode === 'fallback_on_failure' &&
               (isFailure || deliveryFailures.length > 0));
 
-          if (shouldPostPrimaryChat) {
+          if (shouldPostPrimaryChat && (isFailure || messages.length > 0)) {
             const receiptMeta: BotTriggerReceiptMeta = {
               receiptId: `rcpt_${turnRow.user_turn_id}`,
               triggerId: turnRow.trigger_id,
@@ -2166,7 +2207,7 @@ export class BotTriggerService {
               eventCount: turnRow.event_count,
               summary,
               ...(detailMarkdown ? { detailMarkdown: detailMarkdown.slice(0, 8192) } : {}),
-              ...(extracted.card ? { card: extracted.card } : {}),
+              ...(card ? { card } : {}),
               ...(externalRefs.length > 0 ? { externalRefs } : {}),
               ...(deliveryError ? { deliveryError } : {}),
               createdAt: now,
@@ -2367,12 +2408,9 @@ export class BotTriggerService {
             .get(sourceTurnId, sessionId) as StoredTurnPolicyRow | undefined;
 
           let policy: BotTriggerPolicy | null = null;
-          let triggerIdForPrompt: string | undefined;
           if (turnPolicyRow) {
             policy = parsePolicy(turnPolicyRow.policy_json);
-            triggerIdForPrompt = turnPolicyRow.trigger_id;
           } else if (fallbackTriggerId) {
-            triggerIdForPrompt = fallbackTriggerId;
             const schedPolicyRow = this.getRow(fallbackTriggerId);
             policy = schedPolicyRow
               ? parsePolicy(schedPolicyRow.policy_json)
@@ -2382,11 +2420,8 @@ export class BotTriggerService {
           if (!policy) return;
 
           if (policy.mode === 'summarize_and_notify') {
-            const upgradeHint = triggerIdForPrompt
-              ? ` Attach a card with { kind: "bot_prompt", prompt: "..." } to handle once, or { kind: "client_command", command: "trigger.grant_delegate", params: { triggerId: "${triggerIdForPrompt}", prompt: "..." } } so the user can allow automatic child creation next time.`
-              : '';
             throw new Error(
-              `TRIGGER_NOTIFY_ONLY: This trigger is configured for Notify-Only (summarize_and_notify) and cannot create or message child conversations automatically. Send a concise summary to the user via lody_bot_send_message instead.${upgradeHint}`
+              'TRIGGER_NOTIFY_ONLY: This Notify-Only trigger (summarize_and_notify) cannot create or message child conversations.'
             );
           }
 
@@ -2434,7 +2469,7 @@ export class BotTriggerService {
               .run(
                 sourceTurnId,
                 sessionId,
-                triggerIdForPrompt ?? 'schedule',
+                fallbackTriggerId ?? 'schedule',
                 JSON.stringify(policy),
                 requestedCount,
                 now
@@ -2445,4 +2480,25 @@ export class BotTriggerService {
       })()
     );
   }
+}
+
+/**
+ * Single daemon-side dispatch entrypoint for `machine/bot-triggers` and local
+ * `session/bot-triggers` control requests. Requires explicit caller identity so remote
+ * and local transports never silently assume an actor.
+ */
+export async function dispatchBotTriggersAction(
+  service: BotTriggerService | undefined,
+  operation: MachineBotTriggersOperation,
+  options: { readonly actorUserId: string }
+): Promise<SessionBotTriggersResponse> {
+  if (!service) {
+    return {
+      type: 'session/bot-triggers_response',
+      sessionId: operation.sessionId,
+      ok: false,
+      error: 'Coordinator trigger service unavailable',
+    };
+  }
+  return await service.handleAction(operation.sessionId, operation.action, options);
 }

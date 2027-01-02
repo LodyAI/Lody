@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
+import { useQuery } from '@tanstack/react-query';
 import { useVirtualizer } from '@tanstack/react-virtual';
+import { useAtomValue } from 'jotai';
 import { Button } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
 import { useTranslation } from 'react-i18next';
@@ -9,7 +11,9 @@ import { Search, X } from 'lucide-react';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { popup } from '@lody/ui/popup/popup.tokens.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import { isImeComposingNativeKeyboardEvent } from '@/lib/ime';
+import { machineRpcKeys, useLodyQueryClient } from '@/lib/query-client';
 import type { SessionFileProvider, SessionFileProviderEntry } from '@/lib/session-file-provider';
 import { Dialog } from '@/ui/dialog';
 import { Command, CommandItem, CommandList } from '@/ui/command';
@@ -25,6 +29,14 @@ const QUICK_OPEN_VIRTUALIZE_THRESHOLD = 50;
 const QUICK_OPEN_ROW_ESTIMATE_PX = 48;
 const QUICK_OPEN_OVERSCAN = 8;
 const EMPTY_QUICK_OPEN_FALLBACK_PATHS: readonly string[] = [];
+const EMPTY_QUICK_OPEN_ITEMS: readonly SessionFileQuickOpenItem[] = [];
+
+function readProviderInstanceId(provider: SessionFileProvider): string | null {
+  if (!('instanceId' in provider)) return null;
+  const candidate = (provider as SessionFileProvider & { readonly instanceId?: unknown })
+    .instanceId;
+  return typeof candidate === 'string' && candidate.length > 0 ? candidate : null;
+}
 
 const PANEL_Z_INDEX = 'var(--z-command-palette, 85)';
 const PANEL_STYLE = {
@@ -228,15 +240,43 @@ export function SessionFileQuickOpen({
   readonly onOpenFile: (path: string) => void;
 }) {
   const { t } = useTranslation();
+  const queryClient = useLodyQueryClient();
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom) ?? '__no_workspace__';
+  const componentId = useId();
+
   const [query, setQuery] = useState('');
-  const [items, setItems] = useState<SessionFileQuickOpenItem[]>([]);
-  const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [message, setMessage] = useState<string | null>(null);
+  const [loadMoreError, setLoadMoreError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   // The dialog portal can attach after synchronous fallback results have arrived.
   const [listViewport, setListViewport] = useState<HTMLDivElement | null>(null);
   const searchGeneration = useRef(0);
+  const providerKey = provider
+    ? (readProviderInstanceId(provider) ?? `local-provider:${componentId}`)
+    : 'none';
+  const providerState = provider ? provider.getState() : null;
+  const searchQueryKey = useMemo(
+    () =>
+      [
+        ...machineRpcKeys.workspace(workspaceId),
+        'session-file-quick-open',
+        providerKey,
+        providerState?.ready ?? false,
+        providerState?.sourceState ?? 'none',
+        query,
+      ] as const,
+    [providerKey, providerState?.ready, providerState?.sourceState, query, workspaceId]
+  );
+
+  const searchQuery = useQuery<SessionFileQuickOpenItem[]>(
+    {
+      queryKey: searchQueryKey,
+      enabled: open && Boolean(provider),
+      staleTime: 0,
+      queryFn: () => loadSessionFileQuickOpenItems({ provider, fallbackPaths, query }),
+    },
+    queryClient
+  );
 
   useEffect(() => {
     if (!open) {
@@ -247,49 +287,37 @@ export function SessionFileQuickOpen({
   useEffect(() => {
     searchGeneration.current++;
     setLoadingMore(false);
-    if (!open) return undefined;
+    setLoadMoreError(null);
+  }, [open, provider, query]);
 
-    if (providerPending === true && !provider) {
-      setItems([]);
-      setLoading(true);
-      setMessage(
-        providerMessage ?? t('sessions.codeSession.connecting', 'Connecting to code session…')
-      );
-      return undefined;
-    }
+  const fallbackItems = useMemo(
+    () =>
+      open && !provider && providerPending !== true
+        ? filterSessionFileQuickOpenFallbackPaths(fallbackPaths, query)
+        : EMPTY_QUICK_OPEN_ITEMS,
+    [fallbackPaths, open, provider, providerPending, query]
+  );
 
-    if (!provider) {
-      setLoading(false);
-      setMessage(null);
-      setItems(filterSessionFileQuickOpenFallbackPaths(fallbackPaths, query));
-      return undefined;
-    }
-
-    let cancelled = false;
-    setLoading(true);
-    setMessage(null);
-
-    void loadSessionFileQuickOpenItems({ provider, fallbackPaths, query })
-      .then((nextItems) => {
-        if (cancelled) return;
-        setItems(nextItems);
-        setLoading(false);
-      })
-      .catch((error: unknown) => {
-        if (cancelled) return;
-        setItems([]);
-        setLoading(false);
-        setMessage(
-          error instanceof Error && error.message
-            ? error.message
-            : t('sessions.fileQuickOpen.failed', 'Failed to search files.')
-        );
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [fallbackPaths, open, provider, providerMessage, providerPending, query, t]);
+  const isConnecting = open && providerPending === true && !provider;
+  const loading = isConnecting || (open && Boolean(provider) && searchQuery.isPending);
+  let message: string | null = null;
+  if (isConnecting) {
+    message =
+      providerMessage ?? t('sessions.codeSession.connecting', 'Connecting to code session…');
+  } else if (loadMoreError) {
+    message = loadMoreError;
+  } else if (open && provider && searchQuery.isError) {
+    message =
+      searchQuery.error instanceof Error && searchQuery.error.message
+        ? searchQuery.error.message
+        : t('sessions.fileQuickOpen.failed', 'Failed to search files.');
+  }
+  const items =
+    !open || isConnecting || loadMoreError
+      ? EMPTY_QUICK_OPEN_ITEMS
+      : provider
+        ? (searchQuery.data ?? EMPTY_QUICK_OPEN_ITEMS)
+        : fallbackItems;
 
   const trimmedQuery = query.trim();
   const pattern = useMemo(
@@ -325,17 +353,21 @@ export function SessionFileQuickOpen({
   const handleLoadMoreSearch = useCallback(() => {
     if (!provider?.loadMoreSearchFiles || loadingMore) return;
     const generation = searchGeneration.current;
+    const targetQueryKey = searchQueryKey;
     setLoadingMore(true);
+    setLoadMoreError(null);
     void provider
       .loadMoreSearchFiles(query)
       .then((entries) => {
         if (generation !== searchGeneration.current) return;
-        setItems(mapSessionFileProviderEntriesToQuickOpenItems(entries));
+        queryClient.setQueryData(
+          targetQueryKey,
+          mapSessionFileProviderEntriesToQuickOpenItems(entries)
+        );
       })
       .catch((error: unknown) => {
         if (generation !== searchGeneration.current) return;
-        setItems([]);
-        setMessage(
+        setLoadMoreError(
           error instanceof Error && error.message
             ? error.message
             : t('sessions.fileQuickOpen.failed', 'Failed to search files.')
@@ -346,7 +378,7 @@ export function SessionFileQuickOpen({
           setLoadingMore(false);
         }
       });
-  }, [loadingMore, provider, query, t]);
+  }, [loadingMore, provider, query, queryClient, searchQueryKey, t]);
 
   const handleSelect = (path: string) => {
     onOpenFile(path);

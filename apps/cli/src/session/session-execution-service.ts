@@ -6,20 +6,16 @@ import {
   isMissingHistoryUserTurn,
   mergeThreadRootsScalar,
   readSessionBotContextKind,
-  readSessionBotId,
   resolveProjectFromSessionMeta,
-  verifyWorkspaceBotOwnership,
-  type MemoryBinding,
 } from '@lody/shared';
 import {
   assertBotSessionExecutionAccess,
-  readWorkspaceBotByIdFromRepo,
-  readWorkspaceBotForSession,
   resolveBotSessionBootstrap,
   resolveEffectiveTurnMemoryBinding,
   type BotConnectedChannelsReader,
   type MemoryBootstrapReader,
 } from '@/bot/bot-catalog';
+import { resolveBotToolsExposureForSession } from '@/bot/bot-tools-policy';
 import { verifyAutomationWorktreeHeads } from './automation-worktree';
 import {
   providerBindingFingerprint,
@@ -51,6 +47,7 @@ import {
 } from './turn-prompt-lifecycle';
 import {
   isLoroRepoDocDeleted,
+  hasOwnedInputMarker,
   normalizeSessionTurnInputConfig,
   redactFailureDetail,
 } from '@lody/shared';
@@ -2339,6 +2336,13 @@ export class SessionExecutionService {
     // A steer canceled before any provider work has started must remain
     // `pending_apply`; opening the doc here would make the recovery path rewrite
     // it to `pending` and turn a canceled steer into an ordinary follow-up.
+    if (
+      this.deps.workspaceDocument
+        .peekSessionDoc?.(options.sessionId)
+        ?.hasOwnedInput?.(options.userTurnId)
+    ) {
+      return reject('delivery-unknown', 'Input belongs to the Session host.');
+    }
     const runtime = this.turnControl.get(options.sessionId)?.data;
     if (!runtime || !runtime.session) {
       return await rejectAndPromote('no-active-turn');
@@ -2420,7 +2424,11 @@ export class SessionExecutionService {
       preparedDoc = await wait(
         this.deps.workspaceDocument.getOrCreateSessionDoc(options.sessionId)
       );
-      const backend = await wait(createSessionBackend(preparedDoc));
+      const meta = await wait(this.getSessionMeta(options.sessionId));
+      if (preparedDoc.hasOwnedInput?.(options.userTurnId, meta)) {
+        return reject('delivery-unknown', 'Input belongs to the Session host.');
+      }
+      const backend = await wait(createSessionBackend(preparedDoc, meta));
       const previousOperation = await backend.getSteerOperationRecord(
         getSteerOperationId(options.userTurnId)
       );
@@ -2519,6 +2527,20 @@ export class SessionExecutionService {
         preparedDoc ??
         (await wait(this.deps.workspaceDocument.getOrCreateSessionDoc(options.sessionId)));
       preparedDoc = sessionDoc;
+      const currentExposeBotTools = runtime.session.getExposeBotTools?.() ?? 'none';
+      if (
+        currentExposeBotTools !== 'none' &&
+        runtime.invocation?.requesterUserId &&
+        runtime.invocation.requesterUserId !== options.userId
+      ) {
+        return (
+          (await rejectBeforeProviderSubmission()) ??
+          (await rejectAndPromote(
+            'unsupported',
+            'A different user is speaking on a Bot session, so this message needs a new turn.'
+          ))
+        );
+      }
       if (
         isAgentIdentityDifferent({
           base: runtime.session.getAgentIdentity?.(),
@@ -2965,8 +2987,13 @@ export class SessionExecutionService {
         return;
       }
       const meta = await this.getSessionMeta(sessionId);
-      if (meta?.lastHandledUserMsgId === userTurnId) {
+      if (meta?.lastHandledUserMsgId === userTurnId || hasOwnedInputMarker(meta, userTurnId)) {
         return;
+      }
+      if (meta?.messageQueueUpdatedAt != null) {
+        const owner =
+          sessionDoc ?? (await this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId));
+        if (owner.hasOwnedInput?.(userTurnId)) return;
       }
       if (sessionDoc && !(await this.markSteerTurnPending(sessionDoc, userTurnId))) {
         return;
@@ -3141,7 +3168,7 @@ export class SessionExecutionService {
       const hasActiveTurn = this.getExecutionSnapshot(sessionId).hasActiveTurn;
       const ledger = { ...((await backend.getSteerOperationLedger()) ?? {}) };
       for (const [operationId, existing] of Object.entries(ledger)) {
-        if (hasActiveTurn) continue;
+        if (hasActiveTurn || sessionDoc.hasOwnedInput?.(existing.userTurnId, meta)) continue;
         if (existing.phase === 'prepared' && existing.delivery === 'not_submitted') {
           const operation: SessionSteerOperationRecord = {
             ...existing,
@@ -3206,7 +3233,13 @@ export class SessionExecutionService {
       }
       for (const [turnId, status] of Object.entries(statuses)) {
         const turn = await backend.readTurn(turnId);
-        if (turn.state !== 'ready' || turn.turn.role !== 'user') continue;
+        if (
+          turn.state !== 'ready' ||
+          turn.turn.role !== 'user' ||
+          turn.turn.queueRevisionId ||
+          sessionDoc.hasOwnedInput?.(turnId, meta)
+        )
+          continue;
         const operationId = getSteerOperationId(turnId);
         const operation = ledger[operationId];
         const currentStatus = turn.turn.status;
@@ -3382,35 +3415,6 @@ export class SessionExecutionService {
     } finally {
       span.end({ outcome });
     }
-  }
-
-  private async readEffectiveSessionMemory(
-    workspaceId: WorkspaceId,
-    meta: Pick<SessionMeta, 'id' | 'bot'> | null | undefined,
-    explicitMemory: MemoryBinding | undefined
-  ): Promise<MemoryBinding | undefined> {
-    const isBot = isBotSession(meta);
-    const isCollabRequest = readSessionBotContextKind(meta) === 'collab_request';
-    if (!isBot || (!isCollabRequest && explicitMemory !== undefined)) {
-      return resolveEffectiveTurnMemoryBinding({
-        isBot,
-        isCollabRequest: false,
-        explicitMemory,
-        defaultMemory: undefined,
-      });
-    }
-    const botId = readSessionBotId(meta);
-    const bot = botId
-      ? await readWorkspaceBotByIdFromRepo(this.deps.workspaceDocument.repo, workspaceId, botId)
-      : await readWorkspaceBotForSession(this.deps.workspaceDocument.repo, workspaceId, meta);
-    const defaultMemory =
-      bot && verifyWorkspaceBotOwnership(bot, workspaceId) ? bot.memory : undefined;
-    return resolveEffectiveTurnMemoryBinding({
-      isBot: true,
-      isCollabRequest,
-      explicitMemory,
-      defaultMemory,
-    });
   }
 
   /**
@@ -4812,6 +4816,11 @@ export class SessionExecutionService {
       backend.readTurn(interruptedTurnContinuationId(userTurnId)),
       backend.getMessageQueue(),
     ]);
+    if (
+      sessionDoc.hasOwnedInput?.(userTurnId, meta) ||
+      (interrupted.state === 'ready' && interrupted.turn.queueRevisionId)
+    )
+      return false;
     const plan = planInterruptedTurnContinuation({
       interruptedTurnId: userTurnId,
       interruptedTurn: interrupted.state === 'ready' ? interrupted.turn : undefined,
@@ -5576,7 +5585,9 @@ export class SessionExecutionService {
         // the notice lets the UI count down and align the automatic retry with
         // the reset instead of hammering a still-exhausted quota.
         const resetAt =
-          failureReason === 'acp_quota_exhausted' ? extractCapacityResetAt(error) : undefined;
+          failureReason === 'acp_quota_exhausted' || failureReason === 'acp_provider_overloaded'
+            ? extractCapacityResetAt(error)
+            : undefined;
         await tryRecordChatFailure(
           failureReason,
           recordedMessage,
@@ -8232,9 +8243,9 @@ export class SessionExecutionService {
       return false;
     }
     const backend = await this.getSessionBackend(sessionDoc, sessionDoc.sessionId);
-    const history = await backend.readDispatchHistory([userTurnId]);
-    return history.some(
-      (entry) => entry.id === userTurnId && entry.role === 'user' && entry.status === 'canceled'
+    const input = await backend.readTurn(userTurnId);
+    return (
+      input.state === 'ready' && input.turn.role === 'user' && input.turn.status === 'canceled'
     );
   }
 
@@ -9609,35 +9620,40 @@ export class SessionExecutionService {
             });
           });
           if (authorizedIds) authorized = { ids: authorizedIds, meta: scopedMeta };
+          const verifyBotTurnAccess = (meta: SessionMeta | undefined) =>
+            self
+              .tryPromise(() =>
+                assertBotSessionExecutionAccess(
+                  self.deps.workspaceDocument.repo,
+                  message.workspaceId,
+                  meta,
+                  userId,
+                  {
+                    cliType: acpSessionConfig.cliType ?? meta?.cliType,
+                    agentType: acpSessionConfig.agentType ?? meta?.agentType,
+                  }
+                )
+              )
+              .pipe(
+                Effect.map((bot) => ({ ok: true as const, bot })),
+                Effect.catch((error) =>
+                  Effect.succeed({ ok: false as const, error: formatErrorMessage(error) })
+                )
+              );
           const botAccessMeta =
             scopedMeta ?? (yield* self.tryPromise(() => sessionDoc.getMetaState()));
-          const botAccessFailure = yield* self
-            .tryPromise(() =>
-              assertBotSessionExecutionAccess(
-                self.deps.workspaceDocument.repo,
-                message.workspaceId,
-                botAccessMeta,
-                userId,
-                {
-                  cliType: acpSessionConfig.cliType ?? botAccessMeta?.cliType,
-                  agentType: acpSessionConfig.agentType ?? botAccessMeta?.agentType,
-                }
-              )
-            )
-            .pipe(
-              Effect.as<string | null>(null),
-              Effect.catch((error) => Effect.succeed(formatErrorMessage(error)))
-            );
-          if (botAccessFailure) {
-            self.deps.logger.warn(`[${sessionId}] ${botAccessFailure}`);
+          const botAccessResult = yield* verifyBotTurnAccess(botAccessMeta);
+          if (!botAccessResult.ok) {
+            self.deps.logger.warn(`[${sessionId}] ${botAccessResult.error}`);
             return yield* self.recordKnownChatFailureAndHaltEffect({
               sessionId,
               sessionDoc,
               userTurnId: executionUserTurnId,
               reason: 'machine_access_denied',
-              message: botAccessFailure,
+              message: botAccessResult.error,
             });
           }
+          let verifiedTurnBot = botAccessResult.bot;
           yield* self.tryPromise(() => self.acquireParentAdmission(ctx.runtime, sessionDoc));
           const memoryPressureResult = yield* self.tryPromise(() =>
             self.evictForTurnStart(sessionId)
@@ -9677,6 +9693,21 @@ export class SessionExecutionService {
               const currentMeta =
                 (!refreshMeta ? scopedMeta : undefined) ??
                 (yield* self.tryPromise(() => sessionDoc.getMetaState()));
+              const isBot = isBotSession(currentMeta);
+              if (refreshMeta && isBot) {
+                const recheck = yield* verifyBotTurnAccess(currentMeta);
+                if (!recheck.ok) {
+                  self.deps.logger.warn(`[${sessionId}] ${recheck.error}`);
+                  return yield* self.recordKnownChatFailureAndHaltEffect({
+                    sessionId,
+                    sessionDoc,
+                    userTurnId: executionUserTurnId,
+                    reason: 'machine_access_denied',
+                    message: recheck.error,
+                  });
+                }
+                verifiedTurnBot = recheck.bot;
+              }
               const identityMismatch = shouldRetireMountedSessionForAgentIdentity({
                 mountedIdentity: mounted.getAgentIdentity?.(),
                 mountedAcpSessionId: mounted.acpSessionId,
@@ -9688,20 +9719,27 @@ export class SessionExecutionService {
                 resolvePendingAgentSwitchHandover(currentMeta)
               );
               const mountedMemory = mounted.getMemoryBinding?.() ?? null;
-              const effectiveMemory = yield* self.tryPromise(() =>
-                self.readEffectiveSessionMemory(
-                  message.workspaceId,
-                  currentMeta,
-                  acpSessionConfig.memory
-                )
-              );
+              const effectiveMemory = resolveEffectiveTurnMemoryBinding({
+                isBot,
+                isCollabRequest:
+                  isBot && readSessionBotContextKind(currentMeta) === 'collab_request',
+                explicitMemory: acpSessionConfig.memory,
+                defaultMemory: isBot ? verifiedTurnBot?.memory : undefined,
+              });
               const memoryChanged =
                 (mountedMemory?.providerId ?? null) !== (effectiveMemory?.providerId ?? null) ||
                 (mountedMemory?.memoryId ?? null) !== (effectiveMemory?.memoryId ?? null);
+              const botToolsChanged = Boolean(
+                isBot &&
+                typeof mounted.getExposeBotTools === 'function' &&
+                mounted.getExposeBotTools() !==
+                  resolveBotToolsExposureForSession(currentMeta, verifiedTurnBot, userId)
+              );
               const nonIdentityReconfigure = Boolean(
                 self.quarantinedSessions.has(mounted) ||
                 self.deps.sessionManager.pluginToolMountExpired?.(mounted) ||
                 memoryChanged ||
+                botToolsChanged ||
                 (yield* self.tryPromise(() =>
                   self.hasMcpConfigurationChanged(mounted, acpSessionConfig, userId)
                 ))
@@ -10641,7 +10679,7 @@ export class SessionExecutionService {
     const doc = await this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId);
     const backend = await createSessionBackend(doc);
     const [history, queued] = await Promise.all([
-      backend.readDispatchHistory([]),
+      backend.readDispatchHistory([], { repair: false }),
       backend.getMessageQueue(),
     ]);
     return [

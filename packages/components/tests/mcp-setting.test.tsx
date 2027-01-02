@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
+import { QueryClientProvider } from '@tanstack/react-query';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
+import { createLodyQueryClient } from '../src/lib/query-client';
 import { toastManager } from '../src/lib/toast';
 import { createStore, Provider } from 'jotai';
 import {
-  OFFICIAL_MCP_TEMPLATES,
+  getOfficialMcpTemplates,
   getMachineRoomId,
   type MachineId,
   type MachineMeta,
@@ -26,7 +28,13 @@ import {
   summarizeMcpSelection,
   MCP_AVAILABILITY_FRESH_MS,
 } from '../src/components/settings/mcp-row-state';
-import { currentWorkspaceSlugAtom, settingsSelectedMachineIdAtom, userAtom } from '../src/atoms';
+import {
+  betaMcpIntegrationsBetaEnabledAtom,
+  currentWorkspaceSlugAtom,
+  developerModeEnabledAtom,
+  settingsSelectedMachineIdAtom,
+  userAtom,
+} from '../src/atoms';
 import { useOpenSettings } from '../src/hooks/use-open-settings';
 import { initI18n } from '../src/i18n';
 
@@ -566,8 +574,9 @@ it('adds an official sign-in service from its card and finishes a remote browser
     expect(container.querySelector('[data-testid="mcp-official-catalog"]')).toBeNull();
     await act(async () => button('Add server', container).click());
     expect(document.querySelectorAll('[data-testid^="mcp-official-"][data-added]')).toHaveLength(
-      OFFICIAL_MCP_TEMPLATES.length
+      getOfficialMcpTemplates().length
     );
+    expect(document.querySelector('[data-testid="mcp-official-google-analytics"]')).toBeNull();
     await act(async () => button('Add', card()).click());
     const dialog = document.querySelector('[role="dialog"]');
     if (!dialog) throw new Error('Missing editor');
@@ -799,9 +808,54 @@ it('puts what an official service needs first: the token, or sign-in', async () 
     expect(signIn).toBeLessThan(text.indexOf('URL'));
     expect(text).not.toContain('Access token');
     expect(text).toContain('Manual credentials (advanced)');
+    await close(linear);
+
+    // Beta integrations stay hidden unless both Developer mode and the Beta switch are enabled.
+    const openIntegrations = async () => {
+      const btn = [...container.querySelectorAll('button')].find(
+        (button) => button.textContent === 'Add server'
+      );
+      await act(async () => btn?.click());
+      const dialog = document.querySelector('[role="dialog"]');
+      if (!dialog) throw new Error('Missing integrations dialog');
+      return dialog;
+    };
+    const defaultPicker = await openIntegrations();
+    expect(
+      defaultPicker.querySelector('[data-testid="mcp-official-google-analytics"]')
+    ).toBeNull();
+    await close(defaultPicker);
+
+    await act(async () => store.set(developerModeEnabledAtom, true));
+    const devOnlyPicker = await openIntegrations();
+    expect(
+      devOnlyPicker.querySelector('[data-testid="mcp-official-google-analytics"]')
+    ).toBeNull();
+    await close(devOnlyPicker);
+
+    await act(async () => store.set(betaMcpIntegrationsBetaEnabledAtom, true));
+    const ga = await open('google-analytics');
+    const gaText = ga.textContent ?? '';
+    const gaSignIn = gaText.indexOf('Each machine that runs it then signs in once');
+    expect(gaSignIn).toBeGreaterThan(gaText.indexOf('Server name'));
+    expect(gaSignIn).toBeLessThan(gaText.indexOf('URL'));
+    expect(gaText).toContain(
+      'Query Google Analytics 4 traffic, channels, UTM attribution and reports.'
+    );
+    expect(gaText).not.toContain('Access token');
+    catalog.openExternal.mockClear();
+    const gaGuide = [...ga.querySelectorAll('button')].find(
+      (button) => button.textContent === 'Official guide'
+    );
+    await act(async () => gaGuide?.click());
+    expect(catalog.openExternal).toHaveBeenCalledWith('https://ga-mcp.lody.ai');
+    expect(ga.querySelector<HTMLInputElement>('input[id$="-url"]')?.value).toBe(
+      'https://ga-mcp.lody.ai/mcp'
+    );
   } finally {
     await act(async () => root.unmount());
     container.remove();
+    localStorage.clear();
     vi.unstubAllGlobals();
   }
 });
@@ -1536,6 +1590,431 @@ it('hides the header Add server button while the MCP list is empty so the CTA ap
   } finally {
     await act(async () => root.unmount());
     pane.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('shares cached local MCP auth status with the edit panel and scopes it by requesterUserId', async () => {
+  await initI18n('en');
+  catalog.servers = [
+    {
+      id: 'srv-oauth' as McpServerId,
+      name: 'Linear',
+      transport: 'http',
+      connection: {
+        transport: 'http',
+        url: 'https://mcp.linear.app/mcp',
+        authentication: 'local',
+      },
+      createdAt: 1,
+      updatedAt: 1,
+    },
+  ];
+  const statusCalls: string[] = [];
+  catalog.requestLocalMcpAuthentication.mockImplementation(async (_machine, request) => {
+    if (request.action === 'status') {
+      statusCalls.push(request.requesterUserId);
+    }
+    return request.requesterUserId === 'owner'
+      ? { type: 'mcp/authentication', status: 'authorized', hasCredentials: true, mode: 'oauth' }
+      : {
+          type: 'mcp/authentication',
+          status: 'required',
+          hasCredentials: false,
+          reason: 'oauth_required',
+        };
+  });
+  const store = createStore();
+  store.set(userAtom, { id: 'owner', email: 'owner@example.test', name: 'Owner' });
+  store.set(localProbeResultAtom, { ok: true, machineId: 'local' });
+  const queryClient = createLodyQueryClient();
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+  );
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Provider store={store}>
+            <Tooltip.Provider>
+              <McpSetting />
+            </Tooltip.Provider>
+          </Provider>
+        </QueryClientProvider>
+      )
+    );
+    expect(statusCalls).toEqual(['owner']);
+
+    // Opening the editor panel reuses the cached status instead of issuing a second status RPC.
+    await act(async () =>
+      document.querySelector<HTMLButtonElement>('button[aria-label="Edit"]')?.click()
+    );
+    expect(statusCalls).toEqual(['owner']);
+
+    // Switching users triggers a scoped status read for the new requesterUserId.
+    await act(async () => {
+      store.set(userAtom, { id: 'teammate', email: 'teammate@example.test', name: 'Teammate' });
+    });
+    expect(statusCalls).toEqual(['owner', 'teammate']);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('does not poison the 30s MCP auth cache with synthetic connection_failed errors', async () => {
+  await initI18n('en');
+  catalog.openExternal.mockClear();
+  catalog.servers = [
+    {
+      id: 'srv-transient-err' as McpServerId,
+      name: 'Linear',
+      transport: 'http',
+      connection: {
+        transport: 'http',
+        url: 'https://mcp.linear.app/mcp',
+        authentication: 'local',
+      },
+      createdAt: 1,
+      updatedAt: 1,
+    },
+  ];
+  let failAuthorize = true;
+  let statusCalls = 0;
+  catalog.requestLocalMcpAuthentication.mockImplementation(async (_machine, request) => {
+    if (request.action === 'authorize' && failAuthorize) {
+      throw new Error('daemon disconnected');
+    }
+    if (request.action === 'status') {
+      statusCalls += 1;
+    }
+    return {
+      type: 'mcp/authentication',
+      status: 'required',
+      hasCredentials: false,
+      reason: 'oauth_required',
+    };
+  });
+  const store = createStore();
+  store.set(userAtom, { id: 'owner', email: 'owner@example.test', name: 'Owner' });
+  store.set(localProbeResultAtom, { ok: true, machineId: 'local' });
+  const queryClient = createLodyQueryClient();
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+  );
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  const dialogButton = (label: string) => {
+    const found = [...document.querySelectorAll('[role="dialog"] button')].find(
+      (item): item is HTMLButtonElement => item.textContent === label
+    );
+    if (!found) throw new Error(`Missing ${label}`);
+    return found;
+  };
+  try {
+    await act(async () =>
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Provider store={store}>
+            <Tooltip.Provider>
+              <McpSetting />
+            </Tooltip.Provider>
+          </Provider>
+        </QueryClientProvider>
+      )
+    );
+    expect(statusCalls).toBe(1);
+
+    await act(async () =>
+      document.querySelector<HTMLButtonElement>('button[aria-label="Edit"]')?.click()
+    );
+    await act(async () => dialogButton('Authorize').click());
+
+    // Synthetic transport failure is shown locally in the open panel, but must not overwrite cache.
+    await act(async () => dialogButton('Close').click());
+    failAuthorize = false;
+
+    await act(async () =>
+      document.querySelector<HTMLButtonElement>('button[aria-label="Edit"]')?.click()
+    );
+    expect(dialogButton('Authorize')).toBeTruthy();
+    expect(document.querySelector('[role="dialog"]')?.textContent).not.toContain('Could not reach');
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('invalidates cached waiting auth status when closing the panel cancels the attempt', async () => {
+  await initI18n('en');
+  catalog.openExternal.mockClear();
+  catalog.servers = [
+    {
+      id: 'srv-cancel-cache' as McpServerId,
+      name: 'Linear',
+      transport: 'http',
+      connection: {
+        transport: 'http',
+        url: 'https://mcp.linear.app/mcp',
+        authentication: 'local',
+      },
+      createdAt: 1,
+      updatedAt: 1,
+    },
+  ];
+  let activeAttempt: string | undefined;
+  const actions: string[] = [];
+  catalog.requestLocalMcpAuthentication.mockImplementation(async (_machine, request) => {
+    actions.push(request.action);
+    if (request.action === 'authorize') {
+      activeAttempt = 'attempt-42';
+      return {
+        type: 'mcp/authentication',
+        status: 'waiting',
+        hasCredentials: false,
+        attemptId: activeAttempt,
+        authorizationUrl: 'https://issuer.example/authorize?state=s42',
+      };
+    }
+    if (request.action === 'cancel' && request.attemptId === activeAttempt) {
+      activeAttempt = undefined;
+    }
+    return activeAttempt
+      ? {
+          type: 'mcp/authentication',
+          status: 'waiting',
+          hasCredentials: false,
+          attemptId: activeAttempt,
+        }
+      : {
+          type: 'mcp/authentication',
+          status: 'required',
+          hasCredentials: false,
+          reason: 'oauth_required',
+        };
+  });
+  const store = createStore();
+  store.set(userAtom, { id: 'owner', email: 'owner@example.test', name: 'Owner' });
+  store.set(localProbeResultAtom, { ok: true, machineId: 'local' });
+  const queryClient = createLodyQueryClient();
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+  );
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  const dialogButton = (label: string) => {
+    const found = [...document.querySelectorAll('[role="dialog"] button')].find(
+      (item): item is HTMLButtonElement => item.textContent === label
+    );
+    if (!found) throw new Error(`Missing ${label}`);
+    return found;
+  };
+  try {
+    await act(async () =>
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Provider store={store}>
+            <Tooltip.Provider>
+              <McpSetting />
+            </Tooltip.Provider>
+          </Provider>
+        </QueryClientProvider>
+      )
+    );
+    await act(async () =>
+      document.querySelector<HTMLButtonElement>('button[aria-label="Edit"]')?.click()
+    );
+    await act(async () => dialogButton('Authorize').click());
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+      'Waiting for authorization in your browser'
+    );
+
+    // Closing the editor cancels the attempt and invalidates cached `waiting` status.
+    await act(async () => dialogButton('Close').click());
+    expect(activeAttempt).toBeUndefined();
+    expect(actions).toContain('cancel');
+
+    // Reopening within the 30s stale window must show `required`, never the cancelled `waiting` attempt.
+    await act(async () =>
+      document.querySelector<HTMLButtonElement>('button[aria-label="Edit"]')?.click()
+    );
+    expect(document.querySelector('[role="dialog"]')?.textContent).not.toContain(
+      'Waiting for authorization in your browser'
+    );
+    expect(dialogButton('Authorize')).toBeTruthy();
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('cancels the original server attempt and waits for cancel before invalidating when switching servers', async () => {
+  await initI18n('en');
+  catalog.openExternal.mockClear();
+  const serverA: WorkspaceMcpServerMeta = {
+    id: 'srv-a' as McpServerId,
+    name: 'Server A',
+    transport: 'http',
+    connection: {
+      transport: 'http',
+      url: 'https://mcp-a.example/mcp',
+      authentication: 'local',
+    },
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const serverB: WorkspaceMcpServerMeta = {
+    id: 'srv-b' as McpServerId,
+    name: 'Server B',
+    transport: 'http',
+    connection: {
+      transport: 'http',
+      url: 'https://mcp-b.example/mcp',
+      authentication: 'local',
+    },
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  catalog.servers = [serverA, serverB];
+
+  const cancelledTargets: string[] = [];
+  const statusWhileCancelPending: string[] = [];
+  let cancelDeferred: PromiseWithResolvers<void> | null = null;
+  let activeAttemptA: string | undefined;
+
+  catalog.requestLocalMcpAuthentication.mockImplementation(async (_machine, request) => {
+    if (request.action === 'authorize' && request.server.id === 'srv-a') {
+      activeAttemptA = 'attempt-a';
+      return {
+        type: 'mcp/authentication',
+        status: 'waiting',
+        hasCredentials: false,
+        attemptId: activeAttemptA,
+        authorizationUrl: 'https://issuer.example/authorize?state=a',
+      };
+    }
+    if (request.action === 'cancel') {
+      cancelledTargets.push(`${request.server.id}:${request.attemptId ?? ''}`);
+      cancelDeferred = Promise.withResolvers<void>();
+      await cancelDeferred.promise;
+      if (request.server.id === 'srv-a') {
+        activeAttemptA = undefined;
+      }
+      return {
+        type: 'mcp/authentication',
+        status: 'required',
+        hasCredentials: false,
+        reason: 'oauth_required',
+      };
+    }
+    if (request.action === 'status' && cancelDeferred && activeAttemptA) {
+      statusWhileCancelPending.push(request.server.id);
+    }
+    return request.server.id === 'srv-a' && activeAttemptA
+      ? {
+          type: 'mcp/authentication',
+          status: 'waiting',
+          hasCredentials: false,
+          attemptId: activeAttemptA,
+        }
+      : {
+          type: 'mcp/authentication',
+          status: 'required',
+          hasCredentials: false,
+          reason: 'oauth_required',
+        };
+  });
+
+  const store = createStore();
+  store.set(userAtom, { id: 'owner', email: 'owner@example.test', name: 'Owner' });
+  store.set(localProbeResultAtom, { ok: true, machineId: 'local' });
+  const queryClient = createLodyQueryClient();
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+  );
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  const { McpAuthenticationPanel } =
+    await import('../src/components/settings/mcp-authentication-panel');
+  const runtime = {
+    workspaceId: 'ws-mcp',
+    requestLocalMcpAuthentication: catalog.requestLocalMcpAuthentication,
+    requestLocalMcpTools: catalog.requestLocalMcpTools,
+  } as unknown as WorkspaceRuntime;
+
+  const renderPanel = (server: WorkspaceMcpServerMeta) =>
+    root.render(
+      <QueryClientProvider client={queryClient}>
+        <Provider store={store}>
+          <McpAuthenticationPanel
+            runtime={runtime}
+            machineId={'local' as never}
+            requesterUserId="owner"
+            server={server}
+            onEnable={async (target) => target}
+            onStatus={() => {}}
+            onConnected={() => {}}
+          />
+        </Provider>
+      </QueryClientProvider>
+    );
+
+  try {
+    await act(async () => renderPanel(serverA));
+    const authorizeBtn = [...container.querySelectorAll('button')].find(
+      (b) => b.textContent === 'Authorize'
+    );
+    expect(authorizeBtn).toBeTruthy();
+    await act(async () => authorizeBtn!.click());
+
+    // Switching straight from Server A to Server B must cancel Server A (not B).
+    await act(async () => renderPanel(serverB));
+    expect(cancelledTargets).toEqual(['srv-a:attempt-a']);
+    // Server A's status must not be refetched ahead of cancel settlement.
+    expect(statusWhileCancelPending).not.toContain('srv-a');
+
+    // Finish cancel RPC and verify Server A's cached query was invalidated.
+    await act(async () => {
+      cancelDeferred!.resolve();
+      await cancelDeferred!.promise;
+    });
+    expect(activeAttemptA).toBeUndefined();
+
+    // Switching back to Server A refetches and shows `required`, never stale `waiting`.
+    await act(async () => renderPanel(serverA));
+    expect(container.textContent).not.toContain('Waiting for authorization in your browser');
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
     vi.unstubAllGlobals();
   }
 });

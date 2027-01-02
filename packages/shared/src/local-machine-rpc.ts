@@ -34,11 +34,14 @@ import {
   AndroidEmulatorResponseSchema,
 } from './android-emulator';
 import { SessionFileRootIdSchema } from './project-path';
+import { SessionQueueOperationSchema, SessionQueueOperationResponseSchema } from './session-queue';
 import { FileDownloadRequestSchema, FileDownloadResponseSchema } from './file-download';
 import { ProjectLocalMemberProbeSchema } from './workspace-project';
 import { MemoryProviderRequestSchema, MemoryProviderResponseSchema } from './memory-provider';
 import { MachineMemoryRepoRequestSchema, MachineMemoryRepoResponseSchema } from './memory-repo';
 import { AgentConfigRpcParamsSchema, AgentConfigRpcResultSchema } from './agent-config-control';
+import { BotCollabRequestActionSchema } from './bot-requests';
+import { BotTriggerActionSchema } from './bot-triggers';
 import {
   MachineGitHostControlOperationSchema,
   MachineGitHostControlResultSchema,
@@ -52,6 +55,11 @@ import {
 import { isWorkspaceMcpServerMeta, type WorkspaceMcpServerMeta } from './workspace-mcp';
 import { LocalFileResolutionSchema } from './local-file-preview';
 import { MachinePiExtensionsResponseSchema } from './pi-extensions';
+import {
+  InteractionHoldSchema,
+  InteractionReplySchema,
+  InteractionResultSchema,
+} from './pending-interaction';
 import { z } from 'zod';
 import {
   LocalProjectBranchListResultSchema,
@@ -102,6 +110,7 @@ import {
   MachineAcpBinaryStatusResponseSchema,
   MachineIdSchema,
   SessionCancelResponseSchema,
+  SessionDispatchTurnPayloadSchema,
   SessionDispatchTurnResponseSchema,
   SessionEditAndResendResponseSchema,
   SessionEditAndResendSpecSchema,
@@ -110,6 +119,7 @@ import {
   SessionGenerateTitleResponseSchema,
   SessionGenerateTitleSpecSchema,
   SessionIdSchema,
+  NonEmptySessionIdSchema,
   AgentConfigIdSchema,
   SessionPreviewEndpointAcquireResponseSchema,
   SessionPreviewCreateRequestSchema,
@@ -123,6 +133,8 @@ import {
   SessionSteerResponseSchema,
   SessionGoalResponseSchema,
   SessionTerminateResponseSchema,
+  SessionBotRequestsResponseSchema,
+  SessionBotTriggersResponseSchema,
 } from './message-schemas';
 
 export const LOCAL_MACHINE_RPC_PATH = '/machine-rpc';
@@ -838,6 +850,72 @@ export type MachineGitHostRemoteControlResponse = z.infer<
   typeof MachineGitHostRemoteControlResponseSchema
 >;
 
+export const MachineBotTriggersOperationSchema = z
+  .object({
+    sessionId: NonEmptySessionIdSchema,
+    action: BotTriggerActionSchema,
+  })
+  .strict();
+export type MachineBotTriggersOperation = z.infer<typeof MachineBotTriggersOperationSchema>;
+
+/**
+ * Operation-bound owner proof required on ordinary (non-E2EE) Streams `machine/bot-triggers`
+ * and `machine/bot-requests`; each method signs under its own domain.
+ * Travels exclusively inside the X-Wing `rpc-secret` v2 operation envelope.
+ */
+export const BotOwnerProofSchema = z
+  .object({
+    callerDeviceId: z.string().trim().min(1).max(128),
+    authGeneration: z.string().uuid(),
+    grantToken: z.string().min(1).max(8192),
+    expiresAt: z.number().int().positive().safe(),
+    popSignature: z
+      .string()
+      .length(86)
+      .regex(/^[A-Za-z0-9_-]+$/u),
+  })
+  .strict();
+export type BotOwnerProof = z.infer<typeof BotOwnerProofSchema>;
+
+export const MachineBotTriggersSealedOperationSchema = MachineBotTriggersOperationSchema.extend({
+  ownerProof: BotOwnerProofSchema,
+}).strict();
+export type MachineBotTriggersSealedOperation = z.infer<
+  typeof MachineBotTriggersSealedOperationSchema
+>;
+
+export const MachineBotTriggersRemoteControlResponseSchema = createSealedControlResponseSchema(
+  'machine/bot-triggers_response',
+  RpcSecretEnvelopeV2Schema
+);
+export type MachineBotTriggersRemoteControlResponse = z.infer<
+  typeof MachineBotTriggersRemoteControlResponseSchema
+>;
+
+/** One owner decision on an incoming collaboration request, from any of the owner's devices. */
+export const MachineBotRequestsOperationSchema = z
+  .object({
+    sessionId: NonEmptySessionIdSchema,
+    action: BotCollabRequestActionSchema,
+  })
+  .strict();
+export type MachineBotRequestsOperation = z.infer<typeof MachineBotRequestsOperationSchema>;
+
+export const MachineBotRequestsSealedOperationSchema = MachineBotRequestsOperationSchema.extend({
+  ownerProof: BotOwnerProofSchema,
+}).strict();
+export type MachineBotRequestsSealedOperation = z.infer<
+  typeof MachineBotRequestsSealedOperationSchema
+>;
+
+export const MachineBotRequestsRemoteControlResponseSchema = createSealedControlResponseSchema(
+  'machine/bot-requests_response',
+  RpcSecretEnvelopeV2Schema
+);
+export type MachineBotRequestsRemoteControlResponse = z.infer<
+  typeof MachineBotRequestsRemoteControlResponseSchema
+>;
+
 /**
  * Encrypted-workspace ACP interaction (`e2eeAcpInteraction` v2). Its secret keys and
  * envelopes are `rpc-secret` v2 only: an encrypted workspace refuses v1 on both sides.
@@ -1070,6 +1148,18 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
         includeRuntimeUpdate: z.literal(true).optional(),
       })
       .strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('session/list-interactions'),
+    params: z.object({ sessionId: z.string().min(1) }).strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('session/respond-interaction'),
+    params: z.object({ sessionId: z.string().min(1), reply: InteractionReplySchema }).strict(),
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('session/hold-interaction'),
+    params: z.object({ sessionId: z.string().min(1), hold: InteractionHoldSchema }).strict(),
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('session/live-status'),
@@ -1328,20 +1418,23 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
     params: SessionEditAndResendSpecSchema,
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('session/queue-operation'),
+    params: SessionQueueOperationSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('session/dispatch-turn'),
-    params: z
-      .object({
-        sessionId: SessionIdSchema,
-        userTurnId: z.string().trim().min(1),
-        userId: z.string().trim().min(1),
-        timestamp: z.string().trim().min(1),
-        inputOrigin: z.enum(['human', 'agent']).optional(),
-        // Opaque at the transport layer; the CLI normalizes it with
-        // `normalizeSessionTurnInputConfig` before offering the turn, the same
-        // guard the Loro Streams Machine RPC server applies.
-        inputConfig: z.record(z.string(), z.unknown()),
-      })
-      .strict(),
+    params: z.union([
+      SessionDispatchTurnPayloadSchema,
+      // Never include a speculative payload with a history-only handoff. A
+      // daemon without this capability cannot accidentally run the request.
+      z
+        .object({
+          sessionId: SessionIdSchema,
+          userTurnId: z.string().trim().min(1),
+          requireHistory: z.literal(true),
+        })
+        .strict(),
+    ]),
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('session/steer'),
@@ -1429,6 +1522,14 @@ export const LocalMachineRpcRequestSchema = z.discriminatedUnion('method', [
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('machine/git-host-control'),
     params: MachineGitHostControlOperationSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('machine/bot-triggers'),
+    params: MachineBotTriggersOperationSchema,
+  }).strict(),
+  BaseLocalMachineRpcRequestSchema.extend({
+    method: z.literal('machine/bot-requests'),
+    params: MachineBotRequestsOperationSchema,
   }).strict(),
   BaseLocalMachineRpcRequestSchema.extend({
     method: z.literal('machine/pi-extensions'),
@@ -1620,12 +1721,15 @@ export const LocalMachineRpcResultSchema = z.union([
   MachinePingResponseSchema,
   MachineAcpBinaryStatusResponseSchema,
   SessionLiveStatusResponseSchema,
+  InteractionResultSchema,
   FileDownloadResponseSchema,
   ProjectProbeLocalMemberResultSchema,
   LocalProjectListBranchesRpcResponseSchema,
   MemoryProviderResponseSchema,
   MachineMemoryRepoResponseSchema,
   MachineGitHostControlResultSchema,
+  SessionBotTriggersResponseSchema,
+  SessionBotRequestsResponseSchema,
   IosSimulatorResponseSchema,
   AndroidEmulatorResponseSchema,
   McpToolListResultSchema,
@@ -1663,6 +1767,7 @@ export const LocalMachineRpcResultSchema = z.union([
   SessionGenerateTitleResponseSchema,
   SessionPreviewEndpointAcquireResponseSchema,
   SessionPreviewEndpointReleaseResponseSchema,
+  SessionQueueOperationResponseSchema,
   SessionSteerResponseSchema,
   SessionPreviewCreateResponseSchema,
   SessionPreviewRevokeResponseSchema,

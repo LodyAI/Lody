@@ -34,6 +34,7 @@ import type { AgentConfigMeta, AgentConfigId, MachineId, MachineViewMeta } from 
 
 import { localMachineIdAtom } from '../src/atoms/local-probe';
 import { activeWorkspaceRuntimeAtom } from '../src/atoms/runtime';
+import { userAtom } from '../src/atoms';
 import { Setup } from '../src/components/harness/setup';
 import { Settings } from '../src/components/harness/settings';
 import {
@@ -358,6 +359,7 @@ describe('an unreadable machine store', () => {
     mounted.rowsVersion = 0;
     getDefaultStore().set(activeWorkspaceRuntimeAtom, runtime);
     getDefaultStore().set(localMachineIdAtom, null);
+    getDefaultStore().set(userAtom, null);
     container = document.createElement('div');
     document.body.appendChild(container);
   });
@@ -442,6 +444,22 @@ describe('an unreadable machine store', () => {
     expect(observed.state?.status).toBe('ready');
     expect(mounted.calls).toContain('sorbet/credentials-list');
     expect(mounted.calls).toContain('sorbet/providers-list');
+  });
+
+  it('skips owner-only Sorbet RPCs when viewing another member’s encrypted machine', async () => {
+    getDefaultStore().set(userAtom, { id: 'viewer-2', email: 'v@test', name: 'Viewer' } as never);
+    mounted.machine = machine({
+      protocolCapabilities: ENCRYPTED_DAEMON,
+      ownerUserId: 'owner-1',
+    });
+    await render(
+      <SorbetBridge>
+        <SorbetProbe out={observed} />
+        <span>surface</span>
+      </SorbetBridge>
+    );
+    expect(observed.state?.status).toBe('unreachable');
+    expect(mounted.calls).toEqual([]);
   });
 
   it('reads a remote machine once the workspace advertises the remote capabilities', async () => {
@@ -934,6 +952,7 @@ describe('a machine that mirrors its Sorbet store', () => {
     mounted.rowsByMachineId = { [machineId]: publishedStore(mirroredAt) };
     getDefaultStore().set(activeWorkspaceRuntimeAtom, runtime);
     getDefaultStore().set(localMachineIdAtom, null);
+    getDefaultStore().set(userAtom, null);
     container = document.createElement('div');
     document.body.appendChild(container);
   });
@@ -1263,6 +1282,68 @@ describe('original provider onboarding', () => {
     await act(async () => remove?.click());
     expect(removed).toEqual([pending.id]);
     expect(container.textContent).not.toContain('Update Lody on MyMac');
+  });
+
+  it('pins failed setup notice, shows failureDetail, keeps setup warning visible in AddEndpointForm, and surfaces createEndpoint errors', async () => {
+    const pending: ProviderSetupTask = {
+      v: 1,
+      id: lodyAgent.id,
+      machineId,
+      config: lodyAgent,
+      status: 'failed',
+      attempt: 1,
+      createdAt: 1,
+      updatedAt: 1,
+      failureCode: 'verification-failed',
+      failureDetail: 'ACP handshake timed out after 30s',
+    };
+    store.set(setupsAtom, [pending]);
+    store.set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      workspaceId: 'local-endpoint-error-visibility',
+      requestLocalSorbetProviders: async (
+        _id: string,
+        request: { method: string; params?: Record<string, unknown> }
+      ) => {
+        if (request.method === 'sorbet/providers-create') {
+          throw new Error('Sorbet custom provider management unavailable');
+        }
+        return { type: 'sorbet/providers-list', providers: [] };
+      },
+    } as never);
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          <Harness />
+        </Provider>
+      )
+    );
+    const alert = container.querySelector('[role="alert"]');
+    expect(alert?.getAttribute('data-sticky')).toBe('true');
+    expect(alert?.textContent).toContain('ACP handshake timed out after 30s');
+
+    const add = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'Add endpoint'
+    );
+    await act(async () => add?.click());
+    const form = container.querySelector('form')!;
+    // Even though pendingSetup.config makes managementTarget non-null, the form
+    // still shows the failed setup warning and detail right where the user is.
+    expect(form.textContent).toContain('ACP handshake timed out after 30s');
+    expect(form.textContent).toContain('Lody Agent setup on this machine needs attention');
+
+    const inputs = form.querySelectorAll('input:not([type=hidden])');
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(inputs[0], 'Magpie');
+      inputs[0]!.dispatchEvent(new Event('input', { bubbles: true }));
+      setter.call(inputs[inputs.length - 1], 'https://magpie.example.test/v1');
+      inputs[inputs.length - 1]!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => form.requestSubmit());
+    expect(form.textContent).toContain('Could not confirm whether the endpoint was added');
+    expect(form.textContent).toContain('Sorbet custom provider management unavailable');
+    expect(form.querySelector<HTMLButtonElement>('button[type=submit]')?.disabled).toBe(true);
   });
 
   it('lets rows retarget while setup is queued instead of spinning every row', async () => {

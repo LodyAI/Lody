@@ -20,7 +20,7 @@ import {
   type PublicPromoActive,
 } from '@site/lib/public-promo';
 import NumberFlow from '@number-flow/react';
-import { useState, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 
 import { PRICING_COPY, type FeatureSection, type PricingPlan } from './pricing-copy';
 import { SiteHeading, SitePage } from './site-page';
@@ -43,51 +43,60 @@ type BillingCycle = 'yearly' | 'monthly';
 
 export function PricingPage({ locale }: { locale: PricingLocale }) {
   const page = PRICING_COPY[locale];
-  const [billingCycle, setBillingCycle] = useState<BillingCycle>('yearly');
+  // Native radios and the two list prices work before the app loads. Read the
+  // visitor's choice before replacing the static amount with the odometer.
+  const monthly = useRef<HTMLInputElement>(null);
+  const [billingCycle, setBillingCycle] = useState<BillingCycle | null>(null);
+  useLayoutEffect(() => {
+    setBillingCycle(monthly.current?.checked ? 'monthly' : 'yearly');
+  }, []);
   const promo = usePublicPromo();
-  const isYearly = billingCycle === 'yearly';
   return (
     <SitePage locale={locale}>
-      <main className="pricing-page" data-billing={billingCycle}>
+      <main className="pricing-page" data-billing={billingCycle ?? undefined}>
         <SiteHeading title={page.title} lead={page.lead} />
         <section aria-label={page.plansLabel} className="pricing-plans">
           <div className="pricing-toolbar">
             <div
               className="pricing-toolbar-shell"
-              role="group"
+              role="radiogroup"
               aria-label={page.billing.toggleLabel}
             >
               <div aria-hidden="true" className="pricing-toolbar-track">
                 <span className="pricing-toolbar-thumb" />
               </div>
-              <button
-                aria-pressed={!isYearly}
-                className={`pricing-toolbar-option${!isYearly ? ' is-active' : ''}`}
-                onClick={() => setBillingCycle('monthly')}
-                type="button"
-              >
+              <label className="pricing-toolbar-option">
+                <input
+                  ref={monthly}
+                  name="billing-cycle"
+                  type="radio"
+                  value="monthly"
+                  onChange={() => setBillingCycle('monthly')}
+                />
                 {page.billing.monthly}
-              </button>
-              <button
-                aria-pressed={isYearly}
-                className={`pricing-toolbar-option${isYearly ? ' is-active' : ''}`}
-                onClick={() => setBillingCycle('yearly')}
-                type="button"
-              >
+              </label>
+              <label className="pricing-toolbar-option">
+                <input
+                  name="billing-cycle"
+                  type="radio"
+                  value="yearly"
+                  defaultChecked
+                  onChange={() => setBillingCycle('yearly')}
+                />
                 {page.billing.yearly}
                 <span className="pricing-toolbar-tag">{page.billing.save}</span>
-              </button>
+              </label>
             </div>
           </div>
 
           <div className="pricing-grid">
             {page.plans.map((plan) => (
               <PricingCard
-                isYearly={isYearly}
+                billingCycle={billingCycle}
                 key={plan.id}
                 locale={locale}
                 plan={plan}
-                promo={plan.id === 'plus' ? promo : null}
+                promo={billingCycle !== null && plan.id === 'plus' ? promo : null}
               />
             ))}
           </div>
@@ -217,17 +226,28 @@ function FeatureSectionBlock({
   );
 }
 
+function BillingText({ yearly, monthly }: { yearly: string; monthly: string }) {
+  if (yearly === monthly) return yearly;
+  return (
+    <>
+      <span data-cycle="yearly">{yearly}</span>
+      <span data-cycle="monthly">{monthly}</span>
+    </>
+  );
+}
+
 function PricingCard({
-  isYearly,
+  billingCycle,
   locale,
   plan,
   promo,
 }: {
-  isYearly: boolean;
+  billingCycle: BillingCycle | null;
   locale: PricingLocale;
   plan: PricingPlan;
   promo: PublicPromoActive | null;
 }) {
+  const isYearly = billingCycle !== 'monthly';
   const regularPrice = isYearly ? plan.yearly : plan.monthly;
   const promoPricing = promo ? computeDiscountedPlusPricing(promo) : null;
   const activePromoPercent = promoPricing
@@ -244,6 +264,7 @@ function PricingCard({
   const baseNumeric =
     isNumeric(plan.yearly) && isNumeric(plan.monthly) ? Number(regularPrice) : null;
   const numericPrice = discountedNumeric ?? baseNumeric;
+  const animated = billingCycle !== null && numericPrice !== null;
   const currentPriceLabel =
     numericPrice !== null
       ? Number.isInteger(numericPrice)
@@ -271,7 +292,7 @@ function PricingCard({
       ]
         .filter(Boolean)
         .join(' ')}
-      data-billing={isYearly ? 'yearly' : 'monthly'}
+      data-billing={billingCycle ?? undefined}
     >
       <header className="pricing-card-head">
         <span
@@ -286,20 +307,17 @@ function PricingCard({
       </header>
 
       <div className="pricing-price-row">
-        {numericPrice !== null ? (
+        {animated ? (
           <span className="sr-only">
             {`${plan.prefix}${currentPriceLabel}${plan.unit ? ` ${plan.unit}` : ''}`}
           </span>
         ) : null}
         {plan.prefix ? (
-          <span
-            aria-hidden={numericPrice !== null ? true : undefined}
-            className="pricing-price-prefix"
-          >
+          <span aria-hidden={animated || undefined} className="pricing-price-prefix">
             {plan.prefix}
           </span>
         ) : null}
-        {numericPrice !== null ? (
+        {animated ? (
           <NumberFlow
             aria-hidden="true"
             className="pricing-price-value"
@@ -314,7 +332,9 @@ function PricingCard({
             value={numericPrice}
           />
         ) : (
-          <span className="pricing-price-custom">{regularPrice}</span>
+          <span className={numericPrice === null ? 'pricing-price-custom' : 'pricing-price-value'}>
+            <BillingText yearly={plan.yearly} monthly={plan.monthly} />
+          </span>
         )}
         {discountedNumeric !== null ? (
           <s className="pricing-price-strike">
@@ -323,10 +343,7 @@ function PricingCard({
           </s>
         ) : null}
         {plan.unit ? (
-          <span
-            aria-hidden={numericPrice !== null ? true : undefined}
-            className="pricing-price-unit"
-          >
+          <span aria-hidden={animated || undefined} className="pricing-price-unit">
             {plan.unit}
           </span>
         ) : null}
@@ -334,13 +351,12 @@ function PricingCard({
 
       <p className="pricing-price-note">
         <span className="pricing-price-note-text" key={note}>
-          {note}
+          {billingCycle ? (
+            note
+          ) : (
+            <BillingText yearly={plan.yearlyNote} monthly={plan.monthlyNote} />
+          )}
         </span>
-        {numericPrice !== null && plan.yearly !== plan.monthly ? (
-          <span className="sr-only">
-            {` (${plan.prefix}${isYearly ? plan.monthly : plan.yearly}${plan.unit ? ` ${plan.unit}` : ''}, ${isYearly ? plan.monthlyNote : plan.yearlyNote})`}
-          </span>
-        ) : null}
       </p>
 
       <SiteAnchor

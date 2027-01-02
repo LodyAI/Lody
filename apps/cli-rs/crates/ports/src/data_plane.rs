@@ -1039,6 +1039,9 @@ pub struct LoroSessionControlSnapshot {
     /// Paused and edited drafts still represent a user's newer intent.
     #[serde(default)]
     pub has_queued_drafts: bool,
+    /// An admitted handoff may need to reach an already-running prompt.
+    #[serde(default)]
+    pub has_input_claim: bool,
     pub queued_count: usize,
 }
 
@@ -1063,7 +1066,8 @@ pub enum LoroSessionDocMutation {
     PromotePendingApplyUserTurn {
         turn_id: String,
     },
-    /// Updates a user turn's status only when its current status is `pending_apply`.
+    /// Update only a still-pending Steer. A reader can observe `processing`
+    /// before its own confirmation arrives, so mark it read in the same write.
     SetUserTurnStatusIfPendingApply {
         turn_id: String,
         status: String,
@@ -1299,6 +1303,9 @@ pub fn is_meta_map_excluding_turn(
     workspace_id: &str,
     turn_id: &str,
 ) -> bool {
+    if crate::input_queue::has_owned_input_marker(fields, turn_id) {
+        return true;
+    }
     let fence = fields.get("importFence");
     let fence_matches = !workspace_id.is_empty()
         && fence
@@ -1345,6 +1352,7 @@ pub fn is_user_turn_repair_candidate_entry(
     expected: &LoroUserTurnStatusRepair,
 ) -> bool {
     if entry.get("role").and_then(Value::as_str) != Some("user")
+        || !entry["queueRevisionId"].is_null()
         || entry
             .pointer("/inputConfig/_lodyDeliveryKind")
             .and_then(Value::as_str)
@@ -1906,6 +1914,15 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Err(PortError::capability_unavailable("session preview"))
     }
 
+    /// Only the live Session owner may decide or resume a versioned queue operation.
+    fn session_input_queue(
+        &self,
+        _context: &crate::input_queue::QueueContext<'_>,
+        _step: crate::input_queue::QueueStep<'_>,
+    ) -> PortResult<crate::input_queue::QueueProgress> {
+        Err(PortError::capability_unavailable("sessionQueueOperations"))
+    }
+
     fn mutate_loro_session_doc(
         &self,
         _workspace_id: &WorkspaceId,
@@ -2394,6 +2411,20 @@ pub trait DataPlaneSyncPort: Send + Sync {
     fn republish_machine_agents(&self, _workspace_id: &WorkspaceId) -> PortResult<bool> {
         Ok(false)
     }
+
+    /// Re-publishes this machine's authoritative private Agent configs through
+    /// the per-workspace circuit breaker, returning whether any row changed and
+    /// any timer delay (ms) the caller should schedule for `OPEN -> HALF_OPEN`
+    /// probe or `HALF_OPEN` settle.
+    fn republish_machine_agents_scheduled(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<AgentRepublishStep> {
+        Ok(AgentRepublishStep {
+            published: self.republish_machine_agents(workspace_id)?,
+            next_timer_ms: None,
+        })
+    }
     /// Removes a legacy `["sessionLaunchConfig", session_id]` row from this machine's
     /// `MachineFlock` document when a session is permanently deleted. Returns `Ok(true)`
     /// iff a row existed and was deleted.
@@ -2405,6 +2436,12 @@ pub trait DataPlaneSyncPort: Send + Sync {
     ) -> PortResult<bool> {
         Ok(false)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AgentRepublishStep {
+    pub published: bool,
+    pub next_timer_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2531,6 +2568,9 @@ pub struct RemoteWorkspaceDiagnostic {
     pub hint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at_ms: Option<u64>,
+    /// Another running daemon publishes this machine's ID in the workspace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub duplicate_machine: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

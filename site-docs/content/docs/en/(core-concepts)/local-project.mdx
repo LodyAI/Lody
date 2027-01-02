@@ -1,6 +1,6 @@
 ---
 title: Local Projects
-description: Add local directories to Lody for offline-ready desktop sessions, optional Git worktrees, Codex and Claude Code history sync, team sharing, and remote mobile/web access.
+description: "Add local directories to Lody for offline desktop sessions, optional Git worktrees, Codex and Claude Code history sync, team sharing, and remote access."
 ---
 
 # Local Projects
@@ -15,7 +15,7 @@ Any folder on a connected machine can be added to Lody as a **Local Project** �
 <Tab value="Desktop">
 
 1. Open **Settings → Projects** and click the **Add** button in the top-right corner.
-2. Pick the target machine and select your folder in the directory picker.
+2. Pick the target machine and select your folder. For this computer, Lody Desktop opens your system's own folder dialog. For other machines, browse in Lody: click a folder to select it, double-click to open it, and use the star to keep folders you visit often under **Favorites**.
 
 **Fastest shortcut from a terminal:** run `lody app .` inside any project directory to launch Lody Desktop straight into the New Chat composer bound to that folder.
 
@@ -44,6 +44,8 @@ See [CLI Reference](/docs/cli) for all `lody project` commands.
 
 </Tab>
 </Tabs>
+
+A project takes its folder's name. To change what Lody shows, edit **Name** in **Settings → Projects → (project) → General** on desktop, or run `lody project rename <project> <name>`. The folder itself is not renamed, and clearing the field restores the folder name.
 
 ## Local-first offline access
 

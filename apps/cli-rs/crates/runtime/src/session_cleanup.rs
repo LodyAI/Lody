@@ -1,4 +1,4 @@
-use crate::loro_session_lifecycle::dp_read_session_meta_entry;
+use crate::loro_session_lifecycle::{dp_read_session_meta_entry, workspace_slot_session_ids};
 use crate::loro_session_runner::LoroSessionRunner;
 use crate::session_history_sink::active_turn_id;
 use crate::text::non_empty_str;
@@ -76,21 +76,18 @@ impl SessionLifecycleTracker {
         changed
     }
 
-    pub(crate) fn take_missing_owned_sessions(
-        &mut self,
+    // Keep the previous owner until a point read proves a change. An
+    // incomplete scan or a failed lookup cannot erase the account fence.
+    fn missing_owned_sessions(
+        &self,
         workspace_id: &str,
-        current_owned_ids: &BTreeSet<&str>,
-    ) -> Vec<String> {
-        let missing: Vec<(String, String)> = self
-            .observed_owned_owners
+        scanned: &BTreeSet<&str>,
+    ) -> BTreeSet<String> {
+        self.observed_owned_owners
             .keys()
-            .filter(|(ws, sid)| ws == workspace_id && !current_owned_ids.contains(sid.as_str()))
-            .cloned()
-            .collect();
-        for key in &missing {
-            self.observed_owned_owners.remove(key);
-        }
-        missing.into_iter().map(|(_, sid)| sid).collect()
+            .filter(|(ws, sid)| ws == workspace_id && !scanned.contains(sid.as_str()))
+            .map(|(_, sid)| sid.clone())
+            .collect()
     }
 }
 
@@ -218,43 +215,45 @@ impl LoroSessionRunner {
             .record_active_owned(workspace_id, session_id, owner_user_id)
     }
 
+    /// A scan may precede Session creation and the first accepted input.
+    /// Recheck missing slots and previously observed owners together. Feed
+    /// live rows back through the same account-change and dispatch checks.
     pub(crate) async fn reconcile_moved_sessions(
         &self,
         workspace_id: &WorkspaceId,
-        owned_ids: &BTreeSet<&str>,
-        scanned_sessions: &[lody_ports::LoroMetaSessionInfo],
+        sessions: &mut Vec<lody_ports::LoroMetaSessionInfo>,
+        tombstoned: &[lody_ports::LoroMetaSessionInfo],
     ) {
-        let missing = self
+        let mid = &self.deps.machine_id.0;
+        let scanned = sessions
+            .iter()
+            .chain(tombstoned)
+            .filter(|info| info.machine_id == *mid)
+            .map(|info| info.session_id.as_str())
+            .collect::<BTreeSet<_>>();
+        let observed = self
             .lifecycle_tracker
             .lock()
-            .take_missing_owned_sessions(&workspace_id.0, owned_ids);
-        let mid = &self.deps.machine_id.0;
-        for sid in missing {
-            match dp_read_session_meta_entry(
+            .missing_owned_sessions(&workspace_id.0, &scanned);
+        let slots = workspace_slot_session_ids(&self.slots, workspace_id)
+            .into_iter()
+            .filter(|sid| !scanned.contains(sid.as_str()))
+            .collect::<BTreeSet<_>>();
+        for sid in observed.union(&slots) {
+            let info = match dp_read_session_meta_entry(
                 Arc::clone(&self.data_plane),
                 workspace_id.clone(),
                 sid.clone(),
             )
             .await
             {
-                Ok(Some(info)) if info.machine_id == *mid && info.is_archived => {
-                    self.close_session_all_resources_with_sessions(
-                        workspace_id,
-                        &sid,
-                        true,
-                        Some(scanned_sessions),
-                    )
-                    .await;
+                Ok(Some(info))
+                    if info.machine_id == *mid && !info.is_archived && !info.is_deleted =>
+                {
+                    sessions.push(info);
+                    continue;
                 }
-                Ok(Some(_)) | Ok(None) => {
-                    self.close_session_all_resources_with_sessions(
-                        workspace_id,
-                        &sid,
-                        false,
-                        Some(scanned_sessions),
-                    )
-                    .await;
-                }
+                Ok(info) => info,
                 Err(err) => {
                     lody_telemetry::tracing::warn!(
                         workspace_id = %workspace_id.0,
@@ -262,7 +261,39 @@ impl LoroSessionRunner {
                         error = %err,
                         "reconcile_moved_sessions meta lookup failed"
                     );
+                    continue;
                 }
+            };
+            let archived = info
+                .as_ref()
+                .is_some_and(|row| row.machine_id == *mid && row.is_archived);
+            if !slots.contains(sid) {
+                self.close_session_all_resources_with_sessions(
+                    workspace_id,
+                    sid,
+                    archived,
+                    Some(sessions),
+                )
+                .await;
+            } else if archived {
+                self.archive_session(workspace_id, sid).await;
+            } else if info.is_some()
+                || observed.contains(sid)
+                || self
+                    .slots
+                    .lock()
+                    .get(&(workspace_id.0.clone(), sid.clone()))
+                    .is_some_and(|slot| {
+                        let guard = slot.lock();
+                        guard.warm.is_some()
+                            || guard.state.is_busy()
+                            || guard.idle_pump.is_some()
+                            || guard.in_flight_turn_id.is_some()
+                    })
+            {
+                // An offer can precede the first Meta row. Only an established
+                // slot treats an absent row as evidence of ownership loss.
+                self.release_foreign_session(workspace_id, sid).await;
             }
         }
     }

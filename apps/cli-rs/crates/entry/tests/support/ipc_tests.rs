@@ -1,3 +1,6 @@
+#[path = "ipc_session_controls.rs"]
+mod session_controls;
+
 #[cfg(test)]
 mod moved_tests {
     #[cfg(unix)]
@@ -890,302 +893,6 @@ mod moved_tests {
         server_task.await.expect("server join");
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn d04_machine_rpc_and_ipc_cancel_propagate_target_fields_and_pause_inbox() {
-        use lody_app::{ClockPort, IdGeneratorPort, SequentialIdGenerator, VirtualClock};
-        use std::os::unix::fs::MetadataExt;
-
-        #[derive(Debug, Clone, PartialEq, Eq)]
-        struct RecordedCancel {
-            session_id: String,
-            turn_id: Option<String>,
-            subagent_task_id: Option<String>,
-            cancel_id: Option<String>,
-            pause_inbox: bool,
-        }
-
-        struct RecordingCancelService {
-            ids: Arc<SequentialIdGenerator>,
-            clock: Arc<VirtualClock>,
-            cancels: parking_lot::Mutex<Vec<RecordedCancel>>,
-            fail_conflict: std::sync::atomic::AtomicBool,
-        }
-
-        impl ApplicationService for RecordingCancelService {
-            fn execute(
-                &self,
-                _caller: &VerifiedPrincipal,
-                cmd: AppCommand,
-            ) -> PortResult<AppResponse> {
-                match cmd {
-                    AppCommand::CancelSession {
-                        session_id,
-                        turn_id,
-                        subagent_task_id,
-                        cancel_id,
-                        pause_inbox,
-                        ..
-                    } => {
-                        self.cancels.lock().push(RecordedCancel {
-                            session_id: session_id.0.clone(),
-                            turn_id: turn_id.map(|t| t.0),
-                            subagent_task_id,
-                            cancel_id,
-                            pause_inbox,
-                        });
-                        if self.fail_conflict.load(std::sync::atomic::Ordering::SeqCst) {
-                            return Err(PortError::new(
-                                PortErrorKind::Conflict,
-                                "The parent turn is no longer active.",
-                            ));
-                        }
-                        Ok(AppResponse::SessionCancelled {
-                            session_id,
-                            applied: true,
-                        })
-                    }
-                    _ => Err(PortError::new(PortErrorKind::Unavailable, "unused")),
-                }
-            }
-
-            fn query(
-                &self,
-                _caller: &VerifiedPrincipal,
-                _query: AppQuery,
-            ) -> PortResult<AppResponse> {
-                Ok(AppResponse::TerminalAck)
-            }
-
-            fn clock(&self) -> Arc<dyn ClockPort> {
-                Arc::clone(&self.clock) as Arc<dyn ClockPort>
-            }
-
-            fn ids(&self) -> Arc<dyn IdGeneratorPort> {
-                Arc::clone(&self.ids) as Arc<dyn IdGeneratorPort>
-            }
-        }
-
-        let svc = Arc::new(RecordingCancelService {
-            ids: Arc::new(SequentialIdGenerator::new(1)),
-            clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
-            cancels: parking_lot::Mutex::new(Vec::new()),
-            fail_conflict: std::sync::atomic::AtomicBool::new(false),
-        });
-        let caller = VerifiedPrincipal::LocalHost {
-            caller_pid: Some(1),
-            account_id: None,
-        };
-        let app_svc = Arc::clone(&svc) as Arc<dyn ApplicationService>;
-
-        // 1. machine-rpc (`dispatch_machine_rpc_value`) cases:
-        let rpc_res_1 = crate::host::dispatch_machine_rpc_value(
-            Arc::clone(&app_svc),
-            "m-local",
-            caller.clone(),
-            lody_app::WorkspaceId("ws-d04".to_string()),
-            "session/cancel",
-            None,
-            &json!({
-                "sessionId": "s-1",
-                "turnId": "turn-a",
-                "subagentTaskId": "sub-1",
-                "cancelId": "cid-1"
-            }),
-        )
-        .await
-        .expect("rpc cancel 1");
-        assert_eq!(
-            rpc_res_1,
-            json!({
-                "type": "session/cancel_response",
-                "sessionId": "s-1",
-                "success": true
-            })
-        );
-
-        let _ = crate::host::dispatch_machine_rpc_value(
-            Arc::clone(&app_svc),
-            "m-local",
-            caller.clone(),
-            lody_app::WorkspaceId("ws-d04".to_string()),
-            "session/cancel",
-            None,
-            &json!({ "sessionId": "s-1", "turnId": "turn-a" }),
-        )
-        .await
-        .expect("rpc cancel legacy no cancelId");
-
-        let _ = crate::host::dispatch_machine_rpc_value(
-            Arc::clone(&app_svc),
-            "m-local",
-            caller,
-            lody_app::WorkspaceId("ws-d04".to_string()),
-            "session/cancel",
-            None,
-            &json!({ "sessionId": "s-1", "cancelId": "cid-2", "pauseInbox": false }),
-        )
-        .await
-        .expect("rpc cancel pauseInbox false");
-
-        // 2. HTTP `/session-control` UDS server cases:
-        let dir = tempfile::tempdir().expect("tempdir");
-        let sock_path = dir.path().join("run").join("d04.sock");
-        ensure_private_dir_entry(sock_path.parent().expect("parent")).expect("0700 dir");
-        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind uds");
-        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).expect("0600 sock");
-        let owner_uid = fs::metadata(&sock_path).expect("stat sock").uid();
-
-        let shutdown = CancellationToken::new();
-        let tracker = TaskTracker::new();
-        let token = "tok-d04".to_string();
-        let shared = Arc::new(ServerState {
-            service: Arc::clone(&app_svc),
-            mcp_dispatcher: Arc::new(crate::mcp_http::McpDispatcher::new(
-                Arc::clone(&app_svc),
-                "0.1.0",
-            )),
-            data_plane: None,
-            machine_id: "m-local".to_string(),
-            local_user_id: Arc::new(parking_lot::RwLock::new("u-local".to_string())),
-            data_dir: dir.path().to_path_buf(),
-            home_dir: dir.path().to_string_lossy().into_owned(),
-            version: "0.1.0".to_string(),
-            token: token.clone(),
-            supervisor: None,
-            shutdown: shutdown.clone(),
-            task_tracker: tracker.clone(),
-        });
-        let server_shutdown = shutdown.clone();
-        let server_task = tokio::spawn(async move {
-            axum::serve(
-                PeerCredUnixListener {
-                    inner: listener,
-                    owner_uid,
-                },
-                build_control_router(shared),
-            )
-            .with_graceful_shutdown(async move {
-                server_shutdown.cancelled().await;
-            })
-            .await
-            .expect("serve control");
-        });
-
-        let send_ctrl = |payload: Value| {
-            let sock = sock_path.clone();
-            let tok = token.clone();
-            tokio::task::spawn_blocking(move || {
-                send_unix_http(
-                    &sock,
-                    "POST",
-                    "/session-control",
-                    Some(&tok),
-                    Some(&payload),
-                )
-            })
-        };
-
-        let (st_empty, body_empty) = send_ctrl(json!({
-            "type": "session/cancel",
-            "workspaceId": "ws-d04",
-            "sessionId": "   "
-        }))
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(st_empty, 400);
-        let parsed_empty: Value = serde_json::from_str(&body_empty).unwrap();
-        assert!(
-            parsed_empty["error"].as_str().is_some()
-                || parsed_empty["error"]["message"].as_str().is_some(),
-            "empty sessionId must return error payload: {body_empty}"
-        );
-
-        let (st_ok, body_ok) = send_ctrl(json!({
-            "type": "session/cancel",
-            "workspaceId": "ws-d04",
-            "sessionId": "s-1",
-            "turnId": "assistant-turn-b",
-            "pauseInbox": true
-        }))
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(st_ok, 200);
-        let ok_json: Value = serde_json::from_str(&body_ok).unwrap();
-        assert_eq!(ok_json["ok"], true);
-        assert_eq!(ok_json["responses"][0]["type"], "session/cancel_response");
-        assert_eq!(ok_json["responses"][0]["success"], true);
-
-        svc.fail_conflict
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let (st_sub, body_sub) = send_ctrl(json!({
-            "type": "session/cancel",
-            "workspaceId": "ws-d04",
-            "sessionId": "s-1",
-            "turnId": "turn-stale",
-            "subagentTaskId": "sub-9"
-        }))
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(st_sub, 200);
-        let sub_json: Value = serde_json::from_str(&body_sub).unwrap();
-        assert_eq!(sub_json["ok"], true);
-        assert_eq!(sub_json["responses"][0]["type"], "session/cancel_response");
-        assert_eq!(sub_json["responses"][0]["success"], false);
-        assert_eq!(
-            sub_json["responses"][0]["error"],
-            "The parent turn is no longer active."
-        );
-
-        shutdown.cancel();
-        server_task.await.expect("server join");
-
-        let recorded = svc.cancels.lock().clone();
-        assert_eq!(
-            recorded,
-            vec![
-                RecordedCancel {
-                    session_id: "s-1".into(),
-                    turn_id: Some("turn-a".into()),
-                    subagent_task_id: Some("sub-1".into()),
-                    cancel_id: Some("cid-1".into()),
-                    pause_inbox: true,
-                },
-                RecordedCancel {
-                    session_id: "s-1".into(),
-                    turn_id: Some("turn-a".into()),
-                    subagent_task_id: None,
-                    cancel_id: None,
-                    pause_inbox: false,
-                },
-                RecordedCancel {
-                    session_id: "s-1".into(),
-                    turn_id: None,
-                    subagent_task_id: None,
-                    cancel_id: Some("cid-2".into()),
-                    pause_inbox: false,
-                },
-                RecordedCancel {
-                    session_id: "s-1".into(),
-                    turn_id: Some("assistant-turn-b".into()),
-                    subagent_task_id: None,
-                    cancel_id: None,
-                    pause_inbox: true,
-                },
-                RecordedCancel {
-                    session_id: "s-1".into(),
-                    turn_id: Some("turn-stale".into()),
-                    subagent_task_id: Some("sub-9".into()),
-                    cancel_id: None,
-                    pause_inbox: false,
-                },
-            ]
-        );
-    }
-
     #[tokio::test]
     async fn machine_rpc_session_call_tool_uses_live_login_over_stale_registration_owner() {
         use lody_app::{
@@ -1973,208 +1680,6 @@ mod moved_tests {
     }
 
     #[tokio::test]
-    async fn machine_rpc_session_fork_round_trips_the_fork_response_envelope() {
-        use lody_app::{
-            ClockPort, IdGeneratorPort, SequentialIdGenerator, SessionForkPort,
-            SessionForkResponse, SessionForkSpec, VirtualClock,
-        };
-
-        struct RecordingFork(parking_lot::Mutex<Vec<(String, SessionForkSpec)>>);
-        impl SessionForkPort for RecordingFork {
-            fn fork_session(
-                &self,
-                _caller: &VerifiedPrincipal,
-                workspace_id: &lody_app::WorkspaceId,
-                spec: &SessionForkSpec,
-            ) -> PortResult<SessionForkResponse> {
-                self.0.lock().push((workspace_id.0.clone(), spec.clone()));
-                Ok(SessionForkResponse::completed(
-                    &spec.source_session_id,
-                    &spec.target_session_id,
-                    Vec::new(),
-                ))
-            }
-        }
-        struct ForkService {
-            fork: Option<Arc<RecordingFork>>,
-        }
-        impl ApplicationService for ForkService {
-            fn execute(&self, _: &VerifiedPrincipal, _: AppCommand) -> PortResult<AppResponse> {
-                Err(PortError::new(PortErrorKind::Unavailable, "unused"))
-            }
-            fn query(&self, _: &VerifiedPrincipal, _: AppQuery) -> PortResult<AppResponse> {
-                Err(PortError::new(PortErrorKind::Unavailable, "unused"))
-            }
-            fn clock(&self) -> Arc<dyn ClockPort> {
-                Arc::new(VirtualClock::new(1))
-            }
-            fn ids(&self) -> Arc<dyn IdGeneratorPort> {
-                Arc::new(SequentialIdGenerator::new(1))
-            }
-            fn session_fork(&self) -> Option<Arc<dyn SessionForkPort>> {
-                self.fork
-                    .as_ref()
-                    .map(|f| Arc::clone(f) as Arc<dyn SessionForkPort>)
-            }
-        }
-
-        async fn call(svc: Arc<dyn ApplicationService>, params: Value) -> (u16, Value) {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let shared = Arc::new(ServerState {
-                mcp_dispatcher: Arc::new(crate::mcp_http::McpDispatcher::new(
-                    Arc::clone(&svc),
-                    "0.1.0",
-                )),
-                service: svc,
-                data_plane: None,
-                supervisor: None,
-                machine_id: "m-local".to_string(),
-                local_user_id: Arc::new(parking_lot::RwLock::new("u-local".to_string())),
-                data_dir: dir.path().to_path_buf(),
-                home_dir: dir.path().to_string_lossy().into_owned(),
-                version: "0.1.0".to_string(),
-                token: "tok".to_string(),
-                shutdown: CancellationToken::new(),
-                task_tracker: TaskTracker::new(),
-            });
-            let mut headers = HeaderMap::new();
-            headers.insert(IPC_TOKEN_HEADER, "tok".parse().expect("header"));
-            let raw_body = serde_json::to_vec(&json!({
-                "machineId": "m-local",
-                "workspaceId": "ws-fork",
-                "method": "session/fork",
-                "params": params,
-            }))
-            .expect("serialize request");
-            let resp = crate::machine_rpc_ipc::handle_machine_rpc(
-                State(shared),
-                headers,
-                axum::body::Bytes::from(raw_body),
-            )
-            .await
-            .into_response();
-            let status = resp.status().as_u16();
-            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-                .await
-                .expect("body");
-            (status, serde_json::from_slice(&bytes).expect("json body"))
-        }
-
-        let params = json!({
-            "sourceSessionId": "src",
-            "sourceTurnId": "a1",
-            "targetSessionId": "dst",
-            "requestedByUserId": "u-local",
-            "targetContext": { "kind": "new-worktree", "acknowledgeDirtySource": true },
-        });
-        let fork = Arc::new(RecordingFork(parking_lot::Mutex::new(Vec::new())));
-        let (status, body) = call(
-            Arc::new(ForkService {
-                fork: Some(Arc::clone(&fork)),
-            }),
-            params.clone(),
-        )
-        .await;
-        assert_eq!(status, 200, "{body}");
-        assert_eq!(body["ok"], true, "{body}");
-        assert_eq!(body["result"]["type"], "session/fork_response");
-        assert_eq!(body["result"]["disposition"], "completed");
-        assert_eq!(body["result"]["targetSessionId"], "dst");
-        let recorded = fork.0.lock().clone();
-        assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].0, "ws-fork");
-        assert!(recorded[0].1.is_new_worktree());
-
-        let (_, unavailable) = call(Arc::new(ForkService { fork: None }), params).await;
-        assert_eq!(unavailable["result"]["success"], false);
-        assert_eq!(unavailable["result"]["error"]["code"], "FORK_UNAVAILABLE");
-
-        let (bad_status, _) = call(
-            Arc::new(ForkService { fork: None }),
-            json!({ "sourceSessionId": "src" }),
-        )
-        .await;
-        assert_eq!(bad_status, 400, "invalid fork params are rejected");
-    }
-
-    #[tokio::test]
-    async fn machine_rpc_serves_session_terminate_and_edit_and_resend() {
-        use lody_app::{ClockPort, IdGeneratorPort, SequentialIdGenerator, VirtualClock};
-
-        struct ControlService;
-        impl ApplicationService for ControlService {
-            fn execute(&self, _: &VerifiedPrincipal, _: AppCommand) -> PortResult<AppResponse> {
-                Err(PortError::new(PortErrorKind::Unavailable, "unused"))
-            }
-            fn query(&self, _: &VerifiedPrincipal, _: AppQuery) -> PortResult<AppResponse> {
-                Err(PortError::new(PortErrorKind::Unavailable, "unused"))
-            }
-            fn clock(&self) -> Arc<dyn ClockPort> {
-                Arc::new(VirtualClock::new(1))
-            }
-            fn ids(&self) -> Arc<dyn IdGeneratorPort> {
-                Arc::new(SequentialIdGenerator::new(1))
-            }
-            fn verified_session_control(
-                &self,
-                _: &VerifiedPrincipal,
-                workspace_id: &lody_app::WorkspaceId,
-                method: &str,
-                params: Value,
-            ) -> PortResult<Value> {
-                Ok(json!([workspace_id.0, method, params]))
-            }
-        }
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let svc: Arc<dyn ApplicationService> = Arc::new(ControlService);
-        let shared = Arc::new(ServerState {
-            mcp_dispatcher: Arc::new(crate::mcp_http::McpDispatcher::new(
-                Arc::clone(&svc),
-                "0.1.0",
-            )),
-            service: svc,
-            data_plane: None,
-            supervisor: None,
-            machine_id: "m-local".to_string(),
-            local_user_id: Arc::new(parking_lot::RwLock::new("u-local".to_string())),
-            data_dir: dir.path().to_path_buf(),
-            home_dir: dir.path().to_string_lossy().into_owned(),
-            version: "0.1.0".to_string(),
-            token: "tok".to_string(),
-            shutdown: CancellationToken::new(),
-            task_tracker: TaskTracker::new(),
-        });
-        let mut headers = HeaderMap::new();
-        headers.insert(IPC_TOKEN_HEADER, "tok".parse().expect("header"));
-        for method in ["session/terminate", "session/edit-and-resend"] {
-            let raw_body = serde_json::to_vec(&json!({
-                "machineId": "m-local",
-                "workspaceId": "ws-control",
-                "method": method,
-                "params": { "sessionId": "s1" },
-            }))
-            .expect("serialize request");
-            let resp = crate::machine_rpc_ipc::handle_machine_rpc(
-                State(Arc::clone(&shared)),
-                headers.clone(),
-                axum::body::Bytes::from(raw_body),
-            )
-            .await
-            .into_response();
-            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-                .await
-                .expect("body");
-            let body: Value = serde_json::from_slice(&bytes).expect("json body");
-            assert_eq!(body["ok"], true, "{body}");
-            assert_eq!(
-                body["result"],
-                json!(["ws-control", method, { "sessionId": "s1" }])
-            );
-        }
-    }
-
-    #[tokio::test]
     async fn disable_racing_deferred_cloud_bridge_start_shuts_down_handle_and_releases_lock() {
         use lody_app::{ClockPort, IdGeneratorPort, SequentialIdGenerator, VirtualClock};
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2307,15 +1812,15 @@ mod moved_tests {
                 &self,
                 _machine_id: String,
             ) -> std::pin::Pin<
-                Box<
-                    dyn std::future::Future<
-                            Output = Option<(Arc<dyn lody_app::RemoteSyncBridge>, Option<String>)>,
-                        > + Send
-                        + '_,
-                >,
+                Box<dyn std::future::Future<Output = DeferredRemoteSyncOutcome> + Send + '_>,
             > {
                 let b = Arc::clone(&self.bridge);
-                Box::pin(async move { Some((b, Some("user-barrier".to_string()))) })
+                Box::pin(async move {
+                    DeferredRemoteSyncOutcome::Attached {
+                        bridge: b,
+                        authenticated_user_id: Some("user-barrier".to_string()),
+                    }
+                })
             }
         }
 
@@ -2409,6 +1914,239 @@ mod moved_tests {
             polls_at_shutdown,
             "no background catalog polls may run after shutdown"
         );
+    }
+
+    #[tokio::test]
+    async fn deferred_remote_sync_only_provisions_default_local_workspace_when_unauthenticated() {
+        use lody_app::{ClockPort, IdGeneratorPort, SequentialIdGenerator, VirtualClock};
+
+        struct StubService {
+            ids: Arc<SequentialIdGenerator>,
+            clock: Arc<VirtualClock>,
+        }
+        impl ApplicationService for StubService {
+            fn execute(
+                &self,
+                _caller: &VerifiedPrincipal,
+                _cmd: AppCommand,
+            ) -> PortResult<AppResponse> {
+                Ok(AppResponse::TerminalAck)
+            }
+            fn query(
+                &self,
+                _caller: &VerifiedPrincipal,
+                query: AppQuery,
+            ) -> PortResult<AppResponse> {
+                match query {
+                    AppQuery::MachineIdentity => Ok(AppResponse::MachineIdentity {
+                        machine_id: lody_ports::MachineId("m-deferred-local".to_string()),
+                    }),
+                    _ => Ok(AppResponse::TerminalAck),
+                }
+            }
+            fn clock(&self) -> Arc<dyn ClockPort> {
+                Arc::clone(&self.clock) as Arc<dyn ClockPort>
+            }
+            fn ids(&self) -> Arc<dyn IdGeneratorPort> {
+                Arc::clone(&self.ids) as Arc<dyn IdGeneratorPort>
+            }
+        }
+
+        struct NoopSyncPort;
+        impl lody_app::DataPlaneSyncPort for NoopSyncPort {
+            fn export_room_delta(
+                &self,
+                _ws: &WorkspaceId,
+                _room: &DataPlaneRoom,
+                _have_version: Option<&str>,
+            ) -> PortResult<lody_app::DataPlaneSyncResult> {
+                Ok(lody_app::DataPlaneSyncResult {
+                    payload: None,
+                    server_version: None,
+                })
+            }
+            fn import_room_delta(
+                &self,
+                _ws: &WorkspaceId,
+                _room: &DataPlaneRoom,
+                _delta: lody_app::DataPlaneDelta,
+            ) -> PortResult<Option<String>> {
+                Ok(None)
+            }
+        }
+
+        struct StaticHandle;
+        impl lody_app::DataPlanePushSink for StaticHandle {
+            fn notify_room_updated(&self, _ws: &str, _room: DataPlaneRoom) {}
+            fn push_session_presence(&self, _ws: &str, _sid: &str, _st: Option<Value>) {}
+        }
+        impl lody_app::RemoteSyncHandle for StaticHandle {
+            fn shutdown(&self) {}
+        }
+
+        struct StaticBridge;
+        impl lody_app::RemoteSyncBridge for StaticBridge {
+            fn bootstrap_catalog(
+                &self,
+                _data_dir: &Path,
+                _machine_id: &str,
+            ) -> PortResult<Option<lody_app::RemoteCatalogBootstrap>> {
+                Ok(Some(lody_app::RemoteCatalogBootstrap {
+                    user_id: "user-cloud-1".to_string(),
+                    machine_name: Some("CloudMac".to_string()),
+                    workspaces: vec![lody_app::RemoteCatalogWorkspace {
+                        workspace_id: "ws_cloud_1".to_string(),
+                        name: "Cloud".to_string(),
+                        slug: "cloud".to_string(),
+                        role: "owner".to_string(),
+                    }],
+                }))
+            }
+            fn start(
+                &self,
+                _ctx: lody_app::RemoteSyncContext,
+            ) -> PortResult<Arc<dyn lody_app::RemoteSyncHandle>> {
+                Ok(Arc::new(StaticHandle))
+            }
+        }
+
+        enum Case {
+            Attached,
+            Unavailable,
+            Unauthenticated,
+        }
+
+        struct CaseResolver(Case);
+        impl DeferredRemoteSyncResolver for CaseResolver {
+            fn resolve(
+                &self,
+                _machine_id: String,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = DeferredRemoteSyncOutcome> + Send + '_>,
+            > {
+                let outcome = match self.0 {
+                    Case::Attached => DeferredRemoteSyncOutcome::Attached {
+                        bridge: Arc::new(StaticBridge),
+                        authenticated_user_id: Some("user-cloud-1".to_string()),
+                    },
+                    Case::Unavailable => DeferredRemoteSyncOutcome::Unavailable,
+                    Case::Unauthenticated => DeferredRemoteSyncOutcome::Unauthenticated,
+                };
+                Box::pin(async move { outcome })
+            }
+        }
+
+        for (label, case, expect_local) in [
+            ("attached", Case::Attached, false),
+            ("unavailable", Case::Unavailable, false),
+            ("unauthenticated", Case::Unauthenticated, true),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let data_dir = dir.path().join("data");
+            let home_dir = dir.path().join("home");
+            fs::create_dir_all(&data_dir).unwrap();
+            fs::create_dir_all(&home_dir).unwrap();
+            // Seed an existing cloud workspace catalog (matching TS -> Rust cutover).
+            fs::write(
+                data_dir.join("workspace-catalog.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "version": 1,
+                    "identity": { "userId": "user-cloud-1" },
+                    "machine": { "machineId": "m-deferred-local", "machineName": "CloudMac" },
+                    "workspaces": [{
+                        "workspaceId": "ws_cloud_1",
+                        "name": "Cloud",
+                        "slug": "cloud",
+                        "role": "owner",
+                        "contentMode": "plaintext",
+                        "state": "active",
+                        "cachedAt": 1
+                    }],
+                    "sessions": []
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+
+            let (settled_tx, mut settled_rx) = tokio::sync::watch::channel(false);
+            let shutdown = CancellationToken::new();
+            let ext_srv = shutdown.clone();
+            let dd_srv = data_dir.clone();
+            let hd_srv = home_dir.clone();
+            let svc: Arc<dyn ApplicationService> = Arc::new(StubService {
+                ids: Arc::new(SequentialIdGenerator::new(1)),
+                clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
+            });
+            let sync_port: Arc<dyn lody_app::DataPlaneSyncPort> = Arc::new(NoopSyncPort);
+            let resolver: Arc<dyn DeferredRemoteSyncResolver> = Arc::new(CaseResolver(case));
+
+            let serve_task = tokio::spawn(async move {
+                serve_local_daemon(
+                    &dd_srv,
+                    &hd_srv,
+                    "lody-test",
+                    "0.1.0",
+                    false,
+                    svc,
+                    Some(sync_port),
+                    None,
+                    LocalDaemonOptions {
+                        exit_on_stdin_eof: false,
+                        shutdown_budget: Some(Duration::from_secs(2)),
+                        external_shutdown: Some(ext_srv),
+                        skip_signal_handlers: true,
+                        desktop_host_managed: true,
+                        deferred_remote_sync: Some(resolver),
+                        cloud_sync_settled_tx: Some(settled_tx),
+                        ..Default::default()
+                    },
+                )
+                .await
+            });
+
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                settled_rx.wait_for(|settled| *settled),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{label}: deferred resolver timed out"))
+            .expect("settled channel alive");
+
+            let catalog: serde_json::Value = serde_json::from_str(
+                &fs::read_to_string(data_dir.join("workspace-catalog.json")).unwrap(),
+            )
+            .unwrap();
+            let local_rows: Vec<&serde_json::Value> = catalog["workspaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| {
+                    row["workspaceId"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("lw_"))
+                })
+                .collect();
+            if expect_local {
+                assert_eq!(
+                    local_rows.len(),
+                    1,
+                    "{label}: unauthenticated deferred startup must provision default local workspace, got {catalog}"
+                );
+                assert_eq!(local_rows[0]["slug"], "local");
+            } else {
+                assert!(
+                    local_rows.is_empty(),
+                    "{label}: must NEVER fabricate default local workspace, got {catalog}"
+                );
+            }
+
+            shutdown.cancel();
+            tokio::time::timeout(Duration::from_secs(4), serve_task)
+                .await
+                .expect("shutdown join")
+                .expect("join ok")
+                .expect("serve ok");
+        }
     }
 
     #[tokio::test]

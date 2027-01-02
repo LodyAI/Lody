@@ -1,3 +1,5 @@
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
+import { readStatusFacts } from '@/session/session-execution';
 import { probeWorkdirGitStatus } from '@/lib/git/probe-workdir-git';
 import type { BotToolsExposure } from './lody-mcp-http-protocol';
 import {
@@ -116,7 +118,7 @@ import {
   collectViewedSessionIdsFromPresence,
   getAgentRoleTargets,
   isMultiTargetAgentRole,
-  findFreshSessionPresenceState,
+  isFreshLodyPresenceState,
   shouldBypassSessionQuota,
   type LodySessionPresenceState,
   type LocalSessionControlRequest,
@@ -141,18 +143,14 @@ import {
   type SessionSettledTarget,
   makeLodyError,
   normalizeSessionPullRequestMeta,
-  resolveActiveAssistantTurnId,
   isManagedRemoteProject,
   resolveProjectGitHubRepo,
   resolveProjectRemoteRepo,
   type LodyOperationItemResult,
   type LodyOperationSnapshot,
   type SessionTurnInputConfig,
-  type SessionHistoryInput,
   hasPendingUserTurnActivation,
   normalizeSessionTurnInputConfig,
-  describeChatFailure,
-  readChatFailureNotice,
   type LodyTurnFailure,
 } from '@lody/shared';
 import { makeLocalControlClientAuto } from '@lody/shared/node/local-ipc';
@@ -963,7 +961,7 @@ const SessionChatToolInputSchema = z
       .max(MAX_CHAT_QUOTES)
       .optional()
       .describe(
-        'Messages to quote verbatim, e.g. the human instruction you are relaying. Lody appends each original text with its recorded author; sessionId defaults to the current Session. An unreadable message is marked unverified instead of failing the chat.'
+        `Quote messages with their recorded authors. The source defaults to this Session. Longer quotes show the first and last ${MAX_QUOTE_CHARS / 2} characters with a source reference. Unreadable messages are marked unverified.`
       ),
     attachments: InputAttachmentPathsSchema,
     wait: z
@@ -2430,7 +2428,7 @@ const buildWaitErrorResponse = (
   };
 };
 
-const isoTimestamp = (value: string | number): string => {
+const isoTimestamp = (value: string | number) => {
   const timestamp = typeof value === 'number' ? value : Date.parse(value);
   return new Date(Number.isFinite(timestamp) ? timestamp : 0).toISOString();
 };
@@ -2489,51 +2487,55 @@ const resolveSessionExecutionSnapshot = (args: {
   };
 };
 
-const resolveSessionLiveWorkingFromSignals = (
-  session: SessionMeta,
-  opts: {
-    presence: LodySessionPresenceState | undefined;
-    viewed: boolean;
-    nowMs: number;
-    rpc?: SessionLiveStatusBatchItem;
+// One presence observation per request. A newer heartbeat wins even when
+// multiple clients still advertise the same session.
+const sessionLiveSignals = (manager: LoroDocumentManager) => {
+  const presence = manager.getPresenceStates() ?? {};
+  const nowMs = getServerNow();
+  const viewed = collectViewedSessionIdsFromPresence(presence, nowMs);
+  const latest = new Map<SessionId, LodySessionPresenceState>();
+  for (const state of Object.values(presence)) {
+    if (state.kind !== 'session' || !isFreshLodyPresenceState(state, nowMs)) continue;
+    const previous = latest.get(state.sessionId);
+    if (!previous || state.updatedAt > previous.updatedAt) latest.set(state.sessionId, state);
   }
-): SessionLiveWorking => {
-  const liveBusy =
-    opts.rpc?.state === 'running' ||
-    opts.rpc?.state === 'initializing' ||
-    opts.rpc?.state === 'waiting';
-  const rpcStatus: SessionLiveStatus | undefined =
-    opts.rpc?.state === 'running'
-      ? 'running'
-      : opts.rpc?.state === 'initializing'
-        ? 'initializing'
-        : opts.rpc?.state === 'waiting'
-          ? 'requestPermission'
-          : undefined;
-  return resolveSessionLiveWorking(session, {
-    presence: opts.presence,
-    viewed: opts.viewed,
-    nowMs: opts.nowMs,
-    rpc: {
-      busy: liveBusy,
-      status: rpcStatus,
-      observedAtMs: opts.rpc?.observedAt,
-    },
-  });
+  const resolve = (session: SessionMeta, rpc?: SessionLiveStatusBatchItem): SessionLiveWorking => {
+    const viewedField = viewed.has(session.id) ? { viewed: true as const } : {};
+    const active = latest.get(session.id);
+    if (active) {
+      return {
+        working: true,
+        status: active.status.type,
+        source: 'presence',
+        observedAt: new Date(active.updatedAt).toISOString(),
+        ...viewedField,
+      };
+    }
+    if (rpc?.state === 'running' || rpc?.state === 'initializing' || rpc?.state === 'waiting') {
+      return {
+        working: true,
+        status: rpc.state === 'waiting' ? 'requestPermission' : rpc.state,
+        source: 'rpc',
+        ...(rpc.observedAt ? { observedAt: new Date(rpc.observedAt).toISOString() } : {}),
+        ...viewedField,
+      };
+    }
+    if (hasPendingUserTurnActivation(session)) {
+      const dispatchedAtMs = session.lastMessageAt ?? Date.parse(session.createdAt);
+      if (Number.isFinite(dispatchedAtMs) && nowMs - dispatchedAtMs < MCP_PRE_START_WINDOW_MS)
+        return { working: true, status: 'initializing', source: 'pointer', ...viewedField };
+    }
+    return { working: false, source: 'none', ...viewedField };
+  };
+  return { hasPresence: (id: SessionId) => latest.has(id), resolve };
 };
 
 /** Bounded first-sync wait for reading another Machine's transcript once. */
 const REMOTE_SESSION_HISTORY_SYNC_WAIT_MS = 8_000;
 
 /**
- * Reads another Machine's Session doc without keeping its cloud room joined.
- * This Machine's own Sessions keep the shared cached doc that execution uses.
- */
-/**
- * Reads one Session for MCP. An idle native Session of this machine is read
- * from the engine without a replica, so status and history reads over many
- * Sessions neither load nor retain their documents; otherwise the cached or
- * opened replica (or another machine's transient read) serves it.
+ * Read an idle native session without adopting its replica. On other machines
+ * a direct read owns only a transient room, including its bounded sync wait.
  */
 const readSessionDocForMcp = async <T>(
   manager: LoroDocumentManager,
@@ -2551,143 +2553,26 @@ const readSessionDocForMcp = async <T>(
   return await read(await openSessionReadPort(manager, session.id, session));
 };
 
-const FAILURE_DIRECTORY_SCAN_ROWS = 64;
-/** Status reads this many trailing rows: the failure scan's window plus margin. */
-const FAILURE_NOTICE_SCAN_ROWS = 16;
-
-/**
- * The latest failed user Turn and its following chat_failed notice. Status is a
- * bounded directory scan: it reads bodies only for the failed Turn and a short
- * notice window, never the full transcript or another Session.
- */
-const readLastTurnFailure = async (
-  backend: SessionReadPort,
-  directory: readonly import('@lody/shared/session-data').SessionDirectoryRow[]
-): Promise<LodyTurnFailure | undefined> => {
-  const start = Math.max(0, directory.length - FAILURE_DIRECTORY_SCAN_ROWS);
-  for (let index = directory.length - 1; index >= start; index -= 1) {
-    const row = directory[index];
-    const scalars = row?.scalars;
-    if (row?.state !== 'ready' || !scalars || scalars.role !== 'user') continue;
-    // The newest user Turn is authoritative: a queued, running, handled or
-    // canceled Turn means the Session has no current failure to report, even
-    // when an older Turn failed. Recovery clears this signal on the next call.
-    if (scalars.status !== 'failed') return undefined;
-    const notices: SessionHistoryInput[] = [];
-    let assistantTurnId: string | undefined;
-    const end = Math.min(directory.length, index + FAILURE_NOTICE_SCAN_ROWS);
-    for (let next = index; next < end; next += 1) {
-      const targetRow = directory[next]!;
-      const read = targetRow.turnId
-        ? await backend.history.readTurn(targetRow.turnId)
-        : targetRow.position !== undefined
-          ? await backend.history.readAt(targetRow.position)
-          : { state: 'missing' as const };
-      if (read.state !== 'ready') continue;
-      if (next > index && read.turn.role === 'user') break;
-      if (read.turn.role === 'assistant' && read.turn.userTurnId === scalars.id)
-        assistantTurnId = read.turn.id;
-      if (read.turn.role === 'system') notices.push(read.turn as SessionHistoryInput);
-    }
-    const notice = readChatFailureNotice(notices);
-    const noticeAt = notice?.at ? Date.parse(notice.at) : Number.NaN;
-    const turnAt = Date.parse(scalars.timestamp);
-    const referenceMs = Number.isFinite(noticeAt)
-      ? noticeAt
-      : Number.isFinite(turnAt)
-        ? turnAt
-        : getServerNow();
-    const failure = describeChatFailure(notice, referenceMs);
-    return {
-      reason: failure.reason,
-      ...(failure.detail ? { detail: failure.detail } : {}),
-      at: failure.at ?? scalars.timestamp,
-      ...(failure.resetAt ? { resetAt: failure.resetAt } : {}),
-      turnId: scalars.id,
-      ...(assistantTurnId ? { assistantTurnId } : {}),
-    };
-  }
-  return undefined;
-};
-
 const readSessionExecutionSnapshot = async (
   manager: LoroDocumentManager,
   session: SessionMeta,
   live: SessionLiveWorking,
   localMachineId: string
-): Promise<SessionExecutionSnapshot> =>
-  await readSessionDocForMcp(
+): Promise<SessionExecutionSnapshot> => {
+  const { activeTurnId, queuedTurnCount, lastTurnFailure } = await readSessionDocForMcp(
     manager,
     session,
     localMachineId,
-    async (backend) => {
-      const [directory, queue] = await Promise.all([
-        backend.history.readLatestDirectoryPage
-          ? backend.history.readLatestDirectoryPage(MAX_QUEUE_LIST_ROWS).then((page) => page.rows)
-          : backend.readHistoryDirectory(0, Number.MAX_SAFE_INTEGER),
-        backend.getMessageQueue(),
-      ]);
-      const activeTurnId = resolveActiveAssistantTurnId(directory.map((row) => row.scalars));
-      const queuedTurnCount =
-        queue?.length ?? (hasPendingUserTurnActivation(session) && !activeTurnId ? 1 : 0);
-      // A malformed body degrades the optional failure hint, not the status item.
-      const lastTurnFailure = await readLastTurnFailure(backend, directory).catch(() => undefined);
-      return resolveSessionExecutionSnapshot({
-        live,
-        ...(activeTurnId ? { activeTurnId } : {}),
-        queuedTurnCount,
-        ...(lastTurnFailure ? { lastTurnFailure } : {}),
-      });
-    },
-    // Status does not wait: presence and RPC carry liveness, and the briefly
-    // retained room refreshes the replica for the next read.
+    readStatusFacts,
     0
   );
-
-/**
- * Resolve whether a session is "currently working" by fusing, in precedence order:
- * fresh ephemeral session presence (cross-machine, authoritative) → the owning
- * machine's in-memory RPC snapshot (status_many only) → the durable dispatch
- * pointer, but only within the bounded pre-start window so a stalled/desynced
- * pointer no longer reads as busy forever.
- */
-const resolveSessionLiveWorking = (
-  session: SessionMeta,
-  opts: {
-    presence: LodySessionPresenceState | undefined;
-    viewed: boolean;
-    nowMs: number;
-    rpc?: { busy: boolean; status?: SessionLiveStatus; observedAtMs?: number };
-  }
-): SessionLiveWorking => {
-  const viewedField = opts.viewed ? { viewed: true as const } : {};
-  if (opts.presence) {
-    return {
-      working: true,
-      status: opts.presence.status.type,
-      source: 'presence',
-      observedAt: new Date(opts.presence.updatedAt).toISOString(),
-      ...viewedField,
-    };
-  }
-  if (opts.rpc?.busy) {
-    return {
-      working: true,
-      ...(opts.rpc.status ? { status: opts.rpc.status } : {}),
-      source: 'rpc',
-      ...(opts.rpc.observedAtMs
-        ? { observedAt: new Date(opts.rpc.observedAtMs).toISOString() }
-        : {}),
-      ...viewedField,
-    };
-  }
-  if (hasPendingUserTurnActivation(session)) {
-    const dispatchedAtMs = session.lastMessageAt ?? Date.parse(session.createdAt);
-    if (Number.isFinite(dispatchedAtMs) && opts.nowMs - dispatchedAtMs < MCP_PRE_START_WINDOW_MS) {
-      return { working: true, status: 'initializing', source: 'pointer', ...viewedField };
-    }
-  }
-  return { working: false, source: 'none', ...viewedField };
+  return resolveSessionExecutionSnapshot({
+    live,
+    activeTurnId,
+    queuedTurnCount:
+      queuedTurnCount ?? (hasPendingUserTurnActivation(session) && !activeTurnId ? 1 : 0),
+    lastTurnFailure,
+  });
 };
 
 const sessionSummaryForMcp = (
@@ -2695,7 +2580,7 @@ const sessionSummaryForMcp = (
   opts: {
     currentUserId: string;
     live: SessionLiveWorking;
-    executionState?: SessionExecutionSnapshot['executionState'];
+    executionState: SessionExecutionSnapshot['executionState'];
   }
 ) => ({
   id: session.id,
@@ -2707,8 +2592,7 @@ const sessionSummaryForMcp = (
   isMine: session.userId === opts.currentUserId,
   machineId: session.machineId,
   ...(session.agentConfigId ? { agentConfigId: session.agentConfigId } : {}),
-  executionState:
-    opts.executionState ?? (opts.live.working ? ('busy' as const) : ('idle' as const)),
+  executionState: opts.executionState,
   live: {
     working: opts.live.working,
     ...(opts.live.status ? { status: opts.live.status } : {}),
@@ -2769,7 +2653,12 @@ const sessionListFingerprint = (
     )
     .digest('hex');
 
-type SessionListCursor = { v: 1; fingerprint: string; lastActivityAt: string; id: string };
+type SessionOrder = { lastActivityAt: string; id: string };
+type SessionListCursor = SessionOrder & { v: 1; fingerprint: string };
+
+// Sort and resume at exactly the same timestamp precision and id collation.
+const compareSessionOrder = (left: SessionOrder, right: SessionOrder) =>
+  right.lastActivityAt.localeCompare(left.lastActivityAt) || right.id.localeCompare(left.id);
 
 const encodeCursor = (value: object): string =>
   Buffer.from(JSON.stringify(value)).toString('base64url');
@@ -2896,6 +2785,9 @@ const matchesSessionListFilters = (
   return true;
 };
 
+const LIST_SLICE_MS = 8;
+const LIST_READ_CONCURRENCY = 4;
+
 const buildSessionList = async (input: SessionListToolInput): Promise<unknown> => {
   const ctx = getSessionContext();
   const auth = getCliAuthContextOrThrow('mcp');
@@ -2922,9 +2814,7 @@ const buildSessionList = async (input: SessionListToolInput): Promise<unknown> =
         parentConversation: await sessionResolver.resolve(input.parentConversation),
       };
     }
-    const presence = manager.getPresenceStates() ?? {};
-    const nowMs = getServerNow();
-    const viewed = collectViewedSessionIdsFromPresence(presence, nowMs);
+    let yieldAt = performance.now() + LIST_SLICE_MS;
     const aliveSessions = (await listAliveSessionMetas(manager)).map((row) => row.meta);
     const sessionsById = new Map<SessionId, SessionMeta>(
       aliveSessions.map((session) => [session.id, session])
@@ -2933,74 +2823,76 @@ const buildSessionList = async (input: SessionListToolInput): Promise<unknown> =
       .filter((session) =>
         matchesSessionListFilters(session, resolvedInput, ctx, auth.userId, sessionsById)
       )
-      .sort((left, right) => {
-        const byActivity =
-          Date.parse(isoTimestamp(right.lastMessageAt ?? right.createdAt)) -
-          Date.parse(isoTimestamp(left.lastMessageAt ?? left.createdAt));
-        return byActivity || right.id.localeCompare(left.id);
-      })
-      .filter((session) => {
-        if (!cursor) return true;
-        const activity = isoTimestamp(session.lastMessageAt ?? session.createdAt);
-        return (
-          activity < cursor.lastActivityAt ||
-          (activity === cursor.lastActivityAt && session.id < cursor.id)
-        );
-      });
+      .map((session) => ({
+        session,
+        id: session.id,
+        lastActivityAt: isoTimestamp(session.lastMessageAt ?? session.createdAt),
+      }))
+      .filter((item) => !cursor || compareSessionOrder(item, cursor) > 0)
+      .sort(compareSessionOrder)
+      .map(({ session }) => session);
     const limit = input.limit ?? DEFAULT_MCP_SESSION_LIST_LIMIT;
     const matches: Array<{
       session: SessionMeta;
       live: SessionLiveWorking;
-      /** Undefined when the doc could not be read; the summary uses `live`. */
-      execution: SessionExecutionSnapshot | undefined;
+      executionState: SessionExecutionSnapshot['executionState'];
     }> = [];
-    const readChunkSize = MAX_MCP_STATUS_BATCH_SIZE;
-    for (let offset = 0; offset < candidates.length && matches.length <= limit;) {
-      const chunk = candidates.slice(offset, offset + readChunkSize);
-      offset += chunk.length;
+    // Without an execution filter the extra candidate only proves there is a next page.
+    const scan = input.executionState ? candidates : candidates.slice(0, limit);
+    const signals = sessionLiveSignals(manager);
+    const { machines, readBusy } = await manager.prepareSessionList(scan, auth.machineId);
+    const startedAt = performance.now();
+    for (
+      let offset = 0;
+      offset < scan.length && matches.length <= limit;
+      offset += MAX_MCP_STATUS_BATCH_SIZE
+    ) {
+      const chunk = scan.slice(offset, offset + MAX_MCP_STATUS_BATCH_SIZE);
       const liveStatuses = await readSessionLiveStatusesMany({
         auth,
         workspaceId: workspace.id as WorkspaceId,
-        sessions: chunk,
+        sessions: chunk.filter((session) => !signals.hasPresence(session.id)),
+        list: {
+          machines,
+          startedAt,
+          batchesLeft: Math.ceil((scan.length - offset) / MAX_MCP_STATUS_BATCH_SIZE),
+        },
         manager,
       });
-      const entries = await mapWithConcurrency(chunk, 5, async (session) => {
-        const live = resolveSessionLiveWorkingFromSignals(session, {
-          presence: findFreshSessionPresenceState(presence, session.id, nowMs),
-          viewed: viewed.has(session.id),
-          nowMs,
-          rpc: liveStatuses.get(session.id),
-        });
-        // One unreadable Session doc must not fail the whole page. Its summary
-        // falls back to the live presence/RPC signal, as without a doc read.
-        const execution = await readSessionExecutionSnapshot(
-          manager,
-          session,
-          live,
-          auth.machineId
-        ).catch(() => undefined);
-        return { session, live, execution };
-      });
-      matches.push(
-        ...entries.filter(
-          (entry) =>
-            !input.executionState ||
-            (entry.execution?.executionState ?? (entry.live.working ? 'busy' : 'idle')) ===
-              input.executionState
-        )
-      );
+      for (
+        let index = 0;
+        index < chunk.length && matches.length <= limit;
+        index += LIST_READ_CONCURRENCY
+      ) {
+        // Yield between groups, so all workers hand the event loop back to probes together.
+        if (performance.now() >= yieldAt) {
+          await yieldToEventLoop();
+          yieldAt = performance.now() + LIST_SLICE_MS;
+        }
+        const group = chunk.slice(index, index + LIST_READ_CONCURRENCY);
+        const entries = await Promise.all(
+          group.map(async (session) => {
+            const live = signals.resolve(session, liveStatuses.get(session.id));
+            // A positive live signal proves busy. Idle or unanswered RPC does not
+            // rule out queued input or an unfinished assistant on the replica.
+            const busy = live.working || (await readBusy(session));
+            return { session, live, executionState: busy ? ('busy' as const) : ('idle' as const) };
+          })
+        );
+        for (const entry of entries) {
+          if (!input.executionState || entry.executionState === input.executionState)
+            matches.push(entry);
+        }
+      }
     }
     const page = matches.slice(0, limit);
+    const hasMore = (input.executionState ? matches.length : candidates.length) > limit;
     const last = page.at(-1);
     return {
-      items: page.map(({ session, live, execution }) =>
-        sessionSummaryForMcp(session, {
-          currentUserId: auth.userId,
-          live,
-          ...(execution ? { executionState: execution.executionState } : {}),
-        })
+      items: page.map(({ session, live, executionState }) =>
+        sessionSummaryForMcp(session, { currentUserId: auth.userId, live, executionState })
       ),
-      ...(matches.length > page.length && last
+      ...(hasMore && last
         ? {
             nextCursor: encodeCursor({
               v: 1,
@@ -3085,9 +2977,7 @@ const buildSessionStatusMany = async (input: SessionStatusManyToolInput): Promis
           : 'user'
       );
     }
-    const presence = manager.getPresenceStates() ?? {};
-    const nowMs = getServerNow();
-    const viewed = collectViewedSessionIdsFromPresence(presence, nowMs);
+    const signals = sessionLiveSignals(manager);
     const unreadByTarget = readUnreadOperationsByTarget(inboxStoreAccessFor(ctx), {
       workspaceId: getMcpWorkspaceId(ctx),
       sessionId: ctx.sessionId,
@@ -3110,12 +3000,7 @@ const buildSessionStatusMany = async (input: SessionStatusManyToolInput): Promis
         // chat proceeds and fails against its own deadline if the Machine is down.
         const machineState = live?.machinePresence ?? 'unknown';
         const online = machineState === 'online';
-        const liveWorking = resolveSessionLiveWorkingFromSignals(session, {
-          presence: findFreshSessionPresenceState(presence, sessionId, nowMs),
-          viewed: viewed.has(sessionId),
-          nowMs,
-          rpc: live,
-        });
+        const liveWorking = signals.resolve(session, live);
         let execution: SessionExecutionSnapshot;
         try {
           execution = await readSessionExecutionSnapshot(
@@ -5031,12 +4916,24 @@ const appendQuotedMessages = async (
               ? formatExternalMessageAuthorName(author)
               : turn.role;
       const title = source?.title ? ` "${source.title}"` : '';
-      const body = Array.from(text).slice(0, MAX_QUOTE_CHARS).join('');
+      const chars = Array.from(text);
+      const half = MAX_QUOTE_CHARS / 2;
+      const quoted = (part: string) =>
+        part
+          .split('\n')
+          .map((line) => `> ${line}`)
+          .join('\n');
+      const omitted = chars.length - MAX_QUOTE_CHARS;
+      const body =
+        omitted > 0
+          ? [
+              quoted(chars.slice(0, half).join('')),
+              `[Lody] ${omitted} character${omitted === 1 ? '' : 's'} omitted from ${reference}.`,
+              quoted(chars.slice(-half).join('')),
+            ].join('\n')
+          : quoted(text);
       blocks.push(
-        [
-          `[Lody] Quoted from ${from}, Session${title} (${sourceId}), ${turn.timestamp}:`,
-          ...body.split('\n').map((line) => `> ${line}`),
-        ].join('\n')
+        `[Lody] Quoted from ${from}, Session${title} (${sourceId}), ${turn.timestamp}:\n${body}`
       );
     } catch {
       blocks.push(
@@ -6738,7 +6635,7 @@ export const __lodyMcpServerInternals = {
 const SESSION_COLLABORATION_GUIDANCE = [
   'Send inter-session messages only when they advance the user task with actionable work, a necessary question, or material new information.',
   'Do not send acknowledgment-only, thank-you, goodbye, redundant status, or repeated completion messages; do not ask another agent to acknowledge receipt.',
-  'Delegated work returns its result automatically. Finish with your result in your own conversation instead of sending the same result back through a session tool. On receiving a completion, follow up only if substantive work remains; otherwise report to the user and stop.',
+  'Delegated work returns its result automatically. Finish with your result in your own conversation instead of sending the same result back through a session tool. Follow up with another Session only when substantive work remains.',
   'During a turn started by another Session, do not send a new chat back to that sender. REVERSE_CHAT_FORBIDDEN is not retryable; finish with your result instead.',
   `The causal delegation chain is limited to ${LODY_MAX_CHAIN_DEPTH} hops. If CHAIN_DEPTH_EXCEEDED is returned, stop delegating and report the remaining work to the user; do not retry or create another session to evade the limit.`,
   'Use standalone=true when spawning an independent conversation whose completion receipt you do not need.',
@@ -6746,7 +6643,7 @@ const SESSION_COLLABORATION_GUIDANCE = [
 ].join(' ');
 
 const SESSION_CHAT_EFFECTS_GUIDANCE = [
-  'Environment: continues the target Session in its existing machine/directory, using compatible configuration from its previous turns. It does not copy the sender directory, permissions, worktree or transcript. Omitted mcpServerIds keeps the target selection; [] selects none. Supply enough task context. Single chat supports workspace-contained file attachments and up to three quoted messages; quotes preserve recorded authorship and unreadable quotes are marked unverified. Batch chat has neither attachments nor quotes.',
+  'Environment: continues the target Session in its existing machine/directory, using compatible configuration from its previous turns. It does not copy the sender directory, permissions, worktree or transcript. Omitted mcpServerIds keeps the target selection; [] selects none. Supply enough task context. Single chat accepts explicit attachments and up to three quotes with recorded authorship. Batch chat accepts neither field. For Bots, omitted attachments inherit the current input files in both modes.',
   'Busy targets: deliveryMode="queue" (default) waits. "steer" redirects a supported turn, otherwise queues. Use "interrupt" only when authorized to stop a turn in another Session you own. It queues first, then asks to stop that exact turn if the machine confirms dispatch and can preserve the queue. delivery=interrupt_requested acknowledges a stop request, steered means handed to the active turn, queued means waiting (no confirmed stop), dispatched means idle. Receipts do not mean completion. Retries and uncertain outcomes may omit them.',
   'Lifecycle: the returned Operation snapshot acknowledges durable orchestration, not agent completion. Reuse operationId and identical input on retry. Do not resubmit accepted work under a new id. Results return automatically after a normal turn release or with a later user input; do not poll. Steered work completes with the running turn final reply. STEER_DELIVERY_UNKNOWN means the message may have been applied: inspect the target before deciding whether duplicate work is acceptable, rather than blindly retrying. Use lody_session_queue to inspect or withdraw your own not-yet-started input; withdrawal cannot undo a steer already applied. Use session_cancel for the target active turn or operation_cancel for one of your Operations.',
 ].join('\n\n');

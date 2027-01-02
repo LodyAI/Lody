@@ -119,8 +119,8 @@ const builtinAcpTitleOwnership = (
     : 'none';
 
 /**
- * Except for builtin Codex, advertised ownership or legacy builtin identity means Lody never
- * starts its isolated title agent for them and hides the title-generation config
+ * Except for builtin Codex and Sorbet, advertised ownership or legacy builtin identity means
+ * Lody never starts its isolated title agent for them and hides the title-generation config
  * from their agent settings.
  *
  * A runtime override revokes only the identity fallback; an advertised capability
@@ -139,7 +139,7 @@ export const acpOwnsSessionTitleGeneration = (
   runtimeOverrides?: BuiltinRuntimeOverrides,
   sessionTitle?: boolean
 ): boolean =>
-  !(cliType === 'builtin' && agentType === 'codex') &&
+  !(cliType === 'builtin' && (agentType === 'codex' || agentType === 'sorbet')) &&
   (sessionTitle === true ||
     (!hasBuiltinRuntimeOverrideValues(runtimeOverrides) &&
       builtinAcpTitleOwnership(cliType, agentType) !== 'none'));
@@ -2121,10 +2121,15 @@ export type BotCollabRequestNoticeMeta = {
   readonly fromUserId?: string;
   readonly fromUserName?: string;
   readonly prompt: string;
+  readonly attachments?: import('./bot-requests').BotCollabAttachment[];
+  readonly promptFileId?: string;
   readonly status?: import('./bot-requests').BotCollabRequestStatus;
   readonly replyText?: string;
+  readonly replyFile?: import('./bot-requests').BotCollabAttachment;
+  readonly repliedByOwner?: true;
   readonly rejectionReason?: string;
   readonly error?: string;
+  readonly errorCode?: import('./bot-requests').BotCollabFailureCode;
   readonly createdAt: number;
 };
 

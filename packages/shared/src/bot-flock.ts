@@ -4,6 +4,8 @@ import {
   normalizeNonNegativeTimestamp,
 } from './bot-normalize';
 import {
+  BOT_COLLAB_HISTORY_LIMIT,
+  isTerminalBotCollabRequestStatus,
   normalizeBotCollabRequestDoc,
   normalizeBotCollabRequestId,
   type BotCollabRequestDoc,
@@ -14,10 +16,7 @@ import {
   type BotWorkItemDoc,
 } from './bot-work-items';
 import type { BotId, WorkspaceId } from './ids';
-import {
-  isValidLoroStreamsResourceId,
-  isValidLoroStreamsSpaceId,
-} from './loro-streams-routing';
+import { isValidLoroStreamsResourceId, isValidLoroStreamsSpaceId } from './loro-streams-routing';
 import { BOT_AVATAR_REV_MAX_CHARS, BOT_AVATAR_URL_MAX_CHARS } from './workspace-bot';
 
 /**
@@ -27,7 +26,8 @@ import { BOT_AVATAR_REV_MAX_CHARS, BOT_AVATAR_URL_MAX_CHARS } from './workspace-
  * Separating these from `{workspaceId}:wf:workspace` keeps the always-synced
  * workspace catalog small (~8–20 KB) and quiet:
  * - `{workspaceId}:bot:{botKey}`: owner-private per-Bot operational state
- *   (WorkItems), opened only while viewing a Bot's task/observability view or
+ *   (WorkItems, and the owner's own copy of settled collaboration requests),
+ *   opened only while viewing a Bot's task view or
  *   executing a turn/trigger/channel for that Bot.
  * - `{workspaceId}:br`: cross-member Bot collaboration requests, gated on Bot
  *   mode and isolated from MCP/Role/Project/Bot catalog churn.
@@ -174,7 +174,8 @@ export type BotFlockWritable<TKey extends readonly string[] = readonly string[]>
   };
 
 const jsonEqual = (left: unknown, right: unknown): boolean =>
-  left === right || (left !== undefined && right !== undefined && JSON.stringify(left) === JSON.stringify(right));
+  left === right ||
+  (left !== undefined && right !== undefined && JSON.stringify(left) === JSON.stringify(right));
 
 const readExactRow = (
   flock: BotFlockReadable,
@@ -196,9 +197,11 @@ const readExactRow = (
 // ---------------------------------------------------------------------------
 
 export type BotStateWorkItemKey = ['workItem', string];
+export type BotStateCollabKey = ['collab', string];
 
 export const botStateFlockKeys = {
   workItem: (workItemId: string): BotStateWorkItemKey => ['workItem', workItemId],
+  collab: (requestId: string): BotStateCollabKey => ['collab', requestId],
 } as const;
 
 const parseBotWorkItemRow = (
@@ -252,35 +255,112 @@ export const deleteBotWorkItemFromBotFlock = (
   return true;
 };
 
-export const applyBotWorkItemFlockEvents = (
-  previous: Readonly<Record<string, BotWorkItemDoc>>,
-  events: readonly BotFlockScanRow[]
-): Readonly<Record<string, BotWorkItemDoc>> => {
-  let next: Record<string, BotWorkItemDoc> | null = null;
-  const mutable = (): Record<string, BotWorkItemDoc> => {
-    next ??= { ...previous };
-    return next;
-  };
+/**
+ * Folds change events for `[family, id]` rows into `previous`, which is returned as is
+ * when nothing changed so subscribers can compare by identity. A removed or unreadable
+ * row drops its entry.
+ */
+const applyKeyedRowEvents = <T>(
+  previous: Readonly<Record<string, T>>,
+  events: readonly BotFlockScanRow[],
+  family: string,
+  readId: (raw: string) => string | undefined,
+  readRow: (row: BotFlockScanRow) => T | undefined
+): Readonly<Record<string, T>> => {
+  let next: Record<string, T> | null = null;
   for (const event of events) {
-    if (event.key.length !== 2 || event.key[0] !== 'workItem' || typeof event.key[1] !== 'string') {
-      continue;
-    }
-    const workItemId = normalizeWorkItemId(event.key[1]);
-    if (!workItemId) continue;
-    const current = next ?? previous;
-    const parsed = event.value === undefined ? undefined : parseBotWorkItemRow(event.key, event.value);
-    if (!parsed) {
-      if (Object.prototype.hasOwnProperty.call(current, workItemId)) {
-        delete mutable()[workItemId];
-      }
-      continue;
-    }
-    if (!jsonEqual(current[workItemId], parsed.value)) {
-      mutable()[workItemId] = parsed.value;
-    }
+    const [eventFamily, rawId] = event.key;
+    if (event.key.length !== 2 || eventFamily !== family || typeof rawId !== 'string') continue;
+    const id = readId(rawId);
+    if (!id) continue;
+    const current: Readonly<Record<string, T>> = next ?? previous;
+    const row = event.value === undefined ? undefined : readRow(event);
+    if (row === undefined ? !Object.hasOwn(current, id) : jsonEqual(current[id], row)) continue;
+    next ??= { ...previous };
+    if (row === undefined) delete next[id];
+    else next[id] = row;
   }
   return next ?? previous;
 };
+
+export const applyBotWorkItemFlockEvents = (
+  previous: Readonly<Record<string, BotWorkItemDoc>>,
+  events: readonly BotFlockScanRow[]
+): Readonly<Record<string, BotWorkItemDoc>> =>
+  applyKeyedRowEvents(
+    previous,
+    events,
+    'workItem',
+    normalizeWorkItemId,
+    (row) => parseBotWorkItemRow(row.key, row.value)?.value
+  );
+
+const parseBotCollabHistoryRow = (row: BotFlockScanRow): BotCollabRequestDoc | undefined => {
+  if (row.key.length !== 2 || row.key[0] !== 'collab') return undefined;
+  const id = normalizeBotCollabRequestId(row.key[1]);
+  if (!id) return undefined;
+  const doc = normalizeBotCollabRequestDoc(row.value, id);
+  return doc && doc.id === id && isTerminalBotCollabRequestStatus(doc.status) ? doc : undefined;
+};
+
+/** One person's own copy of the settled requests they sent or received. */
+export const readBotCollabHistoryFromBotFlock = (
+  flock: BotFlockReadable
+): Record<string, BotCollabRequestDoc> => {
+  const out: Record<string, BotCollabRequestDoc> = {};
+  for (const row of flock.scan({ prefix: ['collab'] })) {
+    const doc = parseBotCollabHistoryRow(row);
+    if (doc) out[doc.id] = doc;
+  }
+  return out;
+};
+
+/** Saves settled requests that are missing or changed, keeping the newest `limit`. */
+export const saveBotCollabHistoryToBotFlock = (
+  flock: BotFlockWritable<BotStateCollabKey>,
+  requests: Iterable<BotCollabRequestDoc>,
+  limit: number = BOT_COLLAB_HISTORY_LIMIT
+): boolean => {
+  const existing = readBotCollabHistoryFromBotFlock(flock);
+  const next: Record<string, BotCollabRequestDoc> = { ...existing };
+  for (const request of requests) {
+    const doc = normalizeBotCollabRequestDoc(request, request.id);
+    if (doc && isTerminalBotCollabRequestStatus(doc.status)) next[doc.id] = doc;
+  }
+  const kept = new Set(
+    Object.values(next)
+      .sort((a, b) => b.updatedAt - a.updatedAt || b.id.localeCompare(a.id))
+      .slice(0, limit)
+      .map((doc) => doc.id)
+  );
+  let changed = false;
+  for (const doc of Object.values(next)) {
+    const key = botStateFlockKeys.collab(doc.id);
+    if (!kept.has(doc.id)) {
+      if (existing[doc.id]) {
+        flock.delete(key);
+        changed = true;
+      }
+    } else if (!existing[doc.id] || !jsonEqual(existing[doc.id], doc)) {
+      flock.set(key, doc);
+      changed = true;
+    }
+  }
+  if (changed) flock.commit();
+  return changed;
+};
+
+export const applyBotCollabHistoryFlockEvents = (
+  previous: Readonly<Record<string, BotCollabRequestDoc>>,
+  events: readonly BotFlockScanRow[]
+): Readonly<Record<string, BotCollabRequestDoc>> =>
+  applyKeyedRowEvents(
+    previous,
+    events,
+    'collab',
+    normalizeBotCollabRequestId,
+    parseBotCollabHistoryRow
+  );
 
 // ---------------------------------------------------------------------------
 // 2. Workspace Bot Collaboration Requests Flock (`{workspaceId}:br`)
@@ -524,30 +604,11 @@ export const deleteBotAvatarFromFlock = (
 export const applyBotAvatarsFlockEvents = (
   previous: Readonly<Record<string, BotAvatarRow>>,
   events: readonly BotFlockScanRow[]
-): Readonly<Record<string, BotAvatarRow>> => {
-  let next: Record<string, BotAvatarRow> | null = null;
-  const mutable = (): Record<string, BotAvatarRow> => {
-    next ??= { ...previous };
-    return next;
-  };
-  for (const event of events) {
-    if (event.key.length !== 2 || event.key[0] !== 'avatar' || typeof event.key[1] !== 'string') {
-      continue;
-    }
-    const botId = event.key[1].trim() as BotId;
-    if (!botId) continue;
-    const current = next ?? previous;
-    const parsed =
-      event.value === undefined ? undefined : parseBotAvatarEntry(event.key, event.value);
-    if (!parsed) {
-      if (Object.prototype.hasOwnProperty.call(current, botId)) {
-        delete mutable()[botId];
-      }
-      continue;
-    }
-    if (!jsonEqual(current[botId], parsed.value)) {
-      mutable()[botId] = parsed.value;
-    }
-  }
-  return next ?? previous;
-};
+): Readonly<Record<string, BotAvatarRow>> =>
+  applyKeyedRowEvents(
+    previous,
+    events,
+    'avatar',
+    (raw) => raw.trim() || undefined,
+    (row) => parseBotAvatarEntry(row.key, row.value)?.value
+  );

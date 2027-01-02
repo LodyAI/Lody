@@ -1,3 +1,4 @@
+import { sidebarRowHasUnreadMessages } from '@/lib/session-opened-by-tree';
 import { radius as sharedRadius, text as textScale } from '@lody/ui/tokens/scales.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import * as stylex from '@stylexjs/stylex';
@@ -1089,7 +1090,9 @@ function ConversationRowTreeToggle({
  */
 export function conversationRowHasActivity(conversation: MobileConversationItem): boolean {
   return Boolean(
-    conversation.isWaitingPermission || conversation.isWorking || conversation.hasUnreadMessages
+    conversation.isWaitingPermission ||
+    conversation.isWorking ||
+    sidebarRowHasUnreadMessages(conversation)
   );
 }
 
@@ -1318,7 +1321,7 @@ export function ConversationRow({
                   conversation.isWaitingPermission || (merged && foldedFlags.isWaitingPermission)
                 }
                 hasFailedTurn={conversation.hasFailedTurn || (merged && foldedFlags.hasFailedTurn)}
-                hasUnreadMessages={conversation.hasUnreadMessages}
+                hasUnreadMessages={sidebarRowHasUnreadMessages(conversation)}
               />
             );
             return merged && foldedDescription ? (

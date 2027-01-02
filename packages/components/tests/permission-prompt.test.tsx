@@ -5,16 +5,24 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildAskUserQuestionElicitationResponse,
   parseAskUserQuestionElicitationRequest,
+  type MachineId,
   type MessageContent,
   type SessionDoc,
   type SessionId,
 } from '@lody/shared';
 
+import type { WorkspaceRuntime } from '../src/atoms/runtime';
 import {
   PermissionPrompt,
   FloatingPermissionRequest,
   hasPendingAskUserQuestion,
 } from '../src/components/sessions/floating-permission-request';
+import {
+  usePendingInteractions,
+  type InteractionQueue,
+} from '../src/components/sessions/use-pending-interactions';
+import { clearAllAskUserQuestionDraftsForTest } from '../src/lib/ask-user-question-drafts';
+import { sessionDraftsCache } from '../src/lib/session-composer-drafts';
 
 const responseBoundary = vi.hoisted(() => ({ respond: vi.fn() }));
 vi.mock('../src/hooks/use-permission-response', () => ({
@@ -301,6 +309,46 @@ describe('PermissionPrompt', () => {
     input.remove();
   });
 
+  it('lets the user review the owner’s plan before history arrives and removes the extra copy when it does', async () => {
+    const plan = 'Migrate the database in two phases';
+    const request = makeRequest([ALLOW_ONCE, REJECT_ONCE], {
+      toolCall: { kind: 'switch_mode', title: 'Approve plan', content: [], rawInput: { plan } },
+    });
+    const show = (history: SessionDoc['history'] | undefined) =>
+      act(async () => {
+        root.render(
+          <FloatingPermissionRequest
+            sessionId={'session-test' as SessionId}
+            sessionStatus={{ type: 'requestPermission' }}
+            sessionHistory={history}
+            interactions={{
+              pending: [
+                {
+                  ...request,
+                  interactionId: 'pending-plan',
+                  turnId: 'turn-1',
+                  askQuestionMeta: null,
+                },
+              ],
+              waiting: true,
+              loading: false,
+              failed: false,
+              retry: vi.fn(),
+              respond: vi.fn(),
+            }}
+          />
+        );
+      });
+    await show(undefined);
+    expect(container.textContent).toContain(plan);
+    expect(optionButton('Yes')).toBeDefined();
+    await show([
+      { id: 'turn-1', role: 'assistant', items: [request.toolCall] },
+    ] as unknown as SessionDoc['history']);
+    expect(container.textContent).not.toContain(plan);
+    expect(optionButton('Yes')).toBeDefined();
+  });
+
   it('invokes onRespond when the user clicks an approval option', async () => {
     const onRespond = vi.fn();
     responseBoundary.respond.mockResolvedValue(undefined);
@@ -462,5 +510,601 @@ describe('PermissionPrompt', () => {
     );
     expect(bdiLabels).toContain('السماح لـ origin/main');
     expect(bdiLabels).toContain('pnpm test');
+  });
+
+  it('exposes Stop on AskUserQuestion prompts and respects autoFocus={false} on PermissionPrompt', async () => {
+    const onStop = vi.fn();
+    const { toolCall } = makeRequest(
+      [
+        { optionId: 'answer', name: 'Submit answers', kind: 'allow_once' },
+        { optionId: 'cancel', name: 'Cancel', kind: 'reject_once' },
+      ],
+      {
+        meta: {
+          lody: {
+            elicitation: {
+              version: 1,
+              questions: [
+                {
+                  question: 'Proceed with deploy?',
+                  header: 'Deploy',
+                  options: [{ label: 'Yes', description: '' }],
+                  multiSelect: false,
+                },
+              ],
+            },
+          },
+        },
+        toolCall: { kind: 'think', title: 'Proceed with deploy?', content: [] },
+      }
+    );
+    const history = [
+      { id: 'turn-q', role: 'assistant', items: [toolCall] },
+    ] as unknown as SessionDoc['history'];
+
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={'session-q' as SessionId}
+          sessionStatus={{ type: 'requestPermission' }}
+          sessionHistory={history}
+          onStop={onStop}
+        />
+      )
+    );
+    const stopButton = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Stop the agent"]'
+    );
+    expect(stopButton).not.toBeNull();
+    await act(async () => stopButton!.click());
+    expect(onStop).toHaveBeenCalledTimes(1);
+
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={'session-q' as SessionId}
+          sessionStatus={{ type: 'requestPermission' }}
+          sessionHistory={history}
+          onStop={onStop}
+          isStopping
+        />
+      )
+    );
+    const stoppingButton = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Stopping…"]'
+    );
+    expect(stoppingButton?.disabled).toBe(true);
+    expect(stoppingButton?.getAttribute('aria-busy')).toBe('true');
+
+    // When autoFocus={false}, an incoming permission prompt does not hijack focus from body.
+    const perm = makeRequest([ALLOW_ONCE, REJECT_ONCE]);
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={'session-p' as SessionId}
+          sessionStatus={{ type: 'requestPermission' }}
+          sessionHistory={
+            [
+              { id: 'turn-p', role: 'assistant', items: [perm.toolCall] },
+            ] as unknown as SessionDoc['history']
+          }
+          autoFocus={false}
+        />
+      )
+    );
+    expect(document.activeElement).not.toBe(prompt());
+  });
+});
+
+describe('FloatingPermissionRequest draft hold, recovery, and async questions', () => {
+  let root: Root;
+  let container: HTMLDivElement;
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2027-01-01T00:00:00.000Z'));
+    clearAllAskUserQuestionDraftsForTest();
+    sessionDraftsCache.clear();
+    responseBoundary.respond.mockReset();
+    await initI18n('en');
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    clearAllAskUserQuestionDraftsForTest();
+    sessionDraftsCache.clear();
+    vi.useRealTimers();
+  });
+
+  const makeQuestionEntry = (opts?: {
+    requestId?: string;
+    interactionId?: string;
+    turnId?: string;
+    autoResolveAt?: number;
+    asyncDelivery?: boolean;
+    isSecret?: boolean;
+    noteIsSecret?: boolean;
+  }) => {
+    const requestId = opts?.requestId ?? 'q-req-1';
+    const meta: Record<string, unknown> = {
+      lody: {
+        elicitation: {
+          version: 1,
+          ...(opts?.autoResolveAt !== undefined
+            ? { autoResolveAtEpochSeconds: Math.floor(opts.autoResolveAt / 1000) }
+            : {}),
+          questions: [
+            {
+              id: 'reason',
+              header: 'Reason',
+              question: 'Why this option?',
+              options: [{ label: 'Keep', description: '' }],
+              multiSelect: false,
+              allowCustomAnswer: true,
+              ...(opts?.isSecret ? { isSecret: true } : {}),
+              note: {
+                fieldId: 'reason_note',
+                title: 'Extra note',
+                ...(opts?.noteIsSecret ? { isSecret: true } : {}),
+              },
+            },
+          ],
+        },
+      },
+      ...(opts?.asyncDelivery ? { codex: { delivery: 'async' } } : {}),
+    };
+    const { toolCall, permission } = makeRequest(
+      [
+        { optionId: 'answer', name: 'Submit answers', kind: 'allow_once' },
+        { optionId: 'cancel', name: 'Cancel', kind: 'reject_once' },
+      ],
+      {
+        requestId,
+        meta,
+        toolCall: { kind: 'think', title: 'Why this option?', content: [] },
+      }
+    );
+    return {
+      toolCall,
+      entry: {
+        interactionId: opts?.interactionId ?? 'int-1',
+        turnId: opts?.turnId ?? 'turn-1',
+        toolCall,
+        permission,
+        askQuestionMeta: {
+          source: 'lody' as const,
+          version: 1 as const,
+          allowCustomAnswer: true,
+          ...(opts?.autoResolveAt !== undefined ? { autoResolveAt: opts.autoResolveAt } : {}),
+          ...(opts?.asyncDelivery ? { delivery: 'async' as const } : {}),
+          questions: [
+            {
+              id: 'reason',
+              header: 'Reason',
+              question: 'Why this option?',
+              options: [{ label: 'Keep', description: '' }],
+              multiSelect: false,
+              allowCustomAnswer: true,
+              ...(opts?.isSecret ? { isSecret: true } : {}),
+              note: {
+                fieldId: 'reason_note',
+                title: 'Extra note',
+                ...(opts?.noteIsSecret ? { isSecret: true } : {}),
+              },
+            },
+          ],
+        },
+      },
+    };
+  };
+
+  const typeInto = (selector: string, value: string) => {
+    const input = container.querySelector<HTMLInputElement | HTMLTextAreaElement>(selector)!;
+    const setter = Object.getOwnPropertyDescriptor(
+      input instanceof HTMLTextAreaElement
+        ? HTMLTextAreaElement.prototype
+        : HTMLInputElement.prototype,
+      'value'
+    )!.set!;
+    act(() => {
+      setter.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  };
+
+  const makeQueue = (
+    overrides: Partial<InteractionQueue> & { pending: InteractionQueue['pending'] }
+  ): InteractionQueue => ({
+    waiting: overrides.pending.length > 0,
+    loading: false,
+    failed: false,
+    retry: vi.fn(),
+    respond: vi.fn(async () => {}),
+    hold: vi.fn(),
+    isHeld: () => false,
+    ...overrides,
+  });
+
+  it('calls interactions.hold on typing and pauses countdown past autoResolveAt', async () => {
+    const autoResolveAt = Date.now() + 5_000;
+    const { entry } = makeQuestionEntry({ autoResolveAt });
+    const hold = vi.fn();
+    const queue = makeQueue({ pending: [entry], hold, isHeld: () => hold.mock.calls.length > 0 });
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={'session-hold' as SessionId}
+          sessionStatus={{ type: 'requestPermission' }}
+          sessionHistory={[] as unknown as SessionDoc['history']}
+          interactions={queue}
+        />
+      )
+    );
+    typeInto(
+      'textarea[placeholder="Type a custom answer..."], input[placeholder="Type a custom answer..."]',
+      'Need to keep this draft'
+    );
+    expect(hold).toHaveBeenCalledWith(entry);
+    await act(async () => {
+      vi.advanceTimersByTime(10_000);
+    });
+    const customInput = container.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+      'textarea[placeholder="Type a custom answer..."], input[placeholder="Type a custom answer..."]'
+    )!;
+    expect(customInput.disabled).toBe(false);
+    expect(customInput.value).toBe('Need to keep this draft');
+  });
+
+  it('keeps draft across transient loading/failed states and recovers non-secret text on unexpected close', async () => {
+    const sessionId = 'session-recover' as SessionId;
+    const { entry } = makeQuestionEntry();
+    const onRecoveredDraft = vi.fn();
+
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={sessionId}
+          sessionStatus={{ type: 'requestPermission' }}
+          sessionHistory={[] as unknown as SessionDoc['history']}
+          interactions={makeQueue({ pending: [entry] })}
+          onRecoveredDraft={onRecoveredDraft}
+        />
+      )
+    );
+    typeInto(
+      'textarea[placeholder="Type a custom answer..."], input[placeholder="Type a custom answer..."]',
+      'Draft answer'
+    );
+    const noteEl = [...container.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('input, textarea')].find(
+      (el) => el.getAttribute('placeholder') !== 'Type a custom answer...'
+    )!;
+    const noteSetter = Object.getOwnPropertyDescriptor(
+      noteEl instanceof HTMLTextAreaElement
+        ? HTMLTextAreaElement.prototype
+        : HTMLInputElement.prototype,
+      'value'
+    )!.set!;
+    act(() => {
+      noteSetter.call(noteEl, 'Draft note');
+      noteEl.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    // Transient loading/failed must not trigger recovery or drop the draft.
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={sessionId}
+          sessionStatus={{ type: 'requestPermission' }}
+          sessionHistory={[] as unknown as SessionDoc['history']}
+          interactions={makeQueue({ pending: [], loading: true })}
+          onRecoveredDraft={onRecoveredDraft}
+        />
+      )
+    );
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={sessionId}
+          sessionStatus={{ type: 'requestPermission' }}
+          sessionHistory={[] as unknown as SessionDoc['history']}
+          interactions={makeQueue({ pending: [], failed: true })}
+          onRecoveredDraft={onRecoveredDraft}
+        />
+      )
+    );
+    expect(onRecoveredDraft).not.toHaveBeenCalled();
+
+    // Returning to the same question restores typed text.
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={sessionId}
+          sessionStatus={{ type: 'requestPermission' }}
+          sessionHistory={[] as unknown as SessionDoc['history']}
+          interactions={makeQueue({ pending: [entry] })}
+          onRecoveredDraft={onRecoveredDraft}
+        />
+      )
+    );
+    const restoredInput = container.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+      'textarea[placeholder="Type a custom answer..."], input[placeholder="Type a custom answer..."]'
+    )!;
+    expect(restoredInput.value).toBe('Draft answer');
+
+    // Unexpected close recovers both non-secret custom answer and note.
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={sessionId}
+          sessionStatus={{ type: 'idle' }}
+          sessionHistory={[] as unknown as SessionDoc['history']}
+          interactions={makeQueue({ pending: [] })}
+          onRecoveredDraft={onRecoveredDraft}
+        />
+      )
+    );
+    expect(onRecoveredDraft).toHaveBeenCalledTimes(1);
+    expect(onRecoveredDraft).toHaveBeenCalledWith('Draft answer\n\nDraft note');
+  });
+
+  it('recovers non-secret text into sessionDraftsCache when onRecoveredDraft is omitted and preserves draft on legacy status flicker', async () => {
+    const sessionId = 'session-cache-recover' as SessionId;
+    const { toolCall } = makeQuestionEntry({ requestId: 'legacy-q' });
+    const history = [
+      { id: 'turn-1', role: 'assistant', items: [toolCall] },
+    ] as unknown as SessionDoc['history'];
+
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={sessionId}
+          sessionStatus={{ type: 'requestPermission' }}
+          sessionHistory={history}
+        />
+      )
+    );
+    typeInto(
+      'textarea[placeholder="Type a custom answer..."], input[placeholder="Type a custom answer..."]',
+      'Fallback draft'
+    );
+
+    // Legacy flicker to idle while outcome is still undefined must keep draft intact.
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={sessionId}
+          sessionStatus={{ type: 'idle' }}
+          sessionHistory={history}
+        />
+      )
+    );
+    expect(sessionDraftsCache.get(sessionId)).toBeUndefined();
+
+    // Closing in history without user submit/cancel recovers into sessionDraftsCache.
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={sessionId}
+          sessionStatus={{ type: 'idle' }}
+          sessionHistory={[] as unknown as SessionDoc['history']}
+        />
+      )
+    );
+    expect(sessionDraftsCache.get(sessionId)).toBe('Fallback draft');
+  });
+
+  it('never recovers secret question answers or secret notes', async () => {
+    const sessionId = 'session-secret' as SessionId;
+    const { entry } = makeQuestionEntry({ isSecret: true, noteIsSecret: true });
+    const onRecoveredDraft = vi.fn();
+
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={sessionId}
+          sessionStatus={{ type: 'requestPermission' }}
+          sessionHistory={[] as unknown as SessionDoc['history']}
+          interactions={makeQueue({ pending: [entry] })}
+          onRecoveredDraft={onRecoveredDraft}
+        />
+      )
+    );
+    typeInto(
+      'textarea[placeholder="Type a custom answer..."], input[placeholder="Type a custom answer..."]',
+      'super-secret-token'
+    );
+    const noteEl = [...container.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('input, textarea')].find(
+      (el) => el.getAttribute('placeholder') !== 'Type a custom answer...'
+    )!;
+    const noteSetter = Object.getOwnPropertyDescriptor(
+      noteEl instanceof HTMLTextAreaElement
+        ? HTMLTextAreaElement.prototype
+        : HTMLInputElement.prototype,
+      'value'
+    )!.set!;
+    act(() => {
+      noteSetter.call(noteEl, 'secret-note-value');
+      noteEl.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={sessionId}
+          sessionStatus={{ type: 'idle' }}
+          sessionHistory={[] as unknown as SessionDoc['history']}
+          interactions={makeQueue({ pending: [] })}
+          onRecoveredDraft={onRecoveredDraft}
+        />
+      )
+    );
+    expect(onRecoveredDraft).not.toHaveBeenCalled();
+    expect(sessionDraftsCache.get(sessionId)).toBeUndefined();
+  });
+
+  it('does not recover draft when the user explicitly submits or cancels', async () => {
+    const sessionId = 'session-explicit' as SessionId;
+    const { entry } = makeQuestionEntry({ requestId: 'req-submit' });
+    const onRecoveredDraft = vi.fn();
+    const respond = vi.fn(async () => {});
+
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={sessionId}
+          sessionStatus={{ type: 'requestPermission' }}
+          sessionHistory={[] as unknown as SessionDoc['history']}
+          interactions={makeQueue({ pending: [entry], respond })}
+          onRecoveredDraft={onRecoveredDraft}
+        />
+      )
+    );
+    typeInto(
+      'textarea[placeholder="Type a custom answer..."], input[placeholder="Type a custom answer..."]',
+      'Submitted thought'
+    );
+    const submitBtn = [...container.querySelectorAll('button')].find(
+      (btn) => btn.textContent?.trim() === 'Submit'
+    )!;
+    await act(async () => {
+      submitBtn.click();
+    });
+    expect(respond).toHaveBeenCalledTimes(1);
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={sessionId}
+          sessionStatus={{ type: 'idle' }}
+          sessionHistory={[] as unknown as SessionDoc['history']}
+          interactions={makeQueue({ pending: [] })}
+          onRecoveredDraft={onRecoveredDraft}
+        />
+      )
+    );
+    expect(onRecoveredDraft).not.toHaveBeenCalled();
+
+    // Cancel path also skips recovery.
+    const cancelEntry = makeQuestionEntry({
+      requestId: 'req-cancel',
+      interactionId: 'int-cancel',
+    }).entry;
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={sessionId}
+          sessionStatus={{ type: 'requestPermission' }}
+          sessionHistory={[] as unknown as SessionDoc['history']}
+          interactions={makeQueue({ pending: [cancelEntry], respond })}
+          onRecoveredDraft={onRecoveredDraft}
+        />
+      )
+    );
+    typeInto(
+      'textarea[placeholder="Type a custom answer..."], input[placeholder="Type a custom answer..."]',
+      'Discarded thought'
+    );
+    const cancelBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Cancel"]')!;
+    await act(async () => {
+      cancelBtn.click();
+    });
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={sessionId}
+          sessionStatus={{ type: 'idle' }}
+          sessionHistory={[] as unknown as SessionDoc['history']}
+          interactions={makeQueue({ pending: [] })}
+          onRecoveredDraft={onRecoveredDraft}
+        />
+      )
+    );
+    expect(onRecoveredDraft).not.toHaveBeenCalled();
+  });
+
+  it('keeps async questions visible when sessionStatus is idle', async () => {
+    const { toolCall } = makeQuestionEntry({ requestId: 'async-q', asyncDelivery: true });
+    const history = [
+      { id: 'turn-async', role: 'assistant', items: [toolCall] },
+    ] as unknown as SessionDoc['history'];
+    expect(hasPendingAskUserQuestion({ type: 'idle' }, history)).toBe(true);
+
+    await act(async () =>
+      root.render(
+        <FloatingPermissionRequest
+          sessionId={'session-async' as SessionId}
+          sessionStatus={{ type: 'idle' }}
+          sessionHistory={history}
+        />
+      )
+    );
+    expect(container.textContent).toContain('Why this option?');
+  });
+
+  it('keeps usePendingInteractions snapshot stable across runtime and userId ref churn', async () => {
+    const { entry } = makeQuestionEntry({ requestId: 'stable-q' });
+    const requestSessionInteractions = vi.fn(async () => ({
+      type: 'session/list-interactions_response' as const,
+      sessionId: 'session-stable',
+      pending: [
+        {
+          interactionId: 'int-stable',
+          turnId: 'turn-1',
+          createdAt: 1,
+          toolCall: entry.toolCall as Record<string, unknown>,
+        },
+      ],
+    }));
+    const observed: number[] = [];
+    function Harness({
+      runtime,
+      userId,
+    }: {
+      runtime: WorkspaceRuntime;
+      userId: string;
+    }) {
+      const q = usePendingInteractions({
+        runtime,
+        machineId: 'm-1' as MachineId,
+        sessionId: 'session-stable' as SessionId,
+        userId,
+        supported: true,
+        holdSupported: true,
+        visible: true,
+        connection: 'connected',
+        status: 'requestPermission',
+      });
+      observed.push(q?.pending.length ?? -1);
+      return <div data-count={String(q?.pending.length ?? 0)} />;
+    }
+
+    await act(async () => {
+      root.render(
+        <Harness
+          runtime={{ requestSessionInteractions } as unknown as WorkspaceRuntime}
+          userId="u-1"
+        />
+      );
+    });
+    expect(container.querySelector('[data-count]')?.getAttribute('data-count')).toBe('1');
+    const callsAfterMount = requestSessionInteractions.mock.calls.length;
+
+    observed.length = 0;
+    await act(async () => {
+      root.render(
+        <Harness
+          runtime={
+            {
+              requestSessionInteractions: (...args: unknown[]) =>
+                requestSessionInteractions(...(args as Parameters<typeof requestSessionInteractions>)),
+            } as unknown as WorkspaceRuntime
+          }
+          userId="u-2"
+        />
+      );
+    });
+    expect(container.querySelector('[data-count]')?.getAttribute('data-count')).toBe('1');
+    expect(observed.every((count) => count === 1)).toBe(true);
+    expect(requestSessionInteractions.mock.calls.length).toBe(callsAfterMount);
   });
 });

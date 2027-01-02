@@ -1,6 +1,7 @@
 import { expect, test } from '../harness/fixtures.js';
 import type { AcpPromptAction } from '../harness/scripted-acp-server.js';
 import {
+  botNavigationRow,
   enableBotMode,
   globalInboxAlertTrigger,
   openBotRoute,
@@ -27,6 +28,7 @@ test(
     let handledDispatch = false;
     let handledDecision = false;
     let handledThreadReply = false;
+    let childSessionId: string | null = null;
 
     const acp = await startAcp({
       capabilities: { systemPrompt: true, httpMcp: true, connectMcp: true },
@@ -146,7 +148,9 @@ test(
             calls: [
               {
                 name: 'lody_bot_send_message',
-                arguments: { markdown: THREAD_REPLY_TEXT },
+                arguments: {
+                  markdown: `${THREAD_REPLY_TEXT} [${CHILD_TASK_TITLE}](lody://session/${childSessionId})`,
+                },
               },
             ],
           };
@@ -173,6 +177,11 @@ test(
     await expect(desktop.page.getByTestId('bot-session-top-bar')).toContainText('Atlas Bot', {
       timeout: 15_000,
     });
+
+    const sidebarRow = botNavigationRow(desktop.page, bot.id);
+    const preview = sidebarRow.locator('[data-bot-message-preview]');
+    await expect(preview).toHaveText('No messages yet');
+    await expect(sidebarRow.locator('time')).toHaveCount(0);
 
     await desktop.sendPrompt('[BOT-DISPATCH-1] Prepare the canary release checklist.');
 
@@ -228,6 +237,8 @@ test(
       .filter({ hasText: FIRST_BUBBLE_TEXT })
       .first();
     await expect(firstBubble).toBeVisible({ timeout: 20_000 });
+    await expect(preview).toHaveText(FIRST_BUBBLE_TEXT);
+    await expect(sidebarRow.locator('time')).toBeVisible();
     const firstCard = desktop.page
       .locator('[data-coordinator-proactive-card]')
       .filter({ hasText: 'Start canary' })
@@ -272,6 +283,7 @@ test(
       desktop.page.getByRole('button', { name: 'Scroll to latest message', exact: true })
     ).toHaveCount(0);
 
+    await expect(preview).toHaveText(SECOND_BUBBLE_TEXT);
     const secondDetail = await openGlobalInboxDecisionDetail(desktop.page, SECOND_BUBBLE_TEXT);
     await secondDetail.locator('[data-coordinator-card-dismiss]').click();
     await expect(desktop.page.locator('[data-global-inbox-panel="detail"]')).toBeHidden({
@@ -290,13 +302,29 @@ test(
     await desktop.page.mouse.wheel(0, -1000);
     const firstBubbleText = firstBubble.getByText(FIRST_BUBBLE_TEXT);
     await expect(firstBubbleText).toBeInViewport({ ratio: 1, timeout: 10_000 });
+    const userMessage = conversation
+      .locator('[data-bot-user-message]')
+      .filter({ hasText: 'Prepare the canary release checklist.' });
+    const userCopy = userMessage.getByRole('button', { name: 'Copy message', exact: true });
+    await userMessage.locator('[data-user-message-bubble]').hover();
+    await expect(userCopy).toHaveCSS('opacity', '1');
+    await userCopy.hover();
+    await expect(userCopy).toHaveCSS('opacity', '1');
     await firstBubbleText.hover();
+    await expect(userCopy).toHaveCSS('opacity', '0');
     const firstReplyButton = firstBubble.locator('[data-coordinator-bubble-reply]');
     await expect(firstReplyButton).toBeInViewport({ ratio: 1, timeout: 5_000 });
     await firstReplyButton.click();
     const replyBanner = desktop.page.locator('[data-coordinator-reply-banner]');
     await expect(replyBanner).toBeVisible({ timeout: 10_000 });
     await replyBanner.locator('button').first().click();
+
+    childSessionId = await desktop.page
+      .locator('[data-bot-task-board-session-id]')
+      .filter({ hasText: CHILD_TASK_TITLE })
+      .first()
+      .getAttribute('data-bot-task-board-session-id');
+    expect(childSessionId).toBeTruthy();
 
     const threadComposer = desktop.page.locator('[data-coordinator-thread-composer]');
     await expect(threadComposer).toBeVisible({ timeout: 10_000 });
@@ -318,7 +346,16 @@ test(
       timeout: 20_000,
     });
 
-    await desktop.page.getByRole('tab', { name: 'Task cards', exact: true }).click();
+    // A conversation linked from the thread opens beside the Bot.
+    const childTab = desktop.page.getByRole('tab', { name: CHILD_TASK_TITLE, exact: true });
+    await desktop.page
+      .locator('[data-conversation-scroll-engine]')
+      .last()
+      .locator(`[data-session-link="${childSessionId}"]`)
+      .click();
+    await expect(childTab).toHaveAttribute('aria-selected', 'true', { timeout: 10_000 });
+
+    await desktop.page.getByRole('tab', { name: 'Tasks', exact: true }).click();
     const reviewBucket = desktop.page.locator('[data-bot-task-board-bucket="review"]');
     const workItemCard = reviewBucket.locator(`[data-project-task-card="${WORK_ITEM_ID}"]`);
     await expect(workItemCard).toBeVisible({ timeout: 15_000 });
@@ -331,6 +368,19 @@ test(
       .filter({ hasText: CHILD_TASK_TITLE })
       .first();
     await expect(childCard).toBeVisible({ timeout: 30_000 });
+
+    // The child opens beside the Bot and is still there after visiting another page.
+    await childCard.getByText(CHILD_TASK_TITLE).first().click();
+    await expect(childTab).toHaveAttribute('aria-selected', 'true', { timeout: 10_000 });
+    await desktop.navigate('/$workspaceName/chat', { workspaceName: 'local' });
+    await expect(childTab).toHaveCount(0);
+    await openBotRoute(desktop, bot.id);
+    await expect(childTab).toHaveAttribute('aria-selected', 'true', { timeout: 10_000 });
+    await desktop.page.getByRole('tab', { name: 'Tasks', exact: true }).click();
+    await childCard.getByText(CHILD_TASK_TITLE).first().click();
+    await expect(childTab).toHaveCount(1);
+    await expect(childTab).toHaveAttribute('aria-selected', 'true');
+    await desktop.page.getByRole('tab', { name: 'Tasks', exact: true }).click();
     await childCard.getByRole('button', { name: 'Accept', exact: true }).click();
     await expect(childCard).toHaveCount(0, { timeout: 15_000 });
 

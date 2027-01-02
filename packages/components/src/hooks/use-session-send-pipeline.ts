@@ -281,10 +281,12 @@ export function useSessionSendPipeline({
         touchSessionActivity(sessionId).catch((err: unknown) => {
           console.warn('Failed to update session lastMessageAt/lastReadAt', err);
         });
-        trackMessageSend(userTurnId);
+        // Pending rows track their own acceptance. Syncing here would only
+        // confirm the history that preceded the local input.
+        if (accepted !== 'pending') trackMessageSend(userTurnId);
 
-        if (delivery.kind === 'dispatch') {
-          if (delivery.interruptTurnId && accepted !== 'pending') {
+        if (delivery.kind === 'dispatch' && accepted !== 'pending') {
+          if (delivery.interruptTurnId) {
             clearDispatching(false);
             currentObserver?.onInterruptStart?.();
             try {
@@ -310,7 +312,7 @@ export function useSessionSendPipeline({
               description: sendErrorKey ? t(sendErrorKey) : getErrorMessage(err),
             });
           });
-        } else if (delivery.kind === 'guide') {
+        } else if (delivery.kind === 'guide' && accepted !== 'pending') {
           void requestSessionSteer(sessionId, delivery.expectedTurnId, userTurnId, {
             machineId,
           })

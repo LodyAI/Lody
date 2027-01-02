@@ -1062,4 +1062,28 @@ mod tests {
             Some(&json!({"id": "proj-1", "rootPath": "/tmp/keep-me"}))
         );
     }
+
+    #[test]
+    fn plugins_scan_preserves_v2_compatibility_and_locale_options() {
+        let (cmd, mutating) = build_sorbet_control_command(
+            "sorbet/plugins-scan",
+            &json!({
+                "workspace": "/work",
+                "skipPiPreflight": true,
+                "includeCompatibility": true,
+                "locale": "zh-CN",
+            }),
+        )
+        .expect("build sorbet/plugins-scan");
+        assert!(!mutating);
+        assert_eq!(
+            cmd,
+            SorbetControlCommand::PluginsScan {
+                workspace: Some("/work".to_string()),
+                skip_pi_preflight: Some(true),
+                include_compatibility: Some(true),
+                locale: Some("zh-CN".to_string()),
+            }
+        );
+    }
 }

@@ -34,6 +34,8 @@ description: 'Lody의 공개 내장 MCP 도구 23개 전체 레퍼런스: 전달
 | `lody_session_cancel`         | 단일 세션의 실행 중인 턴 중지 요청. 대기 입력은 유지되며 다른 세션 취소나 파일 변경 되돌리기는 수행하지 않음                                                                                            |
 | `lody_session_manage`         | `rename`, `archive`, `settle`(사용자 명시적 요청 시에만), `set_parent`(재배치 또는 `null`로 standalone 분리), `share`(사용자 승인 정적 링크), 그리고 호출 세션 전용 `pr_link`, `pr_unlink`, `pr_list`                              |
 
+하나의 채팅에서 `lody_session_create`와 `lody_session_chat`으로 여러 병렬 워커 세션을 조율하는 실전 예시는 [Lody에서 원하는 코딩 에이전트에 작업을 분배하는 방법](/ko/blog/guides/how-to-orchestrate-any-coding-agent-in-lody/)을 참고하세요.
+
 ### 조회 및 비동기 Operation
 
 | MCP 도구                   | 작업 / 용도                                                                                                                                                                                                                                                                                                 |

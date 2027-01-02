@@ -184,7 +184,6 @@ function UserMessageEditorContent({
   const { expand: expandMentions } = useMentionPromptExpansion({
     source: mentionSource,
     skillAgent,
-    promptValue: value,
     currentSessionId,
     botMentionScope: 'direct',
   });
@@ -241,6 +240,7 @@ function UserMessageEditorContent({
   return (
     <div {...stylex.props(styles.card)} aria-busy={isSaving || undefined}>
       <CombinedMentionTextarea
+        markdownQuotes
         ref={focusAtEnd}
         // Bare textarea inside the editor card — the card is the well.
         appearance="bare"

@@ -54,7 +54,9 @@ export const presencePlatformLayer = (logger: Logger, fetchImpl = getCliHttpFetc
         const level =
           event.stage === 'heartbeat' || event.stage === 'barrier'
             ? 'trace'
-            : event.stage === 'stall' || event.stage === 'retry'
+            : event.stage === 'stall' ||
+                event.stage === 'retry' ||
+                event.stage === 'duplicate-machine'
               ? 'warn'
               : 'debug';
         logger[level](

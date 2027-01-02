@@ -726,6 +726,47 @@ fn worktree_acquisition_decodes_branch_selectors_and_rejects_non_git_or_missing_
     assert_eq!(non_git_err.kind, PortErrorKind::Internal);
 }
 
+/// A remote-tracking base makes `git worktree add -b` write the upstream to the shared
+/// `.git/config`, and git fails at once when another process holds its lock.
+#[test]
+fn sessions_starting_together_from_a_remote_base_all_get_a_worktree_with_its_upstream() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    init_git_repo(&repo);
+    run_git(&repo, &["remote", "add", "origin", "../origin.git"]);
+    run_git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+
+    let mgr = GitWorktreeManager::new(dir.path().join("repos"));
+    let pid = LocalProjectId("local-project-together".to_string());
+    let start = std::sync::Barrier::new(8);
+    let leases: Vec<_> = std::thread::scope(|scope| {
+        let sessions: Vec<_> = (0..8)
+            .map(|n| {
+                let (mgr, pid, repo, start) = (&mgr, &pid, &repo, &start);
+                scope.spawn(move || {
+                    let sid = SessionId(format!("00000000-0000-4000-8000-00000000010{n}"));
+                    start.wait();
+                    mgr.acquire_worktree(pid, repo, &sid, Some("origin/main"))
+                })
+            })
+            .collect();
+        sessions.into_iter().map(|s| s.join().unwrap()).collect()
+    });
+
+    for lease in leases {
+        let lease = lease.expect("every session should get its worktree");
+        let upstream = Command::new("git")
+            .args(["rev-parse", "--abbrev-ref", "@{upstream}"])
+            .current_dir(&lease.worktree_path)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&upstream.stdout).trim(),
+            "origin/main"
+        );
+    }
+}
+
 #[test]
 fn restore_uses_recorded_branch_name_at_original_commit_and_fails_explicitly_when_missing() {
     let dir = tempfile::tempdir().unwrap();

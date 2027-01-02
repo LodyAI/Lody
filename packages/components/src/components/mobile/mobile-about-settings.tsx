@@ -8,6 +8,7 @@ import { useAtom } from 'jotai';
 import { Button } from '@lody/ui/button';
 import { Switch } from '@lody/ui/switch';
 import {
+  betaMcpIntegrationsBetaEnabledAtom,
   botModeBetaEnabledAtom,
   cloudMachinesBetaEnabledAtom,
   developerModeEnabledAtom,
@@ -160,6 +161,9 @@ export function MobileAboutSettings() {
   const [e2eeCreationEnabled, setE2eeCreationEnabled] = useAtom(e2eeWorkspaceCreationEnabledAtom);
   const [cloudMachinesBetaEnabled, setCloudMachinesBetaEnabled] = useAtom(
     cloudMachinesBetaEnabledAtom
+  );
+  const [betaMcpIntegrationsEnabled, setBetaMcpIntegrationsEnabled] = useAtom(
+    betaMcpIntegrationsBetaEnabledAtom
   );
   const [revealTaps, setRevealTaps] = useState(0);
   const {
@@ -420,6 +424,19 @@ export function MobileAboutSettings() {
                     checked={inboxBetaEnabled}
                     onCheckedChange={setInboxBetaEnabled}
                     aria-label={t('settings.beta.inbox', 'Inbox')}
+                  />
+                </MobileSettingsRow>
+                <MobileSettingsRow
+                  label={t('settings.beta.mcpIntegrations', 'Beta MCP integrations')}
+                  helper={t(
+                    'settings.beta.mcpIntegrationsHelper',
+                    'Show official MCP integrations that are still in preview or pending provider review.'
+                  )}
+                >
+                  <Switch
+                    checked={betaMcpIntegrationsEnabled}
+                    onCheckedChange={setBetaMcpIntegrationsEnabled}
+                    aria-label={t('settings.beta.mcpIntegrations', 'Beta MCP integrations')}
                   />
                 </MobileSettingsRow>
                 <div>

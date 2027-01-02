@@ -11,13 +11,12 @@ import { registerInteractiveCardActions } from './card-actions';
 import { getChannelPlugin } from './registry';
 import {
   dedupeChannelAttachments,
-  extractAssistantTurnOutcome,
+  readBotMessages,
   pruneRowsByLimit,
   rowBelongsToBot,
   summarizeSingleLine,
   upsertBotWorkItemBestEffort,
   type BotTurnOutcomeInput,
-  type ExtractedAssistantReply,
 } from './dispatch';
 import {
   findChannelContextBySession,
@@ -53,18 +52,6 @@ function formatBotMessageText(body: string, card?: BotProactiveCardSpec): string
     if (cardLines.length > 0) parts.push(cardLines.join('\n'));
   }
   return parts.join('\n\n').trim();
-}
-
-function formatOutboundReplyText(
-  extracted: ExtractedAssistantReply,
-  outcomeKind: BotTurnOutcomeInput['outcomeKind'],
-  errorMessage?: string
-): string {
-  if (outcomeKind === 'failed' || outcomeKind === 'unknown') {
-    const detail = errorMessage?.trim() || extracted.body.trim();
-    return detail ? `处理消息时遇到错误：${detail}` : '处理消息时遇到错误，请在 Lody 中查看详情。';
-  }
-  return formatBotMessageText(extracted.body, extracted.card);
 }
 
 function attachmentDisplayName(attachment: ChannelAttachment): string {
@@ -603,14 +590,8 @@ export async function deliverChannelTurnOutcome(
   });
   if (claim !== 'claimed') return false;
 
-  const extracted = await extractAssistantTurnOutcome(
-    ctx.manager,
-    input.sessionId,
-    assistantTurnId
-  );
+  const botMessages = (await readBotMessages(ctx.manager, input.sessionId, assistantTurnId)) ?? [];
   const isFailure = input.outcomeKind === 'failed' || input.outcomeKind === 'unknown';
-
-  const botMessages = extracted.botMessages;
   const alreadyDeliveredIds = new Set<string>();
   if (botMessages.length > 0) {
     const msgKeys = botMessages.map((m) => `msg:${m.id}`);
@@ -626,48 +607,19 @@ export async function deliverChannelTurnOutcome(
     }
   }
 
-  let replyText = '';
-  let replyCard: ConnectorOutboundRichCard | undefined;
-  let replyAttachments: ChannelAttachment[] = [];
+  const unsent = isFailure ? [] : botMessages.filter((m) => !alreadyDeliveredIds.has(m.id));
+  const replyText = isFailure
+    ? '处理消息时遇到错误，请在 Lody 中查看详情。'
+    : unsent
+        .map((m) => formatBotMessageText(m.body, m.card))
+        .filter(Boolean)
+        .join('\n\n');
+  const replyAttachments = dedupeChannelAttachments(unsent.flatMap((m) => m.attachments));
+  const single = unsent.length === 1 ? unsent[0] : undefined;
+  const replyCard = single?.card
+    ? registerInteractiveCardActions(ctx, { ctxRow, body: single.body, card: single.card })
+    : undefined;
 
-  if (isFailure) {
-    replyText = formatOutboundReplyText(extracted, input.outcomeKind, input.errorMessage);
-  } else if (botMessages.length > 0) {
-    const unsentMessages = botMessages.filter((m) => !alreadyDeliveredIds.has(m.id));
-    replyText = unsentMessages
-      .map((m) => formatBotMessageText(m.body, m.card))
-      .filter(Boolean)
-      .join('\n\n')
-      .trim();
-    replyAttachments = dedupeChannelAttachments(unsentMessages.flatMap((m) => m.attachments ?? []));
-    if (unsentMessages.length === 1 && unsentMessages[0]?.card) {
-      replyCard = registerInteractiveCardActions(ctx, {
-        ctxRow,
-        body: unsentMessages[0].body,
-        card: unsentMessages[0].card,
-      });
-    }
-  } else {
-    replyText = formatOutboundReplyText(extracted, input.outcomeKind, input.errorMessage);
-    replyAttachments = dedupeChannelAttachments(extracted.attachments);
-    if (extracted.card) {
-      replyCard = registerInteractiveCardActions(ctx, {
-        ctxRow,
-        body: extracted.body,
-        card: extracted.card,
-      });
-    }
-    if (
-      !replyText &&
-      replyAttachments.length === 0 &&
-      input.outcomeKind === 'succeeded' &&
-      extracted.dispatchedWork
-    ) {
-      replyText = '已收到并派发后台任务处理，完成后会在这里同步结果。';
-    }
-  }
-
-  const hadPriorLiveDelivery = alreadyDeliveredIds.size > 0;
   const hasContent = Boolean(replyText || replyAttachments.length > 0);
   const target = resolveChannelDeliveryTarget(ctx, {
     ctxRow,
@@ -689,19 +641,23 @@ export async function deliverChannelTurnOutcome(
       })
     : {};
 
+  const skipped = !hasContent && alreadyDeliveredIds.size === 0;
   updateChannelDelivery(ctx.connection, {
     contextSessionId: input.sessionId,
     deliveryKey: assistantTurnId,
     remoteMessageId: result.remoteMessageId,
-    status:
-      !hasContent && !hadPriorLiveDelivery ? 'skipped' : result.deliveryError ? 'failed' : 'sent',
+    status: skipped ? 'skipped' : result.deliveryError ? 'failed' : 'sent',
     error: result.deliveryError,
   });
+
+  // A silent background turn has no new reply and must not replace the last real one.
+  if (skipped && ctxRow.last_inbound_user_turn_id !== input.turnId) return true;
 
   const botId = (ctxRow.bot_id as BotId | null) ?? null;
   if (ctxRow.work_item_id && botId) {
     const providerLabel = pluginDisplayName(ctx.registry, ctxRow.plugin_id);
-    const firstAttachment = replyAttachments[0];
+    const lastMessage = botMessages.at(-1);
+    const firstAttachment = replyAttachments[0] ?? lastMessage?.attachments[0];
     const attachmentFallback = firstAttachment
       ? firstAttachment.kind === 'image'
         ? '[图片]'
@@ -709,8 +665,8 @@ export async function deliverChannelTurnOutcome(
       : '';
     const finalSummaryText =
       replyText ||
-      attachmentFallback ||
-      formatOutboundReplyText(extracted, input.outcomeKind, input.errorMessage);
+      (lastMessage && formatBotMessageText(lastMessage.body, lastMessage.card)) ||
+      attachmentFallback;
     await upsertBotWorkItemBestEffort({
       manager: ctx.manager,
       workspaceId: ctx.workspaceId,
@@ -721,7 +677,7 @@ export async function deliverChannelTurnOutcome(
       updater: (existing) => ({
         id: ctxRow.work_item_id!,
         title: existing?.title || ctxRow.title,
-        stage: isFailure || result.deliveryError ? 'blocked' : 'review',
+        stage: isFailure || result.deliveryError || skipped ? 'blocked' : 'review',
         origin: 'channel',
         pluginId: ctxRow.plugin_id as ConnectorPluginId,
         contextSessionId: input.sessionId,
@@ -730,7 +686,9 @@ export async function deliverChannelTurnOutcome(
           ? `Failed to deliver reply to ${providerLabel}: ${result.deliveryError}`.slice(0, 260)
           : isFailure
             ? 'Channel turn failed'
-            : `Replied in ${providerLabel}`,
+            : skipped
+              ? `No reply sent in ${providerLabel}`
+              : `Replied in ${providerLabel}`,
         ...(result.deliveryError ? { pendingAction: `Check ${providerLabel} connection` } : {}),
         mode: existing?.mode ?? 'delegated',
         createdAt: existing?.createdAt ?? ctxRow.created_at,

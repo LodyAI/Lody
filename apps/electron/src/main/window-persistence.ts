@@ -14,8 +14,8 @@ import {
 } from './window-persistence-core'
 
 const DEFAULT_MAIN_WINDOW_BOUNDS = {
-  width: 900,
-  height: 670
+  width: 1200,
+  height: 780
 } as const
 
 // The desktop shell keeps the desktop layout at every width — a narrow window

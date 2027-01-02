@@ -5,7 +5,7 @@ The main process calls it through `src/main/services/e2ee-passkey-macos.mts`. Wi
 addon, or below macOS 15, the port reports unavailable, so ordinary builds are unaffected.
 
 It was built with Xcode 27.2 for Electron 44.9.3 on arm64. The app now pins Electron 44.12.1,
-and release packaging builds arm64 and x64 against that pin.
+and release packaging builds arm64 against that pin.
 Synthetic native checks cover input validation, error mapping, unexpected credential types,
 and PRF erasure at deallocation. A signed desktop build still needs end-to-end verification.
 

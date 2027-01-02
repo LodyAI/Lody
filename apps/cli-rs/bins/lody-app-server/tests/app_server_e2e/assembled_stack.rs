@@ -1830,33 +1830,31 @@ async fn ui_client_18b_pipe_drives_real_loro_e2ee_runtime_with_reverse_kek_rpc()
         avail_ok.error
     );
 
-    // Wait briefly via status check if async event watcher hasn't flushed yet, then assert E2EE event arrived.
-    if !events.iter().any(|e| {
-        e.get("channel").and_then(Value::as_str) == Some("e2ee")
-            && e["payload"]["workspaceId"] == json!(ws.0)
-            && e["payload"]["kind"] == json!("sealingHeld")
-            && e["payload"]["held"] == json!(false)
-    }) {
-        let _ = ui_exec(
-            &mut ui,
-            21,
-            ClientCommandDto::E2ee {
-                action: "desktop_refresh".to_string(),
-                workspace_id: ws.clone(),
-                payload: json!({}),
-            },
-            &mut events,
-        )
-        .await;
-    }
+    // Steady-state unlocked open + refresh (never held) must succeed without pushing spurious
+    // sealingHeld(false) events that would re-trigger the renderer's refresh loop.
+    let refresh_ok = ui_exec(
+        &mut ui,
+        21,
+        ClientCommandDto::E2ee {
+            action: "desktop_refresh".to_string(),
+            workspace_id: ws.clone(),
+            payload: json!({}),
+        },
+        &mut events,
+    )
+    .await;
     assert!(
-        events.iter().any(|e| {
+        refresh_ok.error.is_none(),
+        "desktop_refresh err: {:?}",
+        refresh_ok.error
+    );
+    assert!(
+        !events.iter().any(|e| {
             e.get("channel").and_then(Value::as_str) == Some("e2ee")
                 && e["payload"]["workspaceId"] == json!(ws.0)
                 && e["payload"]["kind"] == json!("sealingHeld")
-                && e["payload"]["held"] == json!(false)
         }),
-        "expected desktop-workspace/event E2EE unlocked push, got {events:?}"
+        "steady-state unlocked workspace must not push spurious sealingHeld events, got {events:?}"
     );
 
     host_responder.abort();

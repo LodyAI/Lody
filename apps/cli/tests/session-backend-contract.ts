@@ -40,6 +40,34 @@ export function defineSessionBackendContract(
   createFixture: SessionBackendContractFixtureFactory
 ): void {
   describe(`${name} session backend contract`, () => {
+    it('does not adopt a host-owned history row when a legacy queue copy reappears', async () => {
+      const fixture = await createFixture();
+      try {
+        const { backend, entry, queueItem } = fixture;
+        const operationId = backend.getQueueOperationId(queueItem);
+        const queueBefore = await fixture.readQueueCids();
+        const stored = {
+          ...entry,
+          status: 'prepared' as const,
+          queueRevisionId: 'qr1:' + 'a'.repeat(64),
+        };
+        await backend.appendHistoryTurn(stored);
+        expect(await backend.readTurn(entry.id)).toMatchObject({
+          state: 'ready',
+          turn: { queueRevisionId: stored.queueRevisionId },
+        });
+        await expect(
+          backend.promoteQueuedTurn({ item: queueItem, entry, operationId })
+        ).rejects.toThrow('requires its owner');
+        expect(await fixture.readQueueCids()).toEqual(queueBefore);
+        expect(await fixture.readActivation()).toBeUndefined();
+        expect(await fixture.readPromotionRecord(operationId)).toBeUndefined();
+        expect(await fixture.readCopies(entry.id)).toHaveLength(1);
+      } finally {
+        await fixture.dispose?.();
+      }
+    });
+
     it.each([
       'prepared_receipt',
       'history_acceptance',
@@ -62,6 +90,13 @@ export function defineSessionBackendContract(
           })
         ).rejects.toThrow();
 
+        if (failOnceAt === 'prepared_receipt') {
+          expect(await fixture.readCopies(fixture.entry.id)).toEqual([]);
+          expect(await fixture.readActivation()).toBeUndefined();
+        }
+        if (!['queue_consumption', 'consumed_receipt'].includes(failOnceAt)) {
+          expect(await fixture.readQueueCids()).toEqual(queueBefore);
+        }
         await fixture.backend.promoteQueuedTurn({
           item: fixture.queueItem,
           entry: fixture.entry,

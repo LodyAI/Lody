@@ -17,6 +17,7 @@ pub mod error_map;
 pub mod execution;
 pub mod identity;
 pub mod image_sniff;
+pub mod input_queue;
 pub mod local_workspaces;
 pub mod machine_monitor;
 pub mod monitor_lease;
@@ -140,13 +141,14 @@ pub use code_collab_v3_files::{
     validate_v3_save_request,
 };
 pub use data_plane::{
-    DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
-    EnginePort, EpochKeyMaterial, HistoryBlock, HistoryPort, HistoryTurnRecord,
-    LocalMachineRegistration, LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionControlSnapshot,
-    LoroSessionDocMutation, LoroSessionWriter, LoroUserTurnRepairOutcome, LoroUserTurnStatusRepair,
-    MAX_SCHEDULE_PROMPT_BYTES, MachineHostType, MachinePrDiscoveryRepo, MachinePrPollSessionMeta,
-    MachineSessionLifecycleScan, MachineSignTurnRequest, MachineSignedTurnIntent, QueuedDraftItem,
-    RemoteCatalogBootstrap, RemoteCatalogWorkspace, RemoteCloudDiagnostics, RemoteMachinePresence,
+    AgentRepublishStep, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
+    DataPlaneSyncResult, EnginePort, EpochKeyMaterial, HistoryBlock, HistoryPort,
+    HistoryTurnRecord, LocalMachineRegistration, LoroMetaSessionInfo, LoroPendingUserTurn,
+    LoroSessionControlSnapshot, LoroSessionDocMutation, LoroSessionWriter,
+    LoroUserTurnRepairOutcome, LoroUserTurnStatusRepair, MAX_SCHEDULE_PROMPT_BYTES,
+    MachineHostType, MachinePrDiscoveryRepo, MachinePrPollSessionMeta, MachineSessionLifecycleScan,
+    MachineSignTurnRequest, MachineSignedTurnIntent, QueuedDraftItem, RemoteCatalogBootstrap,
+    RemoteCatalogWorkspace, RemoteCloudDiagnostics, RemoteMachinePresence,
     RemoteMachineRpcProxyInput, RemoteRegistrationState, RemoteRoomConnectionSyncStatus,
     RemoteSyncBridge, RemoteSyncContext, RemoteSyncHandle, RemoteWorkspaceDiagnostic,
     RoomChangedNotifier, RoomObserverGeneration, RoostRawEntryRecord, RpcTurnState,

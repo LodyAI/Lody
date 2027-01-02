@@ -4,6 +4,10 @@ import type { ClientCatalogInstallation } from '../client-host-provider';
 /** The digest the built-in catalog gives each entry it creates. */
 export const builtinDigest = (pluginId: string) => `builtin:${pluginId}:1`;
 
+/** True when a catalog digest belongs to a compiled workspace built-in rather than a daemon installation. */
+export const isBuiltinClientDigest = (digest: string | undefined): boolean =>
+  Boolean(digest?.startsWith('builtin:'));
+
 type BuiltinManifest = ClientCatalogInstallation['dev']['manifest'];
 
 type BuiltinManifestText = {
@@ -62,6 +66,9 @@ const BUILTIN_MANIFEST_TEXT: Readonly<Record<string, (t: TFunction) => BuiltinMa
     title: t('extensions.inlineAttachments.title', 'Inline Attachments'),
   }),
   aqua: (t) => ({ themes: { classic: t('extensions.aqua.themeClassic', 'Aqua Classic') } }),
+  'feedback-triage': (t) => ({
+    title: t('extensions.feedbackTriage.title', 'Feedback Triage'),
+  }),
 };
 
 /**

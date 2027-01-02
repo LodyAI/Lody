@@ -50,13 +50,45 @@ const trimmed = (value: string | undefined): string | undefined => {
   return next ? next : undefined;
 };
 
+const STARTUP_STDERR_MARKER = '\nstderr tail:';
+const STARTUP_ERROR_LINE_PATTERN =
+  /\b(?:error|fatal|panic|exception|failed|missing|invalid|cannot|could not|enoent|eacces)\b/i;
+
+function formatInlineChatFailedMessage(raw: string): string {
+  if (!raw.includes('[ACP_STARTUP_FAILED]')) {
+    return raw;
+  }
+  const markerIndex = raw.indexOf(STARTUP_STDERR_MARKER);
+  const head = markerIndex === -1 ? raw : raw.slice(0, markerIndex);
+  const stderrBody =
+    markerIndex === -1 ? '' : raw.slice(markerIndex + STARTUP_STDERR_MARKER.length).trim();
+  const cleanedHead = head
+    .replace(/\[ACP_STARTUP_FAILED\]\s*/g, '')
+    .replace(/\s*\(session=[^)\n]*\bcommand=[^)\n]*\)/g, '')
+    .trim();
+  if (!stderrBody) {
+    return cleanedHead || raw;
+  }
+  const candidateLines = stderrBody
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('at '));
+  const bestCause =
+    [...candidateLines].reverse().find((line) => STARTUP_ERROR_LINE_PATTERN.test(line)) ??
+    candidateLines[candidateLines.length - 1];
+  if (!bestCause || cleanedHead.includes(bestCause)) {
+    return cleanedHead || bestCause || raw;
+  }
+  return cleanedHead ? `${cleanedHead}\n${bestCause}` : bestCause;
+}
+
 /** Keep the full payload inline without also repeating its readable extract. */
 export function buildChatFailedNoticeDetail({
   title,
   action,
   message,
 }: Pick<ChatFailedErrorReportInput, 'title' | 'action' | 'message'>): string | undefined {
-  const raw = trimmed(message) ? message : undefined;
+  const raw = trimmed(message) ? formatInlineChatFailedMessage(message!) : undefined;
   const suggestedAction = trimmed(action);
   return (
     [

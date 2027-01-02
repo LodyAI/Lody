@@ -1,160 +1,218 @@
-# Explanatory Visuals & Data Charts
+# Explanatory Visuals & Data Charts Reference
 
-Zero-coordinate components for metrics, trend/breakdown charts, comparisons, schedules, and structured flows. Declare data and hierarchy; the host computes layout, nice axis ticks, and theme-aware tones.
+```ts
+type SeriesTone = 'teal' | 'slate' | 'accent' | 'success' | 'warning' | 'danger' | 'neutral';
+```
 
 ## `Chart`
 
-Responsive vertical bar, line, or donut pie chart powered by `ResizeObserver` with automatic nice ticks, gridlines, legend, and tooltips.
+Responsive bar, line, or donut pie chart with automatic axis ticks, legend, hover tooltip, and click selection.
 
-- `type`: `'bar'` (default) | `'line'` | `'pie'`
-- `data`: `Array<Record<string, unknown>>`
-- `xKey`: property name for X-axis categories or pie slice labels (auto-detects `'name'` or `'label'` if omitted)
-- `series`: `Array<string | { dataKey: string; label?: string; tone?: 'teal' | 'slate' | 'accent' | 'warning' | 'danger' | 'success'; type?: 'bar' | 'line'; valuePrefix?: string; valueSuffix?: string }>`
-- `title` / `subtitle` / `caption`: optional card wrapper header and footer (omit when already inside a `<Card>`)
-- `height`: pixel height (default `220`)
-- `showDots`: boolean (line point markers, default `true` when `<= 40` points)
-- `valuePrefix` / `valueSuffix`: default formatting around tooltip numbers
-- `span`: column span inside `<Grid>`
+```ts
+interface ChartSeries {
+  dataKey: string;
+  label?: string;
+  tone?: Exclude<SeriesTone, 'neutral'>;
+  type?: 'bar' | 'line'; // mixed bar/line override when Chart type !== 'pie'
+  valuePrefix?: string;
+  valueSuffix?: string;
+}
 
-```genui
-const TREND = [
-  { day: 'Mon', revenue: 2400, cost: 880 },
-  { day: 'Tue', revenue: 2850, cost: 940 },
-  { day: 'Wed', revenue: 2620, cost: 910 },
-  { day: 'Thu', revenue: 3180, cost: 1020 },
-  { day: 'Fri', revenue: 3420, cost: 1110 },
-]
-
-<Grid cols={2} gap={12}>
-  <Chart
-    type="line"
-    title="Revenue vs. Inference Cost"
-    xKey="day"
-    series={[
-      { dataKey: 'revenue', label: 'Revenue', tone: 'teal', valuePrefix: '$' },
-      { dataKey: 'cost', label: 'Model Cost', tone: 'slate', valuePrefix: '$' },
-    ]}
-    data={TREND}
-  />
-  <Chart
-    type="pie"
-    title="Traffic by Channel"
-    xKey="channel"
-    series={[{ dataKey: 'share', valueSuffix: '%' }]}
-    data={[
-      { channel: 'Web', share: 52 },
-      { channel: 'iOS', share: 31 },
-      { channel: 'Android', share: 17 },
-    ]}
-  />
-</Grid>
+interface ChartProps {
+  type?: 'bar' | 'line' | 'pie'; // default 'bar'
+  data: Array<Record<string, unknown>>;
+  xKey?: string; // auto-detects 'name' or 'label' when omitted
+  series: Array<string | ChartSeries>;
+  title?: string;
+  subtitle?: string;
+  caption?: string;
+  height?: number; // default 220
+  showDots?: boolean; // default true when <= 40 points
+  valuePrefix?: string;
+  valueSuffix?: string;
+  selectedIndex?: number;
+  onSelect?: (row: Record<string, unknown>, index: number) => void;
+  span?: number; // column span inside <Grid>
+}
 ```
 
 ## `Stat`
 
-KPI or metric card for headline numbers, ratios, and optional progress meters. Combine multiple `<Stat>` cards inside `<Grid>` for a bento summary.
-
-- `label`: muted top title
-- `value`: prominent tabular-numeral figure (string or number)
-- `tone`: `'neutral'` (default) | `'success'` | `'warning'` | `'danger'` | `'accent'`
-- `caption`: muted bottom footnote
-- `progress` / `max` / `progressTone`: optional embedded progress bar
-- `span`: column span inside `<Grid>`
-
-```genui
-<Grid cols={2} gap={12}>
-  <Stat label="E2E Journeys" value="20 / 20" tone="success" caption="Passing in PR report" />
-  <Stat label="Domain Coverage" value="8 / 8" caption="Defined architecture areas" />
-  <Stat
-    span={2}
-    label="Release Workflow Executed Journeys"
-    value="1 / 20"
-    progress={1}
-    max={20}
-    progressTone="warning"
-    caption="Current release gate enforces ACP check only."
-  />
-</Grid>
+```ts
+interface StatProps {
+  label: string;
+  value: string | number;
+  tone?: 'neutral' | 'accent' | 'success' | 'warning' | 'danger';
+  caption?: string;
+  progress?: number; // clamped 0..max
+  max?: number; // default 100
+  progressTone?: 'neutral' | 'accent' | 'success' | 'warning' | 'danger';
+  span?: number;
+}
 ```
 
 ## `BarChart`
 
-Horizontal single-series or paired comparison bars with dot legend and value readouts (ideal when category labels are long).
+Horizontal single-series or multi-series comparison bars.
 
-- `title` / `subtitle` / `caption`: optional card header and footer note
-- `series`: `Array<string | { key?: string; label: string; tone?: 'slate' | 'teal' | 'accent' | 'success' | 'warning' | 'danger' | 'neutral' }>`
-- `items`: `Array<{ label: string; subtitle?: string; value?: number; values?: number[] | Record<string, number>; tone?: SeriesTone }>`
-- `max` (default `100`), `showValues`, `unit`
+```ts
+interface BarChartSeries {
+  key?: string;
+  label: string;
+  tone?: SeriesTone;
+}
 
-```genui
-<BarChart
-  title="Runtime Capability vs. Product Exposure"
-  subtitle="Qualitative assessment from source"
-  series={[
-    { label: 'Core Runtime', tone: 'slate' },
-    { label: 'Product Surface', tone: 'teal' },
-  ]}
-  items={[
-    { label: 'Session & tool execution', values: [100, 90] },
-    { label: 'Multi-agent collaboration', values: [90, 60] },
-    { label: 'Extension & plugin hooks', values: [90, 40] },
-  ]}
-/>
+interface BarChartItem {
+  label: string;
+  subtitle?: string;
+  value?: number; // single-series shorthand
+  values?: number[] | Record<string, number>; // positional or keyed by BarChartSeries.key
+  tone?: SeriesTone;
+}
+
+interface BarChartProps {
+  series?: Array<string | BarChartSeries>;
+  items: BarChartItem[];
+  max?: number; // auto-computed from max value when omitted
+  unit?: string;
+  showValues?: boolean; // default true
+  title?: string;
+  subtitle?: string;
+  caption?: string;
+}
 ```
 
 ## `Timeline`
 
-Gantt and critical-path schedule with column gridlines, multi-track ranges, and dashed vertical milestones.
+```ts
+interface TimelineRow {
+  label: string;
+  subtitle?: string;
+  start: string | number; // matching label in columns[] or 0-based numeric index (fractional allowed)
+  end: string | number;
+  tone?: SeriesTone;
+  badge?: string;
+}
 
-- `title` / `subtitle` / `caption`: optional card header and footer
-- `columns`: ordered axis labels (e.g. `['12/1', '12/2', ...]`)
-- `rows`: `Array<{ label: string; subtitle?: string; start: string | number; end: string | number; tone?: SeriesTone; badge?: string }>`
-- `milestones`: `Array<{ at: string | number; label?: string; tone?: SeriesTone }>`
+interface TimelineMilestone {
+  at: string | number; // column label or 0-based index
+  label?: string;
+  tone?: SeriesTone;
+}
 
-```genui
-<Timeline
-  title="GA Critical Path"
-  columns={['12/1', '12/2', '12/3', '12/4', '12/5', '12/6']}
-  rows={[
-    { label: 'Track A', subtitle: 'Runtime packaging', start: '12/1', end: '12/3', tone: 'slate' },
-    { label: 'Track B', subtitle: 'Control RPC', start: '12/1', end: '12/4', tone: 'slate' },
-    { label: 'Integration', subtitle: 'Cross-repo wiring', start: '12/3', end: '12/5', tone: 'teal' },
-  ]}
-  milestones={[{ at: '12/6', label: 'GA', tone: 'teal' }]}
-/>
+interface TimelineProps {
+  columns: string[];
+  rows: TimelineRow[];
+  milestones?: TimelineMilestone[];
+  title?: string;
+  subtitle?: string;
+  caption?: string;
+}
+```
+
+## `ScheduleGrid`
+
+Day or multi-day hour-axis calendar distinguishing `confirmed` events (solid fill + accent bar) from `proposed` drafts (dashed border + `Proposed` badge), packing concurrent events side-by-side and flagging overlapping non-`free` intervals with a `Conflict` badge when `detectConflicts !== false`.
+
+```ts
+interface ScheduleDayColumn {
+  key?: string;
+  label: string;
+  sublabel?: string; // e.g. 'Jan 2'
+  date?: string; // 'YYYY-MM-DD'
+  today?: boolean;
+}
+
+interface ScheduleEventItem {
+  id?: string;
+  day?: string | number; // matches ScheduleDayColumn.key / date / label, or 0-based column index
+  date?: string; // alias for day matching
+  title: string;
+  start?: string | number; // '09:30', '2:30pm', or decimal hour 9.5 (omitted when allDay: true)
+  end?: string | number; // '11:00' or decimal hour 11
+  allDay?: boolean;
+  status?: 'confirmed' | 'proposed' | 'conflict' | 'blocked' | 'free'; // default 'confirmed' ('draft'/'tentative' -> 'proposed')
+  location?: string;
+  meta?: string; // e.g. travel ETA, room, attendees
+  tone?: SeriesTone;
+}
+
+interface ScheduleGridProps {
+  days?: Array<string | ScheduleDayColumn>; // derived from events[].day / date when omitted
+  events: ScheduleEventItem[];
+  timeZone?: string; // displayed in top-left axis corner, e.g. 'UTC+8'
+  startHour?: number; // 0..23 (auto-expands if an event starts earlier)
+  endHour?: number; // 1..24 (auto-expands if an event ends later)
+  hourHeight?: number; // px per hour, clamped 36..96, default 48
+  now?: string | number | { day?: string | number; time: string | number }; // current-time line
+  detectConflicts?: boolean; // default true
+  selectedId?: string;
+  onSelect?: (event: {
+    id: string;
+    title: string;
+    day: string;
+    start?: string;
+    end?: string;
+    allDay?: true;
+    status: string;
+  }) => void;
+  title?: string;
+  subtitle?: string;
+  caption?: string;
+  span?: number;
+}
 ```
 
 ## `Flow`, `Flow:Node`, `Flow:Arrow`, `Flow:Split`
 
-Structured vertical flows, error propagation chains, evolution cards, and clean 1–2 level decision splits. Use ```` ```mermaid ```` when the graph has cycles, cross-edges, or many hops.
+Vertical step chains and orthogonal 1–2 level branches (use ```` ```mermaid ```` for arbitrary graphs with cycles or cross-edges).
 
-- **`Flow`**: framed root (`title`, `subtitle`, `caption`, `gap` — use `gap={0}` for flush orthogonal decision trees)
-- **`Flow:Node`**: `title`, `subtitle`, `note`, `items` (`string[]`), `variant` (`'plain'` | `'subtle'` | `'outlined'` | `'tinted'`), `tone`, `align`, `width` (`'full'` | `'auto'`)
-- **`Flow:Arrow`**: `label`, `tone`, `variant` (`'arrow'` | `'line'`)
-- **`Flow:Split`**: `cols`, `gap`, `labels`, `connector`, `from` (`0`..`cols-1` / `'left'` / `'right'`)
+```ts
+interface FlowProps {
+  title?: string;
+  subtitle?: string;
+  caption?: string;
+  gap?: number; // pass 0 for flush orthogonal Flow:Split connectors
+}
 
-```genui
-<Flow title="Failure Containment" gap={0}>
-  <Flow:Node width="auto" variant="subtle" title="Internal Failure" />
+interface FlowNodeProps {
+  title?: string;
+  subtitle?: string;
+  note?: string;
+  items?: string[];
+  variant?: 'outlined' | 'subtle' | 'tinted' | 'plain'; // default 'outlined'
+  tone?: 'neutral' | 'accent' | 'success' | 'warning' | 'danger';
+  align?: 'start' | 'center';
+  width?: 'full' | 'auto';
+}
+
+interface FlowArrowProps {
+  label?: string;
+  tone?: 'neutral' | 'accent' | 'success' | 'warning' | 'danger';
+  variant?: 'arrow' | 'line';
+}
+
+interface FlowSplitProps {
+  labels?: string[]; // branch edge labels matching child order
+  cols?: number; // defaults to child count
+  gap?: number;
+  connector?: boolean; // default true
+  from?: number | 'left' | 'right'; // parent branch index when chaining consecutive splits
+}
+```
+
+Nesting structure:
+```jsx
+<Flow gap={0}>
+  <Flow:Node width="auto" title="A" />
   <Flow:Arrow variant="line" />
-  <Flow:Node width="auto" variant="outlined" title="Affects core execution correctness?" />
   <Flow:Split labels={['No', 'Yes']}>
-    <Flow:Node variant="tinted" tone="success" title="Warning / Feedback" subtitle="Continue current run" />
-    <Flow:Node variant="tinted" tone="warning" title="Scoped Failure" subtitle="Stop minimal blast radius" />
-  </Flow:Split>
-  <Flow:Split from={1}>
-    <Flow:Node variant="outlined" title="Run Failed" subtitle="Session stays usable" />
-    <Flow:Node variant="tinted" tone="danger" title="Session Blocked" subtitle="Only when unsafe to continue" />
+    <Flow:Node title="B" />
+    <Flow:Node title="C" />
   </Flow:Split>
 </Flow>
 ```
 
-## Inline Visuals Inside Markdown Tables (No Fence)
+## Literal-Prop Inline Tags in Markdown
 
-Embed static `<Mock>`, `<svg>`, `<Progress>`, `<Badge>`, or `<Icon>` directly inside Markdown table cells on a single line with literal props only:
-
-```markdown
-| Layout | Schematic | Readiness | Status |
-|---|---|---|---|
-| Inspector | <Mock w={104} h={38}><Mock:Row><Mock:Cell w={28} tone="band" /><Mock:Box tone="soft" label="Stream" /></Mock:Row></Mock> | <Progress value={90} tone="success" /> | <Badge tone="success">shipped</Badge> |
-```
+`<Badge>`, `<Icon>`, `<Progress>`, `<Kbd>`, `<Avatar>`, `<Citation>`, `<FileRef>`, `<SessionRef>`, `<TodayRef>`, `<Mock>` (`Mock:*`), and `<svg>` may appear directly in ordinary Markdown prose or single-line GFM table cells when every attribute is a static literal (string, number, boolean — no `{expr}` bindings or event callbacks).

@@ -109,9 +109,14 @@ async fn desktop_offline_cold_start_knows_owner_isolates_other_users_and_clears_
     let offline = resolve_embedded_remote_sync(&cfg, "machine-1", None, None).await;
     // PR #4864 (`cloud_config.rs:822-830`) returns `Ok(CloudCredentials)` with `expected_user_id`
     // when the backend is unreachable so `CloudSyncBridge` can reconnect once network returns.
-    assert_eq!(
-        offline.as_ref().and_then(|(_, uid)| uid.as_deref()),
-        Some("user_owner"),
+    assert!(
+        matches!(
+            offline,
+            EmbeddedRemoteSyncOutcome::Attached {
+                authenticated_user_id: Some(ref uid),
+                ..
+            } if uid == "user_owner"
+        ),
         "offline desktop cold start retains host-verified user_id"
     );
     let cached = adapter.control_plane().cached_authenticated_user_id();
@@ -166,7 +171,10 @@ async fn desktop_offline_cold_start_knows_owner_isolates_other_users_and_clears_
         }))
         .expect("seed previous owner");
     let rejected = resolve_embedded_remote_sync(&reject_cfg, "machine-1", None, None).await;
-    assert!(rejected.is_none());
+    assert!(
+        matches!(rejected, EmbeddedRemoteSyncOutcome::Unavailable),
+        "server rejection (Unauthorized) must report Unavailable, never Unauthenticated"
+    );
     let reject_adapter = lody_backend::ControlBackendPortAdapter::new(reject_convex);
     assert_eq!(
         reject_adapter
@@ -174,5 +182,14 @@ async fn desktop_offline_cold_start_knows_owner_isolates_other_users_and_clears_
             .cached_authenticated_user_id(),
         None,
         "server rejection (Unauthorized) must clear expected_user_id"
+    );
+
+    // 3. Confirmed signed-out host bridge (`Ok(None)`) reports `Unauthenticated` so local
+    //    workspace bootstrapping can proceed.
+    *host_bridge.cred.lock().unwrap() = None;
+    let signed_out = resolve_embedded_remote_sync(&reject_cfg, "machine-1", None, None).await;
+    assert!(
+        matches!(signed_out, EmbeddedRemoteSyncOutcome::Unauthenticated),
+        "confirmed signed-out desktop host must report Unauthenticated"
     );
 }

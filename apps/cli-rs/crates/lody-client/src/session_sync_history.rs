@@ -272,7 +272,14 @@ impl Batch {
             if root != "history" {
                 self.urgent |= matches!(
                     root,
-                    "mq" | "control" | "humanInputReceipts" | "cancelRequest"
+                    "mq" | "control"
+                        | "humanInputReceipts"
+                        | "cancelRequest"
+                        | "inputQueue"
+                        | "inputQueueHeads"
+                        | "inputQueueOffers"
+                        | "inputQueueClaims"
+                        | "inputQueueReceipts"
                 );
                 self.targets.insert(Target::Root(root.to_owned()));
                 continue;

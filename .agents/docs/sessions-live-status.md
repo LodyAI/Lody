@@ -7,6 +7,11 @@ pointer to this page live in
 [that directory's AGENTS.md](../../packages/components/src/components/sessions/AGENTS.md);
 this page is the full text of the rules summarised there.
 
+- For machines advertising `pendingInteractions` v1, `usePendingInteractions`
+  reads the executing CLI on open, reconnect, foreground and live status changes.
+  Presence and Inbox can prompt a refresh. The owner supplies the entire active
+  queue and receives decisions scoped to the exact request instance. Older
+  machines keep the history-based path. Read-only views remain history-only.
 - `floating-permission-request.tsx` owns the live permission/question queue and
   hidden-composer mobile keyboard lift/scroll. Pending question forms retain their
   local state by session and request identity; inactive forms remain hidden, inert,
@@ -35,8 +40,10 @@ this page is the full text of the rules summarised there.
   `liveSessionStatuses` map), not `SessionMeta.status` / `lastRunningSeen`.
   Session meta status is durable/historical state and can be stale until a write
   lands; presence is the single source for "is working now". The meta dispatch
-  pointers (`latestUserMsgId` / `lastHandledUserMsgId` / `processingUserMsgId`)
-  are CLI dispatch mechanics and must not drive UI either — a stale meta plane
+  pointers (`latestUserMsgId`, `lastHandledUserMsgId`, `processingUserMsgId`)
+  and [owner markers](../../apps/cli-rs/README.md#upgrade-and-rollback)
+  (`queueActivation`, `processingOwnedInputId`) also belong to dispatch.
+  They cannot establish live activity. A stale meta plane
   once left finished conversations showing "Starting…" forever. The one
   frontend-derived activity state is the dispatched-but-not-started window,
   read from the trailing `pending`/`seen` user turn in session history via
@@ -87,16 +94,41 @@ this page is the full text of the rules summarised there.
   (busy-send queue routing) shares the SAME time-bounded pre-start signal, so a
   stalled dispatch no longer holds the composer in a busy state either.
 
+## Versioned input status
+
+The [input delivery draft](../../specs/session-input-delivery.md) separates
+storage and execution. The [shared reader](../../packages/shared/src/session-input-delivery.ts)
+joins a hydrated user row to its revision, claim, current head and owner receipt.
+The local draft remains visible while those facts arrive separately, even if a
+reply arrives first. An applied Steer belongs to its original assistant. A
+refused Steer can wait for ordinary execution. Unknown delivery stays distinct
+from either outcome. Presence continues to describe the live session.
+
+## Concurrent legacy edits
+
+Legacy `mq` saves keep both the container and turn IDs. The renderer checks the
+[selected input](../../packages/components/src/lib/session-send-status.ts) before
+Send or Steer and again inside the [removal](../../packages/components/src/providers/workspace-writer-impl.ts).
+An edit observed after admission stays paused. When a remote deletion wins before
+the replicas meet, the editor can recover the prepared input from its [local
+copy](../notes/implemented/architecture/2026-10-13-backend-independent-send-acceptance.md#legacy-queue-edits).
+Only versioned host decisions can exclude a concurrent claim.
+
 ## Stop and retained queue drafts
 
 Stop pauses existing queue rows without removing their content or adding them to model context.
 The queue keeps editing and removal, and offers Send while idle. The first queued row
 and paused drafts offer Interrupt & Send whenever the latest assistant is unfinished,
 including when native Steer is available. A normal row keeps its ID and position
-until daemon promotion. A missing cancellation reply leaves the action retryable.
+until daemon promotion. For legacy rows a missing cancellation reply leaves the action retryable. A [versioned transfer](../../apps/cli-rs/README.md#versioned-queue-operations) keeps its source revision and original target until the owner decides.
 The [owner handles cleanup and queue wakeup](../../apps/cli/src/session/README.md#dead-turns).
-Explicitly
-sending a paused row creates a fresh input with its frozen configuration; other paused rows stay
-out of automatic dispatch even when a later message clears the Inbox pause. Host cancellation
-receipts remain final. The [Inbox decision](../notes/implemented/architecture/2026-10-12-operation-inbox.md)
+An explicit resend keeps the paused draft's configuration and gives it a separate,
+stable `queue-resend:` ID. Desktop and iOS send legacy `mq` rows through the same
+history and Steer paths, so a retry on either device can use the original receipt.
+Legacy Send and Steer keep the queue timestamp and the original human sender’s
+stored name. Paused items omit the old name. Roost compares the entire input record.
+Desktop chooses the path before saving the request. Versioned rows keep their
+revision-bound queue commands. Direct `dispatch` reserves that prefix for queue
+destinations. Other paused rows stay out of automatic dispatch even when a later
+message clears the Inbox pause. Host cancellation receipts remain final. The [Inbox decision](../notes/implemented/architecture/2026-10-12-operation-inbox.md)
 explains the split between retained drafts and retired execution eligibility.
