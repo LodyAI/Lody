@@ -6,6 +6,9 @@ Parent shared source contracts also apply.
 - Apply tool updates as sparse per-toolCallId patches; present content/locations
   lists replace the previous list. ACP content lists are replacements, never
   appends; dedupe replayed notifications.
+- Append assistant text and thought deltas verbatim, even when they repeat. Only
+  normalize cumulative text at a whole-message upsert with matching identity;
+  suppress restore replay at the session boundary, never by text overlap.
 - Merge terminal snapshots by overlap into one combined block. Apply the same
   [retention policy](../../../../.agents/notes/implemented/bug-fix/2026-10-22-bound-child-tool-history.md)
   to root and child tools after merging sparse fields. For ordinary live

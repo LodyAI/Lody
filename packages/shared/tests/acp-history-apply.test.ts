@@ -1,3 +1,4 @@
+import { compileSurface } from '../../genui/src/index';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -42,6 +43,7 @@ import {
   MAX_STORED_TERMINAL_OUTPUT_BYTES,
   applyMessageContentsBatch,
   applyNotificationOnHistory,
+  planAgentHistoryMutation,
 } from '../src/acp/history-apply';
 import {
   parseSessionNotification,
@@ -122,6 +124,51 @@ const ACP_NOTIFICATION_FIXTURES = [
 ] as const;
 
 describe('acp history apply', () => {
+  it('preserves GenUI source and append suffixes across ACP chunk boundaries', () => {
+    const source = `const rows = [
+  [
+    [1, 2]
+]
+]
+
+
+const options = {
+  label: {
+    title: "Totals"
+}
+}
+
+<Card><Text>{options.label.title}: {rows[0][0][1]}</Text></Card>`;
+    const lines = source.split(/(?<=\n)/);
+    for (const chunks of [
+      [source],
+      lines,
+      [...source],
+      [lines.slice(0, 3).join(''), ...lines.slice(3)],
+    ]) {
+      const notifications = chunks.map((text) =>
+        makeNotification({
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'card',
+          content: { type: 'text', text },
+        })
+      );
+      const planned = planAgentHistoryMutation(
+        [],
+        notifications.map((value) => ({ kind: 'notification', value }))
+      );
+      expect(planned.textAppends.map((append) => append.text)).toEqual(chunks.slice(1));
+      for (const append of planned.textAppends) {
+        expect(append.previous + append.text).toBe(append.value);
+      }
+      const items = planned.history[0]?.items as MessageContent[];
+      expect(items).toEqual([{ type: 'text', text: source }]);
+      const card = items[0];
+      if (card?.type !== 'text') throw new Error('Missing GenUI source');
+      expect(compileSurface(card.text).diagnostics).toEqual([]);
+    }
+  });
+
   it('preserves phase boundaries across batches, tags, and legacy metadata', () => {
     const chunk = (text: string, meta?: object) =>
       makeNotification({

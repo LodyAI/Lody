@@ -1846,6 +1846,39 @@ describe('MessageHandler ACP batching', () => {
     }
   );
 
+  it('drops restore replay but persists identical live chunks across flushes', async () => {
+    const sessionId = 'restore-replay' as SessionId;
+    const { repo, docs, handler } = await createHandlerHarness([sessionId]);
+    const doc = docs.get(sessionId);
+    if (!doc) throw new Error('Missing synthetic doc');
+    const host = handler as unknown as {
+      store: SessionTransientStore;
+      beginConversationTurn(id: SessionId): string;
+      enqueueACPUpdate(id: SessionId, update: AcpSessionNotification): void;
+      flushACPUpdatesNow(id: SessionId): Promise<void>;
+    };
+    const enqueue = (text: string) =>
+      host.enqueueACPUpdate(sessionId, {
+        sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } },
+      });
+    try {
+      host.beginConversationTurn(sessionId);
+      enqueue('const rows = [\n  [1]\n');
+      await host.flushACPUpdatesNow(sessionId);
+      host.store.beginAcpReplaySuppression(sessionId);
+      enqueue('const rows = [\n');
+      enqueue('  [1]\n');
+      host.store.endAcpReplaySuppression(sessionId);
+      enqueue(']\n');
+      await host.flushACPUpdatesNow(sessionId);
+      expect((await doc.sessionData.history.readAll()).flatMap(readItems)).toEqual([
+        { type: 'text', text: 'const rows = [\n  [1]\n]\n' },
+      ]);
+    } finally {
+      await destroyRepoOnRealTimers(repo);
+    }
+  });
   it('keeps content through flush and isolates next-turn, late and suppressed events', async () => {
     const sessionId = 'observations' as SessionId;
     const { repo, handler } = await createHandlerHarness([sessionId]);

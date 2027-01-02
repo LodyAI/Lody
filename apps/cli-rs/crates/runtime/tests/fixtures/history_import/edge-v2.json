@@ -176,6 +176,17 @@
   {
    "sessionId": "edge-2",
    "update": {
+    "sessionUpdate": "agent_thought_chunk",
+    "messageId": "th",
+    "content": {
+     "type": "text",
+     "text": "de"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
     "sessionUpdate": "agent_thought",
     "messageId": "th",
     "content": [

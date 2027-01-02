@@ -310,22 +310,30 @@ const flattenTextContent = (blocks: readonly DomainContentBlock[] | undefined): 
   return text;
 };
 
-const isRedundantStreamedSnapshot = (
+// Only a whole-message upsert has a known origin in the stored message. A chunk
+// with the same messageId is still a delta, even if it repeats the entire text.
+const streamedSnapshotSuffix = (
   previous: StoredMessageEntity | undefined,
   next: StoredMessageEntity
-): boolean => {
-  if (!previous) return false;
-  if (previous.role !== next.role || previous.phase !== next.phase) return false;
-  if (JSON.stringify(previous.meta ?? null) !== JSON.stringify(next.meta ?? null)) return false;
+): string | undefined => {
+  if (!previous || previous.role !== next.role || previous.phase !== next.phase) return;
   const prevText = flattenTextContent(previous.content);
   const nextText = flattenTextContent(next.content);
-  return prevText !== null && prevText === nextText;
+  if (prevText === null || nextText === null) return;
+  if (next.role === 'assistant' || next.role === 'thought') {
+    return nextText.startsWith(prevText) ? nextText.slice(prevText.length) : undefined;
+  }
+  return prevText === nextText &&
+    JSON.stringify(previous.meta ?? null) === JSON.stringify(next.meta ?? null)
+    ? ''
+    : undefined;
 };
 
 const mergeMeta = (
   previous: Record<string, unknown> | undefined,
   incoming: Record<string, unknown> | null | undefined
-): Record<string, unknown> | undefined => applyMetaKeyPatch(previous ?? null, incoming) ?? undefined;
+): Record<string, unknown> | undefined =>
+  applyMetaKeyPatch(previous ?? null, incoming) ?? undefined;
 
 /** Pure RFC 4648 base64 decoder with zero Node or browser-global dependencies. */
 const BASE64_LOOKUP = (() => {
@@ -721,11 +729,19 @@ export const applyDomainEventToEntityStore = (
       };
       session.messages.set(event.messageId, entity);
 
-      if (event.content !== undefined && (event.content === null || event.content.length === 0)) {
-        return { kind: 'none' };
-      }
-      if (entity.content.length === 0 || isRedundantStreamedSnapshot(previous, entity)) {
-        return { kind: 'none' };
+      if (entity.content.length === 0) return { kind: 'none' };
+      const suffix = streamedSnapshotSuffix(previous, entity);
+      if (suffix === '') return { kind: 'none' };
+      if (suffix !== undefined) {
+        return {
+          kind: 'message_delta',
+          scope: event.scope,
+          role: entity.role,
+          messageId: entity.messageId,
+          block: { type: 'text', text: suffix },
+          phase: entity.phase,
+          meta: entity.meta,
+        };
       }
       return { kind: 'message_snapshot', scope: event.scope, entity };
     }
