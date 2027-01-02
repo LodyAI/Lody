@@ -1,0 +1,403 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer as createHttpServer } from 'node:http'
+import { createServer as createNetServer } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import {
+  buildMergedTimeline,
+  formatRerunCommand,
+  waitForCondition
+} from './diagnostics.mts'
+import {
+  createExternalTunnelProxyGroup,
+  loadExternalBackendConfig,
+  provisionExternalAccount,
+  signInAndResolvePlaintextWorkspace
+} from './external-backend.mts'
+import { createFaultProxy } from './fault-proxy.mts'
+import {
+  checkBackendLiveness,
+  checkSystemResources,
+  diffBuildArtifacts,
+  snapshotBuildArtifacts
+} from './preflight.mts'
+import { redactText, redactValue, sanitizeRequestPath } from './redact.mts'
+import { createSeededRng, deriveCaseSeed } from './rng.mts'
+
+test('per-case seed is identical whether run alone or in a suite and PRNG is deterministic', () => {
+  const s1 = deriveCaseSeed('round-42', 'offline create session')
+  const s2 = deriveCaseSeed('round-42', 'offline create session')
+  const s3 = deriveCaseSeed('round-42', 'other case')
+  assert.equal(s1, s2)
+  assert.notEqual(s1, s3)
+
+  const a = createSeededRng(s1)
+  const b = createSeededRng(s1)
+  assert.equal(a.uuid(), b.uuid())
+  assert.equal(a.token('offline'), b.token('offline'))
+  assert.deepEqual(a.shuffle([1, 2, 3, 4, 5]), b.shuffle([1, 2, 3, 4, 5]))
+})
+
+test('redaction strips tokens, passwords, cookies, query secrets, and emails', () => {
+  const raw =
+    'Authorization: Bearer abcdefghij123456 token=lody_cli_0123456789abcdef email=alice@example.com {"password":"secret-value","nested":{"apiKey":"k-123"}}'
+  const out = redactText(raw)
+  assert.ok(!out.includes('abcdefghij123456'))
+  assert.ok(!out.includes('lody_cli_0123456789abcdef'))
+  assert.ok(!out.includes('alice@example.com'))
+  assert.ok(!out.includes('secret-value'))
+  assert.ok(out.includes('[REDACTED_EMAIL]'))
+
+  assert.equal(
+    sanitizeRequestPath('/api/stream?cursor=12&token=supersecret&foo=bar'),
+    '/api/stream?cursor=12&token=[REDACTED_TOKEN]&foo=bar'
+  )
+
+  const redacted = redactValue({
+    email: 'bob@example.org',
+    password: 'pw',
+    nested: { cliToken: 'lody_cli_zzzzzzzz', ok: true }
+  }) as Record<string, unknown>
+  assert.equal(redacted.email, '[REDACTED_EMAIL]')
+  assert.equal(redacted.password, '[REDACTED_PASSWORD]')
+  assert.deepEqual(redacted.nested, { cliToken: '[REDACTED_TOKEN]', ok: true })
+})
+
+test('FaultProxy uses kernel-assigned port, logs requests without secrets, and triggers/replays by event count', async () => {
+  const hits: string[] = []
+  const upstream = createHttpServer((req, res) => {
+    hits.push(req.url ?? '/')
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true }))
+  })
+  await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+  const addr = upstream.address()
+  assert.ok(addr && typeof addr !== 'string')
+
+  const proxy = await createFaultProxy(() => addr.port, {
+    initialRules: [
+      { id: 'drop-2nd-submit', match: { method: 'POST', pathPrefix: '/api/mutation' }, afterCount: 2, count: 1, action: 'http_503' }
+    ]
+  })
+  try {
+    assert.ok(proxy.port > 0)
+    const r1 = await fetch(`${proxy.url}/api/mutation?token=secret123`, { method: 'POST' })
+    const r2 = await fetch(`${proxy.url}/api/mutation?token=secret123`, { method: 'POST' })
+    const r3 = await fetch(`${proxy.url}/api/mutation?token=secret123`, { method: 'POST' })
+    assert.equal(r1.status, 200)
+    assert.equal(r2.status, 503)
+    assert.equal(r3.status, 200)
+    assert.equal(hits.length, 2)
+
+    const reqLog = proxy.getRequestLog()
+    assert.equal(reqLog.length, 3)
+    assert.ok(reqLog.every((entry) => !entry.path.includes('secret123')))
+    assert.equal(reqLog[1]!.faultAction, 'rule:drop-2nd-submit:http_503')
+
+    const recorded = proxy.getFaultLog()
+    assert.equal(recorded.length, 1)
+    assert.equal(recorded[0]!.matchCount, 2)
+
+    // Replay on a fresh proxy should fail the 2nd matching POST identically.
+    const replayProxy = await createFaultProxy(() => addr.port)
+    try {
+      replayProxy.loadReplay(recorded)
+      assert.equal((await fetch(`${replayProxy.url}/api/mutation`, { method: 'POST' })).status, 200)
+      assert.equal((await fetch(`${replayProxy.url}/api/mutation`, { method: 'POST' })).status, 503)
+      assert.equal((await fetch(`${replayProxy.url}/api/mutation`, { method: 'POST' })).status, 200)
+    } finally {
+      await replayProxy.close()
+    }
+  } finally {
+    await proxy.close()
+    await new Promise<void>((resolve) => upstream.close(() => resolve()))
+  }
+})
+
+test('merged timeline identifies session-new stall when input/submit succeeded and prompt-start never arrived', () => {
+  const base = 1_700_000_000_000
+  const { events, diagnosis } = buildMergedTimeline({
+    referenceTsMs: base + 42_000,
+    uiEvents: [
+      {
+        tsMs: base,
+        tsIso: new Date(base).toISOString(),
+        source: 'ui',
+        stage: 'ui_send_click',
+        sessionId: 'sess-1',
+        marker: 'new-offline'
+      }
+    ],
+    daemonLines: [
+      JSON.stringify({
+        timestamp: new Date(base + 200).toISOString(),
+        target: 'lody_diagnostics::pipeline',
+        fields: { stage: 'input_submit', session_id: 'sess-1', input_id: 'inp-1', receipt: 'Accepted' }
+      })
+    ],
+    acpEvents: [
+      { ts_ms: base + 1_000, pid: 100, event: 'session-new', session_id: 'acp-sess-1' }
+    ]
+  })
+
+  assert.equal(events.length, 3)
+  assert.ok(diagnosis.summary.includes('session-new'))
+  assert.ok(diagnosis.summary.includes('41.0s'))
+  assert.ok(diagnosis.primaryStall?.missingStages.includes('prompt-start'))
+})
+
+test('waitForCondition timeout reports what was waited for and actual state snapshot', async () => {
+  await assert.rejects(
+    () =>
+      waitForCondition('ACP prompt-start for marker=m1', () => false, {
+        timeoutMs: 30,
+        pollMs: 10,
+        getState: () => ({ lastAcpEvent: 'session-new', offline: false })
+      }),
+    (err: Error) => {
+      assert.ok(err.message.includes('ACP prompt-start for marker=m1'))
+      assert.ok(err.message.includes('session-new'))
+      assert.ok(err.message.includes('budget 30ms'))
+      return true
+    }
+  )
+})
+
+test('formatRerunCommand contains seed, backend, spec, grep, binaries, commit, and replay path', () => {
+  const cmd = formatRerunCommand({
+    seed: 'seed-123',
+    backend: 'mock',
+    spec: 'main-desktop-cloud-recovery.spec.ts',
+    grep: 'a new conversation started before a disconnect is delivered exactly once',
+    appServerBin: '/bins/lody-app-server',
+    rustCliBin: '/bins/lody',
+    scriptedAcpBin: '/bins/lody-scripted-acp',
+    electronDir: '/app/electron',
+    commit: '5dec082a7f',
+    replayFaultsPath: '/artifacts/fault-sequence.json'
+  })
+  for (const part of [
+    '--seed',
+    'seed-123',
+    '--backend',
+    'mock',
+    '--spec',
+    'main-desktop-cloud-recovery.spec.ts',
+    '--grep',
+    '--app-server-bin',
+    '--rust-cli-bin',
+    '--scripted-acp-bin',
+    '--electron-dir',
+    '--commit',
+    '5dec082a7f',
+    '--replay-faults',
+    '/artifacts/fault-sequence.json'
+  ]) {
+    assert.ok(cmd.includes(part), `missing ${part} in ${cmd}`)
+  }
+})
+
+test('external config loader validates required fields and provisions fresh account via accountCommand', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lody-ext-cfg-'))
+  try {
+    const caFile = join(dir, 'ca.pem')
+    writeFileSync(caFile, 'DUMMY-CA', 'utf8')
+    const cfgPath = join(dir, 'external.json')
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        web: 'https://127.0.0.1:4100',
+        convex: 'https://127.0.0.1:4101',
+        auth: 'https://127.0.0.1:4102',
+        streams: 'https://127.0.0.1:4103',
+        worker: 'https://127.0.0.1:4104',
+        caFile,
+        accountCommand: [
+          process.execPath,
+          '-e',
+          'console.log(JSON.stringify({email:"fresh@lody.test",password:"pw-1"}))'
+        ]
+      }),
+      'utf8'
+    )
+    const cfg = loadExternalBackendConfig(cfgPath)
+    assert.equal(cfg.convex, 'https://127.0.0.1:4101')
+    const acc = await provisionExternalAccount(cfg)
+    assert.equal(acc.source, 'command')
+    assert.equal(acc.email, 'fresh@lody.test')
+    assert.equal(acc.password, 'pw-1')
+
+    const cmd = formatRerunCommand({
+      seed: 's1',
+      backend: 'external',
+      externalConfigPath: cfgPath,
+      spec: 'main-desktop-cloud.spec.ts',
+      grep: 'case',
+      appServerBin: '/a',
+      rustCliBin: '/b',
+      scriptedAcpBin: '/c',
+      electronDir: '/d',
+      commit: 'abc'
+    })
+    assert.ok(cmd.includes('--external-config'))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('external 4-port TCP passthrough proxy drops all 4 endpoints together and supports offline switch', async () => {
+  const servers: ReturnType<typeof createNetServer>[] = []
+  const ports: number[] = []
+  for (let i = 0; i < 4; i += 1) {
+    const s = createNetServer((sock) => {
+      sock.on('data', (chunk) => sock.write(chunk))
+    })
+    await new Promise<void>((resolve) => s.listen(0, '127.0.0.1', resolve))
+    const addr = s.address()
+    assert.ok(addr && typeof addr !== 'string')
+    servers.push(s)
+    ports.push(addr.port)
+  }
+
+  const tunnel = await createExternalTunnelProxyGroup({
+    convex: `https://127.0.0.1:${ports[0]}`,
+    auth: `https://127.0.0.1:${ports[1]}`,
+    streams: `https://127.0.0.1:${ports[2]}`,
+    worker: `https://127.0.0.1:${ports[3]}`
+  })
+  try {
+    assert.equal(new Set(Object.values(tunnel.ports)).size, 4)
+    // Verify live check sees all 4 upstream endpoints alive.
+    const live = await checkBackendLiveness([
+      { name: 'convex', url: tunnel.urls.convex },
+      { name: 'auth', url: tunnel.urls.auth },
+      { name: 'streams', url: tunnel.urls.streams },
+      { name: 'worker', url: tunnel.urls.worker }
+    ])
+    assert.equal(live.ok, true)
+
+    tunnel.setOffline(true, 'simultaneous-cut')
+    assert.equal(tunnel.isOffline(), true)
+    const { createConnection } = await import('node:net')
+    for (const key of ['convex', 'auth', 'streams', 'worker'] as const) {
+      await new Promise<void>((resolve) => {
+        const sock = createConnection({ host: '127.0.0.1', port: tunnel.ports[key] })
+        sock.once('close', () => resolve())
+        sock.once('error', () => resolve())
+      })
+    }
+    assert.ok(tunnel.getDroppedOrRejected() >= 4)
+    assert.equal(tunnel.getFaultLog().length, 1)
+  } finally {
+    await tunnel.close()
+    await Promise.all(servers.map((s) => new Promise<void>((resolve) => s.close(() => resolve()))))
+  }
+})
+
+test('external sign-in resolves default plaintext workspace and rejects non-plaintext', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lody-ext-auth-'))
+  let mode = 'plaintext'
+  let seenOrigin = ''
+  const authServer = createHttpServer((req, res) => {
+    seenOrigin = String(req.headers.origin ?? '')
+    if (req.url === '/api/auth/sign-in/email' && req.method === 'POST') {
+      res
+        .writeHead(200, {
+          'content-type': 'application/json',
+          'set-cookie': 'better-auth.session_token=tok123; Path=/; HttpOnly'
+        })
+        .end(JSON.stringify({ ok: true }))
+      return
+    }
+    if (req.url === '/api/auth/organization/list' && req.method === 'GET') {
+      assert.ok(String(req.headers.cookie ?? '').includes('better-auth.session_token=tok123'))
+      res
+        .writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify([{ id: 'org-1', slug: 'ws-one', contentMode: mode }]))
+      return
+    }
+    res.writeHead(404).end()
+  })
+  await new Promise<void>((resolve) => authServer.listen(0, '127.0.0.1', resolve))
+  const addr = authServer.address()
+  assert.ok(addr && typeof addr !== 'string')
+  const caFile = join(dir, 'ca.pem')
+  writeFileSync(caFile, 'DUMMY-CA', 'utf8')
+  try {
+    const ws = await signInAndResolvePlaintextWorkspace({
+      authUrl: `http://127.0.0.1:${addr.port}`,
+      webOrigin: 'https://127.0.0.1:4100',
+      caFile,
+      email: 'u@lody.test',
+      password: 'pw'
+    })
+    assert.equal(seenOrigin, 'https://127.0.0.1:4100')
+    assert.deepEqual(ws, { workspaceId: 'org-1', workspaceSlug: 'ws-one', contentMode: 'plaintext' })
+
+    mode = 'encrypted'
+    await assert.rejects(
+      () =>
+        signInAndResolvePlaintextWorkspace({
+          authUrl: `http://127.0.0.1:${addr.port}`,
+          webOrigin: 'https://127.0.0.1:4100',
+          caFile,
+          email: 'u@lody.test',
+          password: 'pw'
+        }),
+      /plaintext/
+    )
+  } finally {
+    await new Promise<void>((resolve) => authServer.close(() => resolve()))
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('preflight artifact hash snapshot detects missing or modified build outputs and resource thresholds', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lody-preflight-'))
+  try {
+    const electronDir = join(dir, 'electron')
+    mkdirSync(join(electronDir, 'out/main'), { recursive: true })
+    mkdirSync(join(electronDir, 'out/preload'), { recursive: true })
+    mkdirSync(join(electronDir, 'out/renderer'), { recursive: true })
+    mkdirSync(join(electronDir, 'src/renderer/src/generated/lody-next-wasm'), { recursive: true })
+    writeFileSync(join(electronDir, 'out/main/index.js'), 'main-v1')
+    writeFileSync(join(electronDir, 'out/preload/index.js'), 'preload-v1')
+    writeFileSync(join(electronDir, 'out/renderer/index.html'), '<html></html>')
+    writeFileSync(join(electronDir, 'src/renderer/src/generated/lody-next-wasm/lody_next_wasm_bg.wasm'), 'wasm')
+    const binA = join(dir, 'lody-app-server')
+    const binB = join(dir, 'lody')
+    const binC = join(dir, 'lody-scripted-acp')
+    writeFileSync(binA, 'a')
+    writeFileSync(binB, 'b')
+    writeFileSync(binC, 'c')
+
+    const before = await snapshotBuildArtifacts({
+      electronDir,
+      appServerBin: binA,
+      rustCliBin: binB,
+      scriptedAcpBin: binC
+    })
+    assert.equal(before.every((x) => x.exists), true)
+
+    // Mutate one file and delete another mid-run.
+    writeFileSync(join(electronDir, 'out/main/index.js'), 'main-v2')
+    rmSync(binC)
+    const after = await snapshotBuildArtifacts({
+      electronDir,
+      appServerBin: binA,
+      rustCliBin: binB,
+      scriptedAcpBin: binC
+    })
+    const diff = diffBuildArtifacts(before, after)
+    assert.equal(diff.missingBefore.length, 0)
+    assert.equal(diff.missingAfter.length, 1)
+    assert.equal(diff.changed.length, 2)
+
+    const lowMem = checkSystemResources({ diskPath: dir, minFreeMemMb: 999_999_999, minFreeDiskMb: 1 })
+    assert.equal(lowMem.ok, false)
+    assert.ok(lowMem.issues.some((i) => i.includes('memory')))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
