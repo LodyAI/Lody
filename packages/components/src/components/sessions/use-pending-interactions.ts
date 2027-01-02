@@ -23,6 +23,7 @@ interface Source {
   userId?: string | null;
   historyBackend?: string;
   supported: boolean;
+  holdSupported?: boolean;
   visible: boolean;
   connection: string;
   status?: string;
@@ -36,12 +37,20 @@ export interface InteractionQueue {
   failed: boolean;
   retry: () => void;
   respond: (entry: PendingPermission, outcome: PermissionOutcome) => Promise<void>;
+  hold: (entry: PendingPermission) => void;
+  isHeld: (entry: PendingPermission) => boolean;
 }
 
 /** The watch opens before a new conversation exists, and ends with the connection. */
 const WATCH_REOPEN_MS = [500, 1_000, 2_000, 5_000];
 
-type Snapshot = { target: object; pending: PendingPermission[]; failed: boolean };
+type Snapshot = { scopeKey: string; pending: PendingPermission[]; failed: boolean };
+
+// A canonical row's token changes when its watch reopens; the request id does not.
+const entryHoldKey = (entry: PendingPermission): string =>
+  entry.bindingToken
+    ? entry.permission.requestId
+    : (entry.interactionId ?? entry.permission.requestId);
 
 function mapOutcomeToCanonicalAnswer(outcome: PermissionOutcome): {
   answer: CanonicalInteractionAnswer;
@@ -124,12 +133,14 @@ export function usePendingInteractions({
   userId,
   historyBackend,
   supported,
+  holdSupported = false,
   visible,
   connection,
   status,
   awaitingUserSince,
 }: Source): InteractionQueue | undefined {
   const [canonicalFallbackKey, setCanonicalFallbackKey] = useState<string | null>(null);
+  const scopeKey = `${machineId}\0${sessionId}`;
   const targetKey = runtime ? `${runtime.workspaceId}:${sessionId}:${machineId}` : '';
 
   const canonicalTarget = useMemo(() => {
@@ -151,22 +162,43 @@ export function usePendingInteractions({
     return { dataTransport, inputTransport, sessionId, workspaceId: runtime.workspaceId };
   }, [supported, runtime, historyBackend, canonicalFallbackKey, targetKey, sessionId]);
 
-  const legacyTarget = useMemo(() => {
-    if (canonicalTarget) return null;
-    const send = runtime?.requestSessionInteractions;
-    return supported && send ? { send, machineId, sessionId, userId: userId ?? '' } : null;
-  }, [canonicalTarget, runtime, machineId, sessionId, userId, supported]);
+  const send = runtime?.requestSessionInteractions;
+  const sendRef = useRef(send);
+  sendRef.current = send;
+  const userIdRef = useRef(userId ?? '');
+  userIdRef.current = userId ?? '';
+  const legacyActive = Boolean(!canonicalTarget && supported && send);
+  const legacyTarget = useMemo(
+    () => (legacyActive ? { machineId, sessionId } : null),
+    [legacyActive, machineId, sessionId]
+  );
 
   const activeTarget = canonicalTarget ?? legacyTarget;
+  // The two sources identify a request differently, so one never reuses the other's rows.
+  const sourceKey = canonicalTarget ? `canonical\0${scopeKey}` : scopeKey;
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const [revision, bump] = useState(0);
   const retry = useCallback(() => bump((n) => n + 1), []);
-  const current = activeTarget && snapshot?.target === activeTarget ? snapshot : undefined;
+  const current = activeTarget && snapshot?.scopeKey === sourceKey ? snapshot : undefined;
   const hasPending = !!current?.pending.length;
   const waiting = status === 'requestPermission' || (!status && !!awaitingUserSince);
   const sequence = useRef(0);
   const reopenAttempts = useRef(0);
   const lastAttempt = useRef<{ key: string; reply: InteractionReply } | null>(null);
+  const [heldState, setHeldState] = useState<{ scopeKey: string; keys: ReadonlySet<string> }>(
+    () => ({
+      scopeKey,
+      keys: new Set(),
+    })
+  );
+  const holdSentRef = useRef<{ scopeKey: string; ids: Set<string> }>({
+    scopeKey,
+    ids: new Set(),
+  });
+  if (holdSentRef.current.scopeKey !== scopeKey) {
+    holdSentRef.current = { scopeKey, ids: new Set() };
+  }
+  const heldKeys = heldState.scopeKey === scopeKey ? heldState.keys : undefined;
 
   useEffect(() => {
     if (!canonicalTarget || !visible) return;
@@ -188,7 +220,7 @@ export function usePendingInteractions({
       if (stopped) return;
       reopenAttempts.current = 0;
       const pending = items.map(projectCanonicalInteractionRow);
-      setSnapshot({ target: canonicalTarget, pending, failed: false });
+      setSnapshot({ scopeKey: sourceKey, pending, failed: false });
     };
     void canonicalTarget.dataTransport
       .watchInteractions(canonicalTarget.sessionId, (event) => {
@@ -198,17 +230,17 @@ export function usePendingInteractions({
         } else if (event.kind === 'upsert') {
           const incoming = event.items.map(projectCanonicalInteractionRow);
           setSnapshot((prev) => {
-            const base = prev?.target === canonicalTarget ? prev.pending : [];
+            const base = prev?.scopeKey === sourceKey ? prev.pending : [];
             const byReq = new Map(base.map((item) => [item.permission.requestId, item]));
             for (const row of incoming) {
               byReq.set(row.permission.requestId, row);
             }
-            return { target: canonicalTarget, pending: [...byReq.values()], failed: false };
+            return { scopeKey: sourceKey, pending: [...byReq.values()], failed: false };
           });
         } else if (event.kind === 'closed' || event.kind === 'invalidated') {
           setSnapshot((prev) => ({
-            target: canonicalTarget,
-            pending: prev?.target === canonicalTarget ? prev.pending : [],
+            scopeKey: sourceKey,
+            pending: prev?.scopeKey === sourceKey ? prev.pending : [],
             failed: true,
           }));
           reopen();
@@ -229,8 +261,8 @@ export function usePendingInteractions({
             return;
           }
           setSnapshot((prev) => ({
-            target: canonicalTarget,
-            pending: prev?.target === canonicalTarget ? prev.pending : [],
+            scopeKey: sourceKey,
+            pending: prev?.scopeKey === sourceKey ? prev.pending : [],
             failed: true,
           }));
           reopen();
@@ -242,7 +274,7 @@ export function usePendingInteractions({
       clearTimeout(reopenTimer);
       closeHandle();
     };
-  }, [canonicalTarget, visible, connection, revision, targetKey, retry]);
+  }, [canonicalTarget, sourceKey, visible, connection, revision, targetKey, retry]);
 
   useEffect(() => {
     if (!legacyTarget || !visible) return;
@@ -250,17 +282,20 @@ export function usePendingInteractions({
     let timer: ReturnType<typeof setTimeout> | undefined;
     let reading = false;
     const refresh = async () => {
-      if (stopped || reading || document.hidden) return;
+      const requestSend = sendRef.current;
+      if (stopped || reading || document.hidden || !requestSend) return;
       clearTimeout(timer);
       reading = true;
       const ticket = ++sequence.current;
       let failed = false;
       try {
-        const result = await legacyTarget.send(
+        const result = await requestSend(
           legacyTarget.machineId,
           legacyTarget.sessionId,
-          legacyTarget.userId,
-          { action: 'list' }
+          userIdRef.current,
+          {
+            action: 'list',
+          }
         );
         if (
           stopped ||
@@ -278,13 +313,13 @@ export function usePendingInteractions({
             askQuestionMeta: parseAskUserQuestionPermissionMeta(toolCall.permissionRequest._meta),
           })
         );
-        setSnapshot({ target: legacyTarget, pending, failed: false });
+        setSnapshot({ scopeKey: sourceKey, pending, failed: false });
       } catch {
         failed = true;
         if (!stopped && ticket === sequence.current) {
           setSnapshot((prev) => ({
-            target: legacyTarget,
-            pending: prev?.target === legacyTarget ? prev.pending : [],
+            scopeKey: sourceKey,
+            pending: prev?.scopeKey === sourceKey ? prev.pending : [],
             failed: true,
           }));
         }
@@ -306,7 +341,53 @@ export function usePendingInteractions({
       window.removeEventListener('online', refresh);
       document.removeEventListener('visibilitychange', refresh);
     };
-  }, [legacyTarget, visible, connection, status, revision, waiting, awaitingUserSince, hasPending]);
+  }, [
+    legacyTarget,
+    sourceKey,
+    visible,
+    connection,
+    status,
+    revision,
+    waiting,
+    awaitingUserSince,
+    hasPending,
+  ]);
+
+  const hold = useCallback(
+    (entry: PendingPermission) => {
+      const key = entryHoldKey(entry);
+      setHeldState((prev) => {
+        if (prev.scopeKey === scopeKey && prev.keys.has(key)) return prev;
+        const next = prev.scopeKey === scopeKey ? new Set(prev.keys) : new Set<string>();
+        next.add(key);
+        return { scopeKey, keys: next };
+      });
+      const requestSend = sendRef.current;
+      if (!holdSupported || !legacyTarget || !requestSend || !entry.interactionId) return;
+      const interactionId = entry.interactionId;
+      const sent = holdSentRef.current;
+      if (sent.ids.has(interactionId)) return;
+      sent.ids.add(interactionId);
+      void requestSend(legacyTarget.machineId, legacyTarget.sessionId, userIdRef.current, {
+        action: 'hold',
+        hold: {
+          interactionId,
+          turnId: entry.turnId,
+          requestId: entry.permission.requestId,
+        },
+      }).catch(() => {
+        if (holdSentRef.current.scopeKey === scopeKey) {
+          holdSentRef.current.ids.delete(interactionId);
+        }
+      });
+    },
+    [holdSupported, scopeKey, legacyTarget]
+  );
+
+  const isHeld = useCallback(
+    (entry: PendingPermission) => heldKeys?.has(entryHoldKey(entry)) ?? false,
+    [heldKeys]
+  );
 
   const respond = useCallback(
     async (entry: PendingPermission, outcome: PermissionOutcome) => {
@@ -316,33 +397,47 @@ export function usePendingInteractions({
         canonicalTarget.inputTransport.respondInteraction
       ) {
         const { answer, meta } = mapOutcomeToCanonicalAnswer(outcome);
-        const result = await canonicalTarget.inputTransport.respondInteraction({
-          sessionId: canonicalTarget.sessionId,
-          requestId: entry.permission.requestId,
-          bindingToken: entry.bindingToken,
-          answer,
-          ...(meta !== undefined ? { meta } : {}),
-        });
-        setSnapshot((prev) =>
-          prev?.target === canonicalTarget
-            ? {
-                ...prev,
-                pending: prev.pending.filter((item) => item.bindingToken !== entry.bindingToken),
-              }
-            : prev
-        );
-        if (
-          result.outcome === 'stale' ||
-          result.outcome === 'expired' ||
-          result.outcome === 'withdrawn'
-        ) {
-          throw new Error('Interaction already closed');
+        let result:
+          | Awaited<
+              ReturnType<NonNullable<typeof canonicalTarget.inputTransport.respondInteraction>>
+            >
+          | undefined;
+        try {
+          result = await canonicalTarget.inputTransport.respondInteraction({
+            sessionId: canonicalTarget.sessionId,
+            requestId: entry.permission.requestId,
+            bindingToken: entry.bindingToken,
+            answer,
+            ...(meta !== undefined ? { meta } : {}),
+          });
+        } catch (error) {
+          if (!isCanonicalUnsupportedError(error)) throw error;
+          setCanonicalFallbackKey(targetKey);
         }
-        return;
+        if (result) {
+          setSnapshot((prev) =>
+            prev?.scopeKey === sourceKey
+              ? {
+                  ...prev,
+                  pending: prev.pending.filter((item) => item.bindingToken !== entry.bindingToken),
+                }
+              : prev
+          );
+          if (
+            result.outcome === 'stale' ||
+            result.outcome === 'expired' ||
+            result.outcome === 'withdrawn'
+          ) {
+            throw new Error('Interaction already closed');
+          }
+          return;
+        }
       }
 
+      const requestSend = sendRef.current;
       const { interactionId, turnId, permission, toolCall } = entry;
-      if (!legacyTarget || !interactionId) throw new Error('Missing interaction owner');
+      if (!activeTarget || !requestSend || !interactionId)
+        throw new Error('Missing interaction owner');
       const requestId = permission.requestId;
       const key = JSON.stringify([interactionId, outcome]);
       let reply = lastAttempt.current?.key === key ? lastAttempt.current.reply : null;
@@ -371,7 +466,7 @@ export function usePendingInteractions({
         lastAttempt.current = { key, reply };
       }
       try {
-        const result = await legacyTarget.send(machineId, sessionId, legacyTarget.userId, {
+        const result = await requestSend(machineId, sessionId, userIdRef.current, {
           action: 'respond',
           reply,
         });
@@ -385,10 +480,13 @@ export function usePendingInteractions({
         lastAttempt.current = null;
         ++sequence.current;
         setSnapshot((prev) =>
-          prev?.target === legacyTarget
+          prev?.scopeKey === sourceKey
             ? {
                 ...prev,
-                pending: prev.pending.filter((item) => item.interactionId !== interactionId),
+                pending: prev.pending.filter(
+                  (item) =>
+                    item.interactionId !== interactionId && item.permission.requestId !== requestId
+                ),
               }
             : prev
         );
@@ -397,7 +495,7 @@ export function usePendingInteractions({
         retry();
       }
     },
-    [canonicalTarget, legacyTarget, machineId, runtime, sessionId, retry]
+    [activeTarget, canonicalTarget, machineId, runtime, sessionId, sourceKey, targetKey, retry]
   );
 
   return activeTarget
@@ -408,6 +506,8 @@ export function usePendingInteractions({
         failed: !!current?.failed,
         retry,
         respond,
+        hold,
+        isHeld,
       }
     : undefined;
 }

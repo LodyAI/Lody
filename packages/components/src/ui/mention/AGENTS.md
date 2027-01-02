@@ -13,6 +13,9 @@ Code outside reads and writes text and caret only through `composer-input.ts`.
 
 ## Invariants
 
+- Hidden quote prefixes count toward source offsets. Paragraph boundaries and
+  line breaks each represent one newline.
+
 - `onMentionAdd` rejects disabled registered items before any text/range mutation;
   filtering them from keyboard navigation alone is insufficient.
 - Row clicks restore focus and the saved selection before starting preparation:

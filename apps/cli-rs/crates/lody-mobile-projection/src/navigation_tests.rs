@@ -766,3 +766,79 @@ fn bot_sessions_leave_active_navigation_but_stay_in_the_archive() {
     );
     assert!(archive.locate("s-bot-chat", None).unwrap().is_none());
 }
+
+#[test]
+fn nav_pr_summary_reads_pull_request_state_unlinks_lifecycle_and_url_number() {
+    let unlinked_url = "https://github.com/acme/web/pull/10";
+    let active_url = "https://github.com/acme/web/pull/42";
+    let meta_row = NavSessionMeta::from_meta_map(
+        "s-pr-state",
+        json!({
+            "machineId": "m-local",
+            "title": "PR checks",
+            "userId": "u-me",
+            "status": "idle",
+            "createdAt": NOW_MS - HOUR_MS,
+            "lastMessageAt": NOW_MS - 1_000,
+            "pullRequests": [
+                { "url": unlinked_url, "status": "open" },
+                { "url": active_url, "status": "open" }
+            ],
+            "pullRequestState": {
+                active_url: { "s": "f", "m": "c" }
+            },
+            "prLink:https://github.com/acme/web/pull/10": { "k": "u", "o": "u", "t": 100 }
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .unwrap();
+
+    let pr = meta_row.pr.expect("active PR summary");
+    assert_eq!(pr.url.as_deref(), Some(active_url));
+    assert_eq!(pr.number, Some(42));
+    assert_eq!(pr.status, Some(NavPrStatus::Open));
+    assert_eq!(pr.ci_state, Some(NavPrCiState::Failure));
+    assert_eq!(pr.readiness, Some(NavPrReadiness::Ready));
+
+    // Merge queue (`m: "q"`) surfaces Queued while open, but merged lifecycle wins.
+    let queued_row = NavSessionMeta::from_meta_map(
+        "s-pr-queued",
+        json!({
+            "machineId": "m-local",
+            "title": "Queued PR",
+            "userId": "u-me",
+            "status": "idle",
+            "createdAt": NOW_MS - HOUR_MS,
+            "lastMessageAt": NOW_MS - 1_000,
+            "pullRequests": [{ "url": active_url, "status": "open" }],
+            "pullRequestState": { active_url: { "s": "s", "m": "q" } }
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .unwrap();
+    let qpr = queued_row.pr.expect("queued PR");
+    assert_eq!(qpr.status, Some(NavPrStatus::Queued));
+    assert_eq!(qpr.ci_state, Some(NavPrCiState::Success));
+
+    let merged_override = NavSessionMeta::from_meta_map(
+        "s-pr-merged",
+        json!({
+            "machineId": "m-local",
+            "title": "Merged PR",
+            "userId": "u-me",
+            "status": "idle",
+            "createdAt": NOW_MS - HOUR_MS,
+            "lastMessageAt": NOW_MS - 1_000,
+            "pullRequests": [{ "url": active_url, "status": "open" }],
+            "pullRequestState": { active_url: { "s": "s", "m": "q" } },
+            "prLifecycle:webhook:https://github.com/acme/web/pull/42": { "s": "merged", "u": 500 }
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .unwrap();
+    let mpr = merged_override.pr.expect("merged PR");
+    assert_eq!(mpr.status, Some(NavPrStatus::Merged));
+}

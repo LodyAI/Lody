@@ -9,7 +9,7 @@ use loro::{Container, LoroDoc, LoroMovableList, LoroValue, ValueOrContainer};
 use loro_repo_engine::{ClientRequest, RepoError, RoomKey, RpcResult};
 use serde_json::{Value, json};
 
-fn loro_value_to_json(val: &LoroValue) -> Value {
+pub(crate) fn loro_value_to_json(val: &LoroValue) -> Value {
     match val {
         LoroValue::Null => Value::Null,
         LoroValue::Bool(b) => Value::Bool(*b),

@@ -302,8 +302,10 @@ import {
   type AcpConfigOptionSummary,
   SESSION_IMAGE_MAX_COUNT,
   isAskUserQuestionPermissionRequest,
+  isAsyncAskUserQuestionPermissionRequest,
   getAskUserQuestionPermissionDisplayTitle,
   parseAskUserQuestionPermissionMeta,
+  stripAskUserQuestionAutoResolveMeta,
   isLoroRepoDocDeleted,
   LORO_STREAMS_BUCKET_ID,
   type MessageContent,
@@ -993,7 +995,10 @@ export type MessageDispatchContext = {
 
 type ActiveInteraction = {
   interaction: PendingInteraction;
+  readonly isAsyncElicitation: boolean;
   respond: (reply: InteractionReply) => Promise<boolean>;
+  hold: () => boolean;
+  cancel: () => Promise<void>;
 };
 
 type ACPUpdateGroup = {
@@ -1246,6 +1251,21 @@ export class MessageHandler {
   private readonly interactionReceipts = new Map<string, string>();
   private readonly interactionResponses = new Map<string, Promise<boolean>>();
 
+  private hasBlockingPermissionRequest(sessionId: SessionId): boolean {
+    const pending = this.pendingPermissionRequests.get(sessionId);
+    if (!pending) return false;
+    for (const wait of pending.values()) {
+      if (!wait.isAsyncElicitation) return true;
+    }
+    return false;
+  }
+
+  private async cancelPendingInteractions(sessionId: SessionId): Promise<void> {
+    const waits = [...(this.pendingPermissionRequests.get(sessionId)?.values() ?? [])];
+    if (waits.length === 0) return;
+    await Promise.allSettled(waits.map((wait) => wait.cancel()));
+  }
+
   /** Same registry for RPC, history responses, provider deadlines and Stop. */
   async sessionInteractions(
     sessionId: SessionId,
@@ -1257,6 +1277,22 @@ export class MessageHandler {
         type: 'session/list-interactions_response',
         sessionId,
         pending: Array.from(pending?.values() ?? [], (wait) => wait.interaction),
+      };
+    }
+    if (command.action === 'hold') {
+      const { hold } = command;
+      const wait = pending?.get(hold.requestId);
+      const held = Boolean(
+        wait &&
+        wait.interaction.interactionId === hold.interactionId &&
+        wait.interaction.turnId === hold.turnId &&
+        wait.hold()
+      );
+      return {
+        type: 'session/hold-interaction_response',
+        sessionId,
+        interactionId: hold.interactionId,
+        disposition: held ? 'held' : 'stale',
       };
     }
     const { reply } = command;
@@ -5534,7 +5570,7 @@ export class MessageHandler {
       userResolver: this.sessionUserResolver,
       workspaceDocument: this.workspaceDocument,
       executionService: this.executionService,
-      hasPendingPermissionRequest: (sessionId) => this.pendingPermissionRequests.has(sessionId),
+      hasPendingPermissionRequest: (sessionId) => this.hasBlockingPermissionRequest(sessionId),
       accessPolicy: makeSessionAccessPolicy(this.localWorkspaceCatalog),
       canUseMachine: async (args) => await this.verifyMachineAccess(args),
       ...(this.encryptedExecution
@@ -5935,6 +5971,7 @@ export class MessageHandler {
         this.logger.error(`[${event.sessionId}] Session error event received:`, event);
         const sessionId = event.sessionId;
         this.clearSessionActivePresence(sessionId);
+        await this.cancelPendingInteractions(sessionId);
         await this.finalizeACPState(sessionId);
         await this.flushSessionUsage(sessionId);
         const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
@@ -5954,6 +5991,7 @@ export class MessageHandler {
           return;
         }
         this.clearSessionActivePresence(sessionId);
+        await this.cancelPendingInteractions(sessionId);
         await this.finalizeACPState(sessionId);
         await this.flushSessionUsage(sessionId);
         const session = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
@@ -5975,6 +6013,7 @@ export class MessageHandler {
         }
         try {
           this.clearSessionActivePresence(sessionId);
+          await this.cancelPendingInteractions(sessionId);
           await this.finalizeACPState(sessionId);
           await this.flushSessionUsage(sessionId);
         } catch (error) {
@@ -6352,6 +6391,7 @@ export class MessageHandler {
       this.androidEmulatorService.closeSession(sessionId),
     ]);
     if (this.store.has(sessionId) || this.sessionManager.hasSession(sessionId)) {
+      await this.cancelPendingInteractions(sessionId);
       await this.finalizeACPState(sessionId);
     }
     await this.previewService.closeSessionPreviewForCleanup(sessionId, 'Session archived');
@@ -6740,6 +6780,7 @@ export class MessageHandler {
           this.iosSimulatorService.closeSession(childSessionId),
           this.androidEmulatorService.closeSession(childSessionId),
         ]);
+        await this.cancelPendingInteractions(childSessionId);
         await this.finalizeACPState(childSessionId);
         await this.previewService.closeSessionPreviewForCleanup(childSessionId, reason);
         await this.terminateSessionForRelease(childSessionId);
@@ -7638,6 +7679,7 @@ export class MessageHandler {
   private async flushAllACPUpdates(): Promise<void> {
     for (const sessionId of this.store.sessionIds()) {
       if (this.store.hasPendingTurnWork(sessionId)) {
+        await this.cancelPendingInteractions(sessionId);
         await this.finalizeACPState(sessionId);
       }
     }
@@ -8191,11 +8233,18 @@ export class MessageHandler {
       // than waiting for clearTurnState after the finalization tail. The captured
       // gate belongs to this finalization, never to a successor turn.
       gateToFinalize?.dispose();
+      const preserveAsyncQuestions = Boolean(
+        turnId &&
+        (stopReason === 'end_turn' || stopReason === 'max_tokens') &&
+        !this.deletedSessionIds.has(sessionId) &&
+        this.sessionManager.getSession(sessionId)?.hasLiveAgentProcess?.() !== false
+      );
       const persisted = await backend.applyHistoryAction({
         kind: 'finish-assistant',
         turnId,
         endedAt,
         permissionWaitMs,
+        ...(preserveAsyncQuestions ? { preserveAsyncQuestions: true } : {}),
       });
       historyFinalized = true;
       if (turnId && persisted.matched && finalizedTarget)
@@ -9388,6 +9437,8 @@ export class MessageHandler {
    */
   private withDaemonCommandScope<T>(run: () => T): T {
     const localSessionHost = {
+      readLiveStatus: (sessionId, includeActivity) =>
+        this.readSessionLiveStatus(sessionId, includeActivity),
       cancelSession: async (sessionId, turnId, mode) => {
         const targetTurnId =
           turnId ?? this.executionService.getExecutionSnapshot(sessionId).activeTurnId;
@@ -9458,22 +9509,6 @@ export class MessageHandler {
         userId: this.userId,
         host: {
           readInvocation: (sessionId) => this.readActiveInvocation(sessionId),
-          readLiveStatus: async (sessionId) => {
-            const live = resolveSessionLiveStatus({
-              presence: this.sessionActivePresence.getStatus(sessionId),
-              execution: this.executionService.getExecutionSnapshot(sessionId),
-              hasPendingDispatch: this.sessionDispatchWatcher.hasPendingDispatch(sessionId),
-            });
-            const activity = await this.readSessionLiveActivity(sessionId);
-            return {
-              sessionId,
-              machinePresence: 'online',
-              fresh: true,
-              state: live.state,
-              observedAt: getServerNow(),
-              ...(activity ? { activity } : {}),
-            };
-          },
           readActiveAssistantTurnId: (sessionId) => this.store.getTurnId(sessionId),
           resolveUserDisplayName: (userId) => this.sessionUserResolver.resolveDisplayName(userId),
           ...(this.botRuntime.getTriggers() ? { botTriggers: this.botRuntime.getTriggers() } : {}),
@@ -10535,13 +10570,16 @@ export class MessageHandler {
         });
       case 'session/list-interactions':
       case 'session/respond-interaction':
+      case 'session/hold-interaction':
         if (request.machineId !== this.machineId || request.workspaceId !== this.workspaceId)
           throw new Error('Interaction target mismatch');
         return this.sessionInteractions(
           request.params.sessionId as SessionId,
           request.method === 'session/list-interactions'
             ? { action: 'list' }
-            : { action: 'respond', reply: request.params.reply }
+            : request.method === 'session/hold-interaction'
+              ? { action: 'hold', hold: request.params.hold }
+              : { action: 'respond', reply: request.params.reply }
         );
       case 'session/live-status':
         return await this.readSessionLiveStatus(
@@ -10603,6 +10641,18 @@ export class MessageHandler {
         )
           throw new Error('Sorbet credentials scope mismatch');
         if (!this.sorbetCredentials) throw new Error('Sorbet credentials unsupported');
+        const formatSorbetControlFailure = (prefix: string, cause: unknown): Error => {
+          const raw = cause instanceof Error ? cause.message.trim() : '';
+          const sanitized = raw
+            .replace(
+              /\b(?:Bearer|sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,})\b/gi,
+              '<redacted>'
+            )
+            .replace(/\s+/g, ' ')
+            .slice(0, 240);
+          this.logger.warn(`${prefix} (${request.method})${sanitized ? `: ${sanitized}` : ''}`);
+          return new Error(prefix);
+        };
         // Host settings and plugins are machine-wide; the rest resolve a builtin Sorbet config first.
         const isHostSettings =
           request.method === 'sorbet/host-settings-get' ||
@@ -10631,8 +10681,8 @@ export class MessageHandler {
                 { includeLocale: request.params.includeLocale === true }
               ),
             });
-          } catch {
-            throw new Error('Sorbet host settings operation failed');
+          } catch (cause) {
+            throw formatSorbetControlFailure('Sorbet host settings operation failed', cause);
           }
         }
         const isPlugins =
@@ -10668,8 +10718,8 @@ export class MessageHandler {
               type: 'sorbet/plugins-entry-configure',
               config: await this.sorbetCredentials.configurePluginEntry(request.params, signal),
             });
-          } catch {
-            throw new Error('Sorbet plugins operation failed');
+          } catch (cause) {
+            throw formatSorbetControlFailure('Sorbet plugins operation failed', cause);
           }
         }
         if (request.method === 'sorbet/local-providers-probe') {
@@ -10681,8 +10731,8 @@ export class MessageHandler {
               type: 'sorbet/local-providers-probe',
               results: await this.sorbetCredentials.probeLocalProviders(signal),
             });
-          } catch {
-            throw new Error('Sorbet local providers probe failed');
+          } catch (cause) {
+            throw formatSorbetControlFailure('Sorbet local providers probe failed', cause);
           }
         }
         if (
@@ -10726,8 +10776,8 @@ export class MessageHandler {
             );
             this.mirrorSorbetStoreAfterWrite();
             return { type: 'sorbet/provider-endpoints-reset' };
-          } catch {
-            throw new Error('Sorbet provider endpoints operation failed');
+          } catch (cause) {
+            throw formatSorbetControlFailure('Sorbet provider endpoints operation failed', cause);
           }
         }
         if (request.method === 'sorbet/credentials-list') {
@@ -10751,8 +10801,8 @@ export class MessageHandler {
               ...(await this.sorbetCredentials.catalog(signal)),
               credentials,
             });
-          } catch {
-            throw new Error('Sorbet credentials operation failed');
+          } catch (cause) {
+            throw formatSorbetControlFailure('Sorbet credentials operation failed', cause);
           }
         }
         const configId = request.params.configId as AgentConfigId;
@@ -10831,8 +10881,8 @@ export class MessageHandler {
               signal
             ),
           });
-        } catch {
-          throw new Error('Sorbet provider operation failed');
+        } catch (cause) {
+          throw formatSorbetControlFailure('Sorbet provider operation failed', cause);
         }
       }
       case 'mcp/list-tools':
@@ -14130,10 +14180,13 @@ export class MessageHandler {
     };
     const initialOwner = readPermissionOwner();
     const permissionAssistantEntryId = initialOwner.historyTarget?.assistantEntryId;
+    const isAskUserQuestionRequest = isAskUserQuestionPermissionRequest(request);
+    const isAsyncAskUserQuestion = isAsyncAskUserQuestionPermissionRequest(request);
     // An adapter can finish the cancelled prompt without cancelling its permission RPC.
     // A late background request belongs to the finalized entry, never to its successor.
+    // Async questions outlive their turn until answered or the agent closes.
     const permissionHold =
-      initialOwner.acpTarget?.source === 'finalized_turn'
+      initialOwner.acpTarget?.source === 'finalized_turn' || isAsyncAskUserQuestion
         ? null
         : this.executionService.capturePermissionWaitHandle(sessionId);
     const stopSignal = permissionHold?.stopSignal;
@@ -14141,7 +14194,6 @@ export class MessageHandler {
       stopSignal && agentSignal
         ? AbortSignal.any([stopSignal, agentSignal])
         : (stopSignal ?? agentSignal);
-    const isAskUserQuestionRequest = isAskUserQuestionPermissionRequest(request);
     const askUserQuestionMeta = isAskUserQuestionRequest
       ? parseAskUserQuestionPermissionMeta(request._meta)
       : null;
@@ -14569,6 +14621,8 @@ export class MessageHandler {
           this.pendingPermissionRequests.get(sessionId) === pendingRequests
         ) {
           this.pendingPermissionRequests.delete(sessionId);
+        }
+        if (!isAsyncAskUserQuestion && !this.hasBlockingPermissionRequest(sessionId)) {
           try {
             await doc.clearAwaitingUser();
           } catch (error) {
@@ -14627,7 +14681,7 @@ export class MessageHandler {
           // presence is still owned locally. Out-of-turn permission prompts
           // (background continuations) clear durable `requestPermission` back to
           // `idle` while live presence follows native work.
-          if (!this.pendingPermissionRequests.has(sessionId)) {
+          if (!isAsyncAskUserQuestion && !this.hasBlockingPermissionRequest(sessionId)) {
             const nextStatus = resolveStatusAfterPermission({
               hasActivePresence: this.hasSessionActivePresence(sessionId),
               status: currentStatus,
@@ -14769,6 +14823,7 @@ export class MessageHandler {
 
       const wait: ActiveInteraction = {
         interaction: parsed.data,
+        isAsyncElicitation: isAsyncAskUserQuestion,
         respond: async ({ outcome }) => {
           if (
             outcome.outcome === 'selected' &&
@@ -14796,28 +14851,61 @@ export class MessageHandler {
             return false;
           return resolveWithOutcome(outcome as PermissionOutcome, true, true);
         },
+        hold: () => {
+          if (resolved || signal?.aborted) return false;
+          if (timeoutId) {
+            clearTimeout(timeoutId);
+            timeoutId = null;
+          }
+          const pr = wait.interaction.toolCall.permissionRequest;
+          const stripped = stripAskUserQuestionAutoResolveMeta(
+            pr._meta as Record<string, unknown> | undefined
+          );
+          if (stripped !== pr._meta) {
+            const nextPr = { ...pr };
+            if (stripped !== undefined) {
+              nextPr._meta = stripped;
+            } else {
+              delete nextPr._meta;
+            }
+            wait.interaction = {
+              ...wait.interaction,
+              toolCall: {
+                ...wait.interaction.toolCall,
+                permissionRequest: nextPr,
+              },
+            };
+          }
+          return true;
+        },
+        cancel: async () => {
+          await resolveWithOutcome({ outcome: 'cancelled' }, true);
+        },
       };
       pendingRequests.set(requestId, wait);
       this.pendingPermissionRequests.set(sessionId, pendingRequests);
       permissionHold?.beginPermissionWait(requestId);
-      const waitingStatus = (async () => {
-        try {
-          // The durable marker rides the same meta write as the status. Status is
-          // repaired to idle by the heartbeat TTL; this is not, because an offline
-          // machine mid-question is still waiting on the user.
-          await doc.setStatus(SessionStatusFactory.requestPermission(), {
-            awaitingUserSince: getServerNow(),
-          });
-          this.setSessionActivePresencePhase(sessionId, 'requestPermission');
-          releasePermissionPresence = this.sessionActivePresence?.beginPermissionWait?.(sessionId);
-        } catch (error) {
-          this.logger.error(
-            `[${sessionId}] Failed to mark session as waiting for permission: ${formatErrorMessage(
-              error
-            )}`
-          );
-        }
-      })();
+      const waitingStatus = isAsyncAskUserQuestion
+        ? Promise.resolve()
+        : (async () => {
+            try {
+              // The durable marker rides the same meta write as the status. Status is
+              // repaired to idle by the heartbeat TTL; this is not, because an offline
+              // machine mid-question is still waiting on the user.
+              await doc.setStatus(SessionStatusFactory.requestPermission(), {
+                awaitingUserSince: getServerNow(),
+              });
+              this.setSessionActivePresencePhase(sessionId, 'requestPermission');
+              releasePermissionPresence =
+                this.sessionActivePresence?.beginPermissionWait?.(sessionId);
+            } catch (error) {
+              this.logger.error(
+                `[${sessionId}] Failed to mark session as waiting for permission: ${formatErrorMessage(
+                  error
+                )}`
+              );
+            }
+          })();
       const permissionInboxRecordPromise = notificationService
         ? notificationService.recordPermissionRequested(notificationInput)
         : Promise.resolve();
@@ -16126,7 +16214,7 @@ export class MessageHandler {
     const liveStatuses = new Map<string, SessionStatus>();
     for (const meta of sessionMetas) {
       if (meta.status?.type === 'idle') continue;
-      if (this.pendingPermissionRequests.has(meta.id)) {
+      if (this.hasBlockingPermissionRequest(meta.id)) {
         liveStatuses.set(meta.id, SessionStatusFactory.requestPermission());
         continue;
       }
@@ -16446,7 +16534,7 @@ export class MessageHandler {
       execution.hasRewriteBarrier ||
       this.operationCoordinator.hasTurnWorkForRequester(sessionId) ||
       this.hasSessionActivePresence(sessionId) ||
-      this.pendingPermissionRequests.has(sessionId) ||
+      this.hasBlockingPermissionRequest(sessionId) ||
       this.sessionDispatchWatcher.hasPendingDispatch(sessionId)
     );
   }
@@ -16460,12 +16548,12 @@ export class MessageHandler {
       hasOtherWork: (sessionId) =>
         this.operationCoordinator.hasPendingWorkForRequester(sessionId) ||
         this.hasSessionActivePresence(sessionId) ||
-        this.pendingPermissionRequests.has(sessionId) ||
+        this.hasBlockingPermissionRequest(sessionId) ||
         this.sessionDispatchWatcher.hasPendingDispatch(sessionId),
       hasOtherWorkExcluding: (sessionId, turnId) =>
         this.operationCoordinator.hasPendingWorkForRequester(sessionId) ||
         this.hasSessionActivePresence(sessionId) ||
-        this.pendingPermissionRequests.has(sessionId) ||
+        this.hasBlockingPermissionRequest(sessionId) ||
         this.sessionDispatchWatcher.hasPendingDispatchOtherThan(sessionId, turnId),
       hasGoal: (sessionId) => this.hasActiveGoal(sessionId),
       nativeActivity: (sessionId) => {

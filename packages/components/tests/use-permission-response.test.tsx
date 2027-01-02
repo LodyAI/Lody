@@ -624,4 +624,92 @@ describe('usePendingInteractions canonical plaintext cloud flow', () => {
       vi.useRealTimers();
     }
   });
+
+  it('falls back to legacy requestSessionInteractions when canonical respondInteraction returns Unsupported', async () => {
+    const legacySend = vi.fn(async () => ({
+      type: 'session/respond-interaction_response',
+      disposition: 'applied',
+    }));
+    const respondInteraction = vi.fn(async () => {
+      throw Object.assign(new Error('Unsupported'), {
+        code: -32005,
+        data: { code: 'unsupported' },
+      });
+    });
+    setCanonicalWorkspaceTransportProvider({
+      createHistoryTransport: () => null,
+      createInputTransport: () => ({
+        respondInteraction,
+      }),
+      createWorkspaceDataTransport: () =>
+        ({
+          watchInteractions: async (_sessionId: string, onEvent: (ev: unknown) => void) => {
+            onEvent({
+              kind: 'snapshot',
+              revision: 1,
+              consistency: 'live',
+              items: [
+                {
+                  requestId: 'req-fallback',
+                  bindingToken: 'bt_fallback',
+                  turnId: 'turn-1',
+                  title: 'Approve command',
+                  options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+                  requestedAtMs: 1,
+                  deadlineMs: null,
+                  contextComplete: true,
+                },
+              ],
+            });
+            return { close: () => {} };
+          },
+        }) as never,
+    });
+    const runtime = {
+      workspaceId: 'jx7plaincloud' as WorkspaceId,
+      contentMode: 'plaintext',
+      requestSessionInteractions: legacySend,
+    } as unknown as WorkspaceRuntime;
+    let queue: ReturnType<typeof usePendingInteractions>;
+    const Probe = () => {
+      queue = usePendingInteractions({
+        runtime,
+        machineId: 'm_remote_a' as MachineId,
+        sessionId: 's-fallback' as SessionId,
+        userId: 'cloud-user-1',
+        historyBackend: 'roost',
+        supported: true,
+        visible: true,
+        connection: 'online',
+        status: 'requestPermission',
+      });
+      return null;
+    };
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => root!.render(createElement(Probe)));
+    expect(queue?.pending).toHaveLength(1);
+
+    await act(async () => {
+      await queue!.respond(
+        { ...queue!.pending[0]!, interactionId: 'int-fallback' },
+        { outcome: 'selected', optionId: 'allow' }
+      );
+    });
+
+    expect(respondInteraction).toHaveBeenCalledOnce();
+    expect(legacySend).toHaveBeenCalledWith(
+      'm_remote_a',
+      's-fallback',
+      'cloud-user-1',
+      expect.objectContaining({
+        action: 'respond',
+        reply: expect.objectContaining({
+          interactionId: 'int-fallback',
+          requestId: 'req-fallback',
+        }),
+      })
+    );
+  });
 });

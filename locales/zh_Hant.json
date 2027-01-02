@@ -2749,6 +2749,7 @@
   "sessions.askQuestion.noteLabel": "補充說明（選填）",
   "sessions.askQuestion.continuing": "正在繼續",
   "sessions.askQuestion.counter": "問題 {{current}}/{{total}}",
+  "sessions.askQuestion.draftRecovered": "提問已關閉，你輸入的內容已保留到輸入框中。",
   "sessions.askQuestion.goToQuestion": "前往第 {{n}} 題",
   "sessions.askQuestion.next": "下一題",
   "sessions.askQuestion.prev": "上一題",
@@ -8930,7 +8931,9 @@
   "harness.models.subagentTitle": "子 Agent 模型",
   "harness.models.effortTitle": "推理強度",
   "harness.models.mainHint": "新對話預設使用此模型，你仍可在輸入框旁隨時切換。",
+  "harness.models.mainMissingHint": "先前選擇的模型目前無法使用；重新選擇前，新對話會自動回退至可用模型。",
   "harness.models.subagentHint": "負責程式碼搜尋、摘要與平行子任務，儲存在所選裝置上。",
+  "harness.models.subagentMissingHint": "已儲存的子 Agent 模型目前無法使用；重新選擇前，子 Agent 會自動回退至主模型。",
   "harness.models.subagentPlaceholder": "與主模型相同",
   "harness.models.effortHint": "新對話的預設思考深度；檔位越高思考更深入，但耗時與開銷更大。",
   "harness.models.effortNotAdvertised": "目前模型或執行環境未提供推理強度調節。",
@@ -8973,6 +8976,7 @@
   "harness.permissions.requiresSandbox": "需要此裝置支援系統沙盒。",
   "harness.permissions.sandboxUnavailableTitle": "{{name}} 上的沙盒無法使用",
   "harness.permissions.sandboxUnavailableBody": "{{name}} 的系統沙盒無法使用，工作階段將在無沙盒狀態下執行，且「自動審查」模式已停用。請在該裝置上安裝缺少的系統相依項目以恢復沙盒。",
+  "harness.permissions.sandboxUnavailableWindowsBody": "Windows 暫不支援系統沙盒，{{name}} 上的工作階段將在無沙盒狀態下執行，且「自動審查」模式已停用。",
   "harness.permissions.networkHint": "控制工具與終端機指令的出站網路請求，儲存在所選裝置上。",
   "harness.permissions.networkAllowlist": "允許清單",
   "harness.permissions.networkOpen": "完全開放",
@@ -9349,6 +9353,7 @@
   "harness.plugins.alwaysAvailable": "預設內建",
   "harness.permissions.reviewerTitle": "審查模型",
   "harness.permissions.reviewerHint": "在自動審查模式下核准或升級工具操作；未單獨指定時預設使用目前工作階段模型自審。儲存於此裝置上。",
+  "harness.permissions.reviewerMissingHint": "已儲存的審查模型目前無法使用；重新選擇前，「自動審查」將自動回退使用目前工作階段模型。",
   "harness.permissions.allowedDomains": "允許的網域",
   "harness.permissions.allowedDomainsHint": "當網路設為白名單時，工具與命令列可連線的網域。",
   "harness.permissions.removeDomainAria": "移除 {{domain}}",
@@ -11042,5 +11047,7 @@
   "sessions.messageQueue.pausedTitle": "已暫停草稿",
   "sessions.messageQueue.pausedCount": "{{count}} 則已暫停",
   "sessions.messageQueue.pausedTag": "已暫停",
-  "sessions.editPendingSendSavedToDraft": "已還原至輸入框草稿，關閉目前提示後即可編輯。"
+  "sessions.editPendingSendSavedToDraft": "已還原至輸入框草稿，關閉目前提示後即可編輯。",
+  "extensions.feedbackTriage.title": "回饋審閱",
+  "extensions.feedbackTriage.cardDescription": "面向 Agent 分析後的 GitHub Issue、PR 與使用者回饋的左右滑卡片審閱台，支援注入 MCP 工具產生卡片及自訂派發動作。"
 }

@@ -1,6 +1,6 @@
 //! Opaque encrypted Today image chunks (`.agents/docs/today-rich-nodes.md` §3):
-//! `PUT`/`GET /api/workspaces/:ws/today-assets/:assetId/chunks/:n` on the main API
-//! origin (the plaintext Today asset routes' origin, not the E2EE attachment service),
+//! `PUT`/`GET /api/workspaces/:ws/today-assets/:assetId/chunks/:n` on the cloud
+//! attachment/asset API origin (`blob_service_url`, else `site_origin` / `server_origin`),
 //! with the workspace encrypted-attachment grant as bearer. Encryption happens in
 //! `lody_core::today`.
 
@@ -131,19 +131,20 @@ mod tests {
     use lody_core::{BackendNetworkPolicy, ServerProfile};
 
     #[test]
-    fn encrypted_chunks_go_to_the_api_origin_not_the_attachment_service() {
-        let doc = serde_json::json!({
+    fn encrypted_chunks_prefer_blob_service_url_and_fall_back_to_api_origin() {
+        let with_blob = serde_json::json!({
             "schemaVersion": 1,
             "instanceId": "inst-today",
             "controlApiUrl": "https://convex.example",
-            "authIssuerUrl": "https://api.example",
+            "authIssuerUrl": "https://backend.example",
+            "siteOrigin": "https://backend.example",
             "blobServiceUrl": "https://blob.example",
             "capabilities": { "features": { "capabilities": ["cloudSync"] } }
         })
         .to_string();
         let profile = ServerProfile::from_discovery_json(
             "https://api.example",
-            &doc,
+            &with_blob,
             BackendNetworkPolicy::default(),
         )
         .unwrap();
@@ -156,8 +157,36 @@ mod tests {
         .unwrap();
         assert_eq!(
             backend.today_asset_chunk_url("ws_1", "ta_x", 2).unwrap(),
-            "https://api.example/api/workspaces/ws_1/today-assets/ta_x/chunks/2"
+            "https://blob.example/api/workspaces/ws_1/today-assets/ta_x/chunks/2"
         );
         assert!(backend.today_asset_chunk_url("../x", "ta_x", 0).is_err());
+
+        let without_blob = serde_json::json!({
+            "schemaVersion": 1,
+            "instanceId": "inst-today-fallback",
+            "controlApiUrl": "https://convex.example",
+            "authIssuerUrl": "https://api.example",
+            "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+        })
+        .to_string();
+        let fallback_profile = ServerProfile::from_discovery_json(
+            "https://api.example",
+            &without_blob,
+            BackendNetworkPolicy::default(),
+        )
+        .unwrap();
+        let fallback_backend = E2eeMachineBackend::new(E2eeMachineBackendConfig {
+            profile: fallback_profile,
+            auth_token: None,
+            cli_token: None,
+            request_timeout: None,
+        })
+        .unwrap();
+        assert_eq!(
+            fallback_backend
+                .today_asset_chunk_url("ws_1", "ta_x", 2)
+                .unwrap(),
+            "https://api.example/api/workspaces/ws_1/today-assets/ta_x/chunks/2"
+        );
     }
 }

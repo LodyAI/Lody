@@ -1564,7 +1564,11 @@ async fn private_github_repo_polls_and_discovers_via_managed_token_without_ambie
     rt.project_catalog_data_dir = Some(data_dir);
 
     let ws = WorkspaceId("ws_plain_cloud_1".to_owned());
-    rt.attach_workspace(&ws, Some(WorkspaceSecurityMode::Plaintext))
+    // Registers the mount only: `attach_workspace` also starts the supervisor, whose own PR poll
+    // can win the race and leave this pass with nothing due.
+    rt.workspaces
+        .write()
+        .attach(&ws, WorkspaceSecurityMode::Plaintext, &rt.root_cancel)
         .unwrap();
     seed_session(
         &hub,
@@ -1592,8 +1596,10 @@ async fn private_github_repo_polls_and_discovers_via_managed_token_without_ambie
         .await
         .expect("poll pass");
     assert_eq!(
-        poll.polled, 1,
-        "private repo PR status & CI must poll via managed token"
+        poll.polled,
+        1,
+        "private repo PR status & CI must poll via managed token: {poll:?}, targets {targets:?}, tokens {:?}",
+        seen_tokens.lock()
     );
     assert_eq!(poll.failed, 0);
     assert_eq!(
@@ -1869,7 +1875,11 @@ async fn managed_github_token_401_invalidates_and_retries_once_for_discovery_and
     rt.project_catalog_data_dir = Some(data_dir);
 
     let ws = WorkspaceId("ws_rot_1".to_owned());
-    rt.attach_workspace(&ws, Some(WorkspaceSecurityMode::Plaintext))
+    // Registers the mount only: `attach_workspace` also starts the supervisor, whose own PR poll
+    // can win the race and leave this pass with nothing due.
+    rt.workspaces
+        .write()
+        .attach(&ws, WorkspaceSecurityMode::Plaintext, &rt.root_cancel)
         .unwrap();
     seed_session(
         &hub,

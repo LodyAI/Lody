@@ -278,38 +278,108 @@ impl NavSessionMeta {
         };
         let read_only = history_backend == Some(NavHistoryBackend::Loro);
 
-        let pr = obj
-            .get("pullRequests")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-            .and_then(Value::as_object)
-            .map(|p| NavPrSummary {
-                status: match p.get("status").and_then(Value::as_str) {
-                    Some("open") => Some(NavPrStatus::Open),
-                    Some("closed") => Some(NavPrStatus::Closed),
-                    Some("merged") => Some(NavPrStatus::Merged),
-                    Some("draft") => Some(NavPrStatus::Draft),
-                    Some("queued") => Some(NavPrStatus::Queued),
+        let pr_refs = crate::catalog::pull_request_references(
+            obj.get("pullRequests"),
+            obj.get("pullRequestState"),
+            obj,
+        );
+        let pr = if let Some(active_pr) = pr_refs.into_iter().next() {
+            let status = if active_pr.merge.as_deref() == Some("q") && active_pr.status == "open" {
+                Some(NavPrStatus::Queued)
+            } else {
+                match active_pr.status.as_str() {
+                    "open" => Some(NavPrStatus::Open),
+                    "closed" => Some(NavPrStatus::Closed),
+                    "merged" => Some(NavPrStatus::Merged),
+                    "draft" => Some(NavPrStatus::Draft),
                     _ => None,
-                },
-                ci_state: match p.get("ci").and_then(Value::as_str) {
-                    Some("s") => Some(NavPrCiState::Success),
-                    Some("f") => Some(NavPrCiState::Failure),
-                    Some("p") => Some(NavPrCiState::Pending),
-                    Some("e") => Some(NavPrCiState::Error),
-                    Some("x") => Some(NavPrCiState::Expected),
-                    _ => None,
-                },
-                readiness: match p.get("merge").and_then(Value::as_str) {
-                    Some("y") | Some("c") => Some(NavPrReadiness::Ready),
-                    Some("n") | Some("b") | Some("d") | Some("h") | Some("u") => {
-                        Some(NavPrReadiness::NotReady)
-                    }
-                    _ => None,
-                },
-                number: p.get("number").and_then(Value::as_u64),
-                url: non_empty_str(p, "url").map(str::to_owned),
-            });
+                }
+            };
+            let ci_state = match active_pr.ci.as_deref() {
+                Some("s") => Some(NavPrCiState::Success),
+                Some("f") => Some(NavPrCiState::Failure),
+                Some("p") => Some(NavPrCiState::Pending),
+                Some("e") => Some(NavPrCiState::Error),
+                Some("x") => Some(NavPrCiState::Expected),
+                _ => None,
+            };
+            let readiness = match active_pr.merge.as_deref() {
+                Some("y" | "c" | "q") => Some(NavPrReadiness::Ready),
+                Some("n" | "b" | "d" | "h" | "u") => Some(NavPrReadiness::NotReady),
+                _ => None,
+            };
+            Some(NavPrSummary {
+                status,
+                ci_state,
+                readiness,
+                number: Some(active_pr.number),
+                url: Some(active_pr.url),
+            })
+        } else {
+            let states_map = obj.get("pullRequestState").and_then(Value::as_object);
+            obj.get("pullRequests")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter().find_map(|entry| {
+                        let p = entry.as_object()?;
+                        let url = non_empty_str(p, "url");
+                        if let Some(u) = url {
+                            let unlink_key = format!("prLink:{}", u.to_ascii_lowercase());
+                            if obj
+                                .get(&unlink_key)
+                                .and_then(Value::as_object)
+                                .and_then(|rec| rec.get("k"))
+                                .and_then(Value::as_str)
+                                == Some("u")
+                            {
+                                return None;
+                            }
+                        }
+                        let state_entry = url
+                            .and_then(|u| states_map.and_then(|m| m.get(u)))
+                            .and_then(Value::as_object);
+                        let raw_status = p.get("status").and_then(Value::as_str);
+                        let raw_ci = state_entry
+                            .and_then(|e| e.get("s"))
+                            .and_then(Value::as_str)
+                            .or_else(|| p.get("ci").and_then(Value::as_str));
+                        let raw_merge = state_entry
+                            .and_then(|e| e.get("m"))
+                            .and_then(Value::as_str)
+                            .or_else(|| p.get("merge").and_then(Value::as_str));
+                        let status = if raw_merge == Some("q") && raw_status == Some("open") {
+                            Some(NavPrStatus::Queued)
+                        } else {
+                            match raw_status {
+                                Some("open") => Some(NavPrStatus::Open),
+                                Some("closed") => Some(NavPrStatus::Closed),
+                                Some("merged") => Some(NavPrStatus::Merged),
+                                Some("draft") => Some(NavPrStatus::Draft),
+                                Some("queued") => Some(NavPrStatus::Queued),
+                                _ => None,
+                            }
+                        };
+                        Some(NavPrSummary {
+                            status,
+                            ci_state: match raw_ci {
+                                Some("s") => Some(NavPrCiState::Success),
+                                Some("f") => Some(NavPrCiState::Failure),
+                                Some("p") => Some(NavPrCiState::Pending),
+                                Some("e") => Some(NavPrCiState::Error),
+                                Some("x") => Some(NavPrCiState::Expected),
+                                _ => None,
+                            },
+                            readiness: match raw_merge {
+                                Some("y" | "c" | "q") => Some(NavPrReadiness::Ready),
+                                Some("n" | "b" | "d" | "h" | "u") => Some(NavPrReadiness::NotReady),
+                                _ => None,
+                            },
+                            number: p.get("number").and_then(Value::as_u64),
+                            url: url.map(str::to_owned),
+                        })
+                    })
+                })
+        };
 
         let diff_stats = obj
             .get("diff")

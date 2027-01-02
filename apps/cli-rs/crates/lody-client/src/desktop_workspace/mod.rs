@@ -581,7 +581,7 @@ impl DesktopWindow {
 
     /// Who acts in this workspace. Local workspaces belong to this machine's identity, signed in
     /// or not.
-    async fn acting_user_id(&self, workspace_id: &WorkspaceId) -> Option<String> {
+    pub async fn acting_user_id(&self, workspace_id: &WorkspaceId) -> Option<String> {
         #[cfg(test)]
         if let Some(hook) = &self.test_access {
             return hook.user_id();

@@ -1,6 +1,7 @@
 import type { SidebarNavItem } from '@/atoms/focus-layer';
 import type { SidebarOrganizeMode } from '@/atoms/sidebar-state';
 import {
+  navRowEffectiveActivity,
   navSessionRowToSidebarUpdatedItem,
   type NavigationSidebarSource,
   type NavCountKind,
@@ -356,6 +357,8 @@ export type SidebarNavigationFromNavigationOptions = {
   collapsedBuckets?: Partial<Record<string, boolean>>;
   collapsedParents?: Readonly<Record<string, boolean>>;
   revealedRowsByGroup?: Record<string, number>;
+  hiddenPinSections?: Readonly<Record<string, boolean>>;
+  githubWorktreesCollapsed?: boolean;
 };
 
 /**
@@ -375,6 +378,8 @@ export function buildSidebarNavigationItemsFromNavigation({
   collapsedBuckets = {},
   collapsedParents = {},
   revealedRowsByGroup = {},
+  hiddenPinSections = {},
+  githubWorktreesCollapsed = false,
 }: SidebarNavigationFromNavigationOptions): SidebarNavItem[] {
   const items: SidebarNavItem[] = [];
   const groups = navigation.groups?.items;
@@ -404,6 +409,17 @@ export function buildSidebarNavigationItemsFromNavigation({
   };
 
   for (const group of groups) {
+    if (group.kind === 'pinned' && hiddenPinSections[pinSectionKey(null)] === true) continue;
+    if (
+      group.kind === 'pinSection' &&
+      group.pinSectionId &&
+      hiddenPinSections[pinSectionKey(group.pinSectionId)] === true
+    ) {
+      continue;
+    }
+    if (githubWorktreesCollapsed && (group.kind === 'repo' || group.kind === 'projectGroup')) {
+      continue;
+    }
     const explicitCollapse = collapsedBuckets[group.key];
     const collapsed =
       typeof explicitCollapse === 'boolean'
@@ -491,17 +507,37 @@ function navSessionRowToLocalProjectSessionMeta(
 ): SessionMeta {
   const machineId = (row.machineId ?? group.machineId ?? '') as MachineId;
   const localProjectId = (row.localProjectId ?? group.localProjectId ?? '') as LocalProjectId;
+  const activity = navRowEffectiveActivity(row);
   const pullRequests = row.pr?.url
     ? [
         {
           url: row.pr.url,
-          number: row.pr.number ?? undefined,
-          status: row.pr.status ?? undefined,
-          ciState: row.pr.ciState ?? undefined,
-          readiness: row.pr.readiness ?? undefined,
+          ...(row.pr.number != null ? { number: row.pr.number } : {}),
+          status: row.pr.status === 'queued' ? 'open' : (row.pr.status ?? undefined),
         },
       ]
     : undefined;
+  const prMergeCode =
+    row.pr?.status === 'queued'
+      ? 'q'
+      : row.pr?.readiness === 'y'
+        ? 'c'
+        : row.pr?.readiness === 'n'
+          ? 'b'
+          : undefined;
+  const pullRequestState =
+    row.pr?.url && (row.pr.ciState || prMergeCode)
+      ? {
+          [row.pr.url]: {
+            ...(row.pr.ciState ? { s: row.pr.ciState } : {}),
+            ...(prMergeCode ? { m: prMergeCode } : {}),
+          },
+        }
+      : undefined;
+  const hasExplicitParentConversation =
+    row.openedByRowSessionId != null || row.openedBySessionId != null;
+  const parentConversationId =
+    row.openedByRowSessionId != null ? (row.openedByRowSessionId as SessionId) : null;
   return {
     id: row.id as SessionId,
     title: row.title,
@@ -516,26 +552,29 @@ function navSessionRowToLocalProjectSessionMeta(
     updatedAt: row.latestMessageAt,
     lastMessageAt: row.latestMessageAt,
     lastActivityAt: row.latestMessageAt,
-    status: row.isWorking ? 'running' : 'idle',
+    status: activity.isWorking ? 'running' : 'idle',
     userId: row.owner?.id ?? '',
     cliType: row.externalHistoryProvider?.cliType ?? '',
     agentType: row.externalHistoryProvider?.agentType ?? '',
     ...(row.historyBackend ? { historyBackend: row.historyBackend } : {}),
     ...(row.openedBySessionId ? { openedBySessionId: row.openedBySessionId as SessionId } : {}),
     ...(row.openerRootSessionId
-      ? { openerRootSessionId: row.openerRootSessionId as SessionId }
+      ? { openedByRootSessionId: row.openerRootSessionId as SessionId }
       : {}),
+    ...(hasExplicitParentConversation ? { parentConversationId } : {}),
     ...(row.isPinned !== undefined ? { isPinned: row.isPinned } : {}),
     ...(row.snoozedUntil !== undefined ? { snoozedUntil: row.snoozedUntil } : {}),
     ...(row.settledAt !== undefined ? { settledAt: row.settledAt } : {}),
     ...(row.focusRestoredAt !== undefined ? { focusRestoredAt: row.focusRestoredAt } : {}),
     ...(row.lastReadAt !== undefined ? { lastReadAt: row.lastReadAt } : {}),
-    ...(row.hasUnreadMessages ? { unreadMessageAt: row.latestMessageAt } : {}),
+    ...(activity.hasUnreadMessages ? { unreadMessageAt: row.latestMessageAt } : {}),
+    ...(activity.isWaitingPermission ? { awaitingUserSince: row.latestMessageAt } : {}),
     ...(row.isWorktree !== undefined ? { isWorktree: row.isWorktree } : {}),
     ...(row.externalHistoryProvider
       ? { externalHistoryProvider: row.externalHistoryProvider }
       : {}),
     ...(pullRequests ? { pullRequests } : {}),
+    ...(pullRequestState ? { pullRequestState } : {}),
     ...(row.diffStats
       ? {
           diff: {
@@ -548,6 +587,7 @@ function navSessionRowToLocalProjectSessionMeta(
 }
 
 function navSessionRowToSessionListRow(row: NavSessionRow): SessionListRow {
+  const activity = navRowEffectiveActivity(row);
   return {
     sessionId: row.id,
     title: row.title,
@@ -569,10 +609,10 @@ function navSessionRowToSessionListRow(row: NavSessionRow): SessionListRow {
     latestMessageAt: row.latestMessageAt,
     addedLines: row.diffStats?.addedLines ?? 0,
     deletedLines: row.diffStats?.deletedLines ?? 0,
-    isWorking: row.isWorking === true,
-    hasUnreadMessages: row.hasUnreadMessages === true,
+    isWorking: activity.isWorking,
+    hasUnreadMessages: activity.hasUnreadMessages,
     isOffline: row.isOffline === true,
-    isWaitingPermission: row.isWaitingPermission === true,
+    isWaitingPermission: activity.isWaitingPermission,
     hasFailedTurn: row.hasFailedTurn === true,
     deliveryStalled: row.deliveryStalled === true,
     isWorktree: row.isWorktree === true,
@@ -595,6 +635,7 @@ function navSessionRowToStatusViewRow(
   visited: Set<string> = new Set()
 ): StatusViewRow {
   visited.add(row.id);
+  const activity = navRowEffectiveActivity(row);
   const childSlice = childrenByParent[row.id];
   const children =
     row.hasChildren &&
@@ -611,7 +652,7 @@ function navSessionRowToStatusViewRow(
     tier,
     children,
     activityAt: row.latestMessageAt,
-    unread: row.hasUnreadMessages === true,
+    unread: activity.hasUnreadMessages,
     snoozedUntil: row.snoozedUntil ?? null,
     woken: row.woken === true,
     idle: row.idle === true,
@@ -675,9 +716,13 @@ export function buildCanonicalSidebarProjection(
     if (row.placeholderForId != null) return;
     if (!navRowById.has(row.id)) navRowById.set(row.id, row);
     if (pinSectionId !== undefined) pinSectionIdBySessionId.set(row.id, pinSectionId);
-    if (row.hasUnreadMessages && !seenUnreadIds.has(row.id)) {
-      seenUnreadIds.add(row.id);
-      unreadItems.push({ id: row.id, latestMessageAt: row.latestMessageAt });
+    const activity = navRowEffectiveActivity(row);
+    if (activity.hasUnreadMessages) {
+      hasUnread = true;
+      if (!seenUnreadIds.has(row.id)) {
+        seenUnreadIds.add(row.id);
+        unreadItems.push({ id: row.id, latestMessageAt: row.latestMessageAt });
+      }
     }
   };
 
@@ -905,34 +950,136 @@ export function navSessionRowToSharingMeta(row: NavSessionRow): SessionMeta {
   } as unknown as SessionMeta;
 }
 
+export interface CanonicalSidebarOverlay {
+  readonly onlineMachineIds?: ReadonlySet<string>;
+  readonly liveSessionStatuses?: ReadonlyMap<string, { readonly type?: string }>;
+  readonly isRowVisible?: (row: NavSessionRow) => boolean;
+}
+
 export function applyCanonicalSidebarSharing(
   projection: CanonicalSidebarProjection,
-  sharingById: ReadonlyMap<string, SessionSharingState>
+  sharingById: ReadonlyMap<string, SessionSharingState>,
+  overlay?: CanonicalSidebarOverlay
 ): CanonicalSidebarProjection {
-  if (sharingById.size === 0) return projection;
+  const onlineMachineIds = overlay?.onlineMachineIds;
+  const liveSessionStatuses = overlay?.liveSessionStatuses;
+  const isRowVisible = overlay?.isRowVisible;
+  if (
+    sharingById.size === 0 &&
+    !onlineMachineIds &&
+    (!liveSessionStatuses || liveSessionStatuses.size === 0) &&
+    !isRowVisible
+  ) {
+    return projection;
+  }
+
+  let hiddenIds: Set<string> | null = null;
+  if (isRowVisible) {
+    for (const [id, row] of projection.navRowById) {
+      if (!isRowVisible(row)) {
+        hiddenIds ??= new Set();
+        hiddenIds.add(id);
+      }
+    }
+  }
+
   let changed = false;
   const mapUpdated = (items: SidebarUpdatedItem[]): SidebarUpdatedItem[] => {
     let localChanged = false;
-    const next = items.map((item) => {
+    const next: SidebarUpdatedItem[] = [];
+    for (const item of items) {
+      if (hiddenIds?.has(item.id)) {
+        localChanged = true;
+        continue;
+      }
       const sharing = sharingById.get(item.id);
-      if (!sharing || sharing === item.sharing) return item;
+      const navRow = projection.navRowById.get(item.id);
+      const machineId = navRow?.machineId;
+      const nextOffline =
+        onlineMachineIds && machineId ? !onlineMachineIds.has(machineId) : item.isOffline;
+      const liveStatus = liveSessionStatuses?.get(item.id);
+      const nextWorking = liveStatus != null ? true : item.isWorking;
+      const nextWaiting =
+        liveStatus?.type === 'requestPermission' ? true : item.isWaitingPermission;
+      if (
+        (!sharing || sharing === item.sharing) &&
+        nextOffline === item.isOffline &&
+        nextWorking === item.isWorking &&
+        nextWaiting === item.isWaitingPermission
+      ) {
+        next.push(item);
+        continue;
+      }
       localChanged = true;
-      return { ...item, sharing };
-    });
+      next.push({
+        ...item,
+        ...(sharing ? { sharing } : {}),
+        ...(nextOffline !== undefined ? { isOffline: nextOffline } : {}),
+        ...(nextWorking !== undefined ? { isWorking: nextWorking } : {}),
+        ...(nextWaiting !== undefined ? { isWaitingPermission: nextWaiting } : {}),
+      });
+    }
     if (localChanged) changed = true;
     return localChanged ? next : items;
   };
   const mapList = (rows: SessionListRow[]): SessionListRow[] => {
     let localChanged = false;
-    const next = rows.map((row) => {
+    const next: SessionListRow[] = [];
+    for (const row of rows) {
+      if (hiddenIds?.has(row.sessionId)) {
+        localChanged = true;
+        continue;
+      }
       const sharing = sharingById.get(row.sessionId);
-      if (!sharing || sharing === row.sharing) return row;
+      const navRow = projection.navRowById.get(row.sessionId);
+      const machineId = row.machineId ?? navRow?.machineId;
+      const nextOffline =
+        onlineMachineIds && machineId ? !onlineMachineIds.has(machineId) : row.isOffline;
+      const liveStatus = liveSessionStatuses?.get(row.sessionId);
+      const nextWorking = liveStatus != null ? true : row.isWorking;
+      const nextWaiting = liveStatus?.type === 'requestPermission' ? true : row.isWaitingPermission;
+      if (
+        (!sharing || sharing === row.sharing) &&
+        nextOffline === row.isOffline &&
+        nextWorking === row.isWorking &&
+        nextWaiting === row.isWaitingPermission
+      ) {
+        next.push(row);
+        continue;
+      }
       localChanged = true;
-      return { ...row, sharing };
-    });
+      next.push({
+        ...row,
+        ...(sharing ? { sharing } : {}),
+        isOffline: nextOffline,
+        isWorking: nextWorking,
+        isWaitingPermission: nextWaiting,
+      });
+    }
     if (localChanged) changed = true;
     return localChanged ? next : rows;
   };
+  const filterStatusRows = (rows: readonly StatusViewRow[]): StatusViewRow[] => {
+    if (!hiddenIds) return rows as StatusViewRow[];
+    let localChanged = false;
+    const next: StatusViewRow[] = [];
+    for (const row of rows) {
+      if (hiddenIds.has(row.id)) {
+        localChanged = true;
+        continue;
+      }
+      const nextChildren = filterStatusRows(row.children);
+      if (nextChildren !== row.children) {
+        localChanged = true;
+        next.push({ ...row, children: nextChildren });
+      } else {
+        next.push(row);
+      }
+    }
+    if (localChanged) changed = true;
+    return localChanged ? next : (rows as StatusViewRow[]);
+  };
+
   const pinnedSections = projection.pinnedSections.map((section) => {
     const items = mapUpdated(section.items);
     return items === section.items ? section : { ...section, items };
@@ -941,14 +1088,60 @@ export function applyCanonicalSidebarSharing(
   const updatedItems = mapUpdated(projection.updatedItems);
   const workspaceRepoSessions = mapList(projection.workspaceRepoSessions);
   const workspaceChatSessions = mapList(projection.workspaceChatSessions);
+
+  let workspaceLocalProjectSessionsByKey = projection.workspaceLocalProjectSessionsByKey;
+  if (hiddenIds) {
+    let localMapChanged = false;
+    const nextMap = new Map<string, SessionMeta[]>();
+    for (const [key, list] of projection.workspaceLocalProjectSessionsByKey) {
+      const filtered = list.filter((s) => !hiddenIds!.has(s.id));
+      if (filtered.length !== list.length) localMapChanged = true;
+      nextMap.set(key, filtered);
+    }
+    if (localMapChanged) {
+      changed = true;
+      workspaceLocalProjectSessionsByKey = nextMap;
+    }
+  }
+
+  let unreadItems = projection.unreadItems;
+  let hasUnread = projection.hasUnread;
+  if (hiddenIds) {
+    const filteredUnread = projection.unreadItems.filter((item) => !hiddenIds!.has(item.id));
+    if (filteredUnread.length !== projection.unreadItems.length) {
+      changed = true;
+      unreadItems = filteredUnread;
+      hasUnread = filteredUnread.length > 0;
+    }
+  }
+
+  const nextFocus = filterStatusRows(projection.statusTiers.focus);
+  const nextLater = filterStatusRows(projection.statusTiers.later);
+  const nextSettled = filterStatusRows(projection.statusTiers.settled);
+  const statusTiers =
+    nextFocus === projection.statusTiers.focus &&
+    nextLater === projection.statusTiers.later &&
+    nextSettled === projection.statusTiers.settled
+      ? projection.statusTiers
+      : {
+          ...projection.statusTiers,
+          focus: nextFocus,
+          later: nextLater,
+          settled: nextSettled,
+        };
+
   if (!changed) return projection;
   return {
     ...projection,
     pinnedSections,
     pinnedItems,
     updatedItems,
+    statusTiers,
+    workspaceLocalProjectSessionsByKey,
     workspaceRepoSessions,
     workspaceChatSessions,
+    unreadItems,
+    hasUnread,
   };
 }
 

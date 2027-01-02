@@ -57,3 +57,23 @@ Related decision: [verified upgrade installation](2026-10-03-daemon-upgrade-inst
 ## Current ownership
 
 The three-minute backstop remains on interactive daemon startup. The old runner-to-runner remote handoff described here is historical; managed SEA updates replace Workers beneath a fixed owner. Every legacy npm installation needs explicit migration, so publishing a new timeout cannot repair its already-running watchdog.
+
+## Observing an existing Host
+
+`daemon status` used to collapse a missing or foreign probe into `starting`.
+The lease proves Host ownership. Only a Worker naming that Host by instance ID,
+supervisor PID and launch mode can report its phase. A Worker replacement can
+change the Worker PID without changing any of those fields. A failed check now
+reports `unknown` and its reason, without exposing the unverified snapshot.
+
+Keep exit code 0 while that daemon Host owns the lease. Service scripts such as
+`lody-cloud-ensure-running` use the exit code to decide whether to launch a
+daemon and the phase to check readiness. Treating a busy probe as Host loss
+would let an observer trigger a competing launch.
+
+The 800 ms status budget covers discovery and the entire `GET /state` read.
+A socket inactivity timer alone accepts a late response that keeps sending
+bytes. Expiry interrupts that read and closes its socket. Control writes and
+the three-minute fd 3 startup handshake keep their own lifecycles.
+`local-ipc-socket-server.test.ts` exercises a real Host lease and a stalled
+probe, then observes a replacement Worker reach ready under the same Host.

@@ -103,10 +103,12 @@ A committed mention is an inline decorator node that renders the chip through
 never occupy invisible character boxes. Chips paint one selected surface while
 text uses the native range selection, and pointer drags or Shift-click do not
 activate their preview. The owner still holds a plain string and UTF-16 ranges;
-`ui/mention/composer-document.ts` converts between that model and the editor's
-single paragraph. Callers read and write text and caret only through
-`ui/mention/composer-input.ts`. A composer without mention sources keeps a plain
-`@lody/ui` textarea, which that API serves too.
+`ui/mention/composer-document.ts` converts between that model and Lexical.
+In drafts with [Markdown quotes](../../packages/components/src/ui/mention/README.md),
+paragraph boundaries encode the same single newline as inline breaks. Callers
+read and write text and caret only through `ui/mention/composer-input.ts`.
+A composer without mention sources or quote styling keeps a plain `@lody/ui`
+textarea, which that API serves too.
 
 ## Ranking
 

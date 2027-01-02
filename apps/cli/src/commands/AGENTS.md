@@ -44,14 +44,14 @@ Parent rules apply; see [Session rules](../session/AGENTS.md).
   `startupStage=ready`. An initial Worker exit returns bounded output and terminates the runner
   instead of claiming success; retryable startup exits keep the handshake pending, and a timeout
   terminates and awaits the exact spawned runner before reporting failure.
-- Cloud-mode `lody daemon status` reads the runtime probe's explicit `backend`
-  authorization/connection state and `connectedWorkspaces`; local mode omits that cloud-only
-  block. Aggregate `connectivity` is local runtime health and must not be presented as proof that
-  the cached CLI token was accepted.
-- Connection-age fields preserve one continuous non-connected interval across
-  connecting/disconnected transitions and clear only on connected. Keep them in the top-level
-  `connectionAges` v1 extension: older consumers reject unknown keys inside the strict
-  backend/workspace objects. Status reports a red connection error at 60 seconds.
+- [`daemon status`](../../README.md#daemon-status) exits by Host ownership. Only matching
+  probes supply Worker details. Report failures as `unknown` with the reason in output and
+  telemetry. Never infer startup or authorize restarts from probe failure.
+- Only cloud mode reports `backend` authorization/connection and `connectedWorkspaces`.
+  Aggregate `connectivity` cannot prove authorization.
+- Keep outage ages in top-level v1 `connectionAges`. Older clients reject nested additions.
+  Connecting/disconnected transitions preserve one interval until connected.
+  Status shows a red connection error at 60 seconds.
 
 `runSessionCommand`: JSON/JSONL diagnostics go to stderr through setup, cleanup and exit.
 

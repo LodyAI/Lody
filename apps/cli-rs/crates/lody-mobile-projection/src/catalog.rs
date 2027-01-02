@@ -1399,7 +1399,7 @@ fn lifecycle_status(meta: &Map<String, Value>, repository: &str, number: u64) ->
     best.map(|(s, _)| s)
 }
 
-fn pull_request_references(
+pub(crate) fn pull_request_references(
     value: Option<&Value>,
     states: Option<&Value>,
     meta: &Map<String, Value>,

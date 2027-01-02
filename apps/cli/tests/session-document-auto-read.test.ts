@@ -1,281 +1,151 @@
 import { LoroMap } from 'loro-crdt';
-import { updateTestHistory } from './history-port-fixture';
-import { describe, expect, it, vi } from 'vitest';
-
 import { LoroRepo } from 'loro-repo';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { v4 as uuidv4 } from 'uuid';
-
+import type { MessageQueueItemInput, SessionHistoryInput, SessionId } from '@lody/shared';
 import { SessionDocument } from '../src/lib/loro/doc';
-import type { MessageContent, SessionHistoryInput, SessionId } from '@lody/shared';
 
-const createUserEntry = (id: string, text: string): SessionHistoryInput => ({
+const user = (id: string): SessionHistoryInput => ({
   id,
   role: 'user',
-  items: [{ type: 'text', text }] satisfies MessageContent[],
+  items: [{ type: 'text', text: id }],
+  fileDiff: [],
   timestamp: new Date().toISOString(),
   status: 'pending',
   read: false,
-  userId: undefined,
 });
 
-describe('SessionDocument auto read', () => {
-  it('acknowledges from shallow fields without reading assistant bodies on notifications', async () => {
-    const repo = await LoroRepo.create({});
-    const session = new SessionDocument(repo, uuidv4() as SessionId);
+const queued = (task: string, userTurnId?: string): MessageQueueItemInput => ({
+  task,
+  userTurnId,
+  project: undefined,
+  userId: 'user-1',
+  timestamp: new Date().toISOString(),
+  isEditing: undefined,
+  editingStartedAt: undefined,
+  operationId: undefined,
+  e2eeIntent: undefined,
+  acpSessionConfig: {
+    prompt: task,
+    inputBlocks: [{ type: 'text', text: task }],
+    cliType: 'builtin',
+    agentType: 'codex',
+  },
+});
+
+describe('SessionDocument auto read and queue', () => {
+  let repo: LoroRepo;
+  let session: SessionDocument;
+  beforeEach(async () => {
+    repo = await LoroRepo.create({});
+    session = new SessionDocument(repo, uuidv4() as SessionId, (id) => repo.unloadDoc(id));
+  });
+  afterEach(async () => {
+    try {
+      await session.destroy({ preserveStatus: true });
+    } finally {
+      await repo.destroy();
+    }
+  });
+
+  it('uses shallow fields for the initial acknowledgement and subsequent notifications', async () => {
+    const bodies: string[] = [];
+    const original = LoroMap.prototype.toJSON;
+    const spy = vi.spyOn(LoroMap.prototype, 'toJSON').mockImplementation(function (this: LoroMap) {
+      const id = this.get('id');
+      if (typeof id === 'string') bodies.push(id);
+      return original.call(this);
+    });
     try {
       await session.initOffline({
         history: [
-          createUserEntry('user', 'hello'),
+          user('earlier'),
+          user('latest'),
           {
             id: 'assistant',
             role: 'assistant',
             timestamp: 'synthetic',
             items: [{ type: 'text', text: 'long body' }],
+            fileDiff: [],
           },
         ],
       });
-      const bodies: string[] = [];
-      const original = LoroMap.prototype.toJSON;
-      const spy = vi.spyOn(LoroMap.prototype, 'toJSON').mockImplementation(function () {
-        const id = this.get('id');
-        if (typeof id === 'string') bodies.push(id);
-        return original.call(this);
-      });
-      try {
-        const doc = session.handle!.doc;
-        (doc.getList('history').get(1) as LoroMap).set('finished', true);
-        doc.commit();
-        expect(bodies).toEqual([]);
-        expect(session.sessionData.history.readDirectory(0, 1)[0]?.scalars?.status).toBe('seen');
-        expect(session.sessionData.history.readDirectory(1, 2)[0]?.scalars?.finished).toBe(true);
-      } finally {
-        spy.mockRestore();
-      }
+      // The guarded seen write can read its user row, never the assistant body.
+      expect(bodies).not.toContain('assistant');
+      bodies.length = 0;
+      const doc = session.handle?.doc;
+      if (!doc) throw new Error('Expected an open Loro document');
+      (doc.getList('history').get(2) as LoroMap).set('finished', true);
+      doc.commit();
+      expect(bodies).toEqual([]);
+      const [earlier, latest, assistant] = session.sessionData.history.readDirectory(0, 3);
+      expect(earlier?.scalars?.status).toBe('pending');
+      expect(latest?.scalars?.status).toBe('seen');
+      expect(assistant?.scalars?.finished).toBe(true);
     } finally {
-      await repo.destroy();
+      spy.mockRestore();
     }
   });
 
-  it('marks latest user entry as read on history updates', async () => {
-    const repo = await LoroRepo.create({});
-    try {
-      const sessionId = uuidv4() as SessionId;
-      const doc = new SessionDocument(repo, sessionId);
-      await doc.initOffline({ history: [] });
-
-      await updateTestHistory(doc, (history) => history.concat(createUserEntry('h1', 'hi')));
-      // Auto-read is a background port command now: wait for the accepted write
-      // instead of assuming a single microtask.
-      await vi.waitFor(async () => {
-        expect((await doc.sessionData.history.readAll())[0]!.status).toBe('seen');
-      });
-
-      const history = await doc.sessionData.history.readAll();
-      expect(history).toHaveLength(1);
-      expect(history[0]!.role).toBe('user');
-      expect(history[0]!.status).toBe('seen');
-      expect(history[0]!.read).toBe(true);
-    } finally {
-      await repo.destroy();
-    }
+  it('acknowledges only the latest pending user after a history update', async () => {
+    await session.initOffline();
+    session.sessionData.writer.update(() => [user('first'), user('second')]);
+    await vi.waitFor(() => {
+      const [first, second] = session.sessionData.history.readAll();
+      expect(first).toMatchObject({ id: 'first', status: 'pending', read: false });
+      expect(second).toMatchObject({ id: 'second', status: 'seen', read: true });
+    });
+    await session.sessionData.commands.appendTurn(user('third'));
+    await vi.waitFor(() =>
+      expect(session.sessionData.history.readAll()[2]).toMatchObject({
+        id: 'third',
+        status: 'seen',
+        read: true,
+      })
+    );
   });
 
-  it('only marks the latest user entry when multiple are unread', async () => {
-    const repo = await LoroRepo.create({});
-    try {
-      const sessionId = uuidv4() as SessionId;
-      const doc = new SessionDocument(repo, sessionId);
-      await doc.initOffline({ history: [] });
-
-      await updateTestHistory(doc, (history) =>
-        history.concat([createUserEntry('h1', 'first'), createUserEntry('h2', 'second')])
-      );
-      await vi.waitFor(async () => {
-        const current = await doc.sessionData.history.readAll();
-        expect(current.find((entry) => entry.id === 'h2')?.status).toBe('seen');
-      });
-
-      const history = await doc.sessionData.history.readAll();
-      expect(history).toHaveLength(2);
-      const first = history.find((entry) => entry.id === 'h1');
-      const second = history.find((entry) => entry.id === 'h2');
-      expect(first?.status).toBe('pending');
-      expect(first?.read).not.toBe(true);
-      expect(second?.status).toBe('seen');
-      expect(second?.read).toBe(true);
-    } finally {
-      await repo.destroy();
-    }
+  it('keeps paused drafts out of dispatch without blocking fresh input', async () => {
+    await session.initOffline();
+    const paused = ['B', 'C', 'D', 'E', 'F'];
+    for (const id of paused) await session.pushMessageQueue(queued(id, id));
+    await session.pauseMessageQueueItems(
+      (await session.getMessageQueue()).map((item) => item.$cid)
+    );
+    expect(await session.popMessageQueue()).toBeNull();
+    await session.pushMessageQueue(queued('G', 'G'));
+    expect(await session.popMessageQueue()).toMatchObject({ userTurnId: 'G' });
+    expect((await session.getMessageQueue()).map((item) => [item.userTurnId, item.paused])).toEqual(
+      paused.map((id) => [id, true])
+    );
+    expect(await session.popMessageQueue()).toBeNull();
   });
 
-  it('can mark the latest user entry as read for existing history', async () => {
-    const repo = await LoroRepo.create({});
-    try {
-      const sessionId = uuidv4() as SessionId;
-      const doc = new SessionDocument(repo, sessionId);
-      await doc.initOffline({ history: [] });
-      await updateTestHistory(doc, () => [
-        createUserEntry('h1', 'first'),
-        createUserEntry('h2', 'second'),
-      ]);
-      await vi.waitFor(async () => {
-        const current = await doc.sessionData.history.readAll();
-        expect(current.find((entry) => entry.id === 'h2')?.status).toBe('seen');
-      });
-
-      const before = await doc.sessionData.history.readAll();
-      expect(before).toHaveLength(2);
-      const beforeFirst = before.find((entry) => entry.id === 'h1');
-      const beforeSecond = before.find((entry) => entry.id === 'h2');
-      expect(beforeFirst?.status).toBe('pending');
-      expect(beforeFirst?.read).not.toBe(true);
-      expect(beforeSecond?.status).toBe('seen');
-      expect(beforeSecond?.read).toBe(true);
-
-      await doc.markLatestUserHistoryAsSeenIfNeeded();
-
-      const history = await doc.sessionData.history.readAll();
-      expect(history).toHaveLength(2);
-      const first = history.find((entry) => entry.id === 'h1');
-      const second = history.find((entry) => entry.id === 'h2');
-      expect(first?.status).toBe('pending');
-      expect(first?.read).not.toBe(true);
-      expect(second?.status).toBe('seen');
-      expect(second?.read).toBe(true);
-    } finally {
-      await repo.destroy();
-    }
+  it('preserves the first queued message while it is being edited', async () => {
+    await session.initOffline();
+    await session.pushMessageQueue({
+      ...queued('draft'),
+      isEditing: true,
+      editingStartedAt: Date.now(),
+    });
+    expect(await session.popMessageQueue()).toBeNull();
+    expect(await session.getMessageQueue()).toMatchObject([{ task: 'draft', isEditing: true }]);
   });
 
-  it('does not pop the first queued message while it is being edited', async () => {
-    const repo = await LoroRepo.create({});
-    try {
-      const sessionId = uuidv4() as SessionId;
-      const doc = new SessionDocument(repo, sessionId);
-      await doc.initOffline({ history: [] });
-
-      await doc.pushMessageQueue({
-        task: 'queued draft',
-        project: undefined,
-        userId: 'user-1',
-        timestamp: new Date().toISOString(),
+  it.each(['expired', 'legacy'] as const)(
+    'recovers a draft with a %s editing lease',
+    async (lease) => {
+      await session.initOffline();
+      const id = lease === 'expired' ? 'turn-stuck' : undefined;
+      await session.pushMessageQueue({
+        ...queued('stuck draft', id),
         isEditing: true,
-        editingStartedAt: Date.now(),
-        acpSessionConfig: {
-          prompt: 'queued draft',
-          inputBlocks: [{ type: 'text', text: 'queued draft' }],
-          cliType: 'builtin',
-          agentType: 'codex',
-        },
+        editingStartedAt: id ? Date.now() - 10 * 60 * 1000 : undefined,
       });
-
-      await expect(doc.popMessageQueue()).resolves.toBeNull();
-      await expect(doc.getMessageQueue()).resolves.toEqual([
-        expect.objectContaining({
-          task: 'queued draft',
-          isEditing: true,
-        }),
-      ]);
-    } finally {
-      await repo.destroy();
-    }
-  });
-
-  it('keeps paused queued drafts out of later dispatch without blocking fresh input', async () => {
-    const repo = await LoroRepo.create({});
-    try {
-      const doc = new SessionDocument(repo, uuidv4() as SessionId);
-      await doc.initOffline({ history: [] });
-      for (const id of ['B', 'C', 'D', 'E', 'F']) {
-        await doc.pushMessageQueue({
-          task: id,
-          userId: 'user-1',
-          userTurnId: id,
-          timestamp: '2026-11-20T00:00:00Z',
-          project: undefined,
-          acpSessionConfig: { prompt: id, cliType: 'builtin', agentType: 'codex' },
-        });
-      }
-      await doc.pauseMessageQueueItems((await doc.getMessageQueue()).map((item) => item.$cid));
-      expect(await doc.popMessageQueue()).toBeNull();
-      await doc.pushMessageQueue({
-        task: 'G',
-        userId: 'user-1',
-        userTurnId: 'G',
-        timestamp: '2026-11-20T00:00:01Z',
-        project: undefined,
-        acpSessionConfig: { prompt: 'G', cliType: 'builtin', agentType: 'codex' },
-      });
-      expect(await doc.popMessageQueue()).toMatchObject({ userTurnId: 'G' });
-      expect((await doc.getMessageQueue()).map((item) => [item.userTurnId, item.paused])).toEqual(
-        ['B', 'C', 'D', 'E', 'F'].map((id) => [id, true])
-      );
-      expect(await doc.popMessageQueue()).toBeNull();
-    } finally {
-      await repo.destroy();
-    }
-  });
-
-  it('pops a queued message whose editing lease has expired', async () => {
-    const repo = await LoroRepo.create({});
-    try {
-      const sessionId = uuidv4() as SessionId;
-      const doc = new SessionDocument(repo, sessionId);
-      await doc.initOffline({ history: [] });
-
-      // editingStartedAt 10 minutes in the past — well past the 5-minute lease
-      const tenMinutesAgo = Date.now() - 10 * 60 * 1000;
-      await doc.pushMessageQueue({
-        task: 'stuck draft',
-        project: undefined,
-        userId: 'user-1',
-        userTurnId: 'turn-stuck',
-        timestamp: new Date().toISOString(),
-        isEditing: true,
-        editingStartedAt: tenMinutesAgo,
-        acpSessionConfig: {
-          prompt: 'stuck draft',
-          inputBlocks: [{ type: 'text', text: 'stuck draft' }],
-          cliType: 'builtin',
-          agentType: 'codex',
-        },
-      });
-
-      const popped = await doc.popMessageQueue();
+      const popped = await session.popMessageQueue();
       expect(popped?.task).toBe('stuck draft');
-      expect(popped?.operationId).toBe('queue:turn-stuck');
-      await expect(doc.getMessageQueue()).resolves.toEqual([]);
-    } finally {
-      await repo.destroy();
+      if (id) expect(popped?.operationId).toBe('queue:turn-stuck');
+      expect(await session.getMessageQueue()).toEqual([]);
     }
-  });
-
-  it('treats a missing editingStartedAt as an expired lease (legacy item)', async () => {
-    const repo = await LoroRepo.create({});
-    try {
-      const sessionId = uuidv4() as SessionId;
-      const doc = new SessionDocument(repo, sessionId);
-      await doc.initOffline({ history: [] });
-
-      await doc.pushMessageQueue({
-        task: 'legacy draft',
-        project: undefined,
-        userId: 'user-1',
-        timestamp: new Date().toISOString(),
-        isEditing: true,
-        acpSessionConfig: {
-          prompt: 'legacy draft',
-          inputBlocks: [{ type: 'text', text: 'legacy draft' }],
-          cliType: 'builtin',
-          agentType: 'codex',
-        },
-      });
-
-      const popped = await doc.popMessageQueue();
-      expect(popped?.task).toBe('legacy draft');
-      await expect(doc.getMessageQueue()).resolves.toEqual([]);
-    } finally {
-      await repo.destroy();
-    }
-  });
+  );
 });

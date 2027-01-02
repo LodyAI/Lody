@@ -280,7 +280,9 @@ pub(crate) fn classify_chat_failed_notice(
         || code == Some("antigravity_verification_required")
     {
         "acp_auth_required"
-    } else if lower.contains("overloaded") {
+    } else if lower.contains("overloaded")
+        || crate::turn_robustness::is_structured_provider_overloaded(failure)
+    {
         "acp_provider_overloaded"
     } else if lower.contains("session storage") && lower.contains("incompatible") {
         "acp_session_storage_incompatible"
@@ -306,7 +308,10 @@ pub(crate) fn classify_chat_failed_notice(
         reason
     };
 
-    let (reset_at, reset_at_epoch_seconds) = if mapped_reason == "acp_quota_exhausted" {
+    let (reset_at, reset_at_epoch_seconds) = if matches!(
+        mapped_reason,
+        "acp_quota_exhausted" | "acp_provider_overloaded"
+    ) {
         match crate::turn_robustness::extract_failure_reset_at(message, failure, reference_ms) {
             Some((iso, epoch)) => (Some(iso), epoch),
             None => (None, None),

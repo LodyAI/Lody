@@ -5333,6 +5333,8 @@ export const SessionChatInterface = memo(
       historyBackend: session.historyBackend,
       supported:
         !isArchivedSession && (sessionMachine?.protocolCapabilities?.pendingInteractions ?? 0) >= 1,
+      holdSupported:
+        !isArchivedSession && (sessionMachine?.protocolCapabilities?.pendingInteractions ?? 0) >= 2,
       visible: isVisible && !preparingWindow,
       connection: sessionMachineOnlineStatus,
       status: liveSessionStatus?.type,
@@ -7855,17 +7857,22 @@ export const SessionChatInterface = memo(
               : null;
           if (!guide && canonicalInput?.promoteQueuedItem && item.userTurnId) {
             try {
-              await canonicalInput.promoteQueuedItem({
+              const res = await canonicalInput.promoteQueuedItem({
                 sessionId: session.id,
                 queueItemId: item.$cid,
                 inputId: item.userTurnId,
                 ...(targetTurnId ? { interruptExpectedTurnId: targetTurnId } : {}),
               });
-              void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
-              if (!targetTurnId) {
-                anchorChatToMessage(item.userTurnId);
+              if (res.promoted) {
+                if (targetTurnId) {
+                  setInterruptingQueueItem({ cid: item.$cid, turnId: targetTurnId });
+                }
+                void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
+                if (!targetTurnId) {
+                  anchorChatToMessage(item.userTurnId);
+                }
+                return;
               }
-              return;
             } catch (error) {
               if (!isCanonicalUnsupportedError(error)) {
                 throw error;
@@ -9669,6 +9676,28 @@ export const SessionChatInterface = memo(
                       <FloatingPermissionRequest
                         onRespond={() => {
                           void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
+                        }}
+                        onRecoveredDraft={(text) => {
+                          const restoredDraft = {
+                            text,
+                            mentions: [],
+                            images: [],
+                            files: [],
+                            commentReferences: [],
+                            visualAnnotationReferences: [],
+                          };
+                          const applied = inputAreaRef.current
+                            ? inputAreaRef.current.restorePendingSendDraft(restoredDraft)
+                            : false;
+                          if (!applied) {
+                            restorePendingSendDraftToSessionCaches(session.id, restoredDraft);
+                          }
+                          toast.info(
+                            t(
+                              'sessions.askQuestion.draftRecovered',
+                              'Question closed — your typed text was moved to the message box.'
+                            )
+                          );
                         }}
                         onResolved={(requestId, kind, outcome, turnId) => {
                           if (workspaceId) {

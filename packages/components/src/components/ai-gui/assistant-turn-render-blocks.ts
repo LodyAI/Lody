@@ -354,6 +354,25 @@ const answerStart = (
   return index;
 };
 
+/**
+ * Whether a finished segment leaves real assistant content visible outside `workBlockKeys`.
+ * A trailing `system_notice` alone (e.g. `chat_failed`) is not an answer, so failed turns
+ * without prose keep their tool activity expanded instead of collapsing into "Worked for …".
+ */
+export function hasCollapsibleFinalAssistantContent(
+  blocks: readonly AssistantTurnRenderBlock[],
+  workBlockKeys: ReadonlySet<string>,
+  [start, end]: readonly [number, number] = [0, blocks.length]
+): boolean {
+  for (let index = start; index < end; index += 1) {
+    const block = blocks[index];
+    if (!block || workBlockKeys.has(block.key)) continue;
+    if (block.kind === 'content' && block.entry.content.type === 'system_notice') continue;
+    return true;
+  }
+  return false;
+}
+
 const liveLayouts = new WeakMap<readonly unknown[], AssistantTurnRenderLayout>();
 
 // In a live, unsorted turn, inline groups are ordered by source index.

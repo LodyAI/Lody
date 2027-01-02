@@ -36,6 +36,7 @@ import {
 } from '@lody/shared';
 import type { SorbetHostSettings, SorbetHostSettingsUpdate } from '@lody/shared/local-machine-rpc';
 
+import { userAtom } from '@/atoms';
 import {
   cmdPatchAgentConfigAtom,
   getAgentConfigsByMachineAtomFamily,
@@ -264,6 +265,19 @@ export function useHarnessMachine() {
  * shared workspaces advertise the separate closed Sorbet RPC capability.
  */
 export type SorbetStoreAccess = 'store' | 'outdated' | 'needs-encryption';
+
+function isRemoteNonOwnerMachine(
+  machine: MachineViewMeta,
+  localMachineId: MachineId | null,
+  currentUserId: string | null | undefined
+): boolean {
+  return Boolean(
+    machine.id !== localMachineId &&
+    currentUserId &&
+    machine.ownerUserId &&
+    machine.ownerUserId !== currentUserId
+  );
+}
 
 /** The wire version this store operation needs, on either channel. */
 const storeProtocolVersion = (capability: 'sorbetCredentials' | 'sorbetProviders') =>
@@ -534,15 +548,19 @@ export type { SorbetPluginsStatus };
 export function useSorbetPlugins() {
   const { i18n } = useTranslation();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const user = useAtomValue(userAtom);
   const localMachineId = useAtomValue(localMachineIdAtom);
   const localProbeAttempted = useAtomValue(localProbeAttemptedAtom);
   const { machine, machineId, isLoading } = useHarnessMachine();
   const effectiveLoading =
     (!machine && isLoading) || (isElectronRenderer() && !localProbeAttempted);
   const workspaceScope = runtime?.workspaceId ?? '';
-  const pluginsCapable = Boolean(machine && supportsSorbetPlugins(machine, localMachineId));
+  const ownerAccessible = !machine || !isRemoteNonOwnerMachine(machine, localMachineId, user?.id);
+  const pluginsCapable = Boolean(
+    ownerAccessible && machine && supportsSorbetPlugins(machine, localMachineId)
+  );
   const includeCompatibility = Boolean(
-    machine && supportsSorbetPluginCompatibility(machine, localMachineId)
+    ownerAccessible && machine && supportsSorbetPluginCompatibility(machine, localMachineId)
   );
 
   return useSorbetPluginsQuery({
@@ -631,6 +649,7 @@ export function SorbetBridge({ children }: { children: ReactNode }) {
 function SorbetBridgeInner({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const user = useAtomValue(userAtom);
   const localMachineId = useAtomValue(localMachineIdAtom);
   const localProbeAttempted = useAtomValue(localProbeAttemptedAtom);
   const { machines, machine, machineId, isLoading } = useHarnessMachine();
@@ -672,8 +691,9 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
 
   const hasMachine = Boolean(machine);
   const access = machine ? sorbetStoreAccess(machine, localMachineId) : null;
+  const ownerAccessible = !machine || !isRemoteNonOwnerMachine(machine, localMachineId, user?.id);
   const supportsCatalog = Boolean(
-    machine && supportsSorbetCredentialsCatalog(machine, localMachineId)
+    ownerAccessible && machine && supportsSorbetCredentialsCatalog(machine, localMachineId)
   );
   const workspaceScope = runtime?.workspaceId ?? '';
 
@@ -688,7 +708,12 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
   );
 
   const storeRpcEnabled =
-    !effectiveLoading && hasMachine && access === 'store' && Boolean(target) && Boolean(runtime);
+    !effectiveLoading &&
+    hasMachine &&
+    ownerAccessible &&
+    access === 'store' &&
+    Boolean(target) &&
+    Boolean(runtime);
 
   const credentialsQuery = useQuery(
     sorbetCredentialsQueryOptions({
@@ -719,13 +744,13 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
   );
 
   const endpointsCapable = Boolean(
-    machine && supportsSorbetProviderEndpoints(machine, localMachineId)
+    ownerAccessible && machine && supportsSorbetProviderEndpoints(machine, localMachineId)
   );
   const localProvidersCapable = Boolean(
-    machine && supportsSorbetLocalProviders(machine, localMachineId)
+    ownerAccessible && machine && supportsSorbetLocalProviders(machine, localMachineId)
   );
   const authModeCapable = Boolean(
-    machine && supportsSorbetProviderAuthMode(machine, localMachineId)
+    ownerAccessible && machine && supportsSorbetProviderAuthMode(machine, localMachineId)
   );
 
   const providerEndpointsQuery = useQuery(
@@ -747,7 +772,7 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
   );
 
   const hostSettingsCapable = Boolean(
-    machine && supportsSorbetHostSettings(machine, localMachineId)
+    ownerAccessible && machine && supportsSorbetHostSettings(machine, localMachineId)
   );
   const hostFeedbackCapable = Boolean(
     machine && supportsSorbetHarnessFeedback(machine, localMachineId)
@@ -826,7 +851,7 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
         modelsFetching: false,
       };
     }
-    if (access !== 'store') {
+    if (access !== 'store' || !ownerAccessible) {
       // Read-only Machine Flock mirror; never merged with or cached as RPC data.
       if (mirrored) {
         return {
@@ -845,7 +870,7 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
         };
       }
       return {
-        status: access === 'needs-encryption' ? 'unreachable' : 'unsupported',
+        status: access === 'needs-encryption' || !ownerAccessible ? 'unreachable' : 'unsupported',
         mirroredAt: null,
         credentials: EMPTY_CREDENTIALS,
         customs: EMPTY_CUSTOMS,
@@ -934,6 +959,7 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
     mirrored,
     modelsQuery.data,
     modelsQuery.isFetching,
+    ownerAccessible,
     providerEndpointsQuery.data,
     providersQuery.data,
     providersQuery.isError,
@@ -1032,10 +1058,12 @@ function SorbetBridgeInner({ children }: { children: ReactNode }) {
         const currentHost = queryClient.getQueryData<SorbetHostSettings>(
           sorbetQueryKeys.hostSettings(activeWorkspace, activeMachineId)
         );
+        const clearDefault = currentHost?.defaultModel?.providerId === providerId;
         const clearChild = currentHost?.defaultChildModel?.providerId === providerId;
         const clearReviewer = currentHost?.approvalReviewer?.providerId === providerId;
-        if (clearChild || clearReviewer) {
+        if (clearDefault || clearChild || clearReviewer) {
           await writeHost({
+            ...(clearDefault ? { defaultModel: null } : {}),
             ...(clearChild ? { defaultChildModel: null } : {}),
             ...(clearReviewer ? { approvalReviewer: null } : {}),
           }).catch(() => {});

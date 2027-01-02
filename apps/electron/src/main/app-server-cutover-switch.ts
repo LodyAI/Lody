@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { getLodyDataDir } from '@lody/shared/node/installation-profile'
 import { readNativeMetaWriteBackMarker } from '@lody/shared/node/native-repo'
 import type { PlatformKind } from '@lody/shared/platform-kind'
@@ -94,7 +94,7 @@ export function isCloudCanonicalDataDirIsolated(
   homeDir?: string
 ): boolean {
   const explicitDir = env.LODY_DATA_DIR?.trim()
-  if (!explicitDir) return false
+  if (!explicitDir || !isAbsolute(explicitDir)) return false
   const resolvedHome = (homeDir ?? env.HOME ?? '').trim() || homedir()
   if (!resolvedHome) return false
   const candidate = canonicalizePathForIsolation(explicitDir)

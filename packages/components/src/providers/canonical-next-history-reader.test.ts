@@ -2053,4 +2053,67 @@ describe('createCanonicalNextHistoryReader', () => {
       vi.useRealTimers();
     }
   });
+
+  it('reconstructs local_attachment blocks instead of turning them into broken r2 media', async () => {
+    const fake = createFakeTransport([
+      {
+        row: makeTurnRow('u-local-att', 1, '', { role: 'user', itemCount: 2 }),
+        blocks: [
+          {
+            index: 0,
+            kind: 'media',
+            sourceKind: 'local_attachment',
+            mediaKind: 'image',
+            machineId: 'machine-mac-1',
+            name: 'ui.png',
+            mimeType: 'image/png',
+            sizeBytes: 42000,
+          },
+          {
+            index: 1,
+            kind: 'media',
+            sourceKind: 'local_attachment',
+            mediaKind: 'file',
+            machineId: 'machine-mac-1',
+            name: 'spec.md',
+            mimeType: 'text/markdown',
+            sizeBytes: 1200,
+          },
+        ],
+      },
+    ]);
+    const reader = createCanonicalNextHistoryReader({
+      workspaceId: WORKSPACE_ID,
+      sessionId: SESSION_ID,
+      transport: fake.transport,
+    });
+    const obs = reader.observe(() => {});
+    await obs.initialPage;
+    const loaded = await reader.readTurn('u-local-att');
+    expect(loaded.state).toBe('ready');
+    if (loaded.state === 'ready') {
+      expect(loaded.turn.items).toEqual([
+        {
+          type: 'local_attachment',
+          kind: 'image',
+          machineId: 'machine-mac-1',
+          path: '',
+          fileName: 'ui.png',
+          mimeType: 'image/png',
+          sizeBytes: 42000,
+        },
+        {
+          type: 'local_attachment',
+          kind: 'file',
+          machineId: 'machine-mac-1',
+          path: '',
+          fileName: 'spec.md',
+          mimeType: 'text/markdown',
+          sizeBytes: 1200,
+        },
+      ]);
+    }
+    obs.unsubscribe();
+    reader.dispose();
+  });
 });

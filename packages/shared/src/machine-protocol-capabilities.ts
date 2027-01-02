@@ -310,6 +310,9 @@ export const GIT_HOST_CONTROL_PROTOCOL_VERSION = 4;
 export const SESSION_AGENT_SWITCH_PROTOCOL_VERSION = 1;
 /** Daemon accepts `session/fork` with `targetContext: { kind: 'new-session' }` for non-worktree sessions. */
 export const SESSION_FORK_NEW_SESSION_PROTOCOL_VERSION = 1;
+/** v1 serves list/respond; v2 adds `session/hold-interaction` to pause provider auto-resolve deadlines. */
+export const PENDING_INTERACTIONS_HOLD_PROTOCOL_VERSION = 2;
+export const PENDING_INTERACTIONS_PROTOCOL_VERSION = PENDING_INTERACTIONS_HOLD_PROTOCOL_VERSION;
 
 export type MachineProtocolCapabilityCarrier = {
   protocolCapabilities?: MachineProtocolCapabilities;
@@ -446,7 +449,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
     CODE_COLLAB_ON_DEMAND_QUERIES_PROTOCOL_VERSION,
   // `session/live-status` accepts `includeActivity` and may answer with `activity`.
   [MACHINE_PROTOCOL_CAPABILITIES.sessionLiveActivity]: 1,
-  [MACHINE_PROTOCOL_CAPABILITIES.pendingInteractions]: 1,
+  [MACHINE_PROTOCOL_CAPABILITIES.pendingInteractions]: PENDING_INTERACTIONS_PROTOCOL_VERSION,
   // `machine/status` accepts `includeDisk` and may answer with `disk`.
   [MACHINE_PROTOCOL_CAPABILITIES.machineDiskStatus]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.managedDaemonUpdates]: 1,
@@ -1411,5 +1414,16 @@ export function machineSupportsCodeCollabV3StreamsSave(
       machine,
       MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3StreamsSave
     ) === CODE_COLLAB_V3_STREAMS_SAVE_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the daemon accepts `session/hold-interaction` to pause provider auto-resolve deadlines. */
+export function machineSupportsPendingInteractionHold(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.pendingInteractions,
+    PENDING_INTERACTIONS_HOLD_PROTOCOL_VERSION
   );
 }

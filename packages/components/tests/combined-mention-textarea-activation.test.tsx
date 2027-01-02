@@ -369,6 +369,48 @@ describe('CombinedMentionTextarea mention enablement and activation', () => {
     );
   });
 
+  it('leaves a multiline quote before Escape cancels editing a sent message', async () => {
+    vi.useFakeTimers({ toFake: ['requestAnimationFrame', 'cancelAnimationFrame'] });
+    const draft = '> first\n> second\nQuestion';
+    function Editor() {
+      const [value, setValue] = useState(draft);
+      const [editing, setEditing] = useState(true);
+      return editing ? (
+        <UserMessageEditor
+          value={value}
+          onChange={setValue}
+          onCancel={() => setEditing(false)}
+          onSave={() => undefined}
+          isSaving={false}
+          conversationFontSize={13}
+        />
+      ) : null;
+    }
+    await act(async () => root.render(<Editor />));
+    const input = textarea()!;
+    const escape = (isComposing = false) =>
+      act(async () => {
+        input.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'Escape',
+            bubbles: true,
+            cancelable: true,
+            isComposing,
+          })
+        );
+      });
+    // Let the editor place its initial caret before moving into the quote.
+    await act(async () => vi.advanceTimersToNextFrame());
+    input.setSelectionRange(4);
+    await escape(true);
+    expect(input.selectionStart).toBe(4);
+    await escape();
+    expect(textarea()!.value).toBe(draft);
+    expect(input.selectionStart).toBe(draft.indexOf('Question'));
+    await escape();
+    expect(textarea()).toBeNull();
+  });
+
   it('shows platform-appropriate decorative shortcut hints and handles Escape / Ctrl+Enter', async () => {
     try {
       vi.stubGlobal('__LODY_PLATFORM__', { os: 'darwin' });

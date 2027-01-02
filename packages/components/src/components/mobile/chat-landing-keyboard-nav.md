@@ -37,8 +37,9 @@ enabled when `!isMobile`; touch is untouched. Window-capture `keydown`:
 - The composer textarea is not in the arrow ring. It is reached via the
   `session.focusInput` command; pressing it while the textarea is already
   focused leaves focus mode via `focusFirstChatLandingOption`.
-- Esc steps out: from the composer to the first option, and from a focused
-  option to blur + clear `[data-qs-active]`.
+- Esc exits a Markdown quote before moving focus out of the composer.
+  Outside a quote it moves to the first option. From a focused option it
+  blurs the control and clears `[data-qs-active]`.
 
 The focused option carries `data-qs-active`; the highlight is an inset primary
 ring rule in `../../style/index.css` so overflow-hidden rows and global

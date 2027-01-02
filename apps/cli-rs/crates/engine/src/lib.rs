@@ -21,6 +21,7 @@ mod schedules_mutations;
 mod session_loro;
 mod session_read;
 mod sorbet_capabilities;
+pub mod stable_unsynced;
 pub mod storage_lifecycle;
 mod workspace_bundle;
 

@@ -485,4 +485,49 @@ export function createSessionInputStorage(
     },
   };
 }
+export function isDeliverableStoredSessionInput(
+  raw: unknown,
+  accountId: string,
+  workspaceId: string
+): boolean {
+  const row = raw as Partial<StoredSessionInput> | null;
+  const key = row?.workspaceId;
+  let unpacked: unknown = row;
+  if (Array.isArray(key)) {
+    if (key.length !== 2 || key[0] !== workspaceId || key[1] !== 2 || row?.version !== 2) {
+      return false;
+    }
+    unpacked = { ...row, workspaceId };
+  }
+  const parsed = recordSchema.safeParse(unpacked);
+  if (
+    !parsed.success ||
+    parsed.data.accountId !== accountId ||
+    parsed.data.workspaceId !== workspaceId ||
+    parsed.data.send.workspaceId !== workspaceId ||
+    (parsed.data.version === 2) !== !!parsed.data.send.operation
+  ) {
+    return false;
+  }
+  if (parsed.data.send.queueReplace && !parsed.data.send.owner) {
+    return false;
+  }
+  if (parsed.data.send.operation) {
+    if (
+      parsed.data.send.operation.userId !== accountId ||
+      parsed.data.operationFingerprint !==
+        sessionQueueFingerprint(
+          workspaceId,
+          parsed.data.send.historyBackend,
+          parsed.data.send.operation
+        )
+    ) {
+      return false;
+    }
+  } else if (parsed.data.operationFingerprint !== undefined) {
+    return false;
+  }
+  return true;
+}
+
 export type SessionInputStorage = ReturnType<typeof createSessionInputStorage>;

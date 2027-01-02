@@ -39,7 +39,10 @@ import {
   normalizeMcpServerIdSelection,
   resolveSessionConversationConfig,
 } from '@lody/shared';
-import type { SessionLiveActivity } from '@lody/shared/local-machine-rpc';
+import type {
+  SessionLiveActivity,
+  SessionLiveStatusResponse,
+} from '@lody/shared/local-machine-rpc';
 import {
   getMachineRoomId,
   machineSupportsE2eeRoostStreams,
@@ -68,6 +71,7 @@ import {
 } from '@/mcp/entity-selector';
 import {
   MachineOfflineError,
+  classifyMachinePresence,
   readMachinePresence,
   type MachinePresence,
 } from './session-machine-presence';
@@ -212,7 +216,11 @@ import {
   type AuthContext,
   type CommonCommandOptions,
 } from '@/lib/command-runtime';
-import { LoroDocumentManager, type SessionDocument } from '@/lib/loro/doc';
+import {
+  LoroDocumentManager,
+  type MachinePresenceView,
+  type SessionDocument,
+} from '@/lib/loro/doc';
 import {
   archiveLocalSessionViaRustIpc,
   assertSupportedLocalIpcOptions,
@@ -6328,6 +6336,13 @@ export type SessionLiveStatusBatchItem = {
 
 /** Reuse one Machine RPC client for every Session owned by that Machine. */
 export async function readSessionLiveStatusesMany(args: {
+  /** One presence view and one live-status budget for the whole list, across batches.
+   * Only detailed status requests need the owner's activity history and queue. */
+  list?: {
+    readonly machines: MachinePresenceView;
+    readonly startedAt: number;
+    readonly batchesLeft: number;
+  };
   auth: AuthContext;
   workspaceId: WorkspaceId;
   sessions: ReadonlyArray<Pick<SessionMeta, 'id' | 'machineId'>>;
@@ -6335,24 +6350,13 @@ export async function readSessionLiveStatusesMany(args: {
     repo?: Pick<LoroDocumentManager['repo'], 'getDocMeta'>;
   };
 }): Promise<Map<SessionId, SessionLiveStatusBatchItem>> {
-  const environment = getSessionCommandEnvironment();
-  if (environment) {
-    const output = new Map<SessionId, SessionLiveStatusBatchItem>();
-    for (const session of args.sessions) {
-      output.set(
-        session.id,
-        session.machineId === environment.auth.machineId
-          ? await environment.host.readLiveStatus(session.id)
-          : {
-              sessionId: session.id,
-              machinePresence: 'offline',
-              fresh: false,
-              reason: 'Machine unavailable in local workspace',
-            }
-      );
-    }
-    return output;
-  }
+  const { localHost, isLocalEnvironment } = await resolveDaemonTarget({
+    auth: args.auth,
+    workspaceId: args.workspaceId,
+    machineId: args.auth.machineId,
+    manager: args.manager,
+  });
+  const wantActivity = !args.list;
   const groups = new Map<MachineId, Array<Pick<SessionMeta, 'id' | 'machineId'>>>();
   for (const session of args.sessions) {
     const group = groups.get(session.machineId) ?? [];
@@ -6360,80 +6364,98 @@ export async function readSessionLiveStatusesMany(args: {
     groups.set(session.machineId, group);
   }
   const output = new Map<SessionId, SessionLiveStatusBatchItem>();
+  const unavailable = (sessionId: SessionId, machinePresence: MachinePresence, error: unknown) => {
+    output.set(sessionId, {
+      sessionId,
+      machinePresence,
+      fresh: false,
+      reason: formatErrorMessage(error),
+    });
+  };
+  // In-process and remote snapshots have the same contract. One failed call
+  // cannot erase successful siblings or turn uncertain presence into offline.
+  const observe = async (
+    sessionId: SessionId,
+    presence: MachinePresence,
+    request: () => Promise<SessionLiveStatusResponse | null>
+  ) => {
+    try {
+      const response = await request();
+      output.set(sessionId, {
+        sessionId,
+        machinePresence: response ? 'online' : presence,
+        fresh: response?.success === true,
+        ...(response ? { state: response.state } : {}),
+        ...(response?.success ? { observedAt: response.observedAtMs } : {}),
+        ...(response?.success === false ? { reason: response.error } : {}),
+        ...(response?.success && response.activity ? { activity: response.activity } : {}),
+      });
+    } catch (error) {
+      unavailable(sessionId, presence, error);
+    }
+  };
   await Promise.all(
     [...groups].map(async ([machineId, sessions]) => {
-      let presence: MachinePresence;
-      try {
-        presence = await ensureTargetMachineNotOffline({ ...args, machineId });
-      } catch (error) {
-        const reason = formatErrorMessage(error);
-        // Definite presence absence, or this machine's own runtime being down, is offline;
-        // a presence read failure proves nothing about the target.
-        const failedPresence: MachinePresence =
-          error instanceof MachineOfflineError || machineId === args.auth.machineId
-            ? 'offline'
-            : 'unknown';
-        for (const session of sessions) {
-          output.set(session.id, {
-            sessionId: session.id,
-            machinePresence: failedPresence,
-            fresh: false,
-            reason,
-          });
-        }
+      // Never route a different Machine or an unverified workspace through this host.
+      const local = localHost?.readLiveStatus;
+      if (machineId === args.auth.machineId && local) {
+        for (const { id } of sessions) await observe(id, 'online', () => local(id, wantActivity));
         return;
       }
-      const unknownPresence = presence === 'unknown';
-      // Older daemons reject the activity flag, so only ask machines advertising it.
-      const includeActivity = await args.manager.repo
-        ?.getDocMeta(getMachineRoomId(machineId))
-        .then((record) =>
-          machineSupportsProtocolCapability(
-            record?.meta as MachineMeta,
-            MACHINE_PROTOCOL_CAPABILITIES.sessionLiveActivity
-          )
-        )
-        .catch(() => false);
+      if (isLocalEnvironment) {
+        for (const { id } of sessions)
+          unavailable(id, 'offline', 'Machine unavailable in local workspace');
+        return;
+      }
+      let presence: MachinePresence;
       try {
-        const responses = await withMachineRpcClient(
-          { auth: args.auth, workspaceId: args.workspaceId, machineId },
-          async (client) =>
-            await Promise.all(
-              sessions.map(async (session) => ({
-                session,
-                response: await client.requestSessionLiveStatus({
-                  sessionId: session.id,
-                  timeoutMs: 10_000,
-                  ...(includeActivity ? { includeActivity: true } : {}),
-                }),
-              }))
-            )
-        );
-        for (const { session, response } of responses) {
-          output.set(session.id, {
-            sessionId: session.id,
-            machinePresence: unknownPresence && response === null ? 'unknown' : 'online',
-            fresh: response?.success === true,
-            ...(response?.state ? { state: response.state } : {}),
-            ...(response?.success === true && typeof response.observedAtMs === 'number'
-              ? { observedAt: response.observedAtMs }
-              : {}),
-            ...(!response?.success && response?.error ? { reason: response.error } : {}),
-            ...(response?.success === true && response.activity
-              ? { activity: response.activity }
-              : {}),
-          });
+        if (args.list && machineId !== args.auth.machineId) {
+          presence = classifyMachinePresence(args.list.machines, machineId);
+          if (presence === 'offline') throw new MachineOfflineError({ machineId });
+        } else {
+          presence = await ensureTargetMachineNotOffline({ ...args, machineId });
         }
       } catch (error) {
-        const reason = formatErrorMessage(error);
-        for (const session of sessions) {
-          output.set(session.id, {
-            sessionId: session.id,
-            machinePresence: presence,
-            fresh: false,
-            reason,
-          });
-        }
+        const offline = error instanceof MachineOfflineError || machineId === args.auth.machineId;
+        for (const { id } of sessions) unavailable(id, offline ? 'offline' : 'unknown', error);
+        return;
+      }
+      // Share unused time with later batches. A single stalled owner should
+      // not use the entire budget before other Machines have been queried.
+      const timeoutMs = args.list
+        ? Math.ceil((10_000 - (performance.now() - args.list.startedAt)) / args.list.batchesLeft)
+        : 10_000;
+      if (timeoutMs <= 0) return;
+      // Older daemons reject the activity flag, so only ask machines advertising it.
+      const includeActivity =
+        wantActivity &&
+        (await args.manager.repo
+          ?.getDocMeta(getMachineRoomId(machineId))
+          .then((record) =>
+            machineSupportsProtocolCapability(
+              record?.meta as MachineMeta,
+              MACHINE_PROTOCOL_CAPABILITIES.sessionLiveActivity
+            )
+          )
+          .catch(() => false));
+      try {
+        await withMachineRpcClient(
+          { auth: args.auth, workspaceId: args.workspaceId, machineId },
+          (client) =>
+            Promise.all(
+              sessions.map(({ id }) =>
+                observe(id, presence, () =>
+                  client.requestSessionLiveStatus({
+                    sessionId: id,
+                    timeoutMs,
+                    ...(includeActivity ? { includeActivity: true } : {}),
+                  })
+                )
+              )
+            )
+        );
+      } catch (error) {
+        for (const { id } of sessions) if (!output.has(id)) unavailable(id, presence, error);
       }
     })
   );

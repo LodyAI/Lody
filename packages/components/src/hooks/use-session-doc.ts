@@ -83,6 +83,33 @@ export type PushMessageQueueInput = Omit<
   attachments?: SessionAttachmentDraft[];
 };
 
+export function canSaveQueuedEditCanonicallyOnCloud(args: {
+  readonly inputConfig?: Record<string, unknown> | null;
+  readonly inputBlocks: readonly unknown[];
+  readonly attachments?: readonly { readonly ready?: unknown }[];
+}): boolean {
+  if (args.attachments?.some((item) => !item.ready)) return false;
+  const raw = args.inputConfig;
+  if (raw) {
+    if (raw.agentRoleId === null || raw.modelId === null || raw.modeId === null) return false;
+    if (raw.replyTo !== undefined && raw.replyTo !== null) return false;
+    if (Array.isArray(raw.issuePRMentions) && raw.issuePRMentions.length > 0) return false;
+    if (raw.customAcp !== undefined && raw.customAcp !== null) return false;
+    if (raw.runtimeOverrides !== undefined && raw.runtimeOverrides !== null) return false;
+  }
+  for (const block of args.inputBlocks) {
+    if (!block || typeof block !== 'object') return false;
+    const rec = block as Record<string, unknown>;
+    if (rec.type === 'text') {
+      if (Array.isArray(rec.spans) && rec.spans.length > 0) return false;
+      continue;
+    }
+    if (rec.type === 'image' || rec.type === 'file') continue;
+    return false;
+  }
+  return true;
+}
+
 export type UseSessionDocResult = {
   loadError?: boolean;
   /** Control-plane state (session, queue, preview, fork, cursor, runtime config). */
@@ -556,88 +583,107 @@ export function useSessionDoc(
           item.ready ? [item.ready] : []
         );
         const inputBlocks = [...baseBlocks, ...readyAttachmentBlocks];
-        const text =
-          typeof patch.acpSessionConfig?.prompt === 'string' &&
-          patch.acpSessionConfig.prompt.length > 0
-            ? patch.acpSessionConfig.prompt
-            : inputBlocks
-                .flatMap((block) => (block.type === 'text' ? [block.text] : []))
-                .join('\n\n');
-        const encoder = new TextEncoder();
-        const quotes: CanonicalWorkspaceQuote[] = [];
-        const seenQuoteIds = new Set<string>();
-        let quoteBytesLeft = 8_192;
-        for (const block of inputBlocks) {
-          if (block.type !== 'text' || !Array.isArray(block.spans)) continue;
-          for (const span of block.spans) {
-            if (quotes.length >= 8) break;
-            if (span.kind !== 'message_quote' || !span.target) continue;
-            const quoteId = span.target.trim();
-            if (
-              !quoteId ||
-              quoteId !== span.target ||
-              encoder.encode(quoteId).byteLength > 256 ||
-              seenQuoteIds.has(quoteId)
-            ) {
-              continue;
+        const canUseCanonicalCloudSave =
+          !canonicalInput.cloudDirectOnly ||
+          canSaveQueuedEditCanonicallyOnCloud({
+            inputConfig: inputConfig as Record<string, unknown> | undefined,
+            inputBlocks,
+            attachments,
+          });
+        if (!canUseCanonicalCloudSave) {
+          await canonicalInput
+            .editQueuedItem({
+              sessionId,
+              queueItemId: cid,
+              inputId: userTurnId,
+              action: 'cancel',
+              editToken: canonicalLease.editToken,
+            })
+            .catch(() => undefined);
+        } else {
+          const text =
+            typeof patch.acpSessionConfig?.prompt === 'string' &&
+            patch.acpSessionConfig.prompt.length > 0
+              ? patch.acpSessionConfig.prompt
+              : inputBlocks
+                  .flatMap((block) => (block.type === 'text' ? [block.text] : []))
+                  .join('\n\n');
+          const encoder = new TextEncoder();
+          const quotes: CanonicalWorkspaceQuote[] = [];
+          const seenQuoteIds = new Set<string>();
+          let quoteBytesLeft = 8_192;
+          for (const block of inputBlocks) {
+            if (block.type !== 'text' || !Array.isArray(block.spans)) continue;
+            for (const span of block.spans) {
+              if (quotes.length >= 8) break;
+              if (span.kind !== 'message_quote' || !span.target) continue;
+              const quoteId = span.target.trim();
+              if (
+                !quoteId ||
+                quoteId !== span.target ||
+                encoder.encode(quoteId).byteLength > 256 ||
+                seenQuoteIds.has(quoteId)
+              ) {
+                continue;
+              }
+              const quoteText = block.text.slice(span.start, span.end);
+              const byteLen = encoder.encode(quoteText).byteLength;
+              if (!quoteText.trim() || byteLen > quoteBytesLeft) continue;
+              seenQuoteIds.add(quoteId);
+              quoteBytesLeft -= byteLen;
+              quotes.push({ id: quoteId, text: quoteText });
             }
-            const quoteText = block.text.slice(span.start, span.end);
-            const byteLen = encoder.encode(quoteText).byteLength;
-            if (!quoteText.trim() || byteLen > quoteBytesLeft) continue;
-            seenQuoteIds.add(quoteId);
-            quoteBytesLeft -= byteLen;
-            quotes.push({ id: quoteId, text: quoteText });
           }
-        }
-        const unprepared = (attachments ?? []).filter((item) => !item.ready);
-        const runConfig = extractCanonicalTurnRunConfig(inputConfig);
-        if (unprepared.length > 0) {
-          const uploads: CanonicalWorkspaceAttachmentUpload[] = [];
-          for (const attachment of unprepared) {
-            if (!attachment.source) {
-              throw new Error(
-                i18next.t('sessions.sendError', { defaultValue: 'Failed to stage attachment' }) ||
-                  'Failed to stage attachment'
-              );
+          const unprepared = (attachments ?? []).filter((item) => !item.ready);
+          const runConfig = extractCanonicalTurnRunConfig(inputConfig);
+          if (unprepared.length > 0) {
+            const uploads: CanonicalWorkspaceAttachmentUpload[] = [];
+            for (const attachment of unprepared) {
+              if (!attachment.source) {
+                throw new Error(
+                  i18next.t('sessions.sendError', { defaultValue: 'Failed to stage attachment' }) ||
+                    'Failed to stage attachment'
+                );
+              }
+              const bytes = new Uint8Array(await attachment.source.arrayBuffer());
+              const baseName = attachment.name.split(/[/\\]/).pop()?.trim() ?? '';
+              uploads.push({
+                kind: attachment.kind,
+                fileName: baseName.length > 0 ? baseName : 'attachment',
+                mimeType: attachment.mimeType?.trim() || 'application/octet-stream',
+                sizeBytes: bytes.byteLength,
+                bytes,
+              });
             }
-            const bytes = new Uint8Array(await attachment.source.arrayBuffer());
-            const baseName = attachment.name.split(/[/\\]/).pop()?.trim() ?? '';
-            uploads.push({
-              kind: attachment.kind,
-              fileName: baseName.length > 0 ? baseName : 'attachment',
-              mimeType: attachment.mimeType?.trim() || 'application/octet-stream',
-              sizeBytes: bytes.byteLength,
-              bytes,
+            await canonicalInput.stageAttachments({
+              sessionId,
+              inputId: userTurnId,
+              text,
+              mode: 'queue',
+              ...(quotes.length > 0 ? { quotes } : {}),
+              ...(runConfig !== undefined ? { runConfig } : {}),
+              attachments: uploads,
             });
           }
-          await canonicalInput.stageAttachments({
+          if (inputBlocks.length === 0 && unprepared.length === 0 && text.trim().length === 0) {
+            throw new Error('Queued message has no effective input');
+          }
+          await canonicalInput.editQueuedItem({
             sessionId,
+            queueItemId: cid,
             inputId: userTurnId,
+            action: 'save',
+            editToken: canonicalLease.editToken,
+            expectedVersion: canonicalLease.version,
+            operationId: canonicalLease.operationId ?? `queue-edit:${uuidv4()}`,
             text,
-            mode: 'queue',
             ...(quotes.length > 0 ? { quotes } : {}),
+            inputBlocks: inputBlocks as unknown as Record<string, unknown>[],
             ...(runConfig !== undefined ? { runConfig } : {}),
-            attachments: uploads,
           });
+          saveOptions?.onAccepted?.();
+          return;
         }
-        if (inputBlocks.length === 0 && unprepared.length === 0 && text.trim().length === 0) {
-          throw new Error('Queued message has no effective input');
-        }
-        await canonicalInput.editQueuedItem({
-          sessionId,
-          queueItemId: cid,
-          inputId: userTurnId,
-          action: 'save',
-          editToken: canonicalLease.editToken,
-          expectedVersion: canonicalLease.version,
-          operationId: canonicalLease.operationId ?? `queue-edit:${uuidv4()}`,
-          text,
-          ...(quotes.length > 0 ? { quotes } : {}),
-          inputBlocks: inputBlocks as unknown as Record<string, unknown>[],
-          ...(runConfig !== undefined ? { runConfig } : {}),
-        });
-        saveOptions?.onAccepted?.();
-        return;
       }
 
       const pendingTurn = buildDraftUserHistoryEntry(

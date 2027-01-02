@@ -15,12 +15,17 @@ import type { AuthContext } from './command-runtime';
 import type { LoroDocumentManager } from './loro/doc';
 import type { MachineAccessCheckResult, WorkspaceSummary } from './workspace';
 import { readMachineLocalProjects } from './local-project-meta';
-import type { SessionLiveStatusBatchItem } from '@/commands/session';
-import type { SessionWithdrawInputResponse } from '@lody/shared/local-machine-rpc';
+import type {
+  SessionLiveStatusResponse,
+  SessionWithdrawInputResponse,
+} from '@lody/shared/local-machine-rpc';
 
 export interface SessionCommandHost {
   readInvocation(sessionId: SessionId): SessionActiveInvocationContextResult;
-  readLiveStatus(sessionId: SessionId): Promise<SessionLiveStatusBatchItem>;
+  readLiveStatus(
+    sessionId: SessionId,
+    includeActivity: boolean
+  ): Promise<SessionLiveStatusResponse>;
   /** Best-effort withdrawal of a queued Agent input this daemon has not started. */
   withdrawQueuedInput(args: {
     sessionId: SessionId;
@@ -102,7 +107,7 @@ export type DaemonLocalSessionHost = Pick<
   SessionCommandHost,
   'readActiveTurnId' | 'markTurnSettleOnCompletion' | 'steerSession' | 'dispatchSession'
 > &
-  Partial<Pick<SessionCommandHost, 'cancelSession'>>;
+  Partial<Pick<SessionCommandHost, 'cancelSession' | 'readLiveStatus'>>;
 
 export interface DaemonWorkspace {
   workspaceId: WorkspaceId;

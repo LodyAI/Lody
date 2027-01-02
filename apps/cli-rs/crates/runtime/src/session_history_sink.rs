@@ -211,7 +211,7 @@ impl LoroHistorySink {
         self
     }
 
-    fn notify_doc_room(&self) {
+    pub(crate) fn notify_doc_room(&self) {
         if let Some(sink) = self.push_sink.read().clone() {
             sink.notify_room_updated(
                 &self.workspace_id.0,
@@ -2216,6 +2216,59 @@ pub(crate) struct PendingPermMeta {
     pub options: Vec<Value>,
     pub title: Option<String>,
     pub tool_kind: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct AsyncElicitationMeta {
+    pub agent_instance_id: String,
+    pub perm: PendingPermMeta,
+    pub port: Arc<dyn AcpSessionPort>,
+    pub sink: LoroHistorySink,
+}
+
+pub(crate) async fn cancel_async_elicitations(drained: Vec<(String, AsyncElicitationMeta)>) {
+    for (request_id, item) in drained {
+        let now_ms = item.sink.clock.now_epoch_ms().as_u64();
+        let ws = item.sink.workspace_id.clone();
+        let sid = item.sink.session_id.clone();
+        let turn_id = item.perm.owner.user_turn_id.clone();
+        let assistant_id = item.perm.owner.assistant_id.clone();
+        cancel_pending_permission_sink(
+            &item.sink,
+            &ws,
+            &sid,
+            &turn_id,
+            &assistant_id,
+            request_id,
+            Some(item.perm),
+            Some(&item.port),
+            now_ms,
+        )
+        .await;
+    }
+}
+
+pub(crate) fn spawn_cancel_async_elicitations(drained: Vec<(String, AsyncElicitationMeta)>) {
+    if drained.is_empty() {
+        return;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        drop(handle.spawn(cancel_async_elicitations(drained)));
+    } else {
+        for (request_id, item) in drained {
+            let port = Arc::clone(&item.port);
+            drop(std::thread::spawn(move || {
+                port.reply_permission(&PermissionDecision {
+                    request_id,
+                    selected_option_id: None,
+                    cancelled: true,
+                    notes: None,
+                    meta: None,
+                })
+                .log_warn_if_err("loro_runner.async_elicitation_cancel");
+            }));
+        }
+    }
 }
 
 pub(crate) trait DrainAllPermMeta {

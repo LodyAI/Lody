@@ -945,6 +945,8 @@ export interface CombinedMentionTextareaProps
   templateScope?: PromptShortcutScope;
   promptShortcutSource?: MentionCategorySources['promptShortcut'];
   enablePromptShortcuts?: boolean;
+  /** Use the chat editor even without mention sources, for editable Markdown quotes. */
+  markdownQuotes?: boolean;
   mentionSource?: MentionProjectSource;
   availableCommands?: AcpCommandSummary[];
   /** The selected ACP provider. When set, the `$` skill menu only offers
@@ -1037,6 +1039,7 @@ export const CombinedMentionTextarea = React.forwardRef<
       templateScope,
       promptShortcutSource: promptShortcutSourceProp,
       enablePromptShortcuts = false,
+      markdownQuotes = false,
       availableCommands,
       skillAgent,
       mentionSurface = 'unknown',
@@ -1452,7 +1455,7 @@ export const CombinedMentionTextarea = React.forwardRef<
       isSlashOnly,
     ]);
 
-    if (!enableMentions) {
+    if (!enableMentions && !markdownQuotes) {
       const textarea = (
         <Textarea
           ref={ref as React.Ref<HTMLTextAreaElement>}
@@ -1575,6 +1578,7 @@ export const CombinedMentionTextarea = React.forwardRef<
         </React.Fragment>
         <MentionLabel xstyle={styles.label}>{label}</MentionLabel>
         <MentionInput
+          markdownQuotes={markdownQuotes}
           ref={composedInputRef as React.Ref<HTMLDivElement>}
           // See the data attribute note above — scopes the ⇧Tab mode cycle.
           data-lody-composer-input=""
