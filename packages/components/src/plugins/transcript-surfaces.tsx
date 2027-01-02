@@ -1,6 +1,10 @@
 import { assistantSource, activityEdits } from '../lib/assistant-item-index';
 import { displayRevision, type MessageContent } from '@lody/shared';
 import type { SessionRef, ObservedToolCall } from '@lody/plugin-sdk';
+import { PlatformContext } from '@lody/platform/react';
+import remarkParse from 'remark-parse';
+import { unified } from 'unified';
+import { useOptionalAuthenticatedConvex } from '../hooks/use-authenticated-convex';
 import { clientDiagnostics } from './client-diagnostics';
 import {
   transcriptBlockSurfaceKey,
@@ -8,8 +12,10 @@ import {
   transcriptToolSurfaceKey,
 } from './identity';
 import {
+  createContext,
   Fragment,
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useSyncExternalStore,
@@ -17,11 +23,15 @@ import {
   type ReactNode,
 } from 'react';
 import { useTranslation } from 'react-i18next';
+import * as stylex from '@stylexjs/stylex';
+import { Button } from '@lody/ui/button';
+import { space } from '@lody/ui/tokens/scales.stylex';
 import {
   ClientHostProvider,
   type ClientHostBindings,
   type ClientPluginRegistry,
   type DraftItem,
+  type LodyClient,
   type MessageBlockRenderProps,
   type MatchedToolRenderProps,
 } from '@lody/plugin-sdk/client';
@@ -30,7 +40,39 @@ import { SurfaceErrorBoundary } from './surface-error-boundary';
 
 export type HostTranscriptBindings = ClientHostBindings & {
   readonly appendToDraft?: (session: SessionRef, item: DraftItem) => void;
+  readonly useExecute?: () => LodyClient['execute'];
 };
+
+export const PluginExecuteContext = createContext<LodyClient['execute'] | null>(null);
+
+function PluginExecuteBridge({
+  useExecute,
+  children,
+}: {
+  useExecute: () => LodyClient['execute'];
+  children: ReactNode;
+}) {
+  const execute = useExecute();
+  return <PluginExecuteContext.Provider value={execute}>{children}</PluginExecuteContext.Provider>;
+}
+
+export function MountedPluginHostProvider({
+  bindings,
+  children,
+}: {
+  bindings: HostTranscriptBindings;
+  children: ReactNode;
+}) {
+  const hasPlatform = useContext(PlatformContext) !== null;
+  const hasAuthConvex = useOptionalAuthenticatedConvex() !== null;
+  const content =
+    hasPlatform && hasAuthConvex && bindings.useExecute ? (
+      <PluginExecuteBridge useExecute={bindings.useExecute}>{children}</PluginExecuteBridge>
+    ) : (
+      <PluginExecuteContext.Provider value={null}>{children}</PluginExecuteContext.Provider>
+    );
+  return <ClientHostProvider value={bindings}>{content}</ClientHostProvider>;
+}
 
 type Scope = Parameters<SurfaceFactory>[0];
 type BlockSlot = {
@@ -384,6 +426,16 @@ export function createTranscriptSurfaces(
   );
 }
 
+const transcriptStyles = stylex.create({
+  toolbarRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: space[1],
+    marginBottom: space[1],
+  },
+});
+
 export function TranscriptSurface({
   slot,
   raw,
@@ -399,9 +451,11 @@ export function TranscriptSurface({
   const [show, set] = useState(false);
   return (
     <>
-      <button type="button" onClick={() => set(!show)}>
-        {show ? t('plugins.transcript.viewRendered', 'View rendered') : label}
-      </button>
+      <div {...stylex.props(transcriptStyles.toolbarRow)}>
+        <Button type="button" size="mini" variant="ghost" onClick={() => set(!show)}>
+          {show ? t('plugins.transcript.viewRendered', 'View rendered') : label}
+        </Button>
+      </div>
       {show ? (
         raw
       ) : (
@@ -409,14 +463,17 @@ export function TranscriptSurface({
           fallback={raw}
           onCrash={(stack) => clientDiagnostics.report(slot.entry, 'surface_render_crashed', stack)}
         >
-          <ClientHostProvider value={slot.bindings}>{children}</ClientHostProvider>
+          <MountedPluginHostProvider bindings={slot.bindings}>{children}</MountedPluginHostProvider>
         </SurfaceErrorBoundary>
       )}
     </>
   );
 }
 
+const markdownProcessor = unified().use(remarkParse);
+
 export function fences(text: string) {
+  if (!text.includes('```') && !text.includes('~~~')) return [];
   const parts: {
     start: number;
     end: number;
@@ -425,25 +482,34 @@ export function fences(text: string) {
     meta?: string;
     open: boolean;
   }[] = [];
-  const lines = /^ {0,3}(`{3,}|~{3,})([^\n]*)\n?/gm;
-  let m;
-  while ((m = lines.exec(text))) {
-    const start = m.index,
-      body = lines.lastIndex;
-    const close = new RegExp(`^ {0,3}${m[1][0]}{${m[1].length},}[ \\t]*\\r?$`, 'gm');
-    close.lastIndex = body;
-    const end = close.exec(text);
-    const [language, ...meta] = m[2].trim().split(/\s+/);
+  const tree = markdownProcessor.parse(text);
+  for (const node of tree.children) {
+    if (node.type !== 'code') continue;
+    const start = node.position?.start.offset;
+    const end = node.position?.end.offset;
+    if (start === undefined || end === undefined) continue;
+    const rawSlice = text.slice(start, end);
+    const openerMatch = /^ {0,3}(`{3,}|~{3,})/.exec(rawSlice);
+    if (!openerMatch) continue;
+    const openerRun = openerMatch[1]!;
+    const fenceChar = openerRun[0]!;
+    const firstNewline = rawSlice.indexOf('\n');
+    let closed = false;
+    if (firstNewline !== -1) {
+      const afterOpeningLine = rawSlice.slice(firstNewline + 1);
+      const closePattern = new RegExp(
+        `(?:^|\\n) {0,3}${fenceChar}{${openerRun.length},}[ \\t]*\\r?\\n?$`
+      );
+      closed = closePattern.test(afterOpeningLine);
+    }
     parts.push({
       start,
-      end: end ? close.lastIndex : text.length,
-      language: language ?? '',
-      meta: meta.join(' ') || undefined,
-      code: text.slice(body, end?.index ?? text.length),
-      open: !end,
+      end,
+      language: (node.lang ?? '').trim(),
+      meta: node.meta?.trim() || undefined,
+      code: node.value,
+      open: !closed,
     });
-    if (!end) break;
-    lines.lastIndex = close.lastIndex;
   }
   return parts;
 }
@@ -681,9 +747,11 @@ export function TranscriptTool({
   if (rawKey === key)
     return (
       <>
-        <button onClick={() => setRaw('')}>
-          {t('plugins.transcript.viewRendered', 'View rendered')}
-        </button>
+        <div {...stylex.props(transcriptStyles.toolbarRow)}>
+          <Button type="button" size="mini" variant="ghost" onClick={() => setRaw('')}>
+            {t('plugins.transcript.viewRendered', 'View rendered')}
+          </Button>
+        </div>
         {raw}
       </>
     );
@@ -699,7 +767,7 @@ export function TranscriptTool({
       fallback={fallback}
       onCrash={(stack) => clientDiagnostics.report(item.entry, 'surface_render_crashed', stack)}
     >
-      <ClientHostProvider value={item.bindings}>
+      <MountedPluginHostProvider bindings={item.bindings}>
         <ToolContent
           slot={item}
           target={target}
@@ -707,14 +775,16 @@ export function TranscriptTool({
           raw={fallback}
           showRaw={() => setRaw(key)}
         />
-      </ClientHostProvider>
+      </MountedPluginHostProvider>
     </SurfaceErrorBoundary>
   );
   return (
     <>
-      <button onClick={() => setRaw(key)}>
-        {t('plugins.transcript.viewRawOutput', 'View Raw Output')}
-      </button>
+      <div {...stylex.props(transcriptStyles.toolbarRow)}>
+        <Button type="button" size="mini" variant="ghost" onClick={() => setRaw(key)}>
+          {t('plugins.transcript.viewRawOutput', 'View Raw Output')}
+        </Button>
+      </div>
       {slot ? content(slot, raw) : raw}
       {enhancements.map((item) => content(item, null))}
     </>

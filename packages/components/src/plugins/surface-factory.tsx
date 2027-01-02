@@ -6,8 +6,9 @@ import { useWorkspaceClientPlugins, WorkspaceClientPluginsContext } from './clie
 import { pluginUi } from './plugin-ui';
 import { clientDiagnostics } from './client-diagnostics';
 import { composerContributions } from './composer-contributions';
+import { registerComposerTransform } from './composer-before-send';
 import { AttachmentAction } from './attachment-action';
-import type { ComposerActionProps, WorkspaceRef } from '@lody/plugin-sdk/client';
+import type { ComposerActionProps, LodyClient, WorkspaceRef } from '@lody/plugin-sdk/client';
 import { lodyCommands } from '@lody/plugin-sdk';
 import { isNativeAppShell } from '../lib/native-platform';
 import { SidebarHoverCard } from '../components/session-info-hover-card';
@@ -18,7 +19,11 @@ import { scopedSlots, PluginRowDecorations } from './shell-surfaces';
 import type { SurfaceFactory } from './workspace-plugin-registry';
 import { activatePluginTheme } from './appearance';
 import { surfaceSourceKey } from './identity';
-import { createTranscriptSurfaces, type HostTranscriptBindings } from './transcript-surfaces';
+import {
+  createTranscriptSurfaces,
+  PluginExecuteContext,
+  type HostTranscriptBindings,
+} from './transcript-surfaces';
 const styles = stylex.create({
   indentedRow: (paddingInlineStart: string) => ({
     boxSizing: 'border-box',
@@ -38,11 +43,12 @@ export const createProductionSurfaces: SurfaceFactory = (entry, signal, hooks, a
   const bindings: HostTranscriptBindings = {
     ...hooks,
     ...(hooks.appendToDraft ? { appendToDraft: hooks.appendToDraft } : {}),
+    ...(hooks.useExecute ? { useExecute: hooks.useExecute } : {}),
     ...settingsFields(entry, signal, hooks.resolveMachineConfig ?? hooks.resolveMachine),
-    SidebarRow: ({ icon, label, trailing, onClick, selected }) => (
+    SidebarRow: ({ icon, label, trailing, onClick, active, selected }) => (
       <NavButton
         isMobile={useIsMobile()}
-        active={!!selected}
+        active={Boolean(active ?? selected)}
         onClick={onClick}
         icon={icon}
         label={label}
@@ -175,7 +181,9 @@ export const createProductionSurfaces: SurfaceFactory = (entry, signal, hooks, a
     useLody() {
       const nav = hooks.useNavigation();
       const route = usePluginNavigation();
-      const execute = hooks.useExecute();
+      const contextExecute = useContext(PluginExecuteContext);
+      const execute: LodyClient['execute'] =
+        contextExecute ?? (() => Promise.reject(Error('Plugin operation unavailable on this host')));
       return {
         settings: {
           open(target) {
@@ -299,7 +307,19 @@ export const createProductionSurfaces: SurfaceFactory = (entry, signal, hooks, a
     },
     screens: {
       add: (s) =>
-        add('screen', s.id, s.Component, s.title, s.nav === 'sidebar' ? (s.order ?? 0) : undefined),
+        add(
+          'screen',
+          s.id,
+          s.Component,
+          s.title,
+          s.nav === 'sidebar' ? (s.order ?? 0) : undefined,
+          typeof s.icon === 'string' ? assets.url(s.icon) : undefined,
+          {
+            inSidebar: s.nav === 'sidebar',
+            IconComponent: typeof s.icon !== 'string' ? s.icon : undefined,
+            TrailingComponent: s.trailing,
+          }
+        ),
     },
     project: { pages: { add: (s) => add('project', s.id, s.Component, s.title) } },
     session: {
@@ -319,7 +339,11 @@ export const createProductionSurfaces: SurfaceFactory = (entry, signal, hooks, a
     commands: contributions.commands,
     composer: {
       slashCommands: contributions.slashCommands,
-      beforeSend: contributions.beforeSend,
+      beforeSend: (handler, options) =>
+        registerComposerTransform(entry.workspaceId, signal, handler, {
+          pluginId: entry.pluginId,
+          priority: options?.priority,
+        }),
       inlineAttachments: contributions.inlineAttachments,
       actions: { add: (s) => add('action', s.id, s.Component, s.title) },
       attachments: {

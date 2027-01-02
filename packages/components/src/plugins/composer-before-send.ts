@@ -1,3 +1,4 @@
+import i18next from 'i18next';
 import { extractPromptPreviewFromInputBlocks, type SessionInputBlock } from '@lody/shared';
 import type { ClientPluginRegistry } from '@lody/plugin-sdk/client';
 
@@ -5,9 +6,68 @@ import { isLeadingSlashCommandPrompt } from '../lib/leading-slash-command';
 
 type Handler = Parameters<ClientPluginRegistry['composer']['beforeSend']>[0];
 
+export interface PluginConfirmationOptions {
+  readonly title: string;
+  readonly description: string;
+  readonly previewCode?: string;
+  readonly confirmLabel?: string;
+  readonly signal: AbortSignal;
+}
+
+export type PluginConfirmHandler = (
+  options: PluginConfirmationOptions
+) => boolean | Promise<boolean>;
+
+let testConfirmHandler: PluginConfirmHandler | null = null;
+const hostConfirmHandlers: PluginConfirmHandler[] = [];
+
+export function setPluginConfirmHandlerForTests(fn: PluginConfirmHandler | null): void {
+  testConfirmHandler = fn;
+}
+
+export function registerPluginConfirmHostHandler(fn: PluginConfirmHandler): () => void {
+  hostConfirmHandlers.push(fn);
+  return () => {
+    const index = hostConfirmHandlers.lastIndexOf(fn);
+    if (index !== -1) hostConfirmHandlers.splice(index, 1);
+  };
+}
+
+export async function requestPluginConfirmation(
+  options: PluginConfirmationOptions
+): Promise<boolean> {
+  if (options.signal.aborted) return false;
+  const handler = testConfirmHandler ?? hostConfirmHandlers[hostConfirmHandlers.length - 1];
+  if (!handler) return false;
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<boolean>((resolve) => {
+    onAbort = () => resolve(false);
+    options.signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([Promise.resolve().then(() => handler(options)), abortPromise]);
+  } finally {
+    if (onAbort) options.signal.removeEventListener('abort', onAbort);
+  }
+}
+
+export interface RegisterComposerTransformOptions {
+  readonly pluginId?: string;
+  readonly priority?: number;
+}
+
+type RegisteredHook = {
+  readonly signal: AbortSignal;
+  readonly value: Handler;
+  readonly pluginId: string;
+  readonly priority: number;
+  readonly seq: number;
+};
+
 export class ComposerTransformRegistry {
-  private readonly hooks = new Set<{ signal: AbortSignal; value: Handler }>();
+  private readonly hooks = new Set<RegisteredHook>();
   private owner: object | null = null;
+  private nextSeq = 0;
 
   bindOwner(owner: object): void {
     this.owner = owner;
@@ -21,9 +81,20 @@ export class ComposerTransformRegistry {
     return this.hooks.size === 0;
   }
 
-  register(signal: AbortSignal, value: Handler, onEmpty?: () => void): void {
+  register(
+    signal: AbortSignal,
+    value: Handler,
+    onEmpty?: () => void,
+    options?: RegisterComposerTransformOptions
+  ): void {
     signal.throwIfAborted();
-    const entry = { signal, value };
+    const entry: RegisteredHook = {
+      signal,
+      value,
+      pluginId: options?.pluginId ?? '',
+      priority: options?.priority ?? 0,
+      seq: this.nextSeq++,
+    };
     this.hooks.add(entry);
     signal.addEventListener(
       'abort',
@@ -46,7 +117,13 @@ export class ComposerTransformRegistry {
     const expires = performance.now() + 3000;
     const deadline = AbortSignal.timeout(3000);
     cancelled.throwIfAborted();
-    for (const owner of [...this.hooks]) {
+    const ordered = [...this.hooks]
+      .filter((entry) => !entry.signal.aborted)
+      .sort(
+        (a, b) =>
+          b.priority - a.priority || a.pluginId.localeCompare(b.pluginId) || a.seq - b.seq
+      );
+    for (const owner of ordered) {
       const signal = AbortSignal.any([cancelled, owner.signal, deadline]);
       signal.throwIfAborted();
       let rejectAbort!: () => void;
@@ -127,14 +204,20 @@ export function peekWorkspaceTransformRegistry(
 export function registerComposerTransform(
   workspace: string,
   signal: AbortSignal,
-  value: Handler
+  value: Handler,
+  options?: RegisterComposerTransformOptions
 ): void {
   const registry = getWorkspaceTransformRegistry(workspace);
-  registry.register(signal, value, () => {
-    if (!registry.hasOwner() && registry.isEmpty() && registries.get(workspace) === registry) {
-      registries.delete(workspace);
-    }
-  });
+  registry.register(
+    signal,
+    value,
+    () => {
+      if (!registry.hasOwner() && registry.isEmpty() && registries.get(workspace) === registry) {
+        registries.delete(workspace);
+      }
+    },
+    options
+  );
 }
 
 export function hasComposerTransforms(workspace: string): boolean {
@@ -158,7 +241,7 @@ export async function prepareComposerText(
   effective: string,
   signal: AbortSignal,
   isCurrent: () => boolean,
-  confirm: (text: string) => boolean
+  confirm: (text: string, signal?: AbortSignal) => boolean | Promise<boolean>
 ) {
   const text = await transformComposerText(workspace, effective, signal);
   signal.throwIfAborted();
@@ -166,11 +249,34 @@ export async function prepareComposerText(
   if (text === effective) return { changed: false, text: effective };
   const canonical = text.trim();
   if (canonical === effective) return { changed: false, text: effective };
-  if (confirm(canonical)) return { changed: true, text: canonical };
+  const accepted = await confirm(canonical, signal);
+  signal.throwIfAborted();
+  if (!isCurrent()) return;
+  if (accepted) return { changed: true, text: canonical };
 }
 
-export function confirmPluginPrompt(text: string) {
-  return window.confirm(`Send this plugin-modified message?\n\n${text}`);
+export function confirmPluginPrompt(text: string, signal?: AbortSignal): Promise<boolean> {
+  const title =
+    (i18next.isInitialized
+      ? i18next.t('plugins.confirmModifiedPrompt.title', 'Send modified message?')
+      : '') || 'Send modified message?';
+  const description =
+    (i18next.isInitialized
+      ? i18next.t(
+          'plugins.confirmModifiedPrompt.description',
+          'An extension modified your message before sending. Review the final text below.'
+        )
+      : '') || 'An extension modified your message before sending. Review the final text below.';
+  const confirmLabel =
+    (i18next.isInitialized ? i18next.t('plugins.confirmModifiedPrompt.confirm', 'Send') : '') ||
+    'Send';
+  return requestPluginConfirmation({
+    title,
+    description,
+    previewCode: text,
+    confirmLabel,
+    signal: signal ?? new AbortController().signal,
+  });
 }
 
 /** Escape cancels a pending transformation without cancelling the plugin installation. */
@@ -186,7 +292,11 @@ export async function prepareInteractivePrompt(
   const stop = (event: KeyboardEvent) => {
     if (event.key === 'Escape') escape.abort();
   };
-  window.addEventListener('keydown', stop);
+  const eventTarget =
+    typeof window !== 'undefined' && typeof window.addEventListener === 'function'
+      ? window
+      : undefined;
+  eventTarget?.addEventListener('keydown', stop);
   try {
     return await prepareComposerText(
       workspace,
@@ -195,8 +305,11 @@ export async function prepareInteractivePrompt(
       isCurrent,
       confirmPluginPrompt
     );
+  } catch (error) {
+    if (escape.signal.aborted && !owner.aborted) return undefined;
+    throw error;
   } finally {
-    window.removeEventListener('keydown', stop);
+    eventTarget?.removeEventListener('keydown', stop);
   }
 }
 

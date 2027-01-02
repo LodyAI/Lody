@@ -304,6 +304,7 @@ export interface SidebarRowProps {
   readonly icon?: ReactNode;
   readonly label: ReactNode;
   readonly trailing?: ReactNode;
+  readonly active?: boolean;
   readonly selected?: boolean;
   readonly onClick?: () => void;
 }
@@ -432,7 +433,8 @@ export interface ClientPluginRegistry {
       handler: (draft: {
         readonly text: string;
         readonly signal: AbortSignal;
-      }) => void | string | Promise<void | string>
+      }) => void | string | Promise<void | string>,
+      options?: { readonly priority?: number }
     ): void;
     readonly attachments: {
       add<TMeta extends z.ZodType>(
@@ -477,10 +479,11 @@ export interface ClientPluginRegistry {
   readonly screens: {
     add(spec: {
       readonly id: string;
-      readonly title: string;
+      readonly title: string | (() => string);
       readonly nav?: 'sidebar' | 'command-only';
       readonly order?: number;
-      readonly icon?: string;
+      readonly icon?: string | ComponentType<{ className?: string; size?: number }>;
+      readonly trailing?: ComponentType<{ workspace: WorkspaceRef }>;
       readonly Component: ComponentType<ScreenProps>;
     }): void;
   };

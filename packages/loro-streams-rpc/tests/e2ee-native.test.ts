@@ -750,8 +750,11 @@ describe('trusted-host encrypted dispatch originals', () => {
   });
 
   it('signs exactly the final composer transformation approved after Role and mention expansion', async () => {
-    const { prepareFirstComposerInput, registerComposerTransform } =
-      await import('../../components/src/plugins/composer-before-send');
+    const {
+      prepareFirstComposerInput,
+      registerComposerTransform,
+      setPluginConfirmHandlerForTests,
+    } = await import('../../components/src/plugins/composer-before-send');
     const f = fixture();
     const lifetime = new AbortController();
     const displayed: string[] = [];
@@ -766,13 +769,10 @@ describe('trusted-host encrypted dispatch originals', () => {
     );
     try {
       const submit = async (approve: boolean) => {
-        const controls = Object.assign(new EventTarget(), {
-          confirm: (message: string) => {
-            displayed.push(message);
-            return approve;
-          },
+        setPluginConfirmHandlerForTests(({ previewCode }) => {
+          displayed.push(previewCode ?? '');
+          return approve;
         });
-        vi.stubGlobal('window', controls);
         const input = await prepareFirstComposerInput({
           workspace: f.workspaceId,
           inputBlocks: [{ type: 'text', text: 'Inspect /project/docs/file.md' }],
@@ -793,11 +793,9 @@ describe('trusted-host encrypted dispatch originals', () => {
       expect(await submit(false)).toBeUndefined();
       const signed = await submit(true);
       expect(displayed).toEqual(
-        Array(2).fill(
-          'Send this plugin-modified message?\n\nReview as maintainer\n\nInspect /public/docs/file.md\nInclude findings'
-        )
+        Array(2).fill('Review as maintainer\n\nInspect /public/docs/file.md\nInclude findings')
       );
-      const confirmed = displayed[1]!.split('message?\n\n')[1]!;
+      const confirmed = displayed[1]!;
       const received = await Effect.runPromise(
         f.receiver.openDispatch(f.machineId, signed!.frameHex)
       );
@@ -836,6 +834,7 @@ describe('trusted-host encrypted dispatch originals', () => {
       expect(verifies(confirmed!)).toBe(true);
       expect(verifies(expanded)).toBe(false);
     } finally {
+      setPluginConfirmHandlerForTests(null);
       lifetime.abort();
       vi.unstubAllGlobals();
     }
