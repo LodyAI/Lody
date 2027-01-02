@@ -1,38 +1,13 @@
-import { channel } from 'node:diagnostics_channel'
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
-import { appendFile, cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
-import type { IncomingMessage, ServerResponse } from 'node:http'
-import { dirname, join, resolve } from 'node:path'
-import {
-  test,
-  expect,
-  _electron,
-  type ElectronApplication,
-  type Page
-} from '../../../e2e/node_modules/@playwright/test'
-import { getCaseRng, resolveLocalCliHostEnv, selectProject } from './lib/host-endpoint.mts'
-import { archiveDesktopFailureBundle, closeDesktopApp } from './lib/cloud-fixture.mts'
+import { readFile, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { test, expect, type Page, type TestInfo } from '../../../e2e/node_modules/@playwright/test'
+import { getCaseRng, selectProject } from './lib/host-endpoint.mts'
+import { COMPOSER_SELECTOR, createCloudAcceptanceFixture } from './lib/cloud-fixture.mts'
 import { caseSlug } from './lib/rng.mts'
 
-const electronDir = resolve(__dirname, '..')
-const repoRoot = resolve(electronDir, '../..')
-const mainEntry = join(electronDir, 'out/main/index.js')
-const executablePath = require('electron') as string
-
-const defaultTargetBin = (name: string) =>
-  join(repoRoot, 'apps/cli-rs/target/main-desktop-cloud/debug', name)
-const appServerBin = process.env.LODY_APP_SERVER_BIN?.trim() || defaultTargetBin('lody-app-server')
-const rustCliBin =
-  process.env.LODY_PARITY_RUST_BIN?.trim() ||
-  process.env.LODY_RUST_CLI_BIN?.trim() ||
-  defaultTargetBin('lody')
-const scriptedAcpBin =
-  process.env.LODY_SCRIPTED_ACP_BIN?.trim() || join(dirname(appServerBin), 'lody-scripted-acp')
-
-const COMPOSER_SELECTOR = '#chat-prompt, [data-keyboard-nav="composer"]'
+const SPEC_FILE = 'main-desktop-cloud-queue-drain.spec.ts'
 const VISIBLE_COMPOSER_SELECTOR = '#chat-prompt:visible, [data-keyboard-nav="composer"]:visible'
-const RUST_LOG_FILTER =
-  'warn,lody_diagnostics::pipeline=debug,lody_app_server::router_dispatch=debug,lody_app_server::next=debug,lody_client::desktop_workspace=debug,lody_runtime::loro_session_runner=debug,lody_runtime::loro_session_lifecycle=debug,lody_engine::session_loro::queue=debug,lody_engine::session_loro::input_queue=debug'
 
 const ROUNDS_PER_FORMAT = Math.max(1, Number(process.env.LODY_QUEUE_DRAIN_ROUNDS || '10'))
 const PAUSED_CHECK_ROUNDS_PER_FORMAT = 2
@@ -330,187 +305,51 @@ async function classifyMessage(
   return { state: 'queued-visible', acpStarts: 0, rows, detail }
 }
 
-async function createHarness() {
-  await import('../scripts/node-test-ts-resolve.mjs')
-  const { startMobileSelfhostServer } =
-    await import('../../cli-rs/parity-e2e/mobile-selfhost-server.mts')
-  const { createIsolatedE2eeSandbox } = await import('../../cli-rs/parity-e2e/e2ee-e2e-lib.mts')
-
-  const server = await startMobileSelfhostServer({
-    port: 0,
-    httpOnly: true,
-    publicUrl: '',
-    startDaemon: false,
-    seedE2ee: false
+async function createHarness(testInfo: TestInfo, format: SessionFormat) {
+  const base = await createCloudAcceptanceFixture({
+    testInfo,
+    specFile: SPEC_FILE,
+    showWindow: process.env.LODY_E2E_SHOW_WINDOW === '1'
   })
-  const {
-    convexUrl: url,
-    workspaceId,
-    workspaceSlug,
-    testAccount: { email, password }
-  } = server.readyInfo
-
-  const box = createIsolatedE2eeSandbox()
-  box.own(server.close)
-  const tmpRoot = box.root
-  const dataDir = box.dataDir
-  const homeDir = join(tmpRoot, 'home')
-  const profileDir = join(tmpRoot, 'profile')
-  const xdgStateDir = join(tmpRoot, 'xdg-state')
-  const consoleLogPath = join(tmpRoot, 'console.log')
-  await mkdir(homeDir, { recursive: true })
-  await mkdir(profileDir, { recursive: true })
-  await mkdir(xdgStateDir, { recursive: true })
-  await writeFile(
-    join(profileDir, 'onboarding-state.json'),
-    JSON.stringify({ completed: true }, null, 2),
-    'utf8'
-  )
-
-  const requests = channel('http.server.request.start')
-  const observe = (event: unknown) => {
-    const { request, response } = event as { request: IncomingMessage; response: ServerResponse }
-    if (request.socket.localPort !== Number(new URL(url).port)) return
-    if (request.headers.origin === 'null' || request.headers.origin === 'file://') {
-      response.setHeader('Access-Control-Allow-Origin', request.headers.origin)
-      response.setHeader('Access-Control-Allow-Credentials', 'true')
-      response.setHeader(
-        'Access-Control-Allow-Methods',
-        'GET, POST, PUT, HEAD, PATCH, DELETE, OPTIONS'
-      )
-      response.setHeader(
-        'Access-Control-Allow-Headers',
-        request.headers['access-control-request-headers'] ?? 'Content-Type'
-      )
-      response.setHeader(
-        'Access-Control-Expose-Headers',
-        'Set-Better-Auth-Cookie, Stream-Next-Offset, Stream-Up-To-Date, Stream-End-Offset, Stream-Server-Time-Ms, Stream-SSE-Data-Encoding'
-      )
-    }
-  }
-  requests.subscribe(observe)
-
-  let app: ElectronApplication | undefined
-  let page: Page | undefined
-  const pageErrors: string[] = []
-  const reactErrors: string[] = []
-
   const h = {
-    server,
-    tmpRoot,
-    dataDir,
-    workspaceId,
-    workspaceSlug,
-    pageErrors,
-    reactErrors,
+    base,
+    server: { acpEventLogPath: base.acpEventLogPath },
+    tmpRoot: base.tmpRoot,
+    dataDir: base.dataDir,
+    workspaceId: base.workspaceId,
+    workspaceSlug: base.workspaceSlug,
+    get pageErrors() {
+      return base.pageErrors
+    },
+    get reactErrors() {
+      return base.consoleLines.filter(
+        (line) =>
+          line.startsWith('[error]') &&
+          /react error|react-dom|react\.dev\/errors|error occurred in the </i.test(line)
+      )
+    },
     get page() {
-      return page!
+      return base.page!
     },
-    async launch() {
-      const env = box.env({
-        HOME: homeDir,
-        XDG_STATE_HOME: xdgStateDir,
-        LODY_PLATFORM: 'cloud',
-        LODY_DESKTOP_APP_SERVER: '1',
-        LODY_CLI_RUNTIME: 'rust-strict',
-        LODY_E2E: '1',
-        ...(process.env.LODY_E2E_SHOW_WINDOW === '1' ? { LODY_E2E_SHOW_WINDOW: '1' } : {}),
-        ...resolveLocalCliHostEnv(),
-        LODY_E2E_SELFHOST_URL: url,
-        LODY_E2EE_DEV_CUSTODY: '1',
-        LODY_APP_SERVER_BIN: appServerBin,
-        LODY_RUST_CLI_BIN: rustCliBin,
-        LODY_PARITY_RUST_BIN: rustCliBin,
-        LODY_SCRIPTED_ACP_BIN: scriptedAcpBin,
-        LODY_ELECTRON_USER_DATA_DIR: profileDir,
-        LODY_ELECTRON_PLAINTEXT_AUTH_STORAGE: '1',
-        LODY_ELECTRON_DISABLE_SHELL_ENV: '1',
-        LODY_ELECTRON_DISABLE_SYSTEM_PROXY_ENV: '1',
-        RUST_LOG: RUST_LOG_FILTER
-      })
-      delete env.LODY_NEXT
-
-      app = await _electron.launch({
-        executablePath,
-        cwd: electronDir,
-        env,
-        args: [
-          ...(process.platform === 'linux' && (process.env.CI || process.getuid?.() === 0)
-            ? ['--no-sandbox', '--disable-dev-shm-usage']
-            : []),
-          mainEntry,
-          '--user-data-dir=' + profileDir,
-          '--lang=en-US',
-          '--disable-background-networking',
-          '--no-proxy-server',
-          '--use-mock-keychain',
-          '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1'
-        ],
-        timeout: 60000
-      })
-      const electronCtx = app.context()
-      electronCtx.on('weberror', (err) => {
-        pageErrors.push(err.error().message)
-      })
-      electronCtx.on('console', (msg) => {
-        const text = msg.text()
-        if (
-          msg.type() === 'error' &&
-          /react error|react-dom|react\.dev\/errors|error occurred in the </i.test(text)
-        ) {
-          reactErrors.push(text)
-        }
-        void appendFile(consoleLogPath, `[queue-drain][${msg.type()}] ${text}\n`)
-      })
-
-      page = await app.firstWindow({ timeout: 60000 })
-      page.on('dialog', (dialog) => {
-        const action = dialog.type() === 'beforeunload' ? dialog.accept() : dialog.dismiss()
-        void action.catch(() => undefined)
-      })
-      await page.waitForFunction(() => !!Reflect.get(window, 'ipc'), undefined, { timeout: 30000 })
-      await expect
-        .poll(() => h.invoke('app.getAppServerBridgeStatus'), { timeout: 30000 })
-        .toMatchObject({ active: true, bridgeReady: true, ownership: 'spawned' })
-      return page
-    },
-    async invoke<T = unknown>(ipcChannel: string, ...args: unknown[]): Promise<T> {
-      await page!.waitForFunction(() => !!Reflect.get(window, 'ipc'))
-      return page!.evaluate(
-        ({ ipcChannel, args }) =>
-          (
-            window as unknown as {
-              ipc: { invoke: (c: string, ...a: unknown[]) => Promise<unknown> }
-            }
-          ).ipc.invoke(ipcChannel, ...args),
-        { ipcChannel, args }
-      ) as Promise<T>
-    },
-    async bridge<T = unknown>(method: string, ...args: unknown[]): Promise<T> {
-      return page!.evaluate(
-        ({ method, args }) =>
-          (
-            window as unknown as {
-              __LODY_E2E_BRIDGE__: Record<string, (...a: unknown[]) => unknown>
-            }
-          ).__LODY_E2E_BRIDGE__[method](...args),
-        { method, args }
-      ) as Promise<T>
-    },
+    invoke: <T = unknown>(ipcChannel: string, ...args: unknown[]) =>
+      base.invoke<T>(ipcChannel, ...args),
+    bridge: <T = unknown>(method: string, ...args: unknown[]) => base.bridge<T>(method, ...args),
     async signInAndSetup() {
-      const p = await h.launch()
-      await h.invoke('auth.signInWithDevEmailPassword', {
-        email,
-        password,
-        rememberMe: true
-      })
-      await h.invoke('auth.setActive', { organizationId: workspaceId })
+      const p = await base.signInAndOpenWorkspace({ roost: format === 'roost' })
       await p.evaluate(() => {
-        localStorage.setItem('lody-language', JSON.stringify('en'))
-        localStorage.setItem('lody-developer-mode-enabled', 'true')
-        localStorage.setItem('lody-roost-history-enabled', 'true')
         localStorage.setItem('lody-queued-message-behavior', JSON.stringify('queue'))
       })
+      const { projectName } = await base.configure({
+        scriptedAcpArgs: ['--behave', 'next-options']
+      })
+      return { page: p, projectName }
+    },
+    async setRoostEnabled(enabled: boolean) {
+      const p = base.page!
+      await p.evaluate((val) => {
+        localStorage.setItem('lody-roost-history-enabled', val ? 'true' : 'false')
+        localStorage.setItem('lody-queued-message-behavior', JSON.stringify('queue'))
+      }, enabled)
       await p.reload()
       await p.waitForFunction(
         () =>
@@ -522,46 +361,17 @@ async function createHarness() {
         undefined,
         { timeout: 45000 }
       )
-      await h.bridge('navigate', `/${workspaceSlug}/chat`)
+      await base.bridge('navigate', `/${base.workspaceSlug}/chat`)
       await expect
-        .poll(() => h.bridge('getState'), { timeout: 45000 })
-        .toMatchObject({ workspaceId, runtimeReady: true })
-      await expect.poll(() => h.bridge('isAgentStoreReady'), { timeout: 25000 }).toBe(true)
-      const project = await h.bridge<{ name: string }>('addLocalProject', server.projectDir)
-      await h.bridge('seedCustomAgent', {
-        name: 'Desktop Scripted ACP',
-        command: scriptedAcpBin,
-        args: ['--behave', 'next-options', '--event-log', server.acpEventLogPath]
-      })
-      return { page: p, projectName: project.name }
+        .poll(() => base.bridge('getState'), { timeout: 45000 })
+        .toMatchObject({ workspaceId: base.workspaceId, runtimeReady: true })
+      await expect.poll(() => base.bridge('isAgentStoreReady'), { timeout: 25000 }).toBe(true)
     },
-    async setRoostEnabled(enabled: boolean) {
-      await page!.evaluate((val) => {
-        localStorage.setItem('lody-roost-history-enabled', val ? 'true' : 'false')
-        localStorage.setItem('lody-queued-message-behavior', JSON.stringify('queue'))
-      }, enabled)
-      await page!.reload()
-      await page!.waitForFunction(
-        () =>
-          (
-            window as unknown as {
-              __LODY_E2E_BRIDGE__?: { getState: () => { runtimeReady?: boolean } }
-            }
-          ).__LODY_E2E_BRIDGE__?.getState().runtimeReady,
-        undefined,
-        { timeout: 45000 }
-      )
-      await h.bridge('navigate', `/${workspaceSlug}/chat`)
-      await expect
-        .poll(() => h.bridge('getState'), { timeout: 45000 })
-        .toMatchObject({ workspaceId, runtimeReady: true })
-      await expect.poll(() => h.bridge('isAgentStoreReady'), { timeout: 25000 }).toBe(true)
-    },
-    async createSession(format: SessionFormat, projectName: string): Promise<string> {
-      const p = page!
-      await h.bridge('navigate', `/${workspaceSlug}/chat`)
+    async createSession(fmt: SessionFormat, projectName: string): Promise<string> {
+      const p = base.page!
+      await base.bridge('navigate', `/${base.workspaceSlug}/chat`)
       await selectProject(p, projectName)
-      const initMarker = `init-${format}-${getCaseRng(test.info()).uuid().slice(0, 8)}`
+      const initMarker = base.rng.token(`init-${fmt}`)
       await p.locator(COMPOSER_SELECTOR).first().fill(`[MARK:${initMarker}]`)
       await expect(p.getByTestId('composer-send').first()).toBeEnabled({ timeout: 20000 })
       await p.getByTestId('composer-send').first().click()
@@ -577,8 +387,8 @@ async function createHarness() {
       return sid
     },
     async navigateToSession(sid: string) {
-      const p = page!
-      await h.bridge('navigate', `/${workspaceSlug}/sessions/${sid}`)
+      const p = base.page!
+      await base.bridge('navigate', `/${base.workspaceSlug}/sessions/${sid}`)
       await expect(p).toHaveURL(new RegExp(`#/[^/]+/sessions/${sid}(?:\\?.*)?$`, 'u'), {
         timeout: 30000
       })
@@ -597,63 +407,49 @@ async function createHarness() {
       opts?: { error?: unknown; progress?: Record<string, unknown> }
     ) {
       let lastQueueRows: QueueRowMatch[] = []
-      if (page) {
+      if (base.page) {
         lastQueueRows = await Promise.race([
-          readQueueRows(page).catch(() => []),
+          readQueueRows(base.page).catch(() => []),
           new Promise<QueueRowMatch[]>((r) => setTimeout(() => r([]), 2000))
         ])
       }
-      const lastAcpEvents = (await readAcpEvents(server.acpEventLogPath).catch(() => [])).slice(-30)
-      await archiveDesktopFailureBundle({
-        testInfo: test.info(),
-        specFile: 'main-desktop-cloud-queue-drain.spec.ts',
-        prefix,
-        error: opts?.error,
-        app,
-        dataDir,
-        profileDir,
-        consoleLogPath,
-        acpEventLogPath: server.acpEventLogPath,
-        pageErrors,
-        reactErrors,
-        electronDir,
-        repoRoot,
-        appServerBin,
-        rustCliBin,
-        scriptedAcpBin,
-        ports: { convex: Number(new URL(url).port) || 0 },
-        timeoutMs: 12_000,
-        extraPageState: {
-          progress: opts?.progress ?? null,
-          lastQueueRows,
-          lastAcpEvents
-        }
-      })
+      const lastAcpEvents = (await readAcpEvents(base.acpEventLogPath).catch(() => [])).slice(-30)
+      mkdirSync(base.artifactDir, { recursive: true })
+      writeFileSync(
+        join(base.artifactDir, 'queue-drain-state.json'),
+        `${JSON.stringify(
+          {
+            progress: opts?.progress ?? null,
+            lastQueueRows,
+            lastAcpEvents
+          },
+          null,
+          2
+        )}\n`,
+        'utf8'
+      )
+      await base.saveFailureArtifacts(prefix, opts?.error)
     },
     async dispose(failed: boolean, saveIfAborted?: () => Promise<void>) {
-      requests.unsubscribe(observe)
       const timedOutOrFailed =
-        failed ||
-        (test.info().status !== undefined && test.info().status !== test.info().expectedStatus)
+        failed || (testInfo.status !== undefined && testInfo.status !== testInfo.expectedStatus)
       if (timedOutOrFailed && saveIfAborted) {
         await saveIfAborted().catch(() => undefined)
       }
-      if (app) {
-        await closeDesktopApp(app).catch(() => undefined)
-      }
-      await box.close().catch(() => undefined)
-      if (!timedOutOrFailed && process.env.LODY_E2E_KEEP_TMP !== '1') {
-        await rm(tmpRoot, { recursive: true, force: true }).catch(() => undefined)
-      } else if (timedOutOrFailed) {
-        console.log('[queue-drain] preserved temp root:', tmpRoot)
+      const { strayPids } = await base.dispose(failed)
+      if (!failed && !timedOutOrFailed) {
+        expect(
+          strayPids,
+          `Stray processes remained after teardown: ${JSON.stringify(strayPids)}`
+        ).toEqual([])
       }
     }
   }
   return h
 }
 
-async function runQueueDrainForFormat(format: SessionFormat): Promise<void> {
-  const h = await createHarness()
+async function runQueueDrainForFormat(format: SessionFormat, testInfo: TestInfo): Promise<void> {
+  const h = await createHarness(testInfo, format)
   let failed = false
   let artifactsSaved = false
   const results: DrainRoundResult[] = []
@@ -1177,12 +973,12 @@ async function runQueueDrainForFormat(format: SessionFormat): Promise<void> {
   }
 }
 
-test('main desktop cloud queue drain (roost): stop-then-queue and paused queue UI/resume', async () => {
-  await runQueueDrainForFormat('roost')
+test('main desktop cloud queue drain (roost): stop-then-queue and paused queue UI/resume', async ({}, testInfo: TestInfo) => {
+  await runQueueDrainForFormat('roost', testInfo)
 })
 
-test('main desktop cloud queue drain (loro): stop-then-queue and paused queue UI/resume', async () => {
-  await runQueueDrainForFormat('loro')
+test('main desktop cloud queue drain (loro): stop-then-queue and paused queue UI/resume', async ({}, testInfo: TestInfo) => {
+  await runQueueDrainForFormat('loro', testInfo)
 })
 
 async function pageWaitForQueueText(page: Page, tokA: string, tokB: string): Promise<void> {
