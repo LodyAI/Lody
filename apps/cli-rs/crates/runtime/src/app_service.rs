@@ -1324,6 +1324,45 @@ impl ApplicationService for DaemonRuntime {
             listed.join("; ")
         ))
     }
+
+    fn resolve_bot_tools_exposure(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> lody_ports::BotToolsExposure {
+        self.resolve_bot_tools_exposure_for_caller(caller, workspace_id, session_id)
+    }
+
+    fn mcp_bot_tool(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        workdir: &str,
+        source_turn_id: Option<&str>,
+        tool_name: &str,
+        args: Value,
+    ) -> PortResult<Value> {
+        let caller = caller.clone();
+        let workspace_id = workspace_id.clone();
+        let session_id = session_id.clone();
+        let workdir = workdir.to_string();
+        let source_turn_id = source_turn_id.map(ToOwned::to_owned);
+        let tool_name = tool_name.to_string();
+        self.block_on_sync("tokio runtime unavailable for Bot MCP tool", async move {
+            self.execute_mcp_bot_tool_async(
+                &caller,
+                &workspace_id,
+                &session_id,
+                &workdir,
+                source_turn_id.as_deref(),
+                &tool_name,
+                args,
+            )
+            .await
+        })
+    }
 }
 
 pub(crate) fn git_host_service_for_dir(

@@ -40,10 +40,11 @@ use mcp_operation_reconcile::find_assistant_preview_in_entries;
 pub(crate) use mcp_operation_reconcile::parse_canonical_command_object;
 pub(crate) use mcp_session_create::LocalProjectRequest;
 use mcp_session_create::{CreateInput, NewSession, ResolveCreateError};
-pub(crate) use mcp_session_orchestration_media::notify_wait_operation;
+pub(crate) use mcp_session_orchestration_media::{
+    notify_wait_operation, validate_and_resolve_attachments,
+};
 use mcp_session_orchestration_media::{
     build_user_turn_items_with_attachments, parse_wait_timeout_ms, unpack_defaults_and_meta,
-    validate_and_resolve_attachments,
 };
 pub(crate) use mcp_session_role::{check_remote_gitlab_capability, resolve_gitlab_project};
 use serde_json::{Value, json};

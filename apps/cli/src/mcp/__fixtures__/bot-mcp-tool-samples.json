@@ -1,0 +1,446 @@
+{
+  "version": 1,
+  "batch1ToolNames": [
+    "lody_bot_send_message",
+    "lody_bot_set_status",
+    "lody_bot_react",
+    "lody_bot_manage",
+    "lody_bot_trigger"
+  ],
+  "exposureMatrix": [
+    {
+      "exposure": "none",
+      "allowed": ["lody_catalog", "lody_session_list"],
+      "denied": [
+        "lody_bot_send_message",
+        "lody_bot_set_status",
+        "lody_bot_react",
+        "lody_bot_work_item",
+        "lody_bot_manage",
+        "lody_bot_trigger",
+        "lody_bot_connector",
+        "lody_bot_request",
+        "lody_memory_read"
+      ]
+    },
+    {
+      "exposure": "collab_request",
+      "allowed": [
+        "lody_catalog",
+        "lody_session_list",
+        "lody_session_status_many",
+        "lody_session_history",
+        "lody_today",
+        "lody_memory_list",
+        "lody_memory_read",
+        "lody_memory_search"
+      ],
+      "denied": [
+        "lody_session_create",
+        "lody_session_chat",
+        "lody_bot_send_message",
+        "lody_bot_set_status",
+        "lody_bot_react",
+        "lody_bot_manage",
+        "lody_bot_trigger",
+        "lody_bot_request",
+        "lody_memory_write"
+      ]
+    },
+    {
+      "exposure": "trigger",
+      "allowed": [
+        "lody_catalog",
+        "lody_session_create",
+        "lody_bot_send_message",
+        "lody_bot_work_item",
+        "lody_memory_read"
+      ],
+      "denied": [
+        "lody_bot_set_status",
+        "lody_bot_react",
+        "lody_bot_manage",
+        "lody_bot_trigger",
+        "lody_bot_connector",
+        "lody_bot_request"
+      ]
+    },
+    {
+      "exposure": "channel",
+      "allowed": ["lody_catalog", "lody_bot_send_message", "lody_bot_work_item"],
+      "denied": [
+        "lody_bot_set_status",
+        "lody_bot_react",
+        "lody_bot_manage",
+        "lody_bot_trigger",
+        "lody_bot_connector",
+        "lody_bot_request"
+      ]
+    },
+    {
+      "exposure": "member",
+      "allowed": [
+        "lody_catalog",
+        "lody_bot_send_message",
+        "lody_bot_set_status",
+        "lody_bot_react",
+        "lody_bot_work_item"
+      ],
+      "denied": ["lody_bot_manage", "lody_bot_trigger", "lody_bot_connector", "lody_bot_request"]
+    },
+    {
+      "exposure": "owner_specialist",
+      "allowed": [
+        "lody_catalog",
+        "lody_bot_send_message",
+        "lody_bot_set_status",
+        "lody_bot_react",
+        "lody_bot_work_item",
+        "lody_bot_manage",
+        "lody_bot_trigger",
+        "lody_bot_connector"
+      ],
+      "denied": ["lody_bot_request"]
+    },
+    {
+      "exposure": "owner_primary",
+      "allowed": [
+        "lody_catalog",
+        "lody_bot_send_message",
+        "lody_bot_set_status",
+        "lody_bot_react",
+        "lody_bot_work_item",
+        "lody_bot_manage",
+        "lody_bot_trigger",
+        "lody_bot_connector",
+        "lody_bot_request"
+      ],
+      "denied": []
+    }
+  ],
+  "toolInputSamples": {
+    "lody_bot_send_message": [
+      {
+        "name": "markdown_only",
+        "valid": true,
+        "input": { "markdown": "Build succeeded for PR #42." }
+      },
+      {
+        "name": "markdown_with_card_and_thread",
+        "valid": true,
+        "input": {
+          "markdown": "Ready to merge.",
+          "threadId": "turn:u-1",
+          "card": {
+            "kind": "review_ready",
+            "title": "Merge PR #42?",
+            "summary": "All CI checks passed.",
+            "actions": [
+              {
+                "id": "merge",
+                "label": "Merge PR",
+                "description": "Squash and merge PR #42.",
+                "tone": "primary",
+                "intent": {
+                  "kind": "client_command",
+                  "command": "github.pr_merge",
+                  "params": { "sessionId": "sess-child-1" }
+                }
+              },
+              {
+                "label": "Ask follow-up",
+                "intent": {
+                  "kind": "bot_prompt",
+                  "prompt": "Check release notes first",
+                  "mode": "send"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "name": "empty_payload_rejected",
+        "valid": false,
+        "input": {}
+      },
+      {
+        "name": "blank_markdown_only_rejected",
+        "valid": false,
+        "input": { "markdown": "   " }
+      },
+      {
+        "name": "unknown_key_rejected",
+        "valid": false,
+        "input": { "markdown": "Hi", "extraField": true }
+      },
+      {
+        "name": "card_without_actions_rejected",
+        "valid": false,
+        "input": {
+          "card": {
+            "title": "Empty",
+            "actions": []
+          }
+        }
+      }
+    ],
+    "lody_bot_set_status": [
+      {
+        "name": "short_status",
+        "valid": true,
+        "input": { "status": "Checking CI logs..." }
+      },
+      {
+        "name": "clear_status_empty_string",
+        "valid": true,
+        "input": { "status": "" }
+      },
+      {
+        "name": "missing_status_rejected",
+        "valid": false,
+        "input": {}
+      },
+      {
+        "name": "unknown_key_rejected",
+        "valid": false,
+        "input": { "status": "Working", "foo": "bar" }
+      }
+    ],
+    "lody_bot_react": [
+      {
+        "name": "default_emoji_empty_object",
+        "valid": true,
+        "input": {}
+      },
+      {
+        "name": "explicit_emoji_and_target",
+        "valid": true,
+        "input": { "emoji": "👍", "targetTurnId": "u-turn-1" }
+      },
+      {
+        "name": "blank_emoji_rejected",
+        "valid": false,
+        "input": { "emoji": "   " }
+      },
+      {
+        "name": "unknown_key_rejected",
+        "valid": false,
+        "input": { "emoji": "👌", "extra": 1 }
+      }
+    ],
+    "lody_bot_manage": [
+      {
+        "name": "create_minimal_specialist",
+        "valid": true,
+        "input": {
+          "action": "create",
+          "name": "Release Ops",
+          "description": "Tracks releases",
+          "visibility": "workspace",
+          "runConfig": {
+            "modelId": "gpt-5",
+            "configOptionValues": { "thought_level": "high", "fast-mode": true }
+          }
+        }
+      },
+      {
+        "name": "create_forbids_botId",
+        "valid": false,
+        "input": {
+          "action": "create",
+          "botId": "bot:specialist:u1:abc",
+          "name": "Dup"
+        }
+      },
+      {
+        "name": "create_forbids_soul_and_instructions",
+        "valid": false,
+        "input": {
+          "action": "create",
+          "name": "Conflict",
+          "soul": "# Custom",
+          "instructions": "Also instructions"
+        }
+      },
+      {
+        "name": "create_forbids_storageKind_with_memoryId",
+        "valid": false,
+        "input": {
+          "action": "create",
+          "name": "Conflict",
+          "memoryId": "mem-1",
+          "storageKind": "local"
+        }
+      },
+      {
+        "name": "create_forbids_disallowed_runConfig_key",
+        "valid": false,
+        "input": {
+          "action": "create",
+          "name": "Bad Opt",
+          "runConfig": { "configOptionValues": { "mode": "bypassPermissions" } }
+        }
+      },
+      {
+        "name": "create_forbids_null_clear_fields",
+        "valid": false,
+        "input": {
+          "action": "create",
+          "name": "Null Clear",
+          "runConfig": null
+        }
+      },
+      {
+        "name": "update_name_and_clear_runConfig",
+        "valid": true,
+        "input": {
+          "action": "update",
+          "botId": "bot:specialist:u1:spec-1",
+          "name": "Renamed Ops",
+          "runConfig": null
+        }
+      },
+      {
+        "name": "update_requires_at_least_one_field",
+        "valid": false,
+        "input": {
+          "action": "update",
+          "botId": "bot:specialist:u1:spec-1"
+        }
+      },
+      {
+        "name": "update_forbids_machineId",
+        "valid": false,
+        "input": {
+          "action": "update",
+          "botId": "bot:specialist:u1:spec-1",
+          "machineId": "m-2"
+        }
+      },
+      {
+        "name": "archive_valid",
+        "valid": true,
+        "input": {
+          "action": "archive",
+          "botId": "bot:specialist:u1:spec-1"
+        }
+      },
+      {
+        "name": "archive_forbids_payload_fields",
+        "valid": false,
+        "input": {
+          "action": "archive",
+          "botId": "bot:specialist:u1:spec-1",
+          "visibility": "private"
+        }
+      },
+      {
+        "name": "reset_valid",
+        "valid": true,
+        "input": {
+          "action": "reset",
+          "botId": "bot:specialist:u1:spec-1"
+        }
+      },
+      {
+        "name": "reset_forbids_payload_fields",
+        "valid": false,
+        "input": {
+          "action": "reset",
+          "botId": "bot:specialist:u1:spec-1",
+          "name": "Other"
+        }
+      }
+    ],
+    "lody_bot_trigger": [
+      {
+        "name": "list_valid",
+        "valid": true,
+        "input": { "action": "list" }
+      },
+      {
+        "name": "pause_valid",
+        "valid": true,
+        "input": { "action": "pause", "triggerId": "trg_1234567890ab" }
+      },
+      {
+        "name": "pause_missing_triggerId_rejected",
+        "valid": false,
+        "input": { "action": "pause" }
+      },
+      {
+        "name": "propose_schedule_interval_valid",
+        "valid": true,
+        "input": {
+          "action": "propose",
+          "title": "Hourly Digest",
+          "config": {
+            "pluginId": "schedule",
+            "trigger": {
+              "kind": "interval",
+              "everyMs": 3600000,
+              "anchorAt": "2027-01-02T00:00:00.000Z"
+            }
+          },
+          "instruction": "Summarize open pull requests.",
+          "policyMode": "summarize_and_notify"
+        }
+      },
+      {
+        "name": "propose_github_shorthand_valid",
+        "valid": true,
+        "input": {
+          "action": "propose",
+          "title": "Watch CI Failures",
+          "repoFullName": "lodyai/lody",
+          "events": ["workflow_run.failed", "pr.opened"],
+          "labels": ["urgent"],
+          "excludeBots": true,
+          "pollIntervalSec": 60,
+          "instruction": "Alert me when main CI fails.",
+          "policyMode": "auto_delegate",
+          "allowedRoleIds": ["role-ci"]
+        }
+      },
+      {
+        "name": "propose_missing_config_and_shorthand_rejected",
+        "valid": false,
+        "input": {
+          "action": "propose",
+          "title": "Missing Source",
+          "instruction": "Do something"
+        }
+      },
+      {
+        "name": "propose_interval_below_60s_rejected",
+        "valid": false,
+        "input": {
+          "action": "propose",
+          "title": "Too Fast",
+          "config": {
+            "pluginId": "schedule",
+            "trigger": {
+              "kind": "interval",
+              "everyMs": 1000,
+              "anchorAt": "2027-01-02T00:00:00.000Z"
+            }
+          },
+          "instruction": "Ping"
+        }
+      }
+    ]
+  },
+  "expectedResponseKeys": {
+    "lody_bot_send_message": ["ok", "messageId"],
+    "lody_bot_set_status": ["ok", "status"],
+    "lody_bot_react": ["ok", "emoji"],
+    "lody_bot_manage_create": ["ok", "action", "bot", "synced"],
+    "lody_bot_manage_update": ["ok", "action", "bot", "synced"],
+    "lody_bot_manage_reset": ["ok", "action", "bot", "previousSessionId", "sessionId", "synced"],
+    "lody_bot_manage_archive": ["ok", "action", "botId", "archivedSessionId", "synced"],
+    "lody_bot_trigger_list": ["ok", "triggers", "connectors"],
+    "lody_bot_trigger_propose": ["ok", "proposedTriggerId", "recommendedMode"],
+    "lody_bot_trigger_pause": ["ok", "triggerId", "enabled"]
+  }
+}

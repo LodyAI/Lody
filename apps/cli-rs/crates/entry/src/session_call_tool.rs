@@ -242,6 +242,31 @@ pub async fn execute_session_call_tool(
         ));
     }
 
+    let svc_for_exp = Arc::clone(&req.service);
+    let caller_for_exp = agent_principal.clone();
+    let ws_for_exp = ctx.workspace_id.clone();
+    let sid_for_exp = ctx.session_id.clone();
+    let exposure = tokio::task::spawn_blocking(move || {
+        svc_for_exp.resolve_bot_tools_exposure(&caller_for_exp, &ws_for_exp, &sid_for_exp)
+    })
+    .await
+    .map_err(|e| {
+        PortError::from_source(
+            PortErrorKind::Internal,
+            "session tool exposure resolution task failed",
+            e,
+        )
+    })?;
+    if !lody_ports::is_tool_allowed_for_bot_exposure(exposure, req.tool_name) {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            format!(
+                "Tool \"{}\" is not permitted in this conversation",
+                req.tool_name
+            ),
+        ));
+    }
+
     let result = req
         .dispatcher
         .call_tool(&ctx, &agent_principal, req.tool_name, req.arguments)

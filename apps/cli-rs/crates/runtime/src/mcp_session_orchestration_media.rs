@@ -1028,11 +1028,11 @@ pub(super) fn resolve_run_config_for_agent(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-pub(super) struct ValidatedAttachmentInput {
-    pub(super) resolved_path: PathBuf,
-    pub(super) file_name: String,
-    pub(super) mime_type: String,
-    pub(super) is_image: bool,
+pub(crate) struct ValidatedAttachmentInput {
+    pub(crate) resolved_path: PathBuf,
+    pub(crate) file_name: String,
+    pub(crate) mime_type: String,
+    pub(crate) is_image: bool,
 }
 
 fn infer_mime_type_and_is_image(path: &Path) -> (&'static str, bool) {
@@ -1061,7 +1061,7 @@ fn infer_mime_type_and_is_image(path: &Path) -> (&'static str, bool) {
     }
 }
 
-pub(super) fn validate_and_resolve_attachments(
+pub(crate) fn validate_and_resolve_attachments(
     raw_attachments: Option<&Value>,
     base_dir: &Path,
 ) -> Result<Vec<ValidatedAttachmentInput>, McpStructuredError> {
@@ -1184,7 +1184,7 @@ pub(super) fn validate_and_resolve_attachments(
 }
 
 impl DaemonRuntime {
-    pub(super) async fn stage_attachments_for_target(
+    pub(crate) async fn stage_attachments_for_target(
         &self,
         workspace_id: &WorkspaceId,
         target_session_id: &str,

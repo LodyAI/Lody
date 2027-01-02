@@ -129,11 +129,12 @@ pub use machine_agent_config::{
 };
 pub use mcp_catalog::{
     DEFAULT_MCP_CATALOG_LIMIT, DEFAULT_MCP_SCHEDULE_LIMIT, MAX_MCP_CATALOG_CURSOR_CHARS,
-    MAX_MCP_CATALOG_LIMIT, MAX_MCP_CATALOG_QUERY_CHARS, MAX_MCP_SCHEDULE_OFFSET,
-    McpCatalogMachineQuery, McpCatalogMachineScopedListQuery, McpCatalogMcpQuery,
-    McpCatalogOutcome, McpCatalogProjectQuery, McpCatalogQuery, McpCatalogResourceQuery,
-    McpCatalogScheduleAction, McpCatalogSource, McpMachineOnlineStatus, McpProjectKind,
-    ParsedMcpCatalogCall, parse_lody_catalog_call,
+    MAX_MCP_CATALOG_LIMIT, MAX_MCP_CATALOG_QUERY_CHARS, MAX_MCP_SCHEDULE_OFFSET, McpCatalogBotKind,
+    McpCatalogBotScope, McpCatalogBotsQuery, McpCatalogMachineQuery,
+    McpCatalogMachineScopedListQuery, McpCatalogMcpQuery, McpCatalogOutcome,
+    McpCatalogProjectQuery, McpCatalogQuery, McpCatalogResourceQuery, McpCatalogScheduleAction,
+    McpCatalogSource, McpMachineOnlineStatus, McpProjectKind, ParsedMcpCatalogCall,
+    parse_lody_catalog_call,
 };
 pub use mcp_extra_tools::{
     MAX_MCP_CATALOG_ENTRIES, MAX_MCP_COMMAND_BATCH_SIZE, MAX_MCP_CONFIG_BYTES,
@@ -1972,6 +1973,42 @@ pub trait ApplicationService: Send + Sync {
         _params: &Value,
     ) -> PortResult<Value> {
         Err(PortError::capability_unavailable("pluginHost"))
+    }
+
+    /// Derives the authoritative per-session Bot MCP tool exposure tier for `tools/list`,
+    /// `tools/call`, and `session/call-tool`.
+    fn resolve_bot_tools_exposure(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+    ) -> lody_ports::BotToolsExposure {
+        lody_ports::BotToolsExposure::None
+    }
+
+    /// Executes a built-in `lody_bot_*` MCP tool within the authorized Bot session context.
+    #[allow(clippy::too_many_arguments)]
+    fn mcp_bot_tool(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _workdir: &str,
+        _source_turn_id: Option<&str>,
+        tool_name: &str,
+        _args: Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable(tool_name))
+    }
+
+    /// Executes `machine/bot-triggers` and `session/bot-triggers` owner-only control actions.
+    fn control_machine_bot_triggers(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _params: Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("botTriggersControl"))
     }
 
     /// Dispatches an encrypted-workspace `plugin/*` machine RPC through the lazy plugin worker.

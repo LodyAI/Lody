@@ -21,6 +21,8 @@ use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
+#[path = "mcp_bot.rs"]
+mod mcp_bot;
 #[path = "mcp_feedback.rs"]
 mod mcp_feedback;
 #[path = "mcp_simulator_preview.rs"]
@@ -90,6 +92,7 @@ impl McpDispatcher {
         builtin_tool_definitions()
             .iter()
             .any(|t| t.get("name").and_then(Value::as_str) == Some(name))
+            || mcp_bot::is_batch1_bot_tool(name)
     }
 
     /// Executes a built-in tool directly and returns the MCP `tools/call` result object.
@@ -388,14 +391,14 @@ fn builtin_mcp_tool_definitions() -> Value {
         {
             "name": "lody_catalog",
             "title": "Read the Lody workspace catalog",
-            "description": "Read-only workspace listings: machines, projects, MCP servers, agent configs, agent Roles, Schedules and members.",
+            "description": "Read-only workspace listings: machines, projects, MCP servers, agent configs, agent Roles, Schedules, members and Bots.",
             "annotations": {"readOnlyHint":true},
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
                 "additionalProperties": false,
                 "properties": {
-                    "action": {"description":"machines{query?,limit?,cursor?,onlineStatus?,includeResources?,verbose?} | projects | mcp_servers | agent_configs | agent_roles | schedules | members","type":"string","enum":["machines","projects","mcp_servers","agent_configs","agent_roles","schedules","members"]},
+                    "action": {"description":"machines{query?,limit?,cursor?,onlineStatus?,includeResources?,verbose?} | projects | mcp_servers | agent_configs | agent_roles | schedules | members | bots{botId?,query?,kind?,scope?,includeArchived?,limit?}","type":"string","enum":["machines","projects","mcp_servers","agent_configs","agent_roles","schedules","members","bots"]},
                     "arguments": {"description":"Fields of the chosen action; lody_help({command, action}) lists them.","type":"object","propertyNames":{"type":"string"},"additionalProperties":{}}
                 }
             }
@@ -891,6 +894,7 @@ static BUILTIN_TOOL_SCHEMAS: LazyLock<HashMap<String, Value>> = LazyLock::new(||
         .as_array()
         .into_iter()
         .flatten()
+        .chain(mcp_bot::bot_tool_definitions().iter())
         .filter_map(|tool| {
             let name = tool.get("name").and_then(Value::as_str)?.to_owned();
             let schema = tool.get("inputSchema")?.clone();
@@ -1057,7 +1061,9 @@ async fn execute_tool_call(
     }
     let is_error = result.get("isError").and_then(Value::as_bool) == Some(true);
     if is_error {
-        append_text_content_block(&mut result, command_help_reminder(tool_name, args));
+        if !mcp_bot::is_exempt_from_help(tool_name) {
+            append_text_content_block(&mut result, command_help_reminder(tool_name, args));
+        }
         return result;
     }
     let service = Arc::clone(&st.service);
@@ -1101,6 +1107,17 @@ async fn execute_tool_call_inner(
     }
     let caller = principal.clone();
     let service = Arc::clone(&st.service);
+
+    let exposure = mcp_bot::resolve_exposure_async(Arc::clone(&service), caller.clone(), ctx).await;
+    if !lody_ports::is_tool_allowed_for_bot_exposure(exposure, tool_name) {
+        return mcp_bot::bot_error_result(&format!(
+            "Tool \"{tool_name}\" is not permitted in this conversation"
+        ));
+    }
+
+    if mcp_bot::is_batch1_bot_tool(tool_name) {
+        return mcp_bot::dispatch_bot_tool(service, ctx, caller, tool_name, args).await;
+    }
 
     if matches!(tool_name, "lody_session_chat" | "lody_session_create")
         && let Some(id) = args.get("operationId")
@@ -1944,13 +1961,22 @@ async fn process_single_jsonrpc(
             "id": id,
             "result": {},
         })),
-        "tools/list" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "tools": builtin_tool_definitions(),
-            }
-        })),
+        "tools/list" => {
+            let exposure = mcp_bot::resolve_exposure_async(
+                Arc::clone(&st.service),
+                principal.clone(),
+                ctx,
+            )
+            .await;
+            let tools = mcp_bot::filter_tools_for_exposure(builtin_tool_definitions(), exposure);
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "tools": tools,
+                }
+            }))
+        }
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return Some(crate::error_map::mcp_jsonrpc_error(

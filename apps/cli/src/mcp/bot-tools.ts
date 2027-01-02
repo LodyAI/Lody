@@ -381,7 +381,7 @@ const BotSendMessageCardInputSchema = z
   })
   .strict();
 
-const BotSendMessageInputSchema = z
+export const BotSendMessageInputSchema = z
   .object({
     markdown: z
       .string()
@@ -418,7 +418,7 @@ const BotSendMessageInputSchema = z
     }
   );
 
-const BotSetStatusInputSchema = z
+export const BotSetStatusInputSchema = z
   .object({
     status: z
       .string()
@@ -430,7 +430,7 @@ const BotSetStatusInputSchema = z
   })
   .strict();
 
-const BotReactInputSchema = z
+export const BotReactInputSchema = z
   .object({
     emoji: z
       .string()
@@ -551,7 +551,7 @@ const BotWorkItemInputSchema = z
     }
   );
 
-const BotTriggerToolInputSchema = z
+export const BotTriggerToolInputSchema = z
   .object({
     action: z
       .enum(['list', 'propose', 'pause'])
@@ -672,7 +672,7 @@ const BotTriggerToolInputSchema = z
     }
   });
 
-const BotCatalogInputSchema = z
+export const BotCatalogInputSchema = z
   .object({
     botId: z
       .string()

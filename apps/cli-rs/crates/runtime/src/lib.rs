@@ -67,6 +67,8 @@ pub mod machine_monitor;
 pub mod managed_profile;
 mod managed_runtime_updates;
 pub(crate) mod mcp_auth;
+pub(crate) mod mcp_bot;
+pub(crate) mod mcp_bot_manage;
 mod mcp_catalog;
 mod mcp_catalog_helpers;
 mod mcp_catalog_official_mcp;

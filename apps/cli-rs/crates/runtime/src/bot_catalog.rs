@@ -42,7 +42,6 @@ pub(crate) enum StrictSessionBotRead {
 }
 
 /// Reads and ownership-verifies all `["bot", id]` rows from `{ws}:wf:workspace`.
-#[allow(dead_code)]
 pub(crate) fn read_verified_workspace_bots(
     dp: &dyn DataPlaneSyncPort,
     workspace_id: &WorkspaceId,
@@ -131,7 +130,6 @@ pub(crate) fn read_verified_workspace_bot_for_session_strict(
 }
 
 /// Reads an ownership-verified Bot owned by `requester_user_id`, failing closed on every check.
-#[allow(dead_code)]
 pub(crate) fn read_owned_workspace_bot_strict(
     dp: &dyn DataPlaneSyncPort,
     workspace_id: &WorkspaceId,

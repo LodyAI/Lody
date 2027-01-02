@@ -351,6 +351,17 @@ impl LoroSessionRunner {
         }
     }
 
+    pub(crate) fn active_assistant_id_for(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> Option<String> {
+        self.existing_targets(workspace_id, session_id)
+            .into_iter()
+            .next()
+            .and_then(|(_, slot)| slot.lock().active_assistant_id.clone())
+    }
+
     pub(crate) fn pending_permissions(
         &self,
         workspace_id: &WorkspaceId,

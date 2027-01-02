@@ -108,6 +108,9 @@ impl DaemonRuntime {
             McpCatalogQuery::Members => {
                 self.catalog_list_members(&workspace_id, &requester_user_id)
             }
+            McpCatalogQuery::Bots(q) => {
+                self.catalog_list_bots(&workspace_id, &requester_user_id, &caller_sid, &q)
+            }
         }
     }
 

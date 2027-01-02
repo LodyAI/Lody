@@ -107,6 +107,39 @@ pub enum McpCatalogResourceQuery {
     Get { id: String },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpCatalogBotKind {
+    All,
+    Primary,
+    Specialist,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpCatalogBotScope {
+    Mine,
+    Shared,
+    All,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpCatalogBotsQuery {
+    #[serde(default)]
+    pub bot_id: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub kind: Option<McpCatalogBotKind>,
+    #[serde(default)]
+    pub scope: Option<McpCatalogBotScope>,
+    #[serde(default)]
+    pub include_archived: Option<bool>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum McpCatalogQuery {
@@ -116,6 +149,7 @@ pub enum McpCatalogQuery {
     AgentConfigs(McpCatalogResourceQuery),
     AgentRoles(McpCatalogResourceQuery),
     Members,
+    Bots(McpCatalogBotsQuery),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -360,8 +394,21 @@ pub fn parse_lody_catalog_call(args: &Value) -> Result<ParsedMcpCatalogCall, Mcp
                 .map_err(|err| invalid_input(format!("invalid members arguments: {err}")))?;
             Ok(ParsedMcpCatalogCall::Catalog(McpCatalogQuery::Members))
         }
+        "bots" => {
+            let mut parsed: McpCatalogBotsQuery = serde_json::from_value(sub_val)
+                .map_err(|err| invalid_input(format!("invalid bots arguments: {err}")))?;
+            if let Some(ref bid) = parsed.bot_id {
+                let trimmed = bid.trim();
+                if trimmed.is_empty() || trimmed.chars().count() > 200 {
+                    return Err(invalid_input("botId must be 1..=200 non-blank characters"));
+                }
+                parsed.bot_id = Some(trimmed.to_string());
+            }
+            validate_discovery_page_fields(&mut parsed.query, parsed.limit, &None)?;
+            Ok(ParsedMcpCatalogCall::Catalog(McpCatalogQuery::Bots(parsed)))
+        }
         other => Err(invalid_input(format!(
-            "Unknown action '{other}'. lody_catalog actions: machines, projects, mcp_servers, agent_configs, agent_roles, schedules, members."
+            "Unknown action '{other}'. lody_catalog actions: machines, projects, mcp_servers, agent_configs, agent_roles, schedules, members, bots."
         ))),
     }
 }
