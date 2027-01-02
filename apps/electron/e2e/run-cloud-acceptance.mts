@@ -48,6 +48,7 @@ const { values } = parseArgs({
     'build-mode': { type: 'string' },
     'local-electron-dir': { type: 'string' },
     'allow-skip': { type: 'string', multiple: true, default: [] },
+    'include-scale': { type: 'boolean', default: false },
     'show-window': { type: 'boolean', default: false }
   },
   strict: true
@@ -75,6 +76,7 @@ if (values.help) {
   --build-mode <cloud|local> Override detected Electron build mode for preflight check
   --local-electron-dir <path> Optional local-mode Electron app dir for canonical specs
   --allow-skip <spec>        Explicitly allow skipped cases in <spec> (repeatable; recorded verbatim in summary)
+  --include-scale            Include scale-lane specs when --spec all (excluded by default and listed as unselected)
   --show-window              Show Electron windows`)
   process.exit(0)
 }
@@ -414,10 +416,27 @@ const runResults: Array<{
 }> = []
 let envFaultReason: string | null = null
 
+const includeScale = Boolean(values['include-scale'])
 const desktopSpecs =
   specPath === 'all'
-    ? manifest.specs.filter((s) => s.lane !== 'scale').map((s) => s.file)
+    ? manifest.specs.filter((s) => includeScale || s.lane !== 'scale').map((s) => s.file)
     : [specPath]
+const unselectedSpecs =
+  runDesktop && specPath === 'all' && !values.grep
+    ? manifest.specs
+        .filter((s) => !desktopSpecs.includes(s.file))
+        .map((s) => ({
+          file: s.file,
+          lane: s.lane,
+          expectedCases: s.expectedCases,
+          ...(s.dataKind ? { dataKind: s.dataKind } : {}),
+          reason:
+            s.lane === 'scale'
+              ? 'scale lane excluded by default under --spec all (pass --include-scale to run)'
+              : 'not selected',
+          ...(s.note ? { note: s.note } : {})
+        }))
+    : []
 
 // Preflight 2b: verify Electron build mode matches every selected spec (fail as env_fault, not product failure).
 const explicitBuildMode = values['build-mode']?.trim()
@@ -798,8 +817,10 @@ const summary = {
   retries: 0,
   repeat,
   spec: specPath,
+  includeScale,
   grep: values.grep ?? null,
   allowedSkips: Array.from(allowSkipSpecs),
+  unselectedSpecs,
   git,
   binaries: { appServerBin, rustCliBin, scriptedAcpBin, electronDir },
   cargoTargetDir,
@@ -846,9 +867,13 @@ if (untested.length > 0) {
   console.log(`\n[acceptance] Untested / Skipped (${untestedTotalCount} total):`)
   console.table(untested)
 }
+if (unselectedSpecs.length > 0) {
+  console.log(`\n[acceptance] Unselected specs (not run, ${unselectedSpecs.length}):`)
+  console.table(unselectedSpecs)
+}
 if (coverage) {
   console.log(
-    `\n[acceptance] Critical-path coverage: ${coverage.coveredCells}/${coverage.totalCells} covered (${coverage.mappedCells} mapped, ${coverage.gaps.length} gaps)`
+    `\n[acceptance] Critical-path coverage: ${coverage.coveredCells}/${coverage.applicableCells} applicable covered (${coverage.notApplicableCells} not_applicable, ${coverage.mappedCells} mapped, ${coverage.gaps.length} gaps)`
   )
 }
 for (const c of cases) {

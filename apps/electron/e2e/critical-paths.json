@@ -5,7 +5,7 @@
     {
       "file": "main-desktop-cloud-recovery.spec.ts",
       "migrated": true,
-      "expectedCases": 6,
+      "expectedCases": 9,
       "lane": "core"
     },
     {
@@ -83,7 +83,7 @@
     {
       "file": "main-desktop-cloud-daily-gaps.spec.ts",
       "migrated": false,
-      "expectedCases": 1,
+      "expectedCases": 2,
       "lane": "extended"
     },
     {
@@ -103,19 +103,23 @@
       "file": "main-desktop-cloud-scale.spec.ts",
       "migrated": false,
       "expectedCases": 1,
-      "lane": "scale"
+      "lane": "scale",
+      "dataKind": "synthetic_scale"
     },
     {
       "file": "main-desktop-cloud-large-real.spec.ts",
       "migrated": false,
       "expectedCases": 1,
-      "lane": "scale"
+      "lane": "scale",
+      "dataKind": "synthetic_scale",
+      "note": "Despite filename 'large-real', large-real-workspace-seed.mts synthesizes sessions/messages from WORD_POOL; it does not test real user exports (run real user datasets separately)."
     },
     {
       "file": "main-desktop-cloud-in-session-search.spec.ts",
       "migrated": false,
       "expectedCases": 1,
-      "lane": "scale"
+      "lane": "scale",
+      "dataKind": "synthetic_scale"
     }
   ],
   "paths": [
@@ -154,14 +158,21 @@
             "spec": "main-desktop-cloud-recovery.spec.ts",
             "case": "cloud disconnect and fault recovery: roost session"
           },
-          "external": null
+          "external": {
+            "spec": "main-desktop-cloud-recovery.spec.ts",
+            "case": "cloud disconnect and fault recovery: roost session",
+            "note": "transient visibility outage sub-case requires tlsProxyCertFile/tlsProxyKeyFile for /api/query 503 injection"
+          }
         },
         "loro": {
           "mock": {
             "spec": "main-desktop-cloud-recovery.spec.ts",
             "case": "cloud disconnect and fault recovery: legacy loro session"
           },
-          "external": null
+          "external": {
+            "spec": "main-desktop-cloud-recovery.spec.ts",
+            "case": "cloud disconnect and fault recovery: legacy loro session"
+          }
         }
       }
     },
@@ -174,11 +185,20 @@
             "spec": "main-desktop-cloud-recovery.spec.ts",
             "case": "a new conversation started"
           },
-          "external": null
+          "external": {
+            "spec": "main-desktop-cloud-recovery.spec.ts",
+            "case": "a new conversation started"
+          }
         },
         "loro": {
-          "mock": null,
-          "external": null
+          "mock": {
+            "spec": "main-desktop-cloud-recovery.spec.ts",
+            "case": "a new legacy loro conversation started"
+          },
+          "external": {
+            "spec": "main-desktop-cloud-recovery.spec.ts",
+            "case": "a new legacy loro conversation started"
+          }
         }
       }
     },
@@ -191,11 +211,20 @@
             "spec": "main-desktop-cloud-recovery.spec.ts",
             "case": "approvals in a conversation created this run survive a disconnect"
           },
-          "external": null
+          "external": {
+            "spec": "main-desktop-cloud-recovery.spec.ts",
+            "case": "approvals in a conversation created this run survive a disconnect"
+          }
         },
         "loro": {
-          "mock": null,
-          "external": null
+          "mock": {
+            "spec": "main-desktop-cloud-recovery.spec.ts",
+            "case": "approvals in a legacy loro conversation survive a disconnect"
+          },
+          "external": {
+            "spec": "main-desktop-cloud-recovery.spec.ts",
+            "case": "approvals in a legacy loro conversation survive a disconnect"
+          }
         }
       }
     },
@@ -214,6 +243,9 @@
           "mock": { "spec": "main-desktop-cloud-queue-drain.spec.ts", "case": "queue drain" },
           "external": null
         }
+      },
+      "externalMissingInterface": {
+        "loro": "main-desktop-cloud-queue-drain.spec.ts calls startMobileSelfhostServer directly instead of createCloudAcceptanceFixture"
       }
     },
     {
@@ -232,7 +264,10 @@
         },
         "loro": {
           "mock": { "spec": "main-desktop-cloud-multi.spec.ts", "case": "remote daemon (loro)" },
-          "external": null
+          "external": {
+            "spec": "main-desktop-cloud-multi.spec.ts",
+            "case": "remote daemon (loro)"
+          }
         }
       }
     },
@@ -245,14 +280,22 @@
             "spec": "main-desktop-cloud-session-flows.spec.ts",
             "case": "cloud session flows: roost session"
           },
-          "external": null
+          "external": {
+            "spec": "main-desktop-cloud-session-flows.spec.ts",
+            "case": "cloud session flows: roost session",
+            "note": "billing/role refusal sub-section requires external controlCommand implementing setBillingEntitlement and setMemberRole"
+          }
         },
         "loro": {
           "mock": {
             "spec": "main-desktop-cloud-session-flows.spec.ts",
             "case": "cloud session flows: legacy loro session"
           },
-          "external": null
+          "external": {
+            "spec": "main-desktop-cloud-session-flows.spec.ts",
+            "case": "cloud session flows: legacy loro session",
+            "note": "billing/role refusal sub-section requires external controlCommand implementing setBillingEntitlement and setMemberRole"
+          }
         }
       }
     },
@@ -265,14 +308,20 @@
             "spec": "main-desktop-cloud-session-ops.spec.ts",
             "case": "main desktop cloud session ops"
           },
-          "external": null
+          "external": {
+            "spec": "main-desktop-cloud-session-ops.spec.ts",
+            "case": "main desktop cloud session ops"
+          }
         },
         "loro": {
           "mock": {
             "spec": "main-desktop-cloud-session-ops.spec.ts",
             "case": "main desktop cloud session ops"
           },
-          "external": null
+          "external": {
+            "spec": "main-desktop-cloud-session-ops.spec.ts",
+            "case": "main desktop cloud session ops"
+          }
         }
       }
     },
@@ -282,11 +331,11 @@
       "matrix": {
         "roost": {
           "mock": { "spec": "main-desktop-cloud-multi.spec.ts", "case": "two desktops (roost)" },
-          "external": null
+          "external": { "spec": "main-desktop-cloud-multi.spec.ts", "case": "two desktops (roost)" }
         },
         "loro": {
           "mock": { "spec": "main-desktop-cloud-multi.spec.ts", "case": "two desktops (loro)" },
-          "external": null
+          "external": { "spec": "main-desktop-cloud-multi.spec.ts", "case": "two desktops (loro)" }
         }
       }
     },
@@ -305,6 +354,10 @@
           },
           "external": null
         }
+      },
+      "externalMissingInterface": {
+        "roost": "calls startMobileSelfhostServer and d.server.setBillingEntitlement/setMemberRole directly (not migrated to createCloudAcceptanceFixture/controlCommand)",
+        "loro": "calls startMobileSelfhostServer and d.server.setBillingEntitlement/setMemberRole directly (not migrated to createCloudAcceptanceFixture/controlCommand)"
       }
     },
     {
@@ -325,6 +378,10 @@
           },
           "external": null
         }
+      },
+      "externalMissingInterface": {
+        "roost": "main-desktop-cloud-roost-search.spec.ts calls startMobileSelfhostServer directly instead of createCloudAcceptanceFixture",
+        "loro": "main-desktop-cloud-roost-search.spec.ts calls startMobileSelfhostServer directly instead of createCloudAcceptanceFixture"
       }
     },
     {
@@ -345,6 +402,10 @@
           },
           "external": null
         }
+      },
+      "externalMissingInterface": {
+        "roost": "main-desktop-cloud-schedules.spec.ts calls startMobileSelfhostServer directly instead of createCloudAcceptanceFixture",
+        "loro": "main-desktop-cloud-schedules.spec.ts calls startMobileSelfhostServer directly instead of createCloudAcceptanceFixture"
       }
     },
     {
@@ -356,9 +417,18 @@
           "external": null
         },
         "loro": {
-          "mock": null,
-          "external": null
+          "mock": {
+            "notApplicable": true,
+            "reason": "Today/Schedules/Projects/Settings/Shares/Archive/git-Changes pages are workspace-level and do not branch on historyBackend (0 matches in packages/components/src/components/{today,schedules,settings,archive}/); format-dependent attachment, rich input, and search behaviors are covered for loro in daily_gaps."
+          },
+          "external": {
+            "notApplicable": true,
+            "reason": "Today/Schedules/Projects/Settings/Shares/Archive/git-Changes pages are workspace-level and do not branch on historyBackend (0 matches in packages/components/src/components/{today,schedules,settings,archive}/); format-dependent attachment, rich input, and search behaviors are covered for loro in daily_gaps."
+          }
         }
+      },
+      "externalMissingInterface": {
+        "roost": "main-desktop-cloud-daily-pages.spec.ts calls startMobileSelfhostServer directly and seeds via copy_history + riverrunOrigin"
       }
     },
     {
@@ -368,14 +438,21 @@
         "roost": {
           "mock": {
             "spec": "main-desktop-cloud-daily-gaps.spec.ts",
-            "case": "daily gaps probe"
+            "case": "daily gaps probe:"
           },
           "external": null
         },
         "loro": {
-          "mock": null,
+          "mock": {
+            "spec": "main-desktop-cloud-daily-gaps.spec.ts",
+            "case": "daily gaps probe (loro):"
+          },
           "external": null
         }
+      },
+      "externalMissingInterface": {
+        "roost": "main-desktop-cloud-daily-gaps.spec.ts calls startMobileSelfhostServer directly and seeds via copy_history + riverrunOrigin",
+        "loro": "main-desktop-cloud-daily-gaps.spec.ts calls startMobileSelfhostServer directly and seeds via StreamsCrdt + riverrunOrigin"
       }
     },
     {
@@ -390,6 +467,10 @@
           "mock": { "spec": "main-desktop-cloud-stable-interop.spec.ts", "case": "loro" },
           "external": null
         }
+      },
+      "externalMissingInterface": {
+        "roost": "main-desktop-cloud-stable-interop.spec.ts calls startMobileSelfhostServer directly and requires LODY_STABLE_WORKTREE_DIR (built origin/main CLI + Electron)",
+        "loro": "main-desktop-cloud-stable-interop.spec.ts calls startMobileSelfhostServer directly and requires LODY_STABLE_WORKTREE_DIR (built origin/main CLI + Electron)"
       }
     },
     {
@@ -410,6 +491,10 @@
           },
           "external": null
         }
+      },
+      "externalMissingInterface": {
+        "roost": "scale specs call startMobileSelfhostServer directly and seed via copy_history + riverrunOrigin",
+        "loro": "large-real calls startMobileSelfhostServer directly and synthesizes data from WORD_POOL (not real user exports)"
       }
     }
   ]
