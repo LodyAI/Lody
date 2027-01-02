@@ -873,7 +873,8 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
       const visibleEdited = await page!
         .getByText(SCHEDULE_EDITED_TITLE, { exact: false })
         .first()
-        .isVisible({ timeout: 10000 })
+        .waitFor({ state: 'visible', timeout: 10000 })
+        .then(() => true)
         .catch(() => false)
       if (!edited || !visibleEdited) {
         throw new Error(`Schedule edit failed: edited=${edited} visibleEdited=${visibleEdited}`)
@@ -903,7 +904,8 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
       const visibleInSchedules = await page!
         .getByText(PROPOSAL_TITLE, { exact: false })
         .first()
-        .isVisible({ timeout: 10000 })
+        .waitFor({ state: 'visible', timeout: 10000 })
+        .then(() => true)
         .catch(() => false)
       await shot(page!, '02-schedules-after-proposal')
       if (!visibleInSchedules) {
@@ -971,7 +973,8 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
       const added = await settingsDialog
         .getByText('daily-extra-project', { exact: false })
         .first()
-        .isVisible({ timeout: 10000 })
+        .waitFor({ state: 'visible', timeout: 10000 })
+        .then(() => true)
         .catch(() => false)
       // Open primary project settings -> Skills tab.
       const primaryName = basename(server.projectDir)
@@ -999,7 +1002,8 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
         seededSkillVisible = await page!
           .getByText(SKILL_NAME, { exact: false })
           .first()
-          .isVisible({ timeout: 10000 })
+          .waitFor({ state: 'visible', timeout: 10000 })
+          .then(() => true)
           .catch(() => false)
         await shot(page!, '04-project-skills')
       }
@@ -1270,7 +1274,8 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
       const mentionVisible = await page!
         .getByText('daily-tracked.ts', { exact: false })
         .first()
-        .isVisible({ timeout: 5000 })
+        .waitFor({ state: 'visible', timeout: 5000 })
+        .then(() => true)
         .catch(() => false)
       await composer.fill('')
 
@@ -1296,7 +1301,8 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
         workspaceFilesTabVisible = await page!
           .getByText('daily-untracked-note.md', { exact: false })
           .first()
-          .isVisible({ timeout: 8000 })
+          .waitFor({ state: 'visible', timeout: 8000 })
+          .then(() => true)
           .catch(() => false)
         await shot(page!, '05-workspace-files-tree')
         // Close the Files tab and reopen the right panel launcher if closing the last tab hid it.
@@ -1329,7 +1335,8 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
         changesVisible = await page!
           .getByText('daily-tracked.ts', { exact: false })
           .last()
-          .isVisible({ timeout: 8000 })
+          .waitFor({ state: 'visible', timeout: 8000 })
+          .then(() => true)
           .catch(() => false)
         await shot(page!, '05-changes-diff')
         // Check Files tree tab inside All Changes view BEFORE opening single-file diff pane.
@@ -1340,12 +1347,14 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
           filesVisible = await page!
             .getByText('daily-untracked-note.md', { exact: false })
             .first()
-            .isVisible({ timeout: 8000 })
+            .waitFor({ state: 'visible', timeout: 8000 })
+            .then(() => true)
             .catch(() => false)
           filesTrackedVisible = await page!
             .getByText('daily-tracked.ts', { exact: false })
             .first()
-            .isVisible({ timeout: 5000 })
+            .waitFor({ state: 'visible', timeout: 5000 })
+            .then(() => true)
             .catch(() => false)
           await shot(page!, '05-files-tree')
           const typesBtn = page!.getByRole('button', { name: /^types$/i }).first()
@@ -1523,7 +1532,8 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
       const hasSeededArchive = await page!
         .getByText('Daily Archived Seed', { exact: false })
         .first()
-        .isVisible({ timeout: 10000 })
+        .waitFor({ state: 'visible', timeout: 10000 })
+        .then(() => true)
         .catch(() => false)
       return { hasSeededArchive, text: await dumpVisibleText(page!, 900) }
     })
@@ -1557,7 +1567,8 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
       const persisted = await page!
         .getByText(TODAY_MARKER, { exact: false })
         .first()
-        .isVisible({ timeout: 15000 })
+        .waitFor({ state: 'visible', timeout: 15000 })
+        .then(() => true)
         .catch(() => false)
       await shot(page!, '07-today-after-restart')
       return { persisted, text: await dumpVisibleText(page!, 400) }
@@ -1569,12 +1580,14 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
       const hasEdited = await page!
         .getByText(SCHEDULE_EDITED_TITLE, { exact: false })
         .first()
-        .isVisible({ timeout: 10000 })
+        .waitFor({ state: 'visible', timeout: 10000 })
+        .then(() => true)
         .catch(() => false)
       const hasProposed = await page!
         .getByText(PROPOSAL_TITLE, { exact: false })
         .first()
-        .isVisible({ timeout: 10000 })
+        .waitFor({ state: 'visible', timeout: 10000 })
+        .then(() => true)
         .catch(() => false)
       await shot(page!, '07-schedules-after-restart')
       if (!hasEdited || !hasProposed) {
@@ -1593,7 +1606,8 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
         .first()
         .getByText('daily-extra-project', { exact: false })
         .first()
-        .isVisible({ timeout: 10000 })
+        .waitFor({ state: 'visible', timeout: 10000 })
+        .then(() => true)
         .catch(() => false)
       await shot(page!, '07-projects-after-restart')
       if (!persisted) throw new Error('Added local project did not persist after restart')
@@ -1617,7 +1631,8 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
         .first()
         .getByText(AGENT_EDITED_NAME, { exact: false })
         .first()
-        .isVisible({ timeout: 10000 })
+        .waitFor({ state: 'visible', timeout: 10000 })
+        .then(() => true)
         .catch(() => false)
       if (!editedVisible) throw new Error(`Edited agent ${AGENT_EDITED_NAME} missing after restart`)
       // Delete it via the row's "..." menu -> Delete -> confirm.
@@ -1655,7 +1670,8 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
         .first()
         .getByText(MCP_EDITED_NAME, { exact: false })
         .first()
-        .isVisible({ timeout: 10000 })
+        .waitFor({ state: 'visible', timeout: 10000 })
+        .then(() => true)
         .catch(() => false)
       if (!editedVisible) throw new Error(`Edited MCP ${MCP_EDITED_NAME} missing after restart`)
       const mcpRow = page!
@@ -1686,7 +1702,8 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
         .first()
         .getByText(ROLE_EDITED_NAME, { exact: false })
         .first()
-        .isVisible({ timeout: 10000 })
+        .waitFor({ state: 'visible', timeout: 10000 })
+        .then(() => true)
         .catch(() => false)
       if (!editedVisible) throw new Error(`Edited role ${ROLE_EDITED_NAME} missing after restart`)
       const roleRow = page!
@@ -1748,7 +1765,8 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
           .locator('[data-conversation-scroll-engine]')
           .getByText(NEW_ATT_MARKER, { exact: false })
           .first()
-          .isVisible({ timeout: 20000 })
+          .waitFor({ state: 'visible', timeout: 20000 })
+          .then(() => true)
           .catch(() => false)
       }
       let projPersisted = false
@@ -1758,7 +1776,8 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
           .locator('[data-conversation-scroll-engine]')
           .getByText(`Echo: [MARK:${NEW_PROJ_MARKER}]`, { exact: false })
           .first()
-          .isVisible({ timeout: 20000 })
+          .waitFor({ state: 'visible', timeout: 20000 })
+          .then(() => true)
           .catch(() => false)
       }
       const attAcpCount = await readAcpPromptStarts(server.acpEventLogPath, NEW_ATT_MARKER)
@@ -1777,7 +1796,8 @@ test('main desktop cloud daily pages: Today, Schedules (+proposal), Projects, Ag
       const hasSeededArchive = await page!
         .getByText('Daily Archived Seed', { exact: false })
         .first()
-        .isVisible({ timeout: 10000 })
+        .waitFor({ state: 'visible', timeout: 10000 })
+        .then(() => true)
         .catch(() => false)
       return { hasSeededArchive }
     })

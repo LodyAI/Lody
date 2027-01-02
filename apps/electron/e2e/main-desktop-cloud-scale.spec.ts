@@ -1236,13 +1236,15 @@ test('main desktop cloud scale: 2000 sessions, 10k-message Roost, live stream, a
         searchResults.buriedRoostVisible = await page
           .getByText(BURIED_ROOST_TITLE, { exact: false })
           .first()
-          .isVisible({ timeout: 15000 })
+          .waitFor({ state: 'visible', timeout: 15000 })
+          .then(() => true)
           .catch(() => false)
         await searchInput.fill(BURIED_LORO_TITLE)
         searchResults.buriedLoroVisible = await page
           .getByText(BURIED_LORO_TITLE, { exact: false })
           .first()
-          .isVisible({ timeout: 15000 })
+          .waitFor({ state: 'visible', timeout: 15000 })
+          .then(() => true)
           .catch(() => false)
         await page.keyboard.press('Escape')
       } else {

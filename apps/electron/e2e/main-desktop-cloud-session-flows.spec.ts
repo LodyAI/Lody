@@ -270,12 +270,11 @@ async function runSessionFlowsSuite(mode: 'roost' | 'loro', testInfo: TestInfo) 
     expect(forkedSessionId, 'Expected route to switch to a new forked session id').toBeTruthy()
     expect(forkedSessionId).not.toBe(sessionId)
     const fViewport = page2.locator('[data-conversation-scroll-engine]')
-    const forkHistoryVisible = await fViewport
-      .getByText(`Echo: [MARK:${m1}]`, { exact: false })
-      .first()
-      .isVisible({ timeout: 15000 })
-      .catch(() => false)
-    expect(forkHistoryVisible, `Expected forked session history to include ${m1}`).toBe(true)
+    await expect(
+      fViewport.getByText(`Echo: [MARK:${m1}]`, { exact: false }).first(),
+      `Expected forked session history to include ${m1}`
+    ).toBeVisible({ timeout: 15000 })
+    const forkHistoryVisible = true
     const fMarker = d.rng.token(`${mode}-fork`)
     await sendAndWaitEcho(d, page2, fMarker)
     const forkReplyOk = true
