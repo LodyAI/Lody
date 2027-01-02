@@ -15,6 +15,30 @@ export interface AutomationWakeGateOptions {
   readonly resumeSettleMs?: number;
   /** Retry delay reported while explicitly suspended (default 30s). */
   readonly suspendedRetryMs?: number;
+  /** Subscribe to process-level supervisor powerMonitor suspend/resume notifications. */
+  readonly followProcessPowerState?: boolean;
+}
+
+export type ProcessPowerState = 'suspend' | 'resume';
+type ProcessPowerStateListener = (state: ProcessPowerState) => void;
+const processPowerStateListeners = new Set<ProcessPowerStateListener>();
+
+export function subscribeProcessPowerState(listener: ProcessPowerStateListener): () => void {
+  processPowerStateListeners.add(listener);
+  return () => {
+    processPowerStateListeners.delete(listener);
+  };
+}
+
+/** Broadcasts a verified host power transition (from Electron `powerMonitor`) to active wake gates. */
+export function notifyProcessPowerState(state: ProcessPowerState): void {
+  for (const listener of [...processPowerStateListeners]) {
+    try {
+      listener(state);
+    } catch {
+      // One listener failure must not block other gates.
+    }
+  }
 }
 
 export type AutomationWakeGateDecision =
@@ -49,6 +73,7 @@ export class AutomationWakeGate {
   private settleUntilWallMs = 0;
   private lastWallMs: number;
   private lastMonotonicMs: number;
+  private unsubscribeProcessPower?: () => void;
 
   constructor(options: AutomationWakeGateOptions = {}) {
     this.wallNow = options.wallNow ?? Date.now;
@@ -67,6 +92,17 @@ export class AutomationWakeGate {
     );
     this.lastWallMs = this.wallNow();
     this.lastMonotonicMs = this.monotonicNow();
+    if (options.followProcessPowerState) {
+      this.unsubscribeProcessPower = subscribeProcessPowerState((state) => {
+        if (state === 'suspend') this.markSuspended();
+        else this.markResumed();
+      });
+    }
+  }
+
+  dispose(): void {
+    this.unsubscribeProcessPower?.();
+    this.unsubscribeProcessPower = undefined;
   }
 
   markSuspended(): void {

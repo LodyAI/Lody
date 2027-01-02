@@ -469,6 +469,7 @@ export const BotTriggerDocSchema = z
     maxChildrenPerRun: z.number().int().min(1).max(10).optional(),
     deliveryTargets: z.array(BotTriggerDeliveryTargetSchema).max(8).optional(),
     primaryChatDelivery: BotTriggerPrimaryChatDeliverySchema.optional(),
+    preflight: BotTriggerPreflightSchema.optional(),
     lastCheckAt: z.number().finite().nonnegative().optional(),
     lastTriggeredAt: z.number().finite().nonnegative().optional(),
     lastError: z.string().max(1000).optional(),

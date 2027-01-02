@@ -310,6 +310,7 @@ function toTriggerDoc(
     ...(policy.deliveryTargets?.length && policy.primaryChatDelivery
       ? { primaryChatDelivery: policy.primaryChatDelivery }
       : {}),
+    ...(policy.preflight ? { preflight: policy.preflight } : {}),
     ...(includeLastCheckAt && row.last_check_at !== null ? { lastCheckAt: row.last_check_at } : {}),
     ...(row.last_triggered_at !== null ? { lastTriggeredAt: row.last_triggered_at } : {}),
     ...(row.last_error ? { lastError: row.last_error } : {}),
@@ -378,17 +379,19 @@ export class BotTriggerService {
   private readonly maxConcurrentContextsPerTrigger: number;
   private readonly maxIdleContextsPerTrigger: number;
   private readonly wakeGate: AutomationWakeGate;
+  private readonly ownsWakeGate: boolean;
   private readonly runPreflight: typeof runBotTriggerPreflight;
   private tickState: TickSchedulerState = { _tag: 'idle' };
 
   constructor(private readonly deps: BotTriggerServiceDeps) {
     this.now = deps.nowMs ?? getServerNow;
     this.registry = deps.registry ?? createDefaultConnectorRegistry();
+    this.ownsWakeGate = !deps.wakeGate;
     this.wakeGate =
       deps.wakeGate ??
       new AutomationWakeGate({
         wallNow: this.now,
-        ...(deps.nowMs ? { monotonicNow: this.now } : {}),
+        ...(deps.nowMs ? { monotonicNow: this.now } : { followProcessPowerState: true }),
       });
     this.runPreflight = deps.runPreflight ?? runBotTriggerPreflight;
     this.triggerContextMaxTurns = Math.max(
@@ -482,6 +485,9 @@ export class BotTriggerService {
 
   dispose(): Promise<void> {
     return this.lifecycle.dispose(async () => {
+      if (this.ownsWakeGate) {
+        this.wakeGate.dispose();
+      }
       if (this.tickState._tag === 'scheduled') {
         clearTimeout(this.tickState.timer);
       }

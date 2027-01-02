@@ -11259,5 +11259,15 @@
   "bot.handover.failedToast": "Impossible de confier la session au Bot.",
   "settings.bot.childPermissionsLabel": "Autorisations des sous-tâches",
   "settings.bot.childPermissionsBypass": "Automatique",
-  "settings.bot.childPermissionsAsk": "Demander"
+  "settings.bot.childPermissionsAsk": "Demander",
+  "bot.triggers.preflight.add": "Ajouter une vérification préalable",
+  "bot.triggers.preflight.title": "Vérification préalable",
+  "bot.triggers.preflight.runtime": "Exécution",
+  "bot.triggers.preflight.remove": "Retirer l’étape",
+  "bot.triggers.preflight.scriptLabel": "Script",
+  "bot.triggers.preflight.timeout": "Délai (s)",
+  "bot.triggers.preflight.cwd": "Répertoire de travail",
+  "bot.triggers.preflight.invalid": "Corrigez la vérification préalable avant d’enregistrer.",
+  "bot.triggers.schedule.sweepPresetTitle": "Sweep / Heartbeat",
+  "bot.triggers.schedule.sweepPresetChip": "Sweep / Heartbeat (4h)"
 }

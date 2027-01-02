@@ -1604,6 +1604,23 @@ export class CliService {
     return this.preventSleepEnabled
   }
 
+  /** Forwards OS sleep/wake transitions from Electron `powerMonitor` to the supervised CLI daemon. */
+  notifyPowerState(state: 'suspend' | 'resume'): boolean {
+    const child = this.supervisor?.getActiveChild()
+    if (!child || !child.connected || typeof child.send !== 'function') return false
+    try {
+      child.send({
+        type: 'lody/supervisor-power-state',
+        instanceId: this.supervisorInstanceId,
+        token: this.supervisorToken,
+        state
+      })
+      return true
+    } catch {
+      return false
+    }
+  }
+
   getCliAutoStartEnabled(): boolean {
     return this.cliAutoStartEnabled
   }

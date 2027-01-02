@@ -11256,5 +11256,15 @@
   "bot.handover.failedToast": "Could not hand session over to Bot.",
   "settings.bot.childPermissionsLabel": "Child task permissions",
   "settings.bot.childPermissionsBypass": "Bypass",
-  "settings.bot.childPermissionsAsk": "Ask"
+  "settings.bot.childPermissionsAsk": "Ask",
+  "bot.triggers.preflight.add": "Add a preflight check",
+  "bot.triggers.preflight.title": "Preflight check",
+  "bot.triggers.preflight.runtime": "Runtime",
+  "bot.triggers.preflight.remove": "Remove step",
+  "bot.triggers.preflight.scriptLabel": "Script",
+  "bot.triggers.preflight.timeout": "Timeout (s)",
+  "bot.triggers.preflight.cwd": "Working directory",
+  "bot.triggers.preflight.invalid": "Fix the preflight check before saving.",
+  "bot.triggers.schedule.sweepPresetTitle": "Sweep / Heartbeat",
+  "bot.triggers.schedule.sweepPresetChip": "Sweep / Heartbeat (4h)"
 }

@@ -11259,5 +11259,15 @@
   "bot.handover.failedToast": "No se pudo entregar la sesión al Bot.",
   "settings.bot.childPermissionsLabel": "Permisos de subtareas",
   "settings.bot.childPermissionsBypass": "Omitir",
-  "settings.bot.childPermissionsAsk": "Preguntar"
+  "settings.bot.childPermissionsAsk": "Preguntar",
+  "bot.triggers.preflight.add": "Añadir una comprobación previa",
+  "bot.triggers.preflight.title": "Comprobación previa",
+  "bot.triggers.preflight.runtime": "Entorno",
+  "bot.triggers.preflight.remove": "Quitar paso",
+  "bot.triggers.preflight.scriptLabel": "Script",
+  "bot.triggers.preflight.timeout": "Tiempo límite (s)",
+  "bot.triggers.preflight.cwd": "Directorio de trabajo",
+  "bot.triggers.preflight.invalid": "Corrige la comprobación previa antes de guardar.",
+  "bot.triggers.schedule.sweepPresetTitle": "Sweep / Heartbeat",
+  "bot.triggers.schedule.sweepPresetChip": "Sweep / Heartbeat (4h)"
 }

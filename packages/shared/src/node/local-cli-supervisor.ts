@@ -29,6 +29,15 @@ export type LocalCliSupervisorShutdownMessage = {
   token: string;
 };
 
+export type LocalCliSupervisorPowerState = 'suspend' | 'resume';
+
+export type LocalCliSupervisorPowerStateMessage = {
+  type: 'lody/supervisor-power-state';
+  instanceId: string;
+  token: string;
+  state: LocalCliSupervisorPowerState;
+};
+
 export function isLocalCliSupervisorShutdownMessage(
   value: unknown
 ): value is LocalCliSupervisorShutdownMessage {
@@ -40,5 +49,20 @@ export function isLocalCliSupervisorShutdownMessage(
     record.instanceId.length > 0 &&
     typeof record.token === 'string' &&
     record.token.length > 0
+  );
+}
+
+export function isLocalCliSupervisorPowerStateMessage(
+  value: unknown
+): value is LocalCliSupervisorPowerStateMessage {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return (
+    record.type === 'lody/supervisor-power-state' &&
+    typeof record.instanceId === 'string' &&
+    record.instanceId.length > 0 &&
+    typeof record.token === 'string' &&
+    record.token.length > 0 &&
+    (record.state === 'suspend' || record.state === 'resume')
   );
 }

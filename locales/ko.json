@@ -11257,5 +11257,15 @@
   "bot.handover.failedToast": "세션을 Bot에 넘길 수 없습니다.",
   "settings.bot.childPermissionsLabel": "하위 작업 권한",
   "settings.bot.childPermissionsBypass": "자동 허용",
-  "settings.bot.childPermissionsAsk": "매번 확인"
+  "settings.bot.childPermissionsAsk": "매번 확인",
+  "bot.triggers.preflight.add": "사전 검사 추가",
+  "bot.triggers.preflight.title": "사전 검사 (Preflight)",
+  "bot.triggers.preflight.runtime": "런타임",
+  "bot.triggers.preflight.remove": "단계 제거",
+  "bot.triggers.preflight.scriptLabel": "스크립트",
+  "bot.triggers.preflight.timeout": "제한 시간(초)",
+  "bot.triggers.preflight.cwd": "작업 디렉터리",
+  "bot.triggers.preflight.invalid": "저장하기 전에 사전 검사를 수정하세요.",
+  "bot.triggers.schedule.sweepPresetTitle": "Sweep / Heartbeat",
+  "bot.triggers.schedule.sweepPresetChip": "Sweep / Heartbeat (4시간)"
 }

@@ -164,4 +164,65 @@ describe('local supervisor control', () => {
 
     expect(shutdown).toHaveBeenCalledOnce();
   });
+
+  it('forwards token-verified supervisor power-state IPC messages to AutomationWakeGate and ignores forged ones', async () => {
+    const { AutomationWakeGate, notifyProcessPowerState } = await import('@/automations/wake-gate');
+    const shutdown = vi.fn();
+    const messageSource = new EventEmitter();
+    Object.assign(messageSource, { send: vi.fn(), connected: true });
+
+    let wall = 2_000_000;
+    const gate = new AutomationWakeGate({
+      wallNow: () => wall,
+      monotonicNow: () => wall,
+      resumeSettleMs: 15_000,
+      followProcessPowerState: true,
+    });
+    cleanup.push(() => gate.dispose());
+
+    const token = 'power-secret-token-'.repeat(2);
+    const dispose = registerLocalSupervisorControl({
+      identity: {
+        launchMode: 'electron',
+        pid: 456,
+        instanceId: 'instance-power',
+        token,
+      },
+      logger: { info: vi.fn() } as never,
+      shutdown,
+      onPowerState: notifyProcessPowerState,
+      messageSource,
+    });
+    cleanup.push(dispose);
+
+    // Wrong token must be ignored.
+    messageSource.emit('message', {
+      type: 'lody/supervisor-power-state',
+      instanceId: 'instance-power',
+      token: 'forged'.repeat(6),
+      state: 'suspend',
+    });
+    expect(gate.evaluate(wall)).toEqual({ allowed: true });
+
+    // Verified suspend pauses the wake gate without triggering shutdown.
+    messageSource.emit('message', {
+      type: 'lody/supervisor-power-state',
+      instanceId: 'instance-power',
+      token,
+      state: 'suspend',
+    });
+    expect(shutdown).not.toHaveBeenCalled();
+    expect(gate.evaluate(wall)).toMatchObject({ allowed: false, reason: 'suspended' });
+
+    // Verified resume enters the settle window and unlocks after 15s.
+    messageSource.emit('message', {
+      type: 'lody/supervisor-power-state',
+      instanceId: 'instance-power',
+      token,
+      state: 'resume',
+    });
+    expect(gate.evaluate(wall)).toMatchObject({ allowed: false, reason: 'resume_settling' });
+    wall += 15_000;
+    expect(gate.evaluate(wall)).toEqual({ allowed: true });
+  });
 });

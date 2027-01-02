@@ -1,5 +1,8 @@
 import * as stylex from '@stylexjs/stylex';
 import {
+  BOT_SWEEP_DEFAULT_INSTRUCTION,
+  BOT_TRIGGER_PREFLIGHT_DEFAULT_TIMEOUT_MS,
+  BOT_TRIGGER_PREFLIGHT_MAX_TIMEOUT_MS,
   GITHUB_TRIGGER_EVENT_KINDS,
   applyScheduleRecurrence,
   defaultScheduleRecurrence,
@@ -24,6 +27,7 @@ import {
   type BotTriggerDeliveryTarget,
   type BotTriggerDoc,
   type BotTriggerPolicyMode,
+  type BotTriggerPreflight,
   type BotTriggerPrimaryChatDelivery,
   type BotTriggerUpsertPayload,
   type GitHubTriggerEventKind,
@@ -58,7 +62,9 @@ import {
   RefreshCw,
   Settings2,
   Sparkles,
+  Terminal,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   useCallback,
@@ -526,6 +532,119 @@ const styles = stylex.create({
   recurrenceBox: {
     padding: 10,
   },
+  preflightAddBtn: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    width: '100%',
+    height: 34,
+    paddingInline: space[3],
+    borderRadius: radius.medium,
+    borderWidth: 1,
+    borderStyle: 'dashed',
+    borderColor: colors.separator,
+    backgroundColor: 'transparent',
+    color: colors.secondaryLabel,
+    fontSize: text.footnoteSize,
+    fontWeight: 500,
+    cursor: 'pointer',
+  },
+  preflightCard: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+    padding: space[3],
+  },
+  preflightHeader: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+    flexWrap: 'wrap',
+  },
+  preflightTitleGroup: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 6,
+    fontSize: text.footnoteSize,
+    fontWeight: 600,
+    color: colors.label,
+  },
+  preflightHeaderRight: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 6,
+  },
+  preflightRuntimeSeg: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 2,
+    padding: 2,
+    borderRadius: radius.medium,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    backgroundColor: colors.secondaryBackground,
+  },
+  preflightRuntimeBtn: {
+    height: 22,
+    paddingInline: 8,
+    borderRadius: radius.small,
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    color: colors.secondaryLabel,
+    fontSize: text.captionSize,
+    fontWeight: 500,
+    cursor: 'pointer',
+  },
+  preflightRuntimeBtnActive: {
+    backgroundColor: colors.elevatedBackground,
+    color: colors.label,
+    fontWeight: 600,
+  },
+  preflightRemoveBtn: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: 24,
+    height: 24,
+    borderRadius: radius.small,
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    color: colors.secondaryLabel,
+    cursor: 'pointer',
+  },
+  preflightScriptInput: {
+    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+    fontSize: text.captionSize,
+    lineHeight: '1.45',
+  },
+  preflightMetaRow: {
+    display: 'flex',
+    alignItems: 'flex-end',
+    gap: space[2],
+    flexWrap: 'wrap',
+  },
+  preflightTimeoutField: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 4,
+    width: 112,
+    flexShrink: 0,
+  },
+  preflightCwdField: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 4,
+    flex: 1,
+    minWidth: 160,
+  },
+  preflightError: {
+    margin: 0,
+    fontSize: text.captionSize,
+    color: colors.destructive,
+  },
 });
 
 type PanelView =
@@ -907,6 +1026,165 @@ interface InstructionTemplate {
   readonly text: string;
 }
 
+const PREFLIGHT_RUNTIMES: readonly BotTriggerPreflight['runtime'][] = ['bash', 'node', 'python3'];
+
+function PreflightCheckField({
+  enabled,
+  runtime,
+  script,
+  timeoutSec,
+  cwd,
+  error,
+  onEnable,
+  onRemove,
+  onRuntimeChange,
+  onScriptChange,
+  onTimeoutSecChange,
+  onCwdChange,
+}: {
+  enabled: boolean;
+  runtime: BotTriggerPreflight['runtime'];
+  script: string;
+  timeoutSec: string;
+  cwd: string;
+  error: string | null;
+  onEnable: () => void;
+  onRemove: () => void;
+  onRuntimeChange: (next: BotTriggerPreflight['runtime']) => void;
+  onScriptChange: (next: string) => void;
+  onTimeoutSecChange: (next: string) => void;
+  onCwdChange: (next: string) => void;
+}) {
+  const { t } = useTranslation();
+
+  if (!enabled) {
+    return (
+      <button
+        type="button"
+        onClick={onEnable}
+        data-trigger-preflight-add=""
+        {...stylex.props(styles.preflightAddBtn, connectorStyles.subtleInteractive)}
+      >
+        <Terminal size={13} aria-hidden="true" />
+        <span>{t('bot.triggers.preflight.add', 'Add a preflight check')}</span>
+      </button>
+    );
+  }
+
+  const runtimeLabel = (kind: BotTriggerPreflight['runtime']): string => {
+    switch (kind) {
+      case 'bash':
+        return 'Bash';
+      case 'node':
+        return 'Node';
+      case 'python3':
+        return 'Python';
+    }
+  };
+
+  const scriptPlaceholder =
+    runtime === 'node'
+      ? "import { writeFileSync } from 'node:fs';\nwriteFileSync(process.env.LODY_OUTPUT_FILE, JSON.stringify({ run: false }));"
+      : runtime === 'python3'
+        ? 'import json, os\nopen(os.environ["LODY_OUTPUT_FILE"], "w").write(json.dumps({"run": False}))'
+        : 'echo \'{"run": false}\' > "$LODY_OUTPUT_FILE"';
+
+  return (
+    <div
+      data-trigger-preflight-card=""
+      {...stylex.props(connectorStyles.sectionCard, styles.preflightCard)}
+    >
+      <div {...stylex.props(styles.preflightHeader)}>
+        <span {...stylex.props(styles.preflightTitleGroup)}>
+          <Terminal size={13} aria-hidden="true" />
+          <span>{t('bot.triggers.preflight.title', 'Preflight check')}</span>
+        </span>
+        <div {...stylex.props(styles.preflightHeaderRight)}>
+          <div
+            role="radiogroup"
+            aria-label={t('bot.triggers.preflight.runtime', 'Runtime')}
+            {...stylex.props(styles.preflightRuntimeSeg)}
+          >
+            {PREFLIGHT_RUNTIMES.map((kind) => {
+              const active = runtime === kind;
+              return (
+                <button
+                  key={kind}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  onClick={() => onRuntimeChange(kind)}
+                  {...stylex.props(
+                    styles.preflightRuntimeBtn,
+                    active && styles.preflightRuntimeBtnActive
+                  )}
+                >
+                  {runtimeLabel(kind)}
+                </button>
+              );
+            })}
+          </div>
+          <button
+            type="button"
+            onClick={onRemove}
+            aria-label={t('bot.triggers.preflight.remove', 'Remove step')}
+            title={t('bot.triggers.preflight.remove', 'Remove step')}
+            data-trigger-preflight-remove=""
+            {...stylex.props(styles.preflightRemoveBtn, connectorStyles.subtleInteractive)}
+          >
+            <X size={14} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+
+      <div {...stylex.props(connectorStyles.fieldBlock)}>
+        <span {...stylex.props(connectorStyles.fieldLabel)}>
+          {t('bot.triggers.preflight.scriptLabel', 'Script')}
+        </span>
+        <Textarea
+          rows={4}
+          value={script}
+          onChange={(event) => onScriptChange(event.target.value)}
+          placeholder={scriptPlaceholder}
+          aria-invalid={error ? true : undefined}
+          data-trigger-preflight-script=""
+          {...stylex.props(styles.preflightScriptInput)}
+        />
+        {error ? (
+          <p role="alert" {...stylex.props(styles.preflightError)}>
+            {error}
+          </p>
+        ) : null}
+      </div>
+
+      <div {...stylex.props(styles.preflightMetaRow)}>
+        <div {...stylex.props(styles.preflightTimeoutField)}>
+          <span {...stylex.props(connectorStyles.fieldLabel)}>
+            {t('bot.triggers.preflight.timeout', 'Timeout (s)')}
+          </span>
+          <Input
+            type="number"
+            min={1}
+            max={Math.floor(BOT_TRIGGER_PREFLIGHT_MAX_TIMEOUT_MS / 1000)}
+            value={timeoutSec}
+            onChange={(event) => onTimeoutSecChange(event.target.value)}
+          />
+        </div>
+        <div {...stylex.props(styles.preflightCwdField)}>
+          <span {...stylex.props(connectorStyles.fieldLabel)}>
+            {t('bot.triggers.preflight.cwd', 'Working directory')}
+          </span>
+          <Input
+            value={cwd}
+            onChange={(event) => onCwdChange(event.target.value)}
+            placeholder="/path/to/repo"
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function ConnectorTriggerFormShell({
   editDoc,
   roles,
@@ -920,6 +1198,7 @@ function ConnectorTriggerFormShell({
   titlePlaceholder,
   defaultInstruction,
   instructionTemplates,
+  presetOverride,
   beforeTitle,
   afterTitle,
   onBuildUpsert,
@@ -936,6 +1215,7 @@ function ConnectorTriggerFormShell({
   titlePlaceholder: string;
   defaultInstruction: string;
   instructionTemplates?: readonly InstructionTemplate[];
+  presetOverride?: { readonly rev: number; readonly title: string; readonly instruction: string };
   beforeTitle?: ReactNode;
   afterTitle?: ReactNode;
   onBuildUpsert: (
@@ -959,6 +1239,29 @@ function ConnectorTriggerFormShell({
   const [primaryChatDelivery, setPrimaryChatDelivery] = useState<BotTriggerPrimaryChatDelivery>(
     () => editDoc?.primaryChatDelivery ?? 'fallback_on_failure'
   );
+  const [preflightEnabled, setPreflightEnabled] = useState(() => Boolean(editDoc?.preflight));
+  const [preflightRuntime, setPreflightRuntime] = useState<BotTriggerPreflight['runtime']>(
+    () => editDoc?.preflight?.runtime ?? 'bash'
+  );
+  const [preflightScript, setPreflightScript] = useState(() => editDoc?.preflight?.script ?? '');
+  const [preflightTimeoutSec, setPreflightTimeoutSec] = useState(() =>
+    String(
+      Math.max(
+        1,
+        Math.round(
+          (editDoc?.preflight?.timeoutMs ?? BOT_TRIGGER_PREFLIGHT_DEFAULT_TIMEOUT_MS) / 1000
+        )
+      )
+    )
+  );
+  const [preflightCwd, setPreflightCwd] = useState(() => editDoc?.preflight?.cwd ?? '');
+  const [preflightError, setPreflightError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!presetOverride) return;
+    setTitle(presetOverride.title);
+    setInstruction(presetOverride.instruction);
+  }, [presetOverride]);
 
   const handleSave = async () => {
     const cleanInstruction = instruction.trim();
@@ -966,6 +1269,31 @@ function ConnectorTriggerFormShell({
       toast.error(t('bot.triggers.requireInstruction', 'Describe what the assistant should do.'));
       return;
     }
+    let preflight: BotTriggerPreflight | undefined;
+    if (preflightEnabled) {
+      const cleanScript = preflightScript.trim();
+      const parsedSec = Number(preflightTimeoutSec);
+      const maxSec = Math.floor(BOT_TRIGGER_PREFLIGHT_MAX_TIMEOUT_MS / 1000);
+      if (!cleanScript) {
+        const msg = t('bot.triggers.preflight.invalid', 'Fix the preflight check before saving.');
+        setPreflightError(msg);
+        toast.error(msg);
+        return;
+      }
+      const boundedSec =
+        Number.isFinite(parsedSec) && parsedSec >= 1
+          ? Math.min(maxSec, Math.floor(parsedSec))
+          : Math.round(BOT_TRIGGER_PREFLIGHT_DEFAULT_TIMEOUT_MS / 1000);
+      const cleanCwd = preflightCwd.trim();
+      preflight = {
+        kind: 'script',
+        runtime: preflightRuntime,
+        script: cleanScript,
+        timeoutMs: boundedSec * 1000,
+        ...(cleanCwd ? { cwd: cleanCwd } : {}),
+      };
+    }
+    setPreflightError(null);
     const built = onBuildUpsert(title.trim());
     if (!built) return;
 
@@ -985,6 +1313,7 @@ function ConnectorTriggerFormShell({
               : {}),
             maxChildrenPerRun: 2,
             ...(deliveryTargets.length > 0 ? { deliveryTargets, primaryChatDelivery } : {}),
+            ...(preflight ? { preflight } : {}),
           },
         },
       });
@@ -1019,6 +1348,30 @@ function ConnectorTriggerFormShell({
           </div>
 
           {afterTitle}
+
+          <PreflightCheckField
+            enabled={preflightEnabled}
+            runtime={preflightRuntime}
+            script={preflightScript}
+            timeoutSec={preflightTimeoutSec}
+            cwd={preflightCwd}
+            error={preflightError}
+            onEnable={() => {
+              setPreflightEnabled(true);
+              setPreflightError(null);
+            }}
+            onRemove={() => {
+              setPreflightEnabled(false);
+              setPreflightError(null);
+            }}
+            onRuntimeChange={setPreflightRuntime}
+            onScriptChange={(next) => {
+              setPreflightScript(next);
+              if (preflightError && next.trim()) setPreflightError(null);
+            }}
+            onTimeoutSecChange={setPreflightTimeoutSec}
+            onCwdChange={setPreflightCwd}
+          />
 
           <div {...stylex.props(connectorStyles.fieldBlock)}>
             <span {...stylex.props(connectorStyles.fieldLabel)}>
@@ -1492,6 +1845,18 @@ function ScheduleConnectorForm(props: ConnectorPluginFormProps) {
       ? triggerToRecurrence(existingTrigger)
       : defaultScheduleRecurrence(machineTimeZone)
   );
+  const [presetOverride, setPresetOverride] = useState<
+    { readonly rev: number; readonly title: string; readonly instruction: string } | undefined
+  >(undefined);
+
+  const applySweepPreset = () => {
+    setRecurrence({ kind: 'hours', every: 4, timeZone: machineTimeZone });
+    setPresetOverride((prev) => ({
+      rev: (prev?.rev ?? 0) + 1,
+      title: t('bot.triggers.schedule.sweepPresetTitle', 'Sweep / Heartbeat'),
+      instruction: BOT_SWEEP_DEFAULT_INSTRUCTION,
+    }));
+  };
 
   const handleBuildUpsert = (trimmedTitle: string) => {
     try {
@@ -1521,6 +1886,22 @@ function ScheduleConnectorForm(props: ConnectorPluginFormProps) {
         'bot.triggers.schedule.defaultPrompt',
         'Review current project tasks and open pull requests, and send me a concise progress summary.'
       )}
+      presetOverride={presetOverride}
+      beforeTitle={
+        !editDoc ? (
+          <div {...stylex.props(connectorStyles.chipRow)}>
+            <button
+              type="button"
+              onClick={applySweepPreset}
+              data-schedule-sweep-preset=""
+              {...stylex.props(styles.templateChip, connectorStyles.subtleInteractive)}
+            >
+              <Sparkles size={12} aria-hidden="true" />
+              <span>{t('bot.triggers.schedule.sweepPresetChip', 'Sweep / Heartbeat (4h)')}</span>
+            </button>
+          </div>
+        ) : undefined
+      }
       onBuildUpsert={handleBuildUpsert}
       afterTitle={
         <div {...stylex.props(connectorStyles.sectionCard, styles.recurrenceBox)}>

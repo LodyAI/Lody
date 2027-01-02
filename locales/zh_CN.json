@@ -11252,5 +11252,15 @@
   "bot.handover.failedToast": "无法将对话移交给 Bot。",
   "settings.bot.childPermissionsLabel": "子任务权限",
   "settings.bot.childPermissionsBypass": "自动放行",
-  "settings.bot.childPermissionsAsk": "每次询问"
+  "settings.bot.childPermissionsAsk": "每次询问",
+  "bot.triggers.preflight.add": "添加前置脚本检查",
+  "bot.triggers.preflight.title": "前置检查（Preflight）",
+  "bot.triggers.preflight.runtime": "运行环境",
+  "bot.triggers.preflight.remove": "移除步骤",
+  "bot.triggers.preflight.scriptLabel": "脚本",
+  "bot.triggers.preflight.timeout": "超时（秒）",
+  "bot.triggers.preflight.cwd": "工作目录",
+  "bot.triggers.preflight.invalid": "请先完善前置检查脚本再保存。",
+  "bot.triggers.schedule.sweepPresetTitle": "Sweep / Heartbeat",
+  "bot.triggers.schedule.sweepPresetChip": "Sweep / Heartbeat（每 4 小时）"
 }

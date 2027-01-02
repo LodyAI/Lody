@@ -66,7 +66,10 @@ interface BotRuntimeServiceDeps {
  */
 export class BotRuntimeService {
   private readonly deps: BotRuntimeServiceDeps;
-  private readonly wakeGate = new AutomationWakeGate({ wallNow: getServerNow });
+  private readonly wakeGate = new AutomationWakeGate({
+    wallNow: getServerNow,
+    followProcessPowerState: true,
+  });
   private readonly childWatchdog: BotChildWatchdog;
   private inboxSweep?: BotInboxSweep;
   private triggerService?: BotTriggerService;
@@ -164,6 +167,7 @@ export class BotRuntimeService {
   }
 
   async stop(): Promise<void> {
+    this.wakeGate.dispose();
     await Promise.all([this.childWatchdog.stop(), this.inboxSweep?.stop()]);
   }
 

@@ -11427,5 +11427,15 @@
   "bot.handover.failedToast": "Не удалось передать сессию боту.",
   "settings.bot.childPermissionsLabel": "Права подзадач",
   "settings.bot.childPermissionsBypass": "Без запроса",
-  "settings.bot.childPermissionsAsk": "Спрашивать"
+  "settings.bot.childPermissionsAsk": "Спрашивать",
+  "bot.triggers.preflight.add": "Добавить предварительную проверку",
+  "bot.triggers.preflight.title": "Предварительная проверка",
+  "bot.triggers.preflight.runtime": "Среда",
+  "bot.triggers.preflight.remove": "Удалить шаг",
+  "bot.triggers.preflight.scriptLabel": "Скрипт",
+  "bot.triggers.preflight.timeout": "Таймаут (с)",
+  "bot.triggers.preflight.cwd": "Рабочая папка",
+  "bot.triggers.preflight.invalid": "Исправьте предварительную проверку перед сохранением.",
+  "bot.triggers.schedule.sweepPresetTitle": "Sweep / Heartbeat",
+  "bot.triggers.schedule.sweepPresetChip": "Sweep / Heartbeat (4ч)"
 }

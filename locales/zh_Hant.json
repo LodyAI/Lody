@@ -11256,5 +11256,15 @@
   "bot.handover.failedToast": "無法將對話移交給 Bot。",
   "settings.bot.childPermissionsLabel": "子任務權限",
   "settings.bot.childPermissionsBypass": "自動放行",
-  "settings.bot.childPermissionsAsk": "每次詢問"
+  "settings.bot.childPermissionsAsk": "每次詢問",
+  "bot.triggers.preflight.add": "新增前置腳本檢查",
+  "bot.triggers.preflight.title": "前置檢查（Preflight）",
+  "bot.triggers.preflight.runtime": "執行環境",
+  "bot.triggers.preflight.remove": "移除步驟",
+  "bot.triggers.preflight.scriptLabel": "腳本",
+  "bot.triggers.preflight.timeout": "逾時（秒）",
+  "bot.triggers.preflight.cwd": "工作目錄",
+  "bot.triggers.preflight.invalid": "請先完善前置檢查腳本再儲存。",
+  "bot.triggers.schedule.sweepPresetTitle": "Sweep / Heartbeat",
+  "bot.triggers.schedule.sweepPresetChip": "Sweep / Heartbeat（每 4 小時）"
 }

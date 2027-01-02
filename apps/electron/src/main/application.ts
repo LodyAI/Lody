@@ -10,7 +10,7 @@ import { squashProcessFailure } from '@lody/shared/node/process'
 import { Layer } from 'effect'
 import { bindUserShellEnvCacheLegacy, warmupUserShellEnvCacheLegacy } from './services/shell-env'
 import { handleWindowContentReady } from './window-target'
-import { installPowerStateBroadcast } from './power-state-broadcast'
+import { installPowerStateBroadcast, subscribePowerLifecycle } from './power-state-broadcast'
 import { installLocalFileResourceProtocol } from './services/local-file-resource-protocol'
 import { app, BrowserWindow, dialog, safeStorage, session } from 'electron'
 import { installSelfhostSession, type Selfhost } from './e2e-selfhost'
@@ -300,6 +300,13 @@ export function startApplication(
       },
       resolveBootstrapSession: async () => {
         return await authService.getBootstrapSession()
+      }
+    })
+    subscribePowerLifecycle((event) => {
+      if (event.raw === 'suspend') {
+        cliService.notifyPowerState('suspend')
+      } else if (event.kind === 'wake') {
+        cliService.notifyPowerState('resume')
       }
     })
     if (!isLocalPlatform()) {
