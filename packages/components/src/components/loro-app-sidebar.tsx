@@ -2975,9 +2975,10 @@ export function LoroAppSidebar({
         toast.error(t('sessions.sharing.onlyOwnerCanShare', 'Only the device owner can share'));
         return;
       }
+      const canonicalTitle = canonicalProjectionRef.current?.navRowById.get(sessionId)?.title;
       setPendingSessionShare({
         sessionId: sessionId,
-        title: session?.title?.trim() || defaultSessionTitle,
+        title: session?.title?.trim() || canonicalTitle?.trim() || defaultSessionTitle,
         sharing,
       });
     },
@@ -3988,7 +3989,7 @@ export function LoroAppSidebar({
         id: string;
         latestMessageAt?: number | string | Date | null;
       }> = unreadItems;
-      if (hasCanonicalProjection && !sectionIds && canonicalBulk) {
+      if (hasCanonicalProjection && canonicalBulk) {
         const merged = new Map<
           string,
           { id: string; latestMessageAt?: number | string | Date | null }
@@ -4250,7 +4251,7 @@ export function LoroAppSidebar({
     [runStatusViewCommand, t]
   );
   const pinSectionActions = useMemo<SidebarPinSectionActions | undefined>(() => {
-    if (!runtime || (!statusViewWritable && !navTransport)) return undefined;
+    if (!runtime || !statusViewWritable) return undefined;
     return {
       onDropItem: (itemId, sectionId, toIndex) => {
         const beforeId = pinnedDropBeforeId(
@@ -6402,11 +6403,15 @@ export function LoroAppSidebar({
     if (!navTransport || !navigationView.groups) return;
     for (const group of navigationView.groups.items) {
       if (group.kind === 'pinned') {
-        navigationView.setGroupExpanded(group.key, !pinnedSectionCollapsed);
+        navigationView.setGroupExpanded(
+          group.key,
+          !pinnedSectionCollapsed && pinSectionsHidden[pinSectionKey(null)] !== true
+        );
       } else if (group.kind === 'pinSection' && group.pinSectionId) {
         navigationView.setGroupExpanded(
           group.key,
-          pinSectionsCollapsed[group.pinSectionId] !== true
+          pinSectionsCollapsed[group.pinSectionId] !== true &&
+            pinSectionsHidden[pinSectionKey(group.pinSectionId)] !== true
         );
       } else if (group.kind === 'focus') {
         navigationView.setGroupExpanded(
@@ -6433,6 +6438,8 @@ export function LoroAppSidebar({
         const machineCollapsed = localProjectsSectionCollapseState[group.machineId] ?? false;
         const projectCollapsed = localProjectCollapseState[projectKey] ?? false;
         navigationView.setGroupExpanded(group.key, !machineCollapsed && !projectCollapsed);
+      } else if (group.kind === 'repo' || group.kind === 'projectGroup') {
+        navigationView.setGroupExpanded(group.key, !githubWorktreesSectionCollapsed);
       } else if (group.kind === 'chats') {
         navigationView.setGroupExpanded(group.key, !chatsCollapsed);
       } else if (!initializedNavGroupKeysRef.current.has(group.key)) {
@@ -6448,9 +6455,11 @@ export function LoroAppSidebar({
     navigationView.setGroupExpanded,
     pinnedSectionCollapsed,
     pinSectionsCollapsed,
+    pinSectionsHidden,
     updatedBucketCollapseState,
     localProjectCollapseState,
     localProjectsSectionCollapseState,
+    githubWorktreesSectionCollapsed,
     chatsCollapsed,
   ]);
 
@@ -6493,6 +6502,8 @@ export function LoroAppSidebar({
             collapsedBuckets: updatedBucketCollapseState,
             collapsedParents: collapsedOpenedBySessionIds,
             revealedRowsByGroup,
+            hiddenPinSections: pinSectionsHidden,
+            githubWorktreesCollapsed: githubWorktreesSectionCollapsed,
           })
         : buildSidebarNavigationItems({
             organizeMode,

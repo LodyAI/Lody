@@ -357,6 +357,8 @@ export type SidebarNavigationFromNavigationOptions = {
   collapsedBuckets?: Partial<Record<string, boolean>>;
   collapsedParents?: Readonly<Record<string, boolean>>;
   revealedRowsByGroup?: Record<string, number>;
+  hiddenPinSections?: Readonly<Record<string, boolean>>;
+  githubWorktreesCollapsed?: boolean;
 };
 
 /**
@@ -376,6 +378,8 @@ export function buildSidebarNavigationItemsFromNavigation({
   collapsedBuckets = {},
   collapsedParents = {},
   revealedRowsByGroup = {},
+  hiddenPinSections = {},
+  githubWorktreesCollapsed = false,
 }: SidebarNavigationFromNavigationOptions): SidebarNavItem[] {
   const items: SidebarNavItem[] = [];
   const groups = navigation.groups?.items;
@@ -405,6 +409,17 @@ export function buildSidebarNavigationItemsFromNavigation({
   };
 
   for (const group of groups) {
+    if (group.kind === 'pinned' && hiddenPinSections[pinSectionKey(null)] === true) continue;
+    if (
+      group.kind === 'pinSection' &&
+      group.pinSectionId &&
+      hiddenPinSections[pinSectionKey(group.pinSectionId)] === true
+    ) {
+      continue;
+    }
+    if (githubWorktreesCollapsed && (group.kind === 'repo' || group.kind === 'projectGroup')) {
+      continue;
+    }
     const explicitCollapse = collapsedBuckets[group.key];
     const collapsed =
       typeof explicitCollapse === 'boolean'

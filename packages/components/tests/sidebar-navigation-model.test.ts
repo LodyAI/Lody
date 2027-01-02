@@ -1418,4 +1418,69 @@ describe('buildCanonicalSidebarProjection', () => {
     expect(overlaid.workspaceChatSessions[0]?.isWorking).toBe(true);
     expect(overlaid.workspaceChatSessions[0]?.isWaitingPermission).toBe(true);
   });
+
+  it('skips hidden pin sections and collapsed GitHub Worktrees during canonical keyboard navigation', () => {
+    const nav = makeNavSource({
+      layoutRevision: 30,
+      groups: [
+        { key: 'pinned', kind: 'pinned', label: 'Pinned', count: 1, countKind: 'exact' },
+        {
+          key: 'pin:sec-hidden',
+          kind: 'pinSection',
+          pinSectionId: 'sec-hidden',
+          label: 'Hidden Pin',
+          count: 1,
+          countKind: 'exact',
+        },
+        {
+          key: 'repo:acme/web',
+          kind: 'repo',
+          label: 'acme/web',
+          repoFullName: 'acme/web',
+          count: 1,
+          countKind: 'exact',
+        },
+        { key: 'chats', kind: 'chats', label: 'Chats', count: 1, countKind: 'exact' },
+      ],
+      expandedGroups: new Set(['pinned', 'pin:sec-hidden', 'repo:acme/web', 'chats']),
+      rootsByGroup: {
+        pinned: {
+          layoutRevision: 30,
+          items: [makeNavSession({ id: 'pin-visible', groupKey: 'pinned' })],
+          after: null,
+          hasAfter: false,
+          isLoadingMore: false,
+        },
+        'pin:sec-hidden': {
+          layoutRevision: 30,
+          items: [makeNavSession({ id: 'pin-hidden-row', groupKey: 'pin:sec-hidden' })],
+          after: null,
+          hasAfter: false,
+          isLoadingMore: false,
+        },
+        'repo:acme/web': {
+          layoutRevision: 30,
+          items: [makeNavSession({ id: 'repo-collapsed-row', groupKey: 'repo:acme/web' })],
+          after: null,
+          hasAfter: false,
+          isLoadingMore: false,
+        },
+        chats: {
+          layoutRevision: 30,
+          items: [makeNavSession({ id: 'chat-visible', groupKey: 'chats' })],
+          after: null,
+          hasAfter: false,
+          isLoadingMore: false,
+        },
+      },
+    });
+
+    const items = buildSidebarNavigationItemsFromNavigation({
+      navigation: nav,
+      organizeMode: 'workspace',
+      hiddenPinSections: { 'sec-hidden': true },
+      githubWorktreesCollapsed: true,
+    });
+    expect(sessionIds(items)).toEqual(['pin-visible', 'chat-visible']);
+  });
 });
