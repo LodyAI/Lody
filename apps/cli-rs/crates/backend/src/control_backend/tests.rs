@@ -1773,3 +1773,185 @@ async fn session_billing_entitlement_uses_personal_rpc_without_cli_token() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn managed_github_poll_token_parses_fields_maps_errors_and_fires_purge_hook() {
+    use lody_ports::{ManagedGithubTokenErrorCode, ManagedGithubTokenOutcome};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let seen_args: Arc<parking_lot::Mutex<Vec<Value>>> =
+        Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let next_reply: Arc<parking_lot::Mutex<Value>> = Arc::new(parking_lot::Mutex::new(json!({
+        "success": true,
+        "token": "ghs_managed_app_99",
+        "expiresAt": "2027-01-02T05:00:00.000Z",
+        "tokenSource": "app",
+        "rateLimitScope": "github:installation:99"
+    })));
+    let seen_c = Arc::clone(&seen_args);
+    let reply_c = Arc::clone(&next_reply);
+    let app = Router::new().route(
+        "/api/action",
+        post(move |Json(body): Json<Value>| {
+            let seen_c = Arc::clone(&seen_c);
+            let reply_c = Arc::clone(&reply_c);
+            async move {
+                assert_eq!(
+                    body["path"],
+                    "github:getOperationAccessTokenByRepoNameForCli"
+                );
+                seen_c.lock().push(body["args"].clone());
+                (
+                    StatusCode::OK,
+                    Json(json!({ "status": "success", "value": reply_c.lock().clone() })),
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+    let server = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    let profile = ServerProfile::from_discovery_json(
+        &origin,
+        &json!({
+            "schemaVersion": 1,
+            "instanceId": "test-gh-poll",
+            "controlApiUrl": origin,
+            "authIssuerUrl": origin,
+            "authMethods": [{ "kind": "personal_access_token" }],
+            "capabilities": {
+                "features": { "capabilities": ["cloudSync", "scmIntegration"] },
+                "rpcSecretV2": false
+            }
+        })
+        .to_string(),
+        Default::default(),
+    )
+    .unwrap();
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let backend = Arc::new(
+        ConvexControlBackend::from_profile(profile, Some("cli_tok_user_a".to_string()), clock)
+            .unwrap(),
+    );
+    backend
+        .set_cli_credentials(Some(CloudCredentials {
+            token: "cli_tok_user_a".to_string(),
+            user_id: Some("user_a".to_string()),
+            machine_id: Some("m_1".to_string()),
+            machine_name: None,
+        }))
+        .unwrap();
+
+    let purge_count = Arc::new(AtomicUsize::new(0));
+    let purge_c = Arc::clone(&purge_count);
+    backend.set_credential_change_hook(Some(Arc::new(move || {
+        purge_c.fetch_add(1, Ordering::SeqCst);
+    })));
+
+    let scm = backend.scm().expect("scm enabled");
+    let issued = scm
+        .issue_managed_github_poll_token(
+            &WorkspaceId("ws_1".to_string()),
+            "acme/private",
+            &UserId("user_a".to_string()),
+            &MachineId("m_1".to_string()),
+            Some("gho_revoked_personal"),
+        )
+        .await
+        .expect("issued poll token");
+    match issued {
+        ManagedGithubTokenOutcome::Issued(tok) => {
+            assert_eq!(tok.token(), "ghs_managed_app_99");
+            assert_eq!(tok.token_source, "app");
+            assert_eq!(
+                tok.rate_limit_scope.as_deref(),
+                Some("github:installation:99")
+            );
+            assert!(tok.expires_at_ms.is_some());
+            assert!(!format!("{tok:?}").contains("ghs_managed_app_99"));
+        }
+        other => panic!("expected Issued, got {other:?}"),
+    }
+    let req0 = seen_args.lock()[0].clone();
+    assert_eq!(req0["workspaceId"], "ws_1");
+    assert_eq!(req0["repoFullName"], "acme/private");
+    assert_eq!(req0["operation"], "write");
+    assert_eq!(req0["requesterUserId"], "user_a");
+    assert_eq!(req0["machineId"], "m_1");
+    assert_eq!(req0["invalidatedPersonalToken"], "gho_revoked_personal");
+
+    // Typed error mapping matches Stable errorCode values.
+    *next_reply.lock() = json!({
+        "success": false,
+        "errorCode": "repo_not_linked",
+        "errorMessage": "not linked"
+    });
+    let rejected = scm
+        .issue_managed_github_poll_token(
+            &WorkspaceId("ws_1".to_string()),
+            "acme/unlinked",
+            &UserId("user_a".to_string()),
+            &MachineId("m_1".to_string()),
+            None,
+        )
+        .await
+        .expect("typed rejection");
+    assert!(matches!(
+        rejected,
+        ManagedGithubTokenOutcome::Rejected {
+            code: ManagedGithubTokenErrorCode::RepoNotLinked,
+            ..
+        }
+    ));
+
+    // Same-user token refresh does NOT trigger purge hook; account switch and logout DO.
+    backend
+        .set_cli_credentials(Some(CloudCredentials {
+            token: "cli_tok_user_a_2".to_string(),
+            user_id: Some("user_a".to_string()),
+            machine_id: Some("m_1".to_string()),
+            machine_name: None,
+        }))
+        .unwrap();
+    assert_eq!(purge_count.load(Ordering::SeqCst), 0);
+
+    backend
+        .set_cli_credentials(Some(CloudCredentials {
+            token: "cli_tok_user_b".to_string(),
+            user_id: Some("user_b".to_string()),
+            machine_id: Some("m_1".to_string()),
+            machine_name: None,
+        }))
+        .unwrap();
+    assert_eq!(purge_count.load(Ordering::SeqCst), 1);
+
+    backend.set_cli_credentials(None).unwrap();
+    assert_eq!(purge_count.load(Ordering::SeqCst), 2);
+
+    // Logged out backend rejects immediately as Unauthorized without making network RPCs.
+    let before_calls = seen_args.lock().len();
+    let unauth = scm
+        .issue_managed_github_poll_token(
+            &WorkspaceId("ws_1".to_string()),
+            "acme/private",
+            &UserId("user_b".to_string()),
+            &MachineId("m_1".to_string()),
+            None,
+        )
+        .await
+        .expect("logged out returns Rejected::Unauthorized");
+    assert!(matches!(
+        unauth,
+        ManagedGithubTokenOutcome::Rejected {
+            code: ManagedGithubTokenErrorCode::Unauthorized,
+            ..
+        }
+    ));
+    assert_eq!(seen_args.lock().len(), before_calls);
+
+    server.abort();
+}

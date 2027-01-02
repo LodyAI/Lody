@@ -16,11 +16,13 @@ use crate::gitlab_mr_poller::{
     build_gitlab_pr_checkpoint, gitlab_lane_key, gitlab_scope_key, known_gitlab_instances,
     parse_gitlab_mr_url, resolve_gitlab_instance,
 };
+use crate::pr_github_credentials::{
+    invalidate_github_poll_credential, resolve_github_poll_credential,
+};
 use crate::pr_poller_runner::{
     DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS_SHARED, PrPollPassSummary, build_github_pr_checkpoint,
     canonical_github_pr_key, canonical_github_pr_url, effective_pr_status,
     is_pr_unlinked_in_raw_meta, lifecycle_status_rank, record_poll_failure_cooldown,
-    resolve_ambient_github_token,
 };
 use crate::project_ops;
 use crate::text::non_empty_str;
@@ -64,6 +66,7 @@ pub(crate) struct DiscoveryTarget {
     pub last_message_at_ms: Option<i64>,
     pub is_high_lane: bool,
     pub has_terminal_current_pr: bool,
+    pub native_credentials: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -378,6 +381,7 @@ fn resolve_session_discovery_repos(
             base_url: base_url.clone(),
             repo_path: repo_path.clone(),
             branch: branch.clone(),
+            native_credentials: false,
         }];
     }
     Vec::new()
@@ -493,6 +497,7 @@ pub(crate) async fn collect_discovery_targets(
                 last_message_at_ms,
                 is_high_lane,
                 has_terminal_current_pr: false,
+                native_credentials: repo.native_credentials,
             };
             let current_status = sess
                 .linked_pull_requests
@@ -1032,22 +1037,25 @@ pub(crate) async fn discover_github_branches_with_association(
     if selected.is_empty() {
         return Ok(summary);
     }
-    let token = resolve_ambient_github_token(runtime).await;
     let local_remotes = local_project_remote_map(runtime, workspace_id);
 
-    // Group due targets by repo so one GraphQL query covers up to 20 deduplicated branches.
+    // Group due targets by (scope, repo, native_credentials) so one GraphQL query covers up to 20 branches.
     type GithubGroupItem = (String, DiscoveryTarget, String, i64);
-    let mut by_repo: BTreeMap<(String, String), Vec<GithubGroupItem>> = BTreeMap::new();
+    let mut by_repo: BTreeMap<(String, String, bool), Vec<GithubGroupItem>> = BTreeMap::new();
     for t_key in selected {
         if let Some((t, scope, lane, interval_ms)) = map.remove(&t_key) {
             by_repo
-                .entry((scope, t.repo_path.to_ascii_lowercase()))
+                .entry((
+                    scope,
+                    t.repo_path.to_ascii_lowercase(),
+                    t.native_credentials,
+                ))
                 .or_default()
                 .push((t_key, t, lane, interval_ms));
         }
     }
 
-    for ((scope_key, _), all_items) in by_repo {
+    for ((scope_key, _, native_credentials), all_items) in by_repo {
         let mut branches: Vec<String> = Vec::new();
         let mut seen_branches: HashSet<String> = HashSet::new();
         let mut batch: Vec<GithubGroupItem> = Vec::new();
@@ -1067,22 +1075,67 @@ pub(crate) async fn discover_github_branches_with_association(
         if deferred > 0 {
             record_next(now_ms.saturating_add(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS_SHARED));
         }
-        if let Some(retry_at) = consume_scope_token(runtime, &scope_key, now_ms).await? {
+        let repo_name = batch[0].1.repo_path.clone();
+        let lane = batch[0].2.clone();
+        let mut active_cred =
+            resolve_github_poll_credential(runtime, workspace_id, &repo_name, native_credentials)
+                .await;
+        let mut effective_scope = active_cred
+            .as_ref()
+            .map(|c| c.credential_scope.clone())
+            .unwrap_or_else(|| scope_key.clone());
+
+        if let Some(retry_at) = consume_scope_token(runtime, &effective_scope, now_ms).await? {
             summary.throttled += batch.len();
             record_next(retry_at);
             continue;
         }
-        let repo_name = batch[0].1.repo_path.clone();
-        let lane = batch[0].2.clone();
         let client = Arc::clone(&runtime.deps.github_poller);
         let repo_c = repo_name.clone();
         let branches_c = branches.clone();
-        let tok_c = token.clone();
-        let res = tokio::task::spawn_blocking(move || {
+        let tok_c = active_cred.as_ref().map(|c| c.token_str().to_string());
+        let mut res = tokio::task::spawn_blocking(move || {
             client.discover_pull_requests_by_branches(&repo_c, &branches_c, tok_c.as_deref())
         })
         .await
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+
+        if let Err(ref err) = res
+            && err.kind == "token_invalid"
+            && let Some(failed_cred) = active_cred.take()
+        {
+            invalidate_github_poll_credential(runtime, workspace_id, &repo_name, &failed_cred);
+            if let Some(replacement) = resolve_github_poll_credential(
+                runtime,
+                workspace_id,
+                &repo_name,
+                native_credentials,
+            )
+            .await
+                && replacement.token_str() != failed_cred.token_str()
+            {
+                let next_scope = replacement.credential_scope.clone();
+                if let Some(retry_at) = consume_scope_token(runtime, &next_scope, now_ms).await? {
+                    summary.throttled += batch.len();
+                    record_next(retry_at);
+                    continue;
+                }
+                let retry_tok = replacement.token_str().to_string();
+                let client = Arc::clone(&runtime.deps.github_poller);
+                let repo_c = repo_name.clone();
+                let branches_c = branches.clone();
+                res = tokio::task::spawn_blocking(move || {
+                    client.discover_pull_requests_by_branches(
+                        &repo_c,
+                        &branches_c,
+                        Some(&retry_tok),
+                    )
+                })
+                .await
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                effective_scope = next_scope;
+            }
+        }
 
         let by_branch = match res {
             Ok(m) => m,
@@ -1096,7 +1149,7 @@ pub(crate) async fn discover_github_branches_with_association(
                 );
                 let deps_err = Arc::clone(&runtime.deps);
                 let lane_c = lane.clone();
-                let sc_c = scope_key.clone();
+                let sc_c = effective_scope.clone();
                 let retry_at = tokio::task::spawn_blocking(move || {
                     record_poll_failure_cooldown(&deps_err, &lane_c, &sc_c, &err, now_ms, true)
                 })

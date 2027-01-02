@@ -2077,6 +2077,7 @@ async fn github_poller_invalidate_reads_wakes_ci_wait_and_verifies_evidence() {
         scope_key: "gh_scope".to_string(),
         interval_ms: 15_000,
         token: None,
+        native_credentials: false,
     };
     poll_github_targets(&runtime, std::slice::from_ref(&target), 1_000_000)
         .await
@@ -2672,6 +2673,7 @@ async fn github_poller_offline_fixtures_preserve_unchanged_revision_track_rerun_
         scope_key: format!("{}:{}", ws.0, uid.0),
         interval_ms: 15_000,
         token: None,
+        native_credentials: false,
     };
 
     // Pass 1: Observe initial draft PR + run_attempt=1.
@@ -2829,6 +2831,7 @@ async fn github_poller_offline_fixtures_preserve_unchanged_revision_track_rerun_
         scope_key: format!("{}:{}", ws.0, uid.0),
         interval_ms: 15_000,
         token: None,
+        native_credentials: false,
     };
     let p_fork = poll_github_targets(&runtime, std::slice::from_ref(&target_fork), 1_060_000)
         .await

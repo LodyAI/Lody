@@ -645,8 +645,9 @@ fn extract_remote_from_object(
 fn extract_discovery_repos(
     fields: &serde_json::Map<String, Value>,
     branch_name: Option<&str>,
-) -> Vec<lody_ports::MachinePrDiscoveryRepo> {
+) -> (Vec<lody_ports::MachinePrDiscoveryRepo>, BTreeSet<String>) {
     let mut out = Vec::new();
+    let mut native_github_repos = BTreeSet::new();
     if let Some(members) = fields
         .get("projectRun")
         .and_then(|pr| pr.get("members"))
@@ -656,11 +657,12 @@ fn extract_discovery_repos(
             let Some(member) = member_val.as_object() else {
                 continue;
             };
-            let Some(branch) = non_empty_trimmed_str(member.get("branch")) else {
-                continue;
-            };
             let src_obj = member.get("src").and_then(Value::as_object);
             let src_kind = src_obj.and_then(|s| non_empty_trimmed_str(s.get("kind")));
+            let checkout_kind = member
+                .get("repositoryCheckout")
+                .and_then(Value::as_object)
+                .and_then(|c| non_empty_trimmed_str(c.get("kind")));
             let remote = if src_kind.as_deref() == Some("github") {
                 src_obj
                     .and_then(|s| non_empty_trimmed_str(s.get("repoFullName")))
@@ -668,20 +670,31 @@ fn extract_discovery_repos(
             } else {
                 extract_remote_from_object(member, src_kind.as_deref())
             };
-            if let Some((provider, base_url, repo_path)) = remote {
-                out.push(lody_ports::MachinePrDiscoveryRepo {
-                    member_id: Some(member_id.clone()),
-                    provider,
-                    base_url,
-                    repo_path,
-                    branch,
-                });
+            let Some((provider, base_url, repo_path)) = remote else {
+                continue;
+            };
+            let native_credentials = provider == "github"
+                && (src_kind.as_deref() == Some("local")
+                    || checkout_kind.as_deref() == Some("local"));
+            if native_credentials {
+                native_github_repos.insert(repo_path.to_ascii_lowercase());
             }
+            let Some(branch) = non_empty_trimmed_str(member.get("branch")) else {
+                continue;
+            };
+            out.push(lody_ports::MachinePrDiscoveryRepo {
+                member_id: Some(member_id.clone()),
+                provider,
+                base_url,
+                repo_path,
+                branch,
+                native_credentials,
+            });
         }
-        return out;
+        return (out, native_github_repos);
     }
     let Some(branch) = branch_name else {
-        return out;
+        return (out, native_github_repos);
     };
     let project_obj = fields.get("project").and_then(Value::as_object);
     let project_kind = project_obj
@@ -697,9 +710,10 @@ fn extract_discovery_repos(
             base_url,
             repo_path,
             branch: branch.to_owned(),
+            native_credentials: false,
         });
     }
-    out
+    (out, native_github_repos)
 }
 
 fn append_pr_session(
@@ -747,7 +761,8 @@ fn append_pr_session(
         .and_then(Value::as_object)
         .and_then(|p| non_empty_trimmed_str(p.get("localProjectId")))
         .or_else(|| non_empty_trimmed_str(fields.get("localProjectId")));
-    let discovery_repos = extract_discovery_repos(fields, discovery_branch.as_deref());
+    let (discovery_repos, native_github_repos) =
+        extract_discovery_repos(fields, discovery_branch.as_deref());
     let has_local_discovery = discovery_branch.is_some() && local_project_id.is_some();
     if linked_pull_requests.is_empty()
         && pr_link_raw_keys.is_empty()
@@ -770,6 +785,7 @@ fn append_pr_session(
         discovery_branch,
         local_project_id,
         discovery_repos,
+        native_github_repos,
         last_message_at_ms,
     });
 }

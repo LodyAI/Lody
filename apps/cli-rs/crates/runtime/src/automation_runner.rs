@@ -691,6 +691,8 @@ impl RuntimeAutomationHostOps {
 
             out.push(json!({
                 "url": link.url,
+                "status": link.status,
+                "observation": cp_obj.cloned().map(Value::Object),
                 "linkStatus": link.status,
                 "repository": repository,
                 "prNumber": pr_number,
@@ -2053,5 +2055,87 @@ mod tests {
             Some(true)
         );
         runtime.shutdown().await;
+    }
+
+    #[test]
+    fn read_pull_requests_exposes_stable_status_and_observation_fields() {
+        use lody_ports::{MachineId, UserId};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let auto_store = Arc::new(lody_sqlite::SqliteAutomationStore::new(
+            lody_sqlite::SqliteDataLayout::new(tmp.path().join("auto")),
+        ));
+        let deps = Arc::new(DaemonDependencies {
+            automation_store: Arc::clone(&auto_store) as Arc<dyn lody_ports::AutomationStorePort>,
+            ..crate::test_support::noop_deps(MachineId("m-auto".to_string()))
+        });
+        let ws = WorkspaceId("ws-auto".to_string());
+        let sid = SessionId("s-auto".to_string());
+        let scope = AutomationWorkspaceScope {
+            machine_id: deps.machine_id.clone(),
+            workspace_id: ws.clone(),
+        };
+        let url = "https://github.com/acme/private-repo/pull/42";
+        let cp_id = pull_request_checkpoint_id(&sid.0, url);
+        deps.automation_store
+            .write_source_checkpoint(
+                &scope,
+                &cp_id,
+                &json!({
+                    "revision": "rev-1",
+                    "observedAt": 1_700_000_020_000i64,
+                    "data": {
+                        "repository": "acme/private-repo",
+                        "prNumber": 42,
+                        "state": "open",
+                        "status": "open",
+                        "checks": "failed",
+                        "headSha": "sha_42",
+                    }
+                }),
+            )
+            .expect("write pr checkpoint");
+        let meta = SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            root_session_id: sid.clone(),
+            owner_user_id: UserId("u-1".to_string()),
+            owner_machine_id: deps.machine_id.clone(),
+            deleted: false,
+            local_project_id: None,
+            base_branch: None,
+            title: None,
+            status: lody_ports::SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: None,
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: vec![lody_ports::SessionPullRequestLink {
+                url: url.to_string(),
+                status: "open".to_string(),
+            }],
+        };
+        let ops = RuntimeAutomationHostOps {
+            deps,
+            scope,
+            session_id: sid,
+            now_ms: 1_700_000_025_000,
+            workdir: None,
+            command_env: BTreeMap::new(),
+            session_meta: Some(meta),
+            session_read_json: json!({}),
+            session_group_json: json!({}),
+        };
+        let obs = ops
+            .read_resource("github.pullRequests", &json!({}))
+            .expect("read github.pullRequests");
+        let items = obs.value.as_array().expect("array");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["url"], url);
+        assert_eq!(items[0]["status"], "open");
+        assert_eq!(items[0]["observation"]["checks"], "failed");
+        assert_eq!(items[0]["observation"]["headSha"], "sha_42");
+        assert_eq!(items[0]["observedAt"], 1_700_000_020_000i64);
     }
 }
