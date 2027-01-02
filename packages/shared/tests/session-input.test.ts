@@ -6,6 +6,7 @@ import { Mirror } from 'loro-mirror';
 import {
   buildPendingUserHistoryEntry,
   buildSessionTurnInputConfig,
+  deriveDraftSessionTitle,
   historyItemsToInputBlocks,
   inputBlocksToHistoryItems,
   resolveSessionAuthoredText,
@@ -167,6 +168,19 @@ describe('session-input helpers', () => {
     expect(resolveSessionAuthoredText({ prompt, inputBlocks: [r2FilePayload] })).toBe('');
     expect(resolveSessionAuthoredText({ prompt: ' legacy task ' })).toBe('legacy task');
     expect(resolveSessionAuthoredText({})).toBe('');
+  });
+
+  it('derives draft session titles from authored inputBlocks instead of composed execution prompts', () => {
+    expect(
+      deriveDraftSessionTitle({
+        prompt: 'ROLE_INSTRUCTION\n\n/tmp/handoff.md\nFollow up',
+        inputBlocks: [{ type: 'text', text: '/tmp/handoff.md\nFollow up' }],
+      })
+    ).toBe('/tmp/handoff.md');
+    expect(
+      deriveDraftSessionTitle({ prompt: 'ROLE_INSTRUCTION', inputBlocks: [r2FilePayload] })
+    ).toBeUndefined();
+    expect(deriveDraftSessionTitle(`  ${'x'.repeat(80)}\nsecond line`)).toBe('x'.repeat(50));
   });
 
   it('distinguishes an absent legacy prompt from explicit empty execution text', () => {
@@ -541,17 +555,67 @@ it('retains local-only attachments across history and frozen execution input', (
 });
 
 describe('session bootstrap helpers', () => {
-  it('returns null when there is no effective initial user input', () => {
-    const entry = buildInitialHistoryEntry({
-      userId: 'user-1',
-      timestamp: '2026-04-19T00:00:00.000Z',
-      cliType: 'builtin',
-      agentType: 'codex',
-      prompt: '   ',
-      inputBlocks: [{ type: 'text', text: '   ' }],
-    });
+  const base = {
+    userId: 'user-1',
+    timestamp: '2026-04-19T00:00:00.000Z',
+    cliType: 'builtin' as const,
+    agentType: 'codex',
+  };
 
-    expect(entry).toBeNull();
+  it('returns null when there is no effective authored user input', () => {
+    expect(
+      buildInitialHistoryEntry({
+        ...base,
+        prompt: '   ',
+        inputBlocks: [{ type: 'text', text: '   ' }],
+      })
+    ).toBeNull();
+    expect(
+      buildInitialHistoryEntry({
+        ...base,
+        inputBlocks: [{ type: 'text', text: '   ' }],
+        executionPrompt: 'CONFIG_INSTRUCTION',
+      })
+    ).toBeNull();
+
+    // Compile-time contract: executionPrompt requires explicit inputBlocks.
+    void (() =>
+      buildInitialHistoryEntry({
+        ...base,
+        // @ts-expect-error executionPrompt cannot be passed with inputBlocks: undefined
+        inputBlocks: undefined,
+        executionPrompt: 'CONFIG_INSTRUCTION',
+      }));
+  });
+
+  it('keeps visible history items to authored inputBlocks while dispatching executionPrompt', () => {
+    const authored = '/tmp/handoff.md\nFollow up';
+    const executionPrompt = `CONFIG_INSTRUCTION\n\n${authored}`;
+    const entry = buildInitialHistoryEntry({
+      ...base,
+      inputBlocks: [{ type: 'text', text: authored }],
+      executionPrompt,
+    });
+    expect(entry?.items).toEqual([{ type: 'text', text: authored }]);
+    expect(entry?.inputConfig?.prompt).toBe(executionPrompt);
+    expect(entry?.inputConfig?.inputBlocks).toEqual([{ type: 'text', text: authored }]);
+
+    const attachmentOnly = buildInitialHistoryEntry({
+      ...base,
+      inputBlocks: [r2FilePayload],
+      executionPrompt: 'CONFIG_INSTRUCTION',
+    });
+    expect(attachmentOnly?.items).toEqual([
+      expect.objectContaining({ type: 'file', fileId: r2FilePayload.fileId }),
+    ]);
+    expect(attachmentOnly?.inputConfig?.prompt).toBe('CONFIG_INSTRUCTION');
+
+    const explicitEmptyExecution = buildInitialHistoryEntry({
+      ...base,
+      inputBlocks: [{ type: 'text', text: authored }],
+      executionPrompt: '',
+    });
+    expect(explicitEmptyExecution?.inputConfig?.prompt).toBe('');
   });
 
   it('does not persist an unresolved local branch selector as baseBranch', () => {

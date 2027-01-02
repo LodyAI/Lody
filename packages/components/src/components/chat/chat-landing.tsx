@@ -4292,10 +4292,6 @@ function WorkspaceChatLanding({
         };
       }
 
-      // A fork sent without a message has nothing else to be named after.
-      const draftTitle = privateDraft
-        ? undefined
-        : deriveDraftSessionTitle(promptText || forkContext?.sourceTitle || '');
       if (embeddingRef.current?.onSubmitStarted && !sendDetached.current) {
         sendDetached.current = true;
         embeddingRef.current.onSubmitStarted();
@@ -4372,6 +4368,10 @@ function WorkspaceChatLanding({
         reason: 'send',
         telemetryTurn: { sessionId: sessionIdForStart, userTurnId },
       });
+      const forkDraftTitle =
+        !privateDraft && !promptText && forkContext?.sourceTitle
+          ? deriveDraftSessionTitle(forkContext.sourceTitle)
+          : undefined;
       const { sessionId, historyEntry } = await startSession(
         {
           sessionId: sessionIdForStart,
@@ -4399,8 +4399,9 @@ function WorkspaceChatLanding({
             : contextType === 'github'
               ? githubBranch
               : localWorktreeBranch,
-          title: draftTitle,
-          titleSource: draftTitle ? 'draft' : undefined,
+          // A fork sent without a message falls back to its source title; ordinary
+          // sessions derive their draft title inside `startSession` from authored input.
+          ...(forkDraftTitle ? { title: forkDraftTitle, titleSource: 'draft' as const } : {}),
           // Provenance only: the dispatch config above is already frozen, so a
           // Role edited or deleted later cannot change how this session runs.
           ...(activeAgentRole

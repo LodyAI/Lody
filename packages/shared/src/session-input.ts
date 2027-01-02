@@ -540,6 +540,18 @@ export const extractPromptPreviewFromInputBlocks = (
     .join('\n\n');
 };
 
+const DRAFT_SESSION_TITLE_MAX_CHARS = 50;
+
+/**
+ * Turn input shape shared by execution and display readers. `prompt` carries
+ * effective execution text (including accepted Config/Role/plugin prefixes);
+ * `inputBlocks` retain authored user-visible text and structured attachments.
+ */
+export type SessionTurnAuthoredInput = {
+  prompt?: string;
+  inputBlocks?: unknown;
+};
+
 /**
  * Resolve the frozen execution input, independently of how the turn is dispatched.
  * `prompt` owns effective text (including accepted Config/Role instructions);
@@ -547,10 +559,9 @@ export const extractPromptPreviewFromInputBlocks = (
  * Only legacy inputs without a prompt derive execution text from their blocks.
  * An explicit empty prompt means no execution text, not a request to use raw text.
  */
-export const resolveSessionExecutionInputBlocks = (input: {
-  prompt?: string;
-  inputBlocks?: unknown;
-}): SessionInputBlock[] => {
+export const resolveSessionExecutionInputBlocks = (
+  input: SessionTurnAuthoredInput
+): SessionInputBlock[] => {
   const blocks = normalizeSessionInputBlocks(input.inputBlocks, '');
   if (input.prompt === undefined) return blocks;
 
@@ -567,13 +578,28 @@ export const resolveSessionExecutionInputBlocks = (input: {
  * legacy inputs without any blocks fall back to the prompt. Attachment-only
  * turns have no authored text and resolve to `''`.
  */
-export const resolveSessionAuthoredText = (input: {
-  prompt?: string;
-  inputBlocks?: unknown;
-}): string => {
+export const resolveSessionAuthoredText = (input: SessionTurnAuthoredInput): string => {
   const blocks = normalizeSessionInputBlocks(input.inputBlocks, '');
   if (blocks.length > 0) return extractPromptPreviewFromInputBlocks(blocks);
   return input.prompt?.trim() ?? '';
+};
+
+/**
+ * Placeholder title for a new Session: the first non-empty line of the user's
+ * authored input, capped at 50 characters. Accepts either raw authored text or
+ * a turn input object (reading authored `inputBlocks` rather than composed
+ * Config/Role execution prompts). Stored with `titleSource: 'draft'` so a
+ * generated title still replaces it.
+ */
+export const deriveDraftSessionTitle = (
+  input: string | SessionTurnAuthoredInput
+): string | undefined => {
+  const text = typeof input === 'string' ? input : resolveSessionAuthoredText(input);
+  return text
+    .split('\n')
+    .map((line) => line.trim())
+    .find((line) => line.length > 0)
+    ?.slice(0, DRAFT_SESSION_TITLE_MAX_CHARS);
 };
 
 export const inputBlocksToHistoryItems = (

@@ -11,9 +11,11 @@ import type {
   SessionTurnInputConfig,
 } from '@lody/shared';
 import {
+  deriveDraftSessionTitle,
   getSessionRoomId,
   getMachineRoomId,
   getServerNow,
+  historyItemsToInputBlocks,
   isWorktreeSessionMeta,
   LEGACY_SESSION_HISTORY_BACKEND,
   machineSupportsE2eeRoostStreams,
@@ -243,6 +245,20 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
     const timestamp = historyEntry.timestamp?.trim();
     if (historyEntry.role !== 'user' || !userId || !timestamp || !inputConfig) {
       throw new Error(`Cannot start session with invalid user history (sessionId=${sessionId})`);
+    }
+    // Derive the default draft title here from authored input so callers cannot
+    // leak composed Config/Role execution prompts into SessionMeta.title.
+    if (!sessionMeta.title && !sessionId.startsWith('ps1_')) {
+      const blocks = inputConfig.inputBlocks?.length
+        ? inputConfig.inputBlocks
+        : historyItemsToInputBlocks(historyEntry.items);
+      const draftTitle = deriveDraftSessionTitle(
+        blocks.length > 0 || attachments?.length ? { inputBlocks: blocks } : inputConfig
+      );
+      if (draftTitle) {
+        sessionMeta.title = draftTitle;
+        sessionMeta.titleSource = 'draft';
+      }
     }
 
     assertSessionCreateAllowed(sessionId);

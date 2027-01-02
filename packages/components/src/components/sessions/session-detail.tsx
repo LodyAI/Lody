@@ -79,6 +79,7 @@ import { useRouter, useRouterState } from '@tanstack/react-router';
 import { useComposerNavigationFocus } from '../chat/submission/use-composer-navigation-focus';
 import { usePostHog } from '@/lib/posthog-context';
 import {
+  extractPromptPreviewFromInputBlocks,
   getProjectRefBranch,
   getServerNow,
   statusViewTier,
@@ -381,7 +382,6 @@ import {
   appendTabOrderId,
   createDraftSessionTab,
   filterPendingPromotedChildSessions,
-  getDraftTabLabel,
   isDraftSessionTabId,
   mergeTabOrderGroup,
   readPersistedDraftTabs,
@@ -3278,7 +3278,7 @@ const SessionDetail = ({
       sendingDraftIdsRef.current.add(payload.draftId);
       const startedAtMs = getPerformanceNowMs();
       const imageCount = payload.inputBlocks.filter((block) => block.type === 'image').length;
-      const prompt = payload.inputConfig.prompt ?? '';
+      const authoredPrompt = extractPromptPreviewFromInputBlocks(payload.inputBlocks);
       const acpAnalyticsProperties = buildSessionCreateAcpAnalyticsProperties({
         cliType: payload.cliType,
         agentType: payload.agentType,
@@ -3289,7 +3289,7 @@ const SessionDetail = ({
       });
       captureSessionDetailEvent('session/tab_draft_send_requested', {
         draft_tab_id: payload.draftId,
-        prompt_length: prompt.length,
+        prompt_length: authoredPrompt.length,
         has_preserved_input: Boolean(payload.preservedInputText?.trim()),
         cli_type: payload.cliType,
         agent_type: payload.agentType,
@@ -3300,7 +3300,6 @@ const SessionDetail = ({
       const childSessionId = payload.sessionId;
       let accepted = false;
       try {
-        const draftTitle = getDraftTabLabel({ prompt }, '').trim();
         const pendingHistoryEntry = buildDraftUserHistoryEntry(
           {
             userId: draftUserId,
@@ -3340,8 +3339,6 @@ const SessionDetail = ({
             repoFullName: activeSession.repoFullName,
             baseBranch: activeSession.baseBranch,
             parentSessionId: activeSession.id,
-            title: draftTitle || undefined,
-            titleSource: draftTitle ? 'draft' : undefined,
             ...(payload.agentRoleId && typeof payload.agentRoleRevision === 'number'
               ? {
                   agentRoleId: payload.agentRoleId,
@@ -3406,8 +3403,8 @@ const SessionDetail = ({
           draft_tab_id: payload.draftId,
           child_session_id: childSessionId,
           duration_ms: getDurationSinceMs(startedAtMs),
-          prompt_length: prompt.length,
-          has_initial_prompt: Boolean(prompt.trim()),
+          prompt_length: authoredPrompt.length,
+          has_initial_prompt: Boolean(authoredPrompt.trim()),
           image_count: imageCount,
           has_restored_input: Boolean(payload.preservedInputText?.trim()),
           cli_type: payload.cliType,
