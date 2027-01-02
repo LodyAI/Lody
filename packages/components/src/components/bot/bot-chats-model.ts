@@ -1,8 +1,10 @@
 import {
   canLeaveBotChat,
   canRenameBotChat,
+  findMatchingBotChat,
   shouldDeleteBotChatOnLeave,
   type BotChatDoc,
+  type BotChatLayout,
   type BotId,
   type WorkspaceBot,
 } from '@lody/shared';
@@ -68,6 +70,38 @@ export function filterNormalViewBotChats(
 ): BotChatDoc[] {
   return chats.filter(
     (chat) => Boolean(chat.mainChatOf) || chat.memberUserIds.some((id) => id !== currentUserId)
+  );
+}
+
+/** App path for a Bot chat link; main chats omit `chatId`, created chats include it. */
+export function buildBotChatSharePath(
+  workspaceSlug: string,
+  chat: Pick<BotChatDoc, 'chatId' | 'botId' | 'mainChatOf'>
+): string {
+  const slug = workspaceSlug.trim().replace(/^\/+|\/+$/gu, '');
+  if (!slug) return '';
+  const suffix = chat.mainChatOf ? '' : `?chatId=${encodeURIComponent(chat.chatId)}`;
+  return `/${encodeURIComponent(slug)}/bots/${encodeURIComponent(chat.botId)}${suffix}`;
+}
+
+/**
+ * Normal-view composer dedup: an exact `(botId, otherMemberUserIds)` match opens
+ * the existing chat instead of creating a duplicate staged session. Channel view
+ * allows multiple named channels with the same membership.
+ */
+export function findExistingBotChatForCreate(input: {
+  readonly chats: readonly BotChatDoc[];
+  readonly botId: BotId;
+  readonly memberUserIds: readonly string[];
+  readonly currentUserId: string;
+  readonly layout: BotChatLayout;
+}): BotChatDoc | undefined {
+  if (input.layout !== 'bubbles') return undefined;
+  return findMatchingBotChat(
+    input.chats,
+    input.botId,
+    input.currentUserId,
+    input.memberUserIds
   );
 }
 

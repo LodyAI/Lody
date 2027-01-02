@@ -9,7 +9,9 @@ import {
 import {
   aggregateBotChatDotState,
   buildBotChatAvatarMaskStyle,
+  buildBotChatSharePath,
   computeBotChatMenuItems,
+  findExistingBotChatForCreate,
   groupChannelViewChatsByBot,
   groupNormalViewBotChats,
   pickRepresentativeBotChat,
@@ -144,5 +146,61 @@ describe('bot-chats-model', () => {
     expect(buildBotChatAvatarMaskStyle([3, 3, 20], [[17, 17, 16]], 1).maskComposite).toBe(
       'intersect'
     );
+  });
+
+  it('builds share paths and dedupes Normal-view chat creation against existing membership chats', () => {
+    const main = createBotChatDoc({
+      chatId: 'main',
+      botId: aliceBotId,
+      sessionId: 's-main' as SessionId,
+      mainChatOf: aliceBotId,
+      memberUserIds: [],
+      createdBy: 'alice',
+      now: 100,
+    });
+    const group = createBotChatDoc({
+      chatId: 'chat-group',
+      botId: aliceBotId,
+      sessionId: 's-group' as SessionId,
+      memberUserIds: ['bob'],
+      createdBy: 'alice',
+      now: 200,
+    });
+
+    expect(buildBotChatSharePath(' release ops ', main)).toBe(
+      '/release%20ops/bots/bot%3Aprimary%3Aws-ui%3Aalice'
+    );
+    expect(buildBotChatSharePath('release', group)).toBe(
+      '/release/bots/bot%3Aprimary%3Aws-ui%3Aalice?chatId=chat-group'
+    );
+    expect(buildBotChatSharePath('   ', group)).toBe('');
+
+    expect(
+      findExistingBotChatForCreate({
+        chats: [main, group],
+        botId: aliceBotId,
+        memberUserIds: [],
+        currentUserId: 'alice',
+        layout: 'bubbles',
+      })?.chatId
+    ).toBe('main');
+    expect(
+      findExistingBotChatForCreate({
+        chats: [main, group],
+        botId: aliceBotId,
+        memberUserIds: ['bob'],
+        currentUserId: 'alice',
+        layout: 'bubbles',
+      })?.chatId
+    ).toBe('chat-group');
+    expect(
+      findExistingBotChatForCreate({
+        chats: [main, group],
+        botId: aliceBotId,
+        memberUserIds: ['bob'],
+        currentUserId: 'alice',
+        layout: 'rows',
+      })
+    ).toBeUndefined();
   });
 });

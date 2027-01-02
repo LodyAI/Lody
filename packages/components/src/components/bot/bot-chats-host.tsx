@@ -8,13 +8,16 @@ import {
   type BotId,
   type WorkspaceBot,
 } from '@lody/shared';
+import { useAtomValue } from 'jotai';
 import { Check, Hash, MoreHorizontal, Plus } from 'lucide-react';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { v4 as uuid } from 'uuid';
+import { getAllAgentConfigAtom } from '@/atoms';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { resolveBotAvatarUrl, useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
+import { getAppShareUrl } from '@/lib/app-location';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { toast } from '@/lib/toast';
 import { useWindowClipboard } from '@/lib/popup-window-context';
@@ -26,7 +29,12 @@ import {
   BotChatsSidebar,
   type BotChatMemberInfo,
 } from './bot-chats-panel';
+import {
+  buildBotChatSharePath,
+  findExistingBotChatForCreate,
+} from './bot-chats-model';
 import { BotNavigationList, type BotNavigationItem } from './bot-navigation-list';
+import { resolveBotAgentConfig } from './bot-run-config';
 import { createBotSession } from './bot-session-lifecycle';
 import { useBotChats } from './use-bot-chats';
 
@@ -160,6 +168,7 @@ export function BotChatsHost({
   const { t } = useTranslation();
   const currentUserId = useWorkspaceLocalAccountId() ?? '';
   const { members } = useWorkspaceMembers();
+  const agentConfigs = useAtomValue(getAllAgentConfigAtom);
   const { createSession } = useSessionActions();
   const { copyTextToClipboard } = useWindowClipboard();
   const { primaryBot, specialistBots, sharedBots, avatarsByBotId } = useWorkspaceBotsCatalog();
@@ -250,6 +259,24 @@ export function BotChatsHost({
     rename?: boolean;
   }>({ open: false, chatId: null });
 
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (target instanceof Element && target.closest('[data-bot-chats-host-menu]')) return;
+      setMenuOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [menuOpen]);
+
   const handleToggleLayout = useCallback(
     (next: BotChatLayout) => {
       botChats.setLayout(next);
@@ -268,15 +295,32 @@ export function BotChatsHost({
     }) => {
       const bot = botsById.get(input.botId);
       if (!bot || !currentUserId) return;
+      const existing = findExistingBotChatForCreate({
+        chats: combinedChats,
+        botId: input.botId,
+        memberUserIds: input.memberUserIds,
+        currentUserId,
+        layout: botChats.layout,
+      });
+      if (existing) {
+        if (existing.mainChatOf) onSelectBot(existing.botId);
+        else onSelectChat(existing.botId, existing.chatId);
+        return;
+      }
       const chatId = `chat_${uuid().replace(/-/g, '').slice(0, 16)}`;
       const sessionTitle = input.title || `${bot.name} group chat`;
+      const { agentConfig, fallbackAgentConfigId } = resolveBotAgentConfig(agentConfigs, {
+        machineId: bot.machineId,
+        agentConfigId: bot.agentConfigId,
+      });
       const created = await createBotSession(createSession, {
         userId: currentUserId,
         machineId: bot.machineId,
         botId: bot.id,
         title: sessionTitle,
         contextKey: `group:${chatId}`,
-        fallbackAgentConfigId: bot.agentConfigId,
+        agentConfig,
+        fallbackAgentConfigId,
       });
       await botChats.createChat({
         chatId,
@@ -287,7 +331,16 @@ export function BotChatsHost({
       });
       onSelectChat(bot.id, chatId);
     },
-    [botChats, botsById, createSession, currentUserId, onSelectChat]
+    [
+      agentConfigs,
+      botChats,
+      botsById,
+      combinedChats,
+      createSession,
+      currentUserId,
+      onSelectBot,
+      onSelectChat,
+    ]
   );
 
   const handleSelectChat = useCallback(
@@ -307,9 +360,9 @@ export function BotChatsHost({
     (chatId: string) => {
       const chat = combinedChats.find((c) => c.chatId === chatId);
       if (!chat || !workspaceSlug) return;
-      const suffix = chat.mainChatOf ? '' : `?chatId=${encodeURIComponent(chat.chatId)}`;
-      const url = `${window.location.origin}/${encodeURIComponent(workspaceSlug)}/bots/${encodeURIComponent(chat.botId)}${suffix}`;
-      void copyTextToClipboard(url);
+      const path = buildBotChatSharePath(workspaceSlug, chat);
+      if (!path) return;
+      void copyTextToClipboard(getAppShareUrl(path));
       toast.success(t('common.copied', 'Copied link'));
     },
     [combinedChats, copyTextToClipboard, t, workspaceSlug]
@@ -359,13 +412,14 @@ export function BotChatsHost({
             <button
               type="button"
               aria-label={t('chats.more', 'More options')}
+              data-bot-chats-host-menu=""
               onClick={() => setMenuOpen((v) => !v)}
               {...stylex.props(styles.iconBtn)}
             >
               <MoreHorizontal size={14} aria-hidden="true" />
             </button>
             {menuOpen ? (
-              <div {...stylex.props(styles.popover)} role="menu">
+              <div {...stylex.props(styles.popover)} role="menu" data-bot-chats-host-menu="">
                 <button
                   type="button"
                   role="menuitemcheckbox"

@@ -1231,6 +1231,31 @@ export function BotChatsSidebar({
   const [hoveredRowId, setHoveredRowId] = useState<string | null>(null);
   const [expandedThreads, setExpandedThreads] = useState<ReadonlySet<string>>(new Set());
 
+  useEffect(() => {
+    if (!headerMenuOpen && !openRowMenuId) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      const element = target instanceof Element ? target : null;
+      if (headerMenuOpen && !element?.closest('[data-bot-chats-header-menu]')) {
+        setHeaderMenuOpen(false);
+      }
+      if (openRowMenuId && !element?.closest('[data-bot-chats-row-menu]')) {
+        setOpenRowMenuId(null);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (headerMenuOpen) setHeaderMenuOpen(false);
+      if (openRowMenuId) setOpenRowMenuId(null);
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [headerMenuOpen, openRowMenuId]);
+
   const isChannelView = layout === 'rows';
   const normalGroups = useMemo(
     () => groupNormalViewBotChats(chats, botsById, pinnedChatIds, currentUserId),
@@ -1291,7 +1316,7 @@ export function BotChatsSidebar({
       }
     };
     return (
-      <div {...stylex.props(styles.menuPopover)} role="menu">
+      <div {...stylex.props(styles.menuPopover)} role="menu" data-bot-chats-row-menu="">
         {items.map((id) => {
           const destructive = id === 'leave_or_delete';
           return (
@@ -1416,6 +1441,7 @@ export function BotChatsSidebar({
         <button
           type="button"
           aria-label={t('chats.rowMenu', 'Chat options')}
+          data-bot-chats-row-menu=""
           onClick={() => setOpenRowMenuId((cur) => (cur === chat.chatId ? null : chat.chatId))}
           {...stylex.props(styles.rowMenuBtn, (hovered || menuOpen) && styles.rowMenuBtnVisible)}
         >
@@ -1501,13 +1527,14 @@ export function BotChatsSidebar({
           <button
             type="button"
             aria-label={t('chats.more', 'More options')}
+            data-bot-chats-header-menu=""
             onClick={() => setHeaderMenuOpen((v) => !v)}
             {...stylex.props(styles.iconBtn)}
           >
             <MoreHorizontal size={14} aria-hidden="true" />
           </button>
           {headerMenuOpen ? (
-            <div {...stylex.props(styles.menuPopover)} role="menu">
+            <div {...stylex.props(styles.menuPopover)} role="menu" data-bot-chats-header-menu="">
               <button
                 type="button"
                 role="menuitemcheckbox"
