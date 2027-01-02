@@ -566,6 +566,28 @@ const PROVIDERS: readonly ProviderRow[] = [
     },
   },
   {
+    id: 'omp',
+    name: 'Oh My Pi (OMP)',
+    caps: {
+      image: 'yes',
+      context: 'no',
+      load: 'no',
+      resume: 'yes',
+      fork: 'yes',
+      extraDirs: 'no',
+      mcp: 'no',
+      elicitation: 'yes',
+      steering: 'yes',
+      forkTurn: 'partial',
+      usage: 'yes',
+      rateLimits: 'yes',
+      tasks: 'yes',
+      subagents: 'yes',
+      goal: 'yes',
+      compaction: 'yes',
+    },
+  },
+  {
     id: 'dimcode',
     name: 'Dimcode',
     caps: {
@@ -680,8 +702,8 @@ const FEATURES: readonly FeatureMeta[] = [
     group: 'acp',
     en: 'Remote MCP transport',
     zh: '远程 MCP 传输',
-    tipEn: 'Streamable HTTP / SSE MCP transports (in addition to stdio baseline)',
-    tipZh: '除 stdio 外支持的远程 MCP 传输方式',
+    tipEn: 'Streamable HTTP or SSE for remote MCP servers',
+    tipZh: '远程 MCP 服务器的 Streamable HTTP 或 SSE 传输方式',
   },
   {
     id: 'elicitation',
@@ -728,8 +750,10 @@ const FEATURES: readonly FeatureMeta[] = [
     group: 'lody',
     en: 'Background / scheduled tasks',
     zh: '后台任务 / 定时汇报',
-    tipEn: 'Claude/Codex/Kimi/DeepSeek report background tasks; Grok reports scheduled tasks',
-    tipZh: 'Claude/Codex/Kimi/DeepSeek 声明后台任务；Grok 声明定时任务',
+    tipEn:
+      'OMP reports both. Claude, Codex, Kimi and DeepSeek report background tasks. Grok reports scheduled tasks.',
+    tipZh:
+      'OMP 同时支持两类任务。Claude、Codex、Kimi 和 DeepSeek 支持后台任务，Grok 支持定时任务。',
   },
   {
     id: 'subagents',

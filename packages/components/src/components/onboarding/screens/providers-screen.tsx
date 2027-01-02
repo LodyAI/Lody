@@ -297,6 +297,7 @@ const FEATURED_SHOWCASE_REGISTRY_IDS = new Set(
  */
 const MORE_SHOWCASE_AGENTS: ShowcaseAgent[] = [
   builtinShowcase('minimax', 'MiniMax Code'),
+  builtinShowcase('omp', 'Oh My Pi (OMP)'),
   presetShowcase(MIMO_CLAUDE_PRESET_ID, 'MiMo', 'mimo'),
   presetShowcase(MINIMAX_CLAUDE_PRESET_ID, 'MiniMax', 'minimax'),
   presetShowcase(GLM_CLAUDE_PRESET_ID, 'GLM', 'glm'),

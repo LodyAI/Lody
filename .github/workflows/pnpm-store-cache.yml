@@ -93,14 +93,15 @@ jobs:
       - name: Initialize workspace submodules
         if: steps.vitest-cache.outputs.cache-hit != 'true'
         run: |
-          git submodule update --init --depth 1 --jobs 7 \
+          git submodule update --init --depth 1 --jobs 8 \
             packages/acp-extension-claude \
             packages/acp-extension-codex \
             packages/acp-extension-core \
             packages/acp-extension-devin \
             packages/acp-extension-dsh \
             packages/acp-extension-grok \
-            packages/acp-extension-minimax-code
+            packages/acp-extension-minimax-code \
+            packages/acp-extension-omp
 
       - name: Set up workspace toolchain
         if: steps.vitest-cache.outputs.cache-hit != 'true'

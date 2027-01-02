@@ -204,6 +204,10 @@ export const ACP_SKILL_DIRS_BY_AGENT_TYPE: Record<string, SkillDirsByAgentType> 
     ['~/.config/opencode/skills', CLAUDE_GLOBAL_SKILL_DIR, DEFAULT_AGENTS_GLOBAL_SKILL_DIR]
   ),
   openhands: skillDirs(['.openhands/skills'], ['~/.openhands/skills']),
+  omp: skillDirs(
+    [DEFAULT_PROJECT_SKILL_DIR, FACTORY_COMPAT_PROJECT_SKILL_DIR, '.omp/skills'],
+    ['~/.omp/agent/skills', DEFAULT_AGENTS_GLOBAL_SKILL_DIR, '~/.agent/skills']
+  ),
   pi: skillDirs(
     [DEFAULT_PROJECT_SKILL_DIR, '.pi/skills'],
     ['~/.pi/agent/skills', DEFAULT_AGENTS_GLOBAL_SKILL_DIR]

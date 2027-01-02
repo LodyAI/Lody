@@ -12,7 +12,8 @@
     "dimcode",
     "kimi",
     "kimi-code",
-    "minimax-code"
+    "minimax-code",
+    "omp"
   ],
   "hardcodedAgents": [
     {

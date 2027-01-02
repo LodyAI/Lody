@@ -7,7 +7,7 @@ import registryData from './registry-generated.json' with { type: 'json' };
 
 export const ACP_REGISTRY_SOURCE_URL = registryData.sourceUrl;
 export const ACP_REGISTRY_GENERATED_AT = registryData.generatedAt;
-export const EXCLUDED_REMOTE_REGISTRY_AGENT_IDS = ["antigravity-acp","claude-acp","claude-p","codex-acp","grok-build","pi-acp","devin","dimcode","kimi","kimi-code","minimax-code"] as const;
+export const EXCLUDED_REMOTE_REGISTRY_AGENT_IDS = ["antigravity-acp","claude-acp","claude-p","codex-acp","grok-build","pi-acp","devin","dimcode","kimi","kimi-code","minimax-code","omp"] as const;
 
 export const HARDCODED_REGISTRY_ACP_AGENTS: RegistryAcpAgent[] =
   registryData.hardcodedAgents as RegistryAcpAgent[];

@@ -169,6 +169,7 @@ const LEGACY_BUILTIN_AGENT_TYPES = new Set([
   'bub',
   'dimcode',
   'minimax',
+  'omp',
   'sorbet',
   'lody-agent',
   'antigravity',

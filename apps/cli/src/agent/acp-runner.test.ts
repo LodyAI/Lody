@@ -614,7 +614,32 @@ describe('read-only quota ACP handshake', () => {
   );
 });
 
-describe('ACP system Node prerequisites', () => {
+describe('ACP launch prerequisites', () => {
+  it('requires executable OMP on the final machine PATH and allows retry after installation', async () => {
+    const launch = await setting.resolveACPProcessLaunchAsync({
+      cliType: 'builtin',
+      agentType: 'omp',
+    });
+    const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'lody omp '));
+    const file = path.join(bin, process.platform === 'win32' ? 'omp.exe' : 'omp');
+    const env = { PATH: bin };
+    try {
+      await expect(prepareAcpProcessEnvironmentLegacy(launch, env)).rejects.toThrow(
+        "Required CLI 'omp' is not installed on PATH"
+      );
+      fs.writeFileSync(file, '', { mode: 0o600 });
+      if (process.platform !== 'win32') {
+        await expect(prepareAcpProcessEnvironmentLegacy(launch, env)).rejects.toThrow(
+          "Required CLI 'omp' is not installed on PATH"
+        );
+        fs.chmodSync(file, 0o755);
+      }
+      await expect(prepareAcpProcessEnvironmentLegacy(launch, env)).resolves.toBe(env);
+    } finally {
+      fs.rmSync(bin, { recursive: true, force: true });
+    }
+  });
+
   it('leaves other launch environments unchanged even if inherited fields resemble DSH', async () => {
     const env = { PATH: '', ELECTRON_RUN_AS_NODE: '1', LODY_DSH_NODE_ARGS: 'inherited' };
     expect(

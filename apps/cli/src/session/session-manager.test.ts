@@ -2449,6 +2449,36 @@ describe('SessionManager failed agent creation', () => {
     rmSync(tempHome, { recursive: true, force: true });
   });
 
+  it('rejects an OMP turn when the user CLI has disappeared since setup', async () => {
+    const sessionId = 'missing-omp' as SessionId;
+    const manager = new SessionManager(
+      createLogger(),
+      'token',
+      'machine-1' as MachineId,
+      'workspace-1' as WorkspaceId,
+      createWorkspaceDocument(new Map([[sessionId, createSessionDoc()]])),
+      {
+        sessionSandboxFactory: async () =>
+          createNoopSessionSandbox(() => {
+            throw new Error('Unexpected adapter spawn');
+          }),
+        cloudPort: createTestCloudPort(),
+      }
+    );
+    vi.stubEnv('LODY_DISABLE_SHELL_ENV', '1');
+    vi.stubEnv('USERPROFILE', tempHome);
+    const config = createSessionConfig({
+      sessionId,
+      agentType: 'omp',
+      env: { PATH: tempHome },
+      workdir: createLocalRepo(tempHome),
+    });
+    await expect(manager.createSession(config)).rejects.toThrow(
+      "Required CLI 'omp' is not installed on PATH"
+    );
+    expect(manager.getSession(sessionId)).toBeNull();
+  });
+
   it('delivers startup usage in order only after a successful session creation', async () => {
     const sourceDir = createLocalRepo(tempHome);
     const sessionId = 'startup-usage' as SessionId;

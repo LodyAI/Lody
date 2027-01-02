@@ -76,6 +76,7 @@ const EXPECTED_EMBEDDED_FILES = [
   'grok-acp.js',
   'deepseek-acp.js',
   'minimax-acp.js',
+  'omp-acp.js',
   'sorbet-control.js',
   'deepseek-agent-presets/standard.yml',
   'deepseek-agent-presets/ptc.yml',
@@ -290,6 +291,8 @@ function buildIsolatedEnv({ noNodePath, homeDir, dataDir, locksDir, tempDir, run
   env.LODY_DATA_DIR = dataDir;
   env.LODY_LOCKS_DIR = locksDir;
   env.LODY_RUNTIME_BASE_URL = runtimeBaseUrl;
+  // A system proxy can intercept the loopback mirror even with an empty shell environment.
+  env.NO_PROXY = '127.0.0.1,localhost,::1';
 
   for (const dir of noNodePath.split(path.delimiter).filter(Boolean)) {
     if (existsSync(dir) && hasForbiddenNodeTool(dir)) {
@@ -985,12 +988,12 @@ export async function runSmoke({
       LODY_RUNTIME_BASE_URL: `http://127.0.0.1:${offlinePort}`,
       HTTPS_PROXY: `http://127.0.0.1:${offlinePort}`,
       HTTP_PROXY: `http://127.0.0.1:${offlinePort}`,
-      NO_PROXY: '127.0.0.1,localhost',
     };
 
     writeFileSync(path.join(bundleDir, 'lody-preview-worker.mjs'), '');
     writeFileSync(path.join(bundleDir, 'lody-plugin-worker.mjs'), '');
     writeFileSync(path.join(bundleDir, 'minimax-acp.js'), '');
+    writeFileSync(path.join(bundleDir, 'omp-acp.js'), '');
     rmSync(path.join(bundleDir, '.lody-ready'), { force: true });
 
     await runLody(standaloneBin, ['daemon', 'start'], offlineEnv);

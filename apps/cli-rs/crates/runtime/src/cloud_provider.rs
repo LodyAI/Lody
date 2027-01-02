@@ -391,14 +391,19 @@ impl DaemonRuntime {
                     }
                     Err(err) => {
                         if matches!(
-                            err.acp_failure(),
-                            Some(
-                                lody_ports::AcpFailure::ProcessSpawn { .. }
-                                    | lody_ports::AcpFailure::RuntimeMissing(_)
+                            (result["agentType"].as_str(), err.acp_failure()),
+                            (
+                                Some("bub" | "dimcode" | "minimax"),
+                                Some(
+                                    lody_ports::AcpFailure::ProcessSpawn { .. }
+                                        | lody_ports::AcpFailure::RuntimeMissing(_)
+                                )
+                            ) | (
+                                Some("omp"),
+                                Some(lody_ports::AcpFailure::RuntimeMissing(
+                                    lody_ports::MissingRuntime::UserCli { .. }
+                                ))
                             )
-                        ) && matches!(
-                            result["agentType"].as_str(),
-                            Some("bub" | "dimcode" | "minimax")
                         ) {
                             result["failureCode"] = json!("runtime-unavailable");
                         }
@@ -574,7 +579,7 @@ impl DaemonRuntime {
                 out.error = out.error.map(|_| {
                     if out.agent_type == "devin" {
                         "Devin sign-in failed. On a headless machine, use Devin CLI manual login under the daemon account, then retry verification."
-                    } else if matches!(out.agent_type.as_str(), "dimcode" | "pi" | "bub") && out.auth_methods.as_ref().is_none_or(Vec::is_empty) {
+                    } else if matches!(out.agent_type.as_str(), "dimcode" | "pi" | "bub" | "omp") && out.auth_methods.as_ref().is_none_or(Vec::is_empty) {
                         "No remote login method was advertised. Sign in with the provider CLI on this machine, then retry verification."
                     } else if out.auth_methods.as_ref().is_some_and(|methods|
                         !methods.is_empty() && methods.iter().all(|m| m.method_type.as_deref() == Some("terminal"))) {

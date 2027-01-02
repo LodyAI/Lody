@@ -289,6 +289,8 @@ overrides:
   '@sorbetai/acp>undici': 8.14.1
   '@yume-chan/stream-extra': 2.6.1
   acp-extension-core: workspace:*
+  # OMP's history checks require its tested schema version for titles and cross-process forks.
+  'acp-extension-omp>zod': 4.3.6
   electron-builder-squirrel-windows: ^26.15.3
   hast-util-from-dom>@types/hast: 3.0.5
   hast-util-to-mdast>@types/hast: 3.0.5

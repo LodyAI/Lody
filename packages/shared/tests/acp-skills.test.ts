@@ -153,6 +153,17 @@ describe('project skills helpers', () => {
     }
   });
 
+  it('keeps OMP skills separate from the Pi profile', () => {
+    const agent = { cliType: 'builtin' as const, agentType: 'omp' };
+    const project = getRegisteredSkillDirs([agent]);
+    const global = getRegisteredGlobalSkillDirs([agent]);
+    expect(project.has('.omp/skills')).toBe(true);
+    expect(project.has(DEFAULT_PROJECT_SKILL_DIR)).toBe(true);
+    expect(global.has('~/.omp/agent/skills')).toBe(true);
+    expect(global.has(DEFAULT_AGENTS_GLOBAL_SKILL_DIR)).toBe(true);
+    expect(global.has('~/.pi/agent/skills')).toBe(false);
+  });
+
   it('maps kimi to the .kimi-code brand dirs its engine scans, not the .kimi ones', () => {
     for (const agentType of ['kimi', 'kimi-code', 'kimi-code-cli']) {
       const agent = { cliType: 'registry' as const, agentType };

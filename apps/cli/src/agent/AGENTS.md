@@ -90,6 +90,9 @@ Adapter repos: [apps/cli/AGENTS.md](../../AGENTS.md).
   the yauzl endpoint, whose `destroy()` does not settle.
 - Antigravity follows its [runtime contract](README.md#managed-antigravity).
 - Builtin Dimcode is user-installed.
+- Builtin OMP ships its pinned ACP adapter with Lody. The adapter runs the user's
+  `omp --mode rpc` from the execution machine's PATH. Never install OMP, run
+  `omp acp`, or fall back to a package runner. See [OMP ownership](README.md#builtin-omp).
 - `npx-cache.ts`: ACP `npx` spawns force `npm_config_cache`/`NPM_CONFIG_CACHE` to the active
   profile's `npm-cache`. Automatic `_npx`/`_cacache` cleanup is allowed ONLY for that Lody-owned
   cache. Cold initialize timeout never authorizes clearing `_cacache`; whole-cache

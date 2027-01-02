@@ -34,3 +34,6 @@
 [submodule "packages/acp-extension-minimax-code"]
 	path = packages/acp-extension-minimax-code
 	url = https://github.com/LodyAI/acp-extension-minimax-code.git
+[submodule "packages/acp-extension-omp"]
+	path = packages/acp-extension-omp
+	url = https://github.com/LodyAI/acp-extension-omp.git

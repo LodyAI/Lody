@@ -17,6 +17,7 @@ const EXCLUDED_REMOTE_REGISTRY_AGENT_IDS = [
   'kimi',
   'kimi-code',
   'minimax-code',
+  'omp',
 ];
 const EXCLUDED_REMOTE_REGISTRY_AGENT_ID_SET = new Set(EXCLUDED_REMOTE_REGISTRY_AGENT_IDS);
 const OFFICIAL_NPM_REGISTRY = 'https://registry.npmjs.org/';
@@ -189,6 +190,7 @@ const REQUIRED_BUILTIN_AGENT_TYPES = [
   'sorbet',
   'bub',
   'dimcode',
+  'omp',
 ];
 
 const __filename = fileURLToPath(import.meta.url);

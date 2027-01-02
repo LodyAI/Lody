@@ -23,6 +23,7 @@ const BUILTIN_AGENT_TYPES: &[&str] = &[
     "deepseek",
     "bub",
     "dimcode",
+    "omp",
     "minimax",
     "sorbet",
 ];

@@ -489,6 +489,7 @@ function isACPSessionConfig(value) {
     agentType === 'deepseek' ||
     agentType === 'bub' ||
     agentType === 'dimcode' ||
+    agentType === 'omp' ||
     agentType === 'minimax' ||
     agentType === 'sorbet';
   if (

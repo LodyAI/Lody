@@ -1,6 +1,6 @@
 ---
 title: AI Providers
-description: 在每台机器上配置全部 11 个内置 AI Provider、3 个 Claude 兼容预设、多账号隔离 Profile、ACP Registry 运行时与自定义 ACP 命令。
+description: 在每台机器上配置全部 12 个内置 AI Provider、3 个 Claude 兼容预设、多账号隔离 Profile、ACP Registry 运行时与自定义 ACP 命令。
 ---
 
 # AI Providers
@@ -9,9 +9,9 @@ description: 在每台机器上配置全部 11 个内置 AI Provider、3 个 Cla
 
 <CliRuntimePreview locale="zh" />
 
-## 内置 Provider（11 个）
+## 内置 Provider（12 个）
 
-Lody 原生支持 11 个内置 Provider，分为「Lody 自动托管」与「内置 / 本机运行时」两类：
+Lody 原生支持 12 个内置 Provider，分为「Lody 自动托管」与「内置 / 本机运行时」两类：
 
 | Provider | 运行时管理方式 | 说明 |
 | --- | --- | --- |
@@ -25,6 +25,7 @@ Lody 原生支持 11 个内置 Provider，分为「Lody 自动托管」与「内
 | **DeepSeek Harness** | 内置 / 本机（`lody dsh`） | 通过 `lody dsh` 运行；检测到 `DEEPSEEK_API_KEY` 或 `($DSH_HOME \|\| ~/.dsh)/settings.yaml` 时自动注册（也支持 `lody start --cli-types deepseek`）；可用 [`lody dsh plugin`](/zh/docs/cli-automation/#lody-dsh) 管理插件 |
 | **Bub** | 本机 CLI（`bub acp`） | 调用目标机器上已安装的 `bub` CLI 与 ACP 插件 |
 | **Dimcode** | 本机 CLI（`dimcode acp`） | 调用目标机器上已安装的 `dimcode` 可执行文件 |
+| **Oh My Pi (OMP)** | 本机 CLI（`omp`） | 适配器随 Lody 更新。请在执行机器上[安装 Oh My Pi](https://github.com/can1357/oh-my-pi#install)，将 `omp` 加入 PATH，并在 OMP 中配置模型。 |
 | **MiniMax Code** | 本机 CLI（`mcode`） | 通过 Lody 兼容代理运行本机安装的 `mcode` CLI；支持多账号隔离 |
 
 关于 DeepSeek Harness 桌面端安装、用 Tailscale 与 `dsh web` 扫码配对、Liveshare 对比以及团队共享，请看[DeepSeek Harness 桌面端、手机远程与团队共享](/zh/blog/guides/deepseek-harness-desktop-mobile-remote/)。

@@ -307,9 +307,12 @@ export class ProviderSetupManager {
         (verifying.config.agentType === 'bub' && isMissingBubRuntimeError(response.error)) ||
           (verifying.config.agentType === 'dimcode' &&
             isMissingDimcodeRuntimeError(response.error)) ||
+          (verifying.config.agentType === 'omp' &&
+            response.error?.includes("Required CLI 'omp' is not installed on PATH")) ||
           (verifying.config.agentType === 'minimax' &&
             isMissingMiniMaxRuntimeError(response.error)) ||
           (verifying.config.agentType !== 'sorbet' &&
+            verifying.config.agentType !== 'omp' &&
             isMissingSystemDependencyError(response.error))
           ? 'runtime-unavailable'
           : 'verification-failed',

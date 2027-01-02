@@ -44,7 +44,7 @@ Lody はセッション初期化時に各ランタイムの対応機能を検出
 **Goal Mode** はセッションに永続的なマルチターン目標バナーを固定し、経過時間とトークン予算を追跡しながらエージェントが複数ターンにわたり明確なゴールへ向かって作業を続けられるようにします。
 
 - バナーのコントロールから、アクティブなゴールをいつでも **Pause**、**Resume**、または **Clear** できます。
-- Claude Code、Codex、DeepSeek Harness、Dimcode、MiniMax Code でサポートされています。
+- Claude Code、Codex、DeepSeek Harness、Oh My Pi、Dimcode、MiniMax Code でサポートされています。
 - **Codex** でまだマシン上にて有効化されていない場合は、先に Codex 側で機能を有効にしてください。
 
 ```bash
@@ -61,8 +61,8 @@ Lody はプロバイダーの ACP タスク宣言から読み取り専用の進�
 
 | パネル | 対応プロバイダー | Lody での表示内容 |
 | --- | --- | --- |
-| **バックグラウンドタスク** | Claude Code、Codex、Kimi Code、DeepSeek Harness | 実行中のサブエージェントやバックグラウンドシェルコマンドを表示するインラインパネル（`Waiting on N background tasks`）、現在のアクターと実行中ツール、完了後のトークン数・ツール数付き折りたたみサマリー。 |
-| **スケジュールタスク** | Grok | 今後の待機中実行を一覧表示するコンポーザー上部のバナー（`Session will continue · N scheduled tasks pending`）。ライブカウントダウン、**Wakeup** / **Scheduled** / **Recurring** バッジ、説明を表示。 |
+| **バックグラウンドタスク** | Claude Code、Codex、Kimi Code、DeepSeek Harness、Oh My Pi | 実行中のサブエージェントやバックグラウンドシェルコマンドを表示するインラインパネル（`Waiting on N background tasks`）、現在のアクターと実行中ツール、完了後のトークン数・ツール数付き折りたたみサマリー。 |
+| **スケジュールタスク** | Grok、Oh My Pi | 今後の待機中実行を一覧表示するコンポーザー上部のバナー（`Session will continue · N scheduled tasks pending`）。ライブカウントダウン、**Wakeup** / **Scheduled** / **Recurring** バッジ、説明を表示。 |
 
 いずれのパネルも読み取り専用の進捗表示であり、個別のサブタスクをキャンセルする機能ではありません。
 

@@ -7,7 +7,7 @@ description: 내장 프로바이더별 표준 ACP 기능과 Lody 확장 기능�
 
 Lody는 [Agent Client Protocol(ACP)](https://agentclientprotocol.com/) 클라이언트입니다. 세션이 시작되면 Lody는 프로바이더의 ACP 어댑터를 실행해 `initialize` 단계에서 기능을 협상하고, 해당 런타임이 실제로 지원하는 항목에 맞춰 대화 UI를 구성합니다.
 
-모든 내장 프로바이더는 동일한 **ACP 기본 기능**을 공유합니다. 텍스트 프롬프트, 스트리밍 업데이트, 도구 호출, 대화형 권한 요청, 취소, 그리고 Lody의 파일 시스템 및 터미널 콜백이 기본 제공됩니다. 선택적 ACP 기능과 Lody 확장 기능은 프로바이더마다 다릅니다.
+모든 내장 프로바이더의 **ACP 기본 기능**에는 텍스트 프롬프트, 스트리밍 업데이트, 도구 호출, 대화형 권한 요청 및 취소가 포함됩니다. Oh My Pi는 자체 파일 및 터미널 도구를 사용합니다. 선택적 ACP 기능과 Lody 확장 기능은 프로바이더마다 다릅니다.
 
 ## 대화형 기능 비교
 
@@ -15,10 +15,10 @@ Lody는 [Agent Client Protocol(ACP)](https://agentclientprotocol.com/) 클라이
 
 <AcpSupportMatrixPreview locale="ko" />
 
-### 전체 11개 내장 프로바이더 및 어댑터 저장소
+### 전체 12개 내장 프로바이더 및 어댑터 저장소
 
-- **위 매트릭스에 포함된 프로바이더 (10종):**
-  - Lody 유지 관리 어댑터 및 호환성 프록시: [Claude Code](https://github.com/LodyAI/acp-extension-claude), [Codex](https://github.com/LodyAI/acp-extension-codex), [Grok](https://github.com/LodyAI/acp-extension-grok), [Kimi Code](https://github.com/LodyAI/acp-extension-kimi), [Devin](https://github.com/LodyAI/acp-extension-devin), [Pi](https://github.com/LodyAI/acp-extension-pi), [DeepSeek Harness](https://github.com/LodyAI/acp-extension-dsh), [MiniMax Code](https://github.com/LodyAI/acp-extension-minimax-code)(로컬 `mcode` CLI 래핑).
+- **위 매트릭스에 포함된 프로바이더 (11종):**
+  - Lody 유지 관리 어댑터 및 호환성 프록시: [Claude Code](https://github.com/LodyAI/acp-extension-claude), [Codex](https://github.com/LodyAI/acp-extension-codex), [Grok](https://github.com/LodyAI/acp-extension-grok), [Kimi Code](https://github.com/LodyAI/acp-extension-kimi), [Devin](https://github.com/LodyAI/acp-extension-devin), [Oh My Pi](https://github.com/LodyAI/acp-extension-omp), [Pi](https://github.com/LodyAI/acp-extension-pi), [DeepSeek Harness](https://github.com/LodyAI/acp-extension-dsh), [MiniMax Code](https://github.com/LodyAI/acp-extension-minimax-code)(로컬 `mcode` CLI 래핑).
   - Lody가 실행하는 외부 ACP 서버: [Bub](https://github.com/bubbuild/bub), [Dimcode](https://github.com/arcships/dimcode).
 - **추가 내장 프로바이더 (1종):**
   - **Antigravity:** 이미지 입력, 컨텍스트, 구독 할당량 등의 기능이 `initialize` 시점에 동적으로 협상되는 Lody 관리형 런타임입니다.
@@ -27,11 +27,12 @@ Lody는 [Agent Client Protocol(ACP)](https://agentclientprotocol.com/) 클라이
 
 ## 기능별 참고 사항
 
-- **백그라운드 작업 vs 예약 작업:** **Claude Code, Codex, Kimi Code, DeepSeek Harness**는 **백그라운드 작업(background tasks)**을 선언하고, **Grok**은 **예약 작업(scheduled tasks)**을 선언합니다. 둘 다 선언하는 내장 프로바이더는 없습니다. 자세한 내용은 [고급 세션 기능](/ko/docs/claude-codex-capabilities#백그라운드-작업-및-후속-제안)을 참고하세요.
-- **하위 에이전트 제어 (`◐`):** **Claude Code**와 **Codex**는 목록 조회, 취소, 출력 조회 없이 하위 에이전트 수명 주기 이벤트만 보고합니다. **Kimi Code**, **Pi**, **DeepSeek Harness**, **Dimcode**, **MiniMax Code**는 전체 하위 에이전트 제어를 노출합니다.
+- **백그라운드 작업 vs 예약 작업:** **Claude Code, Codex, Kimi Code, DeepSeek Harness**는 **백그라운드 작업(background tasks)**을 선언하고, **Grok**은 **예약 작업(scheduled tasks)**을 선언합니다. **Oh My Pi**는 두 가지 모두 선언합니다. 자세한 내용은 [고급 세션 기능](/ko/docs/claude-codex-capabilities#백그라운드-작업-및-후속-제안)을 참고하세요.
+- **하위 에이전트 제어 (`◐`):** **Claude Code**와 **Codex**는 목록 조회, 취소, 출력 조회 없이 하위 에이전트 수명 주기 이벤트만 보고합니다. **Kimi Code**, **Pi**, **DeepSeek Harness**, **Oh My Pi**, **Dimcode**, **MiniMax Code**는 전체 하위 에이전트 제어를 노출합니다.
+- 다른 프로세스가 OMP 세션을 사용 중이면 마지막으로 완료된 턴에서만 분기할 수 있습니다.
 - **Kimi Code 세션 제목:** 설치된 Kimi 엔진이 네이티브 제목 생성을 지원할 때만 선언되며, 그렇지 않으면 Lody가 직접 세션 제목을 생성합니다.
 - **DeepSeek Harness 이미지 입력 (`◐`):** 모델 의존 기능으로, 선택한 모델이 이미지 입력 지원을 선언할 때만 자동 활성화됩니다. 데스크톱, 모바일, 공유 호스트 전반에서 Claude Code·Codex와 함께 DeepSeek Harness의 ACP 동작을 비교한 가이드는 [데스크톱, 모바일, 공유 호스트에서 DeepSeek Harness 쓰기](/ko/blog/guides/deepseek-harness-desktop-mobile-remote/)를 참고하세요.
-- **MCP 전송 방식:** `stdio` MCP는 **Dimcode**를 제외한 모든 프로바이더의 표준 ACP 기본 기능입니다. **Dimcode**는 Streamable HTTP와 SSE를 선언하며 `stdio` MCP는 미지원으로 보고합니다. Lody 자체에서 구성하는 커스텀 서버는 [MCP 서버](/ko/docs/mcp)를 참고하세요.
+- Oh My Pi는 MCP Apps v1 협상 후 ACP로 호스트 도구를 사용하며 `stdio`, HTTP, SSE 서버 설정은 무시합니다. Dimcode는 HTTP와 SSE만 지원합니다. 자세한 내용은 [MCP 서버](/ko/docs/mcp)를 참고하세요.
 - **프록시 vs 외부 서버:** **Devin**, **Grok**, **MiniMax Code**의 표준 ACP 기능은 업스트림 런타임을 반영하며 Lody 확장 행은 Lody 호환성 프록시가 추가하는 기능을 나타냅니다. **Bub**과 **Dimcode**는 선언된 Lody 확장을 직접 구현합니다.
 
 Lody는 세션이 시작될 때마다 협상된 기능 응답을 읽어 오므로, 프로바이더 런타임을 업그레이드하면 문서 업데이트를 기다리지 않고도 새 UI 기능이 즉시 활성화될 수 있습니다.

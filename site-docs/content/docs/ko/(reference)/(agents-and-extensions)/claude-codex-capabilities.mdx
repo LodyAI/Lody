@@ -44,7 +44,7 @@ Lody는 세션이 초기화될 때 각 런타임의 기능을 감지해 대화 U
 **Goal 모드**는 세션에 지속적인 다중 턴 목표 배너를 고정해 에이전트가 경과 시간과 토큰 예산을 추적하면서 명확한 목표를 향해 여러 턴에 걸쳐 작업을 이어가도록 돕습니다.
 
 - 배너 컨트롤로 활성 목표를 언제든 **Pause**, **Resume** 또는 **Clear**할 수 있습니다.
-- Claude Code, Codex, DeepSeek Harness, Dimcode, MiniMax Code에서 지원됩니다.
+- Claude Code, Codex, DeepSeek Harness, Oh My Pi, Dimcode, MiniMax Code에서 지원됩니다.
 - **Codex**에서 아직 머신에 기능이 켜져 있지 않다면 먼저 Codex에서 활성화하세요.
 
 ```bash
@@ -61,8 +61,8 @@ Lody는 프로바이더의 ACP 작업 선언을 바탕으로 읽기 전용 진�
 
 | 패널 | 프로바이더 | Lody 표시 내용 |
 | --- | --- | --- |
-| **백그라운드 작업(Background tasks)** | Claude Code, Codex, Kimi Code, DeepSeek Harness | 활성 하위 에이전트 또는 백그라운드 셸 명령(`Waiting on N background tasks`), 현재 실행 주체 및 도구, 완료 후 토큰·도구 횟수가 담긴 접이식 요약을 표시하는 인라인 패널입니다. |
-| **예약 작업(Scheduled tasks)** | Grok | 대기 중인 향후 실행(`Session will continue · N scheduled tasks pending`), 실시간 카운트다운, **Wakeup** / **Scheduled** / **Recurring** 배지 및 설명을 작성기 위 배너에 나열합니다. |
+| **백그라운드 작업(Background tasks)** | Claude Code, Codex, Kimi Code, DeepSeek Harness, Oh My Pi | 활성 하위 에이전트 또는 백그라운드 셸 명령(`Waiting on N background tasks`), 현재 실행 주체 및 도구, 완료 후 토큰·도구 횟수가 담긴 접이식 요약을 표시하는 인라인 패널입니다. |
+| **예약 작업(Scheduled tasks)** | Grok, Oh My Pi | 대기 중인 향후 실행(`Session will continue · N scheduled tasks pending`), 실시간 카운트다운, **Wakeup** / **Scheduled** / **Recurring** 배지 및 설명을 작성기 위 배너에 나열합니다. |
 
 두 패널 모두 읽기 전용 진행 표시기이며 개별 하위 작업을 취소하는 용도는 아닙니다.
 

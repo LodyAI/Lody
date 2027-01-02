@@ -250,7 +250,7 @@ describe('ProviderSetupManager', () => {
     }
   });
 
-  it.each(['bub', 'dimcode', 'minimax'])(
+  it.each(['bub', 'dimcode', 'minimax', 'omp'])(
     'verifies %s without managed downloads',
     async (agentType) => {
       const harness = createHarness({
@@ -286,6 +286,13 @@ describe('ProviderSetupManager', () => {
       'runtime-unavailable',
     ],
     ['bub', 'ACP handshake timed out', 'verification-failed'],
+    [
+      'omp',
+      "Required CLI 'omp' is not installed on PATH. Install it on the execution machine and retry.",
+      'runtime-unavailable',
+    ],
+    ['omp', 'OMP RPC session failed to start', 'verification-failed'],
+    ['omp', 'spawn node ENOENT', 'verification-failed'],
     ['dimcode', 'spawn dimcode ENOENT', 'runtime-unavailable'],
     [
       'dimcode',

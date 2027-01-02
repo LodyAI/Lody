@@ -1,6 +1,6 @@
 ---
 title: AI Providers
-description: 各マシン上で 11 種類の組み込み AI Providers、3 種類の Claude 互換プリセット、分離されたマルチアカウントプロファイル、ACP Registry ランタイム、Custom ACP 起動コマンドを構成します。
+description: 各マシン上で 12 種類の組み込み AI Providers、3 種類の Claude 互換プリセット、分離されたマルチアカウントプロファイル、ACP Registry ランタイム、Custom ACP 起動コマンドを構成します。
 ---
 
 # AI Providers
@@ -9,9 +9,9 @@ description: 各マシン上で 11 種類の組み込み AI Providers、3 種類
 
 <CliRuntimePreview locale="ja" />
 
-## 組み込みプロバイダー（11 種類）
+## 組み込みプロバイダー（12 種類）
 
-Lody は、2 つのランタイム管理モデルにわたる 11 種類の組み込みプロバイダーをファーストクラスでサポートしています。
+Lody は、2 つのランタイム管理モデルにわたる 12 種類の組み込みプロバイダーをファーストクラスでサポートしています。
 
 | プロバイダー | ランタイム管理 | 補足 |
 | --- | --- | --- |
@@ -25,6 +25,7 @@ Lody は、2 つのランタイム管理モデルにわたる 11 種類の組み
 | **DeepSeek Harness** | 同梱 / ローカル（`lody dsh`） | `lody dsh` で実行。`DEEPSEEK_API_KEY` または `($DSH_HOME \|\| ~/.dsh)/settings.yaml` の検出時に自動登録（`lody start --cli-types deepseek` にも対応）。[`lody dsh plugin`](/ja/docs/cli-automation/#lody-dsh) でプラグインを管理 |
 | **Bub** | ローカル CLI（`bub acp`） | ホストマシンにインストールされた `bub` CLI と ACP プラグインを使用 |
 | **Dimcode** | ローカル CLI（`dimcode acp`） | ホストマシンにインストールされた `dimcode` バイナリを使用 |
+| **Oh My Pi (OMP)** | ローカル CLI（`omp`） | アダプターは Lody に同梱され、製品とともに更新されます。実行マシンに [Oh My Pi をインストール](https://github.com/can1357/oh-my-pi#install)し、`omp` に PATH を通して OMP でモデルを設定してください。 |
 | **MiniMax Code** | ローカル CLI（`mcode`） | Lody の互換プロキシ経由でユーザー導入の `mcode` CLI を使用。分離プロファイル対応 |
 
 DeepSeek Harness のデスクトップ導入、`dsh web` と Tailscale の QR ペアリング、Liveshare との比較、チーム共有については、[DeepSeek Harness をデスクトップ・モバイル・共有ホストで使う](/ja/blog/guides/deepseek-harness-desktop-mobile-remote/)をご覧ください。

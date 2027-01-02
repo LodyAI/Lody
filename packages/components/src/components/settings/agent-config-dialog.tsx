@@ -35,6 +35,7 @@ import {
   getStaticBuiltinAcpCapabilities,
   getBuiltinTitleGenerationDefaults,
   getManagedBuiltinRuntimeByAgentType,
+  requiresBuiltinSetupProbe,
   getRegistryAcpLaunchKind,
   hasBuiltinRuntimeOverrideValues,
   hasEmptyModelSelectOption,
@@ -1221,6 +1222,16 @@ const BUILTIN_OPTIONS: AgentTypeOption[] = [
   },
   {
     kind: 'builtin',
+    value: 'builtin:omp',
+    label: 'Oh My Pi (OMP)',
+    descriptionKey: 'settings.agent.dialog.option.omp.description',
+    descriptionDefault: 'Use the omp CLI installed on the target machine',
+    cliType: 'builtin',
+    agentType: 'omp',
+    searchKeys: 'omp oh my pi oh-my-pi acp',
+  },
+  {
+    kind: 'builtin',
     value: 'builtin:minimax',
     label: 'MiniMax Code',
     descriptionKey: 'settings.agent.dialog.option.minimax.description',
@@ -1818,10 +1829,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     testingBuiltinSetup &&
     publishedConfig?.machineId === machine.id &&
     publishedConfig.cliType === 'builtin' &&
-    (publishedConfig.agentType === 'bub' ||
-      publishedConfig.agentType === 'dimcode' ||
-      publishedConfig.agentType === 'minimax' ||
-      publishedConfig.agentType === 'sorbet');
+    requiresBuiltinSetupProbe(publishedConfig.agentType);
   const builtinSetup = testingBuiltinSetup
     ? setups.find((setup) => setup.id === agentConfigId)
     : undefined;
@@ -2053,11 +2061,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
   // provider that fails later on its first turn.
   const isBubBuiltin = formData.cliType === 'builtin' && formData.agentType === 'bub';
   const isQueuedBuiltin =
-    isBubBuiltin ||
-    (formData.cliType === 'builtin' &&
-      (formData.agentType === 'dimcode' ||
-        formData.agentType === 'minimax' ||
-        formData.agentType === 'sorbet'));
+    formData.cliType === 'builtin' && requiresBuiltinSetupProbe(formData.agentType);
   const deepseekEndpointMode = getDeepSeekEndpointMode(formData);
   const keepStoredDeepSeekEndpoint =
     isDeepSeekBuiltin &&

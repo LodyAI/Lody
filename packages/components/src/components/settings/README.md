@@ -151,6 +151,10 @@ harness. Only a machine advertising `managedRuntimeUpdates` receives
 subscriber. Explicit installs recheck status even after a timeout.
 See [runtime selection](../../../../../apps/cli/src/agent/README.md#managed-runtimes).
 
+Oh My Pi uses the [bundled OMP adapter](../../../../../apps/cli/src/agent/README.md#builtin-omp).
+The machine checks its local `omp` on setup. A missing executable offers the
+official install guide and Retry. The Provider has no managed download or login action.
+
 ## Provider sign-in
 
 Built-in providers share the browser handoff and waiting states. Codex displays a

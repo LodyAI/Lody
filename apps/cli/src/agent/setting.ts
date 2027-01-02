@@ -119,6 +119,8 @@ export type ResolveACPProcessLaunchInput = ResolveACPSettingInput & {
 
 export type ResolvedACPProcessLaunch = {
   command: string;
+  /** A local CLI required by the bundled adapter, resolved after merging the login shell PATH. */
+  requiredUserCli?: string;
   args: string[];
   capabilitySourceVersion?: string;
   /**
@@ -374,6 +376,10 @@ export function getAcpCapabilitySourceVersion(
       }
       if (input.agentType === 'minimax') {
         return BUILTIN_MINIMAX_CAPABILITY_SOURCE_VERSION;
+      }
+      if (input.agentType === 'omp') {
+        const spec = getBuiltinLaunchSpec('omp');
+        return `builtin-omp-acp:${spec.packageVersion}+local-${spec.command}`;
       }
       if (input.agentType === 'bub') {
         // Bub is a user-installed CLI whose version Lody does not own, so the
@@ -659,7 +665,14 @@ async function resolveManagedRuntimeForLaunch(
 }
 
 export function resolveCliAdapterEntry(
-  adapter: 'claude-acp' | 'codex-acp' | 'deepseek-acp' | 'grok-acp' | 'devin-acp' | 'minimax-acp'
+  adapter:
+    | 'claude-acp'
+    | 'codex-acp'
+    | 'deepseek-acp'
+    | 'grok-acp'
+    | 'devin-acp'
+    | 'minimax-acp'
+    | 'omp-acp'
 ): [string] {
   const argvEntry = process.argv[1] ? resolve(process.argv[1]) : undefined;
   const candidates: string[] = [];
@@ -720,6 +733,15 @@ async function resolveBuiltinACPProcessLaunch(
       args: [...dimcodeSpec.defaultArgs, ...(input.extraArgs ?? [])],
       // Version changes belong to the user, including standalone installations.
       env: { ...dimcodeSpec.staticEnv },
+      capabilitySourceVersion: getAcpCapabilitySourceVersion(input),
+    };
+  }
+  if (input.agentType === 'omp') {
+    const spec = getBuiltinLaunchSpec('omp');
+    return {
+      command: getCliNodeExecutable(),
+      args: [...resolveCliAdapterEntry('omp-acp'), ...spec.defaultArgs, ...(input.extraArgs ?? [])],
+      requiredUserCli: spec.command,
       capabilitySourceVersion: getAcpCapabilitySourceVersion(input),
     };
   }

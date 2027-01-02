@@ -455,6 +455,18 @@ describe('agent-config output boundary', () => {
     expect(state.saved).toBeUndefined();
   });
 
+  it('creates Oh My Pi as a builtin without a registry or runtime override', async () => {
+    const output = await run(['create', '--agent-type', 'omp', '--json']);
+    expect(JSON.parse(output)).toMatchObject({ ok: true });
+    expect(state.saved).toMatchObject({
+      name: 'omp',
+      cliType: 'builtin',
+      agentType: 'omp',
+      env: {},
+    });
+    expect(state.saved?.runtimeOverrides).toBeUndefined();
+  });
+
   it('normalizes the user-facing lody-agent alias to builtin sorbet on create', async () => {
     const output = await run(['create', '--agent-type', 'lody-agent', '--json']);
     expect(JSON.parse(output)).toMatchObject({

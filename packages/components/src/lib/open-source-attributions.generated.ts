@@ -4,7 +4,7 @@ import type { OpenSourceAttributionBundle } from './open-source-attributions';
 // Do not edit manually.
 export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
   schemaVersion: 1,
-  generatedAt: '2027-01-01T10:10:04.693Z',
+  generatedAt: '2027-01-02T09:11:27.987Z',
   entries: [
     {
       id: 'bundled-theme-ayu',
@@ -384,7 +384,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       author: 'Zed Industries',
       description:
         'The Agent Client Protocol (ACP) is a protocol that standardizes communication between *code editors* (interactive programs for viewing and editing source code) and *coding agents* (programs that use generative AI to autonomously modify code).',
-      versions: ['1.4.0', '1.5.0', '1.9.0', '2.12.0', '2.12.1', '2.14.0'],
+      versions: ['1.3.0', '1.4.0', '1.5.0', '1.9.0', '2.12.0', '2.12.1', '2.14.0'],
     },
     {
       id: 'pkg-anthropic-ai-claude-agent-sdk-unknown',
@@ -14389,7 +14389,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       author: 'Colin McDonnell',
       description:
         'TypeScript-first schema declaration and validation library with static type inference',
-      versions: ['4.6.7'],
+      versions: ['4.3.6', '4.6.7'],
     },
     {
       id: 'pkg-zod-to-json-schema-isc',

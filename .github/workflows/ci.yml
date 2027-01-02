@@ -238,18 +238,19 @@ jobs:
           submodules: false
           persist-credentials: false
 
-      # Only the seven JS ACP adapter submodules participate in the pnpm workspace.
+      # Initialize the shared ACP contracts and the seven bundled JS adapters.
       # Skipping mobile, skills, kimi and pi saves cloning five unrelated repositories on every runner.
       - name: Initialize workspace submodules
         run: |
-          git submodule update --init --depth 1 --jobs 7 \
+          git submodule update --init --depth 1 --jobs 8 \
             packages/acp-extension-claude \
             packages/acp-extension-codex \
             packages/acp-extension-core \
             packages/acp-extension-devin \
             packages/acp-extension-dsh \
             packages/acp-extension-grok \
-            packages/acp-extension-minimax-code
+            packages/acp-extension-minimax-code \
+            packages/acp-extension-omp
 
       - name: Set up workspace toolchain
         uses: ./.github/actions/setup-workspace

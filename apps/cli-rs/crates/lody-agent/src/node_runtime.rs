@@ -360,6 +360,7 @@ fn assets() -> &'static [(&'static str, &'static [u8])] {
         "deepseek-agent-presets/minimal.yml",
         "deepseek-agent-presets/cordis.yml",
         "minimax-acp.js",
+        "omp-acp.js",
         "sorbet-control.js"
     )
 }

@@ -7,7 +7,7 @@ description: "Compara interactivamente las capacidades estándar de ACP y las ex
 
 Lody es un cliente del [Agent Client Protocol (ACP)](https://agentclientprotocol.com/). Al iniciar una sesión, Lody lanza el adaptador ACP del proveedor, negocia sus capacidades durante `initialize` y adapta la interfaz de conversación exactamente a lo que admite ese entorno.
 
-Todos los proveedores integrados comparten la misma **base ACP**: prompts de texto, actualizaciones en streaming, llamadas a herramientas, solicitudes interactivas de permisos, cancelación y los callbacks de sistema de archivos y terminal de Lody. Las funciones opcionales de ACP y las extensiones de Lody varían según el proveedor.
+La **base ACP** de todos los proveedores integrados incluye prompts de texto, actualizaciones en streaming, llamadas a herramientas, solicitudes interactivas de permisos y cancelación. Oh My Pi usa sus propias herramientas de archivos y terminal. Las funciones opcionales de ACP y las extensiones de Lody varían según el proveedor.
 
 ## Comparación interactiva de capacidades
 
@@ -15,10 +15,10 @@ Selecciona cualquier combinación de proveedores abajo y filtra entre funciones 
 
 <AcpSupportMatrixPreview locale="es" />
 
-### Los 11 proveedores integrados y repositorios de adaptadores
+### Los 12 proveedores integrados y repositorios de adaptadores
 
-- **En la matriz anterior (10 proveedores):**
-  - Adaptadores y proxies de compatibilidad mantenidos por Lody: [Claude Code](https://github.com/LodyAI/acp-extension-claude), [Codex](https://github.com/LodyAI/acp-extension-codex), [Grok](https://github.com/LodyAI/acp-extension-grok), [Kimi Code](https://github.com/LodyAI/acp-extension-kimi), [Devin](https://github.com/LodyAI/acp-extension-devin), [Pi](https://github.com/LodyAI/acp-extension-pi), [DeepSeek Harness](https://github.com/LodyAI/acp-extension-dsh) y [MiniMax Code](https://github.com/LodyAI/acp-extension-minimax-code) (envuelve la CLI local `mcode`).
+- **En la matriz anterior (11 proveedores):**
+  - Adaptadores y proxies de compatibilidad mantenidos por Lody: [Claude Code](https://github.com/LodyAI/acp-extension-claude), [Codex](https://github.com/LodyAI/acp-extension-codex), [Grok](https://github.com/LodyAI/acp-extension-grok), [Kimi Code](https://github.com/LodyAI/acp-extension-kimi), [Devin](https://github.com/LodyAI/acp-extension-devin), [Oh My Pi](https://github.com/LodyAI/acp-extension-omp), [Pi](https://github.com/LodyAI/acp-extension-pi), [DeepSeek Harness](https://github.com/LodyAI/acp-extension-dsh) y [MiniMax Code](https://github.com/LodyAI/acp-extension-minimax-code) (envuelve la CLI local `mcode`).
   - Servidores ACP externos lanzados por Lody: [Bub](https://github.com/bubbuild/bub) y [Dimcode](https://github.com/arcships/dimcode).
 - **Proveedor integrado adicional (1 proveedor):**
   - **Antigravity:** entorno gestionado por Lody cuyas capacidades (incluida entrada de imágenes, contexto y cuotas de suscripción) se negocian dinámicamente en `initialize`.
@@ -27,11 +27,12 @@ Para una comparativa independiente y versionada de implementaciones estándar de
 
 ## Notas sobre capacidades
 
-- **Tareas en segundo plano vs. tareas programadas:** **Claude Code, Codex, Kimi Code y DeepSeek Harness** declaran **tareas en segundo plano**; **Grok** declara **tareas programadas**. Ningún proveedor integrado declara ambas. Consulta [Capacidades avanzadas de sesión](/es/docs/claude-codex-capabilities#tareas-en-segundo-plano-y-sugerencias-de-seguimiento).
-- **Controles de subagentes (`◐`):** **Claude Code** y **Codex** solo informan eventos del ciclo de vida de subagentes, sin consultas de listado, cancelación ni salida. **Kimi Code**, **Pi**, **DeepSeek Harness**, **Dimcode** y **MiniMax Code** exponen controles completos de subagentes.
+- **Tareas en segundo plano vs. tareas programadas:** **Claude Code, Codex, Kimi Code y DeepSeek Harness** declaran **tareas en segundo plano**; **Grok** declara **tareas programadas**. **Oh My Pi** declara ambas. Consulta [Capacidades avanzadas de sesión](/es/docs/claude-codex-capabilities#tareas-en-segundo-plano-y-sugerencias-de-seguimiento).
+- **Controles de subagentes (`◐`):** **Claude Code** y **Codex** solo informan eventos del ciclo de vida de subagentes, sin consultas de listado, cancelación ni salida. **Kimi Code**, **Pi**, **DeepSeek Harness**, **Oh My Pi**, **Dimcode** y **MiniMax Code** exponen controles completos de subagentes.
+- Si otro proceso mantiene abierta la sesión de OMP, solo se puede crear una rama desde el último turno completado.
 - **Títulos de sesión en Kimi Code:** se anuncian solo cuando el motor Kimi instalado admite generación nativa de títulos; en caso contrario, Lody genera el título por sí mismo.
 - **Entrada de imágenes en DeepSeek Harness (`◐`):** depende del modelo; se habilita automáticamente solo cuando el modelo seleccionado declara soporte de entrada de imágenes. Para ver una guía sobre el comportamiento ACP de DeepSeek Harness junto con Claude Code y Codex en escritorio, móvil y hosts compartidos, consulta [DeepSeek Harness en escritorio, móvil y hosts compartidos](/es/blog/guides/deepseek-harness-desktop-mobile-remote/).
-- **Transportes MCP:** MCP por `stdio` forma parte de la base ACP estándar en todos los proveedores excepto **Dimcode**, que anuncia Streamable HTTP y SSE mientras informa que MCP por `stdio` no es compatible. Para servidores personalizados configurados en Lody, consulta [Servidores MCP](/es/docs/mcp).
+- Oh My Pi usa las herramientas del host a través de ACP al negociar MCP Apps v1. Ignora los servidores `stdio`, HTTP y SSE. Dimcode solo admite HTTP y SSE. Consulta [Servidores MCP](/es/docs/mcp).
 - **Proxy vs. servidores externos:** en **Devin**, **Grok** y **MiniMax Code**, las capacidades estándar de ACP reflejan sus entornos originales mientras que las filas de extensiones de Lody reflejan lo que añade el proxy de compatibilidad de Lody. **Bub** y **Dimcode** implementan directamente las extensiones de Lody que declaran.
 
 Dado que Lody lee la respuesta de capacidades negociadas al iniciar cada sesión, actualizar el entorno de un proveedor puede desbloquear nuevas funciones en la interfaz de inmediato sin esperar una actualización de la documentación.

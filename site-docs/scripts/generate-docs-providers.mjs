@@ -78,6 +78,12 @@ const BUILTIN_PROVIDERS = [
     badgeKey: 'localCli',
     svg: readSvgAsset(registryDir, 'dimcode.svg'),
   },
+  {
+    id: 'omp',
+    name: 'Oh My Pi (OMP)',
+    badgeKey: 'localCli',
+    svg: readSvgAsset(appAssetsDir, 'omp.svg'),
+  },
   { id: 'bub', name: 'Bub', badgeKey: 'localCli', svg: readSvgAsset(appAssetsDir, 'bub.svg') },
 ];
 

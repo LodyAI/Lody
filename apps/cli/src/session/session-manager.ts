@@ -351,6 +351,7 @@ export interface CreateAgentConfig {
   cliType: AgentConfigCliType;
   agentType: string;
   command: string;
+  requiredUserCli?: string;
   args?: string[];
   env?: Record<string, string>;
   capabilitySourceVersion?: string;
@@ -797,6 +798,7 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
       cliType: config.agentCliType,
       agentType: config.agentType,
       command: launch.command,
+      requiredUserCli: launch.requiredUserCli,
       args: launch.args,
       env: launch.env,
       resolveAdditionalDirectories: config.projectRun

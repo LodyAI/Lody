@@ -55,8 +55,8 @@ maintenance commands here.
 - `generate-acp-registry.mjs` produces the public ACP registry and its bundled,
   generation-time-validated SVG icon map. Use `--icons-only` when refreshing
   icons without also updating Provider versions.
-  Antigravity ACP, Devin, Dimcode, Kimi and Kimi Code are excluded from discovery, including local
-  fallback entries; keep builtin icons and persisted-provider launch compatibility.
+  Exclude Antigravity ACP, Devin, Dimcode, Kimi, Kimi Code, MiniMax Code and OMP from registry
+  discovery, including local fallback entries. Keep builtin icons and persisted-provider launch compatibility.
   `generate-open-source-attributions.mjs` produces the in-app attribution
   bundle and root `THIRD_PARTY_NOTICES.md`. Generated output must come only
   from public repository inputs.

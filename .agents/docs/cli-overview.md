@@ -92,6 +92,10 @@ Builtin Claude, Codex, Grok, and Devin use bundled adapters plus managed native 
 Kimi, Pi, and Antigravity launch their managed runtime directly. `src/agent/setting.ts` resolves
 those seven through `src/agent/managed-agent-runtime.ts`.
 
+Builtin [Oh My Pi](../../apps/cli/src/agent/README.md#builtin-omp) uses the
+`omp-acp.js` adapter shipped with the CLI and embedded in Rust releases. It
+requires a user-installed `omp` on the target machine.
+
 Builtin DeepSeek Harness is deliberately not a managed runtime: `src/agent/deepseek-harness-runtime.ts`
 consumes the pinned profile from the `packages/acp-extension-dsh` submodule, launches it through
 Lody's isolated npx cache, and loads the bundled `deepseek-acp.js` adapter. The extension owns the
@@ -111,6 +115,7 @@ bugs or behaviors should be fixed in their package sources first:
 - `deepseek` → `packages/acp-extension-dsh`, https://github.com/LodyAI/acp-extension-dsh
 - `devin` → `packages/acp-extension-devin`, `grok` → `packages/acp-extension-grok`,
   `minimax` → `packages/acp-extension-minimax-code`
+- `omp` → `packages/acp-extension-omp`, https://github.com/LodyAI/acp-extension-omp
 
 When debugging Codex-side ACP behavior (tool_call update shapes, collaboration events, goal
 metadata, image generation, history recovery), check the workspace adapter source first. Managed
@@ -125,7 +130,7 @@ whose runtime exports point at adapter `dist/`.
 
 `packages/acp-extension-core` is the exception: it builds its own `dist/` through its `prepare`
 script on every install, because `packages/shared` (and every other workspace consumer) imports
-its runtime export directly. `prepare:acp-adapters` therefore only compiles the six adapters.
+its runtime export directly. `prepare:acp-adapters` therefore compiles the seven bundled adapters.
 
 ## Machine catalog freshness during session creation
 

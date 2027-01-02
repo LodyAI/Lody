@@ -1,6 +1,6 @@
 ---
 title: AI 프로바이더
-description: 머신별로 11개 내장 AI 프로바이더, 3개 Claude 호환 프리셋, 격리된 다중 계정 프로필, ACP Registry 런타임, 커스텀 ACP 실행 명령어를 구성하세요.
+description: 머신별로 12개 내장 AI 프로바이더, 3개 Claude 호환 프리셋, 격리된 다중 계정 프로필, ACP Registry 런타임, 커스텀 ACP 실행 명령어를 구성하세요.
 ---
 
 # AI 프로바이더
@@ -9,9 +9,9 @@ description: 머신별로 11개 내장 AI 프로바이더, 3개 Claude 호환 �
 
 <CliRuntimePreview locale="ko" />
 
-## 내장 프로바이더 (11종)
+## 내장 프로바이더 (12종)
 
-Lody는 두 가지 런타임 모델에 걸쳐 11개의 내장 프로바이더를 공식 지원합니다.
+Lody는 두 가지 런타임 모델에 걸쳐 12개의 내장 프로바이더를 공식 지원합니다.
 
 | 프로바이더 | 런타임 관리 방식 | 참고 |
 | --- | --- | --- |
@@ -25,6 +25,7 @@ Lody는 두 가지 런타임 모델에 걸쳐 11개의 내장 프로바이더를
 | **DeepSeek Harness** | 번들 / 로컬 (`lody dsh`) | `lody dsh`로 실행; `DEEPSEEK_API_KEY` 또는 `($DSH_HOME \|\| ~/.dsh)/settings.yaml` 감지 시 자동 등록(`lody start --cli-types deepseek`도 지원); [`lody dsh plugin`](/ko/docs/cli-automation/#lody-dsh)으로 플러그인 관리 |
 | **Bub** | 로컬 CLI (`bub acp`) | 호스트 머신에 설치된 `bub` CLI 및 ACP 플러그인 사용 |
 | **Dimcode** | 로컬 CLI (`dimcode acp`) | 호스트 머신에 설치된 `dimcode` 바이너리 사용 |
+| **Oh My Pi (OMP)** | 로컬 CLI (`omp`) | Lody는 어댑터를 포함하고 업데이트합니다. 실행 머신에 [Oh My Pi를 설치](https://github.com/can1357/oh-my-pi#install)하고 `omp`를 PATH에 추가한 다음 OMP에서 모델을 설정하세요. |
 | **MiniMax Code** | 로컬 CLI (`mcode`) | Lody 호환성 프록시 뒤에서 사용자가 설치한 `mcode` CLI 사용; 격리된 프로필 지원 |
 
 DeepSeek Harness 데스크톱 설치, Tailscale과 `dsh web` QR 페어링, Liveshare 비교 및 팀 공유 방법은 [데스크톱, 모바일, 공유 호스트에서 DeepSeek Harness 쓰기](/ko/blog/guides/deepseek-harness-desktop-mobile-remote/)를 참고하세요.
