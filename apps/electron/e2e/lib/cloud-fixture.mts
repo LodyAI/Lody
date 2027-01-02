@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import { channel } from 'node:diagnostics_channel'
-import { existsSync } from 'node:fs'
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { appendFile, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import {
   expect,
@@ -23,6 +24,7 @@ import {
   buildMergedTimeline,
   collectEnvironmentInfo,
   formatRerunCommand,
+  readAcpEventsFile,
   readGitInfo,
   renderDiagnosisMarkdown,
   waitForCondition,
@@ -990,6 +992,8 @@ export async function createCloudAcceptanceFixture(
     workspaceSlug = wsInfo.workspaceSlug
     userId = wsInfo.userId
     acpEventLogPath = join(artifactDir, 'acp-events.jsonl')
+    await mkdir(artifactDir, { recursive: true })
+    await writeFile(acpEventLogPath, '', { encoding: 'utf8', flag: 'a' })
     projectDir = process.env.LODY_ACCEPTANCE_PROJECT_DIR?.trim() || process.cwd()
   } else {
     proxy = await createFaultProxy(() => upstreamPort)
@@ -1009,6 +1013,8 @@ export async function createCloudAcceptanceFixture(
     email = server.readyInfo.testAccount.email
     password = server.readyInfo.testAccount.password
     acpEventLogPath = server.acpEventLogPath
+    await mkdir(dirname(acpEventLogPath), { recursive: true })
+    await writeFile(acpEventLogPath, '', { encoding: 'utf8', flag: 'a' })
     projectDir = server.projectDir
     remoteDataDir = server.dataDir
     portsMap = { proxyPort: proxy.port, upstreamPort }
@@ -1103,20 +1109,8 @@ export async function createCloudAcceptanceFixture(
     requests.unsubscribe(observe)
   })
 
-  const readAcpEvents = async (): Promise<AcpEvent[]> => {
-    if (!acpEventLogPath || !existsSync(acpEventLogPath)) return []
-    const raw = await readFile(acpEventLogPath, 'utf8')
-    return raw
-      .split('\n')
-      .filter(Boolean)
-      .flatMap((line) => {
-        try {
-          return [JSON.parse(line) as AcpEvent]
-        } catch {
-          return []
-        }
-      })
-  }
+  const readAcpEvents = async (): Promise<AcpEvent[]> =>
+    readAcpEventsFile<AcpEvent>(acpEventLogPath)
 
   const readAppServerPid = async (): Promise<number | null> => {
     const metaPath = join(dataDir, 'run', 'app-server.json')
@@ -1925,6 +1919,9 @@ export async function createSharedAcceptanceBackend(options: {
       NODE_EXTRA_CA_CERTS: externalConfig.caFile,
       SSL_CERT_FILE: externalConfig.caFile
     }
+    const sharedTempDir = mkdtempSync(join(tmpdir(), 'lody-acc-shared-'))
+    const acpEventLogPath = join(sharedTempDir, 'acp-events.jsonl')
+    writeFileSync(acpEventLogPath, '', 'utf8')
     return {
       backend: 'external',
       url: externalTunnel.urls.convex,
@@ -1933,7 +1930,7 @@ export async function createSharedAcceptanceBackend(options: {
       email: account.email,
       password: account.password,
       userId: wsInfo.userId,
-      acpEventLogPath: '',
+      acpEventLogPath,
       projectDir: process.env.LODY_ACCEPTANCE_PROJECT_DIR?.trim() || process.cwd(),
       dataDir: null,
       externalEnv,
@@ -1942,6 +1939,9 @@ export async function createSharedAcceptanceBackend(options: {
       server: null,
       async close() {
         await externalTunnel.close()
+        if (process.env.LODY_E2E_KEEP_TMP !== '1') {
+          await rm(sharedTempDir, { recursive: true, force: true }).catch(() => undefined)
+        }
       }
     }
   }
@@ -1999,6 +1999,8 @@ export async function createSharedAcceptanceBackend(options: {
   }
   requests.subscribe(observe)
 
+  await mkdir(dirname(server.acpEventLogPath), { recursive: true })
+  await writeFile(server.acpEventLogPath, '', { encoding: 'utf8', flag: 'a' })
   return {
     backend: 'mock',
     url,

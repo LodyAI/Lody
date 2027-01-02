@@ -22,12 +22,19 @@ import {
   buildMergedTimeline,
   collectEnvironmentInfo,
   formatRerunCommand,
+  readAcpEventsFile,
   readGitInfo,
   renderDiagnosisMarkdown
 } from './lib/diagnostics.mts'
 import { selectProject as selectProjectShared } from './lib/host-endpoint.mts'
 import { redactText, redactValue } from './lib/redact.mts'
-import { caseSlug, createSeededRng, deriveCaseSeed, resolveRoundSeed } from './lib/rng.mts'
+import {
+  caseSlug,
+  createSeededRng,
+  deriveCaseSeed,
+  deriveUniqueRunSlug,
+  resolveRoundSeed
+} from './lib/rng.mts'
 
 const electronDir = resolve(__dirname, '..')
 const repoRoot = resolve(electronDir, '../..')
@@ -145,18 +152,7 @@ async function readDaemonTrace(dataDir: string): Promise<string[]> {
 }
 
 async function readAcpEvents(eventLogPath: string): Promise<AcpEvent[]> {
-  if (!existsSync(eventLogPath)) return []
-  const raw = await readFile(eventLogPath, 'utf8')
-  return raw
-    .split('\n')
-    .filter(Boolean)
-    .flatMap((line) => {
-      try {
-        return [JSON.parse(line) as AcpEvent]
-      } catch {
-        return []
-      }
-    })
+  return readAcpEventsFile<AcpEvent>(eventLogPath)
 }
 
 const closeDesktopApp = (app: ElectronApplication, quitTimeoutMs = 20000): Promise<void> =>
@@ -820,8 +816,36 @@ test('workspace switch & sign-out/sign-in: no data leak, releases old views, res
     })
 
     // Create a second plaintext workspace through the UI flow so refetchOrganizationState() stays in sync.
-    const ws2Slug = `ws-second-${currentCaseRng().uuid().slice(0, 6)}`
+    // Append a per-run unique suffix to the seeded slug so repeated runs against a persistent external
+    // backend do not collide ("This slug is already taken"), and record the identity in evidence.
+    const ws2Identity = deriveUniqueRunSlug(
+      'ws-second',
+      currentCaseRng(),
+      process.env.LODY_ACCEPTANCE_RUN_ID
+    )
+    const ws2Slug = ws2Identity.slug
     const ws2Name = 'Second Workspace'
+    await writeFile(
+      test.info().outputPath('workspace-switch-identity.json'),
+      `${JSON.stringify(
+        {
+          ws2Slug,
+          ws2Name,
+          seededPart: ws2Identity.seededPart,
+          runSuffix: ws2Identity.runSuffix,
+          roundSeed: resolveRoundSeed(),
+          caseSeed: deriveCaseSeed(resolveRoundSeed(), test.info().title)
+        },
+        null,
+        2
+      )}\n`,
+      'utf8'
+    )
+    test.info().annotations.push({
+      type: 'workspace-switch-slug',
+      description: ws2Slug
+    })
+    console.log('[multi:workspace-switch] using unique slug:', ws2Slug)
     const traceBeforeSwitch = (await readDaemonTrace(d.dataDir)).length
 
     await d.bridge('navigate', '/workspace/create?allowExisting=true')

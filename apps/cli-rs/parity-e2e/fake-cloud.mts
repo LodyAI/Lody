@@ -893,6 +893,9 @@ export async function startFakeCloudServer(opts: {
 
   const wss = new WebSocketServer({ noServer: true });
   const wsSockets = new Set<any>();
+  const syncClients = new Set<{
+    refresh: (udfPaths?: ReadonlySet<string>) => Promise<void>;
+  }>();
 
   server.on('upgrade', (req, socket, head) => {
     const url = req.url ?? '';
@@ -900,9 +903,7 @@ export async function startFakeCloudServer(opts: {
     if (/^\/api\/[^/]+\/sync(\?|$)/.test(url)) {
       wss.handleUpgrade(req, socket, head, (ws: any) => {
         wsSockets.add(ws);
-        ws.on('close', () => wsSockets.delete(ws));
-        delete req.headers.authorization;
-        delete req.headers.cookie;
+        const activeQueries = new Map<number, { udfPath: string; args: unknown }>();
         let ts = 0n;
         let version = { querySet: 0, identity: 0, ts: encodeU64LeBase64(ts) };
         function transition(changes: Partial<typeof version>, modifications: unknown[] = []) {
@@ -912,6 +913,32 @@ export async function startFakeCloudServer(opts: {
           );
           version = endVersion;
         }
+        const syncClient = {
+          refresh: async (udfPaths?: ReadonlySet<string>) => {
+            const outMods: unknown[] = [];
+            for (const [queryId, sub] of activeQueries.entries()) {
+              if (udfPaths && !udfPaths.has(sub.udfPath)) continue;
+              const value = await resolveConvexFunction(sub.udfPath, sub.args, req);
+              outMods.push({
+                type: 'QueryUpdated',
+                queryId,
+                value,
+                logLines: [],
+                journal: null,
+              });
+            }
+            if (outMods.length > 0 && ws.readyState === ws.OPEN) {
+              transition({}, outMods);
+            }
+          },
+        };
+        syncClients.add(syncClient);
+        ws.on('close', () => {
+          wsSockets.delete(ws);
+          syncClients.delete(syncClient);
+        });
+        delete req.headers.authorization;
+        delete req.headers.cookie;
 
         let pending = Promise.resolve();
         async function handleFrame(data: Buffer | string) {
@@ -948,6 +975,7 @@ export async function startFakeCloudServer(opts: {
               for (const m of msg.modifications ?? []) {
                 if (m.type === 'Add') {
                   const udfPath = String(m.udfPath ?? '');
+                  activeQueries.set(m.queryId, { udfPath, args: m.args });
                   requests.push({ method: 'WS', url, convexPath: udfPath });
                   const value = await resolveConvexFunction(udfPath, m.args, req);
                   outMods.push({
@@ -958,6 +986,7 @@ export async function startFakeCloudServer(opts: {
                     journal: null,
                   });
                 } else if (m.type === 'Remove') {
+                  activeQueries.delete(m.queryId);
                   outMods.push({
                     type: 'QueryRemoved',
                     queryId: m.queryId,
@@ -1032,6 +1061,10 @@ export async function startFakeCloudServer(opts: {
     streams,
     tokenGeneration: () => tokenGeneration,
     isValidStreamsToken: (token: string) => issuedStreamsTokens.has(token),
+    refreshQueries: async (udfPaths?: string[]) => {
+      const filter = udfPaths && udfPaths.length > 0 ? new Set(udfPaths) : undefined;
+      await Promise.all([...syncClients].map((c) => c.refresh(filter)));
+    },
     resetState: () => {
       requests.length = 0;
       streams.clear();

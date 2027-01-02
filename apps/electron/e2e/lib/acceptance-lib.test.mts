@@ -11,6 +11,7 @@ import {
   buildMergedTimeline,
   escapePlaywrightGrep,
   formatRerunCommand,
+  readAcpEventsFile,
   renderDiagnosisMarkdown,
   waitForCondition
 } from './diagnostics.mts'
@@ -34,7 +35,7 @@ import {
 } from './preflight.mts'
 import { buildIsolatedDaemonEnv } from '../../../cli-rs/parity-e2e/harness.mts'
 import { redactText, redactValue, sanitizeRequestPath } from './redact.mts'
-import { createSeededRng, deriveCaseSeed } from './rng.mts'
+import { createSeededRng, deriveCaseSeed, deriveUniqueRunSlug } from './rng.mts'
 
 test('per-case seed is identical whether run alone or in a suite and PRNG is deterministic', () => {
   const s1 = deriveCaseSeed('round-42', 'offline create session')
@@ -1460,4 +1461,46 @@ test('external controlCommands accept read-only inspectRiverrunState and readSes
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('readAcpEventsFile rejects empty path and missing file instead of returning empty array', async () => {
+  await assert.rejects(() => readAcpEventsFile(''), /empty/i)
+  await assert.rejects(() => readAcpEventsFile('   '), /empty/i)
+
+  const dir = mkdtempSync(join(tmpdir(), 'lody-acp-events-'))
+  try {
+    const missing = join(dir, 'does-not-exist.jsonl')
+    await assert.rejects(() => readAcpEventsFile(missing), /does not exist/i)
+
+    const existing = join(dir, 'acp-events.jsonl')
+    writeFileSync(existing, '', 'utf8')
+    assert.deepEqual(await readAcpEventsFile(existing), [])
+
+    writeFileSync(
+      existing,
+      `${JSON.stringify({ event: 'prompt-start', marker: 'm1' })}\nnot-json\n${JSON.stringify({ event: 'prompt-end', marker: 'm1' })}\n`,
+      'utf8'
+    )
+    const events = await readAcpEventsFile<{ event: string; marker: string }>(existing)
+    assert.equal(events.length, 2)
+    assert.equal(events[0]!.event, 'prompt-start')
+    assert.equal(events[1]!.event, 'prompt-end')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('deriveUniqueRunSlug prevents slug collisions across runs with the same fixed seed', () => {
+  const fixedSeed = deriveCaseSeed('lody-acceptance-v1', 'workspace switch')
+  const a = deriveUniqueRunSlug('ws-second', createSeededRng(fixedSeed))
+  const b = deriveUniqueRunSlug('ws-second', createSeededRng(fixedSeed))
+  assert.equal(a.seededPart, b.seededPart)
+  assert.ok(a.slug.startsWith(`ws-second-${a.seededPart}-`))
+  assert.ok(b.slug.startsWith(`ws-second-${b.seededPart}-`))
+  assert.notEqual(a.slug, b.slug)
+
+  const r1 = deriveUniqueRunSlug('ws-second', createSeededRng(fixedSeed), 'run-20270102-aa11bb')
+  const r2 = deriveUniqueRunSlug('ws-second', createSeededRng(fixedSeed), 'run-20270102-aa11bb')
+  assert.equal(r1.slug, r2.slug)
+  assert.ok(r1.slug.endsWith('-aa11bb'))
 })

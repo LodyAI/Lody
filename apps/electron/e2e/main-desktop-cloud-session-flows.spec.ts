@@ -492,6 +492,49 @@ async function runSessionFlowsSuite(mode: 'roost' | 'loro', testInfo: TestInfo) 
       workspaceId: d.workspaceId,
       value: { checkoutPending: true }
     })
+    // Both real Convex and mock push reactive billing entitlement updates, surfacing the
+    // blocking checkout-pending AlertDialog; assert it appears, click Later, and confirm the
+    // dialog and its backdrop are completely dismissed before clicking Send (no force click).
+    const checkoutDialog = page2
+      .getByRole('alertdialog')
+      .filter({ hasText: /Complete checkout to activate this workspace/i })
+    await expect(
+      checkoutDialog,
+      'Expected "Complete checkout to activate this workspace" dialog after setting checkoutPending=true'
+    ).toBeVisible({ timeout: 15000 })
+    const laterBtn = checkoutDialog.getByRole('button', { name: /^Later$/i })
+    await expect(laterBtn).toBeVisible({ timeout: 5000 })
+    await laterBtn.click()
+    await expect(
+      checkoutDialog,
+      'Checkout-pending dialog must disappear after clicking Later'
+    ).toBeHidden({ timeout: 10000 })
+    await expect
+      .poll(
+        () =>
+          page2.evaluate(() => {
+            const backdrops = Array.from(
+              document.querySelectorAll<HTMLElement>(
+                '[data-base-ui-backdrop], [data-dialog-backdrop], [role="alertdialog"]'
+              )
+            )
+            return backdrops.filter((el) => {
+              const cs = getComputedStyle(el)
+              return (
+                cs.display !== 'none' &&
+                cs.visibility !== 'hidden' &&
+                Number(cs.opacity) > 0 &&
+                cs.pointerEvents !== 'none'
+              )
+            }).length
+          }),
+        {
+          timeout: 10000,
+          message:
+            'Checkout-pending dialog and backdrop overlay must be gone before clicking composer send'
+        }
+      )
+      .toBe(0)
     const failEntitlementToken = d.rng.token(`${mode}-quota`)
     const composer2 = page2.locator(VISIBLE_COMPOSER_SELECTOR).first()
     const sendBtn2 = page2.locator('[data-testid="composer-send"]:visible').first()

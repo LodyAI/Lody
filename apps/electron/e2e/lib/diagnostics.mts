@@ -1,4 +1,6 @@
 import { execFileSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { arch, cpus, freemem, loadavg, platform, release, totalmem } from 'node:os'
 import type { FaultEventRecord, ProxyRequestRecord } from './fault-proxy.mts'
 import { redactText, redactValue } from './redact.mts'
@@ -12,6 +14,36 @@ export interface PipelineStageEvent {
   inputId?: string
   marker?: string
   detail?: Record<string, unknown>
+}
+
+/**
+ * Reads a scripted-ACP JSONL event log strictly: refuses empty paths or missing files
+ * instead of silently returning `[]` and masking miswired external backends.
+ */
+export async function readAcpEventsFile<T = Record<string, unknown>>(
+  eventLogPath: string
+): Promise<T[]> {
+  if (!eventLogPath || !eventLogPath.trim()) {
+    throw new Error(
+      'ACP event log path is empty — refusing to treat missing log path as zero events'
+    )
+  }
+  if (!existsSync(eventLogPath)) {
+    throw new Error(
+      `ACP event log file does not exist: ${eventLogPath} — refusing to treat missing log as zero events`
+    )
+  }
+  const raw = await readFile(eventLogPath, 'utf8')
+  return raw
+    .split('\n')
+    .filter(Boolean)
+    .flatMap((line) => {
+      try {
+        return [JSON.parse(line) as T]
+      } catch {
+        return []
+      }
+    })
 }
 
 export interface TimelineCorrelation {

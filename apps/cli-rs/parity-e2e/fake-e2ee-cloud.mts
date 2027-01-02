@@ -1509,6 +1509,7 @@ export async function startFakeE2eeCloud(options: {
       ws.upgradeRecord = Buffer.from(next);
       for (const socket of controlSockets) socket.destroy();
     },
+    refreshConvexQueries: (udfPaths?: string[]) => cloud.refreshQueries(udfPaths),
     async revokeMachine(id: string, machineId: string) {
       const ws = current(id);
       const deviceId = ws.machines.get(machineId) ?? fail('e2ee_unknown_machine');

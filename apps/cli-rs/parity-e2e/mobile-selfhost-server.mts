@@ -5534,6 +5534,8 @@ export async function startMobileSelfhostServer(
       ) => {
         if (!override) billingOverrides.delete(wsId);
         else billingOverrides.set(wsId, override);
+        // Mirror real Convex reactive query push so WorkspaceCheckoutPendingDialog opens on mock too.
+        void fakeE2eeCloud?.refreshConvexQueries(['billing:getWorkspaceBillingEntitlement']);
       },
       setMemberRole: (
         wsId: string,

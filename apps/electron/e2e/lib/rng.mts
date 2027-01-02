@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 
 export const DEFAULT_ROUND_SEED = 'lody-acceptance-v1'
 
@@ -19,6 +19,26 @@ export function caseSlug(caseName: string): string {
     .slice(0, 64)
   const suffix = createHash('sha256').update(caseName).digest('hex').slice(0, 6)
   return `${normalized || 'case'}-${suffix}`
+}
+
+/**
+ * Builds a slug for resources persisted in a global namespace on external backends
+ * (e.g. workspace/organization slugs): keeps the deterministic seeded segment for
+ * traceability while appending a per-run unique suffix to prevent cross-run collisions.
+ */
+export function deriveUniqueRunSlug(
+  basePrefix: string,
+  rng: SeededRng,
+  uniqueRunId?: string
+): { slug: string; seededPart: string; runSuffix: string } {
+  const seededPart = rng.hex(6)
+  const cleanedRunId = uniqueRunId?.replace(/[^a-z0-9]/gi, '').toLowerCase() ?? ''
+  const runSuffix = cleanedRunId ? cleanedRunId.slice(-6) : randomBytes(3).toString('hex')
+  return {
+    slug: `${basePrefix}-${seededPart}-${runSuffix}`,
+    seededPart,
+    runSuffix
+  }
 }
 
 export interface SeededRng {
