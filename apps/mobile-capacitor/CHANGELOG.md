@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.114.0-next](https://github.com/LodyAI/Lody/compare/lody-mobile-v0.113.1...lody-mobile-v0.114.0-next) (2027-01-02)
+
+
+### Features
+
+* project coordinator mode, observability, and connector triggers ([#2645](https://github.com/LodyAI/Lody/issues/2645)) ([73c269c](https://github.com/LodyAI/Lody/commit/73c269c174b2334e2c30d65c0166ecfb56faf1fd))
+
+
+### Bug Fixes
+
+* **e2ee:** finish partial restores and delete a removed device's keys ([#5112](https://github.com/LodyAI/Lody/issues/5112)) ([83cb9da](https://github.com/LodyAI/Lody/commit/83cb9da2c08ee09c2f5795b7ba0d5be7f8882e20))
+* **e2ee:** honor queue withdrawals and preserve sessions across engine switches ([#5334](https://github.com/LodyAI/Lody/issues/5334)) ([ae565d1](https://github.com/LodyAI/Lody/commit/ae565d19c76e894bd9a2920b30c2109e783fbd72))
+* **mobile:** fix descender clipping, CJK labels, and iOS widget numerals ([#5361](https://github.com/LodyAI/Lody/issues/5361)) ([1d243b5](https://github.com/LodyAI/Lody/commit/1d243b51597c3485eb283a002bd11d5fc2f16443))
+
 ## [0.112.0](https://github.com/loro-dev/lody/compare/lody-mobile-v0.111.1...lody-mobile-v0.112.0) (2026-11-12)
 
 ### Features
