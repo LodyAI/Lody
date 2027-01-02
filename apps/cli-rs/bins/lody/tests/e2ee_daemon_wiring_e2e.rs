@@ -702,8 +702,7 @@ impl RunningDaemon {
         drop(
             bundle
                 .bind_and_restore(&runtime, Arc::clone(&engine_hub), None)
-                .await
-                .expect("bind_and_restore"),
+                .await,
         );
 
         let shutdown = CancellationToken::new();
@@ -1242,7 +1241,7 @@ async fn full_daemon_e2ee_wiring_uds_restart_reset_wipe_quota_and_journal_e2e() 
             &local_principal,
             AppCommand::RegisterWorkspaceProject {
                 workspace_id: WorkspaceId(ws_id.to_string()),
-                name: "E2EE RPC project".to_string(),
+                name: Some("E2EE RPC project".to_string()),
                 root_path: project_root.clone(),
             },
         )
