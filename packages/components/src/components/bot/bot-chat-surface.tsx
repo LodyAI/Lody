@@ -52,7 +52,7 @@ import { browserOnlineAtom } from '@/atoms/control-connection';
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { getMachineMetaByIdAtomFamily } from '@/atoms/machines';
 import { sessionLivePresenceAtomFamily } from '@/atoms/presence';
-import { activeWorkspaceRuntimeAtom, authTokenAtom } from '@/atoms/runtime';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import {
   ConversationLoadFailed,
   ConversationSkeleton,
@@ -1243,7 +1243,6 @@ export const BotChatSurface = memo(
       () => new Set(sessionAttachmentLookup.keys()),
       [sessionAttachmentLookup]
     );
-    const authToken = useAtomValue(authTokenAtom);
     const [resolvedAttachmentUrls, setResolvedAttachmentUrls] = useState<
       ReadonlyMap<string, string>
     >(() => new Map());
