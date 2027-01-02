@@ -10,6 +10,7 @@ pub const MAX_INTERACTION_OPTIONS: usize = 16;
 pub const MAX_INTERACTION_META_BYTES: usize = 16 * 1024;
 pub const MAX_INTERACTION_TOOL_CALL_BYTES: usize = 28 * 1024;
 pub const MAX_PERM_TITLE_BYTES: usize = 256;
+pub const MAX_PERM_DESCRIPTION_BYTES: usize = 2048;
 const MAX_PERM_KIND_BYTES: usize = 32;
 const FALLBACK_PERM_TITLE: &str = "Permission request";
 
@@ -68,7 +69,7 @@ pub fn sanitize_perm_kind(raw: Option<&str>) -> Option<String> {
 fn sanitize_perm_option_kind(raw: Option<&str>) -> Option<String> {
     let cleaned = sanitize_perm_text(raw, MAX_PERM_KIND_BYTES)?;
     match cleaned.as_str() {
-        "allow_once" | "allow_always" | "reject_once" | "reject_always" => Some(cleaned),
+        "allow_once" | "allow_always" | "reject_once" | "reject_always" | "deny" => Some(cleaned),
         _ => None,
     }
 }
@@ -139,6 +140,27 @@ pub fn validate_interaction_meta(
     Ok(Some(val))
 }
 
+fn sanitize_permission_display_meta(raw: Option<&Value>) -> Option<Value> {
+    let obj = raw?.as_object()?;
+    let mut perm = Map::new();
+    if let Some(title) = sanitize_perm_text(
+        obj.get("title").and_then(Value::as_str),
+        MAX_PERM_TITLE_BYTES,
+    ) {
+        perm.insert("title".to_owned(), Value::String(title));
+    }
+    if let Some(description) = sanitize_perm_text(
+        obj.get("description").and_then(Value::as_str),
+        MAX_PERM_DESCRIPTION_BYTES,
+    ) {
+        perm.insert("description".to_owned(), Value::String(description));
+    }
+    if let Some(default_to_no) = obj.get("defaultToNo").and_then(Value::as_bool) {
+        perm.insert("defaultToNo".to_owned(), Value::Bool(default_to_no));
+    }
+    (!perm.is_empty()).then_some(Value::Object(perm))
+}
+
 fn sanitize_permission_meta(raw: Option<&Value>) -> Option<Value> {
     let obj = raw?.as_object()?;
     let mut allowed = Map::new();
@@ -147,12 +169,27 @@ fn sanitize_permission_meta(raw: Option<&Value>) -> Option<Value> {
             allowed.insert(key.to_owned(), val.clone());
         }
     }
-    if allowed.is_empty() {
+    let mut out = if !allowed.is_empty() {
+        validate_interaction_meta(Some(Value::Object(allowed)))
+            .ok()
+            .flatten()
+            .and_then(|v| match v {
+                Value::Object(map) => Some(map),
+                _ => None,
+            })
+            .unwrap_or_default()
+    } else {
+        Map::new()
+    };
+    if let Some(permission) = sanitize_permission_display_meta(obj.get("permission")) {
+        out.insert("permission".to_owned(), permission);
+    }
+    if out.is_empty() {
         return None;
     }
-    validate_interaction_meta(Some(Value::Object(allowed)))
-        .ok()
-        .flatten()
+    let val = Value::Object(out);
+    let encoded = serde_json::to_vec(&val).ok()?;
+    (encoded.len() <= MAX_INTERACTION_META_BYTES && !encoded.contains(&0)).then_some(val)
 }
 
 pub fn sanitize_interaction_options(raw: Option<&Value>) -> (Vec<Value>, bool) {
@@ -188,11 +225,22 @@ pub fn sanitize_interaction_options(raw: Option<&Value>) -> (Vec<Value>, bool) {
         else {
             return (Vec::new(), false);
         };
-        options.push(json!({
-            "optionId": option_id,
-            "name": name,
-            "kind": kind,
-        }));
+        let mut out_opt = Map::new();
+        out_opt.insert("optionId".to_owned(), Value::String(option_id.to_owned()));
+        out_opt.insert("name".to_owned(), Value::String(name));
+        out_opt.insert("kind".to_owned(), Value::String(kind));
+        if let Some(description) = sanitize_perm_text(
+            opt_obj.get("description").and_then(Value::as_str),
+            MAX_PERM_DESCRIPTION_BYTES,
+        ) {
+            out_opt.insert("description".to_owned(), Value::String(description));
+        }
+        if let Some(opt_perm_meta) =
+            sanitize_permission_display_meta(opt_obj.get("_meta").and_then(|m| m.get("permission")))
+        {
+            out_opt.insert("_meta".to_owned(), json!({ "permission": opt_perm_meta }));
+        }
+        options.push(Value::Object(out_opt));
     }
     (options, true)
 }
@@ -358,4 +406,84 @@ pub fn project_cloud_pending_interactions(pending: Vec<Value>) -> Vec<ProjectedC
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_deny_option_permission_meta_and_option_descriptions_while_scrubbing_unknowns() {
+        let projected = project_cloud_pending_interactions(vec![json!({
+            "interactionId": "int-1",
+            "turnId": "turn-1",
+            "createdAt": 1700000000000u64,
+            "toolCall": {
+                "toolCallId": "tc-1",
+                "title": "Run deployment command",
+                "kind": "execute",
+                "status": "pending",
+                "permissionRequest": {
+                    "requestId": "req-1",
+                    "_meta": {
+                        "permission": {
+                            "title": "Allow production deploy?",
+                            "description": "Will run deploy.sh on prod cluster",
+                            "defaultToNo": true,
+                            "secretToken": "must-strip"
+                        },
+                        "untrustedNamespace": { "leak": true }
+                    },
+                    "options": [
+                        {
+                            "optionId": "allow_once",
+                            "name": "Allow once",
+                            "kind": "allow_once",
+                            "description": "Runs only this command"
+                        },
+                        {
+                            "optionId": "deny",
+                            "name": "Deny",
+                            "kind": "deny",
+                            "_meta": {
+                                "permission": {
+                                    "description": "Cancel without running"
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        })]);
+
+        assert_eq!(projected.len(), 1);
+        let item = &projected[0].safe_item;
+        assert_eq!(item["contextComplete"], json!(true));
+        let opts = item["options"].as_array().expect("options array");
+        assert_eq!(opts.len(), 2);
+        assert_eq!(opts[0]["description"], json!("Runs only this command"));
+        assert_eq!(opts[1]["kind"], json!("deny"));
+        assert_eq!(
+            opts[1]["_meta"]["permission"]["description"],
+            json!("Cancel without running")
+        );
+
+        let perm_meta = &item["toolCall"]["permissionRequest"]["_meta"];
+        assert_eq!(
+            perm_meta["permission"]["title"],
+            json!("Allow production deploy?")
+        );
+        assert_eq!(
+            perm_meta["permission"]["description"],
+            json!("Will run deploy.sh on prod cluster")
+        );
+        assert_eq!(perm_meta["permission"]["defaultToNo"], json!(true));
+        assert!(perm_meta["permission"].get("secretToken").is_none());
+        assert!(perm_meta.get("untrustedNamespace").is_none());
+
+        // Inbound response meta validation must stay strict (only lody/claudeCode/codex).
+        assert!(
+            validate_interaction_meta(Some(json!({ "permission": { "title": "x" } }))).is_err()
+        );
+    }
 }
