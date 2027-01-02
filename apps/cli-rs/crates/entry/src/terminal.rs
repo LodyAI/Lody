@@ -1523,10 +1523,7 @@ mod tests {
         while let TerminalQueueRecv::Event(ev) = q.recv().await {
             match ev {
                 TerminalOutboundEvent::Data {
-                    terminal_id,
-                    data,
-                    replay,
-                    ..
+                    terminal_id, data, ..
                 } if terminal_id == "t2" => {
                     assert_eq!(data, "keep-t2");
                     saw_t2 = true;

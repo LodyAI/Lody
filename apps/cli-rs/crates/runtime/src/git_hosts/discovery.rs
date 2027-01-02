@@ -358,6 +358,66 @@ pub async fn discover_gitlab_host_candidates_with_budget(
     probe_timeout_ms: u64,
     total_budget_ms: u64,
 ) -> Vec<DiscoveredGitHostCandidate> {
+    let budget_cancel = CancellationToken::new();
+    let budget_timer = if probe {
+        let cancel = budget_cancel.clone();
+        Some(lody_task_scope::spawn_tracked_named(
+            "runtime.git_host_discovery_budget",
+            async move {
+                tokio::time::sleep(Duration::from_millis(total_budget_ms)).await;
+                cancel.cancel();
+            },
+        ))
+    } else {
+        None
+    };
+    let resolved = discover_gitlab_host_candidates_inner(
+        store,
+        transport,
+        local_projects,
+        probe,
+        probe_timeout_ms,
+        budget_cancel,
+        None,
+    )
+    .await;
+    if let Some(timer) = budget_timer {
+        timer.abort();
+    }
+    resolved
+}
+
+#[cfg(test)]
+pub(crate) async fn discover_gitlab_host_candidates_with_cancel_hook(
+    store: &GitHostStore,
+    transport: &GitLabTransport,
+    local_projects: &[LocalProjectDiscoveryHint],
+    probe: bool,
+    probe_timeout_ms: u64,
+    budget_cancel: CancellationToken,
+    on_probe_settled: tokio::sync::mpsc::UnboundedSender<String>,
+) -> Vec<DiscoveredGitHostCandidate> {
+    discover_gitlab_host_candidates_inner(
+        store,
+        transport,
+        local_projects,
+        probe,
+        probe_timeout_ms,
+        budget_cancel,
+        Some(on_probe_settled),
+    )
+    .await
+}
+
+async fn discover_gitlab_host_candidates_inner(
+    store: &GitHostStore,
+    transport: &GitLabTransport,
+    local_projects: &[LocalProjectDiscoveryHint],
+    probe: bool,
+    probe_timeout_ms: u64,
+    budget_cancel: CancellationToken,
+    on_probe_settled: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> Vec<DiscoveredGitHostCandidate> {
     let ssh_text = match store.home_dir() {
         Some(home) => fs::read_to_string(home.join(".ssh").join("config")).unwrap_or_default(),
         None => String::new(),
@@ -576,25 +636,13 @@ pub async fn discover_gitlab_host_candidates_with_budget(
         .collect();
 
     let all_candidates: Vec<CandidateAccumulator> = candidates.into_values().collect();
-    let budget_cancel = CancellationToken::new();
-    let budget_timer = if probe {
-        let cancel = budget_cancel.clone();
-        Some(lody_task_scope::spawn_tracked_named(
-            "runtime.git_host_discovery_budget",
-            async move {
-                tokio::time::sleep(Duration::from_millis(total_budget_ms)).await;
-                cancel.cancel();
-            },
-        ))
-    } else {
-        None
-    };
 
     let mut resolved: Vec<DiscoveredGitHostCandidate> = stream::iter(all_candidates)
         .map(|acc| {
             let already_configured = manual_ids.contains(&acc.id);
             let existing = stored_by_id.get(&acc.id).cloned();
             let cancel = budget_cancel.clone();
+            let settled_tx = on_probe_settled.clone();
             async move {
                 let instance_config = match existing.as_ref() {
                     Some(e) => e.config.clone(),
@@ -642,7 +690,12 @@ pub async fn discover_gitlab_host_candidates_with_budget(
                                 &instance_config,
                                 raw_token.as_deref(),
                                 Some(probe_timeout_ms),
-                            ) => res,
+                            ) => {
+                                if let Some(tx) = settled_tx.as_ref() {
+                                    drop(tx.send(instance_config.base_url.clone()));
+                                }
+                                res
+                            },
                         }
                     };
                     server_version = result.server_version().map(ToOwned::to_owned);
@@ -710,10 +763,6 @@ pub async fn discover_gitlab_host_candidates_with_budget(
         .into_iter()
         .flatten()
         .collect();
-
-    if let Some(timer) = budget_timer {
-        timer.abort();
-    }
 
     resolved.sort_by(|a, b| {
         a.already_configured

@@ -120,7 +120,13 @@ struct ShellGroupGuard {
 impl ShellGroupGuard {
     fn kill_group(&self) {
         if let Some(pgid) = rustix::process::Pid::from_raw(self.child.id() as i32) {
-            let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+            match rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL) {
+                // The whole group has already exited.
+                Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+                Err(error) => {
+                    lody_telemetry::tracing::debug!(%error, "could not stop login shell group");
+                }
+            }
         }
     }
 
@@ -650,7 +656,10 @@ wait
             std::thread::yield_now();
         }
         if alive {
-            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            drop(rustix::process::kill_process(
+                pid,
+                rustix::process::Signal::KILL,
+            ));
         }
         assert!(
             !alive,
@@ -692,7 +701,10 @@ exit 0
             .expect("numeric pid");
         let pid = rustix::process::Pid::from_raw(pid_raw).expect("positive pid");
         let alive = rustix::process::test_kill_process(pid).is_ok();
-        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        drop(rustix::process::kill_process(
+            pid,
+            rustix::process::Signal::KILL,
+        ));
         assert!(
             alive,
             "background process {pid_raw} started by rc file was killed after successful probe"

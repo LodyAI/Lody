@@ -512,9 +512,10 @@ hosts:
 
     #[tokio::test]
     async fn discovery_keeps_finished_candidates_and_marks_unfinished_unreachable_on_budget() {
-        use super::super::discovery::discover_gitlab_host_candidates_with_budget;
+        use super::super::discovery::discover_gitlab_host_candidates_with_cancel_hook;
         use super::super::transport::GitLabTransport;
         use super::super::types::DiscoveredGitHostProbeStatus;
+        use tokio_util::sync::CancellationToken;
 
         let (fast_url, fast_task) = spawn_fake_server(move |method, path, _auth| {
             let json_hdr = vec![("Content-Type", "application/json".to_owned())];
@@ -525,14 +526,21 @@ hosts:
         })
         .await;
 
-        // Stalling server: accepts TCP connection and never replies until dropped.
+        // Stalling server: accepts TCP connection, signals readiness, and never replies until dropped.
         let stall_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stall");
         let stall_port = stall_listener.local_addr().expect("stall addr").port();
         let stall_url = format!("http://127.0.0.1:{stall_port}");
+        let (stall_accepted_tx, stall_accepted_rx) = tokio::sync::oneshot::channel::<()>();
         let stall_task = tokio::spawn(async move {
+            let mut accepted = Some(stall_accepted_tx);
             let mut held = Vec::new();
             while let Ok((stream, _)) = stall_listener.accept().await {
                 held.push(stream);
+                if let Some(tx) = accepted.take()
+                    && tx.send(()).is_err()
+                {
+                    break;
+                }
             }
         });
 
@@ -560,10 +568,50 @@ hosts:
             true,
         );
         let transport = GitLabTransport::new();
+        let budget_cancel = CancellationToken::new();
+        let (settled_tx, mut settled_rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel_handle = budget_cancel.clone();
 
-        let candidates =
-            discover_gitlab_host_candidates_with_budget(&store, &transport, &[], true, 5_000, 150)
-                .await;
+        let fast_url_wait = fast_url.clone();
+        let discover_fut = discover_gitlab_host_candidates_with_cancel_hook(
+            &store,
+            &transport,
+            &[],
+            true,
+            5_000,
+            cancel_handle,
+            settled_tx,
+        );
+        // Cancel only after the fast probe has settled and the stalling probe is in flight.
+        let cancel_fut = async move {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let mut fast_done = false;
+                let mut stall_started = false;
+                let mut stall_rx = stall_accepted_rx;
+                while !(fast_done && stall_started) {
+                    tokio::select! {
+                        Some(url) = settled_rx.recv(), if !fast_done => {
+                            if url == fast_url_wait {
+                                fast_done = true;
+                            }
+                        }
+                        res = &mut stall_rx, if !stall_started => {
+                            res.expect("stall accepted signal");
+                            stall_started = true;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("fast candidate settled and stalled candidate accepted");
+            budget_cancel.cancel();
+        };
+
+        let (candidates, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(discover_fut, cancel_fut)
+        })
+        .await
+        .expect("discovery exits promptly after budget cancellation");
         assert_eq!(
             candidates.len(),
             2,
