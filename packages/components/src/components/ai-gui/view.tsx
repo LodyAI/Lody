@@ -247,6 +247,7 @@ import {
 } from './assistant-message-render-items';
 import {
   buildAssistantTurnRenderLayout,
+  hasCollapsibleFinalAssistantContent,
   isCommandToolCall,
   isVisibleActivity,
   type AssistantActivityRenderItem,
@@ -3088,18 +3089,12 @@ export const buildChatVirtualRows = ({
       const segmentSubagentTasks = isLastSegment ? subagentTasks : EMPTY_SUBAGENT_TASKS;
       const hasRunningSubagentTasks = segmentSubagentTasks.some(isSubagentTaskRunning);
 
-      let hasVisibleFinalContent = false;
-      for (
-        let blockIndex = segmentStart;
-        isTurnFinished && blockIndex < segmentEnd;
-        blockIndex += 1
-      ) {
-        const block = blocks[blockIndex];
-        if (block && !segment.workBlockKeys.has(block.key)) {
-          hasVisibleFinalContent = true;
-          break;
-        }
-      }
+      const hasVisibleFinalContent =
+        isTurnFinished &&
+        hasCollapsibleFinalAssistantContent(blocks, segment.workBlockKeys, [
+          segmentStart,
+          segmentEnd,
+        ]);
       const shouldUseWorkedGroup =
         (segment.workBlockKeys.size > 0 || (isTurnFinished && segmentSubagentTasks.length > 0)) &&
         (!isTurnFinished || hasVisibleFinalContent);

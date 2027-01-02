@@ -194,29 +194,33 @@ impl ProcessSupervisor {
 
         let pid = child.id();
         #[cfg(windows)]
-        let job = match lody_win_pipe_acl::JobObject::new_kill_on_close() {
-            Ok(job) => {
-                if let Err(err) = job.assign_child(&child) {
+        let job = if should_assign_kill_on_close_job(adapter_id) {
+            match lody_win_pipe_acl::JobObject::new_kill_on_close() {
+                Ok(job) => {
+                    if let Err(err) = job.assign_child(&child) {
+                        lody_telemetry::tracing::warn!(
+                            adapter_id = %adapter_id,
+                            pid = pid,
+                            error = %err,
+                            "failed to assign acp process to Windows Job Object"
+                        );
+                        None
+                    } else {
+                        Some(job)
+                    }
+                }
+                Err(err) => {
                     lody_telemetry::tracing::warn!(
                         adapter_id = %adapter_id,
                         pid = pid,
                         error = %err,
-                        "failed to assign acp process to Windows Job Object"
+                        "failed to create Windows Job Object for acp process"
                     );
                     None
-                } else {
-                    Some(job)
                 }
             }
-            Err(err) => {
-                lody_telemetry::tracing::warn!(
-                    adapter_id = %adapter_id,
-                    pid = pid,
-                    error = %err,
-                    "failed to create Windows Job Object for acp process"
-                );
-                None
-            }
+        } else {
+            None
         };
         #[cfg(not(windows))]
         let job: Option<lody_win_pipe_acl::JobObject> = None;
@@ -1009,4 +1013,21 @@ process.exit(0);
 
         assert_eq!(line.trim(), r#"{"hasHome":,"explicit":"isolated-ok"}"#);
     }
+
+    #[test]
+    fn sorbet_connector_skips_kill_on_close_job_so_shared_daemon_survives_session_exit() {
+        assert!(!should_assign_kill_on_close_job("sorbet"));
+        assert!(!should_assign_kill_on_close_job("Sorbet"));
+        assert!(should_assign_kill_on_close_job("claude"));
+        assert!(should_assign_kill_on_close_job("codex"));
+        assert!(should_assign_kill_on_close_job("custom"));
+    }
+}
+
+/// Sorbet's stdio connector spawns a shared background `acp-service` daemon via Node `detached: true`
+/// (which on Windows does not break away from a kill-on-close Job Object). Skip Job assignment for
+/// `sorbet` so closing one session connector does not kill the shared daemon serving other sessions.
+#[cfg(any(windows, test))]
+fn should_assign_kill_on_close_job(adapter_id: &str) -> bool {
+    !adapter_id.eq_ignore_ascii_case("sorbet")
 }

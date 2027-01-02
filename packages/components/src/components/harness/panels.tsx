@@ -1770,7 +1770,7 @@ function AddEndpointForm({
     ? bootstrap.error.replace(/[.。]\s*$/, '')
     : (bootstrap?.setup?.failureDetail ?? null);
   const setupNotice = setupFailed ? (
-    <div role="alert" {...stylex.props(ps.endpointStatusRow)}>
+    <div role="status" {...stylex.props(ps.endpointStatusRow)}>
       <div style={{ minWidth: 0, flex: 1 }}>
         <span>
           {t(
@@ -2371,6 +2371,14 @@ export function ModelsPanel() {
   const mainLabel = t('harness.models.mainTitle', 'Main model');
   const subagentLabel = t('harness.models.subagentTitle', 'Subagent model');
   const effortLabel = t('harness.models.effortTitle', 'Reasoning effort');
+  const mainModelMissing = Boolean(
+    defaults.values.mainModel &&
+    capabilities.status !== 'loading' &&
+    !capabilities.models.some((model) => model.id === defaults.values.mainModel)
+  );
+  const childModelMissing = Boolean(
+    storedChild && capabilities.status !== 'loading' && !childPoolEntry
+  );
 
   return (
     <div {...stylex.props(parts.panel)}>
@@ -2383,10 +2391,17 @@ export function ModelsPanel() {
       <div {...stylex.props(parts.rows)}>
         <Row
           title={mainLabel}
-          hint={t(
-            'harness.models.mainHint',
-            'New conversations start on this model. You can still switch in the composer.'
-          )}
+          hint={
+            mainModelMissing
+              ? t(
+                  'harness.models.mainMissingHint',
+                  'The previously selected model is currently unavailable; new conversations will fall back to an available model until you choose another.'
+                )
+              : t(
+                  'harness.models.mainHint',
+                  'New conversations start on this model. You can still switch in the composer.'
+                )
+          }
         >
           <ModelSelect
             label={mainLabel}
@@ -2400,10 +2415,17 @@ export function ModelsPanel() {
         <div {...stylex.props(parts.listRuled)}>
           <Row
             title={subagentLabel}
-            hint={t(
-              'harness.models.subagentHint',
-              'Searches, summarises and runs parallel tasks. Saved on this machine.'
-            )}
+            hint={
+              childModelMissing
+                ? t(
+                    'harness.models.subagentMissingHint',
+                    'The saved subagent model is currently unavailable; subagents will fall back to the main model until you choose another.'
+                  )
+                : t(
+                    'harness.models.subagentHint',
+                    'Searches, summarises and runs parallel tasks. Saved on this machine.'
+                  )
+            }
             badge={!host.supported && host.status !== 'loading' ? <Unsupported /> : undefined}
           >
             <ModelSelect
@@ -3505,11 +3527,17 @@ export function PermissionsPanel() {
             }
           )}
         >
-          {t(
-            'harness.permissions.sandboxUnavailableBody',
-            'OS sandboxing is unavailable on {{name}}, so sessions run without sandboxing and Automatic review is disabled. Install the missing system prerequisites on that machine to re-enable it.',
-            { name: machineName }
-          )}
+          {machine?.os === 'win32'
+            ? t(
+                'harness.permissions.sandboxUnavailableWindowsBody',
+                'OS sandboxing is not supported on Windows yet, so sessions on {{name}} run without sandboxing and Automatic review is disabled.',
+                { name: machineName }
+              )
+            : t(
+                'harness.permissions.sandboxUnavailableBody',
+                'OS sandboxing is unavailable on {{name}}, so sessions run without sandboxing and Automatic review is disabled. Install the missing system prerequisites on that machine to re-enable it.',
+                { name: machineName }
+              )}
         </NoticeBanner>
       ) : null}
       <div {...stylex.props(ps.sub)}>
@@ -3605,10 +3633,17 @@ export function PermissionsPanel() {
                     <ShieldCheck size={13} {...stylex.props(parts.rowTitleGlyph)} /> {reviewerLabel}
                   </>
                 }
-                hint={t(
-                  'harness.permissions.reviewerHint',
-                  'Approves or escalates tool actions during Automatic review. Uses the current session model unless you pick a separate reviewer. Saved on this machine.'
-                )}
+                hint={
+                  storedReviewer && capabilities.status !== 'loading' && !reviewerPoolEntry
+                    ? t(
+                        'harness.permissions.reviewerMissingHint',
+                        'The saved reviewer model is currently unavailable; Automatic review will fall back to the current session model until you choose another.'
+                      )
+                    : t(
+                        'harness.permissions.reviewerHint',
+                        'Approves or escalates tool actions during Automatic review. Uses the current session model unless you pick a separate reviewer. Saved on this machine.'
+                      )
+                }
                 badge={!host.supported && host.status !== 'loading' ? <Unsupported /> : undefined}
               >
                 <ModelSelect

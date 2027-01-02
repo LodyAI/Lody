@@ -58,6 +58,9 @@ const AUTHENTICATION_REQUIRED_PATTERNS = [
   /\boauth\b[\s\S]{0,80}\bexpired\b/i,
   /\b(?:oauth|access|refresh|bearer|api)[ _-]?(?:token|key)\b[\s\S]{0,80}\b(?:has |is |was )?expired\b/i,
   /\bexpired\b[\s\S]{0,80}\b(?:oauth|access|refresh|bearer)[ _-]?token\b/i,
+  /\b(?:incorrect|invalid)\s+api[ _-]?key\b/i,
+  /\binvalid\s+x-api-key\b/i,
+  /\bauthentication_error\b/i,
 ] as const;
 
 export const parseACPError = (error: unknown): ParsedACPError | null => {
@@ -82,17 +85,29 @@ export const getACPErrorUserMessage = (error: ParsedACPError): string => {
   return firstDataMessage ?? error.message;
 };
 
-export const isUpstreamApiACPError = (error: ParsedACPError): boolean =>
-  /API Error:\s*(?:500|502|503|529)\b/.test(getACPDiagnosticText(error, error));
+export const isUpstreamApiACPError = (error: ParsedACPError): boolean => {
+  const diagnosticText = getACPDiagnosticText(error, error);
+  if (/API Error:\s*(?:500|502|503|504|529)\b/.test(diagnosticText)) {
+    return true;
+  }
+  return (
+    readStructuredCode(error) === 'model_error' &&
+    (/\b(?:500|502|503|504|529)\b[\s\S]{0,60}\b(?:internal server error|bad gateway|service unavailable|gateway timeout|overloaded)\b/i.test(
+      diagnosticText
+    ) ||
+      /\boverloaded_error\b/i.test(diagnosticText))
+  );
+};
 
 /**
  * Codex app-server exposes model-capacity failures as the stable
- * `serverOverloaded` error kind in RequestError.data. Match the structured
- * value only: provider copy changes, and a generic HTTP 503 may instead mean a
- * transport outage that should retain the ordinary upstream-error behavior.
+ * `serverOverloaded` error kind in RequestError.data; Sorbet exposes transient
+ * rate-limit failures without a quota-window reset timestamp as `errorKind: 'rate_limit'`.
  */
 export const isProviderOverloadedACPError = (error: ParsedACPError): boolean =>
-  getStringField(error.data, 'codexErrorInfo') === 'serverOverloaded';
+  getStringField(error.data, 'codexErrorInfo') === 'serverOverloaded' ||
+  (getStringField(error.data, 'errorKind') === 'rate_limit' &&
+    !hasStructuredCapacityReset(error.data));
 
 export const isAcpSessionStorageIncompatibleError = (error: unknown): boolean => {
   const diagnosticText = getACPDiagnosticText(error);
@@ -323,7 +338,9 @@ export const isQuotaExhaustedACPError = (error: unknown): boolean => {
     if (parsed) {
       const codex = getStringField(parsed.data, 'codexErrorInfo');
       if (codex === 'usageLimitExceeded' || codex === 'usage_limit_exceeded') return true;
-      if (getStringField(parsed.data, 'errorKind') === 'quota_exceeded') return true;
+      const errorKind = getStringField(parsed.data, 'errorKind');
+      if (errorKind === 'quota_exceeded') return true;
+      if (errorKind === 'rate_limit' && hasStructuredCapacityReset(parsed.data)) return true;
     }
     if (
       matchesAnyPattern(getACPDiagnosticText(link, parsed ?? undefined), QUOTA_EXHAUSTION_PATTERNS)
@@ -353,6 +370,21 @@ const readCapacityWaitMeta = (data: unknown): Record<string, unknown> | undefine
     }
   }
   return undefined;
+};
+
+const hasStructuredCapacityReset = (data: unknown): boolean => {
+  if (!data || typeof data !== 'object') return false;
+  const record = data as Record<string, unknown>;
+  if (
+    readPositiveNumberField(record, 'resetAtEpochSeconds') !== undefined ||
+    readPositiveNumberField(record, 'resetsAtEpochSeconds') !== undefined
+  ) {
+    return true;
+  }
+  const capacityWait = readCapacityWaitMeta(data);
+  return capacityWait
+    ? readPositiveNumberField(capacityWait, 'resumeAtEpochMs') !== undefined
+    : false;
 };
 
 /**
@@ -395,11 +427,11 @@ export const mapACPErrorToFailureReason = (error: ParsedACPError): ChatFailedRea
       if (isAgentDisconnectedError(error) || isAcpSessionNotFoundError(error)) {
         return 'agent_disconnected';
       }
-      if (isProviderOverloadedACPError(error)) {
-        return 'acp_provider_overloaded';
-      }
       if (isQuotaExhaustedACPError(error)) {
         return 'acp_quota_exhausted';
+      }
+      if (isProviderOverloadedACPError(error)) {
+        return 'acp_provider_overloaded';
       }
       if (isUpstreamApiACPError(error)) {
         return 'acp_upstream_api_error';
@@ -428,11 +460,27 @@ export const mapACPErrorToFailureReason = (error: ParsedACPError): ChatFailedRea
   }
 };
 
+const NON_TERMINATING_STRUCTURED_CODES: ReadonlySet<string> = new Set([
+  'model_error',
+  'model_aborted',
+  'model_invalid_response',
+  'quota_exhausted',
+  'billing_exhausted',
+  'no_model_available',
+]);
+
 export const shouldTerminateOnACPError = (
   error: ParsedACPError,
   failureReason: ChatFailedReason
 ): boolean => {
-  if (failureReason === 'acp_auth_required' || failureReason === 'agent_disconnected') {
+  if (failureReason === 'agent_disconnected') {
+    return true;
+  }
+  const structuredCode = readStructuredCode(error);
+  if (structuredCode !== undefined && NON_TERMINATING_STRUCTURED_CODES.has(structuredCode)) {
+    return false;
+  }
+  if (failureReason === 'acp_auth_required') {
     return true;
   }
   if (failureReason === 'acp_upstream_api_error') {

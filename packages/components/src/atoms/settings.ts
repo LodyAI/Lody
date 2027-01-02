@@ -511,7 +511,8 @@ export const lodyAgentBetaEnabledAtom = atomWithStorage<boolean>(
 );
 
 export const lodyAgentFeatureEnabledAtom = atom(
-  (get) => get(developerModeEnabledAtom) && get(lodyAgentBetaEnabledAtom)
+  (get) =>
+    get(developerModeEnabledAtom) && (get(lodyAgentBetaEnabledAtom) || get(botModeBetaEnabledAtom))
 );
 
 export const BOT_MODE_BETA_STORAGE_KEY = 'lody-bot-mode-beta-enabled';

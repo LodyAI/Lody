@@ -4,7 +4,6 @@ import type { AgentConfigMeta, AgentSessionDefaults, MachineId } from '@lody/sha
 
 import { cmdPatchAgentConfigAtom, getAllAgentConfigAtom } from '@/atoms/agents';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
-import { useRefreshMachineAcpCapabilities } from '@/hooks/use-refresh-machine-acp-capabilities';
 import { MachineAgentError } from '@/lib/machine-agent-control';
 
 import type { Autonomy } from './catalog';
@@ -173,7 +172,6 @@ export function useSessionDefaults(): SessionDefaults {
   const allConfigs = useAtomValue(getAllAgentConfigAtom);
   const machines = useAtomValue(getMachineMetaMapAtom);
   const patchConfig = useSetAtom(cmdPatchAgentConfigAtom);
-  const refreshCapabilities = useRefreshMachineAcpCapabilities();
   const [saving, setSaving] = useState(0);
   const [writeFailure, setWriteFailure] = useState<SessionDefaultsWriteFailure | null>(null);
   // Frame-0 optimistic writes keyed by `${machineId}:${key}` with a monotonic
@@ -273,11 +271,6 @@ export function useSessionDefaults(): SessionDefaults {
           });
           return;
         }
-        void refreshCapabilities({
-          machineId: config.machineId,
-          configId: config.id,
-          runtimeOverrides: config.runtimeOverrides,
-        }).catch(() => {});
       } finally {
         setOptimisticWrites((prev) => {
           if (prev[entryKey]?.token !== token) return prev;
@@ -288,7 +281,7 @@ export function useSessionDefaults(): SessionDefaults {
         setSaving((count) => count - 1);
       }
     },
-    [currentDeviceModel, device?.id, deviceLabel, ids, refreshCapabilities, patchConfig]
+    [currentDeviceModel, device?.id, deviceLabel, ids, patchConfig]
   );
 
   const retry = useCallback(() => {
