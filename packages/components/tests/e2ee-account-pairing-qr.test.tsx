@@ -339,7 +339,7 @@ describe('instant QR join and form-factor pairing', () => {
     expect(document.querySelector('[data-testid="e2ee-instant-qr"]')).toBeNull();
     expect(document.querySelector('[role="tablist"]')).toBeNull();
     expect(document.querySelector('[data-testid="e2ee-approval-scan-start"]')).toBeNull();
-    expect(document.body.textContent).toContain('e2ee.auto.scopeListedOne');
+    expect(document.body.textContent).toContain('e2ee.auto.access');
     // Nothing can be approved before the new device's code is checked.
     expect(document.querySelector('[data-testid="e2ee-approval-authorize"]')).toBeNull();
     await enterCode(CODE);
@@ -432,8 +432,7 @@ describe('instant QR join and form-factor pairing', () => {
       document.querySelector('[data-testid="e2ee-approval-workspaces"]')?.textContent
     ).toContain('e2ee.auto.requestedHere');
     expect(authorize().textContent).toBe('e2ee.auto.authorizeSelected {"count":3}');
-    expect(document.body.textContent).toContain('e2ee.auto.scopeListed');
-    expect(document.body.textContent).not.toContain('e2ee.auto.scopeListedOne');
+    expect(document.body.textContent).toContain('e2ee.auto.access');
     await act(async () => box('w2').click());
     expect(box('w2').getAttribute('aria-checked')).toBe('false');
     expect(authorize().textContent).toBe('e2ee.auto.authorizeSelected {"count":2}');

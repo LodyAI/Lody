@@ -33,6 +33,10 @@ import type {
   E2eeWorkspaceRuntime,
 } from '@lody/platform';
 import { Dialog } from '@/ui/dialog';
+import { dialog as dialogTokens } from '@lody/ui/dialog/dialog.tokens.stylex';
+import { E2eeRequestingDevice } from '../e2ee/e2ee-requesting-device';
+import { E2eeWorkspacesToApprove } from '../e2ee/e2ee-workspaces-to-approve';
+import { KeepWhileClosing } from '../e2ee/keep-while-closing';
 import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
 import { WINDOW_CAPTION_CLEAR_TOP, WindowDragStrip } from '@/ui/window-drag-region';
 import { Drawer } from '@lody/ui/drawer';
@@ -1058,6 +1062,7 @@ function E2eeAutomaticPairingInboxHost({
       void verify(scanned);
     }
   );
+  const approving = Boolean(current) && !(showing && canShowCode);
   const requestCount = requests.length;
   const requestsUi = useMemo(
     () => ({
@@ -1154,7 +1159,7 @@ function E2eeAutomaticPairingInboxHost({
         />
       )}
       <Dialog.Root
-        open={Boolean(current) && !(showing && canShowCode)}
+        open={approving}
         onOpenChange={(open) => {
           if (!open) later();
         }}
@@ -1169,295 +1174,252 @@ function E2eeAutomaticPairingInboxHost({
           initialFocus={dialog}
         >
           <PrivatePairingSurface>
-            <div {...stylex.props(themeStyles.dialogBody)}>
-              {current && (
-                <>
-                  <div {...stylex.props(themeStyles.row4)}>
-                    <span>{t('e2ee.auto.newRequest')}</span>
-                    <div {...stylex.props(themeStyles.headerRight)}>
-                      <ApprovalExpiry expiresAt={current.expiresAt} inline />
-                      <Button variant="ghost" size="small" onClick={later}>
-                        {t('e2ee.auto.later')}
-                      </Button>
-                    </div>
-                  </div>
-                  <div {...stylex.props(themeStyles.dialogHeader)}>
-                    <Dialog.Title>{t('e2ee.auto.approve.title')}</Dialog.Title>
-                    <Dialog.Description>{t('e2ee.auto.approve.help')}</Dialog.Description>
-                  </div>
-                  <div {...stylex.props(themeStyles.infoStrip)}>
-                    <div {...stylex.props(themeStyles.infoRow)}>
-                      <Smartphone
-                        size={14}
-                        aria-hidden="true"
-                        {...stylex.props(themeStyles.infoIcon)}
-                      />
-                      <div {...stylex.props(themeStyles.infoMeta)}>
-                        <span {...stylex.props(themeStyles.infoPrimary)}>
-                          {requestedName(current.deviceName)}
-                        </span>
-                        <span {...stylex.props(themeStyles.infoSecondary)}>
-                          {t(nameSource(current))}
-                        </span>
-                        {current.requestedAt !== undefined && (
-                          <span
-                            data-testid="e2ee-approval-requested"
-                            {...stylex.props(themeStyles.infoSecondary)}
-                          >
-                            <E2eeRequestedAt at={current.requestedAt} />
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                    <div {...stylex.props(themeStyles.infoDivider)} />
-                    <div {...stylex.props(themeStyles.infoScope)}>
-                      {candidates.length > 1 ? (
-                        <ul
-                          data-testid="e2ee-approval-workspaces"
-                          {...stylex.props(themeStyles.workspaceList)}
+            <KeepWhileClosing open={approving}>
+              <div {...stylex.props(themeStyles.dialogBody)}>
+                {current && (
+                  <>
+                    <Dialog.Header>
+                      <div {...stylex.props(themeStyles.approvalTitle)}>
+                        <Dialog.Title>{t('e2ee.auto.approve.title')}</Dialog.Title>
+                        <Button
+                          variant="ghost"
+                          size="small"
+                          xstyle={themeStyles.later}
+                          onClick={later}
                         >
-                          {candidates.map((item) => {
-                            const own = item.workspaceId === current.workspaceId;
-                            return (
-                              <li key={item.workspaceId}>
-                                {own ? (
-                                  // Always included: a fixed row, not a checkbox that cannot change.
-                                  <div
-                                    {...stylex.props(themeStyles.workspaceRow, themeStyles.ownRow)}
-                                  >
-                                    <span {...stylex.props(themeStyles.infoWorkspace)}>
-                                      {item.name}
-                                    </span>
-                                    <span {...stylex.props(themeStyles.infoSecondary)}>
-                                      {t('e2ee.auto.requestedHere')}
-                                    </span>
-                                  </div>
-                                ) : (
-                                  <label {...stylex.props(themeStyles.workspaceRow)}>
-                                    <Checkbox
-                                      checked={!excluded.has(item.workspaceId)}
-                                      disabled={Boolean(busy)}
-                                      aria-label={item.name}
-                                      data-workspace-id={item.workspaceId}
-                                      onCheckedChange={(checked) =>
-                                        setExcluded((value) => {
-                                          const next = new Set(value);
-                                          if (checked) next.delete(item.workspaceId);
-                                          else next.add(item.workspaceId);
-                                          return next;
-                                        })
-                                      }
-                                    />
-                                    <span {...stylex.props(themeStyles.infoWorkspace)}>
-                                      {item.name}
-                                    </span>
-                                  </label>
-                                )}
-                              </li>
-                            );
-                          })}
-                        </ul>
-                      ) : (
-                        <span {...stylex.props(themeStyles.infoWorkspace)}>
-                          {current.workspaceName}
+                          {t('e2ee.auto.later')}
+                        </Button>
+                      </div>
+                      <Dialog.Description>{t('e2ee.auto.approve.help')}</Dialog.Description>
+                    </Dialog.Header>
+                    <E2eeRequestingDevice deviceName={current.deviceName}>
+                      <span>{t(nameSource(current))}</span>
+                      {current.requestedAt !== undefined && (
+                        <span data-testid="e2ee-approval-requested">
+                          <E2eeRequestedAt at={current.requestedAt} />
                         </span>
                       )}
+                      <ApprovalExpiry expiresAt={current.expiresAt} inline />
+                    </E2eeRequestingDevice>
+                    <div {...stylex.props(themeStyles.approvalScope)}>
+                      <E2eeWorkspacesToApprove
+                        testId={candidates.length > 1 ? 'e2ee-approval-workspaces' : undefined}
+                        workspaces={
+                          candidates.length > 1
+                            ? candidates
+                            : [{ workspaceId: current.workspaceId, name: current.workspaceName }]
+                        }
+                        requiredId={current.workspaceId}
+                        disabled={Boolean(busy)}
+                        isTicked={(id) => !excluded.has(id)}
+                        onToggle={(id, ticked) =>
+                          setExcluded((value) => {
+                            const next = new Set(value);
+                            if (ticked) next.delete(id);
+                            else next.add(id);
+                            return next;
+                          })
+                        }
+                      />
                       {current.unavailable && current.unavailable.length > 0 && (
                         <p
                           data-testid="e2ee-approval-unavailable"
-                          {...stylex.props(themeStyles.infoSecondary)}
+                          {...stylex.props(themeStyles.approvalNote)}
                         >
                           {t('e2ee.accountPair.approve.unavailable', {
                             names: current.unavailable.map((item) => item.name).join(', '),
                           })}
                         </p>
                       )}
-                      <span {...stylex.props(themeStyles.infoSecondary)}>
-                        {t('e2ee.auto.scope')}
-                      </span>
+                      <p {...stylex.props(themeStyles.approvalNote)}>{t('e2ee.auto.access')}</p>
                     </div>
-                  </div>
-                  {verified ? (
-                    <p
-                      role="status"
-                      data-testid="e2ee-approval-verified"
-                      {...stylex.props(themeStyles.linkedTitle)}
-                    >
-                      <CircleCheck size={15} aria-hidden="true" />
-                      {t('e2ee.auto.codeVerified')}
-                    </p>
-                  ) : scanning ? (
-                    <div {...stylex.props(themeStyles.layout5)} data-testid="e2ee-approval-scan">
-                      <video
-                        ref={scanVideo}
-                        muted
-                        playsInline
-                        {...stylex.props(themeStyles.panel6)}
-                      />
-                      {(scanState === 'denied' || scanState === 'unavailable') && (
-                        <p role="alert" {...stylex.props(themeStyles.hint14)}>
-                          {t(
-                            scanState === 'denied'
-                              ? 'e2ee.pairing.cameraDenied'
-                              : 'e2ee.verify.cameraUnavailable'
-                          )}
-                        </p>
-                      )}
-                      <Button
-                        xstyle={themeStyles.spaced6}
-                        variant="ghost"
-                        onClick={() => setScanning(false)}
+                    {scanning && !verified ? (
+                      <div
+                        {...stylex.props(themeStyles.approvalScope)}
+                        data-testid="e2ee-approval-scan"
                       >
-                        {t('common.cancel')}
-                      </Button>
-                    </div>
-                  ) : (
-                    <form
-                      {...stylex.props(themeStyles.codeForm)}
-                      onSubmit={(event) => {
-                        event.preventDefault();
-                        void verify();
-                      }}
-                    >
-                      <label htmlFor="e2ee-approval-code" {...stylex.props(themeStyles.copy6)}>
-                        {t('e2ee.auto.enterCode')}
-                      </label>
-                      <Input
-                        id="e2ee-approval-code"
-                        data-testid="e2ee-approval-code"
-                        size="large"
-                        value={code}
-                        autoComplete="off"
-                        autoCapitalize="characters"
-                        spellCheck={false}
-                        placeholder={t('e2ee.accountPair.code.placeholder')}
-                        aria-invalid={error?.kind === 'code' || undefined}
-                        aria-describedby={error ? 'e2ee-approval-code-error' : undefined}
-                        disabled={
-                          Boolean(busy) || current.phase !== 'waiting' || error?.kind === 'refused'
-                        }
-                        onChange={(event) => {
-                          setCode(event.target.value.slice(0, 200));
-                          if (error?.kind === 'retry' || error?.kind === 'code') setError(null);
+                        <video
+                          ref={scanVideo}
+                          muted
+                          playsInline
+                          {...stylex.props(themeStyles.panel6)}
+                        />
+                        {(scanState === 'denied' || scanState === 'unavailable') && (
+                          <p role="alert" {...stylex.props(themeStyles.approvalNote)}>
+                            {t(
+                              scanState === 'denied'
+                                ? 'e2ee.pairing.cameraDenied'
+                                : 'e2ee.verify.cameraUnavailable'
+                            )}
+                          </p>
+                        )}
+                        {error && (
+                          <p
+                            role="alert"
+                            {...stylex.props(themeStyles.approvalNote, themeStyles.codeError)}
+                          >
+                            {t(error.key)}
+                          </p>
+                        )}
+                        <Button variant="ghost" onClick={() => setScanning(false)}>
+                          {t('common.cancel')}
+                        </Button>
+                      </div>
+                    ) : (
+                      <form
+                        {...stylex.props(themeStyles.codeForm)}
+                        onSubmit={(event) => {
+                          event.preventDefault();
+                          void verify();
                         }}
-                      />
-                      {error?.kind === 'code' && (
-                        <p
-                          id="e2ee-approval-code-error"
-                          role="alert"
-                          {...stylex.props(themeStyles.copy7)}
-                        >
-                          {t(error.key)}
-                        </p>
-                      )}
-                      {canShowCode && (
-                        <Button
-                          variant="link"
-                          size="small"
-                          data-testid="e2ee-approval-show-code"
-                          xstyle={themeStyles.scanShortcut}
-                          disabled={Boolean(busy) || error?.kind === 'refused'}
-                          onClick={() => setShowing(current.id)}
-                        >
-                          <Smartphone size={14} aria-hidden="true" />
-                          {t('e2ee.auto.showCodeForPhone')}
-                        </Button>
-                      )}
-                      {mobile && cameraSupported() && (
-                        <Button
-                          variant="link"
-                          size="small"
-                          data-testid="e2ee-approval-scan-start"
-                          xstyle={themeStyles.scanShortcut}
-                          disabled={Boolean(busy) || error?.kind === 'refused'}
-                          onClick={() => {
-                            setScanNotice(null);
-                            setScanning(true);
-                          }}
-                        >
-                          <Camera size={14} aria-hidden="true" />
-                          {t('e2ee.auto.scanApprove')}
-                        </Button>
-                      )}
-                      {scanNotice && (
-                        <p role="status" {...stylex.props(themeStyles.hint14)}>
-                          {t(scanNotice)}
-                        </p>
-                      )}
-                    </form>
-                  )}
-                  <p {...stylex.props(themeStyles.scopeFootnote)}>
-                    {t(
-                      candidates.length > 1 ? 'e2ee.auto.scopeListed' : 'e2ee.auto.scopeListedOne'
+                      >
+                        {/* Opened again, a checked request no longer has its code to show. */}
+                        {(!verified || code) && (
+                          <>
+                            <label
+                              htmlFor="e2ee-approval-code"
+                              {...stylex.props(themeStyles.codeLabel)}
+                            >
+                              {t('e2ee.auto.enterCode')}
+                            </label>
+                            {/* A checked code stays in its field, so the answers keep their place. */}
+                            <Input
+                              id="e2ee-approval-code"
+                              data-testid="e2ee-approval-code"
+                              size="large"
+                              value={code}
+                              autoComplete="off"
+                              autoCapitalize="characters"
+                              spellCheck={false}
+                              placeholder={t('e2ee.accountPair.code.placeholder')}
+                              aria-invalid={error?.kind === 'code' || undefined}
+                              aria-describedby={error ? 'e2ee-approval-code-error' : undefined}
+                              disabled={
+                                verified ||
+                                Boolean(busy) ||
+                                current.phase !== 'waiting' ||
+                                error?.kind === 'refused'
+                              }
+                              onChange={(event) => {
+                                setCode(event.target.value.slice(0, 200));
+                                if (error?.kind === 'retry' || error?.kind === 'code')
+                                  setError(null);
+                              }}
+                            />
+                          </>
+                        )}
+                        <div {...stylex.props(themeStyles.codeResult)}>
+                          {error ? (
+                            <p
+                              ref={scrollIntoView}
+                              id="e2ee-approval-code-error"
+                              role="alert"
+                              {...stylex.props(themeStyles.approvalNote, themeStyles.codeError)}
+                            >
+                              {t(error.key)}
+                            </p>
+                          ) : verified ? (
+                            <p
+                              role="status"
+                              data-testid="e2ee-approval-verified"
+                              {...stylex.props(themeStyles.codeChecked)}
+                            >
+                              <CircleCheck size={14} aria-hidden="true" />
+                              {t(
+                                candidates.length > 1
+                                  ? 'e2ee.auto.codeVerifiedSeveral'
+                                  : 'e2ee.auto.codeVerified'
+                              )}
+                            </p>
+                          ) : scanNotice ? (
+                            <p role="status" {...stylex.props(themeStyles.approvalNote)}>
+                              {t(scanNotice)}
+                            </p>
+                          ) : null}
+                        </div>
+                        {(canShowCode || (mobile && cameraSupported())) && (
+                          <Button
+                            variant="link"
+                            size="small"
+                            data-testid={
+                              canShowCode ? 'e2ee-approval-show-code' : 'e2ee-approval-scan-start'
+                            }
+                            xstyle={[themeStyles.scanShortcut, verified && themeStyles.hidden]}
+                            disabled={Boolean(busy) || error?.kind === 'refused'}
+                            onClick={() => {
+                              if (canShowCode) return setShowing(current.id);
+                              setScanNotice(null);
+                              setScanning(true);
+                            }}
+                          >
+                            {canShowCode ? (
+                              <Smartphone size={14} aria-hidden="true" />
+                            ) : (
+                              <Camera size={14} aria-hidden="true" />
+                            )}
+                            {t(
+                              canShowCode ? 'e2ee.auto.showCodeForPhone' : 'e2ee.auto.scanApprove'
+                            )}
+                          </Button>
+                        )}
+                      </form>
                     )}
-                  </p>
-                </>
-              )}
-            </div>
-            {current && (
-              <div {...stylex.props(themeStyles.dialogFooter)}>
-                <div {...stylex.props(themeStyles.column4)}>
-                  <Button
-                    variant="secondary"
-                    tone="destructive"
-                    disabled={Boolean(busy) || error?.kind === 'refused'}
-                    onClick={() => void act(false)}
-                  >
-                    {t('e2ee.auto.notMine')}
-                  </Button>
-                  {verified ? (
-                    <Button
-                      // Grow only beside "not mine": in the stacked phone layout a
-                      // zero flex-basis would override the button height and crush it.
-                      xstyle={themeStyles.row5}
-                      data-testid="e2ee-approval-authorize"
-                      disabled={
-                        Boolean(busy) ||
-                        current.phase !== 'waiting' ||
-                        error?.kind === 'refused' ||
-                        currentSecondsLeft === 0
-                      }
-                      onClick={() => void act(true)}
-                    >
-                      {busy
-                        ? t('e2ee.auto.confirming')
-                        : candidates.length > 1
-                          ? t('e2ee.auto.authorizeSelected', { count: chosenIds.length })
-                          : t('e2ee.auto.authorize')}
-                    </Button>
-                  ) : (
-                    <Button
-                      xstyle={themeStyles.row5}
-                      data-testid="e2ee-approval-check"
-                      disabled={
-                        Boolean(busy) ||
-                        current.phase !== 'waiting' ||
-                        error?.kind === 'refused' ||
-                        !code.trim() ||
-                        currentSecondsLeft === 0
-                      }
-                      onClick={() => void verify()}
-                    >
-                      {t('e2ee.accountPair.approve.check')}
-                    </Button>
-                  )}
-                </div>
-                {(error?.kind === 'retry' || error?.kind === 'refused') && (
-                  <p
-                    id="e2ee-approval-code-error"
-                    role="alert"
-                    {...stylex.props(themeStyles.footerError)}
-                  >
-                    {t(error.key)}
-                  </p>
-                )}
-                {error?.kind === 'refused' && (
-                  <Button variant="secondary" onClick={later}>
-                    {t('common.close')}
-                  </Button>
+                  </>
                 )}
               </div>
-            )}
+              {current && (
+                <div {...stylex.props(themeStyles.dialogFooter)}>
+                  {error?.kind === 'refused' ? (
+                    <Button variant="secondary" xstyle={themeStyles.row5} onClick={later}>
+                      {t('common.close')}
+                    </Button>
+                  ) : (
+                    <>
+                      <Button
+                        variant="secondary"
+                        tone="destructive"
+                        disabled={Boolean(busy)}
+                        onClick={() => void act(false)}
+                      >
+                        {t('e2ee.auto.notMine')}
+                      </Button>
+                      {verified ? (
+                        <Button
+                          // Grow only beside "not mine": in the stacked phone layout a
+                          // zero flex-basis would override the button height and crush it.
+                          xstyle={themeStyles.row5}
+                          data-testid="e2ee-approval-authorize"
+                          disabled={
+                            Boolean(busy) || current.phase !== 'waiting' || currentSecondsLeft === 0
+                          }
+                          onClick={() => void act(true)}
+                        >
+                          {busy
+                            ? t('e2ee.auto.confirming')
+                            : candidates.length > 1
+                              ? t('e2ee.auto.authorizeSelected', { count: chosenIds.length })
+                              : t('e2ee.auto.authorize')}
+                        </Button>
+                      ) : (
+                        <Button
+                          xstyle={themeStyles.row5}
+                          data-testid="e2ee-approval-check"
+                          disabled={
+                            Boolean(busy) ||
+                            current.phase !== 'waiting' ||
+                            !code.trim() ||
+                            currentSecondsLeft === 0
+                          }
+                          onClick={() => void verify()}
+                        >
+                          {t('e2ee.accountPair.approve.check')}
+                        </Button>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
+            </KeepWhileClosing>
           </PrivatePairingSurface>
         </Dialog.Content>
       </Dialog.Root>
@@ -1465,30 +1427,12 @@ function E2eeAutomaticPairingInboxHost({
   );
 }
 
+/** Approving from further up, a person would not see why it failed. */
+const scrollIntoView = (element: HTMLElement | null) =>
+  element?.scrollIntoView?.({ block: 'nearest' });
+
 const themeStyles = stylex.create({
-  linkedTitle: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: appSpace[2],
-    margin: 0,
-    fontWeight: 500,
-    color: uiColors.label,
-  },
-  workspaceList: {
-    listStyle: 'none',
-    margin: 0,
-    padding: 0,
-    display: 'flex',
-    flexDirection: 'column',
-    gap: appSpace[1],
-  },
-  workspaceRow: { display: 'flex', alignItems: 'center', gap: appSpace[2] },
-  // Aligned with the names beside the checkboxes below it.
-  ownRow: {
-    minHeight: field.boxSize,
-    paddingInlineStart: `calc(${field.boxSize} + ${appSpace[2]})`,
-  },
-  scanShortcut: { alignSelf: 'center' },
+  scanShortcut: { alignSelf: 'center', maxWidth: '100%', height: 'auto', whiteSpace: 'normal' },
   codeAlternatives: {
     display: 'flex',
     flexDirection: 'column',
@@ -1629,111 +1573,64 @@ const themeStyles = stylex.create({
     overflowY: 'auto',
     display: 'flex',
     flexDirection: 'column',
-    gap: appSpace[3],
-    paddingTop: '18px',
-    paddingInline: '20px',
-    paddingBottom: '14px',
+    gap: dialogTokens.gap,
+    padding: dialogTokens.padding,
   },
-  dialogHeader: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: appSpace[1],
-  },
-  headerRight: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: appSpace[2],
-  },
-  expiryInline: {
-    fontSize: uiText.footnoteSize,
-    lineHeight: uiText.footnoteLeading,
-    color: uiColors.secondaryLabel,
-    fontVariantNumeric: 'tabular-nums',
-  },
-  infoStrip: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: appSpace[2],
-    paddingBlock: '10px',
-    paddingInline: '12px',
-    borderRadius: uiRadius.medium,
-    cornerShape: uiCorner.shape,
-    backgroundColor: uiColors.secondaryBackground,
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: uiColors.separator,
-  },
-  infoRow: {
-    display: 'flex',
-    alignItems: 'flex-start',
-    gap: appSpace[2],
-  },
-  infoIcon: {
-    flexShrink: 0,
-    marginTop: '2px',
-    color: uiColors.secondaryLabel,
-  },
-  infoMeta: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: '2px',
-    minWidth: 0,
-  },
-  infoPrimary: {
-    fontSize: uiText.subheadlineSize,
-    lineHeight: uiText.subheadlineLeading,
-    fontWeight: 600,
-    color: uiColors.label,
-  },
-  infoWorkspace: {
-    fontSize: uiText.footnoteSize,
-    lineHeight: uiText.footnoteLeading,
-    fontWeight: 600,
-    color: uiColors.label,
-  },
+  expiryInline: { fontVariantNumeric: 'tabular-nums' },
   infoSecondary: {
     fontSize: uiText.captionSize,
     lineHeight: uiText.captionLeading,
     color: uiColors.secondaryLabel,
   },
-  infoDivider: {
-    height: '1px',
-    backgroundColor: uiColors.separator,
-  },
-  infoScope: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: '2px',
-  },
   tabPanel: {
     paddingTop: appSpace[2],
   },
-  codeForm: {
-    marginBlock: appSpace[1],
-  },
-  scopeFootnote: {
-    margin: 0,
-    fontSize: uiText.captionSize,
-    lineHeight: uiText.captionLeading,
-    color: uiColors.secondaryLabel,
-  },
-  dialogFooter: {
-    flexShrink: 0,
+  approvalTitle: {
     display: 'flex',
-    flexDirection: 'column',
-    gap: appSpace[2],
-    paddingBlock: '14px',
-    paddingInline: '20px',
-    borderTopWidth: '1px',
-    borderTopStyle: 'solid',
-    borderTopColor: uiColors.separator,
-    backgroundColor: uiColors.elevatedBackground,
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: appSpace[3],
   },
-  footerError: {
+  // Its words end where the text below does, and the title keeps its own line height.
+  later: {
+    flexShrink: 0,
+    marginBlock: `calc(-1 * ${appSpace[1]})`,
+    marginInlineEnd: `calc(-1 * ${appSpace[2.5]})`,
+  },
+  approvalScope: { display: 'flex', flexDirection: 'column', gap: appSpace[2] },
+  approvalNote: {
     margin: 0,
     fontSize: uiText.footnoteSize,
     lineHeight: uiText.footnoteLeading,
-    color: uiColors.destructive,
+    color: uiColors.secondaryLabel,
+    textWrap: 'pretty',
+  },
+  codeForm: { display: 'flex', flexDirection: 'column', gap: appSpace[1.5] },
+  codeLabel: {
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    fontWeight: 500,
+  },
+  // Room for two lines, so an answer to the code moves nothing below it.
+  codeResult: { minHeight: `calc(2 * ${uiText.footnoteLeading})` },
+  codeError: { color: uiColors.destructive },
+  codeChecked: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: appSpace[1],
+    margin: 0,
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
+    color: uiColors.success,
+  },
+  hidden: { visibility: 'hidden' },
+  dialogFooter: {
+    flexShrink: 0,
+    display: 'flex',
+    flexDirection: { default: 'column-reverse', '@media (min-width: 640px)': 'row' },
+    gap: appSpace[2],
+    paddingBlockEnd: dialogTokens.padding,
+    paddingInline: dialogTokens.padding,
   },
   column2: {
     marginInline: 'auto',
@@ -1843,22 +1740,12 @@ const themeStyles = stylex.create({
   },
   copy4: { fontSize: uiText.titleSize, lineHeight: 1.375 },
   spaced5: { marginTop: appSpace[4] },
-  row4: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    fontSize: uiText.footnoteSize,
-    lineHeight: uiText.footnoteLeading,
-    color: uiColors.secondaryLabel,
-  },
   copy5: {
     marginTop: appSpace[2],
     fontSize: uiText.subheadlineSize,
     lineHeight: uiText.subheadlineLeading,
     fontWeight: 500,
   },
-  spaced6: { marginTop: appSpace[2] },
-  layout5: { marginBlock: appSpace[5] },
   panel6: {
     aspectRatio: '1',
     width: '100%',
@@ -1866,18 +1753,6 @@ const themeStyles = stylex.create({
     cornerShape: uiCorner.shape,
     backgroundColor: uiColors.secondaryBackground,
     objectFit: 'cover',
-  },
-  copy6: {
-    marginBottom: appSpace[2],
-    display: 'block',
-    fontSize: uiText.subheadlineSize,
-    lineHeight: uiText.subheadlineLeading,
-  },
-  copy7: {
-    marginTop: appSpace[2],
-    fontSize: uiText.subheadlineSize,
-    lineHeight: uiText.subheadlineLeading,
-    color: uiColors.destructive,
   },
   panel7: {
     borderRadius: uiRadius.large,
@@ -1891,11 +1766,6 @@ const themeStyles = stylex.create({
     fontSize: uiText.footnoteSize,
     lineHeight: uiText.footnoteLeading,
     color: uiColors.secondaryLabel,
-  },
-  column4: {
-    display: 'flex',
-    flexDirection: { default: 'column-reverse', '@media (min-width: 640px)': 'row' },
-    gap: appSpace[2],
   },
   row5: { flex: { default: null, '@media (min-width: 640px)': '1 1 0%' } },
   hint19: {
