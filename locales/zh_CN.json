@@ -2506,7 +2506,6 @@
   "organization.continueToCheckout": "继续前往结账",
   "organization.createNew": "创建新工作区",
   "organization.createNewWorkspace": "创建新工作区",
-  "organization.createNewWorkspaceDescription": "创建一个新的工作区",
   "organization.createPlusWorkspaceDescription": "免费工作区额度已满。\n此工作区将在完成结账后激活。",
   "organization.mobileWorkspaceLimitReachedDescription": "已达到工作区创建上限，暂时无法在移动端创建新工作区。",
   "organization.mobileWorkspaceLimitReachedTitle": "已达到工作区上限",

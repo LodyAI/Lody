@@ -2336,7 +2336,6 @@
   "organization.continueToCheckout": "결제로 계속하기",
   "organization.createNew": "새 워크스페이스 만들기",
   "organization.createNewWorkspace": "새 워크스페이스 만들기",
-  "organization.createNewWorkspaceDescription": "새 워크스페이스를 만듭니다",
   "organization.createPlusWorkspaceDescription": "무료 워크스페이스 한도에 도달했습니다. 이 워크스페이스는 결제 후 활성화됩니다.",
   "organization.mobileWorkspaceLimitReachedDescription": "워크스페이스 한도에 도달했습니다. 모바일 앱에서는 새 워크스페이스를 만들 수 없습니다.",
   "organization.mobileWorkspaceLimitReachedTitle": "워크스페이스 한도 도달",

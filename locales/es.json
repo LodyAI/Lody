@@ -2336,7 +2336,6 @@
   "organization.continueToCheckout": "Continuar al pago",
   "organization.createNew": "Crear nuevo espacio de trabajo",
   "organization.createNewWorkspace": "Crear nuevo espacio de trabajo",
-  "organization.createNewWorkspaceDescription": "Crea un nuevo espacio de trabajo",
   "organization.createPlusWorkspaceDescription": "Alcanzaste el límite de espacios de trabajo gratuitos. Este espacio de trabajo se activará después del pago.",
   "organization.mobileWorkspaceLimitReachedDescription": "Alcanzaste el límite de espacios de trabajo. No se pueden crear nuevos espacios de trabajo desde la aplicación móvil.",
   "organization.mobileWorkspaceLimitReachedTitle": "Límite de espacios de trabajo alcanzado",

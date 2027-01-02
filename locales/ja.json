@@ -2336,7 +2336,6 @@
   "organization.continueToCheckout": "お支払いへ進む",
   "organization.createNew": "新しいワークスペースを作成",
   "organization.createNewWorkspace": "新しいワークスペースを作成",
-  "organization.createNewWorkspaceDescription": "新しいワークスペースを作成します",
   "organization.createPlusWorkspaceDescription": "無料ワークスペースの上限に達しています。このワークスペースはお支払い完了後に有効になります。",
   "organization.mobileWorkspaceLimitReachedDescription": "ワークスペースの上限に達しました。モバイルアプリでは新しいワークスペースを作成できません。",
   "organization.mobileWorkspaceLimitReachedTitle": "ワークスペースの上限に達しました",

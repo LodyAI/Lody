@@ -2506,7 +2506,6 @@
   "organization.continueToCheckout": "Continue to checkout",
   "organization.createNew": "Create workspace",
   "organization.createNewWorkspace": "Create new workspace",
-  "organization.createNewWorkspaceDescription": "Create a new workspace",
   "organization.createPlusWorkspaceDescription": "Your free workspace limit is full. This workspace will activate after checkout.",
   "organization.mobileWorkspaceLimitReachedDescription": "You have reached the workspace limit. New workspaces cannot be created in the mobile app.",
   "organization.mobileWorkspaceLimitReachedTitle": "Workspace limit reached",
