@@ -967,14 +967,72 @@ fn duration_ms_u64(duration: Duration) -> u64 {
 fn resolve_startup_runner_state(
     existing: Option<RunnerStateRecord>,
     initial_release: ReleaseSpec,
+    verify_candidate: impl FnOnce(&ReleaseSpec) -> PortResult<()>,
+    now_ms: i64,
 ) -> RunnerStateRecord {
     match existing {
         Some(mut existing) => {
             match effective_release_state(&existing) {
-                ReleaseState::Probation { candidate, .. } => {
-                    // Honor an in-flight probation across runner restarts so short_exits and
-                    // previous release are never overwritten by the stable binary path.
-                    existing.current_release = candidate;
+                ReleaseState::Probation {
+                    candidate,
+                    previous,
+                    short_exits,
+                } => {
+                    let matches_previous = initial_release
+                        .sha256_hex
+                        .eq_ignore_ascii_case(&previous.sha256_hex);
+                    let matches_candidate = initial_release
+                        .sha256_hex
+                        .eq_ignore_ascii_case(&candidate.sha256_hex);
+                    if !matches_previous && !matches_candidate {
+                        // A brand-new binary installed over the stable path during probation
+                        // (e.g. user reran install.sh) takes precedence and becomes Proven.
+                        lody_telemetry::tracing::info!(
+                            version = %initial_release.version,
+                            "manual release detected during probation; running it as proven"
+                        );
+                        existing.current_release = initial_release.clone();
+                        existing.last_healthy_release = Some(initial_release.clone());
+                        existing.release_state = Some(ReleaseState::Proven {
+                            current: initial_release,
+                        });
+                    } else if let Err(err) = verify_candidate(&candidate) {
+                        let op_id = existing
+                            .last_outcome
+                            .as_ref()
+                            .map(|o| o.operation_id.clone())
+                            .unwrap_or_else(|| "probation".to_string());
+                        lody_telemetry::tracing::warn!(
+                            candidate_version = %candidate.version,
+                            previous_version = %previous.version,
+                            error = %err.message,
+                            "probation candidate missing or invalid on startup; rolling back to previous"
+                        );
+                        existing.current_release = previous.clone();
+                        existing.last_healthy_release = Some(previous.clone());
+                        existing.release_state = Some(ReleaseState::Proven {
+                            current: previous.clone(),
+                        });
+                        existing.last_outcome = Some(UpgradeOutcomeRecord {
+                            operation_id: op_id,
+                            outcome: UpgradeOutcomeKind::RolledBack,
+                            running_version: previous.version,
+                            reason: Some(format!(
+                                "probation candidate unavailable or invalid on startup: {}",
+                                err.message
+                            )),
+                            recorded_at_ms: now_ms,
+                        });
+                    } else {
+                        // Honor an in-flight probation across runner restarts so short_exits and
+                        // previous release are never overwritten by the stable binary path.
+                        existing.current_release = candidate.clone();
+                        existing.release_state = Some(ReleaseState::Probation {
+                            candidate,
+                            previous,
+                            short_exits,
+                        });
+                    }
                 }
                 ReleaseState::Proven { .. } => {
                     // With no upgrade pending, always run the binary the user started (e.g. after a
@@ -1037,6 +1095,8 @@ where
     let mut active_child: Option<(C, MonotonicMs)> =
         Some((initial_child, clock.now_monotonic_ms()));
     let mut pending_restart_at: Option<MonotonicMs> = None;
+    let mut next_promote_retry_at: Option<MonotonicMs> = None;
+    let mut promote_retry_attempts: u32 = 0;
 
     loop {
         if let Ok(Some(disk_state)) = load_runner_state(data_dir)
@@ -1057,6 +1117,8 @@ where
             // PreparationFailed while already in crash backoff), resume
             // respawning the current release instead of idling with no child.
             pending_restart_at = active_child.is_none().then(|| clock.now_monotonic_ms());
+            next_promote_retry_at = None;
+            promote_retry_attempts = 0;
             tracker.reset();
             continue;
         }
@@ -1067,21 +1129,39 @@ where
                     let now = clock.now_monotonic_ms();
                     let uptime_ms = now.elapsed_since(*started_at);
                     let healthy_ms = duration_ms_u64(policy.healthy_run_duration);
+                    let retry_due = next_promote_retry_at
+                        .is_none_or(|retry_at| now.as_u64() >= retry_at.as_u64());
                     if uptime_ms >= healthy_ms
+                        && retry_due
                         && let Some(ReleaseState::Probation { candidate, .. }) =
                             state.release_state.clone()
                     {
-                        lody_telemetry::tracing::info!(
-                            version = %candidate.version,
-                            uptime_ms,
-                            "probation release stayed healthy; promoting to proven"
-                        );
-                        if let Err(err) = promote_release(state, &candidate) {
-                            lody_telemetry::tracing::warn!(
-                                version = %candidate.version,
-                                error = %err.message,
-                                "failed to promote probation release; will retry"
-                            );
+                        match promote_release(state, &candidate) {
+                            Ok(()) => {
+                                lody_telemetry::tracing::info!(
+                                    version = %candidate.version,
+                                    uptime_ms,
+                                    "probation release stayed healthy; promoted to proven"
+                                );
+                                next_promote_retry_at = None;
+                                promote_retry_attempts = 0;
+                            }
+                            Err(err) => {
+                                let min_ms = duration_ms_u64(policy.min_retry_delay);
+                                let max_ms = duration_ms_u64(policy.max_retry_delay).max(min_ms);
+                                let delay_ms = min_ms
+                                    .saturating_mul(1u64 << promote_retry_attempts.min(16))
+                                    .min(max_ms);
+                                promote_retry_attempts = promote_retry_attempts.saturating_add(1);
+                                next_promote_retry_at = Some(now.add_ms(delay_ms));
+                                lody_telemetry::tracing::warn!(
+                                    version = %candidate.version,
+                                    attempt = promote_retry_attempts,
+                                    delay_ms,
+                                    error = %err.message,
+                                    "failed to promote probation release; backing off before retry"
+                                );
+                            }
                         }
                     }
                 }
@@ -1238,6 +1318,8 @@ where
                         version = %state.current_release.version,
                         "restarted supervised daemon"
                     );
+                    next_promote_retry_at = None;
+                    promote_retry_attempts = 0;
                     active_child = Some((child, now));
                 }
                 Err(err) => {
@@ -1341,7 +1423,12 @@ pub fn run_daemon_runner_foreground(
         executable_path: current_exe.to_path_buf(),
         sha256_hex,
     };
-    let mut state = resolve_startup_runner_state(load_runner_state(data_dir)?, initial_release);
+    let mut state = resolve_startup_runner_state(
+        load_runner_state(data_dir)?,
+        initial_release,
+        verify_release_binary,
+        clock.now_epoch_ms().as_i64(),
+    );
     state.paired_workspace = paired_workspace.map(str::to_owned);
     state.supervisor_pid = Some(supervisor_pid);
     save_runner_state(data_dir, &state)?;
@@ -1979,7 +2066,8 @@ mod tests {
             Some(previous.version.as_str())
         );
 
-        // 3. Startup honors Probation state instead of resetting to stable binary.
+        // 3. Startup honors Probation state when initial_release matches previous or candidate
+        //    and candidate passes verification.
         let probation_state = RunnerStateRecord {
             current_release: candidate.clone(),
             last_healthy_release: Some(previous.clone()),
@@ -1993,12 +2081,140 @@ mod tests {
                 short_exits: 2,
             }),
         };
-        let resolved = resolve_startup_runner_state(Some(probation_state), previous);
+        let resolved = resolve_startup_runner_state(
+            Some(probation_state.clone()),
+            previous.clone(),
+            |_| Ok(()),
+            1_000,
+        );
         assert_eq!(resolved.current_release, candidate);
         assert!(matches!(
             resolved.release_state,
             Some(ReleaseState::Probation { short_exits: 2, .. })
         ));
+
+        // 4. Manual reinstall (sha matches neither previous nor candidate) takes over as Proven.
+        let manual = ReleaseSpec {
+            version: "0.126.0".to_string(),
+            executable_path: PathBuf::from("/synthetic/manual"),
+            sha256_hex: "c".repeat(64),
+        };
+        let resolved_manual = resolve_startup_runner_state(
+            Some(probation_state.clone()),
+            manual.clone(),
+            |_| Err(PortError::new(PortErrorKind::NotFound, "should not check")),
+            2_000,
+        );
+        assert_eq!(resolved_manual.current_release, manual);
+        assert_eq!(resolved_manual.last_healthy_release, Some(manual.clone()));
+        assert_eq!(
+            resolved_manual.release_state,
+            Some(ReleaseState::Proven { current: manual })
+        );
+
+        // 5. Missing or invalid candidate during probation falls back to previous with reason.
+        let resolved_bad = resolve_startup_runner_state(
+            Some(probation_state),
+            previous.clone(),
+            |_| Err(PortError::new(PortErrorKind::Conflict, "sha mismatch")),
+            3_000,
+        );
+        assert_eq!(resolved_bad.current_release, previous);
+        assert_eq!(
+            resolved_bad.release_state,
+            Some(ReleaseState::Proven {
+                current: previous.clone()
+            })
+        );
+        let outcome = resolved_bad.last_outcome.expect("rollback outcome");
+        assert_eq!(outcome.outcome, UpgradeOutcomeKind::RolledBack);
+        assert_eq!(outcome.running_version, previous.version);
+        assert!(
+            outcome
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("sha mismatch"))
+        );
+        assert_eq!(outcome.recorded_at_ms, 3_000);
+    }
+
+    #[test]
+    fn probation_promotion_failures_back_off_instead_of_retrying_every_poll() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let clock = VirtualClock::new(1_760_000_000_000);
+        let previous = ReleaseSpec {
+            version: "0.124.0".to_string(),
+            executable_path: PathBuf::from("/synthetic/v1"),
+            sha256_hex: "a".repeat(64),
+        };
+        let candidate = ReleaseSpec {
+            version: "0.125.0".to_string(),
+            executable_path: PathBuf::from("/synthetic/v2"),
+            sha256_hex: "b".repeat(64),
+        };
+        let mut state = RunnerStateRecord {
+            current_release: candidate.clone(),
+            last_healthy_release: Some(previous.clone()),
+            pending_upgrade: None,
+            last_outcome: None,
+            supervisor_pid: None,
+            paired_workspace: None,
+            release_state: Some(ReleaseState::Probation {
+                candidate: candidate.clone(),
+                previous,
+                short_exits: 0,
+            }),
+        };
+        let policy = CrashRestartPolicy {
+            min_retry_delay: Duration::from_secs(2),
+            max_retry_delay: Duration::from_secs(4),
+            healthy_run_duration: Duration::from_secs(1),
+            crash_window: Duration::from_secs(300),
+            crash_threshold: 5,
+            poll_interval: Duration::from_secs(1),
+        };
+        let mut attempt_times = Vec::new();
+        // Run ticks at t=0,1,2,3,4,5,6,7,8 then clean exit at t=9:
+        // t=0: uptime=0 (<1s)
+        // t=1: attempt 1 fails -> backoff 2s (next due t=3)
+        // t=2: skipped
+        // t=3: attempt 2 fails -> backoff 4s (next due t=7)
+        // t=4,5,6: skipped
+        // t=7: attempt 3 succeeds!
+        // t=8: already Proven, skipped
+        let res = supervise_daemon_loop(
+            tmp.path(),
+            &mut state,
+            ScriptedChild::new(
+                std::iter::repeat_n(ChildPoll::Running, 9)
+                    .chain(std::iter::once(ChildPoll::CleanExit)),
+            ),
+            policy,
+            &clock,
+            |_spec| unreachable!("no respawn"),
+            |_state, _child, _op| unreachable!("no upgrade"),
+            |st, proven| {
+                let now_ms = clock.now_monotonic_ms().as_u64();
+                attempt_times.push(now_ms);
+                if attempt_times.len() < 3 {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "transient disk error",
+                    ));
+                }
+                st.release_state = Some(ReleaseState::Proven {
+                    current: proven.clone(),
+                });
+                Ok(())
+            },
+            |d| clock.advance_ms(duration_ms_u64(d)),
+        );
+        assert!(res.is_ok());
+        assert_eq!(attempt_times, vec![1_000, 3_000, 7_000]);
+        assert_eq!(
+            state.release_state,
+            Some(ReleaseState::Proven { current: candidate })
+        );
     }
 
     #[test]
