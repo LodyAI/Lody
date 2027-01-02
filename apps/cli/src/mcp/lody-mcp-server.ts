@@ -6867,6 +6867,7 @@ export function buildSessionToolServer(
     readDelegatedAttachmentTurn,
     dispatchChildSession: async (spawnInput) => {
       const parsedArgs = SessionCreateRuntimeInputSchema.parse({
+        operationId: `ticket_dispatch_${randomUUID()}`,
         title: spawnInput.title,
         prompt: spawnInput.prompt,
         ...(spawnInput.machineId ? { machineId: spawnInput.machineId } : {}),
