@@ -5328,8 +5328,12 @@ export class MessageHandler {
               error: result.error,
             };
           },
-          getSessionLiveStatus: async ({ sessionId, includeActivity }) =>
-            await this.readSessionLiveStatus(sessionId, includeActivity === true),
+          getSessionLiveStatus: async ({ sessionId, includeActivity, includeActiveTurnId }) =>
+            await this.readSessionLiveStatus(
+              sessionId,
+              includeActivity === true,
+              includeActiveTurnId === true
+            ),
           withdrawSessionInput: async ({ userId, ...args }) =>
             await this.withdrawSessionInputWithAccessCheck(args, userId),
           steerSession: async (args) => await this.steerSessionWithAccessCheck(args),
@@ -10459,12 +10463,15 @@ export class MessageHandler {
 
   private async readSessionLiveStatus(
     sessionId: SessionId,
-    includeActivity = false
+    includeActivity = false,
+    includeActiveTurnId = false
   ): Promise<import('@lody/loro-streams-rpc').LoroSessionLiveStatusRpcResponse> {
     const activity = includeActivity ? await this.readSessionLiveActivity(sessionId) : undefined;
+    const execution = this.executionService.getExecutionSnapshot(sessionId);
+    const activeTurnId = includeActiveTurnId ? execution.activeTurnId?.trim() : undefined;
     const liveStatus = resolveSessionLiveStatus({
       presence: this.sessionActivePresence.getStatus(sessionId),
-      execution: this.executionService.getExecutionSnapshot(sessionId),
+      execution,
       hasPendingDispatch: this.sessionDispatchWatcher.hasPendingDispatch(sessionId),
     });
     return {
@@ -10475,6 +10482,7 @@ export class MessageHandler {
       ...liveStatus,
       observedAtMs: getServerNow(),
       ...(activity ? { activity } : {}),
+      ...(activeTurnId ? { activeTurnId } : {}),
     };
   }
 
@@ -10584,7 +10592,8 @@ export class MessageHandler {
       case 'session/live-status':
         return await this.readSessionLiveStatus(
           request.params.sessionId as SessionId,
-          request.params.includeActivity === true
+          request.params.includeActivity === true,
+          request.params.includeActiveTurnId === true
         );
       case 'file/download-chunk':
         await assertOwner(request.params.sessionId as SessionId);

@@ -39,9 +39,10 @@ import {
   normalizeMcpServerIdSelection,
   resolveSessionConversationConfig,
 } from '@lody/shared';
-import type {
-  SessionLiveActivity,
-  SessionLiveStatusResponse,
+import {
+  SessionLiveStatusResponseSchema,
+  type SessionLiveActivity,
+  type SessionLiveStatusResponse,
 } from '@lody/shared/local-machine-rpc';
 import {
   getMachineRoomId,
@@ -7179,7 +7180,7 @@ export async function cancelSessionTurn(args: {
   operationCancel?: boolean;
 }) {
   const { auth, workspaceId, manager, sessionId } = args;
-  await syncSessionReadData(manager, sessionId, undefined, `session.cancel:${sessionId}`);
+  await syncWorkspaceMetaForRead(manager, `session.cancel:${sessionId}:meta`);
   const session = await resolveSessionMetaOrThrow(manager, sessionId);
   await assertMachineAccess({
     auth,
@@ -7188,54 +7189,189 @@ export async function cancelSessionTurn(args: {
     requester: resolveSessionRequester(auth),
     localProjectId: session.project?.kind === 'local' ? session.project.localProjectId : undefined,
   });
-  // Already-stopped cancellation stays idempotent even when the daemon is offline.
-  const turnId = await resolveRunningAssistantTurnId(manager, sessionId);
-  if (!turnId) return { ok: true as const, sessionId, alreadyStopped: true as const };
   const expectedTurnId = normalizeCliValue(args.turnId);
-  if (expectedTurnId && turnId !== expectedTurnId)
-    return {
-      ok: true as const,
-      sessionId,
-      alreadyStopped: true as const,
-      expectedTurnId,
-      activeTurnId: turnId,
-    };
-
-  await ensureTargetMachineNotOffline({
+  const machine = await manager.repo.getDocMeta(getMachineRoomId(session.machineId));
+  const { localHost } = await resolveDaemonTarget({
     auth,
     workspaceId,
     machineId: session.machineId,
     manager,
   });
 
-  const machine = await manager.repo.getDocMeta(getMachineRoomId(session.machineId));
+  const alreadyStoppedIfMismatched = (activeTurnId: string | undefined) => {
+    if (!activeTurnId) {
+      return { ok: true as const, sessionId, alreadyStopped: true as const };
+    }
+    if (expectedTurnId && activeTurnId !== expectedTurnId) {
+      return {
+        ok: true as const,
+        sessionId,
+        alreadyStopped: true as const,
+        expectedTurnId,
+        activeTurnId,
+      };
+    }
+    return undefined;
+  };
+
+  const resolveTurnIdFromSessionDoc = async (): Promise<string | undefined> => {
+    await syncDocForRead(manager, getSessionRoomId(sessionId), `session.cancel:${sessionId}:doc`);
+    return await resolveRunningAssistantTurnId(manager, sessionId);
+  };
+
+  const ensureOnlineOrAlreadyStopped = async () => {
+    try {
+      await ensureTargetMachineNotOffline({
+        auth,
+        workspaceId,
+        machineId: session.machineId,
+        manager,
+      });
+      return undefined;
+    } catch (error) {
+      if (error instanceof MachineOfflineError) {
+        // Already-stopped cancellation stays idempotent even when the daemon is offline.
+        // Only trust synced session history here; never mistake an unsynced empty cache for stopped.
+        let syncedTurnId: string | undefined;
+        try {
+          syncedTurnId = await resolveTurnIdFromSessionDoc();
+        } catch {
+          throw error;
+        }
+        const stopped = alreadyStoppedIfMismatched(syncedTurnId);
+        if (stopped) return stopped;
+      }
+      throw error;
+    }
+  };
+
+  const resolveTurnIdFromLiveResponse = async (live: SessionLiveStatusResponse | null) => {
+    if (!live) {
+      throw new Error(`Machine ${session.machineId} did not answer the live-status request.`);
+    }
+    if (!live.success) {
+      throw new Error(live.error ?? `Failed to inspect live status for ${sessionId}.`);
+    }
+    if (live.activeTurnId) {
+      const stopped = alreadyStoppedIfMismatched(live.activeTurnId);
+      return stopped
+        ? { kind: 'stopped' as const, result: stopped }
+        : { kind: 'turn' as const, turnId: live.activeTurnId };
+    }
+    if (live.state === 'unknown') {
+      return {
+        kind: 'stopped' as const,
+        result: { ok: true as const, sessionId, alreadyStopped: true as const },
+      };
+    }
+    const fallbackTurnId = await resolveTurnIdFromSessionDoc();
+    const stopped = alreadyStoppedIfMismatched(fallbackTurnId);
+    return stopped
+      ? { kind: 'stopped' as const, result: stopped }
+      : { kind: 'turn' as const, turnId: fallbackTurnId! };
+  };
+
   const inboxCancel = getSessionCancelProtocolFields(
     machine?.meta,
     uuidV4(),
     !args.operationCancel
   );
-  const response =
-    session.machineId === auth.machineId
-      ? extractCancelResponse(
-          await dispatchLocalControl({
-            type: 'session/cancel',
-            sessionId,
+  const supportsLiveActiveTurn = machineSupportsProtocolCapability(
+    machine?.meta as MachineMeta | undefined,
+    MACHINE_PROTOCOL_CAPABILITIES.sessionLiveActiveTurn
+  );
+
+  let response: ReturnType<typeof extractCancelResponse> | null;
+  if (session.machineId === auth.machineId) {
+    let turnId: string;
+    if (localHost?.readActiveTurnId) {
+      const activeTurnId = localHost.readActiveTurnId(sessionId)?.trim();
+      const stopped = alreadyStoppedIfMismatched(activeTurnId);
+      if (stopped) return stopped;
+      turnId = activeTurnId!;
+    } else {
+      const offlineStopped = await ensureOnlineOrAlreadyStopped();
+      if (offlineStopped) return offlineStopped;
+      if (supportsLiveActiveTurn) {
+        const rawLive = await localMachineRpc(
+          {
             machineId: auth.machineId,
             workspaceId,
-            turnId,
+            method: 'session/live-status',
+            params: { sessionId, includeActiveTurnId: true },
+          },
+          { timeoutMs: 10_000 }
+        );
+        const parsedLive = SessionLiveStatusResponseSchema.safeParse(rawLive);
+        if (!parsedLive.success) {
+          throw new Error(
+            `Invalid session/live-status response from local CLI daemon for ${sessionId}.`
+          );
+        }
+        const resolved = await resolveTurnIdFromLiveResponse(parsedLive.data);
+        if (resolved.kind === 'stopped') return resolved.result;
+        turnId = resolved.turnId;
+      } else {
+        const docTurnId = await resolveTurnIdFromSessionDoc();
+        const stopped = alreadyStoppedIfMismatched(docTurnId);
+        if (stopped) return stopped;
+        turnId = docTurnId!;
+      }
+    }
+    response = extractCancelResponse(
+      await dispatchLocalControl({
+        type: 'session/cancel',
+        sessionId,
+        machineId: auth.machineId,
+        workspaceId,
+        turnId,
+        ...inboxCancel,
+      })
+    );
+  } else {
+    const offlineStopped = await ensureOnlineOrAlreadyStopped();
+    if (offlineStopped) return offlineStopped;
+
+    if (supportsLiveActiveTurn) {
+      const outcome = await withMachineRpcClient(
+        { auth, workspaceId, control: { session, manager }, machineId: session.machineId },
+        async (client) => {
+          const live = await client.requestSessionLiveStatus({
+            sessionId,
+            timeoutMs: 10_000,
+            includeActiveTurnId: true,
+          });
+          const resolved = await resolveTurnIdFromLiveResponse(live);
+          if (resolved.kind === 'stopped') {
+            return resolved;
+          }
+          const cancelResponse = await client.requestSessionCancel({
+            sessionId,
+            turnId: resolved.turnId,
+            timeoutMs: 10_000,
+            ...inboxCancel,
+          });
+          return { kind: 'cancel' as const, response: cancelResponse };
+        }
+      );
+      if (outcome.kind === 'stopped') return outcome.result;
+      response = outcome.response;
+    } else {
+      const docTurnId = await resolveTurnIdFromSessionDoc();
+      const stopped = alreadyStoppedIfMismatched(docTurnId);
+      if (stopped) return stopped;
+      response = await withMachineRpcClient(
+        { auth, workspaceId, control: { session, manager }, machineId: session.machineId },
+        async (client) =>
+          await client.requestSessionCancel({
+            sessionId,
+            turnId: docTurnId!,
+            timeoutMs: 10_000,
             ...inboxCancel,
           })
-        )
-      : await withMachineRpcClient(
-          { auth, workspaceId, control: { session, manager }, machineId: session.machineId },
-          async (client) =>
-            await client.requestSessionCancel({
-              sessionId,
-              turnId,
-              timeoutMs: 10_000,
-              ...inboxCancel,
-            })
-        );
+      );
+    }
+  }
 
   if (!response) {
     throw new Error(`Machine ${session.machineId} did not answer the cancel request.`);
@@ -7304,9 +7440,9 @@ const sessionCancelCommand = new Command('cancel')
         );
         if (options.json) {
           printJson(result);
-        } else if (result.response) {
+        } else if ('response' in result && result.response) {
           console.log(`Cancelled ${sessionId}`);
-        } else if (result.expectedTurnId) {
+        } else if ('expectedTurnId' in result && result.expectedTurnId) {
           console.log(`Target turn ${result.expectedTurnId} is no longer active in ${sessionId}.`);
         } else {
           console.log(`Session ${sessionId} has no active turn.`);
