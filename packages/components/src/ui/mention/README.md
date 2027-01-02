@@ -30,6 +30,9 @@ caret removes the quote and leaves the content. Prose next to a quote carries
 the paragraph gap as padding so it counts toward the editor height. Caret geometry uses each
 paragraph's own line grid. The editor handles continuation only when the owner's
 key handler allows a newline. An empty quote returns to ordinary text.
+After menus and IME composition have finished, Escape clears an empty quote
+line or moves the caret to the first ordinary line after the block, creating
+one when needed. This takes precedence over cancelling a message edit.
 
 ## Single History & Transaction Boundary
 

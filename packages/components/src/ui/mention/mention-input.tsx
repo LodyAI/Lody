@@ -38,6 +38,7 @@ import {
 import {
   $domPointToOffset,
   $ensureMentionCaretTarget,
+  $markdownQuoteExit,
   $offsetToPoint,
   $readComposerValue,
   $readMentionOffsets,
@@ -801,6 +802,7 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
             getSelection: readSelection,
             setSelection: writeSelection,
             isComposing: () => isComposingNow(),
+            isInMarkdownQuote: () => editor.getEditorState().read($markdownQuoteExit) !== null,
             getCaretRect: (offset) => measureCaretRect(editor, element, offset),
             getRangeRects: (start, end) => {
               const range = createDomRange(editor, start, end);
@@ -1085,6 +1087,8 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
   usePlaceholderPaint(element, className, placeholder);
   useRowsChrome(element);
 
+  // The desktop slash hub also owns Escape while open.
+  const menuOpen = context.open || ariaExpandedProp === true || ariaExpandedProp === 'true';
   const onKeyDownPrimitive = React.useCallback(
     (event: React.KeyboardEvent<InputElement>) => {
       const ctx = contextRef.current;
@@ -1098,6 +1102,28 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
       const value = documentRef.current.text;
       const { start: cursorPosition, end: selectionEnd } = readSelection();
       const hasSelection = cursorPosition !== selectionEnd;
+      const hasModifier = event.shiftKey || event.altKey || event.metaKey || event.ctrlKey;
+      if (
+        event.key === 'Escape' &&
+        markdownQuotes &&
+        !event.defaultPrevented &&
+        !hasModifier &&
+        !menuOpen &&
+        !ctx.readonly &&
+        !ctx.disabled &&
+        editor.isEditable() &&
+        !isComposingNow() &&
+        !hasSelection
+      ) {
+        const exit = editor.getEditorState().read($markdownQuoteExit);
+        if (exit) {
+          event.preventDefault();
+          event.stopPropagation();
+          if ('caret' in exit) writeSelection(exit.caret);
+          else dispatchTransaction({ kind: 'splice', history: 'push', ...exit });
+          return;
+        }
+      }
       const horizontalMove = hasSelection ? null : getHorizontalCaretMove(event);
       // WebKit treats Home beside an inline decorator as scrolling. At a
       // line-leading atomic reference, its left edge is the only line start.
@@ -1250,8 +1276,6 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
         return ctx.getEnabledItems().find((item) => item.value === itemValue) ?? null;
       }
 
-      const hasModifier = event.shiftKey || event.altKey || event.metaKey || event.ctrlKey;
-
       /** Descend into the highlighted navigation item, if it is one and not already current. */
       function tryNavigateInto() {
         if (hasSelection || hasModifier) return false;
@@ -1398,7 +1422,15 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
         }
       }
     },
-    [dispatchTransaction, readSelection, writeSelection]
+    [
+      dispatchTransaction,
+      editor,
+      isComposingNow,
+      markdownQuotes,
+      menuOpen,
+      readSelection,
+      writeSelection,
+    ]
   );
 
   // Native, not React: chips render through portals, and React routes a
@@ -1529,7 +1561,7 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
       <div
         role="combobox"
         id={context.inputId}
-        aria-expanded={context.open || ariaExpandedProp === true || ariaExpandedProp === 'true'}
+        aria-expanded={menuOpen}
         aria-controls={context.listId}
         aria-labelledby={context.labelId}
         aria-autocomplete="list"

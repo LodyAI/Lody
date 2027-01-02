@@ -1018,3 +1018,65 @@ test('a hidden Markdown prefix takes one backspace and is replaced with the full
   await expect(quote).toHaveCount(0);
   await expectComposerText(composer, 'plain');
 });
+
+test('Escape keeps the Markdown quote and returns to prose in one undoable step', async ({
+  page,
+}) => {
+  await openQuoteStory(page);
+  const composer = input(page);
+  await composer.press('ControlOrMeta+a');
+  await page.keyboard.type('> first');
+  await composer.press('Escape');
+  await expect(composer).toBeFocused();
+  await expectComposerText(composer, 'first\n');
+  await composer.press('ControlOrMeta+z');
+  await expectComposerText(composer, 'first');
+  await composer.press('Shift+Enter');
+  const lines = composer.locator('[data-markdown-quote]');
+  await expect(lines).toHaveCount(2);
+  await composer.press('Escape');
+  await expect(lines).toHaveText(['first']);
+  await page.keyboard.insertText('Question?');
+  await expectComposerText(composer, 'first\nQuestion?');
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  const bubble = page.locator('[data-user-message-bubble]').last();
+  await expect(bubble.locator('blockquote')).toHaveText('first');
+  await expect(bubble.locator('blockquote + p')).toHaveText('Question?');
+});
+
+test('the landing page lets Escape leave a Markdown quote before moving focus', async ({
+  page,
+}) => {
+  await page.goto('/iframe.html?id=chat-chatlandingview--desktop-keyboard-nav&viewMode=story');
+  const composer = page.locator('[data-lody-composer-input]');
+  await expect(composer).toBeVisible({ timeout: 30_000 });
+  await composer.click();
+  await page.keyboard.type('> quoted');
+  await composer.press('Escape');
+  await expect(composer).toBeFocused();
+  await page.keyboard.insertText('Reply');
+  await expectComposerText(composer, 'quoted\nReply');
+  await expect(composer.locator('[data-markdown-quote]')).toHaveText(['quoted']);
+  await composer.press('Escape');
+  await expect(composer).not.toBeFocused();
+});
+
+test('Escape dismisses mentions before leaving a Markdown quote in the message editor', async ({
+  page,
+}) => {
+  await page.goto('/iframe.html?id=ai-gui-usermessageeditor--with-mentions&viewMode=story');
+  const composer = input(page);
+  await expect(composer).toBeVisible({ timeout: 30_000 });
+  await composer.press('ControlOrMeta+a');
+  await page.keyboard.type('> check @');
+  const menu = page.getByRole('listbox');
+  await expect(menu).toBeVisible();
+  await composer.press('Escape');
+  await expect(menu).toBeHidden();
+  await expectComposerText(composer, 'check @');
+  await page.keyboard.press('Escape');
+  await expect(composer).toBeFocused();
+  await page.keyboard.insertText('After');
+  await expectComposerText(composer, 'check @\nAfter');
+  await expect(composer.locator('[data-markdown-quote]')).toHaveText(['check @']);
+});

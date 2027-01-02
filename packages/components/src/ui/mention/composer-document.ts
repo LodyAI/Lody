@@ -829,6 +829,25 @@ function $quoteAtCaret() {
   return prefix ? { paragraph, prefix, selection } : null;
 }
 
+// Escape leaves the entire block intact, even with the caret in the middle.
+// Reuse the first unquoted line when there is one, without editing the draft.
+export function $markdownQuoteExit(): ComposerSpliceEdit | { caret: number } | null {
+  const quote = $quoteAtCaret();
+  if (!quote) return null;
+  const { paragraph, prefix } = quote;
+  if (!paragraph.getTextContent().trim()) {
+    const start = $paragraphStartOffset(paragraph);
+    return {
+      replaceStart: start - prefix.length,
+      replaceEnd: start + paragraph.getTextContentSize(),
+      text: '',
+    };
+  }
+  let next = paragraph.getNextSibling();
+  while (next && $getState(next, quotePrefix)) next = next.getNextSibling();
+  return $isElementNode(next) ? { caret: $paragraphStartOffset(next) } : { text: '\n' };
+}
+
 function $exitQuote(paragraph: ElementNode) {
   $addUpdateTag(HISTORY_PUSH_TAG);
   $setState(paragraph, quotePrefix, '');
