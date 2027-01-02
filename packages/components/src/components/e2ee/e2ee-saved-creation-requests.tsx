@@ -1,96 +1,74 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronDown } from 'lucide-react';
+import { ChevronDown, MoreHorizontal } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { Alert } from '@lody/ui/alert';
 import { Button } from '@lody/ui/button';
+import { Card } from '@lody/ui/card';
+import { Menu } from '@lody/ui/menu';
 import { Spinner } from '@lody/ui/spinner';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
+import { useSafeAreaCollisionPadding } from '@/hooks/use-safe-area-insets';
 import { AlertDialog } from '@/ui/dialog';
 import type { PendingE2eeRequestLists } from '@/lib/create-e2ee-workspace';
 import type { PendingE2eeWorkspace } from '@/lib/e2ee-workspace-storage';
 
 const styles = stylex.create({
   root: {
-    display: 'flex',
-    flexDirection: 'column',
     gap: space[2],
-    padding: space[3],
-    borderRadius: radius.medium,
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    backgroundColor: colors.secondaryBackground,
-  },
-  title: {
-    margin: 0,
-    fontSize: text.subheadlineSize,
-    fontWeight: 600,
-    color: colors.label,
+    paddingInline: { default: space[6], '@media (max-width: 420px)': space[4] },
   },
   description: {
     margin: 0,
-    fontSize: text.footnoteSize,
-    lineHeight: 1.4,
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
     color: colors.secondaryLabel,
+    textWrap: 'pretty',
   },
   list: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: space[2],
     margin: 0,
     padding: 0,
     listStyleType: 'none',
   },
   row: {
     display: 'flex',
-    flexDirection: 'column',
-    gap: space[2],
-    padding: space[3],
-    borderRadius: radius.medium,
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: colors.separator,
-    backgroundColor: colors.elevatedBackground,
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: space[3],
+    paddingBlock: space[1],
   },
   identity: {
     display: 'flex',
     flexDirection: 'column',
-    gap: '2px',
+    flexGrow: 1,
+    flexBasis: '9rem',
     minWidth: 0,
   },
   name: {
     margin: 0,
-    fontSize: text.subheadlineSize,
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
     fontWeight: 500,
     color: colors.label,
     overflowWrap: 'anywhere',
   },
   slug: {
     margin: 0,
-    fontSize: text.footnoteSize,
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
     color: colors.secondaryLabel,
     overflowWrap: 'anywhere',
   },
   actions: {
     display: 'flex',
-    flexWrap: 'wrap',
-    gap: space[2],
+    gap: space[1],
     alignItems: 'center',
+    marginInlineEnd: `calc(-1 * ${space[2]})`,
   },
   archivedToggle: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: space[1],
     alignSelf: 'flex-start',
-    padding: 0,
-    borderWidth: 0,
-    backgroundColor: 'transparent',
-    color: colors.secondaryLabel,
-    font: 'inherit',
-    fontSize: text.footnoteSize,
-    cursor: 'pointer',
+    marginInlineStart: `calc(-1 * ${space[2]})`,
   },
   chevronOpen: {
     transform: 'rotate(180deg)',
@@ -123,6 +101,7 @@ export function E2eeSavedCreationRequests({
   onDelete,
 }: E2eeSavedCreationRequestsProps) {
   const { t } = useTranslation();
+  const collisionPadding = useSafeAreaCollisionPadding();
   const [archivedOpen, setArchivedOpen] = useState(lists.active.length === 0);
   const [confirmDelete, setConfirmDelete] = useState<PendingE2eeWorkspace | null>(null);
 
@@ -146,7 +125,7 @@ export function E2eeSavedCreationRequests({
             <Button
               type="button"
               size="small"
-              variant="primary"
+              variant="secondary"
               disabled={busy}
               data-testid={`e2ee-creation-resume-${pending.requestId}`}
               onClick={() => onResume(pending)}
@@ -155,47 +134,54 @@ export function E2eeSavedCreationRequests({
               {t('e2ee.create.resume')}
             </Button>
           ) : null}
-          <Button
-            type="button"
-            size="small"
-            variant="secondary"
-            disabled={busy}
-            aria-label={t(
-              archived ? 'e2ee.create.restoreRequestLabel' : 'e2ee.create.archiveRequestLabel',
-              { name: pending.name }
-            )}
-            onClick={() => onArchive(pending, !archived)}
-          >
-            {t(archived ? 'e2ee.create.restoreRequest' : 'e2ee.create.archiveRequest')}
-          </Button>
-          {canDelete ? (
-            <Button
-              type="button"
-              size="small"
-              variant="secondary"
-              tone="destructive"
+          <Menu.Root>
+            <Menu.Trigger
               disabled={busy}
-              data-testid={`e2ee-creation-delete-${pending.requestId}`}
-              aria-label={t('e2ee.create.deleteRequestLabel', { name: pending.name })}
-              onClick={() => setConfirmDelete(pending)}
-            >
-              {isDeleting && <Spinner size="small" />}
-              {isDeleting ? t('e2ee.create.deletingRequest') : t('e2ee.create.deleteRequest')}
-            </Button>
-          ) : null}
+              render={
+                <Button
+                  type="button"
+                  size="small"
+                  variant="ghost"
+                  icon
+                  aria-label={t('e2ee.create.requestActions', { name: pending.name })}
+                  data-testid={`e2ee-creation-more-${pending.requestId}`}
+                >
+                  {isDeleting ? (
+                    <Spinner size="small" label={t('e2ee.create.deletingRequest')} />
+                  ) : (
+                    <MoreHorizontal size={16} aria-hidden="true" />
+                  )}
+                </Button>
+              }
+            />
+            <Menu.Content align="end" width="compact" collisionPadding={collisionPadding}>
+              <Menu.Item onClick={() => onArchive(pending, !archived)}>
+                {t(archived ? 'e2ee.create.restoreRequest' : 'e2ee.create.archiveRequest')}
+              </Menu.Item>
+              {canDelete && (
+                <Menu.Item
+                  tone="destructive"
+                  data-testid={`e2ee-creation-delete-${pending.requestId}`}
+                  onClick={() => setConfirmDelete(pending)}
+                >
+                  {t('e2ee.create.deleteRequest')}
+                </Menu.Item>
+              )}
+            </Menu.Content>
+          </Menu.Root>
         </div>
       </li>
     );
   };
 
   return (
-    <section
+    <Card.Root
+      role="region"
       aria-label={t('e2ee.create.savedRequests')}
       data-testid="e2ee-creation-requests"
-      {...stylex.props(styles.root)}
+      xstyle={styles.root}
     >
-      <p {...stylex.props(styles.title)}>{t('e2ee.create.savedRequests')}</p>
-      <p {...stylex.props(styles.description)}>{t('e2ee.create.pending')}</p>
+      <Card.Title as="h2">{t('e2ee.create.savedRequests')}</Card.Title>
       {error ? (
         <Alert.Root tone="danger">
           <Alert.Description>{error}</Alert.Description>
@@ -208,12 +194,14 @@ export function E2eeSavedCreationRequests({
       ) : null}
       {lists.archived.length > 0 ? (
         <>
-          <button
+          <Button
             type="button"
+            size="small"
+            variant="ghost"
             aria-expanded={archivedOpen}
             data-testid="e2ee-creation-archived-toggle"
             onClick={() => setArchivedOpen((open) => !open)}
-            {...stylex.props(styles.archivedToggle)}
+            xstyle={styles.archivedToggle}
           >
             <ChevronDown
               size={14}
@@ -221,7 +209,7 @@ export function E2eeSavedCreationRequests({
               {...stylex.props(archivedOpen && styles.chevronOpen)}
             />
             {t('e2ee.create.archivedRequests', { count: lists.archived.length })}
-          </button>
+          </Button>
           {archivedOpen ? (
             <>
               <p {...stylex.props(styles.description)}>{t('e2ee.create.archivedHelp')}</p>
@@ -264,6 +252,6 @@ export function E2eeSavedCreationRequests({
           </AlertDialog.Footer>
         </AlertDialog.Content>
       </AlertDialog.Root>
-    </section>
+    </Card.Root>
   );
 }
