@@ -209,6 +209,17 @@ pub(crate) fn plan_ts_executable_schedules(
         }
         if is_connected && !is_ts_schedule_doc_synced(dp.as_ref(), workspace_id, &sched.schedule_id)
         {
+            let doc_room = DataPlaneRoom::Doc {
+                doc_id: format!("schedule-{}", sched.schedule_id),
+            };
+            let sync_status = dp.remote_room_connection_sync_status(workspace_id, &doc_room);
+            lody_telemetry::tracing::warn!(
+                workspace_id = %workspace_id.0,
+                schedule_id = %sched.schedule_id,
+                error_code = "SCHEDULE_DOC_NOT_SYNCED",
+                sync_status = ?sync_status,
+                "ts schedule skipped because schedule doc is not synced yet"
+            );
             continue;
         }
         if ts_sched.message_payload.is_some()
@@ -674,6 +685,13 @@ fn defer_ts_configuration_error(
         obj.insert("nextAttemptAt".to_string(), json!(next_retry));
     }
     record_wake(Some(next_retry));
+    lody_telemetry::tracing::warn!(
+        run_key = %run_key,
+        error_code = %error_code,
+        next_wake_ms = next_retry,
+        retry_delay_ms = TS_CONFIG_RETRY_DELAY_MS,
+        "ts schedule run deferred to retry_wait"
+    );
     mark_run_state(
         runtime,
         run_key,
@@ -981,6 +999,14 @@ pub(crate) async fn process_ts_active_run(
         )
         .await
     {
+        lody_telemetry::tracing::warn!(
+            workspace_id = %workspace_id.0,
+            schedule_id = %run.schedule_id,
+            run_key = %run.run_key,
+            error_code = "OWNER_OR_AGENT_UNAVAILABLE",
+            next_wake_ms = now_ms.saturating_add(TS_CONFIG_RETRY_DELAY_MS),
+            "ts schedule deferred by connected member access check"
+        );
         defer_ts_configuration_error_async(
             runtime,
             &run.run_key,
@@ -1207,6 +1233,16 @@ pub(crate) async fn process_ts_active_run(
         )? {
             DestinationTargetCheck::Ready { session_meta } => session_meta,
             DestinationTargetCheck::Busy => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %ws.0,
+                    schedule_id = %run_c.schedule_id,
+                    run_key = %run_c.run_key,
+                    session_id = %target_session_id.0,
+                    error_code = "SESSION_BUSY",
+                    phase = "prepare",
+                    next_wake_ms = now_ms.saturating_add(TS_CONFIG_RETRY_DELAY_MS),
+                    "ts schedule deferred because destination session is busy"
+                );
                 defer_ts_configuration_error(
                     &rt,
                     &run_c.run_key,
@@ -1223,6 +1259,16 @@ pub(crate) async fn process_ts_active_run(
                 });
             }
             DestinationTargetCheck::Unavailable(code) => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %ws.0,
+                    schedule_id = %run_c.schedule_id,
+                    run_key = %run_c.run_key,
+                    session_id = %target_session_id.0,
+                    error_code = %code,
+                    phase = "prepare",
+                    next_wake_ms = now_ms.saturating_add(TS_CONFIG_RETRY_DELAY_MS),
+                    "ts schedule deferred because destination target is unavailable"
+                );
                 defer_ts_configuration_error(
                     &rt,
                     &run_c.run_key,
@@ -1725,6 +1771,16 @@ pub(crate) async fn process_ts_active_run(
         )? {
             DestinationTargetCheck::Ready { .. } => {}
             DestinationTargetCheck::Busy => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %ws.0,
+                    schedule_id = %run_c.schedule_id,
+                    run_key = %run_c.run_key,
+                    session_id = %target_session_id.0,
+                    error_code = "SESSION_BUSY",
+                    phase = "recheck",
+                    next_wake_ms = now_ms.saturating_add(TS_CONFIG_RETRY_DELAY_MS),
+                    "ts schedule deferred because destination session is busy"
+                );
                 defer_ts_configuration_error(
                     &rt,
                     &run_c.run_key,
@@ -1741,6 +1797,16 @@ pub(crate) async fn process_ts_active_run(
                 });
             }
             DestinationTargetCheck::Unavailable(code) => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %ws.0,
+                    schedule_id = %run_c.schedule_id,
+                    run_key = %run_c.run_key,
+                    session_id = %target_session_id.0,
+                    error_code = %code,
+                    phase = "recheck",
+                    next_wake_ms = now_ms.saturating_add(TS_CONFIG_RETRY_DELAY_MS),
+                    "ts schedule deferred because destination target is unavailable"
+                );
                 defer_ts_configuration_error(
                     &rt,
                     &run_c.run_key,
@@ -1863,6 +1929,14 @@ pub(crate) async fn process_ts_active_run(
         )
         .await
     {
+        lody_telemetry::tracing::warn!(
+            workspace_id = %workspace_id.0,
+            schedule_id = %run.schedule_id,
+            run_key = %run.run_key,
+            error_code = "OWNER_OR_AGENT_UNAVAILABLE",
+            next_wake_ms = now_ms.saturating_add(TS_CONFIG_RETRY_DELAY_MS),
+            "ts schedule deferred by connected member access check"
+        );
         defer_ts_configuration_error_async(
             runtime,
             &run.run_key,

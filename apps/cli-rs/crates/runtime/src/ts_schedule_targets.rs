@@ -246,11 +246,17 @@ fn is_destination_session_busy(
     current_turn_id: &TurnId,
     meta: &LoroMetaSessionInfo,
 ) -> bool {
-    if runtime
+    if let Some(reason) = runtime
         .loro_runner
         .as_ref()
-        .is_some_and(|runner| runner.is_session_busy_or_active(workspace_id, &session_id.0))
+        .and_then(|runner| runner.active_turn_work_reason(workspace_id, &session_id.0))
     {
+        lody_telemetry::tracing::warn!(
+            workspace_id = %workspace_id.0,
+            session_id = %session_id.0,
+            reason = %reason,
+            "destination session considered busy"
+        );
         return true;
     }
     if meta
@@ -258,6 +264,14 @@ fn is_destination_session_busy(
         .as_deref()
         .is_some_and(|id| !id.is_empty() && id != current_turn_id.0)
     {
+        lody_telemetry::tracing::warn!(
+            workspace_id = %workspace_id.0,
+            session_id = %session_id.0,
+            reason = "processing_user_msg_id",
+            processing = ?meta.processing_user_msg_id,
+            current_turn = %current_turn_id.0,
+            "destination session considered busy"
+        );
         return true;
     }
     if let Some(latest) = meta
@@ -267,6 +281,15 @@ fn is_destination_session_busy(
         && latest != current_turn_id.0
         && meta.last_handled_user_msg_id.as_deref() != Some(latest)
     {
+        lody_telemetry::tracing::warn!(
+            workspace_id = %workspace_id.0,
+            session_id = %session_id.0,
+            reason = "unhandled_latest_user_msg_id",
+            latest = %latest,
+            last_handled = ?meta.last_handled_user_msg_id,
+            current_turn = %current_turn_id.0,
+            "destination session considered busy"
+        );
         return true;
     }
     let is_roost = meta.history_backend.as_deref() == Some("roost");
@@ -275,16 +298,31 @@ fn is_destination_session_busy(
             .has_ready_loro_mq_entry(workspace_id, &session_id.0)
             .unwrap_or(false)
     {
+        lody_telemetry::tracing::warn!(
+            workspace_id = %workspace_id.0,
+            session_id = %session_id.0,
+            reason = "ready_loro_mq_entry",
+            "destination session considered busy"
+        );
         return true;
     }
     let entries = dp
         .read_history_entries(workspace_id, &session_id.0, is_roost)
         .unwrap_or_default();
-    entries.iter().any(|entry| {
+    if entries.iter().any(|entry| {
         entry.get("role").and_then(Value::as_str) == Some("user")
             && entry.get("id").and_then(Value::as_str) != Some(current_turn_id.0.as_str())
             && entry.get("status").and_then(Value::as_str) == Some("prepared")
-    })
+    }) {
+        lody_telemetry::tracing::warn!(
+            workspace_id = %workspace_id.0,
+            session_id = %session_id.0,
+            reason = "prepared_user_entry",
+            "destination session considered busy"
+        );
+        return true;
+    }
+    false
 }
 
 /// Resolves MCP server IDs with precedence: message -> definition -> existing session history -> default.
@@ -1027,6 +1065,169 @@ mod row56_tests {
         )
         .expect_err("mq read error must propagate");
         assert_eq!(err.kind, PortErrorKind::Unavailable);
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idle_drain_scan_does_not_mark_roost_destination_session_busy_while_real_turn_does() {
+        use super::{DestinationTargetCheck, validate_destination_target};
+        use crate::loro_session_runner::LoroSessionRunner;
+        use lody_kernel::{FrozenTurnInvocation, Generation, SessionPhase, TurnSourceKind};
+        use lody_ports::{AcpLauncherPort, ClockPort, EpochMs, MonotonicMs, ScheduleDestination};
+        use parking_lot::RwLock;
+
+        struct FixedClock(u64);
+        impl ClockPort for FixedClock {
+            fn now_epoch_ms(&self) -> EpochMs {
+                EpochMs(self.0)
+            }
+            fn now_monotonic_ms(&self) -> MonotonicMs {
+                MonotonicMs(self.0)
+            }
+            fn now_iso_utc(&self) -> String {
+                "2027-01-02T10:30:00.000Z".to_string()
+            }
+        }
+
+        let mid = MachineId("m_roost_drain".to_string());
+        let ws = WorkspaceId("ws_roost_drain".to_string());
+        let uid = UserId("u_roost_drain".to_string());
+        let sid = SessionId("s-roost-solo".to_string());
+        let hub = LoroEngineHub::in_memory(mid.clone());
+        let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let default_cwd = temp.path().to_path_buf();
+        let clock: Arc<dyn ClockPort> = Arc::new(FixedClock(1_000_000));
+        let acp: Arc<dyn AcpLauncherPort> = Arc::new(crate::test_support::NoopAcp);
+        let deps = Arc::new(DaemonDependencies {
+            default_cwd: default_cwd.clone(),
+            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+            clock: Arc::clone(&clock),
+            acp: Arc::clone(&acp),
+            ..crate::test_support::noop_deps(mid.clone())
+        });
+        let attachments = Arc::new(crate::attachments::LocalSessionAttachmentStore::new(
+            mid.0.clone(),
+            temp.path().join("att"),
+            deps.clock.clone(),
+            deps.ids.clone(),
+        ));
+        let runner = LoroSessionRunner::new(
+            Arc::clone(&deps),
+            Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>,
+            attachments,
+            Arc::new(RwLock::new(None)),
+            None,
+            Duration::from_millis(50),
+            Duration::from_secs(60),
+            Duration::from_millis(50),
+        );
+        let mut runtime = DaemonRuntime::with_settling_timeout(
+            DaemonDependencies {
+                default_cwd,
+                engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+                clock,
+                acp,
+                ..crate::test_support::noop_deps(mid.clone())
+            },
+            Duration::from_millis(50),
+        );
+        runtime.loro_runner = Some(runner.clone());
+
+        engine
+            .upsert_session_meta(&SessionMetaSnapshot {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                root_session_id: sid.clone(),
+                owner_user_id: uid.clone(),
+                owner_machine_id: mid.clone(),
+                deleted: false,
+                local_project_id: None,
+                base_branch: None,
+                title: None,
+                status: SessionRunStatus::Idle,
+                queue_paused: false,
+                queued_count: 0,
+                agent_config_id: Some("agent-1".to_string()),
+                agent_config_fingerprint: None,
+                latest_user_msg_id: Some(TurnId("seed-turn".to_string())),
+                last_handled_user_msg_id: Some(TurnId("seed-turn".to_string())),
+                linked_pull_requests: Vec::new(),
+            })
+            .expect("upsert meta");
+        let meta_fields = BTreeMap::from([
+            ("historyBackend".to_string(), json!("roost")),
+            ("agentConfigId".to_string(), json!("agent-1")),
+            ("ownerUserId".to_string(), json!(uid.0)),
+            ("machineId".to_string(), json!(mid.0)),
+            ("messageQueueUpdatedAt".to_string(), json!(5_000)),
+        ]);
+        DataPlaneSyncPort::update_loro_session_meta_fields(&*hub, &ws, &sid.0, &meta_fields)
+            .expect("update meta fields");
+
+        let slot = runner.slot_for(&ws, &sid.0);
+        let dest = ScheduleDestination::ExistingSession {
+            session_id: sid.clone(),
+        };
+
+        // 1. An idle drain scan (triggered by unrelated Meta updates) must NOT block a non-conflicting schedule.
+        slot.lock().set_drain_active(true);
+        let check_idle_drain = validate_destination_target(
+            &runtime,
+            &*hub,
+            &ws,
+            &dest,
+            &sid,
+            &TurnId("sched-turn-1".to_string()),
+            &uid.0,
+            &mid.0,
+            "agent-1",
+            true,
+        )
+        .expect("validate idle drain");
+        assert!(
+            matches!(check_idle_drain, DestinationTargetCheck::Ready { .. }),
+            "idle drain scan must not return SESSION_BUSY"
+        );
+        slot.lock().set_drain_active(false);
+
+        // 2. A real active turn phase on the session MUST still return Busy.
+        slot.lock().state.phase = SessionPhase::Preparing {
+            invocation: FrozenTurnInvocation {
+                turn_id: "active-turn".to_string(),
+                requester_user_id: uid.0.clone(),
+                prompt_text: "busy".to_string(),
+                source: TurnSourceKind::Human,
+                adapter_id: "agent-1".to_string(),
+                mcp_selection_digest: "d0".to_string(),
+                signed_intent_verified: true,
+                from_inbox: false,
+            },
+            generation: Generation(1),
+            started_at_ms: 1_000_000,
+            user_turn_durable: true,
+            stale_acp_retries_used: 0,
+            prior_warm_agent: None,
+        };
+        let check_running = validate_destination_target(
+            &runtime,
+            &*hub,
+            &ws,
+            &dest,
+            &sid,
+            &TurnId("sched-turn-2".to_string()),
+            &uid.0,
+            &mid.0,
+            "agent-1",
+            true,
+        )
+        .expect("validate running");
+        assert!(
+            matches!(check_running, DestinationTargetCheck::Busy),
+            "active turn on destination session must still return Busy"
+        );
+
         runtime.shutdown().await;
     }
 }

@@ -127,6 +127,29 @@ impl LoroSessionRunner {
         guard.drain_active || guard.state.is_busy() || guard.state.has_live_out_of_turn_work(now_ms)
     }
 
+    /// Returns the reason a session has active or queued turn work that should
+    /// defer a scheduled message, ignoring idle `drain_active` queue scans.
+    pub(crate) fn active_turn_work_reason(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> Option<&'static str> {
+        let key = (workspace_id.0.clone(), session_id.to_string());
+        if self.rpc_pending_turns.lock().contains_key(&key) {
+            return Some("rpc_pending_turn");
+        }
+        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+        let slot = self.slots.lock().get(&key).cloned()?;
+        let guard = slot.lock();
+        if guard.state.is_busy() {
+            Some("phase_busy")
+        } else if guard.state.has_live_out_of_turn_work(now_ms) {
+            Some("out_of_turn_work")
+        } else {
+            None
+        }
+    }
+
     pub(super) fn remove_rpc_pending_turn(
         &self,
         workspace_id: &str,
