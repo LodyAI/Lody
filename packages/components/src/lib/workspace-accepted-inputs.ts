@@ -97,18 +97,21 @@ export function buildCanonicalCreateSessionParams(
     meta.openedBySessionId !== undefined ||
     meta.openedByRootSessionId !== undefined ||
     meta.parentConversationId !== undefined ||
+    meta.childSessionPlacement !== undefined ||
     meta.isPinned === true ||
     meta.pinSectionId !== undefined
   ) {
     return null;
   }
-  if (
-    inputConfig &&
-    typeof inputConfig === 'object' &&
-    !Array.isArray(inputConfig) &&
-    (inputConfig as Record<string, unknown>).forkContext !== undefined
-  ) {
-    return null;
+  if (inputConfig && typeof inputConfig === 'object' && !Array.isArray(inputConfig)) {
+    const rawConfig = inputConfig as Record<string, unknown>;
+    if (
+      rawConfig.forkContext !== undefined ||
+      rawConfig.customAcp !== undefined ||
+      rawConfig.runtimeOverrides !== undefined
+    ) {
+      return null;
+    }
   }
 
   const title = nonEmptyTrimmed(meta.title);
@@ -154,6 +157,27 @@ export function buildCanonicalCreateSessionParams(
   return null;
 }
 
+function hasUnsupportedCanonicalCloudInputConfig(inputConfig: unknown): boolean {
+  if (!inputConfig || typeof inputConfig !== 'object' || Array.isArray(inputConfig)) {
+    return false;
+  }
+  const raw = inputConfig as Record<string, unknown>;
+  if (raw.agentRoleId === null) return true;
+  if (raw.replyTo !== undefined && raw.replyTo !== null) return true;
+  if (Array.isArray(raw.issuePRMentions) && raw.issuePRMentions.length > 0) return true;
+  if (raw.customAcp !== undefined && raw.customAcp !== null) return true;
+  if (raw.runtimeOverrides !== undefined && raw.runtimeOverrides !== null) return true;
+  if (Array.isArray(raw.inputBlocks)) {
+    for (const block of raw.inputBlocks) {
+      if (!block || typeof block !== 'object') return true;
+      const record = block as Record<string, unknown>;
+      if (record.type !== 'text') return true;
+      if (Array.isArray(record.spans) && record.spans.length > 0) return true;
+    }
+  }
+  return false;
+}
+
 export function canUseCanonicalInputForSend(args: {
   readonly transport?: Pick<CanonicalWorkspaceInputTransport, 'cloudDirectOnly'> | null;
   readonly contentMode?: SessionSendRuntime['contentMode'];
@@ -170,6 +194,7 @@ export function canUseCanonicalInputForSend(args: {
   if (args.historyBackend !== 'roost') return false;
   if (args.queueReplace) return false;
   if (!args.transport.cloudDirectOnly) return true;
+  if (hasUnsupportedCanonicalCloudInputConfig(args.inputConfig)) return false;
   if (
     (args.delivery.kind === 'dispatch' || args.delivery.kind === 'guide') &&
     args.delivery.source === 'mq'

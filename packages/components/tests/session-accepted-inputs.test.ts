@@ -5624,4 +5624,132 @@ describe('Phase 3C legacy IndexedDB outbox drain & reconciliation', () => {
     expect(submit).toHaveBeenCalledTimes(2);
     expect(owner.getSnapshot().find((item) => item.id === id)?.inputState).toBe('confirmed');
   });
+
+  it('routes rich inputBlocks, explicit role clears, replyTo, and specialized creates off cloudDirectOnly canonical submit', () => {
+    const base = {
+      transport: { cloudDirectOnly: true },
+      contentMode: 'plaintext' as const,
+      historyBackend: 'roost',
+      delivery: { kind: 'dispatch' as const },
+    };
+
+    // Plain text block without spans remains canonical.
+    expect(
+      canUseCanonicalInputForSend({
+        ...base,
+        inputConfig: {
+          inputBlocks: [{ type: 'text', text: 'plain message' }],
+          agentRoleId: 'role-1',
+        },
+      })
+    ).toBe(true);
+
+    // Diff comment reference block must not be dropped on canonical submit.
+    expect(
+      canUseCanonicalInputForSend({
+        ...base,
+        inputConfig: {
+          inputBlocks: [
+            {
+              type: 'comment_reference',
+              filePath: 'src/a.ts',
+              startLine: 1,
+              endLine: 2,
+              text: 'fix',
+            },
+            { type: 'text', text: 'please apply' },
+          ],
+        },
+      })
+    ).toBe(false);
+
+    // Web preview visual annotation block must not be dropped on canonical submit.
+    expect(
+      canUseCanonicalInputForSend({
+        ...base,
+        inputConfig: {
+          inputBlocks: [
+            { type: 'visual_annotation_reference', annotationId: 'ann-1', summary: 'button' },
+          ],
+        },
+      })
+    ).toBe(false);
+
+    // Text blocks carrying mention or message_quote spans must not be stripped.
+    expect(
+      canUseCanonicalInputForSend({
+        ...base,
+        inputConfig: {
+          inputBlocks: [
+            {
+              type: 'text',
+              text: 'check @src/app.ts',
+              spans: [{ kind: 'file_mention', start: 6, end: 17, target: 'src/app.ts' }],
+            },
+          ],
+        },
+      })
+    ).toBe(false);
+
+    // Explicit role clear (agentRoleId: null) must not drop null to undefined.
+    expect(
+      canUseCanonicalInputForSend({
+        ...base,
+        inputConfig: {
+          inputBlocks: [{ type: 'text', text: 'clear role' }],
+          agentRoleId: null,
+        },
+      })
+    ).toBe(false);
+
+    // Thread replyTo / issuePRMentions must not be stripped.
+    expect(
+      canUseCanonicalInputForSend({
+        ...base,
+        inputConfig: {
+          inputBlocks: [{ type: 'text', text: 'thread reply' }],
+          replyTo: { turnId: 't-1', threadRootId: 't-0' },
+        },
+      })
+    ).toBe(false);
+    expect(
+      canUseCanonicalInputForSend({
+        ...base,
+        inputConfig: {
+          inputBlocks: [{ type: 'text', text: 'check #123' }],
+          issuePRMentions: [{ number: 123, kind: 'pr' }],
+        },
+      })
+    ).toBe(false);
+
+    // Create-on-send carrying childSessionPlacement or customAcp must stay on legacy Roost.
+    expect(
+      canUseCanonicalInputForSend({
+        ...base,
+        creation: {
+          id: 'child-1',
+          machineId: 'machine-1',
+          agentConfigId: 'agent-1',
+          parentSessionId: 'parent-1',
+          childSessionPlacement: 'side-panel',
+        },
+        inputConfig: { inputBlocks: [{ type: 'text', text: 'side chat' }] },
+      })
+    ).toBe(false);
+    expect(
+      canUseCanonicalInputForSend({
+        ...base,
+        creation: {
+          id: 'sess-custom',
+          machineId: 'machine-1',
+          agentConfigId: 'agent-1',
+          project: { kind: 'local', localProjectId: 'proj-1' },
+        },
+        inputConfig: {
+          inputBlocks: [{ type: 'text', text: 'custom acp' }],
+          customAcp: { command: 'custom' },
+        },
+      })
+    ).toBe(false);
+  });
 });
