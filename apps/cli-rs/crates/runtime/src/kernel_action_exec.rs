@@ -168,7 +168,7 @@ pub(crate) struct SessionSlot {
     pub last_acp_failure: Option<lody_ports::AcpFailure>,
     pub active_assistant_id: Option<String>,
     pub in_flight_turn_id: Option<String>,
-    /// True once `SettlingCompleted` released the turn slot to `Idle`, while
+    /// True once the turn has an outcome (`SettlingCompleted` or a failed start), while
     /// `in_flight_turn_id` remains set for teardown guards until `InFlightTurnGuard` drops.
     pub in_flight_turn_settled: bool,
     pub in_flight_human_requester: Option<lody_ports::UserId>,

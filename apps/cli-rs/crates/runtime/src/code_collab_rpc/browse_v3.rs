@@ -777,6 +777,7 @@ impl RuntimeCodeCollabRpc {
                                 limit,
                                 &next_cursor_candidate,
                                 budget,
+                                None,
                             ) {
                                 Ok(page) => Ok((
                                     CachedQueryPage::Dir(page),
@@ -1003,8 +1004,11 @@ impl RuntimeCodeCollabRpc {
         limit: usize,
         budget: CodeCollabV3MessageBudget,
     ) -> PortResult<CodeCollabV3QueryResponse> {
-        if resolved.is_remote
-            && super::remote_sensitive_path::is_remote_sensitive_path(&resolved.root, path)
+        let pre_built_sensitive = resolved.is_remote.then(|| {
+            super::remote_sensitive_path::RemoteSensitiveMatcher::for_root(&resolved.root)
+        });
+        if let Some(ref sensitive) = pre_built_sensitive
+            && sensitive.is_sensitive_rel(&resolved.root, path)
         {
             return Ok(CodeCollabV3QueryResponse::error(
                 CodeCollabV3ErrorCode::PermissionDenied,
@@ -1032,11 +1036,16 @@ impl RuntimeCodeCollabRpc {
             stale: false,
         };
         let next_cursor_token = new_token("cur");
-        let page =
-            match self.advance_dir_generation(&mut dir_gen, limit, &next_cursor_token, budget) {
-                Ok(page) => page,
-                Err(code) => return Ok(CodeCollabV3QueryResponse::error(code)),
-            };
+        let page = match self.advance_dir_generation(
+            &mut dir_gen,
+            limit,
+            &next_cursor_token,
+            budget,
+            pre_built_sensitive.as_ref(),
+        ) {
+            Ok(page) => page,
+            Err(code) => return Ok(CodeCollabV3QueryResponse::error(code)),
+        };
 
         if let Err(code) = self.reverify_v3_access(resolved)? {
             return Ok(CodeCollabV3QueryResponse::error(code));
@@ -1067,19 +1076,29 @@ impl RuntimeCodeCollabRpc {
         limit: usize,
         next_cursor_token: &str,
         budget: CodeCollabV3MessageBudget,
+        pre_built_sensitive: Option<&super::remote_sensitive_path::RemoteSensitiveMatcher>,
     ) -> Result<CodeCollabV3DirPage, CodeCollabV3ErrorCode> {
         let mut batch = dir
             .scanner
             .next_batch(limit, CODE_COLLAB_V3_MAX_CANDIDATES_PER_STEP)
             .map_err(map_scan_error)?;
         if dir.filter_remote_sensitive {
+            let owned;
+            let sensitive = match pre_built_sensitive {
+                Some(m) => m,
+                None => {
+                    owned =
+                        super::remote_sensitive_path::RemoteSensitiveMatcher::for_root(&dir.root);
+                    &owned
+                }
+            };
             batch.entries.retain(|entry| {
                 let rel = if dir.dir_path.is_empty() {
                     entry.name.clone()
                 } else {
                     format!("{}/{}", dir.dir_path, entry.name)
                 };
-                !super::remote_sensitive_path::is_remote_sensitive_path(&dir.root, &rel)
+                !sensitive.is_sensitive_rel(&dir.root, &rel)
             });
         }
         let merged_reason = merge_reason(dir.limited_reason.as_deref(), batch.limited_reason);
@@ -1153,9 +1172,11 @@ impl RuntimeCodeCollabRpc {
             Err(err) => return Ok(CodeCollabV3QueryResponse::error(map_scan_error(err))),
         };
         if resolved.is_remote {
-            batch.matches.retain(|m| {
-                !super::remote_sensitive_path::is_remote_sensitive_path(&resolved.root, &m.path)
-            });
+            let sensitive =
+                super::remote_sensitive_path::RemoteSensitiveMatcher::for_root(&resolved.root);
+            batch
+                .matches
+                .retain(|m| !sensitive.is_sensitive_rel(&resolved.root, &m.path));
         }
         drop(cold_guard);
 
@@ -1303,9 +1324,11 @@ impl RuntimeCodeCollabRpc {
                 .next_batch(CODE_COLLAB_V3_MAX_CANDIDATES_PER_STEP)
                 .map_err(map_scan_error)?;
             if is_remote {
-                batch.matches.retain(|m| {
-                    !super::remote_sensitive_path::is_remote_sensitive_path(root, &m.path)
-                });
+                let sensitive =
+                    super::remote_sensitive_path::RemoteSensitiveMatcher::for_root(root);
+                batch
+                    .matches
+                    .retain(|m| !sensitive.is_sensitive_rel(root, &m.path));
             }
             *scanner_exhausted = batch.exhausted;
             *limited_reason = merge_reason(limited_reason.as_deref(), batch.limited_reason);
@@ -1366,12 +1389,14 @@ impl RuntimeCodeCollabRpc {
             ));
         };
         let kinds = if resolved.is_remote {
+            let sensitive =
+                super::remote_sensitive_path::RemoteSensitiveMatcher::for_root(&resolved.root);
             let mut safe_indices = Vec::with_capacity(paths.len());
             let mut safe_paths = Vec::with_capacity(paths.len());
             let mut merged = vec![CodeCollabV3CheckEntryKind::Unavailable; paths.len()];
             for (idx, p) in paths.iter().enumerate() {
                 // Hidden sensitive paths MUST NEVER be probed or reported as ordinary `missing`.
-                if !super::remote_sensitive_path::is_remote_sensitive_path(&resolved.root, p) {
+                if !sensitive.is_sensitive_rel(&resolved.root, p) {
                     safe_indices.push(idx);
                     safe_paths.push(p.clone());
                 }

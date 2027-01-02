@@ -2144,6 +2144,20 @@ async fn github_poller_invalidate_reads_wakes_ci_wait_and_verifies_evidence() {
         .get_receipt(&scope, &rcpt_old_id)
         .unwrap()
         .unwrap();
+    // Advance PR headSha before inserting the stale receipt so the background supervisor
+    // cannot dispatch it before supersession runs.
+    let pr_cp_id = pull_request_checkpoint_id(&sid.0, &pr_url);
+    auto_store
+        .write_source_checkpoint(
+            &scope,
+            &pr_cp_id,
+            &json!({
+                "revision": "open:sha_bbb:1030000",
+                "observedAt": 1_030_000,
+                "data": { "url": pr_url, "headSha": "sha_bbb" }
+            }),
+        )
+        .unwrap();
     let stale_wait = auto_store
         .register_wait(
             &scope,
@@ -2177,19 +2191,6 @@ async fn github_poller_invalidate_reads_wakes_ci_wait_and_verifies_evidence() {
             },
         )
         .unwrap()
-        .unwrap();
-    // Advance PR headSha before dispatch -> evidence check supersedes!
-    let pr_cp_id = pull_request_checkpoint_id(&sid.0, &pr_url);
-    auto_store
-        .write_source_checkpoint(
-            &scope,
-            &pr_cp_id,
-            &json!({
-                "revision": "open:sha_bbb:1030000",
-                "observedAt": 1_030_000,
-                "data": { "url": pr_url, "headSha": "sha_bbb" }
-            }),
-        )
         .unwrap();
     runtime
         .execute_async(

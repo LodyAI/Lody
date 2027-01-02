@@ -1043,17 +1043,25 @@ export function createCanonicalNextHistoryReader(
   // Bound total concurrent non-watch RPCs so hydration, anchor lookups, and
   // directory paging never exhaust WindowClient::MAX_PENDING (32).
   let activeRpcCalls = 0;
-  const rpcWaiters: (() => void)[] = [];
-  const withRpcSlot = async <T>(fn: () => Promise<T>): Promise<T> => {
+  const highRpcWaiters: (() => void)[] = [];
+  const normalRpcWaiters: (() => void)[] = [];
+  const wakeNextRpcWaiter = () => {
+    const next = highRpcWaiters.shift() ?? normalRpcWaiters.shift();
+    if (next) next();
+  };
+  const withRpcSlot = async <T>(
+    fn: () => Promise<T>,
+    priority: 'high' | 'normal' = 'normal'
+  ): Promise<T> => {
     assertAlive();
     if (activeRpcCalls >= maxConcurrency) {
       await new Promise<void>((resolve) => {
-        rpcWaiters.push(resolve);
+        if (priority === 'high') highRpcWaiters.push(resolve);
+        else normalRpcWaiters.push(resolve);
       });
     }
     if (invalidated || disposed) {
-      const next = rpcWaiters.shift();
-      if (next) next();
+      wakeNextRpcWaiter();
       assertAlive();
     }
     activeRpcCalls += 1;
@@ -1061,8 +1069,7 @@ export function createCanonicalNextHistoryReader(
       return await fn();
     } finally {
       activeRpcCalls -= 1;
-      const next = rpcWaiters.shift();
-      if (next) next();
+      wakeNextRpcWaiter();
     }
   };
   const callReadRange = (
@@ -1253,8 +1260,11 @@ export function createCanonicalNextHistoryReader(
   };
 
   const wakeAllRpcWaiters = () => {
-    while (rpcWaiters.length > 0) {
-      rpcWaiters.shift()?.();
+    while (highRpcWaiters.length > 0) {
+      highRpcWaiters.shift()?.();
+    }
+    while (normalRpcWaiters.length > 0) {
+      normalRpcWaiters.shift()?.();
     }
   };
 
@@ -1504,15 +1514,17 @@ export function createCanonicalNextHistoryReader(
   ): Promise<SessionHistoryDirectoryPage> => {
     assertAlive();
     const startWatchSeq = watchSeq;
-    const page = await withRpcSlot(() =>
-      transport.readHistoryPage({
-        workspaceId,
-        sessionId,
-        projection: 'turns',
-        at,
-        rows: clampLimit(limit),
-        bytes: maxBytes,
-      })
+    const page = await withRpcSlot(
+      () =>
+        transport.readHistoryPage({
+          workspaceId,
+          sessionId,
+          projection: 'turns',
+          at,
+          rows: clampLimit(limit),
+          bytes: maxBytes,
+        }),
+      'high'
     );
     assertAlive();
     return toDirectoryPage(page, { minWatchSeq: startWatchSeq });
@@ -1530,15 +1542,17 @@ export function createCanonicalNextHistoryReader(
     if (existing) return await existing;
     const startWatchSeq = watchSeq;
     const promise = (async () => {
-      const page = await withRpcSlot(() =>
-        transport.readHistoryPage({
-          workspaceId,
-          sessionId,
-          projection: 'turns',
-          at: { anchor: turnId },
-          rows: 1,
-          bytes: maxBytes,
-        })
+      const page = await withRpcSlot(
+        () =>
+          transport.readHistoryPage({
+            workspaceId,
+            sessionId,
+            projection: 'turns',
+            at: { anchor: turnId },
+            rows: 1,
+            bytes: maxBytes,
+          }),
+        'high'
       );
       assertAlive();
       updateHistorySync(mapSyncState(page.info.sync, page.info.syncDetail));

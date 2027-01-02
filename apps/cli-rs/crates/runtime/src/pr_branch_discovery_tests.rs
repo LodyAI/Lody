@@ -1565,12 +1565,25 @@ async fn private_github_repo_polls_and_discovers_via_managed_token_without_ambie
     rt.project_catalog_data_dir = Some(data_dir);
 
     let ws = WorkspaceId("ws_plain_cloud_1".to_owned());
-    // Registers the mount only: `attach_workspace` also starts the supervisor, whose own PR poll
-    // can win the race and leave this pass with nothing due.
-    rt.workspaces
-        .write()
-        .attach(&ws, WorkspaceSecurityMode::Plaintext, &rt.root_cancel)
-        .unwrap();
+    // Registers the mount only and suppresses `wake_workspace_supervisor` inside discovery so a
+    // background supervisor cannot poll between discovery and status assertions.
+    let suppress_supervisor = {
+        let cancel = rt.root_cancel.clone();
+        tokio::spawn(async move {
+            cancel.cancelled().await;
+        })
+        .abort_handle()
+    };
+    {
+        let mut mounts = rt.workspaces.write();
+        mounts
+            .attach(&ws, WorkspaceSecurityMode::Plaintext, &rt.root_cancel)
+            .unwrap();
+        mounts
+            .get_mut(&ws)
+            .unwrap()
+            .set_supervisor_abort(suppress_supervisor.clone());
+    }
     seed_session(
         &hub,
         &ws,
@@ -1608,6 +1621,7 @@ async fn private_github_repo_polls_and_discovers_via_managed_token_without_ambie
         1,
         "managed token should be cached across discovery + status + workflow polling"
     );
+    suppress_supervisor.abort();
     let _ = PortErrorKind::Unauthorized;
 }
 
@@ -1876,12 +1890,25 @@ async fn managed_github_token_401_invalidates_and_retries_once_for_discovery_and
     rt.project_catalog_data_dir = Some(data_dir);
 
     let ws = WorkspaceId("ws_rot_1".to_owned());
-    // Registers the mount only: `attach_workspace` also starts the supervisor, whose own PR poll
-    // can win the race and leave this pass with nothing due.
-    rt.workspaces
-        .write()
-        .attach(&ws, WorkspaceSecurityMode::Plaintext, &rt.root_cancel)
-        .unwrap();
+    // Registers the mount only and suppresses `wake_workspace_supervisor` inside discovery so a
+    // background supervisor cannot poll between discovery and status assertions.
+    let suppress_supervisor = {
+        let cancel = rt.root_cancel.clone();
+        tokio::spawn(async move {
+            cancel.cancelled().await;
+        })
+        .abort_handle()
+    };
+    {
+        let mut mounts = rt.workspaces.write();
+        mounts
+            .attach(&ws, WorkspaceSecurityMode::Plaintext, &rt.root_cancel)
+            .unwrap();
+        mounts
+            .get_mut(&ws)
+            .unwrap()
+            .set_supervisor_abort(suppress_supervisor.clone());
+    }
     seed_session(
         &hub,
         &ws,
@@ -1914,4 +1941,5 @@ async fn managed_github_token_401_invalidates_and_retries_once_for_discovery_and
         .expect("status rotation");
     assert_eq!(poll.polled, 1);
     assert_eq!(poll.failed, 0);
+    suppress_supervisor.abort();
 }

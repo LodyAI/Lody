@@ -88,6 +88,22 @@ pub(super) struct RoostSearchGroup {
     pub hits: Vec<RoostSearchHit>,
 }
 
+const MAX_SUPPLEMENTAL_BYTES: usize = 16 * 1024 * 1024;
+
+#[path = "roost_search_session.rs"]
+mod session;
+#[path = "roost_search_supplemental.rs"]
+mod supplemental;
+
+pub(super) use session::{
+    RoostSessionSearchHit, RoostSessionSearchState, kick_single_session_sync,
+    query_roost_session_messages, read_session_event_cursor,
+};
+use supplemental::{
+    IncrementalSuppUpdate, SessionSupplementalCache, build_session_supplemental_from_projected,
+    extract_supplemental_entries,
+};
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct RoostSearchStatus {
     pub indexed_sessions: u64,
@@ -623,16 +639,19 @@ struct WorkspaceIndexState {
     session_gen: AtomicU64,
     next_worker_id: AtomicU64,
     disabled: AtomicBool,
-    /// Serializes DB writes, session deletes, and workspace drops so no late write can recreate
-    /// a dropped index file or resurrect a deleted session.
+    /// Serializes DB writes, supplemental cache writes, session deletes, and workspace drops so
+    /// no late write can recreate a dropped index file or resurrect a deleted session.
+    /// Lock order: `write_gate` -> `supplemental_cache` -> `deleted_sessions`.
     write_gate: Mutex<()>,
     deleted_sessions: Mutex<HashMap<String, u64>>,
+    single_session_inflight: Mutex<HashSet<String>>,
+    supplemental_cache: Mutex<Option<SessionSupplementalCache>>,
     progress: Mutex<LiveProgress>,
     retry: Mutex<RetryTracker>,
     snapshot: Mutex<Option<SyncSnapshot>>,
     wake: Notify,
     #[cfg(test)]
-    pass_done: Notify,
+    pass_done: tokio::sync::watch::Sender<u64>,
     worker: tokio::sync::Mutex<Option<WorkerHandle>>,
 }
 
@@ -645,12 +664,14 @@ impl WorkspaceIndexState {
             disabled: AtomicBool::new(false),
             write_gate: Mutex::new(()),
             deleted_sessions: Mutex::new(HashMap::new()),
+            single_session_inflight: Mutex::new(HashSet::new()),
+            supplemental_cache: Mutex::new(None),
             progress: Mutex::new(LiveProgress::default()),
             retry: Mutex::new(RetryTracker::default()),
             snapshot: Mutex::new(None),
             wake: Notify::new(),
             #[cfg(test)]
-            pass_done: Notify::new(),
+            pass_done: tokio::sync::watch::channel(0u64).0,
             worker: tokio::sync::Mutex::new(None),
         }
     }
@@ -682,6 +703,110 @@ impl WorkspaceIndexState {
         self.deleted_sessions
             .lock()
             .insert(session_id.to_owned(), next);
+    }
+
+    /// Atomically checks workspace epoch, `can_write`, and per-session deletion generation under
+    /// `write_gate -> supplemental_cache -> deleted_sessions` before writing `cache`.
+    fn store_supplemental_cache_guarded(
+        &self,
+        data_dir: &Path,
+        ws_id: &str,
+        expected_epoch: u64,
+        start_gen: u64,
+        cache: SessionSupplementalCache,
+    ) -> bool {
+        let _gate = self.write_gate.lock();
+        let mut supp = self.supplemental_cache.lock();
+        let deleted = self
+            .deleted_sessions
+            .lock()
+            .get(&cache.session_id)
+            .is_some_and(|&del_gen| del_gen > start_gen);
+        if !self.can_write(data_dir, ws_id, expected_epoch) || deleted {
+            return false;
+        }
+        *supp = Some(cache);
+        true
+    }
+
+    /// Applies an incremental supplemental update only if workspace epoch, `can_write`, and
+    /// deletion generation still hold AND the existing cache matches `(session_id, prev_cursor)`.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_supplemental_update_guarded(
+        &self,
+        data_dir: &Path,
+        ws_id: &str,
+        session_id: &str,
+        expected_epoch: u64,
+        start_gen: u64,
+        update: IncrementalSuppUpdate,
+    ) -> bool {
+        match update {
+            IncrementalSuppUpdate::Full(cache) => self.store_supplemental_cache_guarded(
+                data_dir,
+                ws_id,
+                expected_epoch,
+                start_gen,
+                cache,
+            ),
+            IncrementalSuppUpdate::NoChange {
+                prev_cursor,
+                new_cursor,
+            } => {
+                let _gate = self.write_gate.lock();
+                let mut supp = self.supplemental_cache.lock();
+                let deleted = self
+                    .deleted_sessions
+                    .lock()
+                    .get(session_id)
+                    .is_some_and(|&del_gen| del_gen > start_gen);
+                if !self.can_write(data_dir, ws_id, expected_epoch) || deleted {
+                    return false;
+                }
+                if let Some(cache) = supp.as_mut()
+                    && cache.session_id == session_id
+                    && cache.event_cursor == prev_cursor
+                {
+                    cache.event_cursor = new_cursor;
+                    return true;
+                }
+                false
+            }
+            IncrementalSuppUpdate::Delta {
+                prev_cursor,
+                new_cursor,
+                remove_message_ids,
+                remove_turn_ids,
+                entries,
+                links,
+            } => {
+                let _gate = self.write_gate.lock();
+                let mut supp = self.supplemental_cache.lock();
+                let deleted = self
+                    .deleted_sessions
+                    .lock()
+                    .get(session_id)
+                    .is_some_and(|&del_gen| del_gen > start_gen);
+                if !self.can_write(data_dir, ws_id, expected_epoch) || deleted {
+                    return false;
+                }
+                if let Some(cache) = supp.as_mut()
+                    && cache.session_id == session_id
+                    && cache.event_cursor == prev_cursor
+                    && !cache.truncated
+                {
+                    cache.apply_delta(
+                        new_cursor,
+                        &remove_message_ids,
+                        &remove_turn_ids,
+                        &entries,
+                        &links,
+                    );
+                    return true;
+                }
+                false
+            }
+        }
     }
 }
 
@@ -761,851 +886,8 @@ impl RoostSearchCancelRegistry {
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "sqlite-store")]
-mod sqlite_impl {
-    use super::*;
-
-    const SCHEMA_SQL: &str = r#"
-        PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = NORMAL;
-        PRAGMA secure_delete = ON;
-        PRAGMA foreign_keys = ON;
-
-        CREATE TABLE IF NOT EXISTS roost_sessions (
-            session_id    TEXT PRIMARY KEY,
-            event_cursor  INTEGER NOT NULL,
-            last_time_ms  INTEGER NOT NULL,
-            indexed_at_ms INTEGER NOT NULL,
-            turn_count    INTEGER NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS roost_entries (
-            id          INTEGER PRIMARY KEY,
-            session_id  TEXT NOT NULL,
-            message_id  TEXT NOT NULL,
-            source      TEXT NOT NULL,
-            time_ms     INTEGER NOT NULL,
-            raw_text    TEXT NOT NULL,
-            folded_text TEXT NOT NULL,
-            UNIQUE(session_id, message_id, source)
-        );
-
-        CREATE TABLE IF NOT EXISTS roost_turn_links (
-            turn_id     TEXT PRIMARY KEY,
-            session_id  TEXT NOT NULL,
-            primary_id  TEXT NOT NULL,
-            message_id  TEXT NOT NULL,
-            is_primary  INTEGER NOT NULL
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_roost_entries_session ON roost_entries(session_id);
-        CREATE INDEX IF NOT EXISTS idx_roost_entries_time ON roost_entries(time_ms DESC);
-        CREATE INDEX IF NOT EXISTS idx_roost_turn_links_session ON roost_turn_links(session_id);
-        CREATE INDEX IF NOT EXISTS idx_roost_turn_links_primary ON roost_turn_links(primary_id);
-
-        CREATE VIRTUAL TABLE IF NOT EXISTS roost_fts USING fts5(
-            folded_text,
-            content='roost_entries',
-            content_rowid='id',
-            tokenize='trigram'
-        );
-
-        CREATE TRIGGER IF NOT EXISTS roost_entries_ai AFTER INSERT ON roost_entries BEGIN
-            INSERT INTO roost_fts(rowid, folded_text) VALUES (new.id, new.folded_text);
-        END;
-        CREATE TRIGGER IF NOT EXISTS roost_entries_ad AFTER DELETE ON roost_entries BEGIN
-            INSERT INTO roost_fts(roost_fts, rowid, folded_text) VALUES ('delete', old.id, old.folded_text);
-        END;
-        CREATE TRIGGER IF NOT EXISTS roost_entries_au AFTER UPDATE ON roost_entries BEGIN
-            INSERT INTO roost_fts(roost_fts, rowid, folded_text) VALUES ('delete', old.id, old.folded_text);
-            INSERT INTO roost_fts(rowid, folded_text) VALUES (new.id, new.folded_text);
-        END;
-    "#;
-
-    fn internal(err: impl std::fmt::Display) -> PortError {
-        PortError::new(PortErrorKind::Internal, err.to_string())
-    }
-
-    fn open_db_existing(data_dir: &Path, workspace_id: &str) -> PortResult<Option<Connection>> {
-        let path = db_path(data_dir, workspace_id);
-        if !path.exists() {
-            return Ok(None);
-        }
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(&path, flags).map_err(internal)?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(internal)?;
-        conn.execute_batch(SCHEMA_SQL).map_err(internal)?;
-        drop(conn.execute(
-            "INSERT INTO roost_fts(roost_fts, rank) VALUES ('secure-delete', 1)",
-            [],
-        ));
-        Ok(Some(conn))
-    }
-
-    fn open_db_create(data_dir: &Path, workspace_id: &str) -> PortResult<Connection> {
-        let path = db_path(data_dir, workspace_id);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(internal)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                drop(std::fs::set_permissions(
-                    parent,
-                    std::fs::Permissions::from_mode(0o700),
-                ));
-            }
-        }
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_CREATE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(&path, flags).map_err(internal)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            drop(std::fs::set_permissions(
-                &path,
-                std::fs::Permissions::from_mode(0o600),
-            ));
-        }
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(internal)?;
-        conn.execute_batch(SCHEMA_SQL).map_err(internal)?;
-        drop(conn.execute(
-            "INSERT INTO roost_fts(roost_fts, rank) VALUES ('secure-delete', 1)",
-            [],
-        ));
-        atomic_write_json(
-            &tracked_workspace_path(data_dir, workspace_id),
-            &json!({ "workspaceId": workspace_id }),
-        )?;
-        Ok(conn)
-    }
-
-    fn secure_truncate_and_remove(path: &Path) {
-        if path.exists() {
-            if let Ok(conn) = Connection::open(path) {
-                drop(conn.execute_batch(
-                    "PRAGMA secure_delete = ON;
-                     INSERT INTO roost_fts(roost_fts, rank) VALUES ('secure-delete', 1);
-                     DELETE FROM roost_entries;
-                     DELETE FROM roost_turn_links;
-                     DELETE FROM roost_sessions;
-                     PRAGMA wal_checkpoint(TRUNCATE);",
-                ));
-            }
-            remove_file_if_present(path);
-        }
-        for suffix in ["-wal", "-shm"] {
-            let mut side = path.as_os_str().to_os_string();
-            side.push(suffix);
-            remove_file_if_present(Path::new(&side));
-        }
-    }
-
-    pub(super) fn drop_workspace_sync_locked(data_dir: &Path, workspace_id: &str) {
-        let path = db_path(data_dir, workspace_id);
-        secure_truncate_and_remove(&path);
-        remove_file_if_present(&tracked_workspace_path(data_dir, workspace_id));
-        remove_file_if_present(&pending_drop_path(data_dir, workspace_id));
-    }
-
-    pub(super) fn ensure_pending_drop_applied(
-        state: &WorkspaceIndexState,
-        data_dir: &Path,
-        workspace_id: &str,
-    ) {
-        if pending_drop_path(data_dir, workspace_id).exists() {
-            let _gate = state.write_gate.lock();
-            if pending_drop_path(data_dir, workspace_id).exists() {
-                drop_workspace_sync_locked(data_dir, workspace_id);
-            }
-        }
-    }
-
-    pub(super) fn load_cursors_and_prune(
-        state: &WorkspaceIndexState,
-        data_dir: &Path,
-        workspace_id: &str,
-        allowed: &HashSet<String>,
-        expected_epoch: u64,
-    ) -> PortResult<HashMap<String, u64>> {
-        let _gate = state.write_gate.lock();
-        if pending_drop_path(data_dir, workspace_id).exists() {
-            drop_workspace_sync_locked(data_dir, workspace_id);
-            return Ok(HashMap::new());
-        }
-        if !state.can_write(data_dir, workspace_id, expected_epoch) {
-            return Ok(HashMap::new());
-        }
-        let Some(conn) = open_db_existing(data_dir, workspace_id)? else {
-            return Ok(HashMap::new());
-        };
-        let mut stmt = conn
-            .prepare("SELECT session_id, event_cursor FROM roost_sessions")
-            .map_err(internal)?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
-            })
-            .map_err(internal)?;
-        let mut cursors = HashMap::new();
-        let mut stale_ids = Vec::new();
-        for row in rows {
-            let (sid, cursor) = row.map_err(internal)?;
-            if allowed.contains(&sid) {
-                cursors.insert(sid, cursor);
-            } else {
-                stale_ids.push(sid);
-            }
-        }
-        drop(stmt);
-        if !stale_ids.is_empty() {
-            let tx = conn.unchecked_transaction().map_err(internal)?;
-            for sid in stale_ids {
-                tx.execute(
-                    "DELETE FROM roost_entries WHERE session_id = ?1",
-                    params![sid],
-                )
-                .map_err(internal)?;
-                tx.execute(
-                    "DELETE FROM roost_turn_links WHERE session_id = ?1",
-                    params![sid],
-                )
-                .map_err(internal)?;
-                tx.execute(
-                    "DELETE FROM roost_sessions WHERE session_id = ?1",
-                    params![sid],
-                )
-                .map_err(internal)?;
-            }
-            tx.commit().map_err(internal)?;
-            drop(conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);"));
-        }
-        Ok(cursors)
-    }
-
-    pub(super) fn lookup_links_for_turns(
-        state: &WorkspaceIndexState,
-        data_dir: &Path,
-        workspace_id: &str,
-        session_id: &str,
-        turn_ids: &[String],
-    ) -> PortResult<(Vec<TurnLinkRow>, Vec<TurnLinkRow>)> {
-        let _gate = state.write_gate.lock();
-        let Some(conn) = open_db_existing(data_dir, workspace_id)? else {
-            return Ok((Vec::new(), Vec::new()));
-        };
-        let mut direct = Vec::new();
-        let mut primary_ids = HashSet::new();
-        {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT turn_id, primary_id, message_id, is_primary
-                     FROM roost_turn_links
-                     WHERE session_id = ?1 AND turn_id = ?2",
-                )
-                .map_err(internal)?;
-            for tid in turn_ids {
-                let rows = stmt
-                    .query_map(params![session_id, tid], |row| {
-                        Ok(TurnLinkRow {
-                            turn_id: row.get(0)?,
-                            primary_id: row.get(1)?,
-                            message_id: row.get(2)?,
-                            is_primary: row.get::<_, i64>(3)? != 0,
-                        })
-                    })
-                    .map_err(internal)?;
-                for r in rows {
-                    let link = r.map_err(internal)?;
-                    primary_ids.insert(link.primary_id.clone());
-                    direct.push(link);
-                }
-            }
-        }
-        let mut by_primary = Vec::new();
-        {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT turn_id, primary_id, message_id, is_primary
-                     FROM roost_turn_links
-                     WHERE session_id = ?1 AND primary_id = ?2",
-                )
-                .map_err(internal)?;
-            for pid in primary_ids {
-                let rows = stmt
-                    .query_map(params![session_id, pid], |row| {
-                        Ok(TurnLinkRow {
-                            turn_id: row.get(0)?,
-                            primary_id: row.get(1)?,
-                            message_id: row.get(2)?,
-                            is_primary: row.get::<_, i64>(3)? != 0,
-                        })
-                    })
-                    .map_err(internal)?;
-                for r in rows {
-                    by_primary.push(r.map_err(internal)?);
-                }
-            }
-        }
-        Ok((direct, by_primary))
-    }
-
-    pub(super) fn lookup_all_links_for_session(
-        state: &WorkspaceIndexState,
-        data_dir: &Path,
-        workspace_id: &str,
-        session_id: &str,
-    ) -> PortResult<(Vec<TurnLinkRow>, Vec<String>)> {
-        let _gate = state.write_gate.lock();
-        let Some(conn) = open_db_existing(data_dir, workspace_id)? else {
-            return Ok((Vec::new(), Vec::new()));
-        };
-        let mut links = Vec::new();
-        {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT turn_id, primary_id, message_id, is_primary
-                     FROM roost_turn_links
-                     WHERE session_id = ?1",
-                )
-                .map_err(internal)?;
-            let rows = stmt
-                .query_map(params![session_id], |row| {
-                    Ok(TurnLinkRow {
-                        turn_id: row.get(0)?,
-                        primary_id: row.get(1)?,
-                        message_id: row.get(2)?,
-                        is_primary: row.get::<_, i64>(3)? != 0,
-                    })
-                })
-                .map_err(internal)?;
-            for r in rows {
-                links.push(r.map_err(internal)?);
-            }
-        }
-        let mut message_ids = Vec::new();
-        {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT DISTINCT message_id FROM roost_entries WHERE session_id = ?1",
-                )
-                .map_err(internal)?;
-            let rows = stmt
-                .query_map(params![session_id], |row| row.get::<_, String>(0))
-                .map_err(internal)?;
-            for r in rows {
-                message_ids.push(r.map_err(internal)?);
-            }
-        }
-        Ok((links, message_ids))
-    }
-
-    /// Replaces the entire session index (initial load or cursor reset), fenced by workspace
-    /// `epoch`, `disabled`, pending-drop marker, and per-session `start_gen`.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn replace_session_guarded(
-        state: &WorkspaceIndexState,
-        data_dir: &Path,
-        workspace_id: &str,
-        session_id: &str,
-        event_cursor: u64,
-        last_time_ms: u64,
-        indexed_at_ms: u64,
-        entries: &[SearchableEntry],
-        links: &[TurnLinkRow],
-        expected_epoch: u64,
-        start_gen: u64,
-    ) -> PortResult<bool> {
-        let _gate = state.write_gate.lock();
-        if !state.can_write(data_dir, workspace_id, expected_epoch)
-            || state.is_session_deleted_since(session_id, start_gen)
-        {
-            return Ok(false);
-        }
-        let mut conn = open_db_create(data_dir, workspace_id)?;
-        let tx = conn.transaction().map_err(internal)?;
-        let deleted_entries = tx
-            .execute(
-                "DELETE FROM roost_entries WHERE session_id = ?1",
-                params![session_id],
-            )
-            .map_err(internal)?;
-        tx.execute(
-            "DELETE FROM roost_turn_links WHERE session_id = ?1",
-            params![session_id],
-        )
-        .map_err(internal)?;
-        {
-            let mut ins = tx
-                .prepare_cached(
-                    "INSERT INTO roost_entries (session_id, message_id, source, time_ms, raw_text, folded_text)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                )
-                .map_err(internal)?;
-            for e in entries {
-                ins.execute(params![
-                    session_id,
-                    e.message_id,
-                    e.source,
-                    e.time_ms as i64,
-                    e.raw_text,
-                    e.folded_text
-                ])
-                .map_err(internal)?;
-            }
-        }
-        {
-            let mut ins_link = tx
-                .prepare_cached(
-                    "INSERT OR REPLACE INTO roost_turn_links (turn_id, session_id, primary_id, message_id, is_primary)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                )
-                .map_err(internal)?;
-            for l in links {
-                ins_link
-                    .execute(params![
-                        l.turn_id,
-                        session_id,
-                        l.primary_id,
-                        l.message_id,
-                        i64::from(l.is_primary)
-                    ])
-                    .map_err(internal)?;
-            }
-        }
-        tx.execute(
-            "INSERT INTO roost_sessions (session_id, event_cursor, last_time_ms, indexed_at_ms, turn_count)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(session_id) DO UPDATE SET
-               event_cursor = excluded.event_cursor,
-               last_time_ms = excluded.last_time_ms,
-               indexed_at_ms = excluded.indexed_at_ms,
-               turn_count = excluded.turn_count",
-            params![
-                session_id,
-                event_cursor as i64,
-                last_time_ms as i64,
-                indexed_at_ms as i64,
-                entries.len() as i64
-            ],
-        )
-        .map_err(internal)?;
-        tx.commit().map_err(internal)?;
-        if deleted_entries > 0 {
-            drop(conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);"));
-        }
-        Ok(true)
-    }
-
-    /// Applies an incremental per-turn patch without touching unrelated rows in the session.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn patch_session_turns_guarded(
-        state: &WorkspaceIndexState,
-        data_dir: &Path,
-        workspace_id: &str,
-        session_id: &str,
-        new_event_cursor: u64,
-        indexed_at_ms: u64,
-        remove_message_ids: &[String],
-        remove_primary_ids: &[String],
-        remove_turn_ids: &[String],
-        upsert_entries: &[SearchableEntry],
-        upsert_links: &[TurnLinkRow],
-        expected_epoch: u64,
-        start_gen: u64,
-    ) -> PortResult<bool> {
-        let _gate = state.write_gate.lock();
-        if !state.can_write(data_dir, workspace_id, expected_epoch)
-            || state.is_session_deleted_since(session_id, start_gen)
-        {
-            return Ok(false);
-        }
-        let mut conn = open_db_create(data_dir, workspace_id)?;
-        let tx = conn.transaction().map_err(internal)?;
-        let mut had_deletes = false;
-        for msg_id in remove_message_ids {
-            let n = tx
-                .execute(
-                    "DELETE FROM roost_entries WHERE session_id = ?1 AND message_id = ?2",
-                    params![session_id, msg_id],
-                )
-                .map_err(internal)?;
-            if n > 0 {
-                had_deletes = true;
-            }
-        }
-        for pid in remove_primary_ids {
-            tx.execute(
-                "DELETE FROM roost_turn_links WHERE session_id = ?1 AND primary_id = ?2",
-                params![session_id, pid],
-            )
-            .map_err(internal)?;
-        }
-        for tid in remove_turn_ids {
-            tx.execute(
-                "DELETE FROM roost_turn_links WHERE session_id = ?1 AND turn_id = ?2",
-                params![session_id, tid],
-            )
-            .map_err(internal)?;
-        }
-        {
-            let mut ins = tx
-                .prepare_cached(
-                    "INSERT INTO roost_entries (session_id, message_id, source, time_ms, raw_text, folded_text)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                     ON CONFLICT(session_id, message_id, source) DO UPDATE SET
-                       time_ms = excluded.time_ms,
-                       raw_text = excluded.raw_text,
-                       folded_text = excluded.folded_text",
-                )
-                .map_err(internal)?;
-            for e in upsert_entries {
-                ins.execute(params![
-                    session_id,
-                    e.message_id,
-                    e.source,
-                    e.time_ms as i64,
-                    e.raw_text,
-                    e.folded_text
-                ])
-                .map_err(internal)?;
-            }
-        }
-        {
-            let mut ins_link = tx
-                .prepare_cached(
-                    "INSERT OR REPLACE INTO roost_turn_links (turn_id, session_id, primary_id, message_id, is_primary)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                )
-                .map_err(internal)?;
-            for l in upsert_links {
-                ins_link
-                    .execute(params![
-                        l.turn_id,
-                        session_id,
-                        l.primary_id,
-                        l.message_id,
-                        i64::from(l.is_primary)
-                    ])
-                    .map_err(internal)?;
-            }
-        }
-        let max_time = upsert_entries.iter().map(|e| e.time_ms).max().unwrap_or(0) as i64;
-        let count: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM roost_entries WHERE session_id = ?1",
-                params![session_id],
-                |r| r.get(0),
-            )
-            .map_err(internal)?;
-        tx.execute(
-            "INSERT INTO roost_sessions (session_id, event_cursor, last_time_ms, indexed_at_ms, turn_count)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(session_id) DO UPDATE SET
-               event_cursor = excluded.event_cursor,
-               last_time_ms = MAX(roost_sessions.last_time_ms, excluded.last_time_ms),
-               indexed_at_ms = excluded.indexed_at_ms,
-               turn_count = excluded.turn_count",
-            params![
-                session_id,
-                new_event_cursor as i64,
-                max_time,
-                indexed_at_ms as i64,
-                count
-            ],
-        )
-        .map_err(internal)?;
-        tx.commit().map_err(internal)?;
-        if had_deletes {
-            drop(conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);"));
-        }
-        Ok(true)
-    }
-
-    pub(super) fn delete_session_guarded_sync(
-        state: &WorkspaceIndexState,
-        data_dir: &Path,
-        workspace_id: &str,
-        session_id: &str,
-    ) -> PortResult<()> {
-        let _gate = state.write_gate.lock();
-        state.mark_session_deleted(session_id);
-        let Some(conn) = open_db_existing(data_dir, workspace_id)? else {
-            return Ok(());
-        };
-        let tx = conn.unchecked_transaction().map_err(internal)?;
-        tx.execute(
-            "DELETE FROM roost_entries WHERE session_id = ?1",
-            params![session_id],
-        )
-        .map_err(internal)?;
-        tx.execute(
-            "DELETE FROM roost_turn_links WHERE session_id = ?1",
-            params![session_id],
-        )
-        .map_err(internal)?;
-        tx.execute(
-            "DELETE FROM roost_sessions WHERE session_id = ?1",
-            params![session_id],
-        )
-        .map_err(internal)?;
-        tx.commit().map_err(internal)?;
-        drop(conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);"));
-        Ok(())
-    }
-
-    pub(super) fn read_status_sync(
-        state: &WorkspaceIndexState,
-        data_dir: &Path,
-        workspace_id: &str,
-        allowed: &HashSet<String>,
-    ) -> PortResult<RoostSearchStatus> {
-        ensure_pending_drop_applied(state, data_dir, workspace_id);
-        let live = state.progress.lock().clone();
-        let total_readable = allowed.len() as u64;
-        let Some(conn) = open_db_existing(data_dir, workspace_id)? else {
-            return Ok(RoostSearchStatus {
-                indexed_sessions: 0,
-                total_local_sessions: total_readable.saturating_sub(live.unsynced_sessions),
-                total_readable_sessions: total_readable,
-                unsynced_sessions: live.unsynced_sessions,
-                pending_sessions: live.pending_sessions,
-                covered_since: None,
-                building: live.building,
-            });
-        };
-        let mut stmt = conn
-            .prepare("SELECT session_id, last_time_ms FROM roost_sessions")
-            .map_err(internal)?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
-            })
-            .map_err(internal)?;
-        let mut indexed = 0u64;
-        let mut covered_since: Option<u64> = None;
-        for row in rows {
-            let (sid, last_time) = row.map_err(internal)?;
-            if allowed.contains(&sid) {
-                indexed += 1;
-                if last_time > 0 {
-                    covered_since = Some(covered_since.map_or(last_time, |c| c.min(last_time)));
-                }
-            }
-        }
-        let total_local = total_readable
-            .saturating_sub(live.unsynced_sessions)
-            .max(indexed);
-        Ok(RoostSearchStatus {
-            indexed_sessions: indexed,
-            total_local_sessions: total_local,
-            total_readable_sessions: total_readable,
-            unsynced_sessions: live.unsynced_sessions,
-            pending_sessions: live.pending_sessions,
-            covered_since,
-            building: live.building,
-        })
-    }
-
-    fn fts_phrase_quote(term: &str) -> String {
-        let escaped = term.replace('"', "\"\"");
-        format!("\"{escaped}\"")
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn query_sync(
-        state: &WorkspaceIndexState,
-        data_dir: &Path,
-        workspace_id: &str,
-        allowed: &HashSet<String>,
-        query: &str,
-        order: RoostSearchOrder,
-        snippets_per_session: usize,
-        snippet_max_chars: usize,
-        now_ms: u64,
-        cancel: Option<&CancellationToken>,
-    ) -> PortResult<(Vec<RoostSearchGroup>, bool)> {
-        ensure_pending_drop_applied(state, data_dir, workspace_id);
-        let terms = split_query_terms(query);
-        if terms.is_empty() || allowed.is_empty() {
-            return Ok((Vec::new(), false));
-        }
-        let Some(conn) = open_db_existing(data_dir, workspace_id)? else {
-            return Ok((Vec::new(), false));
-        };
-
-        let mut fts_terms = Vec::new();
-        let mut short_terms = Vec::new();
-        for term in &terms {
-            if term.chars().count() >= 3 {
-                fts_terms.push(fts_phrase_quote(term));
-            } else {
-                short_terms.push(term.clone());
-            }
-        }
-
-        let mut allowed_vec: Vec<&str> = allowed.iter().map(String::as_str).collect();
-        allowed_vec.sort_unstable();
-        let mut sql = String::new();
-        let mut bind_values: Vec<rusqlite::types::Value> = Vec::new();
-
-        if !fts_terms.is_empty() {
-            bind_values.push(rusqlite::types::Value::Text(fts_terms.join(" ")));
-            sql.push_str(
-                "SELECT e.id, e.session_id, e.message_id, e.source, e.time_ms, -bm25(roost_fts)
-                 FROM roost_fts
-                 JOIN roost_entries e ON e.id = roost_fts.rowid
-                 WHERE roost_fts MATCH ?1",
-            );
-        } else {
-            sql.push_str(
-                "SELECT e.id, e.session_id, e.message_id, e.source, e.time_ms, 1.0
-                 FROM roost_entries e
-                 WHERE 1=1",
-            );
-        }
-
-        for term in &short_terms {
-            bind_values.push(rusqlite::types::Value::Text(term.clone()));
-            let idx = bind_values.len();
-            sql.push_str(&format!(" AND instr(e.folded_text, ?{idx}) > 0"));
-        }
-
-        let placeholders: Vec<String> = allowed_vec
-            .iter()
-            .map(|sid| {
-                bind_values.push(rusqlite::types::Value::Text((*sid).to_owned()));
-                format!("?{}", bind_values.len())
-            })
-            .collect();
-        sql.push_str(&format!(
-            " AND e.session_id IN ({})",
-            placeholders.join(",")
-        ));
-        sql.push_str(" ORDER BY e.time_ms DESC");
-
-        let mut stmt = conn.prepare(&sql).map_err(internal)?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(bind_values), |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, i64>(4)? as u64,
-                    row.get::<_, f64>(5)?,
-                ))
-            })
-            .map_err(internal)?;
-
-        struct CandidateHit {
-            rowid: i64,
-            message_id: String,
-            source: &'static str,
-            time: u64,
-            score: f64,
-        }
-
-        let mut by_session: BTreeMap<String, (u64, u64, Vec<CandidateHit>)> = BTreeMap::new();
-        for row in rows {
-            if cancel.is_some_and(CancellationToken::is_cancelled) {
-                return Ok((Vec::new(), true));
-            }
-            let (rowid, session_id, message_id, source_raw, time_ms, raw_bm25) =
-                row.map_err(internal)?;
-            let source: &'static str = match source_raw.as_str() {
-                "user" => "user",
-                "plan" => "plan",
-                _ => "assistant",
-            };
-            let score = compute_score(source, time_ms, now_ms, raw_bm25);
-            let slot = by_session
-                .entry(session_id)
-                .or_insert_with(|| (0, 0, Vec::new()));
-            slot.0 = slot.0.max(time_ms);
-            slot.1 += 1;
-            slot.2.push(CandidateHit {
-                rowid,
-                message_id,
-                source,
-                time: time_ms,
-                score,
-            });
-        }
-        drop(stmt);
-
-        let mut fetch_raw = conn
-            .prepare_cached("SELECT raw_text FROM roost_entries WHERE id = ?1")
-            .map_err(internal)?;
-
-        let mut groups = Vec::with_capacity(by_session.len());
-        for (session_id, (latest_hit_time, hit_count, mut hits)) in by_session {
-            if cancel.is_some_and(CancellationToken::is_cancelled) {
-                return Ok((Vec::new(), true));
-            }
-            match order {
-                RoostSearchOrder::Recent => {
-                    hits.sort_by(|a, b| {
-                        b.time
-                            .cmp(&a.time)
-                            .then_with(|| a.message_id.cmp(&b.message_id))
-                    });
-                }
-                RoostSearchOrder::Relevant => {
-                    hits.sort_by(|a, b| {
-                        b.score
-                            .total_cmp(&a.score)
-                            .then_with(|| b.time.cmp(&a.time))
-                            .then_with(|| a.message_id.cmp(&b.message_id))
-                    });
-                }
-            }
-            hits.truncate(snippets_per_session);
-            let mut wire_hits = Vec::with_capacity(hits.len());
-            for hit in hits {
-                let raw_text: String = fetch_raw
-                    .query_row(params![hit.rowid], |r| r.get(0))
-                    .map_err(internal)?;
-                let snippet = build_snippet(&raw_text, &terms, snippet_max_chars);
-                wire_hits.push(RoostSearchHit {
-                    message_id: hit.message_id,
-                    source: hit.source,
-                    time: hit.time,
-                    score: hit.score,
-                    snippet: Some(snippet),
-                });
-            }
-            groups.push(RoostSearchGroup {
-                session_id,
-                latest_hit_time,
-                hit_count,
-                hit_count_capped: false,
-                hits: wire_hits,
-            });
-        }
-
-        match order {
-            RoostSearchOrder::Recent => {
-                groups.sort_by(|a, b| {
-                    b.latest_hit_time
-                        .cmp(&a.latest_hit_time)
-                        .then_with(|| a.session_id.cmp(&b.session_id))
-                });
-            }
-            RoostSearchOrder::Relevant => {
-                groups.sort_by(|a, b| {
-                    let sa = a.hits.first().map_or(0.0, |h| h.score);
-                    let sb = b.hits.first().map_or(0.0, |h| h.score);
-                    sb.total_cmp(&sa)
-                        .then_with(|| b.latest_hit_time.cmp(&a.latest_hit_time))
-                        .then_with(|| a.session_id.cmp(&b.session_id))
-                });
-            }
-        }
-        Ok((groups, false))
-    }
-}
+#[path = "roost_search_sqlite.rs"]
+mod sqlite_impl;
 
 impl Clone for LiveProgress {
     fn clone(&self) -> Self {
@@ -1921,6 +1203,7 @@ fn retain_non_preserved_removals(
 }
 
 #[cfg(feature = "sqlite-store")]
+#[derive(Debug)]
 enum SessionSyncOutcome {
     UpToDate,
     Updated,
@@ -1979,6 +1262,41 @@ async fn sync_one_session_strict(
     expected_epoch: u64,
     encrypted: bool,
     local_owner_hex: Option<String>,
+) -> SessionSyncOutcome {
+    sync_one_session_strict_with_supp(
+        state,
+        repo_client,
+        ns,
+        data_dir,
+        workspace_id,
+        sid,
+        known_cursor,
+        session_time_hint,
+        now_ms,
+        expected_epoch,
+        encrypted,
+        local_owner_hex,
+        None,
+    )
+    .await
+}
+
+#[cfg(feature = "sqlite-store")]
+#[allow(clippy::too_many_arguments)]
+async fn sync_one_session_strict_with_supp(
+    state: &Arc<WorkspaceIndexState>,
+    repo_client: &RepoClient,
+    ns: &Namespace,
+    data_dir: &Path,
+    workspace_id: &WorkspaceId,
+    sid: &str,
+    known_cursor: Option<u64>,
+    session_time_hint: u64,
+    now_ms: u64,
+    expected_epoch: u64,
+    encrypted: bool,
+    local_owner_hex: Option<String>,
+    mut supp_out: Option<&mut Option<IncrementalSuppUpdate>>,
 ) -> SessionSyncOutcome {
     if sid.is_empty() {
         return SessionSyncOutcome::Unsynced;
@@ -2053,7 +1371,15 @@ async fn sync_one_session_strict(
                     })
                     .await
                     {
-                        Ok(Ok(true)) => SessionSyncOutcome::Updated,
+                        Ok(Ok(true)) => {
+                            if let Some(slot) = supp_out.as_deref_mut() {
+                                *slot = Some(IncrementalSuppUpdate::NoChange {
+                                    prev_cursor,
+                                    new_cursor,
+                                });
+                            }
+                            SessionSyncOutcome::Updated
+                        }
                         Ok(Ok(false)) => SessionSyncOutcome::UpToDate,
                         _ => SessionSyncOutcome::FailedRetry,
                     };
@@ -2128,7 +1454,10 @@ async fn sync_one_session_strict(
                 let mut raw_turns: Vec<RawRoostTurn> = Vec::with_capacity(fetched.len());
                 for t in fetched.into_values() {
                     let lower = t.turn_id.to_ascii_lowercase();
-                    if encrypted && t.sealed && !(t.body_verified && t.hash_verified) {
+                    let unverified_sealed = t.sealed
+                        && (!t.body_verified
+                            || ((encrypted || t.parents.is_empty()) && !t.hash_verified));
+                    if unverified_sealed {
                         // Retracted/suppressed turns must always be deleted even if unverified.
                         if !suppressed.contains(&lower) {
                             unverified_turn_ids.insert(lower);
@@ -2168,6 +1497,14 @@ async fn sync_one_session_strict(
                     entries.extend(extract_searchable_entries(&p.entry));
                 }
                 let links = collect_turn_links(&projected);
+                let supp_delta_entries = if supp_out.is_some() && !has_unverified {
+                    projected
+                        .iter()
+                        .flat_map(|p| extract_supplemental_entries(&p.entry))
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
                 let rm_msgs: Vec<String> = remove_message_ids.into_iter().collect();
                 let rm_prims: Vec<String> = remove_primary_ids.into_iter().collect();
                 let rm_turns: Vec<String> = remove_turn_ids.into_iter().collect();
@@ -2175,6 +1512,21 @@ async fn sync_one_session_strict(
                     prev_cursor
                 } else {
                     new_cursor
+                };
+                let supp_rm_msgs = if supp_out.is_some() && !has_unverified {
+                    rm_msgs.clone()
+                } else {
+                    Vec::new()
+                };
+                let supp_rm_turns = if supp_out.is_some() && !has_unverified {
+                    rm_turns.clone()
+                } else {
+                    Vec::new()
+                };
+                let supp_links = if supp_out.is_some() && !has_unverified {
+                    links.clone()
+                } else {
+                    Vec::new()
                 };
 
                 let st = Arc::clone(state);
@@ -2201,7 +1553,19 @@ async fn sync_one_session_strict(
                 .await
                 {
                     Ok(Ok(true)) if has_unverified => SessionSyncOutcome::Unsynced,
-                    Ok(Ok(true)) => SessionSyncOutcome::Updated,
+                    Ok(Ok(true)) => {
+                        if let Some(slot) = supp_out.as_deref_mut() {
+                            *slot = Some(IncrementalSuppUpdate::Delta {
+                                prev_cursor,
+                                new_cursor,
+                                remove_message_ids: supp_rm_msgs,
+                                remove_turn_ids: supp_rm_turns,
+                                entries: supp_delta_entries,
+                                links: supp_links,
+                            });
+                        }
+                        SessionSyncOutcome::Updated
+                    }
                     Ok(Ok(false)) => SessionSyncOutcome::UpToDate,
                     _ => SessionSyncOutcome::FailedRetry,
                 };
@@ -2284,7 +1648,9 @@ async fn sync_one_session_strict(
     let mut raw_turns: Vec<RawRoostTurn> = Vec::with_capacity(fetched_map.len());
     for t in fetched_map.into_values() {
         let lower = t.turn_id.to_ascii_lowercase();
-        if encrypted && t.sealed && !(t.body_verified && t.hash_verified) {
+        let unverified_sealed = t.sealed
+            && (!t.body_verified || ((encrypted || t.parents.is_empty()) && !t.hash_verified));
+        if unverified_sealed {
             if !suppressed.contains(&lower) {
                 unverified_turn_ids.insert(lower);
             }
@@ -2307,6 +1673,18 @@ async fn sync_one_session_strict(
         entries.extend(extract_searchable_entries(&p.entry));
     }
     let links = collect_turn_links(&projected);
+    let headers_truncated = turn_ids.len() >= MAX_LOCAL_HEADERS_PER_SESSION;
+    let supp_full_cache = if supp_out.is_some() && !has_unverified && !encrypted {
+        Some(build_session_supplemental_from_projected(
+            sid,
+            stream_cursor,
+            &projected,
+            &links,
+            headers_truncated,
+        ))
+    } else {
+        None
+    };
     let last_time = entries
         .iter()
         .map(|e| e.time_ms)
@@ -2397,7 +1775,12 @@ async fn sync_one_session_strict(
     })
     .await
     {
-        Ok(Ok(true)) => SessionSyncOutcome::Updated,
+        Ok(Ok(true)) => {
+            if let (Some(slot), Some(cache)) = (supp_out, supp_full_cache) {
+                *slot = Some(IncrementalSuppUpdate::Full(cache));
+            }
+            SessionSyncOutcome::Updated
+        }
         Ok(Ok(false)) => SessionSyncOutcome::UpToDate,
         _ => SessionSyncOutcome::FailedRetry,
     }
@@ -2423,7 +1806,7 @@ async fn try_exit_worker(
         state.progress.lock().building = false;
     }
     #[cfg(test)]
-    state.pass_done.notify_waiters();
+    state.pass_done.send_modify(|n| *n = n.wrapping_add(1));
     true
 }
 
@@ -2475,7 +1858,7 @@ async fn run_background_worker(
                 && last_snap.is_some()
             {
                 #[cfg(test)]
-                state.pass_done.notify_waiters();
+                state.pass_done.send_modify(|n| *n = n.wrapping_add(1));
                 tokio::select! {
                     () = cancel.cancelled() => {
                         if try_exit_worker(&state, &data_dir, &workspace_id, worker_id, &cancel).await {
@@ -2647,10 +2030,11 @@ async fn run_background_worker(
             );
         }
 
-        if !has_retry && state.snapshot.lock().is_none() {
-            if try_exit_worker(&state, &data_dir, &workspace_id, worker_id, &cancel).await {
-                return;
-            }
+        if !has_retry
+            && state.snapshot.lock().is_none()
+            && try_exit_worker(&state, &data_dir, &workspace_id, worker_id, &cancel).await
+        {
+            return;
         }
     }
 }
@@ -2769,6 +2153,7 @@ pub(crate) fn stop_workspace_worker(data_dir: &Path, workspace_id: &str) {
     let state = workspace_state(data_dir, workspace_id);
     state.epoch.fetch_add(1, Ordering::AcqRel);
     *state.snapshot.lock() = None;
+    *state.supplemental_cache.lock() = None;
     if let Ok(mut worker) = state.worker.try_lock()
         && let Some(handle) = worker.take()
     {
@@ -2785,6 +2170,7 @@ pub(crate) async fn stop_and_drop_roost_search_workspace(data_dir: &Path, worksp
     state.disabled.store(true, Ordering::Release);
     state.epoch.fetch_add(1, Ordering::AcqRel);
     *state.snapshot.lock() = None;
+    *state.supplemental_cache.lock() = None;
     persist_pending_roost_drop(data_dir, workspace_id);
 
     let handle = state.worker.lock().await.take();
@@ -2918,6 +2304,9 @@ pub(super) fn delete_roost_search_session(
 #[cfg(not(feature = "sqlite-store"))]
 pub(super) fn sweep_pending_roost_drops(_data_dir: &Path) {}
 
+#[cfg(all(test, feature = "sqlite-store"))]
+#[path = "roost_search_session_tests.rs"]
+mod session_tests;
 #[cfg(all(test, feature = "sqlite-store"))]
 #[path = "roost_search_index_tests.rs"]
 mod tests;

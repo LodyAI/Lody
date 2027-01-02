@@ -374,18 +374,21 @@ impl InMemoryOperationInbox {
         let mut ops_epoch_rx = self.ops_epoch_tx.subscribe();
         loop {
             drop(ops_epoch_rx.borrow_and_update());
-            if let Some(op) = self
+            let last_op = self
                 .ops
                 .lock()
                 .expect("ops")
                 .get(&(requester_sid.to_string(), op_id.to_string()))
-                .cloned()
-                && pred(&op)
+                .cloned();
+            if let Some(op) = last_op.as_ref()
+                && pred(op)
             {
-                return op;
+                return op.clone();
             }
             if *timeout_rx.borrow_and_update() {
-                panic!("timed out waiting for operation transition");
+                panic!(
+                    "timed out waiting for operation transition ({requester_sid}, {op_id}); last={last_op:?}"
+                );
             }
             tokio::select! {
                 changed = ops_epoch_rx.changed() => {
@@ -393,17 +396,20 @@ impl InMemoryOperationInbox {
                 }
                 expired = timeout_rx.wait_for(|v| *v) => {
                     drop(expired);
-                    if let Some(op) = self
+                    let last_op = self
                         .ops
                         .lock()
                         .expect("ops")
                         .get(&(requester_sid.to_string(), op_id.to_string()))
-                        .cloned()
-                        && pred(&op)
+                        .cloned();
+                    if let Some(op) = last_op.as_ref()
+                        && pred(op)
                     {
-                        return op;
+                        return op.clone();
                     }
-                    panic!("timed out waiting for operation transition");
+                    panic!(
+                        "timed out waiting for operation transition ({requester_sid}, {op_id}); last={last_op:?}"
+                    );
                 }
             }
         }
@@ -2119,6 +2125,7 @@ async fn remote_dispatch_recovers_failed_push_on_retry_and_startup_with_revalida
             remote_meta.latest_user_msg_id.as_deref(),
             Some(tid.as_str())
         );
+        runtime.shutdown().await;
         (sid, tid, caller_hub, remote_hub, inbox, launches)
     };
 
@@ -2163,6 +2170,7 @@ async fn remote_dispatch_recovers_failed_push_on_retry_and_startup_with_revalida
                 .unwrap()
                 .is_none()
         );
+        runtime1.shutdown().await;
 
         let cp_restarted = RemoteTestControlPlane {
             auth_user: Some("user-1".to_string()),
@@ -2321,6 +2329,7 @@ async fn remote_dispatch_recovers_failed_push_on_retry_and_startup_with_revalida
             .as_str()
             .unwrap()
             .to_string();
+        runtime_chat.shutdown().await;
 
         let cp_after = RemoteTestControlPlane {
             auth_user: Some("user-1".to_string()),
@@ -2396,6 +2405,9 @@ async fn remote_dispatch_recovers_failed_push_on_retry_and_startup_with_revalida
             .as_str()
             .unwrap()
             .to_string();
+        // Simulate process stop so runtime_a's retry task (with pre-revocation credentials)
+        // cannot push and flip input_durable=true while runtime_b revalidates on startup.
+        runtime_a.shutdown().await;
 
         // Account switched / machine permission revoked before restart recovery runs.
         let cp_switched = RemoteTestControlPlane {

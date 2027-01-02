@@ -1980,3 +1980,561 @@ fn real_repo_engine_exact_500_key_chunked_cas_commits_mc_meta_for_tail_and_multi
         drop(std::fs::remove_dir_all(&dir));
     });
 }
+
+#[test]
+fn real_repo_engine_partial_ancestor_chain_projects_restarts_syncs_and_stays_strict_when_encrypted()
+{
+    use loro_repo_client::loro_repo_types::{ClientRequest, EncryptionPolicy, RoomKey, RoomKind};
+
+    shared_test_runtime().block_on(async {
+        let ws_plain = WorkspaceId("ws-partial-plain".to_string());
+        let ws_enc = WorkspaceId("ws-partial-enc".to_string());
+        let sid = SessionId("sess-partial-chain".to_string());
+        let owner = [0x71u8; 32];
+
+        let build_fixture = |ws: &WorkspaceId| {
+            let ws = ws.clone();
+            let sid = sid.clone();
+            async move {
+                let canon_dir = make_temp_dir("partial-fixture-canon");
+                let canon_eng = RepoEngine::open_dir(&canon_dir).expect("open canon engine");
+                let canon_client = canon_eng.connect_in_process(ClientOptions::default());
+                let canon_ns = canon_client.namespace(&ws.0, NamespaceConfig::default());
+                let canon_roost = canon_ns.roost(session_roost_id(&ws, &sid));
+                let (t0_id, _) = seal_roost_turn(
+                    &canon_roost,
+                    owner,
+                    "message",
+                    "u-legacy-bad-seal",
+                    "primary",
+                    json!({
+                        "id": "u-legacy-bad-seal",
+                        "role": "user",
+                        "status": "handled",
+                        "timestamp": "2026-12-01T00:00:00Z",
+                        "items": [{ "type": "text", "text": "PARTIAL_FIXTURE_PARENT_0" }]
+                    }),
+                )
+                .await;
+                let t0_read = serde_json::to_value(WireValue(
+                    canon_roost
+                        .read(
+                            RoostQuery::Turns {
+                                turn_ids: vec![t0_id.clone()],
+                            },
+                            ReadMode::LocalOnly,
+                        )
+                        .await
+                        .expect("read t0"),
+                ))
+                .expect("decode t0");
+                let t0_root = t0_read.get("data").unwrap_or(&t0_read);
+                let t0_hash = t0_root["turns"][0]["turn"]["sealed_hash"]
+                    .as_str()
+                    .expect("t0 sealed_hash")
+                    .to_string();
+                let t0_seq0_wire = serde_json::to_value(WireValue(
+                    canon_roost
+                        .read(
+                            RoostQuery::ExportUpdates {
+                                turn_id: t0_id.clone(),
+                                from: "0".to_string(),
+                                limit: 1,
+                            },
+                            ReadMode::LocalOnly,
+                        )
+                        .await
+                        .expect("export t0 create only"),
+                ))
+                .expect("decode t0 export");
+                let t0_create_b64 = t0_seq0_wire.get("data").unwrap_or(&t0_seq0_wire)["batch_b64"]
+                    .as_str()
+                    .expect("t0 create batch_b64")
+                    .to_string();
+                async fn write_with_parent(
+                    roost: &loro_repo_client::RoostHandle,
+                    owner: [u8; 32],
+                    bid: &str,
+                    role: &'static str,
+                    text: &'static str,
+                    ts: &'static str,
+                    parent: (String, String),
+                ) -> (String, String, String) {
+                    let key_b64 = STANDARD.encode(
+                        serde_json::to_vec(&json!(["message", bid, "primary"])).expect("key"),
+                    );
+                    let content = if role == "user" {
+                        json!({
+                            "id": bid,
+                            "role": "user",
+                            "status": "handled",
+                            "timestamp": ts,
+                            "items": [{ "type": "text", "text": text }]
+                        })
+                    } else {
+                        json!({
+                            "id": bid,
+                            "role": "assistant",
+                            "userTurnId": "u-legacy-bad-seal",
+                            "finished": true,
+                            "timestamp": ts,
+                            "items": [{ "type": "text", "text": text }]
+                        })
+                    };
+                    let envelope = json!({
+                        "lodyHistory": {
+                            "version": "1",
+                            "kind": "message",
+                            "businessId": bid,
+                            "segmentId": "primary",
+                        },
+                        "content": content,
+                    });
+                    let res = roost
+                        .write_batch(
+                            vec![
+                                RoostBatchWrite::CreateOnce {
+                                    key_b64: key_b64.clone(),
+                                    parents: vec![RoostParentRef {
+                                        id: parent.0,
+                                        hash_hex: parent.1,
+                                    }],
+                                    content_json: serde_json::to_string(&envelope)
+                                        .expect("envelope"),
+                                },
+                                RoostBatchWrite::SealOnce {
+                                    key_b64,
+                                    expected_next_seq: 1,
+                                },
+                            ],
+                            RoostWriteBatchOpts {
+                                owner_b64: STANDARD.encode(owner),
+                                ..RoostWriteBatchOpts::default()
+                            },
+                        )
+                        .await
+                        .expect("write chained turn");
+                    let tid = res.updates[0].turn_id_hex.clone();
+                    let read = serde_json::to_value(WireValue(
+                        roost
+                            .read(
+                                RoostQuery::Turns {
+                                    turn_ids: vec![tid.clone()],
+                                },
+                                ReadMode::LocalOnly,
+                            )
+                            .await
+                            .expect("read chained turn"),
+                    ))
+                    .expect("decode chained");
+                    let hash = read.get("data").unwrap_or(&read)["turns"][0]["turn"]["sealed_hash"]
+                        .as_str()
+                        .expect("sealed_hash")
+                        .to_string();
+                    let exp = serde_json::to_value(WireValue(
+                        roost
+                            .read(
+                                RoostQuery::ExportUpdates {
+                                    turn_id: tid.clone(),
+                                    from: "0".to_string(),
+                                    limit: 2,
+                                },
+                                ReadMode::LocalOnly,
+                            )
+                            .await
+                            .expect("export chained turn"),
+                    ))
+                    .expect("decode export");
+                    let batch_b64 = exp.get("data").unwrap_or(&exp)["batch_b64"]
+                        .as_str()
+                        .expect("batch_b64")
+                        .to_string();
+                    (tid, hash, batch_b64)
+                }
+
+                let (t1_id, t1_hash, t1_b64) = write_with_parent(
+                    &canon_roost,
+                    owner,
+                    "a-partial-child",
+                    "assistant",
+                    "PARTIAL_FIXTURE_CHILD_1",
+                    "2026-12-06T00:00:01Z",
+                    (t0_id.clone(), t0_hash),
+                )
+                .await;
+                let (t2_id, t2_hash, t2_b64) = write_with_parent(
+                    &canon_roost,
+                    owner,
+                    "u-partial-grandchild",
+                    "user",
+                    "PARTIAL_FIXTURE_GRANDCHILD_2",
+                    "2026-12-06T00:00:02Z",
+                    (t1_id.clone(), t1_hash),
+                )
+                .await;
+                let (t3_id, _, t3_b64) = write_with_parent(
+                    &canon_roost,
+                    owner,
+                    "a-partial-incremental",
+                    "assistant",
+                    "PARTIAL_FIXTURE_INCREMENTAL_3",
+                    "2026-12-06T00:00:03Z",
+                    (t2_id.clone(), t2_hash),
+                )
+                .await;
+
+                drop(canon_client);
+                drop(canon_eng);
+                drop(std::fs::remove_dir_all(&canon_dir));
+                (
+                    t0_id,
+                    t1_id,
+                    t2_id,
+                    t3_id,
+                    t0_create_b64,
+                    t1_b64,
+                    t2_b64,
+                    t3_b64,
+                )
+            }
+        };
+
+        // 1. Plaintext workspace: full projection + 7-table index + cold restart + incremental sync
+        let (t0_id, t1_id, t2_id, t3_id, t0_b64, t1_b64, t2_b64, t3_b64) =
+            build_fixture(&ws_plain).await;
+        let plain_dir = make_temp_dir("partial-chain-plain-runtime");
+        let room_plain = RoomKey::new(RoomKind::RoostStream, session_roost_id(&ws_plain, &sid));
+        {
+            let engine = RepoEngine::open_dir(&plain_dir).expect("open plain engine");
+            let client = engine.connect_in_process(ClientOptions::default());
+            let e2ee = Arc::new(StaticE2eeEngine::new(owner));
+            e2ee.set_plaintext(&ws_plain);
+            let profile = test_profile();
+            let runtime = Arc::new(LodyClientRuntime::new(
+                client.clone(),
+                Arc::new(TestBackend {
+                    profile: profile.clone(),
+                }),
+                Arc::new(TestHostBridge),
+                Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+                Arc::new(VirtualClock::new(1_760_000_000_000)),
+            ));
+            runtime
+                .start(ClientStartConfig {
+                    server_profile: profile,
+                    base_data_dir: plain_dir.clone(),
+                    initial_workspace_id: None,
+                    read_only_offline: true,
+                })
+                .await
+                .expect("start plain runtime");
+
+            let ns = client.namespace(&ws_plain.0, NamespaceConfig::default());
+            ns.meta()
+                .batch(
+                    vec![
+                        set_doc_meta_field(
+                            session_doc_id(&sid),
+                            "historyBackend",
+                            wire_val(&json!("roost")),
+                        ),
+                        set_doc_meta_field(
+                            session_doc_id(&sid),
+                            "machineId",
+                            wire_val(&json!("m-1")),
+                        ),
+                    ],
+                    None,
+                )
+                .await
+                .expect("seed plain meta");
+            let _doc = session_doc(&ns, &sid);
+            let roost = ns.roost(room_plain.id.clone());
+            let _ = engine
+                .execute(ClientRequest::CreateRoom {
+                    namespace: ws_plain.0.clone(),
+                    room: room_plain.clone(),
+                    encryption: EncryptionPolicy::Plaintext,
+                    root_containers: BTreeMap::new(),
+                    doc_schema: None,
+                })
+                .expect("create plain roost room");
+            let _ = engine
+                .execute(ClientRequest::ImportRoomState {
+                    namespace: ws_plain.0.clone(),
+                    room: room_plain.clone(),
+                    snapshot_b64: None,
+                    updates_b64: vec![t0_b64, t1_b64, t2_b64],
+                    enqueue_outbox: false,
+                    writer: None,
+                })
+                .expect("import partial chain");
+
+            // Underlying store must keep honest verification flags (`hash_verified = false`).
+            let raw = serde_json::to_value(WireValue(
+                roost
+                    .read(
+                        RoostQuery::Turns {
+                            turn_ids: vec![t0_id.clone(), t1_id.clone(), t2_id.clone()],
+                        },
+                        ReadMode::LocalOnly,
+                    )
+                    .await
+                    .expect("read raw turns"),
+            ))
+            .expect("decode raw turns");
+            let rows = raw.get("data").unwrap_or(&raw)["turns"]
+                .as_array()
+                .expect("turns array");
+            let find_turn = |tid: &str| {
+                rows.iter()
+                    .find(|r| r["turn"]["turn_id"].as_str() == Some(tid))
+                    .expect("turn row")["turn"]
+                    .clone()
+            };
+            assert_eq!(find_turn(&t0_id)["sealed"], json!(false));
+            assert_eq!(find_turn(&t0_id)["hash_verified"], json!(false));
+            assert_eq!(find_turn(&t1_id)["sealed"], json!(true));
+            assert_eq!(find_turn(&t1_id)["body_verified"], json!(true));
+            assert_eq!(find_turn(&t1_id)["hash_verified"], json!(false));
+            assert_eq!(find_turn(&t2_id)["sealed"], json!(true));
+            assert_eq!(find_turn(&t2_id)["body_verified"], json!(true));
+            assert_eq!(find_turn(&t2_id)["hash_verified"], json!(false));
+
+            let md = runtime
+                .runtime_call(
+                    Some(&ws_plain),
+                    "conversationMarkdown",
+                    json!({
+                        "workspaceId": ws_plain.0,
+                        "sessionId": sid.0,
+                        "incompleteNotice": ""
+                    }),
+                )
+                .await
+                .expect("conversationMarkdown plaintext");
+            let text = md["markdown"].as_str().expect("markdown string");
+            let p0 = text
+                .find("PARTIAL_FIXTURE_PARENT_0")
+                .expect("parent visible");
+            let p1 = text.find("PARTIAL_FIXTURE_CHILD_1").expect("child visible");
+            let p2 = text
+                .find("PARTIAL_FIXTURE_GRANDCHILD_2")
+                .expect("grandchild visible");
+            assert!(p0 < p1 && p1 < p2, "turns must stay in exact order");
+            assert!(
+                read_mc_index_meta_json(&roost).await.is_some(),
+                "7-table index meta must be persisted"
+            );
+
+            drop(runtime.stop().await);
+            drop(client);
+            drop(engine);
+        }
+
+        // Cold restart + incremental arrival on the same persisted directory
+        {
+            let engine = RepoEngine::open_dir(&plain_dir).expect("reopen plain engine");
+            let client = engine.connect_in_process(ClientOptions::default());
+            let e2ee = Arc::new(StaticE2eeEngine::new(owner));
+            e2ee.set_plaintext(&ws_plain);
+            let profile = test_profile();
+            let runtime = Arc::new(LodyClientRuntime::new(
+                client.clone(),
+                Arc::new(TestBackend {
+                    profile: profile.clone(),
+                }),
+                Arc::new(TestHostBridge),
+                Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+                Arc::new(VirtualClock::new(1_760_000_001_000)),
+            ));
+            runtime
+                .start(ClientStartConfig {
+                    server_profile: profile,
+                    base_data_dir: plain_dir.clone(),
+                    initial_workspace_id: None,
+                    read_only_offline: true,
+                })
+                .await
+                .expect("restart plain runtime");
+
+            let md_restart = runtime
+                .runtime_call(
+                    Some(&ws_plain),
+                    "conversationMarkdown",
+                    json!({
+                        "workspaceId": ws_plain.0,
+                        "sessionId": sid.0,
+                        "incompleteNotice": ""
+                    }),
+                )
+                .await
+                .expect("conversationMarkdown after restart");
+            let text_restart = md_restart["markdown"].as_str().expect("markdown restart");
+            let p0 = text_restart
+                .find("PARTIAL_FIXTURE_PARENT_0")
+                .expect("parent after restart");
+            let p1 = text_restart
+                .find("PARTIAL_FIXTURE_CHILD_1")
+                .expect("child after restart");
+            let p2 = text_restart
+                .find("PARTIAL_FIXTURE_GRANDCHILD_2")
+                .expect("grandchild after restart");
+            assert!(p0 < p1 && p1 < p2);
+
+            // Incremental arrival of `t3` chaining onto `t2`
+            let _ = engine
+                .execute(ClientRequest::ImportRoomState {
+                    namespace: ws_plain.0.clone(),
+                    room: room_plain.clone(),
+                    snapshot_b64: None,
+                    updates_b64: vec![t3_b64],
+                    enqueue_outbox: false,
+                    writer: None,
+                })
+                .expect("import incremental t3");
+            let ns = client.namespace(&ws_plain.0, NamespaceConfig::default());
+            let roost = ns.roost(room_plain.id.clone());
+            let t3_raw = serde_json::to_value(WireValue(
+                roost
+                    .read(
+                        RoostQuery::Turns {
+                            turn_ids: vec![t3_id.clone()],
+                        },
+                        ReadMode::LocalOnly,
+                    )
+                    .await
+                    .expect("read t3"),
+            ))
+            .expect("decode t3");
+            let t3_turn = &t3_raw.get("data").unwrap_or(&t3_raw)["turns"][0]["turn"];
+            assert_eq!(t3_turn["sealed"], json!(true));
+            assert_eq!(t3_turn["body_verified"], json!(true));
+            assert_eq!(t3_turn["hash_verified"], json!(false));
+
+            let md_inc = runtime
+                .runtime_call(
+                    Some(&ws_plain),
+                    "conversationMarkdown",
+                    json!({
+                        "workspaceId": ws_plain.0,
+                        "sessionId": sid.0,
+                        "incompleteNotice": ""
+                    }),
+                )
+                .await
+                .expect("conversationMarkdown after incremental t3");
+            let text_inc = md_inc["markdown"].as_str().expect("markdown inc");
+            let p2_inc = text_inc
+                .find("PARTIAL_FIXTURE_GRANDCHILD_2")
+                .expect("t2 after inc");
+            let p3_inc = text_inc
+                .find("PARTIAL_FIXTURE_INCREMENTAL_3")
+                .expect("t3 after inc");
+            assert!(p2_inc < p3_inc);
+
+            drop(runtime.stop().await);
+            drop(client);
+            drop(engine);
+        }
+        drop(std::fs::remove_dir_all(&plain_dir));
+
+        // 2. Encrypted workspace: partial-ancestor sealed child/grandchild (`hash_verified=false`)
+        //    MUST stay strictly rejected.
+        let (_, _, _, _, enc_t0_b64, enc_t1_b64, enc_t2_b64, _) = build_fixture(&ws_enc).await;
+        let enc_dir = make_temp_dir("partial-chain-enc-runtime");
+        let room_enc = RoomKey::new(RoomKind::RoostStream, session_roost_id(&ws_enc, &sid));
+        {
+            let engine = RepoEngine::open_dir(&enc_dir).expect("open enc engine");
+            let client = engine.connect_in_process(ClientOptions::default());
+            let e2ee = Arc::new(StaticE2eeEngine::new(owner));
+            e2ee.set_encrypted(&ws_enc);
+            let profile = test_profile();
+            let runtime = Arc::new(LodyClientRuntime::new(
+                client.clone(),
+                Arc::new(TestBackend {
+                    profile: profile.clone(),
+                }),
+                Arc::new(TestHostBridge),
+                Arc::clone(&e2ee) as Arc<dyn ClientE2eeEngine>,
+                Arc::new(VirtualClock::new(1_760_000_002_000)),
+            ));
+            runtime
+                .start(ClientStartConfig {
+                    server_profile: profile,
+                    base_data_dir: enc_dir.clone(),
+                    initial_workspace_id: None,
+                    read_only_offline: true,
+                })
+                .await
+                .expect("start enc runtime");
+
+            let ns = client.namespace(&ws_enc.0, encrypted_ns_config(&ws_enc));
+            ns.meta()
+                .batch(
+                    vec![
+                        set_doc_meta_field(
+                            session_doc_id(&sid),
+                            "historyBackend",
+                            wire_val(&json!("roost")),
+                        ),
+                        set_doc_meta_field(
+                            session_doc_id(&sid),
+                            "machineId",
+                            wire_val(&json!("m-1")),
+                        ),
+                    ],
+                    None,
+                )
+                .await
+                .expect("seed enc meta");
+            let _doc = session_doc(&ns, &sid);
+            let _ = engine
+                .execute(ClientRequest::CreateRoom {
+                    namespace: ws_enc.0.clone(),
+                    room: room_enc.clone(),
+                    encryption: encrypted_ns_config(&ws_enc).encryption,
+                    root_containers: BTreeMap::new(),
+                    doc_schema: None,
+                })
+                .expect("create enc roost room");
+            let _ = engine
+                .execute(ClientRequest::ImportRoomState {
+                    namespace: ws_enc.0.clone(),
+                    room: room_enc.clone(),
+                    snapshot_b64: None,
+                    updates_b64: vec![enc_t0_b64, enc_t1_b64, enc_t2_b64],
+                    enqueue_outbox: false,
+                    writer: None,
+                })
+                .expect("import enc partial chain");
+
+            let md_enc = runtime
+                .runtime_call(
+                    Some(&ws_enc),
+                    "conversationMarkdown",
+                    json!({
+                        "workspaceId": ws_enc.0,
+                        "sessionId": sid.0,
+                        "incompleteNotice": ""
+                    }),
+                )
+                .await
+                .expect("conversationMarkdown encrypted");
+            let text_enc = md_enc["markdown"].as_str().unwrap_or("");
+            assert!(
+                !text_enc.contains("PARTIAL_FIXTURE_CHILD_1"),
+                "encrypted workspace must reject sealed child with hash_verified=false"
+            );
+            assert!(
+                !text_enc.contains("PARTIAL_FIXTURE_GRANDCHILD_2"),
+                "encrypted workspace must reject sealed grandchild with hash_verified=false"
+            );
+
+            drop(runtime.stop().await);
+            drop(client);
+            drop(engine);
+        }
+        drop(std::fs::remove_dir_all(&enc_dir));
+    });
+}

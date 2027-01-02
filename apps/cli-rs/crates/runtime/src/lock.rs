@@ -735,6 +735,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "bounds a real wait for another process to release the socket"
+    )]
     fn data_dir_lock_refuses_live_legacy_node_worker_lease_and_allows_stale_socket() {
         use std::os::unix::net::UnixListener;
 
@@ -757,8 +761,29 @@ mod tests {
             assert_eq!(details.lock_path, sock_path);
 
             // Dropping the listener leaves a dead socket file on disk (crash aftermath).
+            // In a parallel test process, a sibling thread's pre-exec fork can briefly hold
+            // a duplicate of the listener fd after close(); wait for the kernel to refuse
+            // connections before testing dead-socket startup once.
             drop(listener);
             assert!(sock_path.exists());
+            let closed_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                match std::os::unix::net::UnixStream::connect(&sock_path) {
+                    Err(err) if err.kind() == ErrorKind::ConnectionRefused => break,
+                    Ok(_) => {
+                        assert!(
+                            std::time::Instant::now() < closed_deadline,
+                            "dropped worker lease socket {} still accepted connections after 2s",
+                            sock_path.display()
+                        );
+                        std::thread::yield_now();
+                    }
+                    Err(err) => panic!(
+                        "unexpected probe error for dropped socket {}: {err}",
+                        sock_path.display()
+                    ),
+                }
+            }
             let acquired = DataDirLock::try_acquire(dir.path(), "0.1.0", 1)
                 .expect("dead worker lease socket must not block startup");
             drop(acquired);

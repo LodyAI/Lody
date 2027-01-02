@@ -934,8 +934,12 @@ fn fail_closed_verification_flags_and_unsealed_foreign_state_rejection() {
         RoostTurnClassification::Invalid
     );
 
-    // 2. Sealed with `body_verified = true` but `hash_verified = false` MUST fail closed!
-    let hash_unverified = make_raw_turn_full(
+    // 2. Sealed with `body_verified = true` but `hash_verified = false`:
+    //    - Root turn (`parents = []`) MUST still fail closed in both plaintext and encrypted modes.
+    //    - Dependent turn (`!parents.is_empty()`, honest `SelfVerified` under plaintext `Admission::Partial`
+    //      over an unsealed/missing historical ancestor) MUST STILL fail closed in encrypted mode,
+    //      while plaintext mode admits it for projection/indexing without marking it chain-verified.
+    let hash_unverified_root = make_raw_turn_full(
         primary_id,
         &user_owner,
         true,
@@ -948,8 +952,151 @@ fn fail_closed_verification_flags_and_unsealed_foreign_state_rejection() {
         }),
     );
     assert_eq!(
-        classify_raw_roost_turn(&hash_unverified),
+        classify_raw_roost_turn(&hash_unverified_root),
         RoostTurnClassification::Invalid
+    );
+    let enc_opts_for_partial = RoostProjectionOptions {
+        encrypted: true,
+        local_owner_hex: Some(user_owner.clone()),
+        ..Default::default()
+    };
+    assert_eq!(
+        classify_raw_roost_turn_with_options(&hash_unverified_root, &enc_opts_for_partial),
+        RoostTurnClassification::Invalid
+    );
+
+    let bad_seal_parent_id = "dddddddddddddddddddddddddddddddd";
+    let child_id = "dddddddddddddddddddddddddddddd01";
+    let grandchild_id = "dddddddddddddddddddddddddddddd02";
+    let child_perm_id = "dddddddddddddddddddddddddddddd03";
+    let legacy_parent_hash = "ab".repeat(32);
+    let child_seal_hash = "cd".repeat(32);
+
+    let unsealed_bad_parent = make_raw_turn_full(
+        bad_seal_parent_id,
+        &user_owner,
+        false,
+        false,
+        false,
+        vec![],
+        json!({
+            "lodyHistory": { "version": "1", "kind": "message", "businessId": "u-legacy-bad-seal", "segmentId": "primary" },
+            "content": {
+                "id": "u-legacy-bad-seal",
+                "role": "user",
+                "status": "handled",
+                "timestamp": "2026-12-01T00:00:00Z",
+                "items": [{ "type": "text", "text": "legacy unsealed parent" }]
+            }
+        }),
+    );
+    let partial_verified_child = make_raw_turn_full(
+        child_id,
+        &user_owner,
+        true,
+        true,
+        false,
+        vec![(bad_seal_parent_id.to_string(), legacy_parent_hash)],
+        json!({
+            "lodyHistory": { "version": "1", "kind": "message", "businessId": "a-partial-child", "segmentId": "primary" },
+            "content": {
+                "id": "a-partial-child",
+                "role": "assistant",
+                "timestamp": "2026-12-06T00:00:00Z",
+                "items": [
+                    { "type": "text", "text": "child reply after unsealed parent" },
+                    { "type": "permission_request", "requestId": "req-partial-1", "title": "confirm" }
+                ]
+            }
+        }),
+    );
+    let partial_verified_grandchild = make_raw_turn_full(
+        grandchild_id,
+        &user_owner,
+        true,
+        true,
+        false,
+        vec![(child_id.to_string(), child_seal_hash.clone())],
+        json!({
+            "lodyHistory": { "version": "1", "kind": "message", "businessId": "u-partial-grandchild", "segmentId": "primary" },
+            "content": {
+                "id": "u-partial-grandchild",
+                "role": "user",
+                "status": "handled",
+                "timestamp": "2026-12-06T00:01:00Z",
+                "items": [{ "type": "text", "text": "follow-up after child" }]
+            }
+        }),
+    );
+    let partial_verified_perm = make_raw_turn_full(
+        child_perm_id,
+        &user_owner,
+        true,
+        true,
+        false,
+        vec![(child_id.to_string(), child_seal_hash)],
+        json!({
+            "lodyHistory": { "version": "1", "kind": "permission_response", "businessId": "req-partial-1", "segmentId": format!("response:{user_owner}") },
+            "content": { "assistantBusinessId": "a-partial-child", "outcome": { "outcome": "selected", "optionId": "allow-once" } }
+        }),
+    );
+    let unverified_body_child = make_raw_turn_full(
+        "dddddddddddddddddddddddddddddd04",
+        &user_owner,
+        true,
+        false,
+        false,
+        vec![(bad_seal_parent_id.to_string(), "ef".repeat(32))],
+        json!({
+            "lodyHistory": { "version": "1", "kind": "message", "businessId": "u-unverified-body", "segmentId": "primary" },
+            "content": { "id": "u-unverified-body", "role": "user", "timestamp": "2026-12-06T00:02:00Z" }
+        }),
+    );
+
+    // Encrypted mode MUST NOT relax: sealed child with `hash_verified = false` stays Invalid.
+    assert_eq!(
+        classify_raw_roost_turn_with_options(&partial_verified_child, &enc_opts_for_partial),
+        RoostTurnClassification::Invalid
+    );
+    // Unverified body (`body_verified = false`) MUST stay Invalid even in plaintext mode.
+    assert_eq!(
+        classify_raw_roost_turn(&unverified_body_child),
+        RoostTurnClassification::Invalid
+    );
+    // Plaintext mode MUST project the unsealed parent + self-verified child/grandchild + permission
+    // response in exact chronological order, while excluding unverified-body turns.
+    assert_eq!(
+        classify_raw_roost_turn(&partial_verified_child),
+        RoostTurnClassification::Primary {
+            business_id: Some("a-partial-child".to_string())
+        }
+    );
+    let projected_partial = reconstruct_roost_entries(&[
+        unsealed_bad_parent,
+        partial_verified_child,
+        partial_verified_grandchild,
+        partial_verified_perm,
+        unverified_body_child,
+    ]);
+    let projected_ids: Vec<&str> = projected_partial
+        .iter()
+        .filter_map(|e| e.get("id").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        projected_ids,
+        vec![
+            "u-legacy-bad-seal",
+            "a-partial-child",
+            "u-partial-grandchild"
+        ]
+    );
+    assert_eq!(
+        projected_partial[1]["items"][1]["outcome"]["outcome"],
+        json!("selected")
+    );
+    assert_eq!(
+        projected_partial[1]["items"][1]["outcome"]["optionId"],
+        json!("allow-once")
     );
 
     // 3. Unsealed supersession and unsealed permission_response MUST be rejected in encrypted mode

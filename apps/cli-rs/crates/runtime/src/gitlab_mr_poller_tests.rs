@@ -77,16 +77,18 @@ impl ProjectStorePort for SyncTrackingProjects {
         summary: &LocalProjectGitSummary,
     ) -> PortResult<bool> {
         let count = self.sync_calls.fetch_add(1, Ordering::SeqCst) + 1;
-        self.synced_tx.send_replace(count);
-        let mut guard = self.records.lock();
-        let Some(rec) = guard.get_mut(project_id) else {
-            return Ok(false);
+        let changed = {
+            let mut guard = self.records.lock();
+            match guard.get_mut(project_id) {
+                Some(rec) if rec.git_summary.as_ref() != Some(summary) => {
+                    rec.git_summary = Some(summary.clone());
+                    true
+                }
+                _ => false,
+            }
         };
-        if rec.git_summary.as_ref() == Some(summary) {
-            return Ok(false);
-        }
-        rec.git_summary = Some(summary.clone());
-        Ok(true)
+        self.synced_tx.send_replace(count);
+        Ok(changed)
     }
 }
 
