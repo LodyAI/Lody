@@ -298,6 +298,12 @@ export async function installManagedDaemon(
     throw new InstallActionRequiredError(formatRustDaemonOwnershipMessage(rustDaemon));
   }
   const host = await inspectLocalCliHost();
+  // Still starting, so it has no control socket to detect yet. This installer cannot stop it.
+  if (host?.runtime === 'rust') {
+    throw new InstallActionRequiredError(
+      `Another Lody engine is running (PID ${host.pid}). Stop it, then rerun the installer.`
+    );
+  }
   if (host) await releaseExistingHost(host, options, ports);
   {
     const service = await installFixedServiceEntry(context.capsulePath);

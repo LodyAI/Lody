@@ -2,6 +2,8 @@ import * as stylex from '@stylexjs/stylex';
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ChangeEvent,
@@ -15,6 +17,7 @@ import {
   Maximize,
   Minimize,
   Pause,
+  Pencil,
   Play,
   Volume2,
   VolumeX,
@@ -26,6 +29,16 @@ import { colors, media } from '@lody/ui/tokens/colors.stylex';
 import { field } from '@lody/ui/field/field.tokens.stylex';
 import { control, focus, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import type { SessionFileErrorActions } from '@/lib/session-file-actions';
+import { encodeSelectionImage, type DocumentSelection } from '@/lib/document-selection';
+import { toast } from '@/lib/toast';
+import {
+  UnifiedAnnotationSurface,
+  UnifiedAnnotationToolbar,
+  formatUnifiedAnnotationComment,
+  renderAnnotationsToCanvas,
+  sanitizeExportMetadata,
+  useUnifiedAnnotation,
+} from '@/components/annotation';
 import { useMediaSource } from './use-media-source';
 import { SessionFileNoticeCard } from '../sessions/session-file-error-state';
 
@@ -60,9 +73,11 @@ export function formatVideoTime(seconds: number): string {
 
 export interface VideoPlayerProps {
   readonly src: string;
+  readonly path?: string;
   readonly active?: boolean;
   readonly title?: string;
   readonly fileActions?: SessionFileErrorActions;
+  readonly onAddSelectionToChat?: (selection: DocumentSelection) => boolean;
   readonly onDownload?: () => void;
   readonly isDownloading?: boolean;
   readonly className?: string;
@@ -77,13 +92,14 @@ const styles = stylex.create({
     height: '100%',
     minHeight: 0,
     minWidth: 0,
+    overflow: 'hidden',
     backgroundColor: colors.background,
     outline: 'none',
   },
   stage: {
     position: 'relative',
     flex: 1,
-    minHeight: '160px',
+    minHeight: 0,
     minWidth: 0,
     display: 'flex',
     alignItems: 'center',
@@ -94,10 +110,17 @@ const styles = stylex.create({
   video: {
     width: '100%',
     height: '100%',
+    maxWidth: '100%',
     maxHeight: '100%',
     objectFit: 'contain',
     cursor: 'pointer',
     display: 'block',
+  },
+  annotationBox: {
+    position: 'absolute',
+  },
+  annotationBoxInactive: {
+    pointerEvents: 'none',
   },
   bufferingOverlay: {
     position: 'absolute',
@@ -222,6 +245,12 @@ const styles = stylex.create({
   rateTriggerLabel: {
     fontSize: text.footnoteSize,
   },
+  noticeScroll: {
+    width: '100%',
+    height: '100%',
+    minHeight: 0,
+    overflowY: 'auto',
+  },
   errorState: {
     display: 'flex',
     flexDirection: 'column',
@@ -229,6 +258,10 @@ const styles = stylex.create({
     justifyContent: 'center',
     rowGap: space[3],
     flex: 1,
+    width: '100%',
+    height: '100%',
+    minHeight: 0,
+    overflowY: 'auto',
     padding: space[6],
     textAlign: 'center',
     color: colors.secondaryLabel,
@@ -257,9 +290,11 @@ function classifyMediaError(code: number | undefined): VideoErrorKind {
 
 export function VideoPlayer({
   src,
+  path,
   active = true,
   title,
   fileActions,
+  onAddSelectionToChat,
   onDownload,
   isDownloading = false,
   className,
@@ -422,6 +457,137 @@ export function VideoPlayer({
     [currentTime, seekTo, toggleFullscreen, toggleMute, togglePlay]
   );
 
+  const stageRef = useRef<HTMLDivElement>(null);
+  const [annotateFrame, setAnnotateFrame] = useState(false);
+  const [exportingFrame, setExportingFrame] = useState(false);
+  const [videoBox, setVideoBox] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+    naturalWidth: number;
+    naturalHeight: number;
+  } | null>(null);
+
+  const frameTimeBucket = Math.round(currentTime * 10) / 10;
+  const annotationKey = useMemo(
+    () => `video:${path ?? title ?? src}@${frameTimeBucket}`,
+    [frameTimeBucket, path, src, title]
+  );
+  const annotationController = useUnifiedAnnotation(annotationKey);
+
+  const measureVideoPictureBox = useCallback(() => {
+    const stage = stageRef.current;
+    const video = videoRef.current;
+    if (!stage || !video) return;
+    const sw = stage.clientWidth;
+    const sh = stage.clientHeight;
+    const vw = video.videoWidth || sw;
+    const vh = video.videoHeight || sh;
+    if (sw <= 0 || sh <= 0 || vw <= 0 || vh <= 0) return;
+    const stageRatio = sw / sh;
+    const videoRatio = vw / vh;
+    let width = sw;
+    let height = sh;
+    if (videoRatio > stageRatio) {
+      height = sw / videoRatio;
+    } else {
+      width = sh * videoRatio;
+    }
+    setVideoBox({
+      left: (sw - width) / 2,
+      top: (sh - height) / 2,
+      width,
+      height,
+      naturalWidth: vw,
+      naturalHeight: vh,
+    });
+  }, [videoRef]);
+
+  useLayoutEffect(() => {
+    measureVideoPictureBox();
+    const stage = stageRef.current;
+    if (!stage || typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(measureVideoPictureBox);
+    observer.observe(stage);
+    return () => observer.disconnect();
+  }, [measureVideoPictureBox, annotateFrame]);
+
+  const enterFrameAnnotation = useCallback(() => {
+    const video = videoRef.current;
+    if (video && !video.paused) {
+      video.pause();
+    }
+    measureVideoPictureBox();
+    setAnnotateFrame(true);
+  }, [measureVideoPictureBox, videoRef]);
+
+  const exportVideoFrameAnnotations = useCallback(async () => {
+    const video = videoRef.current;
+    if (
+      !video ||
+      !onAddSelectionToChat ||
+      exportingFrame ||
+      !annotationController.hasUnsentChanges
+    ) {
+      return;
+    }
+    setExportingFrame(true);
+    try {
+      const vw = video.videoWidth || videoBox?.naturalWidth || 640;
+      const vh = video.videoHeight || videoBox?.naturalHeight || 360;
+      const canvas = document.createElement('canvas');
+      canvas.width = vw;
+      canvas.height = vh;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.drawImage(video, 0, 0, vw, vh);
+        const { marks, pins } = annotationController.state;
+        const sanitized = sanitizeExportMetadata({ marks, pins });
+        renderAnnotationsToCanvas(ctx, marks, sanitized.pins, { scaleX: 1, scaleY: 1 });
+      }
+      const frameLabel = formatVideoTime(currentTime);
+      const image = await encodeSelectionImage(
+        canvas,
+        `${path ?? title ?? 'video'}-${frameLabel.replace(/:/g, '-')}`,
+        'image/png'
+      );
+      const comment = formatUnifiedAnnotationComment({
+        marks: annotationController.state.marks,
+        pins: annotationController.state.pins,
+      });
+      const accepted = onAddSelectionToChat({
+        path: path ?? title ?? 'video',
+        location: t('sessions.videoPreview.frameLocation', 'Frame {{time}}', { time: frameLabel }),
+        comment,
+        image,
+      });
+      if (!accepted) {
+        toast.error(t('sessions.annotation.exportRejected', 'Could not add annotations to chat'));
+        return;
+      }
+      annotationController.markExported();
+      toast.success(t('sessions.annotation.addedToChat', 'Annotations added to chat'));
+    } catch (error) {
+      toast.error(t('sessions.annotation.exportFailed', 'Could not export annotations'), {
+        description: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setExportingFrame(false);
+    }
+  }, [
+    annotationController,
+    currentTime,
+    exportingFrame,
+    onAddSelectionToChat,
+    path,
+    t,
+    title,
+    videoBox?.naturalHeight,
+    videoBox?.naturalWidth,
+    videoRef,
+  ]);
+
   if (errorKind) {
     const description =
       errorKind === 'unsupported'
@@ -436,13 +602,15 @@ export function VideoPlayer({
 
     if (fileActions) {
       return (
-        <SessionFileNoticeCard
-          presentation={{
-            title: t('sessions.videoPreview.failedTitle', 'Video unavailable'),
-            description,
-          }}
-          fileActions={fileActions}
-        />
+        <div {...stylex.props(styles.noticeScroll)}>
+          <SessionFileNoticeCard
+            presentation={{
+              title: t('sessions.videoPreview.failedTitle', 'Video unavailable'),
+              description,
+            }}
+            fileActions={fileActions}
+          />
+        </div>
       );
     }
 
@@ -482,25 +650,36 @@ export function VideoPlayer({
     <div
       ref={rootRef}
       tabIndex={0}
-      onKeyDown={handleKeyDown}
+      onKeyDown={annotateFrame ? undefined : handleKeyDown}
       data-testid="video-player"
       className={[stylex.props(styles.root).className, className].filter(Boolean).join(' ')}
     >
-      <div {...stylex.props(styles.stage)}>
+      {annotateFrame ? (
+        <UnifiedAnnotationToolbar
+          controller={annotationController}
+          onSubmit={onAddSelectionToChat ? exportVideoFrameAnnotations : undefined}
+          submitting={exportingFrame}
+          onClose={() => setAnnotateFrame(false)}
+        />
+      ) : null}
+      <div ref={stageRef} {...stylex.props(styles.stage)}>
         <video
           ref={videoRef}
+          draggable={false}
+          onDragStart={(event) => event.preventDefault()}
           {...stylex.props(styles.video)}
           src={src}
           playsInline
           preload="metadata"
           aria-label={t('sessions.videoPreview.label', 'Video preview')}
           title={title}
-          onClick={togglePlay}
+          onClick={annotateFrame ? undefined : togglePlay}
           onLoadedMetadata={(event) => {
             event.currentTarget.defaultPlaybackRate = playbackRate;
             event.currentTarget.playbackRate = playbackRate;
             syncSeekability(event.currentTarget);
             syncBuffered(event.currentTarget);
+            measureVideoPictureBox();
           }}
           onRateChange={(event) => {
             const nextRate = event.currentTarget.playbackRate;
@@ -541,6 +720,25 @@ export function VideoPlayer({
             setErrorKind(classifyMediaError(event.currentTarget.error?.code));
           }}
         />
+        {videoBox ? (
+          <div
+            {...stylex.props(styles.annotationBox, !annotateFrame && styles.annotationBoxInactive)}
+            style={{
+              left: videoBox.left,
+              top: videoBox.top,
+              width: videoBox.width,
+              height: videoBox.height,
+            }}
+          >
+            <UnifiedAnnotationSurface
+              controller={annotationController}
+              active={annotateFrame}
+              showWhenInactive
+              logicalWidth={videoBox.naturalWidth}
+              logicalHeight={videoBox.naturalHeight}
+            />
+          </div>
+        ) : null}
         {isBuffering ? (
           <div {...stylex.props(styles.bufferingOverlay)} role="status">
             <Spinner diameter="20px" />
@@ -548,149 +746,170 @@ export function VideoPlayer({
         ) : null}
       </div>
 
-      <div {...stylex.props(styles.controls)}>
-        <div {...stylex.props(styles.scrubberRow)}>
-          <input
-            type="range"
-            min={0}
-            max={mediaDuration > 0 ? mediaDuration : 0}
-            step="any"
-            value={mediaDuration > 0 ? Math.min(displayTime, mediaDuration) : 0}
-            disabled={!canSeek || mediaDuration <= 0}
-            aria-label={t('sessions.videoPreview.seek', 'Seek')}
-            aria-valuetext={`${formatVideoTime(displayTime)} / ${formatVideoTime(mediaDuration)}`}
-            onPointerDown={() => {
-              setIsScrubbing(true);
-              setScrubTime(currentTime);
-            }}
-            onPointerUp={() => setIsScrubbing(false)}
-            onPointerCancel={() => setIsScrubbing(false)}
-            onBlur={() => setIsScrubbing(false)}
-            onChange={handleScrubChange}
-            {...stylex.props(styles.slider)}
-            style={sliderFill(playedPercent, bufferedPercent)}
-          />
-        </div>
-
-        <div {...stylex.props(styles.actionRow)}>
-          <Button
-            type="button"
-            variant="ghost"
-            size="small"
-            icon
-            onClick={togglePlay}
-            aria-label={
-              isPlaying
-                ? t('sessions.videoPreview.pause', 'Pause')
-                : t('sessions.videoPreview.play', 'Play')
-            }
-          >
-            {isPlaying ? (
-              <Pause {...stylex.props(styles.glyph)} />
-            ) : (
-              <Play {...stylex.props(styles.glyph)} />
-            )}
-          </Button>
-
-          <span {...stylex.props(styles.timeLabel)} data-testid="video-player-time">
-            {formatVideoTime(displayTime)} / {formatVideoTime(mediaDuration)}
-          </span>
-
-          <div {...stylex.props(styles.spacer)} />
-
-          <div {...stylex.props(styles.volumeGroup)}>
-            <Button
-              type="button"
-              variant="ghost"
-              size="small"
-              icon
-              onClick={toggleMute}
-              aria-label={
-                muted || volume === 0
-                  ? t('sessions.videoPreview.unmute', 'Unmute')
-                  : t('sessions.videoPreview.mute', 'Mute')
-              }
-            >
-              {muted || volume === 0 ? (
-                <VolumeX {...stylex.props(styles.glyph)} />
-              ) : (
-                <Volume2 {...stylex.props(styles.glyph)} />
-              )}
-            </Button>
+      {!annotateFrame ? (
+        <div
+          {...stylex.props(styles.controls)}
+          draggable={false}
+          onDragStart={(event) => event.preventDefault()}
+        >
+          <div {...stylex.props(styles.scrubberRow)}>
             <input
               type="range"
+              draggable={false}
+              onDragStart={(event) => event.preventDefault()}
               min={0}
-              max={1}
-              step={0.05}
-              value={muted ? 0 : volume}
-              aria-label={t('sessions.videoPreview.volume', 'Volume')}
-              onChange={handleVolumeChange}
-              {...stylex.props(styles.slider, styles.volumeSlider)}
-              style={sliderFill((muted ? 0 : volume) * 100)}
+              max={mediaDuration > 0 ? mediaDuration : 0}
+              step="any"
+              value={mediaDuration > 0 ? Math.min(displayTime, mediaDuration) : 0}
+              disabled={!canSeek || mediaDuration <= 0}
+              aria-label={t('sessions.videoPreview.seek', 'Seek')}
+              aria-valuetext={`${formatVideoTime(displayTime)} / ${formatVideoTime(mediaDuration)}`}
+              onPointerDown={(event) => {
+                event.stopPropagation();
+                setIsScrubbing(true);
+                setScrubTime(currentTime);
+              }}
+              onPointerUp={() => setIsScrubbing(false)}
+              onPointerCancel={() => setIsScrubbing(false)}
+              onBlur={() => setIsScrubbing(false)}
+              onChange={handleScrubChange}
+              {...stylex.props(styles.slider)}
+              style={sliderFill(playedPercent, bufferedPercent)}
             />
           </div>
 
-          <Menu.Root>
-            <Menu.Trigger
-              render={
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="small"
-                  aria-label={t(
-                    'sessions.videoPreview.playbackSpeedCurrent',
-                    'Playback speed: {{rate}}×',
-                    { rate: playbackRate }
-                  )}
-                />
-              }
-            >
-              <span {...stylex.props(styles.rateLabel, styles.rateTriggerLabel)}>
-                {playbackRate}×
-              </span>
-            </Menu.Trigger>
-            <Menu.Content
-              side="top"
-              align="end"
-              width="compact"
-              container={isFullscreen ? rootRef : undefined}
-            >
-              <Menu.RadioGroup
-                aria-label={t('sessions.videoPreview.playbackSpeed', 'Playback speed')}
-                value={String(playbackRate)}
-                onValueChange={(value) => selectPlaybackRate(Number(value))}
-              >
-                {VIDEO_PLAYBACK_RATES.map((rate) => (
-                  <Menu.RadioItem key={rate} value={String(rate)} indicator="check" closeOnClick>
-                    <span {...stylex.props(styles.rateLabel)}>{rate}×</span>
-                  </Menu.RadioItem>
-                ))}
-              </Menu.RadioGroup>
-            </Menu.Content>
-          </Menu.Root>
-
-          {fullscreenSupported ? (
+          <div {...stylex.props(styles.actionRow)}>
             <Button
               type="button"
               variant="ghost"
               size="small"
               icon
-              onClick={toggleFullscreen}
+              onClick={togglePlay}
               aria-label={
-                isFullscreen
-                  ? t('sessions.videoPreview.exitFullscreen', 'Exit fullscreen')
-                  : t('sessions.videoPreview.fullscreen', 'Fullscreen')
+                isPlaying
+                  ? t('sessions.videoPreview.pause', 'Pause')
+                  : t('sessions.videoPreview.play', 'Play')
               }
             >
-              {isFullscreen ? (
-                <Minimize {...stylex.props(styles.glyph)} />
+              {isPlaying ? (
+                <Pause {...stylex.props(styles.glyph)} />
               ) : (
-                <Maximize {...stylex.props(styles.glyph)} />
+                <Play {...stylex.props(styles.glyph)} />
               )}
             </Button>
-          ) : null}
+
+            <span {...stylex.props(styles.timeLabel)} data-testid="video-player-time">
+              {formatVideoTime(displayTime)} / {formatVideoTime(mediaDuration)}
+            </span>
+
+            <div {...stylex.props(styles.spacer)} />
+
+            <Button
+              type="button"
+              variant={annotationController.hasContent ? 'secondary' : 'ghost'}
+              size="small"
+              icon
+              onClick={enterFrameAnnotation}
+              aria-label={t('sessions.videoPreview.annotateFrame', 'Annotate paused frame')}
+              title={t('sessions.videoPreview.annotateFrame', 'Annotate paused frame')}
+            >
+              <Pencil {...stylex.props(styles.glyph)} />
+            </Button>
+
+            <div {...stylex.props(styles.volumeGroup)}>
+              <Button
+                type="button"
+                variant="ghost"
+                size="small"
+                icon
+                onClick={toggleMute}
+                aria-label={
+                  muted || volume === 0
+                    ? t('sessions.videoPreview.unmute', 'Unmute')
+                    : t('sessions.videoPreview.mute', 'Mute')
+                }
+              >
+                {muted || volume === 0 ? (
+                  <VolumeX {...stylex.props(styles.glyph)} />
+                ) : (
+                  <Volume2 {...stylex.props(styles.glyph)} />
+                )}
+              </Button>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={muted ? 0 : volume}
+                aria-label={t('sessions.videoPreview.volume', 'Volume')}
+                onChange={handleVolumeChange}
+                {...stylex.props(styles.slider, styles.volumeSlider)}
+                style={sliderFill((muted ? 0 : volume) * 100)}
+              />
+            </div>
+
+            <Menu.Root>
+              <Menu.Trigger
+                render={
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="small"
+                    aria-label={t(
+                      'sessions.videoPreview.playbackSpeedCurrent',
+                      'Playback speed: {{rate}}×',
+                      { rate: playbackRate }
+                    )}
+                  />
+                }
+              >
+                <span {...stylex.props(styles.rateLabel, styles.rateTriggerLabel)}>
+                  {playbackRate}×
+                </span>
+              </Menu.Trigger>
+              <Menu.Content
+                side="top"
+                align="end"
+                width="compact"
+                container={isFullscreen ? rootRef : undefined}
+              >
+                <Menu.RadioGroup
+                  aria-label={t('sessions.videoPreview.playbackSpeed', 'Playback speed')}
+                  value={String(playbackRate)}
+                  onValueChange={(value) => selectPlaybackRate(Number(value))}
+                >
+                  {VIDEO_PLAYBACK_RATES.map((rate) => (
+                    <Menu.RadioItem key={rate} value={String(rate)} indicator="check" closeOnClick>
+                      <span {...stylex.props(styles.rateLabel)}>{rate}×</span>
+                    </Menu.RadioItem>
+                  ))}
+                </Menu.RadioGroup>
+              </Menu.Content>
+            </Menu.Root>
+
+            {fullscreenSupported ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="small"
+                icon
+                onClick={toggleFullscreen}
+                aria-label={
+                  isFullscreen
+                    ? t('sessions.videoPreview.exitFullscreen', 'Exit fullscreen')
+                    : t('sessions.videoPreview.fullscreen', 'Fullscreen')
+                }
+              >
+                {isFullscreen ? (
+                  <Minimize {...stylex.props(styles.glyph)} />
+                ) : (
+                  <Maximize {...stylex.props(styles.glyph)} />
+                )}
+              </Button>
+            ) : null}
+          </div>
         </div>
-      </div>
+      ) : null}
     </div>
   );
 }

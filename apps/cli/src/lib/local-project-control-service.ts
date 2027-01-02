@@ -28,6 +28,8 @@ import type {
 import {
   ALL_KNOWN_GLOBAL_SKILL_DIRS,
   ALL_KNOWN_SYSTEM_SKILL_DIRS,
+  CODEX_USER_SKILL_DIR,
+  MAGPIE_CODEX_SKILLS,
   applyProjectSkillsResultBudget,
   buildProjectSkill,
   isBinaryImagePath,
@@ -1049,6 +1051,7 @@ async function scanProjectSkillGroup(args: {
   scope: ProjectSkillScope;
   skillDir: string;
   singleSkillPath?: string;
+  excludedChildren?: readonly string[];
   fingerprintParts: SkillFingerprintPart[];
 }): Promise<ScannedSkillGroup | null> {
   const additionalAllowedRoots = args.additionalAllowedRoots ?? [];
@@ -1130,6 +1133,9 @@ async function scanProjectSkillGroup(args: {
       continue;
     }
     if (!entry.isDirectory() && !entry.isSymbolicLink()) {
+      continue;
+    }
+    if (args.excludedChildren?.includes(name)) {
       continue;
     }
 
@@ -1440,8 +1446,11 @@ async function scanHomeSkillDirs(
   knownSkillDirs: readonly string[],
   scope: Extract<ProjectSkillScope, 'global' | 'system'>,
   fingerprintParts: SkillFingerprintPart[],
-  singleSkillPaths?: ReadonlyMap<string, string>,
-  additionalAllowedRoots?: readonly string[]
+  options: {
+    singleSkillPaths?: ReadonlyMap<string, string>;
+    additionalAllowedRoots?: readonly string[];
+    excludedCodexChildren?: readonly string[];
+  } = {}
 ): Promise<ScannedSkillGroupResult[]> {
   const uniqueSkillDirs = [
     ...new Map(
@@ -1457,10 +1466,14 @@ async function scanHomeSkillDirs(
       try {
         const group = await scanProjectSkillGroup({
           rootRealPath: homeRealPath,
-          additionalAllowedRoots,
+          additionalAllowedRoots: options.additionalAllowedRoots,
           scope,
           skillDir: skillDir.relativeDir,
-          singleSkillPath: singleSkillPaths?.get(skillDir.displayDir),
+          singleSkillPath: options.singleSkillPaths?.get(skillDir.displayDir),
+          excludedChildren:
+            skillDir.displayDir === CODEX_USER_SKILL_DIR
+              ? options.excludedCodexChildren
+              : undefined,
           fingerprintParts,
         });
         return group ? { kind: 'scanned', rootRealPath: homeRealPath, group } : null;
@@ -1494,9 +1507,11 @@ async function listGlobalSkillsAtHomePath(
   const { magpieGatewayUrl } = options;
   const homeRealPath = await fs.promises.realpath(homePath);
   const fingerprintParts: SkillFingerprintPart[] = [];
-
   const [globalGroups, systemGroups] = await Promise.all([
-    scanHomeSkillDirs(homeRealPath, ALL_KNOWN_GLOBAL_SKILL_DIRS, 'global', fingerprintParts),
+    scanHomeSkillDirs(homeRealPath, ALL_KNOWN_GLOBAL_SKILL_DIRS, 'global', fingerprintParts, {
+      // Separately scanned entries must not contribute to the native group's fingerprint.
+      excludedCodexChildren: magpieGatewayUrl ? ['.system', ...MAGPIE_CODEX_SKILLS] : ['.system'],
+    }),
     scanHomeSkillDirs(homeRealPath, ALL_KNOWN_SYSTEM_SKILL_DIRS, 'system', fingerprintParts),
   ]);
 
@@ -1512,20 +1527,16 @@ async function listGlobalSkillsAtHomePath(
     for (const entry of await codexMagpieSkillEntries(profile, homeRealPath)) {
       if (entry.existing || entry.writable) {
         paths.set(
-          `~/.codex/skills/${entry.name}`,
+          `${CODEX_USER_SKILL_DIR}/${entry.name}`,
           entry.existing ? entry.destination : entry.native
         );
       }
     }
     globalGroups.push(
-      ...(await scanHomeSkillDirs(
-        homeRealPath,
-        [...paths.keys()],
-        'global',
-        fingerprintParts,
-        paths,
-        additionalAllowedRoots
-      ))
+      ...(await scanHomeSkillDirs(homeRealPath, [...paths.keys()], 'global', fingerprintParts, {
+        singleSkillPaths: paths,
+        additionalAllowedRoots,
+      }))
     );
   }
   return await finishSkillsResult(

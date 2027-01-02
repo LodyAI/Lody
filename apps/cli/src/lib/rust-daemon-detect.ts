@@ -126,7 +126,8 @@ export async function detectRunningRustDaemon(
     if (controlSocketPath) {
       if (!options.skipTsHostCheck) {
         const tsHost = await inspectLocalCliHost(undefined, timeoutMs).catch(() => null);
-        if (tsHost) {
+        // A Rust daemon answers on the same endpoint; only a TypeScript Host rules one out.
+        if (tsHost && tsHost.runtime !== 'rust') {
           return null;
         }
       }

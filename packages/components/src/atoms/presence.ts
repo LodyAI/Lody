@@ -20,6 +20,8 @@ import { alwaysOnlineCloudMachineIdsAtom, rawWakingCloudMachineIdsAtom } from '.
 export { alwaysOnlineCloudMachineIdsAtom };
 
 export const lodyPresenceStatesAtom = atom<LodyPresenceStateMap>({});
+/** Machine IDs that two running daemons share; see `DuplicateMachineDetector`. */
+export const duplicateMachineIdsAtom = atom<ReadonlySet<MachineId>>(new Set<MachineId>());
 export const lodyPresenceNowMsAtom = atom(getServerNow());
 
 /** How long a machine stays presumed online after its last heartbeat while presence is unknown. */
@@ -291,6 +293,15 @@ export const setLodyPresenceStatesAtom = atom(null, (_get, set, states: LodyPres
   set(recordOnlineMachinesAtom);
 });
 
+export const setDuplicateMachineIdsAtom = atom(
+  null,
+  (get, set, machineIds: ReadonlySet<MachineId>) => {
+    if (!setsEqual(get(duplicateMachineIdsAtom), machineIds)) {
+      set(duplicateMachineIdsAtom, machineIds);
+    }
+  }
+);
+
 export const setLodyPresenceNowMsAtom = atom(null, (_get, set, nowMs?: number) => {
   set(lodyPresenceNowMsAtom, nowMs ?? getServerNow());
   set(recordOnlineMachinesAtom);
@@ -303,5 +314,6 @@ export const setLodyPresenceSyncStateAtom = atom(null, (_get, set, state: RoomSy
 export const clearLodyPresenceStatesAtom = atom(null, (_get, set) => {
   set(lodyPresenceNowMsAtom, getServerNow());
   set(lodyPresenceStatesAtom, {});
+  set(duplicateMachineIdsAtom, new Set<MachineId>());
   set(lodyPresenceSyncStateAtom, 'idle');
 });

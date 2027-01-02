@@ -15,7 +15,7 @@ type Plan = Record<string, unknown>;
 /** `'unreadable'` makes the desktop refuse the plan, as when its journal cannot be read. */
 type PlanAnswer = Plan | 'unreadable';
 
-function installIpc(plan: PlanAnswer): void {
+function installIpc(plan: PlanAnswer, events: Plan[]): void {
   if (typeof window === 'undefined') return;
   window.__LODY_ELECTRON__ = true;
   window.ipc = {
@@ -27,7 +27,7 @@ function installIpc(plan: PlanAnswer): void {
       // The theme provider mirrors the committed theme to the desktop.
       if (channel === 'app.setNativeTheme' || channel === 'app.setStartupThemeSource')
         return undefined;
-      if (channel === 'e2ee.recentAccountSecurityEvents') return [];
+      if (channel === 'e2ee.recentAccountSecurityEvents') return events;
       if (channel === 'e2ee.recoveryPasskeyAvailable') return true;
       if (channel === 'e2ee.recoveryPasskeyDefaultLabel') return 'MacBook Pro';
       throw new Error(`unexpected invoke ${channel}`);
@@ -58,8 +58,16 @@ function browserPort(plan: Plan, canCreate: boolean): RecoveryPort {
   };
 }
 
-function Harness({ plan, browser }: { plan: PlanAnswer; browser?: { canCreate: boolean } }) {
-  if (!browser) installIpc(plan);
+function Harness({
+  plan,
+  browser,
+  events = [],
+}: {
+  plan: PlanAnswer;
+  browser?: { canCreate: boolean };
+  events?: Plan[];
+}) {
+  if (!browser) installIpc(plan, events);
   const store = createStore();
   store.set(developerModeEnabledAtom, true);
   store.set(e2eeRecoveryVaultEnabledAtom, true);
@@ -368,6 +376,34 @@ export const AddMethodRequiresFileNotice: Story = {
   },
 };
 
+export const SwitchToPasskey: Story = {
+  args: ReadySingleFile.args,
+  play: async ({ canvasElement }) => {
+    await userEvent.click(
+      await within(canvasElement).findByRole('button', { name: /^Add$|^添加$/ })
+    );
+    const body = within(document.body);
+    await expect(await body.findByTestId('e2ee-recovery-passkey-label')).toBeVisible();
+  },
+};
+
+/** Someone else may have the backup: everything is replaced, and the way is still to choose. */
+export const ReplaceAfterSecurityEvent: Story = {
+  args: {
+    ...ReadyMultiMethod.args,
+    events: [
+      { id: 'event', kind: 'personal_device_recovered', occurredAt: Date.UTC(2026, 9, 12, 9) },
+    ],
+  },
+  play: async ({ canvasElement }) => {
+    await userEvent.click(
+      await within(canvasElement).findByRole('button', { name: /^Replace backup$|^更换备份$/ })
+    );
+    const body = within(document.body);
+    await expect(await body.findByTestId('e2ee-recovery-replace-method-password')).toBeVisible();
+  },
+};
+
 export const ReplacingShellVault: Story = {
   args: {
     plan: {
@@ -427,3 +463,61 @@ const themeStyles = stylex.create({
     padding: 'calc(var(--spacing) * 4)',
   },
 });
+
+const SYNTHETIC_PASSPHRASE = 'synthetic passphrase only';
+
+/** The confirmation differs, which is said where its hint was. */
+export const CreateWithPasswordMismatch: Story = {
+  args: NoVault.args,
+  play: async ({ canvasElement }) => {
+    await userEvent.click(
+      await within(canvasElement).findByRole('button', { name: 'Set up with password' })
+    );
+    const body = within(document.body);
+    await userEvent.type(
+      await body.findByTestId('e2ee-recovery-new-password'),
+      SYNTHETIC_PASSPHRASE
+    );
+    await userEvent.type(body.getByTestId('e2ee-recovery-confirm-password'), 'synthetic pass');
+  },
+};
+
+/** Without a passkey, changing asks for the current password or the saved file. */
+export const ChangePassword: Story = {
+  args: {
+    plan: {
+      hasVault: true,
+      replaceable: true,
+      replacing: false,
+      methods: { hasFile: true, hasPassword: true, hasPasskey: false },
+      covered: [workspace('a', 'Design', { kind: 'verified', update: 3 })],
+      uncovered: [],
+    },
+  },
+  play: async ({ canvasElement }) => {
+    await userEvent.click(await within(canvasElement).findByTestId('e2ee-recovery-more-password'));
+    const body = within(document.body);
+    await userEvent.click(await body.findByRole('menuitem', { name: 'Change' }));
+    await expect(await body.findByTestId('e2ee-recovery-current-password')).toBeVisible();
+  },
+};
+
+export const UnlockWithPassword: Story = {
+  args: ReadySinglePassword.args,
+  play: async ({ canvasElement }) => {
+    await userEvent.click(await within(canvasElement).findByTestId('e2ee-recovery-more-passkey'));
+    const body = within(document.body);
+    await userEvent.click((await body.findAllByRole('menuitem'))[0]!);
+    await expect(await body.findByTestId('e2ee-recovery-unlock-password')).toBeVisible();
+  },
+};
+
+export const NameFirstPasskey: Story = {
+  args: NoVault.args,
+  play: async ({ canvasElement }) => {
+    await userEvent.click(
+      await within(canvasElement).findByRole('button', { name: 'Set up with passkey' })
+    );
+    await expect(await within(document.body).findByRole('alertdialog')).toBeVisible();
+  },
+};

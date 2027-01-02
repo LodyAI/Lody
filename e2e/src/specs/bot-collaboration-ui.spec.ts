@@ -78,9 +78,21 @@ test(
     await expect(desktop.page.getByRole('tab', { name: 'Connectors', exact: true })).toHaveCount(0);
 
     await openBotRoute(desktop, colleaguePrimary.id);
-    await expect(desktop.page.getByTestId('bot-primary-direct-chat-blocked')).toBeVisible({
-      timeout: 15_000,
-    });
+    const colleagueChat = desktop.page.getByTestId('colleague-bot-chat');
+    await expect(colleagueChat).toBeVisible({ timeout: 15_000 });
+    const colleagueComposer = colleagueChat.locator('[data-keyboard-nav="composer"]');
+    await expect(colleagueComposer).toBeEditable({ timeout: 15_000 });
+    await colleagueComposer.fill('Which day is the release?');
+    await colleagueChat.getByRole('button', { name: 'Send', exact: true }).click();
+    const sentMessage = colleagueChat.locator(
+      '[data-colleague-entry="message"][data-request-status="pending"]'
+    );
+    await expect(sentMessage).toContainText('Which day is the release?', { timeout: 15_000 });
+    await expect(colleagueComposer).toHaveText('');
+    await sentMessage.getByRole('button', { name: 'Withdraw', exact: true }).click();
+    await expect(
+      colleagueChat.locator('[data-colleague-entry="message"][data-request-status="cancelled"]')
+    ).toBeVisible({ timeout: 15_000 });
 
     await openBotRoute(desktop, ownPrimary.id);
     await expect(desktop.page.getByTestId('bot-session-top-bar')).toContainText('Atlas Bot', {
@@ -163,6 +175,8 @@ test(
     await notifyCard.getByRole('button', { name: 'Got it', exact: true }).click();
     await expect(notifyCard).toHaveCount(0, { timeout: 15_000 });
 
+    await approvalCard.getByRole('button', { name: 'Decline', exact: true }).click();
+    await expect(approvalCard.getByPlaceholder('Optional reason for declining…')).toBeVisible();
     await approvalCard.getByRole('button', { name: 'Decline', exact: true }).click();
     await expect(approvalCard).toHaveCount(0, { timeout: 15_000 });
 

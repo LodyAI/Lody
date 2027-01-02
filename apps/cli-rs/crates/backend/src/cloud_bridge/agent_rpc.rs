@@ -116,6 +116,7 @@ fn is_supported_method(method: &str) -> bool {
             | "android-emulator/control"
             | "session/cancel"
             | "session/steer"
+            | "session/queue-operation"
             | "session/withdraw-input"
             | "session/terminate"
             | "session/edit-and-resend"
@@ -885,6 +886,7 @@ impl CloudCoordinator {
                 "session/dispatch-turn"
                 | "session/cancel"
                 | "session/steer"
+                | "session/queue-operation"
                 | "session/withdraw-input"
                 | "session/terminate"
                 | "session/edit-and-resend" => {

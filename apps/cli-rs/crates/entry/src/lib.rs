@@ -15,6 +15,7 @@ mod e2ee_pairing_ipc;
 pub mod error_map;
 mod history_ipc;
 pub mod host;
+pub mod host_lease;
 pub mod ipc;
 mod local_workspaces_ipc;
 mod machine_agent_config_ipc;
@@ -682,13 +683,13 @@ fn parse_cli_args_with_offer_env(
                 ))))
             }
             SessionSubcommand::Status(status_args) => {
-                session_cli::validate_status_args(&status_args)?;
+                session_cli::validate_session_id(&status_args.session_id)?;
                 Ok(DispatchPlan::OneShot(OneShotAction::SessionStatus(
                     status_args,
                 )))
             }
             SessionSubcommand::Stop(stop_args) => {
-                session_cli::validate_stop_args(&stop_args)?;
+                session_cli::validate_session_id(&stop_args.session_id)?;
                 Ok(DispatchPlan::OneShot(OneShotAction::SessionStop(stop_args)))
             }
             SessionSubcommand::History(history_args) => {

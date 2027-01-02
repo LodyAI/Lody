@@ -2,7 +2,6 @@ import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
 import type { SessionMeta } from '@lody/shared';
 import { useMemo } from 'react';
-import { userEvent, within } from 'storybook/test';
 
 import { SessionFileContentView } from '@/components/sessions/session-file-content-view';
 import {
@@ -79,7 +78,13 @@ const storySession = {
   agentType: 'codex',
 } as unknown as SessionMeta;
 
-function HtmlPreviewStory({ mobile = false }: { mobile?: boolean }) {
+function HtmlPreviewStory({
+  mobile = false,
+  defaultHtmlPreview = true,
+}: {
+  mobile?: boolean;
+  defaultHtmlPreview?: boolean;
+}) {
   const provider = useMemo(
     () =>
       createFakeSessionFileProvider({
@@ -99,7 +104,7 @@ function HtmlPreviewStory({ mobile = false }: { mobile?: boolean }) {
         filePath={HTML_FILE.path}
         fileId={HTML_FILE.fileId}
         fileProvider={provider}
-        defaultHtmlPreview={mobile}
+        defaultHtmlPreview={defaultHtmlPreview}
       />
     </div>
   );
@@ -114,14 +119,11 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof HtmlPreviewStory>;
 
-export const CodeMode: Story = {};
-
-export const RenderedMode: Story = {
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    await userEvent.click(await canvas.findByRole('button', { name: /preview html/i }));
-  },
+export const CodeMode: Story = {
+  args: { defaultHtmlPreview: false },
 };
+
+export const RenderedMode: Story = {};
 
 export const MobilePreview: Story = {
   args: { mobile: true },

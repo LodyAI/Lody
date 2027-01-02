@@ -1263,6 +1263,11 @@ fn print_human_report(report: &Value) {
                         let code = ws.get("errorCode").and_then(Value::as_str).unwrap_or("-");
                         println!("  - {ws_id}: state={ws_state} online={ws_online} code={code}");
                     }
+                    if ws.get("duplicateMachine").and_then(Value::as_bool) == Some(true) {
+                        println!(
+                            "  - {ws_id}: another computer is running Lody with this machine's ID; quit Lody on one of them"
+                        );
+                    }
                 }
             }
         }

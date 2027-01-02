@@ -1000,6 +1000,7 @@ async fn send_turn_roost_direct_queue_and_guide_preserve_invariants() {
     assert_eq!(
         queued,
         SendTurnResult::Queued {
+            revision_id: None,
             id: "u-queued-2".to_string(),
         }
     );
@@ -1965,6 +1966,7 @@ async fn send_turn_roost_cold_session_queues_when_meta_indicates_busy() {
     assert_eq!(
         res_working,
         SendTurnResult::Queued {
+            revision_id: None,
             id: "u-cold-working".to_string(),
         }
     );
@@ -2008,6 +2010,7 @@ async fn send_turn_roost_cold_session_queues_when_meta_indicates_busy() {
     assert_eq!(
         res_unhandled,
         SendTurnResult::Queued {
+            revision_id: None,
             id: "u-cold-unhandled".to_string(),
         }
     );

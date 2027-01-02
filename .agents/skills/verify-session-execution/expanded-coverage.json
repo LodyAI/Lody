@@ -1,152 +1,225 @@
 {
   "system": "Session Inbox delivery, admission, submission and continuation scheduling",
-  "syncCommit": "55c88e70277942af8b3ebdaf0a0f8897413c7889",
+  "syncCommit": "1a389b9a7ad412797f12965ab0b209ac7ee9f358",
   "sources": [
     {
       "path": "apps/cli/src/session/session-dispatch-logic.ts",
-      "sha256": "48d6b9e27c085e2fe8b33512d7d1270c16c2b815d81783cc3749663d9a76576d"
+      "sha256": "67384fc21d94dfba43395d982144b06573441f8c62204471fdec21d1761475c7",
+      "role": "replayed declarations"
     },
     {
       "path": "apps/cli/src/session/session-dispatch-watcher.ts",
-      "sha256": "ba73be54b0998d9684a3b6618cb6ce4beff8a3011174665ceafa15fae8c12724"
+      "sha256": "b5f3f441b0cb55d7c22f12b5cbb8f336e00b92ca011a8f0fb70b6ac83983fd06",
+      "role": "replayed declarations"
     },
     {
       "path": "apps/cli/src/session/session-execution-service.ts",
-      "sha256": "25316b3f435f24c4fd377b9995beb3fbae1e440f5cc518d6ba581a7e6e91ea2f"
+      "sha256": "47b2cf0d6cc36afbfbc363cc6703803c8053bee35597d5c271b246669eb3fb49",
+      "role": "reviewed boundary"
     },
     {
       "path": "apps/cli/src/session/turn-history-gate.ts",
-      "sha256": "db498ba1105df41c821350ba492327f4390f7cd49d45348668f15994f4b600d6"
+      "sha256": "19e9f8333653b62b6bfc523fa9ca2c679b91577e3c83aac3cb2da905a6035a4b",
+      "role": "replay module"
     },
     {
       "path": "apps/cli/src/lib/message-handler.ts",
-      "sha256": "cc6ea5508497ca78aedafb24c52d3a45114b0de3e3b9d882de3e83baa66b1803"
+      "sha256": "dff3ced8496d096c4d7d494440b504b09c30c532f213170dcd63862d8efe17ed",
+      "role": "replayed declarations"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/sqlite.ts",
-      "sha256": "d3e86bbbdc8ddec51cd1b0e94870a2c48665f8dfe48f345248080d4719577ff0"
+      "sha256": "48b6648f19cd5be666fce91fde6d22738a41309d2e4809d9565f97d4b682f079",
+      "role": "replay module"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/rules.ts",
-      "sha256": "94f9808eb526a78720eb599bca5148e86ed3555307fea8af0d85a7fbdf10164d"
+      "sha256": "ca61ad5779d6a650b0902e8ed6e1a0e483ba36ee2c4cf8fec2ee00e3d92dd0ed",
+      "role": "replay module"
     },
     {
       "path": "packages/shared/src/schema.ts",
-      "sha256": "369f25e6035a456dc19e6ca67896d841ec18baecb6b25a96f9b231ba241011c2"
+      "sha256": "1b78f88398a8d97d47ceb0da5c4f8c360e3f4e2df5547e9b74ce517836a53d41",
+      "role": "replayed declarations"
     },
     {
       "path": "packages/shared/src/session-control-plane.ts",
-      "sha256": "806fbf40cea7ad80ff51613bd21fbc2e4aef82149f2fb5251b8d0d0942769a8c"
+      "sha256": "ab858d9a97d3b09609ff60ad86988b108962fe04ec6a77e69bf6b345f8bc6879",
+      "role": "reviewed boundary"
     },
     {
       "path": "packages/shared/src/session-status-machine.ts",
-      "sha256": "99f1b0622f87955fdc63d29d8f2ad2d29b4256fd6116c3db01960aeebcebb7f5"
+      "sha256": "99f1b0622f87955fdc63d29d8f2ad2d29b4256fd6116c3db01960aeebcebb7f5",
+      "role": "replay module"
     },
     {
       "path": "packages/shared/src/time-sync.ts",
-      "sha256": "96a2cfccc07c95acd79e8f8cea25b47e489a523814b03b0a870c37daebcd353d"
+      "sha256": "96a2cfccc07c95acd79e8f8cea25b47e489a523814b03b0a870c37daebcd353d",
+      "role": "replay module"
     },
     {
       "path": "packages/shared/src/project.ts",
-      "sha256": "88da9f1216387c74d4b7b637d7b807032f92f92537b166369642947adc8e6438"
+      "sha256": "f22e6204aa1c80d539c9bad99f3ee53b34325b8ba13d9dc0716ea72961cc66df",
+      "role": "replayed declarations"
     },
     {
       "path": "packages/shared/src/index.ts",
-      "sha256": "389b29c786eb655ce50d1606f6e78d3c208fb7d7485f40426740a8039f5962c9"
+      "sha256": "40b0e917fba449aac0c24cd55a084dd6ac02e4e46212c07761aba109605e8ba9",
+      "role": "reviewed boundary"
     },
     {
       "path": "packages/shared/src/repo-doc-meta.ts",
-      "sha256": "35988de9f1af551f228a440c1bc361ba1d3cc521e747670b35a6f20597c88b9c"
+      "sha256": "0cdc09d0b1bdda27e424d9ca93fd6396dc3fc431e7ef9bfc0a116336a3ec5185",
+      "role": "replay module"
     },
     {
       "path": "apps/cli/src/utils/format-error.ts",
-      "sha256": "fa0105cfeb0c1c39e80df2cdbff65bec680847811a5646964de1ee34424fcf65"
+      "sha256": "9ea29134153dc6bd057de29b43d35e5ce858ddfa352eaeaae70dde80ca442be5",
+      "role": "replay module"
     },
     {
       "path": "packages/components/src/lib/session-send-delivery.ts",
-      "sha256": "4a07b01b0dccf8456c480f071ab0d1d63e7e739fb98299b199c00f400812b3c1"
+      "sha256": "743559a9fcb5be64590ad50b37353227d60e1c7f5632b8c8d46407094707f3e3",
+      "role": "reviewed boundary"
     },
     {
       "path": "apps/cli/src/lib/prepared-session-input.ts",
-      "sha256": "5041160d376fb683fe1cef3a7150d8fde02c4bd1eaffa93924148f930a803ff4"
+      "sha256": "c5c47b76e00982b0e8394f1aa5786151066f04c0036a396e5bdf57a47baf6b33",
+      "role": "reviewed boundary"
     },
     {
       "path": "apps/cli/src/session/session-edit-and-resend-service.ts",
-      "sha256": "fb84a75f348b882a1b2aa4560570a7c0b5fd232744eebadbf1be14d16f9f91a7"
+      "sha256": "b4216a4e613cca995933638c9a547aff1a938d51a8b71c9ae01644f700005490",
+      "role": "reviewed boundary"
     },
     {
       "path": "apps/cli/src/commands/session.ts",
-      "sha256": "da3fd5803a5febf8921c3199b9001ab47316bffa575d81b43180aaf0f781151e"
+      "sha256": "4761fad7674063661334ceb85b34dd05bd2073a732ad0b6ce8bd3cfb4d53160d",
+      "role": "reviewed boundary"
     },
     {
       "path": "apps/cli/src/automations/compat/quota-schedule.ts",
-      "sha256": "266fed93000403cda310db47e78327afc773b111367776ca8762875885ea1d24"
+      "sha256": "33b95e4d51f93971a6796916e2416c32c0352b70af8cea3185f815895f777341",
+      "role": "reviewed boundary"
     },
     {
       "path": "packages/components/src/lib/undelivered-user-turn.ts",
-      "sha256": "0470998f5cd36b1164b49ad03f79e1d75ad68a405fea16ede597b42a8ae63de2"
+      "sha256": "0470998f5cd36b1164b49ad03f79e1d75ad68a405fea16ede597b42a8ae63de2",
+      "role": "reviewed boundary"
     },
     {
       "path": "packages/components/src/components/ai-gui/view.tsx",
-      "sha256": "b37f1597265d431782b84d2f908c17b7a3169d4bb14e86a0509f2eecdc82337b"
+      "sha256": "15fa7f770e38bb11fd7192c26140b130a0649713b3536f3628b18811b15cda6d",
+      "role": "reviewed boundary"
     },
     {
       "path": "packages/shared/src/message-author.ts",
-      "sha256": "19d956f3709f9bd943feb935d5949bc33552b371472d4aa8f178267d67b78b90"
+      "sha256": "8e2bfb7a13f0f5dfd926a9a3aa8b7b7920f5a2badd5084fa803e868983953065",
+      "role": "replayed declarations"
     },
     {
       "path": "packages/shared/src/agent-brand.ts",
-      "sha256": "8e3ff6f4f4f7adb8c7e5c5944b54eab1fc0257f2a6b8612959eb61cecfc65e23"
+      "sha256": "8e3ff6f4f4f7adb8c7e5c5944b54eab1fc0257f2a6b8612959eb61cecfc65e23",
+      "role": "replay module"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/service.ts",
-      "sha256": "8eec4a37522b81a05c56cab7560112c87404f8ab5d0fbff9b99c232514a3aef3"
+      "sha256": "39b2b15e4e1aabb10e398feba31251978b47e5fb5536b92e3023b8fc4bd97706",
+      "role": "reviewed boundary"
     },
     {
       "path": "apps/cli/src/orchestration/storage-error.ts",
-      "sha256": "a0b1dc72d96a2530f67b25d3baaac670f5642a59a7fdc263940a2ebe5da6cbe8"
+      "sha256": "a0b1dc72d96a2530f67b25d3baaac670f5642a59a7fdc263940a2ebe5da6cbe8",
+      "role": "reviewed boundary"
     },
     {
       "path": "apps/cli/src/orchestration/platform/database.ts",
-      "sha256": "716870d42c7ea9c4f532c114849c508e06fd3dc883734786d87a3dd7a8d14165"
+      "sha256": "716870d42c7ea9c4f532c114849c508e06fd3dc883734786d87a3dd7a8d14165",
+      "role": "reviewed boundary"
+    },
+    {
+      "path": "apps/cli/src/orchestration/output-preview.ts",
+      "sha256": "4b137fc319ad6ae5d924b89b840e0fb7bba966e1397c2206c0bd636f240ea6c3",
+      "role": "replay module"
+    },
+    {
+      "path": "packages/shared/src/session-orchestration.ts",
+      "sha256": "309f5319a77ace65d09850c5229773ee59bb6fa09e620265e0eae34647b478fc",
+      "role": "replay module"
+    },
+    {
+      "path": "packages/shared/src/session-failure.ts",
+      "sha256": "8962bf520662d9fcb5be69b2bab89fc60aad047392fd613c47f024b1884b4523",
+      "role": "replay module"
+    },
+    {
+      "path": "packages/shared/src/token-estimate.ts",
+      "sha256": "820904038a51ae9759e74cabac68a00b6c948bb722154373f2e30ba189a37f35",
+      "role": "replay module"
+    },
+    {
+      "path": "apps/cli/src/orchestration/inbox/model.ts",
+      "sha256": "8349f1e3632f2d6ec07ba3135f61fed51a2811573fbfdd621a7042c9d589f1f2",
+      "role": "replay module"
+    },
+    {
+      "path": "packages/shared/src/session-cancel-request.ts",
+      "sha256": "b57ec1738caa2a4a3ec6490c3357e366d70e70951f97db4289352502cc07e193",
+      "role": "replay module"
+    },
+    {
+      "path": "packages/shared/src/loro-streams-routing.ts",
+      "sha256": "817409022b87159a6ff70fad6eec508ff174dafea75f26744ca22e4daacfb05e",
+      "role": "replayed declarations"
+    },
+    {
+      "path": "apps/cli/src/lib/loro/doc.ts",
+      "sha256": "25e60685a127fcb4d4d6e7c1900558405cc92c2979264fb6b0d257f9c2e227b5",
+      "role": "reviewed boundary"
     }
   ],
   "bounds": {
-    "delivery": "Two concurrent clients each publish one immutable input ID. Body, RPC offer, user receipt and activation reach one authorized execution host in arbitrary order. Latest activation has a fixed LWW winner (ID 2); reversing both IDs is symmetric. Each arrival is represented once; duplicate packet idempotence is an abstraction, not a network implementation proof. At most two missing-history timeouts; no host migration of storage.",
+    "delivery": "Two IDs at one authorized host. ID 2 wins the activation register. Both may be ordinary, either can have prepared history, or the first can belong to a queue revision or an import. Ownership and import fences stay fixed. Full offers can arrive, expire before admission and be reoffered. A local ID lookup can succeed once per ordinary input. Missing-history failure is permanent per ID.",
     "sqlite": "All 336 orders of accept A < begin A < submit A < settle A < release A, interleaved with accept B, exact-target Stop, lease-safe epoch change. SQL transactions are real; the provider-start critical section is represented by consecutive synchronous canSubmit/fence. One preexisting result and one future result. Future new-ID input is admitted after each timeline.",
     "outputGate": "One RPC turn with waiting/opening/open phases, original deadline retained during callback, disposal, callback completion/hang, output, abort and stale-write attempt. Signal guard prevents late writes; raw already-issued work is not modeled as canceled. No global Wait. Metadata creation remains eligible after timeout while the turn is live.",
     "busyScan": "Two pending records, one shared writer lock, native attempts per scan, deferred retry, eventual unlock, explicit admission and scope closure; no numeric duration in TLA. TestClock/native SQLite checks real delay/cancellation. The original single-call busy_timeout remains 5000 ms."
   },
   "assumptions": [
     "Execution host handoff occurs only after the prior physical host lease/process-exit barrier. This barrier is assumed, not produced by tests.",
-    "Fair delivery profiles assume enabled arrival and local processing steps eventually run. Permanent partition profile intentionally disables both payload sources for input 1; it checks input 2 progress, not impossible input 1 execution.",
+    "Enabled history, receipt, activation and local processing steps are weakly fair. Both full RPC and local ID notifications are optional. The partition case disables both payload paths for ID 1. Imported history has no independent live RPC. An unrelated wake can expose ordinary history but cannot commit prepared history.",
     "Receipt presence is not cryptographic authorization; execution still requires existing verified signer, principal, access and durable admission. These are outside this model and never bypassed.",
     "Delivery and output are separate slices of the same system, not a proved full composition/refinement of the watcher, SQL, provider and frontend.",
-    "These slices describe an active workspace; daemon identity-restoration sealing/restart and cache GC remain outside the modeled lifecycle. The merged production changes retain the existing delivery selection, receipts and Stop/start fences."
+    "The host is active and processes pending work. An RPC represents a usable full offer, independent of a prepared history row. This excludes preferred-input recovery, revision-owner execution, queue edits, changing import fences, lease production, authorization and restart."
   ],
-  "limits": "Finite slices, not a proof of full implementation composition. No actual Loro/Roost replication/reconnect, E2EE/revocation, host-lease producer, real provider, OS disk exhaustion or UI/device acceptance. Declarations and recovery/RPC-selection methods are compiled unchanged with actual policy helpers and synthetic document ports. The complete assistant-entry writer is also compiled unchanged; its tested existing-author branch uses a synthetic SQLite history port and a diagnostic span stub. This is a cancellation-fence witness, not full HistoryWriter acceptance. Host epochs assume an already-safe handoff. Per-ID receipts grow with failed identities; only the serialized host appends them. The default checks current finite temporal properties; source-only and safety-only cannot replace that result. Full workspace checks require dependencies absent from this nested checkout.",
+  "limits": "Finite delivery, output and SQLite slices. The replay compiles named production declarations with synthetic document, plugin and diagnostic ports. Local ID lookup stops before offering the recovered input. Candidate selection does not prove execution. The writer uses an existing author and a synthetic SQLite history port. No real replication, provider, UI, device or end-to-end authorization claim. Source-only and safety-only runs omit temporal proof.",
   "properties": {
     "ReceiptBeforeStart": "Receipt and usable payload precede modeled admission/start; does not validate signatures.",
     "PayloadBeforeStart": "Either synchronized history or full RPC payload is present.",
     "NoFailedReplay": "An input already surfaced as not delivered must not become an execution candidate when another timeout replaces the scalar marker. Source witness stops at candidate selection.",
-    "EveryInputOutcome": "Under eventual delivery and fair local steps, each of the two inputs reaches completion or explicit missing-history failure.",
-    "HealthySecondProgress": "Even if input 1 payload never arrives, input 2 eventually completes or gets an explicit delivery failure.",
+    "EveryInputOutcome": "Both ordinary inputs, or an ordinary first and a prepared activation winner, reach completion or explicit failure. A displaced prepared row may remain ineligible.",
+    "HealthySecondProgress": "Input 2 reaches completion or explicit failure even if the first payload is lost, reserved for a revision, imported or waiting for its activation.",
     "DisposeUnblocks": "Disposing an old RPC output gate eventually releases its already-waiting writers.",
     "OutputEventuallyUnblocked": "Under the configured callback/disposal fairness, output gate waiters eventually release.",
     "NoLateWrites": "Only disposal aborts later assistant-entry writes, including disposal after deadline already released waiters. Already-issued work is not canceled.",
     "DeadlineUnblocks": "The original deadline releases output even if the pre-open callback remains pending; no disposal fairness is assumed.",
     "LiveCallbackKeepsMetadata": "A completing callback on a still-live turn retains author/model metadata after the wait deadline.",
-    "NativeBusyWaitBound": "A shared SQLite writer lock incurs at most one native BUSY wait per scan pass. Explicit recovery also stops at its first shared BUSY, retaining untouched receipts."
+    "NativeBusyWaitBound": "A shared SQLite writer lock incurs at most one native BUSY wait per scan pass. Explicit recovery also stops at its first shared BUSY, retaining untouched receipts.",
+    "LocalOfferHasEvidence": "ID-only recovery requires the original pending or seen row, its receipt and no competing owner.",
+    "OwnActivation": "At admission a prepared row needs its own current activation or a separate usable full offer for that ID.",
+    "NoReservedAdmission": "The ordinary dispatcher cannot admit a host-owned revision or imported history.",
+    "AdmittedProgress": "Every admitted ID eventually finishes in the fair profiles, including a prepared first ID admitted before its activation is displaced."
   },
   "actions": {
-    "Body/Rpc/Receipt/Activation": "session-send-delivery.ts separate history/control/meta writes and dispatch-turn RPC; delivery order is abstracted, not real transport.",
+    "Body/Rpc/Receipt/Activation": "session-send-delivery.ts may skip the fast path. Synchronized history, full payload, matching receipt and activation are independent observations.",
     "Expire": "markMissingUserTurnRecovery records the exact failed ID in missingHistoryUserMsgIds with the legacy scalar; source replay also rejects an old timeout after activation changes.",
-    "Accept/Start/Finish": "watcher source selection plus session-execution-service acceptInboxHumanInput and durable Inbox admission; start/retirement are abstract boundary conditions checked separately by real SQL permutations.",
+    "Accept/Start/Finish": "findNextDispatchableUserTurn gates prepared and imported history. checkHistoryAndQueue and peekStashedRpcTurn fence owned inputs. Admission, serialized start and completion abstract the downstream execution boundary.",
     "ObserveHistory/Deadline": "turn-history-gate.ts scheduleCheck/openGate synchronous prefix through hook await.",
     "HookCompletes": "Callback resolution/caught rejection releases only its own gate; the writer checks its abort signal after asynchronous reads and before openAssistantTurn.",
     "Dispose": "Aborts later callback steps even on an already-open gate, then releases waiters. Deadline only releases waiters.",
     "sqlitePermutations": "InboxSqlite accept, begin, prepare, canSubmit, fence, settle, release, pause and activate; no handwritten SQL implementation of those transitions.",
-    "BUSY/Retry": "service.ts typed storage failure propagation, coalesced scope-owned deferBusyScan and scan wake guard. No replay of transport and no admission fence."
+    "BUSY/Retry": "service.ts typed storage failure propagation, coalesced scope-owned deferBusyScan and scan wake guard. No replay of transport and no admission fence.",
+    "RecoverLocal": "commands/session.ts sends requireHistory. MessageHandler.readLocalDispatchInput checks the recovered row, receipt user and live ownership. An unavailable row or rejected lookup stutters.",
+    "ExpireRpc": "SessionDispatchWatcher.peekStashedRpcTurn retires expired offers. The model keeps accepted payload evidence after admission."
   },
   "syncWorkingTree": false
 }

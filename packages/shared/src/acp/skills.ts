@@ -6,10 +6,11 @@ export const DEFAULT_GLOBAL_SKILL_DIR = '~/.config/agents/skills';
 const CLAUDE_PROJECT_SKILL_DIR = '.claude/skills';
 const CLAUDE_GLOBAL_SKILL_DIR = '~/.claude/skills';
 const FACTORY_COMPAT_PROJECT_SKILL_DIR = '.agent/skills';
+export const CODEX_USER_SKILL_DIR = '~/.codex/skills';
 /** Codex ships its own built-in ("system") skills under this home-relative
    catalog dir, separate from the user-authored skills in the agent's global
    dir. Surfaced under the dedicated `'system'` scope. */
-const CODEX_SYSTEM_SKILL_DIR = '~/.codex/skills/.system';
+const CODEX_SYSTEM_SKILL_DIR = `${CODEX_USER_SKILL_DIR}/.system`;
 
 type SkillDirsByAgentType = {
   projectDirs: string[];
@@ -94,12 +95,12 @@ export const ACP_SKILL_DIRS_BY_AGENT_TYPE: Record<string, SkillDirsByAgentType> 
   codestudio: skillDirs(['.codestudio/skills'], ['~/.codestudio/skills']),
   codex: skillDirs(
     [DEFAULT_PROJECT_SKILL_DIR],
-    [DEFAULT_AGENTS_GLOBAL_SKILL_DIR],
+    [DEFAULT_AGENTS_GLOBAL_SKILL_DIR, CODEX_USER_SKILL_DIR],
     [CODEX_SYSTEM_SKILL_DIR]
   ),
   'codex-acp': skillDirs(
     [DEFAULT_PROJECT_SKILL_DIR],
-    [DEFAULT_AGENTS_GLOBAL_SKILL_DIR],
+    [DEFAULT_AGENTS_GLOBAL_SKILL_DIR, CODEX_USER_SKILL_DIR],
     [CODEX_SYSTEM_SKILL_DIR]
   ),
   'command-code': skillDirs(['.commandcode/skills'], ['~/.commandcode/skills']),
@@ -254,8 +255,9 @@ export const ACP_SKILL_DIRS_BY_AGENT_TYPE: Record<string, SkillDirsByAgentType> 
    v12: Antigravity adds `.agent/skills`, `~/.gemini/config/skills`, `~/.gemini/skills`
    and its built-in `system` dir.
    v13: Antigravity adds `~/.agents/skills`. v14: optional display names.
-   v15: GitHub scans include read-only `skills-lock.json` declarations. */
-export const KNOWN_SKILL_DIRS_VERSION = 15;
+   v15: GitHub scans include read-only `skills-lock.json` declarations.
+   v16: Codex includes its native user skill directory. */
+export const KNOWN_SKILL_DIRS_VERSION = 16;
 
 export const SKILLS_LOCK_FILE = 'skills-lock.json';
 

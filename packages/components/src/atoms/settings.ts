@@ -511,7 +511,8 @@ export const lodyAgentBetaEnabledAtom = atomWithStorage<boolean>(
 );
 
 export const lodyAgentFeatureEnabledAtom = atom(
-  (get) => get(developerModeEnabledAtom) && get(lodyAgentBetaEnabledAtom)
+  (get) =>
+    get(developerModeEnabledAtom) && (get(lodyAgentBetaEnabledAtom) || get(botModeBetaEnabledAtom))
 );
 
 export const BOT_MODE_BETA_STORAGE_KEY = 'lody-bot-mode-beta-enabled';
@@ -583,6 +584,20 @@ export const rustDaemonBetaEnabledAtom = atomWithStorage<boolean>(
 
 export const rustDaemonDeveloperGateAtom = atom(
   (get) => get(developerModeEnabledAtom) && get(rustDaemonBetaEnabledAtom)
+);
+
+export const BETA_MCP_INTEGRATIONS_STORAGE_KEY = 'lody-beta-mcp-integrations-enabled';
+
+/** Opt-in to show official MCP templates that are still in preview or pending provider review. */
+export const betaMcpIntegrationsBetaEnabledAtom = atomWithStorage<boolean>(
+  BETA_MCP_INTEGRATIONS_STORAGE_KEY,
+  false,
+  undefined,
+  { getOnInit: true }
+);
+
+export const betaMcpIntegrationsFeatureEnabledAtom = atom(
+  (get) => get(developerModeEnabledAtom) && get(betaMcpIntegrationsBetaEnabledAtom)
 );
 
 export type MachinePairingDialogRequest =

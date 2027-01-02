@@ -452,6 +452,10 @@ describe('desktop onboarding flow', () => {
       expect(store.get(desktopOnboardingPhaseAtom)).toBe('workspace');
       expect(container.textContent).toContain('Create a workspace');
     } finally {
+      await act(async () => {
+        root?.unmount();
+      });
+      root = undefined;
       vi.runOnlyPendingTimers();
       vi.useRealTimers();
     }

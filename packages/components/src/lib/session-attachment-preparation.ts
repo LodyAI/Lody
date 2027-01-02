@@ -135,6 +135,8 @@ export async function prepareDraftAttachments(args: {
   token(): string | null;
   attachmentToken?: () => Promise<string>;
   localMachineId(): MachineId | null;
+  /** Another person will open these bytes, so they never stay on this machine. */
+  shareable?: boolean;
   update(attachments: DraftAttachmentSend['attachments']): void;
 }): Promise<PreparedSend> {
   let attachments = args.record.attachments;
@@ -142,12 +144,14 @@ export async function prepareDraftAttachments(args: {
     return finalizePreparedSend(args.record);
   throwIfSendAborted(args.signal);
   const machineId = args.record.targetMachineId ?? null;
-  const route = resolveAttachmentRoute({
-    content: args.content,
-    native: isElectronRenderer(),
-    localMachineId: args.localMachineId(),
-    targetMachineId: machineId,
-  });
+  const route = args.shareable
+    ? 'transfer'
+    : resolveAttachmentRoute({
+        content: args.content,
+        native: isElectronRenderer(),
+        localMachineId: args.localMachineId(),
+        targetMachineId: machineId,
+      });
   let failure: unknown;
   const report = (id: string, progress: number) => {
     if (args.signal.aborted) return;

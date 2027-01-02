@@ -1,3 +1,4 @@
+import { ownerInputVisible } from '@/lib/session-queue-owner';
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { useAtomValue } from 'jotai';
 import {
@@ -41,7 +42,7 @@ import { toIntlLocale } from '@/lib/intl-locale';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
 import type { SessionNavigationTarget } from '@/lib/session-navigation';
 import type { PendingSessionSend } from '@/lib/session-pending-sends';
-import { isQueueBoundSend } from '@/lib/session-send-status';
+import { isQueueBoundSend, isSavedQueueEdit, localInputRevision } from '@/lib/session-send-status';
 import { Button } from '@lody/ui/button';
 import { Progress } from '@lody/ui/progress';
 import { Spinner as LoadingSpinner } from '@lody/ui/spinner';
@@ -580,9 +581,9 @@ export function PendingMessageRow({
   });
   const failed = Boolean(record.error);
   const acceptedInput = Boolean(record.inputState);
-  const delivered = useAtomValue(rpcDeliveredTurnsAtom).has(
-    getRpcDeliveredTurnKey(record.sessionId, record.id)
-  );
+  const rpcDelivery = useAtomValue(rpcDeliveredTurnsAtom);
+  const delivered =
+    !record.owner && rpcDelivery.has(getRpcDeliveredTurnKey(record.sessionId, record.id));
   const showSendingSpinner = useIsMessageSendingVisible(
     record.id,
     acceptedInput && !delivered && !failed
@@ -808,12 +809,19 @@ export function useSessionPendingMessages({
     pendingSends?.getSnapshot ?? emptySnapshot,
     emptySnapshot
   );
+  const ownerStore = sends.some(
+    (send) => send.sessionId === sessionId && (send.operation || isSavedQueueEdit(send))
+  )
+    ? runtime?.peekSessionStore?.(sessionId)
+    : undefined;
   // A string snapshot: the view changes at token rate, the landed set rarely.
   const readLanded = () =>
     history
       ? sends
           .filter((send) => {
             if (send.sessionId !== sessionId) return false;
+            if (send.owner || isSavedQueueEdit(send))
+              return !!ownerStore && ownerInputVisible(send, ownerStore);
             const index = history.indexOf(send.id);
             return index >= 0 && history.turn(index) !== undefined;
           })
@@ -821,8 +829,15 @@ export function useSessionPendingMessages({
           .join('\n')
       : '';
   const subscribeHistory = useCallback(
-    (onChange: () => void) => history?.subscribe(onChange) ?? (() => {}),
-    [history]
+    (onChange: () => void) => {
+      const offHistory = history?.subscribe(onChange);
+      const offControls = ownerStore?.subscribe(onChange);
+      return () => {
+        offControls?.();
+        offHistory?.();
+      };
+    },
+    [history, ownerStore]
   );
   const landedKey = useSyncExternalStore(subscribeHistory, readLanded, readLanded);
   useEffect(() => {
@@ -861,7 +876,8 @@ export function useSessionPendingMessages({
   const rows = useMemo(
     () =>
       pending.map((send) => ({
-        id: send.id,
+        id: send.owner && !send.operation ? 'local:' + send.id : send.id,
+        revisionId: localInputRevision(send),
         accepted: Boolean(send.inputState),
         content: (
           <PendingMessageRow

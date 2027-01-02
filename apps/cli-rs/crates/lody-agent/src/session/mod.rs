@@ -322,6 +322,23 @@ impl ConnState {
         }
     }
 
+    fn drain_cancelled_turn_interactions(&mut self, effects: &mut Vec<ConnEffect>) {
+        for (_, raw_id) in self.pending_permissions.drain() {
+            effects.push(ConnEffect::ReplyPermissionCancelled { raw_id });
+        }
+        let cancelled_ids: Vec<String> = self
+            .pending_elicitations
+            .iter()
+            .filter(|(_, (_, elic))| !elic.is_async)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in cancelled_ids {
+            if let Some((raw_id, _)) = self.pending_elicitations.remove(&id) {
+                effects.push(ConnEffect::ReplyElicitationCancelled { raw_id });
+            }
+        }
+    }
+
     fn drain_terminal(&mut self, failure: &AcpFailure, effects: &mut Vec<ConnEffect>) {
         self.pending_permissions.clear();
         self.pending_elicitations.clear();
@@ -691,7 +708,7 @@ impl ConnState {
                             v2_prompt_accepted,
                         };
                         self.last_op_phase = AcpPhase::Cancel;
-                        self.drain_cancelled_interactions(&mut effects);
+                        self.drain_cancelled_turn_interactions(&mut effects);
                         effects.push(ConnEffect::SendCancelNotification { session_id: sid });
                         Ok(effects)
                     }
@@ -707,7 +724,7 @@ impl ConnState {
                             prompt_rpc_id,
                             v2_prompt_accepted,
                         };
-                        self.drain_cancelled_interactions(&mut effects);
+                        self.drain_cancelled_turn_interactions(&mut effects);
                         Ok(effects)
                     }
                     ConnPhase::Ready {

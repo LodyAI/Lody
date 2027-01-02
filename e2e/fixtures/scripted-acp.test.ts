@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -10,16 +10,54 @@ import * as acp from '@agentclientprotocol/sdk';
 import { ScriptedAcpServer } from '../src/harness/scripted-acp-server.ts';
 
 const fixturePath = resolve('fixtures/scripted-acp.mjs');
-const children = new Set<ReturnType<typeof spawn>>();
+const children = new Set<ChildProcess>();
+const childExitTimeoutMs = 10_000;
+
+function hasExited(child: ChildProcess): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
+function waitForExit(child: ChildProcess, timeoutMs: number): Promise<void> {
+  if (hasExited(child)) return Promise.resolve();
+  return new Promise<void>((resolveExit, rejectExit) => {
+    const onExit = () => {
+      clearTimeout(timer);
+      resolveExit();
+    };
+    const timer = setTimeout(() => {
+      child.off('exit', onExit);
+      rejectExit(
+        new Error(
+          `Fixture child process ${child.pid} did not exit within ${timeoutMs}ms after SIGTERM`
+        )
+      );
+    }, timeoutMs);
+    child.once('exit', onExit);
+  });
+}
+
+async function stopChild(child: ChildProcess): Promise<void> {
+  if (!hasExited(child)) child.kill('SIGTERM');
+  try {
+    await waitForExit(child, childExitTimeoutMs);
+  } catch (error) {
+    child.kill('SIGKILL');
+    await waitForExit(child, 1_000).catch(() => undefined);
+    throw error;
+  }
+  children.delete(child);
+}
+
+function removeTempRoot(root: string): void {
+  // Windows releases a process's working-directory lock asynchronously after exit,
+  // so retry briefly after all fixture children have been observed exiting.
+  rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+}
 
 afterEach(async () => {
-  for (const child of children) {
-    if (child.exitCode === null) child.kill('SIGTERM');
-    if (child.exitCode === null) {
-      await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
-    }
+  for (const child of [...children]) {
+    await stopChild(child);
   }
-  children.clear();
 });
 
 void describe('scripted ACP fixture', () => {
@@ -99,14 +137,12 @@ void describe('scripted ACP fixture', () => {
     assert.equal((await held).stopReason, 'cancelled');
 
     await client.close();
-    child.kill('SIGTERM');
-    await new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()));
-    children.delete(child);
+    await stopChild(child);
     const events = readFileSync(eventLog, 'utf8');
     assert.match(events, /"event":"session-cancel"/u);
     assert.match(events, /"mode":"title"/u);
     assert.match(events, /"stopReason":"cancelled"/u);
-    rmSync(root, { recursive: true, force: true });
+    removeTempRoot(root);
   });
 
   void it('advertises opt-in systemPrompt and httpMcp capabilities and invokes stdio/HTTP MCP tools via unified-acp', async () => {
@@ -116,7 +152,9 @@ void describe('scripted ACP fixture', () => {
       stdioScript,
       [
         "import { createInterface } from 'node:readline';",
-        'createInterface({ input: process.stdin }).on("line", (line) => {',
+        'const rl = createInterface({ input: process.stdin });',
+        'rl.on("close", () => process.exit(0));',
+        'rl.on("line", (line) => {',
         '  const req = JSON.parse(line);',
         '  if (req.id === undefined) return;',
         '  const send = (result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result }) + "\\n");',
@@ -201,8 +239,10 @@ void describe('scripted ACP fixture', () => {
       return { child, client };
     };
 
+    let plain: ReturnType<typeof connect> | undefined;
+    let bot: ReturnType<typeof connect> | undefined;
     try {
-      const plain = connect(plainServer);
+      plain = connect(plainServer);
       const plainInit = await plain.client.agent.request(acp.methods.agent.initialize, {
         protocolVersion: 1,
         clientCapabilities: {},
@@ -211,7 +251,7 @@ void describe('scripted ACP fixture', () => {
       assert.equal(plainInit.agentCapabilities?.mcpCapabilities, undefined);
       await plain.client.close();
 
-      const bot = connect(botServer);
+      bot = connect(botServer);
       const botInit = await bot.client.agent.request(acp.methods.agent.initialize, {
         protocolVersion: 1,
         clientCapabilities: {},
@@ -268,13 +308,16 @@ void describe('scripted ACP fixture', () => {
       );
       await bot.client.close();
     } finally {
+      await plain?.client.close();
+      await bot?.client.close();
+      for (const child of [...children]) await stopChild(child);
       await plainServer.close();
       await botServer.close();
       await new Promise<void>((resolveClose) => {
         httpMcp.close(() => resolveClose());
         httpMcp.closeAllConnections?.();
       });
-      rmSync(root, { recursive: true, force: true });
+      removeTempRoot(root);
     }
   });
 });

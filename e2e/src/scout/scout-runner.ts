@@ -112,7 +112,7 @@ async function setupJourney(
     fixture = await WorkSessionFixture.create(join(journeyDir, 'scripted-acp.ndjson'));
     const session = new SessionPage(harness.page, fixture);
     const review = new ReviewPage(harness.page);
-    const work = new WorkSessionPage(harness.page);
+    const work = new WorkSessionPage(harness.page, harness);
     await onboarding.skipConfigurationAndEnterProduct();
     await session.configureCustomAgentFromSettings();
     return { artifacts, harness, fixture, session, review, work };

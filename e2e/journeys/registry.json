@@ -2160,6 +2160,7 @@
         "apps/cli/src/bot/",
         "packages/components/src/components/bot/bot-collab-request-card.tsx",
         "packages/components/src/components/bot/bot-collab-approval-banner.tsx",
+        "packages/components/src/components/bot/colleague-bot-chat.tsx",
         "packages/components/src/inbox/sources/bot-collab-inbox-source.tsx"
       ],
       "actions": [

@@ -52,6 +52,9 @@ vi.mock('../src/hooks/use-lody-live-activity', () => ({ useLodyLiveActivity: () 
 vi.mock('../src/components/workspace-sync-stuck-reporter', () => ({
   WorkspaceSyncStuckReporter: () => null,
 }));
+vi.mock('../src/components/settings/account-settings-preload', () => ({
+  AccountSettingsPreload: () => <i data-testid="account-settings-preload" />,
+}));
 vi.mock('../src/hooks/use-billing-overview-preload', () => ({
   BillingOverviewPreload: () => null,
 }));
@@ -438,6 +441,7 @@ describe('WorkspaceDataWait', () => {
       );
       const detail = container.querySelector('article');
       expect(detail?.textContent).toBe('Session detail');
+      expect(container.querySelector('[data-testid="account-settings-preload"]')).not.toBeNull();
       listDoc.mockReturnValueOnce(scan.promise);
       await act(async () => store.set(triggerDocMetaRescanAtom));
       expect(detail?.isConnected).toBe(false);

@@ -161,12 +161,14 @@ export function SessionBrowserPanelView(p: {
       {...root}
       className={[root.className, p.className].filter(Boolean).join(' ')}
     >
-      <SessionBrowserToolbar
-        {...p.toolbar}
-        previewFocused={p.previewFocused}
-        onExitPreviewFocus={p.onExitPreviewFocus}
-        previewStatus={ps ? { ...ps, hidePopoverActions: !has } : undefined}
-      />
+      {!(p.toolbar.annotationEnabled && has) ? (
+        <SessionBrowserToolbar
+          {...p.toolbar}
+          previewFocused={p.previewFocused}
+          onExitPreviewFocus={p.onExitPreviewFocus}
+          previewStatus={ps ? { ...ps, hidePopoverActions: !has } : undefined}
+        />
+      ) : null}
       {p.tunnelDisclosure && <p {...stylex.props(s.t12, s.note)}>{discMsg}</p>}
       {showErr && (
         <div role="alert" {...stylex.props(s.t12, s.err, s.errB, s.errC, s.errBg)}>

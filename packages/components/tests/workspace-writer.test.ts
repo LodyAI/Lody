@@ -220,7 +220,8 @@ describe('createDirectWorkspaceWriter', () => {
       const meta = () => repo.getDocMeta(getSessionRoomId(sessionId));
       const before = await meta();
       const blocked = holdNextPatch();
-      const cid = store.getState().mq![0]!.$cid;
+      const sent = store.getState().mq![0]!;
+      const cid = sent.$cid;
       const removal = writer.removeSessionMessage(sessionId, cid);
       await blocked.entered;
       const { roomTxId } = await port.readPathAt(['mq']);
@@ -234,11 +235,37 @@ describe('createDirectWorkspaceWriter', () => {
       await expect(writer.removeSessionMessage(sessionId, cid)).rejects.toThrow(
         'no longer available'
       );
-      await writer.removeSessionMessage(sessionId, cid, 'after-send');
+      await writer.removeSessionMessage(sessionId, sent);
       expect(await port.readPath(['mq'])).toMatchObject([{ userTurnId: 'keep' }]);
       expect(await meta()).toEqual(before);
     }
   );
+
+  it('keeps a changed input paused when a stale Send retries against the compacted queue', async () => {
+    const { store, port, writer, sessionId, enqueue, holdNextPatch, compact, reopen } =
+      await openNativeQueue();
+    await enqueue('same preview');
+    await enqueue('next');
+    const sent = store.getState().mq![0]!;
+    const blocked = holdNextPatch();
+    const removal = writer.removeSessionMessage(sessionId, sent);
+    await blocked.entered;
+    const { roomTxId } = await port.readPathAt(['mq']);
+    await port.applyPatch(
+      [{ op: 'set', path: ['mq', 0, 'acpSessionConfig'], value: { prompt: 'edited content' } }],
+      { mode: 'cas', expected_room_tx_id: roomTxId }
+    );
+    await compact();
+    blocked.release();
+    await removal;
+    const reopened = await reopen();
+    expect(await reopened.port.readPath(['mq'])).toMatchObject([
+      { userTurnId: 'same preview', paused: true, acpSessionConfig: { prompt: 'edited content' } },
+      { userTurnId: 'next' },
+    ]);
+    await writer.removeSessionMessage(sessionId, reopened.store.getState().mq![1]!);
+    expect(await reopened.port.readPath(['mq'])).toMatchObject([{ userTurnId: 'same preview' }]);
+  });
 
   it('retries an editing lock without restoring an older prompt after compaction', async () => {
     const { store, port, writer, sessionId, repo, enqueue, holdNextPatch, compact } =
@@ -468,6 +495,11 @@ describe('createDirectWorkspaceWriter', () => {
       await mutate(() => writer.updateSessionMessage('session-1', first.$cid, { task: 'edited' }));
       await mutate(() => writer.reorderSessionMessages('session-1', [second.$cid, first.$cid]));
       expect(mirror.getState().mq?.map((row) => row.task)).toEqual(['two', 'edited']);
+      await mutate(() => writer.removeSessionMessage('session-1', first));
+      expect(mirror.getState().mq).toMatchObject([
+        { task: 'two' },
+        { $cid: first.$cid, task: 'edited', paused: true },
+      ]);
       await mutate(() => writer.removeSessionMessage('session-1', first.$cid));
       await mutate(() => writer.removeSessionMessage('session-1', second.$cid));
       expect(mirror.getState().mq).toEqual([]);

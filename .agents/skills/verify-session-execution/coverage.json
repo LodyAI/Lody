@@ -1,64 +1,96 @@
 {
   "system": "Session Inbox admission, submission and continuation scheduling",
-  "syncCommit": "55c88e70277942af8b3ebdaf0a0f8897413c7889",
+  "syncCommit": "1a389b9a7ad412797f12965ab0b209ac7ee9f358",
   "sources": [
     {
       "path": "apps/cli/src/orchestration/inbox/service.ts",
-      "sha256": "8eec4a37522b81a05c56cab7560112c87404f8ab5d0fbff9b99c232514a3aef3"
+      "sha256": "39b2b15e4e1aabb10e398feba31251978b47e5fb5536b92e3023b8fc4bd97706",
+      "role": "replay source"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/sqlite.ts",
-      "sha256": "d3e86bbbdc8ddec51cd1b0e94870a2c48665f8dfe48f345248080d4719577ff0"
+      "sha256": "48b6648f19cd5be666fce91fde6d22738a41309d2e4809d9565f97d4b682f079",
+      "role": "replay source"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/execution-owner.ts",
-      "sha256": "3cde37a98d40980efd96eec652c44d4ba7c18544842edff9e632016217ce767f"
+      "sha256": "e1cf49ab28b31cdf2cb728e076bcb29af762e2ae9f15b062021c82a050f4a275",
+      "role": "replay source"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/model.ts",
-      "sha256": "e4fa92ac7a1dc39ec93a6680e50d51e719bdf5cc6f0d59d117577c0d4fd2e719"
+      "sha256": "8349f1e3632f2d6ec07ba3135f61fed51a2811573fbfdd621a7042c9d589f1f2",
+      "role": "replay source"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/rules.ts",
-      "sha256": "94f9808eb526a78720eb599bca5148e86ed3555307fea8af0d85a7fbdf10164d"
+      "sha256": "ca61ad5779d6a650b0902e8ed6e1a0e483ba36ee2c4cf8fec2ee00e3d92dd0ed",
+      "role": "replay source"
     },
     {
       "path": "apps/cli/src/orchestration/inbox/admission-failure.ts",
-      "sha256": "24c654d09c99d5dcfedb1e2aaa64d5a026f2d23783034b0b57aaf71632e98904"
+      "sha256": "24c654d09c99d5dcfedb1e2aaa64d5a026f2d23783034b0b57aaf71632e98904",
+      "role": "replay source"
     },
     {
       "path": "apps/cli/src/orchestration/platform/inbox-repository.ts",
-      "sha256": "9ac2c43ce4b0bc60cd0b87f029544c241a164c71f12f599043fc07dcc4d9c327"
+      "sha256": "335b00fdfda6607b3e2f39a6ed3abdb93f869abcc730b0bb76441b913d371ac7",
+      "role": "replay source"
     },
     {
       "path": "apps/cli/src/orchestration/storage-error.ts",
-      "sha256": "a0b1dc72d96a2530f67b25d3baaac670f5642a59a7fdc263940a2ebe5da6cbe8"
+      "sha256": "a0b1dc72d96a2530f67b25d3baaac670f5642a59a7fdc263940a2ebe5da6cbe8",
+      "role": "replay source"
     },
     {
       "path": "specs/session-orchestration.md",
-      "sha256": "f04df7f36be6c62bf8552f1f0b4fd1dc06d89be382f6b5467f68c870ec79a0ae"
+      "sha256": "0edb67a843a54e078d2e7861bf0dee2e7985722f4675fdc89cb163b730547250",
+      "role": "intent and consumption contract"
     },
     {
       "path": "pnpm-workspace.yaml",
-      "sha256": "d2a5e46040383bc0e67063b5091e01d1109491942465abca5ca476609db0e03a"
+      "sha256": "3bc3a645b73f4a64aefbeec4dc76afdab8e45f2861bab8f34f086e7a2229255a",
+      "role": "workspace tool versions"
     },
     {
       "path": "pnpm-lock.yaml",
-      "sha256": "492cd8b9dfc5c4a22c9dd458ebc11d332399f7d2e54970754495108302792a53"
+      "sha256": "d50da1d373da67496f1c18a7797291a17636c8baa61038aa45907bc8cd302821",
+      "role": "workspace tool versions"
     },
     {
       "path": "apps/cli/src/orchestration/platform/database.ts",
-      "sha256": "716870d42c7ea9c4f532c114849c508e06fd3dc883734786d87a3dd7a8d14165"
+      "sha256": "716870d42c7ea9c4f532c114849c508e06fd3dc883734786d87a3dd7a8d14165",
+      "role": "reviewed connection and transaction boundary"
+    },
+    {
+      "path": "apps/cli/src/orchestration/output-preview.ts",
+      "sha256": "4b137fc319ad6ae5d924b89b840e0fb7bba966e1397c2206c0bd636f240ea6c3",
+      "role": "replay source"
+    },
+    {
+      "path": "packages/shared/src/session-orchestration.ts",
+      "sha256": "309f5319a77ace65d09850c5229773ee59bb6fa09e620265e0eae34647b478fc",
+      "role": "replay source"
+    },
+    {
+      "path": "packages/shared/src/session-failure.ts",
+      "sha256": "8962bf520662d9fcb5be69b2bab89fc60aad047392fd613c47f024b1884b4523",
+      "role": "replay source"
+    },
+    {
+      "path": "packages/shared/src/token-estimate.ts",
+      "sha256": "820904038a51ae9759e74cabac68a00b6c948bb722154373f2e30ba189a37f35",
+      "role": "replay source"
     }
   ],
-  "bounds": "Two sessions in one workspace/account; one already-submitted A batch with a retained settlement; one B automatic batch/result; one Stop of B; at most two B starts to detect replay. One scanner fiber, a coalesced wake bit, a running-worker latch and per-session admission. No quiesce, host owner handoff, fresh-input replacement or native Agent process.",
-  "limits": "Original scheduling slice is finite: two sessions, one retained A settlement, one B batch/input/Stop and at most two B starts; weak fairness and repeated wake opportunities, B never stopped in progress profile. Expanded slices and exact source limits are in expanded-coverage.json. Real replay uses production service/owner/repository/native SQLite, injected provider start and logger port. Native capacity fixture is not OS disk exhaustion. No full app/replication/authorization/native provider/device acceptance, unbounded refinement or whole-database-outage availability is proved. The sync commit contains every hash-verified product source; the separate verification commit follows it.",
+  "bounds": "Two Sessions, one submitted A batch and one wakeable result for B. One B Stop and at most two starts to expose replay. A single scanner coalesces wakes. A read may precede the claim. Launch attempts can return unconsumed repeatedly until B can begin.",
+  "limits": "Weak fairness for enabled scans, timer expiry and eventual launch readiness. The progress profile excludes Stop. The model abstracts time and one eligible result. Native replay checks delays, membership, depth and startup through injected ports. The SQLite capacity fixture limits database pages. No full database outage, physical host transfer, provider, device, replication or end-to-end authorization claim.",
   "finding": {
     "id": "INBOX_RETRY_BLOCKS_OTHER_SESSION",
     "severity": "P1",
     "status": "fixed-at-verified-product-commit",
     "path": "apps/cli/src/orchestration/inbox/service.ts",
-    "line": 257,
+    "line": 347,
     "property": "HealthySessionProgress",
     "cause": "An unresolved A settlement aborts retrySettlements before scan reaches repo.pending; outer catch reports and returns to Queue.take. Every further wake retries A first and can abort again.",
     "originalLine": 224
@@ -66,18 +98,20 @@
   "actions": {
     "RecordASettlement": "service.ts settle: retain Map receipt before repository.settle; failed write stays retained and wakes scanner; execution-owner.ts finishWork observes the latest outcome",
     "ReleaseA": "execution-owner.ts finishWork then sqlite.ts release transaction; storage retry evidence survives slot release",
-    "BResultArrives": "sqlite.ts indexCompletion/requestAutomatic in caller completion transaction; workspace/session/user queue and no active B input",
+    "BResultArrives": "sqlite.ts indexCompletion and requestAutomatic for a single wakeable result within the delegation cap. rules.ts filters successful standalone creates.",
     "Wake/TakeWake": "service.ts Queue.dropping(1), wake, Queue.take in one scanner fiber",
     "RetryReceipts/EndFailedScan": "service retrySettlements attempts independent receipts, retains failed entries and combines causes; scan reports failure and continues to pending work. Legacy config restores the former scan-wide abort.",
-    "ReadPending/PrepareBatch": "service.ts scan running.has check and repo.prepare; sqlite.ts prepare atomically fixes membership and intent",
+    "ReadPending/PrepareBatch": "service.ts scan skips running Sessions and held intents. sqlite.ts prepare claims the available members or records settled_empty when the last result has been read.",
     "LaunchWorker/BeginB": "service.ts running.add then forkIn; execution-owner.ts makeExecutionOwner and sqlite.ts begin",
     "RejectWorker/EndWorker": "execution failure reporting and service.ts launch ensuring running.delete; native process life is outside this worker latch",
     "SubmitB": "service.ts submit per-session/global admission, canSubmit/fence then synchronous start callback; sqlite.ts fence CAS prepared->submitting",
     "SettleB/UnknownB": "execution-owner.ts finishWork observation plus sqlite.ts settle transaction; failed/ambiguous transport is not replay permission",
-    "ReleaseB/ReleaseStoppedB": "sqlite.ts release transaction; no submission means no result consumption; service wakes after durable slot release",
-    "StopB": "service.ts pause under same admission; sqlite.ts pause cancels prior input and supersedes prepared batch without deleting results"
+    "ReleaseB/ReleaseStoppedB": "sqlite.ts release clears the owned execution slot. An unsubmitted batch does not consume its members.",
+    "StopB": "service.ts pause under same admission; sqlite.ts pause cancels prior input and supersedes prepared batch without deleting results",
+    "AcknowledgeB": "sqlite.ts acknowledgeOperation or the final complete read in acknowledgeReadAssistantTurns can consume an unclaimed result without starting the Agent.",
+    "LaunchBecomesReady/ReturnUnconsumed/RetryDue": "The launch port eventually admits work. When it returns with the intent still pending, service.ts clears running and schedules holdRelaunch. Timer expiry or a matching scope release wakes the scanner."
   },
-  "abstractionNotes": "Original scheduling slice only. A is initialized in an already-submitted batch context. Repeated failed updates for the same A batch are represented by the latest retained Map entry, not one indivisible pair of writes. One B input/result only; admission and SQL fences are exact boundaries, not a claim that the whole surrounding async method is atomic. The worker latch is separate from durable active execution. No fresh-input/steer/config/host-handoff/native-process/whole-database-outage model.",
+  "abstractionNotes": "bConsumed tracks consumption through a submitted batch. readAck records independent consumption before claim. settledEmpty requires a subsequent prepare, never merely a missing intent. The two-member source witness checks pre-submission narrowing separately. A retained settlement represents the latest unconfirmed receipt for the same batch. The worker latch and durable execution slot are distinct.",
   "expanded": {
     "coverage": "expanded-coverage.json",
     "requirements": "requirements.md",

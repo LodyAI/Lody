@@ -839,7 +839,7 @@ fn acp_owns_session_title_generation(
     workspace_id: &WorkspaceId,
     machine_id: &str,
 ) -> bool {
-    if cfg.cli_type == "builtin" && cfg.agent_type == "codex" {
+    if cfg.cli_type == "builtin" && matches!(cfg.agent_type.as_str(), "codex" | "sorbet") {
         return false;
     }
     let advertised_session_title = if cfg.id.trim().is_empty() {
@@ -1220,6 +1220,15 @@ pub(crate) fn persist_agent_pushed_title(
     let Ok(Some(meta_fields)) = dp.read_session_meta_fields_map(workspace_id, session_id) else {
         return;
     };
+    if source == Some("generated")
+        && meta_fields.get("cliType").and_then(Value::as_str) == Some("builtin")
+        && matches!(
+            meta_fields.get("agentType").and_then(Value::as_str),
+            Some("codex" | "sorbet")
+        )
+    {
+        return;
+    }
     let can_write = if source == Some("explicit") {
         meta_fields
             .get("titleSource")
@@ -1604,14 +1613,33 @@ mod tests {
     };
     use std::path::Path;
 
+    type TestFlockKey = (String, String, Vec<String>);
+
     #[derive(Default)]
     struct TestDataPlane {
         meta: Mutex<BTreeMap<(String, String), BTreeMap<String, Value>>>,
         history: Mutex<BTreeMap<(String, String), Vec<Value>>>,
         agent_configs: Mutex<BTreeMap<String, Value>>,
+        flock: Mutex<BTreeMap<TestFlockKey, Value>>,
     }
 
     impl DataPlaneSyncPort for TestDataPlane {
+        fn flock_get_value(
+            &self,
+            ws: &WorkspaceId,
+            room: &DataPlaneRoom,
+            path: &[&str],
+        ) -> PortResult<Option<Value>> {
+            let DataPlaneRoom::FlockDoc { flock_doc_id } = room else {
+                return Ok(None);
+            };
+            let key = (
+                ws.0.clone(),
+                flock_doc_id.clone(),
+                path.iter().map(|s| (*s).to_string()).collect(),
+            );
+            Ok(self.flock.lock().get(&key).cloned())
+        }
         fn export_room_delta(
             &self,
             _: &WorkspaceId,
@@ -2418,5 +2446,82 @@ mod tests {
         .expect("delete failure must not fail title generation");
         assert_eq!(outcome, SessionGenerateTitleOutcome::ok(sid, "Clean title"));
         assert_eq!(*events.lock(), vec!["delete", "terminate"]);
+    }
+
+    #[test]
+    fn lody_owns_builtin_sorbet_titles_even_with_cached_capability_or_generated_push() {
+        let dp = Arc::new(TestDataPlane::default());
+        let ws = WorkspaceId("local".to_string());
+        let machine_id = "m1";
+        let flock_doc_id = format!("{}:mf:{machine_id}", ws.0);
+        dp.flock.lock().insert(
+            (
+                ws.0.clone(),
+                flock_doc_id,
+                vec!["acpCapability".to_string(), "cfg-sorbet".to_string()],
+            ),
+            json!({ "sessionTitle": true }),
+        );
+        let cfg = AgentConfigRecord {
+            id: "cfg-sorbet".to_string(),
+            name: "Lody Agent".to_string(),
+            cli_type: "builtin".to_string(),
+            agent_type: "sorbet".to_string(),
+            custom_acp: None,
+            runtime_overrides: None,
+            env: BTreeMap::new(),
+        };
+        assert!(!acp_owns_session_title_generation(
+            &cfg,
+            &(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>),
+            &ws,
+            machine_id,
+        ));
+
+        let sid = "sess-sorbet-title";
+        let mut meta = BTreeMap::new();
+        meta.insert("cliType".to_string(), json!("builtin"));
+        meta.insert("agentType".to_string(), json!("sorbet"));
+        meta.insert("title".to_string(), json!("Authored draft title"));
+        meta.insert("titleSource".to_string(), json!("draft"));
+        dp.meta.lock().insert((ws.0.clone(), sid.to_string()), meta);
+
+        // Generated pushes from builtin sorbet must not overwrite the draft title.
+        persist_agent_pushed_title(
+            &(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>),
+            None,
+            &ws,
+            sid,
+            "Maestro orchestration control briefing",
+            Some("generated"),
+        );
+        let after_generated = dp
+            .meta
+            .lock()
+            .get(&(ws.0.clone(), sid.to_string()))
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            after_generated.get("title"),
+            Some(&json!("Authored draft title"))
+        );
+        assert_eq!(after_generated.get("titleSource"), Some(&json!("draft")));
+
+        // Explicit renames remain accepted.
+        persist_agent_pushed_title(
+            &(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>),
+            None,
+            &ws,
+            sid,
+            "Explicit rename",
+            Some("explicit"),
+        );
+        let after_explicit = dp
+            .meta
+            .lock()
+            .get(&(ws.0.clone(), sid.to_string()))
+            .cloned()
+            .unwrap();
+        assert_eq!(after_explicit.get("title"), Some(&json!("Explicit rename")));
     }
 }

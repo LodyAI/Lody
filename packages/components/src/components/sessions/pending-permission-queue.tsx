@@ -113,20 +113,36 @@ export function findPendingAskUserQuestions(
   );
 }
 
+export function findPendingAsyncAskUserQuestions(
+  history: PendingPermissionHistorySource
+): PendingAskUserQuestion[] {
+  return findPendingAskUserQuestions(history).filter(
+    (entry) => entry.askQuestionMeta.delivery === 'async'
+  );
+}
+
 export function hasPendingAskUserQuestion(
   sessionStatus: SessionStatus | undefined,
   sessionHistory: PendingPermissionHistorySource
 ): boolean {
-  if (!isSessionActiveForPendingRequests(sessionStatus)) return false;
-  return findPendingAskUserQuestions(sessionHistory).length > 0;
+  if (isSessionActiveForPendingRequests(sessionStatus)) {
+    return findPendingAskUserQuestions(sessionHistory).length > 0;
+  }
+  return (
+    sessionStatus?.type === 'idle' && findPendingAsyncAskUserQuestions(sessionHistory).length > 0
+  );
 }
 
 export function hasPendingPermissionRequest(
   sessionStatus: SessionStatus | undefined,
   sessionHistory: PendingPermissionHistorySource
 ): boolean {
-  if (!isSessionActiveForPendingRequests(sessionStatus)) return false;
-  return findPendingPermissions(sessionHistory).length > 0;
+  if (isSessionActiveForPendingRequests(sessionStatus)) {
+    return findPendingPermissions(sessionHistory).length > 0;
+  }
+  return (
+    sessionStatus?.type === 'idle' && findPendingAsyncAskUserQuestions(sessionHistory).length > 0
+  );
 }
 
 /**

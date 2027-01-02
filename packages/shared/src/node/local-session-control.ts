@@ -577,7 +577,7 @@ export function isLocalSessionControlRequest(value: unknown): value is LocalSess
     );
   }
 
-  if (value.type === 'session/bot-triggers' || value.type === 'session/bot-requests') {
+  if (value.type === 'session/bot-triggers') {
     return (
       typeof value.sessionId === 'string' &&
       typeof value.machineId === 'string' &&
@@ -985,17 +985,6 @@ export function isLocalSessionControlResponse(
       isOptionalString(value.error) &&
       isOptionalString(value.triggerId) &&
       isOptionalString(value.connectionId)
-    );
-  }
-
-  if (value.type === 'session/bot-requests_response') {
-    return (
-      typeof value.sessionId === 'string' &&
-      typeof value.ok === 'boolean' &&
-      isOptionalString(value.error) &&
-      isOptionalString(value.requestId) &&
-      isOptionalString(value.status) &&
-      isOptionalString(value.draftReplyText)
     );
   }
 

@@ -36,6 +36,11 @@ const readOwnCgroup = (platform: NodeJS.Platform): string | null => {
   }
 };
 import { getCliPlatformKind } from '@/lib/cli-platform';
+import {
+  detectRunningRustDaemon,
+  formatRustDaemonOwnershipMessage,
+  type RunningRustDaemon,
+} from '@/lib/rust-daemon-detect';
 import path from 'node:path';
 import { runCommandTextLegacy } from '@lody/shared/node/process';
 import { z } from 'zod';
@@ -287,9 +292,20 @@ function launchLodyStart(
   };
 }
 
+/**
+ * `run/daemon.json` is written by both implementations. A TypeScript Worker that outlived its
+ * runner is told apart by its Worker lease, and the Supervisor already waits for that one.
+ */
+async function detectRustDaemonBesideOwnHost(): Promise<RunningRustDaemon | null> {
+  const daemon = await detectRunningRustDaemon({ skipTsHostCheck: true });
+  if (daemon?.kind !== 'standalone') return daemon;
+  return (await isLocalCliWorkerAlive({ platform: getCliPlatformKind() })) ? null : daemon;
+}
+
 export type DaemonRunnerDeps = {
   seaContext?: ReturnType<typeof getSeaContext>;
   hostEndpoint?: LocalCliHostEndpoint;
+  detectRustDaemon?: () => Promise<RunningRustDaemon | null>;
   workerEndpoint?: LocalCliWorkerEndpoint;
   pidFilePath?: string;
   /** Test seam for the recorded service mode; defaults to the active data directory. */
@@ -442,6 +458,22 @@ export async function runDaemonRunner(
     return undefined;
   }
   let hostLease: LocalCliHostLease | null = initialLease.lease;
+  // Holding the lease keeps new Rust hosts out, so what still answers here is one that never
+  // took it: an older release, or a daemon that outlived its killed runner.
+  const rustDaemon = await (deps.detectRustDaemon ?? detectRustDaemonBesideOwnHost)();
+  if (rustDaemon) {
+    await hostLease.close();
+    hostLease = null;
+    logger.error(`Cannot start daemon: ${formatRustDaemonOwnershipMessage(rustDaemon)}`);
+    reportLaunchOutcome({
+      status: 'occupied',
+      ownerMode: rustDaemon.kind === 'app-server' ? 'electron' : 'daemon',
+      ...(rustDaemon.pid ? { ownerPid: rustDaemon.pid } : {}),
+    });
+    await flushTelemetry();
+    exitProcess(1);
+    return undefined;
+  }
   let recordedStartArgs: string[];
   let pidRecord: DaemonPidRecord;
   try {

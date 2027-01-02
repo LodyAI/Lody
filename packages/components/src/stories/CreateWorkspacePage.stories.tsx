@@ -50,6 +50,18 @@ export const WithBackButton: Story = {
   },
 };
 
+/** Another workspace, and a handle of the person's own instead of the suggested one. */
+export const OwnSlug: Story = {
+  args: {
+    workspaceName: 'Lody',
+    workspaceSlug: 'lody-design',
+    slugAvailable: true,
+    canResetSlug: true,
+    hasExistingWorkspaces: true,
+    onBackToWorkspace: fn(),
+  },
+};
+
 export const CheckingSlug: Story = {
   args: {
     workspaceName: 'Lody',

@@ -25,6 +25,7 @@ import {
 import type { WorkspaceId } from '@lody/shared';
 import { createWorkspacePendingSends } from '../src/providers/workspace-pending-sends';
 import type { PendingSessionSend, PendingSessionSends } from '../src/lib/session-pending-sends';
+import { selectPendingQueueSends } from '../src/lib/session-send-status';
 import type { SessionSendRuntime } from '../src/lib/session-send-delivery';
 import { encryptedDispatchSigner } from './helpers/encrypted-dispatch-signer';
 import { initI18n } from '../src/i18n';
@@ -859,9 +860,12 @@ const editSend = () => {
   const base = send('turn-1', ['mock.png']);
   return {
     ...base,
-    // Production builds the turn from the same queued config it replaces.
+    // The edit has a separate local identity. The entry keeps the queued turn ID.
+    id: 'edit-1',
+    historyBackend: 'loro' as const,
     entry: {
       ...base.entry,
+      userId: 'attachment-test-account',
       inputConfig: { ...base.entry.inputConfig, inputBlocks: [{ type: 'text', text: 'New text' }] },
     } as SessionHistory,
     delivery: { kind: 'queue' as const },
@@ -869,7 +873,7 @@ const editSend = () => {
     queue: {
       userTurnId: 'turn-1',
       task: 'New text',
-      userId: 'editor',
+      userId: 'attachment-test-account',
       userName: 'Editor',
       isEditing: false,
       editingStartedAt: undefined,
@@ -898,13 +902,22 @@ it('holds a queued edit with a new image on its row, then replaces that row in p
   // Until the image is ready the row keeps its old content and its lock.
   expect(f.queue()[0]).toMatchObject({ $cid: 'row-1', task: 'Old text', isEditing: true });
   finish.resolve();
-  await until(f.pending, (sends) => sends.length === 0);
+  const saved = await until(f.pending, (sends) =>
+    sends.some((send) => !!send.persisted || !!send.error)
+  );
+  expect(saved).toMatchObject([
+    {
+      id: 'edit-1',
+      inputState: 'unknown',
+      attachments: [{ ready: { type: 'image', imageId: 'mock.png' } }],
+    },
+  ]);
   const rows = f.queue();
   expect(rows.map((row) => row.$cid)).toEqual(['row-1', 'row-2']);
   expect(rows[0]).toMatchObject({
     userTurnId: 'turn-1',
     task: 'New text',
-    userId: 'editor',
+    userId: 'attachment-test-account',
     userName: 'Editor',
     isEditing: false,
   });
@@ -918,7 +931,7 @@ it('holds a queued edit with a new image on its row, then replaces that row in p
   expect(f.turns()).toEqual([]);
 });
 
-it('fails a held edit visibly when its row was already sent or removed', async () => {
+it('keeps a removed row’s prepared edit as a visible draft without blocking later sends', async () => {
   const f = fixture();
   f.seedQueue([queuedRow()]);
   const finish = Promise.withResolvers<void>();
@@ -929,8 +942,20 @@ it('fails a held edit visibly when its row was already sent or removed', async (
   f.pending.enqueue(editSend());
   f.seedQueue([]);
   finish.resolve();
-  const send = await failed(f.pending, 'turn-1');
-  expect(send.error).toBe('This message was already sent or removed, so the edit was not saved.');
+  const saved = await until(f.pending, (sends) =>
+    sends.some((item) => !!item.persisted || !!item.error)
+  );
+  expect(selectPendingQueueSends(saved, SESSION, new Map())).toMatchObject([
+    {
+      id: 'edit-1',
+      inputState: 'unknown',
+      attachments: [{ ready: { type: 'image', imageId: 'mock.png' } }],
+    },
+  ]);
+  expect(f.pending.hasSession(SESSION)).toBe(false);
+  f.pending.enqueue(send('following', []));
+  await f.delivered('following');
+  expect(f.turns().map((turn) => turn.id)).toEqual(['following']);
   expect(f.queue()).toEqual([]);
 });
 

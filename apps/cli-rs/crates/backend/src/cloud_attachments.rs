@@ -634,15 +634,24 @@ impl CloudAttachmentUploadPort for CloudAttachmentClient {
     }
 }
 
-/// The main API origin (`site_origin`, else the server origin) serving `/api/workspaces/…`,
-/// including every Today asset route (plaintext and encrypted chunks).
+/// The attachment and asset API origin (`blob_service_url`, falling back to `site_origin`,
+/// then `server_origin`) serving `/api/workspaces/…` session image, session file, and Today
+/// asset routes.
 pub(crate) fn api_origin(profile: &ServerProfile) -> &str {
     profile
         .discovery
-        .site_origin
+        .blob_service_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            profile
+                .discovery
+                .site_origin
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or(profile.server_origin.as_str())
 }
 
@@ -1364,4 +1373,73 @@ pub fn attach_cloud_uploader(
         inner: backend,
         uploader,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_profile_prefers_blob_service_url_over_site_origin() {
+        let doc = json!({
+            "schemaVersion": 1,
+            "instanceId": "lody-cloud",
+            "controlApiUrl": "https://convex.lody.ai",
+            "authIssuerUrl": "https://backend.lody.ai",
+            "siteOrigin": "https://backend.lody.ai",
+            "streamsSyncUrl": "https://api.streams-api-x.loro.dev",
+            "blobServiceUrl": "https://api.lody.ai",
+            "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+        })
+        .to_string();
+        let profile = ServerProfile::from_discovery_json(
+            "https://lody.ai",
+            &doc,
+            BackendNetworkPolicy::default(),
+        )
+        .unwrap();
+
+        assert_eq!(api_origin(&profile), "https://api.lody.ai");
+        let client = CloudAttachmentClient::from_profile(&profile, None).unwrap();
+        assert_eq!(client.api_base_url, "https://api.lody.ai");
+    }
+
+    #[test]
+    fn from_profile_falls_back_to_site_origin_then_server_origin() {
+        let with_site = json!({
+            "schemaVersion": 1,
+            "instanceId": "selfhost-site",
+            "controlApiUrl": "https://convex.example",
+            "authIssuerUrl": "https://auth.example",
+            "siteOrigin": "https://site.example",
+            "blobServiceUrl": null,
+            "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+        })
+        .to_string();
+        let site_profile = ServerProfile::from_discovery_json(
+            "https://server.example",
+            &with_site,
+            BackendNetworkPolicy::default(),
+        )
+        .unwrap();
+        let site_client = CloudAttachmentClient::from_profile(&site_profile, None).unwrap();
+        assert_eq!(site_client.api_base_url, "https://site.example");
+
+        let server_only = json!({
+            "schemaVersion": 1,
+            "instanceId": "selfhost-default",
+            "controlApiUrl": "https://convex.example",
+            "authIssuerUrl": "https://auth.example",
+            "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+        })
+        .to_string();
+        let default_profile = ServerProfile::from_discovery_json(
+            "https://server.example",
+            &server_only,
+            BackendNetworkPolicy::default(),
+        )
+        .unwrap();
+        let default_client = CloudAttachmentClient::from_profile(&default_profile, None).unwrap();
+        assert_eq!(default_client.api_base_url, "https://server.example");
+    }
 }

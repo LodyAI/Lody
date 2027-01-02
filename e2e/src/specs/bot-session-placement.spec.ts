@@ -8,6 +8,7 @@ import {
 } from '../support/pages/bot-page.js';
 
 const CHILD_TASK_TITLE = 'Child placement task';
+const NESTED_TASK_TITLE = 'Nested placement task';
 const HANDED_OVER_TITLE = 'Release checklist follow-up';
 
 test(
@@ -17,14 +18,17 @@ test(
   },
   async ({ desktop, startAcp }) => {
     let agentRef: { id: string; machineId: string } | null = null;
-    let dispatched = false;
+    const dispatched = new Set<string>();
     const acp = await startAcp({
       capabilities: { systemPrompt: true, httpMcp: true, connectMcp: true },
       onPrompt: (ctx): AcpPromptAction => {
-        if (!ctx.currentRequest.includes('[BOT-PLACE-1]') || dispatched) {
-          return { type: 'reply', text: 'Ack.' };
-        }
-        dispatched = true;
+        const title = ctx.currentRequest.includes('[BOT-PLACE-1]')
+          ? CHILD_TASK_TITLE
+          : ctx.currentRequest.includes('Run synthetic audit.')
+            ? NESTED_TASK_TITLE
+            : null;
+        if (!title || dispatched.has(title)) return { type: 'reply', text: 'Ack.' };
+        dispatched.add(title);
         if (!agentRef) throw new Error('Seeded agent reference not initialized');
         return {
           type: 'call-mcp',
@@ -33,9 +37,10 @@ test(
             {
               name: 'lody_session_create',
               arguments: {
-                operationId: 'op-bot-007-child-1',
-                title: CHILD_TASK_TITLE,
-                prompt: 'Run synthetic audit.',
+                operationId: `op-bot-007-${title === CHILD_TASK_TITLE ? 'child' : 'nested'}`,
+                title,
+                prompt:
+                  title === CHILD_TASK_TITLE ? 'Run synthetic audit.' : 'Check one synthetic file.',
                 machineId: agentRef.machineId,
                 agentConfigId: agentRef.id,
                 workContext: { kind: 'chat' },
@@ -71,6 +76,22 @@ test(
       .filter({ hasText: CHILD_TASK_TITLE })
       .first();
     await expect(childCard).toBeVisible({ timeout: 30_000 });
+    // What the child opened in turn stands under it, and folds away with it.
+    const nestedCard = desktop.page
+      .getByTestId('bot-task-board')
+      .locator('[data-project-task-card]')
+      .filter({ hasText: NESTED_TASK_TITLE });
+    await expect(nestedCard).toHaveAttribute('data-bot-task-tree-depth', '1', { timeout: 30_000 });
+    await expect(childCard).toHaveAttribute('data-bot-task-tree-depth', '0');
+    const treeToggle = childCard.locator('[data-bot-task-tree-toggle]');
+    await treeToggle.click();
+    await expect(nestedCard).toHaveCount(0);
+    await treeToggle.click();
+    await nestedCard.getByRole('button', { name: NESTED_TASK_TITLE, exact: true }).click();
+    await expect(
+      desktop.page.getByRole('tab', { name: NESTED_TASK_TITLE, exact: true })
+    ).toHaveAttribute('aria-selected', 'true');
+
     const childTab = desktop.page.getByRole('tab', { name: CHILD_TASK_TITLE, exact: true });
 
     // It lives with the Bot: absent from the Session list, and every link leads to its tab.

@@ -1,6 +1,7 @@
 import { getChatFailedDiagnosticCopy } from '../src/components/ai-gui/chat-failed-diagnostic-copy';
 import { describe, expect, it, afterEach, beforeEach, vi } from 'vitest';
 import {
+  buildChatFailedErrorReport,
   buildChatFailedNoticeDetail,
   extractReadableChatFailedMessage,
 } from '../src/components/ai-gui/chat-failed-error-report';
@@ -77,6 +78,27 @@ describe('chat-failed-error-report', () => {
       expect(
         buildChatFailedNoticeDetail({ title: 'Failed', message: 'Failed', action: 'Retry.' })
       ).toBe('Retry.');
+    });
+
+    it('strips ACP_STARTUP_FAILED command and stderr tail dumps from inline notice while preserving Copy Error report verbatim', () => {
+      const message =
+        '[ACP_STARTUP_FAILED] Agent exited before ACP initialize completed (session=s-1, code=1, signal=null, command="/Applications/Lody.app/Contents/MacOS/node" "/path/to/sorbet-acp.js" --stdio)\nstderr tail:\nSorbet node-agent: workspace-write is unavailable\nError: Missing provider configuration\n    at main (sorbet-acp.js:12:3)';
+      const detail = buildChatFailedNoticeDetail({
+        title: 'Agent failed to start',
+        action: 'Check your provider settings and try again.',
+        message,
+      });
+      expect(detail).not.toContain('command=');
+      expect(detail).not.toContain('stderr tail:');
+      expect(detail).toContain('Error: Missing provider configuration');
+
+      const copied = buildChatFailedErrorReport({
+        title: 'Agent failed to start',
+        action: 'Check your provider settings and try again.',
+        message,
+      });
+      expect(copied).toContain('command="/Applications/Lody.app/Contents/MacOS/node"');
+      expect(copied).toContain('stderr tail:');
     });
   });
 

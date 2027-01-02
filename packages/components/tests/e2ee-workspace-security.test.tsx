@@ -1111,7 +1111,7 @@ describe('recovery vault settings actions', () => {
     }
   });
 
-  it('defaults file-only switch/add to one-step replace and shows file notice when switching to add', async () => {
+  it('defaults file-only switch/add to one-step replace and says what each choice costs', async () => {
     const replaceCalls: unknown[] = [];
     const view = await mount(
       {
@@ -1131,25 +1131,20 @@ describe('recovery vault settings actions', () => {
     );
     try {
       await view.click('e2ee.recovery.passwordSet');
-      expect(
-        document.body.querySelector('[data-testid="e2ee-recovery-file-unlock-notice"]')
-      ).toBeNull();
-      expect(
-        document.body.querySelector('[data-testid="e2ee-recovery-replace-old-backup-warning"]')
-          ?.textContent
-      ).toContain('e2ee.recovery.replaceOldBackup');
+      // Each choice says what it costs, whichever one is selected.
+      const costs = () =>
+        ['replace-old-backup-warning', 'file-unlock-notice'].map(
+          (id) => document.body.querySelector(`[data-testid="e2ee-recovery-${id}"]`)?.textContent
+        );
+      const both = ['e2ee.recovery.replaceOldBackup', 'e2ee.recovery.switchFileUnlockNotice'];
+      expect(costs()).toEqual(both);
       expect(dialogButton('e2ee.recovery.switchReplaceSubmit')).toBeDefined();
 
       const addRadio = document.body.querySelector<HTMLButtonElement>(
         '[data-testid="e2ee-recovery-choice-add"]'
       )!;
       await act(async () => addRadio.click());
-      expect(
-        document.body.querySelector('[data-testid="e2ee-recovery-replace-old-backup-warning"]')
-      ).toBeNull();
-      expect(
-        document.body.querySelector('[data-testid="e2ee-recovery-file-unlock-notice"]')
-      ).not.toBeNull();
+      expect(costs()).toEqual(both);
       expect(dialogButton('e2ee.recovery.switchAddContinueFile')).toBeDefined();
 
       const replaceRadio = document.body.querySelector<HTMLButtonElement>(

@@ -250,3 +250,118 @@ pub(crate) fn update_loro_session_meta_fields(
         ),
     ))
 }
+
+/// A queued activation and its evidence must be one write. The session lock
+/// excludes a second queue claimant, but ordinary producers also write Flock.
+/// Never retry a conditional failure against a newly selected activation here.
+pub(super) fn publish_queue_activation(
+    hub: &LoroEngineHub,
+    ctx: &lody_ports::input_queue::QueueContext<'_>,
+    meta: &Value,
+    destination: &str,
+    claim: &str,
+    revision: &str,
+) -> PortResult<bool> {
+    // Older daemons execute any prepared row selected by latestUserMsgId.
+    // Publishing both pointers would let a rollback bypass the submission fence.
+    let fields = BTreeMap::from([(
+        "queueActivation".into(),
+        json!({"operationId": claim, "inputId": destination, "revisionId": revision}),
+    )]);
+    commit_input_meta(hub, ctx, meta, fields)
+}
+
+/// An ordinary follow-up after a refused Steer has no queueActivation write.
+/// In both paths retain the preceding legacy pointer's own acknowledgement
+/// before this run can advance lastHandledUserMsgId.
+pub(super) fn commit_input_meta(
+    hub: &LoroEngineHub,
+    ctx: &lody_ports::input_queue::QueueContext<'_>,
+    meta: &Value,
+    mut fields: BTreeMap<String, Value>,
+) -> PortResult<bool> {
+    let latest = &meta["latestUserMsgId"];
+    if latest.is_string()
+        && latest == &meta["lastHandledUserMsgId"]
+        && latest != &meta["settledActivationUserMsgId"]
+    {
+        fields.insert("settledActivationUserMsgId".into(), latest.clone());
+    }
+    if fields.is_empty() {
+        return Ok(true);
+    }
+    let room_id = format!("session-{}", ctx.session_id);
+    let keys = [
+        "machineId",
+        "userId",
+        "isArchived",
+        "isDeleted",
+        "deleted",
+        "deletedAt",
+        "historyBackend",
+        "latestUserMsgId",
+        "processingUserMsgId",
+        "processingOwnedInputId",
+        "lastHandledUserMsgId",
+        "lastCanceledTurn",
+        "settledActivationUserMsgId",
+        "lastMissingHistoryUserMsgId",
+        "missingHistoryUserMsgIds",
+        "steerTurnStatuses",
+        "steerOperationLedger",
+        "externalHistory",
+        "importFence",
+        "queueActivation",
+    ];
+    // Mobile creates one base object. Individual fields shadow it. Read
+    // both layers in the same conditional read set, including absent keys.
+    let selectors = ["e", "m"]
+        .into_iter()
+        .map(|root| FlockReadSelector::Key {
+            key: flock_key(&[root, &room_id]),
+        })
+        .chain(keys.iter().map(|field| FlockReadSelector::Key {
+            key: flock_key(&["m", &room_id, field]),
+        }))
+        .collect();
+    let RpcResult::FlockReadMany {
+        results, read_set, ..
+    } = hub.execute(ClientRequest::FlockReadMany {
+        namespace: ctx.workspace_id.0.clone(),
+        room: RoomKey::meta(),
+        selectors,
+        budget: LoroEngineHub::DEFAULT_FLOCK_PAGE_BUDGET,
+    })?
+    else {
+        return Err(PortError::new(
+            PortErrorKind::Internal,
+            "Invalid queue metadata read",
+        ));
+    };
+    if live_bool_from_read_many(&results)? != Some(true) || results.len() != keys.len() + 2 {
+        return Ok(false);
+    }
+    let live_value = |entries: &[FlockStateEntry]| {
+        entries
+            .iter()
+            .find(|e| !e.deleted)
+            .map(|e| wire_to_value(&e.value))
+            .transpose()
+    };
+    let base = live_value(&results[1])?.unwrap_or(Value::Null);
+    for (field, entries) in keys.iter().zip(&results[2..]) {
+        let current = live_value(entries)?;
+        if current.as_ref().unwrap_or(&base[*field]) != &meta[*field] {
+            return Ok(false);
+        }
+    }
+    let ops = build_session_meta_field_ops(&room_id, &fields)?;
+    hub.execute(ClientRequest::FlockBatchConditional {
+        namespace: ctx.workspace_id.0.clone(),
+        room: RoomKey::meta(),
+        ops,
+        read_set,
+        writer: None,
+    })?;
+    Ok(true)
+}

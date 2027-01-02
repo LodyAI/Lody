@@ -762,7 +762,7 @@ fn append_interrupted_continuation_persists_pending_turn_with_cloned_config() {
 }
 
 #[test]
-fn session_doc_mutations_use_deterministic_peer_id_without_unbounded_vv_growth() {
+fn session_doc_version_vector_grows_per_hub_open_not_per_write() {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
     use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, LoroSessionDocMutation};
@@ -850,8 +850,8 @@ fn session_doc_mutations_use_deterministic_peer_id_without_unbounded_vv_growth()
     let vv = doc.oplog_vv();
     assert_eq!(
         vv.len(),
-        1,
-        "session doc version vector must contain 1 deterministic peer ID across restarts & 45+ writes, got: {vv:?}"
+        2,
+        "two hub opens and 45+ writes must leave one session PeerID per hub open, got: {vv:?}"
     );
 }
 

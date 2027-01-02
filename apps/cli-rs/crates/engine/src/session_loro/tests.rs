@@ -125,6 +125,21 @@ mod cases {
                 matches!(pending().as_slice(), [turn] if turn.turn_id == "task"),
                 "{sid}"
             );
+            // A late activation and a stale copy cannot revive an input already offered to ACP.
+            for status in ["processing", "delivery_unknown", "handled"] {
+                update_loro_session_meta_fields(
+                    &hub,
+                    &ws,
+                    sid,
+                    &BTreeMap::from([("steerTurnStatuses".into(), json!({"task":status}))]),
+                )
+                .unwrap();
+                assert!(pending().is_empty(), "{sid} {status}");
+                assert_eq!(
+                    rpc_turn_state(&hub, &ws, sid, "task").unwrap(),
+                    lody_ports::RpcTurnState::Retired
+                );
+            }
         }
     }
 
@@ -1303,7 +1318,11 @@ mod cases {
                 } else {
                     read_loro_session_history_entries(&hub, &ws, sid).unwrap()
                 };
-                entries[0]["status"].as_str().unwrap().to_string()
+                let row = &entries[0];
+                (
+                    row["status"].as_str().unwrap().to_string(),
+                    row["read"] == true,
+                )
             };
             apply(&LoroSessionDocMutation::AppendUserTurn {
                 turn_id: "t-1".into(),
@@ -1320,14 +1339,14 @@ mod cases {
                 status: "processing".into(),
             };
             apply(&guard);
-            assert_eq!(status(), "processing", "{sid}");
+            assert_eq!(status(), ("processing".into(), true), "{sid}");
             apply(&LoroSessionDocMutation::SetUserTurnStatus {
                 turn_id: "t-1".into(),
                 status: "seen".into(),
                 mark_read: true,
             });
             apply(&guard);
-            assert_eq!(status(), "seen", "{sid}");
+            assert_eq!(status(), ("seen".into(), true), "{sid}");
         }
     }
 

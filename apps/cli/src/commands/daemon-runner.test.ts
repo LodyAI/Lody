@@ -17,7 +17,7 @@ import {
 } from '@/lib/managed-daemon-release';
 import { EXIT_CODE_REMOTE_UPGRADE } from '@/lib/machine-lifecycle';
 import { readPidFileRecord, type DaemonRunnerLaunchOutcome } from './daemon-shared';
-import { runDaemonRunner } from './daemon-runner';
+import { runDaemonRunner, type DaemonRunnerDeps } from './daemon-runner';
 import { recordPairedWorkspaceService } from './daemon-service-mode';
 
 const tempDirs: string[] = [];
@@ -222,6 +222,50 @@ describe('daemon-runner lifecycle', () => {
       },
     ]);
     expect(readPidFileRecord(path.join(dataDir, 'daemon.pid'))).toBeNull();
+  });
+
+  it('refuses to start beside a Rust daemon that never took the Host lease, and frees the lease', async () => {
+    const dataDir = process.env.LODY_DATA_DIR!;
+    const endpoint = await createHostEndpoint();
+    const outcomes: DaemonRunnerLaunchOutcome[] = [];
+    const exits: number[] = [];
+    let workerLaunched = false;
+    const deps: DaemonRunnerDeps = {
+      seaContext: null,
+      hostEndpoint: endpoint,
+      pidFilePath: path.join(dataDir, 'daemon.pid'),
+      isWorkerAlive: async () => false,
+      fetchRuntimeState: async () => null,
+      launchWorker: () => {
+        workerLaunched = true;
+        return createFakeWorkerHandle(2004).handle;
+      },
+      launchOutcomePending: true,
+      reportLaunchOutcome: (outcome) => outcomes.push(outcome),
+      keepAlive: false,
+      registerSignalHandlers: false,
+      exit: (code) => exits.push(code),
+    };
+    const controlSocketPath = path.join(dataDir, 'run', 'c.sock');
+    fs.mkdirSync(path.dirname(controlSocketPath), { recursive: true });
+    fs.writeFileSync(
+      path.join(dataDir, 'run', 'daemon.json'),
+      JSON.stringify({ pid: 4242, controlSocketPath })
+    );
+    const rustDaemon = net.createServer((socket) => socket.end());
+    await new Promise<void>((resolve) => rustDaemon.listen(controlSocketPath, resolve));
+
+    expect(await runDaemonRunner([], deps)).toBeUndefined();
+    expect(workerLaunched).toBe(false);
+    expect(exits).toEqual([1]);
+    expect(outcomes).toEqual([{ status: 'occupied', ownerMode: 'daemon', ownerPid: 4242 }]);
+
+    // Once that daemon is gone its leftover metadata blocks nothing, and the lease is free.
+    await new Promise<void>((resolve) => rustDaemon.close(() => resolve()));
+    const runner = await runDaemonRunner([], deps);
+    expect(workerLaunched).toBe(true);
+    await runner!.shutdown('SIGTERM');
+    expect(await runner!.waitForExit).toBe(0);
   });
 
   it('waits for an in-flight decideExit on stop and records a non-blocking failed phase (C2)', async () => {

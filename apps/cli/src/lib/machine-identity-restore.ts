@@ -296,17 +296,17 @@ export async function restoreLocalMachineId(
   const dataDir = getLodyDataDir();
   const defaultDataDir = isDefaultLodyDataDir(dataDir);
 
-  if (defaultDataDir) {
-    const runningHost = await inspectLocalCliHost();
-    if (runningHost) {
-      throw new Error(formatRunningHostError(runningHost));
-    }
-  }
   const rustDaemon = await detectRunningRustDaemon({ dataDir });
   if (rustDaemon) {
     throw new Error(
       `Cannot restore machine identity: ${formatRustDaemonOwnershipMessage(rustDaemon)}`
     );
+  }
+  if (defaultDataDir) {
+    const runningHost = await inspectLocalCliHost();
+    if (runningHost) {
+      throw new Error(formatRunningHostError(runningHost));
+    }
   }
 
   const rawMachineId = readOptionalSync(getMachineIdFilePath(dataDir));

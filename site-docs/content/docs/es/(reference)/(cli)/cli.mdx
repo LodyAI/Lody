@@ -200,7 +200,7 @@ La ejecución de sesiones, el registro de proyectos locales, el emparejamiento y
 
 | Comando | Uso y flags principales |
 | --- | --- |
-| **`lody doctor`** | Diagnostica salud del entorno o analiza/exporta logs de sincronización: `lody doctor --sync-log [--date YYYY-MM-DD \| --file <ruta>] [--stream <id>] [--top 10] [--export out.jsonl.zst] [--json]` |
+| **`lody doctor`** | Diagnostica salud del entorno o analiza/exporta logs de sincronización: `lody doctor --daemon [--json]` / `lody doctor --sync-log [--date YYYY-MM-DD \| --file <ruta>] [--stream <id>] [--top 10] [--export out.jsonl.zst] [--json]` |
 | **`lody sync`** | Sincroniza datos del espacio de trabajo a la caché local: `lody sync [--workspace <id> \| --all-workspace] [--json \| --jsonl]` |
 | **`lody export`** | Exporta transcripciones de sesiones y notas Today a Markdown/archivos: `lody export [dirSalida] [--workspace <id> \| --all-workspace] [--no-images] [--no-today] [--offline]` |
 | **`lody migrate`** | Importa una instantánea local OSS congelada en un espacio de trabajo en la nube existente *(solo CLI nube)*: `lody migrate --from-oss [--source ~/.lody-oss] --workspace <id> [--yes]` |

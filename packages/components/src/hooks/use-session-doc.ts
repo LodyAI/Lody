@@ -1,10 +1,20 @@
 import { buildDraftUserHistoryEntry } from '@/lib/session-attachment-draft';
 import type { SessionAttachmentDraft } from '@/lib/session-attachment-draft';
+import { matchesSavedEdit } from '@/lib/session-send-status';
 import { acceptSessionUserTurn } from '../lib/session-send-admission';
+import {
+  hasOwnerLease,
+  projectSessionControls,
+  projectedQueue,
+  orderOwnerRows,
+  removeOwnerRow,
+  setOwnerEditing,
+} from '@/lib/session-queue-owner';
 import { replaceQueueItem } from '../lib/session-send-delivery';
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { arrayMove } from '@dnd-kit/sortable';
 import {
+  isSessionQueueRevision,
   getServerNow,
   getSessionRoomId,
   normalizeSessionInputBlocks,
@@ -97,7 +107,7 @@ export type UseSessionDocResult = {
     patch: QueuedMessageEditPatch,
     options?: { attachments?: SessionAttachmentDraft[]; onAccepted?: () => void }
   ) => Promise<void>;
-  removeMessageQueueItem: (cid: string, reason?: 'after-send') => Promise<void>;
+  removeMessageQueueItem: (target: string | MessageQueueItem) => Promise<void>;
   updateMessageQueueItem: (
     cid: string,
     updater: (item: MessageQueueItem) => MessageQueueItem
@@ -158,6 +168,11 @@ export function useSessionDoc(
     () => ({
       session: { id: sessionId },
       mq: [],
+      inputQueue: [],
+      inputQueueOffers: {},
+      inputQueueHeads: {},
+      inputQueueClaims: {},
+      inputQueueReceipts: {},
       humanInputReceipts: {},
       rpcDispatchOriginals: {},
       queueDispatchOriginals: {},
@@ -441,7 +456,7 @@ export function useSessionDoc(
   const saveMessageQueueEdit = useCallback<UseSessionDocResult['saveMessageQueueEdit']>(
     async (cid, patch, saveOptions) => {
       if (!runtime) throw new Error('Runtime not ready');
-      const mq = await withStore((store) => (store.getState().mq ?? []) as MessageQueueItem[]);
+      const mq = await withStore((store) => projectedQueue(store.getState()));
       const current = mq.find((item) => item.$cid === cid);
       if (!current?.userTurnId) throw new Error('Queued message is no longer available');
       const userTurnId = current.userTurnId;
@@ -470,18 +485,26 @@ export function useSessionDoc(
         { ...patch, userTurnId },
         attachments,
         saveOptions?.onAccepted,
-        { cid }
+        {
+          cid,
+          paused: current.paused,
+          replaces: runtime.pendingSends
+            ?.getSnapshot()
+            .find((send) => send.sessionId === sessionId && matchesSavedEdit(send, current))?.id,
+        }
       );
     },
     [runtime, sessionId, withStore]
   );
 
   const removeMessageQueueItem = useCallback(
-    async (cid: string, reason?: 'after-send') => {
+    async (target: string | MessageQueueItem) => {
+      const cid = typeof target === 'string' ? target : target.$cid;
       if (!runtime) {
         throw new Error('Runtime not ready');
       }
-      await runtime.writer.removeSessionMessage(sessionId, cid, reason);
+      if (isSessionQueueRevision(cid)) return removeOwnerRow(runtime, sessionId, cid);
+      await runtime.writer.removeSessionMessage(sessionId, target);
     },
     [runtime, sessionId]
   );
@@ -493,15 +516,23 @@ export function useSessionDoc(
       // watcher isn't woken for a write that didn't change anything. The updater
       // is a function that can't cross the intent wire, so we apply it against the
       // current snapshot renderer-side and send only the fields it changed.
-      const mq = await withStore((store) => (store.getState().mq ?? []) as MessageQueueItem[]);
+      const mq = await withStore((store) => projectedQueue(store.getState()));
       const idx = mq.findIndex((item) => item.$cid === cid);
       if (idx < 0) {
         return;
       }
-      const current = mq[idx] as MessageQueueItem;
+      const row = mq[idx] as MessageQueueItem;
+      // A successful lock can precede its mirror. Cancellation still
+      // releases our lease instead of waiting for it to expire.
+      const current =
+        isSessionQueueRevision(cid) && runtime && hasOwnerLease(runtime, cid) && !row.isEditing
+          ? { ...row, isEditing: true }
+          : row;
       const next = updater(current);
-      if (next === current) {
-        return;
+      if (next === current) return;
+      if (isSessionQueueRevision(cid)) {
+        if (!runtime) throw new Error('Runtime not ready');
+        return setOwnerEditing(runtime, sessionId, cid, !!next.isEditing);
       }
       if (!runtime) {
         throw new Error('Runtime not ready');
@@ -516,7 +547,14 @@ export function useSessionDoc(
       if (activeCid === overCid) {
         return;
       }
-      const mq = await withStore((store) => (store.getState().mq ?? []) as MessageQueueItem[]);
+      // Bind a drag to the order actually presented, even if a concurrent
+      // edit or move lands before the async host command starts.
+      const mq =
+        state.inputQueue?.length ||
+        isSessionQueueRevision(activeCid) ||
+        isSessionQueueRevision(overCid)
+          ? projectedQueue(state)
+          : await withStore((store) => projectedQueue(store.getState()));
       const fromIndex = mq.findIndex((item) => item.$cid === activeCid);
       const toIndex = mq.findIndex((item) => item.$cid === overCid);
       if (fromIndex < 0 || toIndex < 0 || fromIndex === toIndex) {
@@ -528,9 +566,16 @@ export function useSessionDoc(
       // Full-order is idempotent and robust across the intent wire; compute the
       // resulting `$cid` order renderer-side.
       const orderedItemIds = arrayMove(mq, fromIndex, toIndex).map((item) => item.$cid);
+      if (orderedItemIds.some(isSessionQueueRevision))
+        return orderOwnerRows(
+          runtime,
+          sessionId,
+          mq.map((item) => item.$cid),
+          orderedItemIds
+        );
       await runtime.writer.reorderSessionMessages(sessionId, orderedItemIds);
     },
-    [withStore, runtime, sessionId]
+    [withStore, runtime, sessionId, state]
   );
 
   const updateHistoryEntry = useCallback(
@@ -556,8 +601,9 @@ export function useSessionDoc(
     await withStore((store) => store.waitUntilSynced());
   }, [withStore]);
 
+  const controls = useMemo(() => projectSessionControls(state), [state]);
   return {
-    doc: state,
+    doc: controls,
     loadError,
     history,
     historySync,

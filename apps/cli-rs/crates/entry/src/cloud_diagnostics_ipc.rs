@@ -139,6 +139,25 @@ fn append_e2ee_access_issues(e2ee: &Value, updated_at_ms: u64, issues: &mut Vec<
     }
 }
 
+/// Same code and meaning as the TypeScript daemon's `DUPLICATE_MACHINE_ID_ISSUE_CODE`.
+fn duplicate_machine_issue(workspace_id: &str, updated_at_ms: u64) -> Value {
+    let code = format!("duplicate_machine_id:{workspace_id}");
+    let message = format!(
+        "Another computer is running Lody with this machine's ID in workspace '{workspace_id}'. Both may run the same tasks; quit Lody on one of them."
+    );
+    Value::Object(serde_json::Map::from_iter([
+        ("id".to_string(), Value::from(code.as_str())),
+        ("code".to_string(), Value::from(code)),
+        ("workspaceId".to_string(), Value::from(workspace_id)),
+        ("severity".to_string(), Value::from("warning")),
+        ("recoverable".to_string(), Value::from(true)),
+        ("message".to_string(), Value::from(message)),
+        ("firstSeenAtMs".to_string(), Value::from(updated_at_ms)),
+        ("lastSeenAtMs".to_string(), Value::from(updated_at_ms)),
+        ("count".to_string(), Value::from(1)),
+    ]))
+}
+
 pub(crate) fn append_cloud_state_diagnostics(
     service: &dyn ApplicationService,
     updated_at_ms: u64,
@@ -165,6 +184,9 @@ pub(crate) fn append_cloud_state_diagnostics(
         }));
     }
     for ws in &diag.workspaces {
+        if ws.duplicate_machine {
+            issues.push(duplicate_machine_issue(&ws.workspace_id, updated_at_ms));
+        }
         let (code, severity, default_msg) = match ws.state {
             RemoteRegistrationState::NotRegistered => (
                 ws.error_code.as_deref().unwrap_or("machine_not_registered"),

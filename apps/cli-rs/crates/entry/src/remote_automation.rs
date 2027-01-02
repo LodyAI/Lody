@@ -170,17 +170,24 @@ pub fn build_remote_automation_control_hook(
                 let command: Value =
                     serde_json::from_str(operation["commandJson"].as_str().unwrap_or_default())
                         .map_err(|_| "AUTOMATION_CONTROL_FAILED".to_string())?;
-                let reply = match command["action"].as_str() {
-                    Some("list") => None,
-                    Some("respond") => Some(
+                let command = match command["action"].as_str() {
+                    Some("list") => lody_app::SessionInteractionCommand::List,
+                    Some("respond") => lody_app::SessionInteractionCommand::Respond(
                         command
                             .get("reply")
+                            .cloned()
+                            .ok_or_else(|| "AUTOMATION_CONTROL_FAILED".to_string())?,
+                    ),
+                    Some("hold") => lody_app::SessionInteractionCommand::Hold(
+                        command
+                            .get("hold")
+                            .cloned()
                             .ok_or_else(|| "AUTOMATION_CONTROL_FAILED".to_string())?,
                     ),
                     _ => return Err("AUTOMATION_CONTROL_FAILED".into()),
                 };
                 let result = service
-                    .session_interactions(&caller, ws, &target_sid, reply)
+                    .session_interactions(&caller, ws, &target_sid, &command)
                     .map_err(map_automation_err)?;
                 Ok(serde_json::json!({"type":"interactions","result":result}))
             }

@@ -4,8 +4,13 @@ import {
   buildPendingUserHistoryEntry,
   inputBlocksToHistoryItems,
   normalizeSessionInputBlocks,
+  SESSION_FILE_MAX_COUNT,
+  SESSION_IMAGE_MAX_COUNT,
   type SessionInputBlock,
 } from '@lody/shared';
+import { splitImageAndFileAttachments } from './file-drop';
+import { validateSessionFile } from './session-file-upload';
+import { validateSessionImageFile } from './session-image-upload';
 import type { PendingFile, PendingImage } from '../atoms/chat-landing-draft';
 
 /** Local recovery data only. Never part of a daemon or cloud request. */
@@ -23,6 +28,49 @@ export type SessionAttachmentDraft = {
   error?: string;
   progress?: number;
 };
+
+/**
+ * Turns picked, pasted or dropped files into drafts, images first. Files that fail
+ * validation come back in `invalid`; `overLimit` means some did not fit beside `existing`.
+ */
+export function createAttachmentDrafts(
+  files: readonly File[],
+  existing: readonly { readonly kind: 'image' | 'file' }[]
+): { drafts: SessionAttachmentDraft[]; invalid: File[]; overLimit: boolean } {
+  const { images, attachments } = splitImageAndFileAttachments([...files]);
+  const drafts: SessionAttachmentDraft[] = [];
+  const invalid: File[] = [];
+  let overLimit = false;
+  const take = (
+    candidates: readonly File[],
+    kind: 'image' | 'file',
+    max: number,
+    validate: (file: File) => unknown
+  ) => {
+    let count = existing.filter((item) => item.kind === kind).length;
+    for (const file of candidates) {
+      if (validate(file)) {
+        invalid.push(file);
+      } else if (count >= max) {
+        overLimit = true;
+      } else {
+        count += 1;
+        drafts.push({
+          id: crypto.randomUUID(),
+          kind,
+          source: file,
+          localSourcePath: getDroppedFileLocalPath(file) ?? undefined,
+          name: file.name,
+          mimeType: file.type,
+          lastModified: file.lastModified,
+        });
+      }
+    }
+  };
+  take(images, 'image', SESSION_IMAGE_MAX_COUNT, validateSessionImageFile);
+  take(attachments, 'file', SESSION_FILE_MAX_COUNT, validateSessionFile);
+  return { drafts, invalid, overLimit };
+}
 
 export function snapshotAttachmentDrafts(
   images: readonly PendingImage[],

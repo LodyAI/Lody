@@ -281,8 +281,9 @@ type SettingsCategoryListProps = {
 
 /* iOS-style grouped layout for the mobile settings list: the same nav groups
    as the desktop settings nav (`SETTINGS_NAV_SECTIONS`), each a rounded card
-   with inter-row dividers. Sub-pages (`parent`) are reached from their parent
-   page, not listed here. */
+   with inter-row dividers. The account entry is a card above this list rather
+   than a row inside the personal group, so the personal group keeps no heading
+   here. Sub-pages (`parent`) are reached from their parent page, not listed here. */
 export function SettingsCategoryList({ workspaceName }: SettingsCategoryListProps) {
   const { t, i18n } = useTranslation();
   const fold = useMobileSettingsFold();
@@ -377,8 +378,11 @@ export function SettingsCategoryList({ workspaceName }: SettingsCategoryListProp
           (tab) => tab.section === section.id && !(tab.id === 'billing' && isNativeApp)
         );
         if (sectionTabs.length === 0) return null;
+        // The account card stands above this list, outside the personal
+        // section: a heading over the remaining Preferences card would claim a
+        // scope that excludes the account entry.
         const heading =
-          section.headingKey && section.defaultHeading
+          section.headingKey && section.defaultHeading && section.id !== 'personal'
             ? t(section.headingKey, section.defaultHeading)
             : null;
         return (

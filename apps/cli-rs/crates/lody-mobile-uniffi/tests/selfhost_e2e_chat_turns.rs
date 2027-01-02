@@ -14,7 +14,12 @@
 //! lists the distinct build requirements for the TypeScript and Rust daemons.
 #![allow(clippy::disallowed_methods)]
 
+#[path = "support/selfhost.rs"]
+mod selfhost;
+use selfhost::{call, command, must, saved_config, send_turn, session_raw};
+
 use lody_core::{ExecutionIntentV2, IntentKind};
+use lody_mobile_projection::session_input::{Receipt, host_queue};
 use lody_mobile_uniffi::{
     MobileAuthBridge, MobileClientError, MobileClientEvent, MobileClientEventKind,
     MobileEventListener, MobileKekCustodyBridge, MobileLodyClient, MobileProductionConfig,
@@ -258,34 +263,6 @@ impl Checks {
             self.0.push(format!("{label}: {detail}"));
         }
     }
-}
-
-fn call(client: &MobileLodyClient, method: &str, params: Value) -> Result<Value, String> {
-    client
-        .runtime_call(method.into(), params.to_string())
-        .map(|raw| serde_json::from_str(&raw).expect("reply json"))
-        .map_err(|e| format!("{e:?}"))
-}
-
-fn must(client: &MobileLodyClient, method: &str, params: Value) -> Value {
-    call(client, method, params).unwrap_or_else(|e| panic!("{method} failed: {e}"))
-}
-
-fn command(client: &MobileLodyClient, cmd: Value) -> Result<Value, String> {
-    let raw = client
-        .execute_json(json!({ "schemaVersion": 1, "command": cmd }).to_string())
-        .map_err(|e| format!("{e:?}"))?;
-    Ok(serde_json::from_str::<Value>(&raw).expect("command reply")["reply"]["data"].clone())
-}
-
-/// The raw session document and Meta fields exactly as persisted in the Repo.
-fn session_raw(client: &MobileLodyClient, ws: &str, sid: &str) -> Value {
-    command(
-        client,
-        json!({ "domain": "session", "action": "get", "workspace_id": ws,
-                "session_id": sid, "payload": {} }),
-    )
-    .unwrap_or_else(|e| panic!("session get {sid}: {e}"))
 }
 
 fn roost_turns(client: &MobileLodyClient, ws: &str, sid: &str) -> Value {
@@ -716,14 +693,16 @@ fn chat_turns_journey() {
         wait_entered(&events, &hold_rq),
         "hold barrier never entered",
     );
-    let follow = call(
+    let follow_id = "0f1e2d3c-4b5a-4968-8776-655443322100";
+    let follow = send_turn(
         &client,
-        "sendTurn",
-        json!({ "sessionId": sid_rq, "machineId": machine, "text": "Roost follow-up" }),
+        json!({ "sessionId": sid_rq, "machineId": machine, "id": follow_id, "text": "Roost follow-up" }),
     );
     checks.check(
         "roost follow-up during an active turn is queued",
-        follow.as_ref().is_ok_and(|r| r["state"] == "queued"),
+        follow
+            .as_ref()
+            .is_ok_and(|r| r["state"] == "queued" && r["id"] == follow_id),
         format!("{follow:?}"),
     );
     std::fs::write(hold_rq.join("release"), b"go").expect("release roost hold");
@@ -738,9 +717,8 @@ fn chat_turns_journey() {
         "hold barrier never entered",
     );
     let cleared_id = "0f1e2d3c-4b5a-4968-8776-655443322101";
-    let queued = call(
+    let queued = send_turn(
         &client,
-        "sendTurn",
         json!({ "sessionId": sid_a, "machineId": machine, "id": cleared_id,
                 "text": "Clear the Role", "agentRoleId": { "value": null } }),
     );
@@ -749,53 +727,128 @@ fn chat_turns_journey() {
         queued.as_ref().is_ok_and(|r| r["state"] == "queued"),
         format!("{queued:?}"),
     );
+    let revisioned = queued.as_ref().is_ok_and(|r| r["revisionId"].is_string());
+    let queued_row = |raw: &Value, id: &str| {
+        if revisioned {
+            host_queue(&raw["doc"]).find(|i| i["userTurnId"] == id)
+        } else {
+            mq_item(raw, id).cloned()
+        }
+    };
+    let queue_item = |id: &str| {
+        events.wait_for("visible queued item", || {
+            projected_session(&events, from, sid_a, |s| {
+                s["queuedMessages"]
+                    .as_array()?
+                    .iter()
+                    .find(|i| i["id"] == id)
+                    .cloned()
+            })
+        })
+    };
     let raw = session_raw(&client, &ws, sid_a);
-    let cfg = mq_item(&raw, cleared_id).map(|i| i["acpSessionConfig"].clone());
+    let cfg = saved_config(&raw, cleared_id);
     checks.check(
         "sendTurn agentRoleId {value:null} persists an explicit clear",
-        cfg.as_ref()
-            .and_then(Value::as_object)
-            .is_some_and(|c| c.get("agentRoleId") == Some(&Value::Null)),
+        queued_row(&raw, cleared_id).is_some()
+            && cfg
+                .as_ref()
+                .is_some_and(|c| c.get("agentRoleId") == Some(&Value::Null)),
         format!("{cfg:?}"),
     );
     let role_id = "0f1e2d3c-4b5a-4968-8776-655443322102";
-    must(
+    let queued = send_turn(
         &client,
-        "sendTurn",
         json!({ "sessionId": sid_a, "machineId": machine, "id": role_id,
                 "text": "Use a Role", "agentRoleId": "role-reviewer" }),
+    )
+    .expect("queue the input to edit");
+    assert_eq!(queued["state"], "queued", "{queued}");
+    let role = queue_item(role_id);
+    let locked = must(
+        &client,
+        "manageMessageQueue",
+        json!({ "action": "lock", "sessionId": sid_a, "itemId": role["cid"] }),
     );
     let saved = call(
         &client,
         "manageMessageQueue",
-        json!({ "action": "save", "sessionId": sid_a, "itemId": role_id, "userId": user,
+        json!({ "action": "save", "sessionId": sid_a, "itemId": role["cid"], "userId": user,
                 "text": "Edited without a Role", "agentRoleId": { "value": null } }),
     );
     let raw = session_raw(&client, &ws, sid_a);
-    let cfg = mq_item(&raw, role_id).map(|i| i["acpSessionConfig"].clone());
+    let edited = queued_row(&raw, role_id).expect("edited row");
+    let cfg = &edited["acpSessionConfig"];
     checks.check(
         "manageMessageQueue.save agentRoleId {value:null} clears the Role",
-        saved.is_ok()
-            && cfg
-                .as_ref()
-                .and_then(Value::as_object)
-                .is_some_and(|c| c.get("agentRoleId") == Some(&Value::Null)),
+        locked["state"] == "ok"
+            && saved.as_ref().is_ok_and(|r| {
+                r["state"] == "ok"
+                    && (!revisioned
+                        || (r["revisionId"] == edited["$cid"] && r["revisionId"] != role["cid"]))
+            })
+            && cfg["prompt"] == "Edited without a Role"
+            && cfg.get("agentRoleId") == Some(&Value::Null),
         format!("save={saved:?} cfg={cfg:?}"),
     );
 
     let steer_id = "0f1e2d3c-4b5a-4968-8776-655443322103";
-    must(
+    let queued = send_turn(
         &client,
-        "sendTurn",
         json!({ "sessionId": sid_a, "machineId": machine, "id": steer_id,
                 "text": "Steer into the running turn" }),
-    );
-    let steered = call(
-        &client,
-        "controlTurn",
-        json!({ "action": "steer", "sessionId": sid_a, "machineId": machine,
-                "messageId": steer_id }),
-    );
+    )
+    .expect("queue the input to Steer");
+    assert_eq!(queued["state"], "queued", "{queued}");
+    let item = queue_item(steer_id);
+    let before = session_raw(&client, &ws, sid_a);
+    let active = active_turn_id(&before).expect("held assistant");
+    let steer = |id: &str, target: &str, row: &Value| {
+        call(
+            &client,
+            "controlTurn",
+            json!({ "action": "steer", "sessionId": sid_a, "machineId": machine,
+                    "messageId": id, "turnId": target, "queueSourceCid": row["cid"],
+                    "queueSourceRevision": row["revision"] }),
+        )
+    };
+    if revisioned {
+        let unbound = steer(steer_id, &active, &Value::Null);
+        let rejected = session_raw(&client, &ws, sid_a);
+        checks.check(
+            "an unversioned Steer cannot claim a versioned row",
+            unbound
+                .as_ref()
+                .is_ok_and(|r| r["state"] == "not_applied" && r["reason"] == "revision_changed")
+                && queued_row(&rejected, steer_id).is_some_and(|r| r["$cid"] == item["cid"])
+                && !history_has_user(&rejected, steer_id),
+            format!("{unbound:?}"),
+        );
+    }
+    let steered = steer(steer_id, &active, &item);
+    // A durable claim may be the only synchronous reply. Require the original
+    // target and revision in the actual phone event before releasing the turn.
+    let visible = |decision: &str| {
+        events
+            .try_wait(|| {
+                projected_session(&events, from, sid_a, |s| {
+                    s["entries"]
+                        .as_array()?
+                        .iter()
+                        .any(|e| {
+                            e["id"] == steer_id
+                                && e["inputRevision"] == item["cid"]
+                                && e["inputTarget"] == active
+                                && e["inputResult"] == decision
+                                && e["delivered"] == true
+                                && (decision != "settled" || e["status"] == "handled")
+                        })
+                        .then_some(())
+                })
+            })
+            .is_some()
+    };
+    let confirmed = !revisioned || visible("steer_applied");
     let raw = session_raw(&client, &ws, sid_a);
     checks.check(
         "controlTurn(steer) never writes a cancel request",
@@ -804,8 +857,12 @@ fn chat_turns_journey() {
     );
     eprintln!("[chat-turns] controlTurn(steer) -> {steered:?}");
     // Plaintext Web/mobile steer carries no session-control token, as with the TS CLI.
-    let applied = steered.as_ref().is_ok_and(|r| r["state"] == "applied")
-        && mq_item(&raw, steer_id).is_none();
+    let applied = confirmed
+        && steered.as_ref().is_ok_and(|r| {
+            r["state"] == "applied"
+                || (revisioned && r["state"] == "unknown" && r["reason"] == "queue_unconfirmed")
+        })
+        && queued_row(&raw, steer_id).is_none();
     checks.check(
         "plaintext controlTurn(steer) without requestToken steers the running turn",
         applied,
@@ -815,79 +872,86 @@ fn chat_turns_journey() {
         h.iter()
             .rfind(|e| e["role"] == "user" && e["id"].as_str() == Some(steer_id))
     });
+    let linked = if revisioned {
+        Receipt::evidence(
+            &raw["doc"],
+            steer_id,
+            item["cid"].as_str().expect("revision"),
+        )
+        .is_some_and(|r| {
+            r.action == "steer"
+                && r.outcome.as_deref() == Some("applied")
+                && r.expected_turn_id.as_deref() == Some(active.as_str())
+                && r.delivery.as_ref().and_then(|d| d.execution_id.as_ref()) == Some(&active)
+        })
+    } else {
+        raw["doc"]["lodySteerLinks"][steer_id]["targetId"] == active
+            && raw["doc"]["lodySteerLinks"][steer_id]["mode"] == "native"
+    };
     let steer_persisted = steered_entry.is_some_and(|e| {
-        matches!(e["status"].as_str(), Some("processing" | "handled"))
-            && e["read"] == true
-            && e["finished"] == true
-            && e["userId"].as_str() == Some(user.as_str())
+        e["finished"] == true
+            && e["userId"] == user
             && e["fileDiff"].is_array()
-            && e["author"]["kind"] == "human"
-            && e["author"]["userId"].as_str() == Some(user.as_str())
             && e["items"][0]["type"] == "text"
             && e["items"][0]["text"] == "Steer into the running turn"
-            && e["inputConfig"]["_lodyDeliveryKind"] == "steer"
-    }) && raw["doc"]["humanInputReceipts"][steer_id]["userId"].as_str()
-        == Some(user.as_str())
-        && raw["doc"]["lodySteerLinks"][steer_id]["targetId"]
-            .as_str()
-            .is_some_and(|t| !t.is_empty())
-        && raw["doc"]["lodySteerLinks"][steer_id]["mode"] == "native";
+            && if revisioned {
+                e["queueRevisionId"] == item["cid"]
+            } else {
+                matches!(e["status"].as_str(), Some("processing" | "handled"))
+                    && e["read"] == true
+                    && e["author"]["kind"] == "human"
+                    && e["author"]["userId"] == user
+                    && e["inputConfig"]["_lodyDeliveryKind"] == "steer"
+            }
+    }) && raw["doc"]["humanInputReceipts"][steer_id]["userId"] == user
+        && linked;
     checks.check(
-        "controlTurn(steer) persists steered user entry in Loro history, receipt, and steer link",
+        "controlTurn(steer) persists the user, text and execution binding",
         steer_persisted,
-        format!(
-            "entry={steered_entry:?} receipt={} link={}",
-            raw["doc"]["humanInputReceipts"][steer_id], raw["doc"]["lodySteerLinks"][steer_id]
-        ),
+        format!("entry={steered_entry:?} linked={linked}"),
     );
-    let spoof_id = "0f1e2d3c-4b5a-4968-8776-655443322106";
-    must(
-        &client,
-        "sendTurn",
-        json!({ "sessionId": sid_a, "machineId": machine, "id": spoof_id,
-                "text": "Spoofed steer" }),
-    );
-    // sendTurn already recorded ownership. Rollback must preserve that receipt.
+    // Use the edit's previous revision, or a stale target on a legacy host.
     let before_stale = session_raw(&client, &ws, sid_a);
-    let queued_receipt = &before_stale["doc"]["humanInputReceipts"][spoof_id];
-    let stale_steer = call(
-        &client,
-        "controlTurn",
-        json!({ "action": "steer", "sessionId": sid_a, "machineId": machine,
-                "turnId": "00000000-0000-0000-0000-000000000000", "messageId": spoof_id }),
-    );
+    let (owner, target) = if revisioned {
+        ("inputQueueHeads", active.as_str())
+    } else {
+        ("humanInputReceipts", "00000000-0000-0000-0000-000000000000")
+    };
+    let stale_steer = steer(role_id, target, &role);
     let raw_after_stale = session_raw(&client, &ws, sid_a);
+    let receipt = &before_stale["doc"][owner][role_id];
+    let owned = if revisioned {
+        receipt
+            .as_str()
+            .and_then(|op| Receipt::lookup(&before_stale["doc"], op))
+            .is_some_and(|r| r.revision_id.as_deref() == edited["$cid"].as_str())
+    } else {
+        receipt["userId"] == user
+    };
     checks.check(
-        "rejected controlTurn(steer) keeps queued item and leaves no orphan steer history",
-        stale_steer
-            .as_ref()
-            .is_ok_and(|r| r["state"] == "not_applied")
-            && mq_item(&raw_after_stale, spoof_id).is_some()
-            && !history_has_user(&raw_after_stale, spoof_id)
-            && queued_receipt["userId"].as_str() == Some(user.as_str())
-            && &raw_after_stale["doc"]["humanInputReceipts"][spoof_id] == queued_receipt
-            && raw_after_stale["doc"]["lodySteerLinks"]
-                .get(spoof_id)
-                .is_none_or(Value::is_null),
-        format!(
-            "stale={stale_steer:?} history_has={} mq_present={}",
-            history_has_user(&raw_after_stale, spoof_id),
-            mq_item(&raw_after_stale, spoof_id).is_some()
-        ),
+        "a rejected Steer preserves the exact queued row and its owner without orphan history",
+        stale_steer.as_ref().is_ok_and(|r| {
+            r["state"] == "not_applied" && (!revisioned || r["reason"] == "revision_changed")
+        }) && queued_row(&raw_after_stale, role_id)
+            .is_some_and(|r| r["userId"] == user && Some(r) == queued_row(&before_stale, role_id))
+            && !history_has_user(&raw_after_stale, role_id)
+            && owned
+            && &raw_after_stale["doc"][owner][role_id] == receipt
+            && raw_after_stale["doc"]["lodySteerLinks"][role_id].is_null(),
+        format!("stale={stale_steer:?}"),
     );
-    let active = active_turn_id(&session_raw(&client, &ws, sid_a)).unwrap_or_default();
     let spoofed = streams.call(
         &ws,
         &machine,
         "session/steer",
-        json!({ "sessionId": sid_a, "expectedTurnId": active, "userTurnId": spoof_id,
+        json!({ "sessionId": sid_a, "expectedTurnId": active, "userTurnId": role_id,
                 "userId": "intruder-user", "timestamp": "2026-12-17T00:00:00.000Z",
                 "inputConfig": {} }),
     );
     checks.check(
         "plaintext session/steer naming another userId is refused",
         spoofed.as_ref().is_ok_and(|r| r.get("error").is_some())
-            && !history_has_user(&session_raw(&client, &ws, sid_a), spoof_id),
+            && !history_has_user(&session_raw(&client, &ws, sid_a), role_id),
         format!("{spoofed:?}"),
     );
 
@@ -924,6 +988,13 @@ fn chat_turns_journey() {
             .then_some(())
     });
 
+    if revisioned {
+        checks.check(
+            "the same mobile Steer settles when the held execution finishes",
+            visible("settled"),
+            "missing settled event",
+        );
+    }
     let share = call(
         &client,
         "conversationShareMessages",

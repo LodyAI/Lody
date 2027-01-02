@@ -161,6 +161,7 @@ vi.mock('@/atoms/doc-meta', () => ({
 }));
 vi.mock('@/atoms/presence', () => ({
   clearLodyPresenceStatesAtom: atom(null, () => {}),
+  setDuplicateMachineIdsAtom: atom(null, () => {}),
   setLodyPresenceNowMsAtom: atom(null, () => {}),
   setLodyPresenceStatesAtom: atom(null, () => {}),
   setLodyPresenceSyncStateAtom: atom(null, () => {}),
@@ -2095,7 +2096,17 @@ describe('RuntimeProvider warm workspace preparation', () => {
     let onHead: ((head: unknown) => void) | undefined;
     let headLength = 1;
     let keyInstalled = false;
+    const device = { genesisHash: '11'.repeat(32), signingPublicKey: '22'.repeat(32) };
     const counter = {
+      // Revocation retires the reader before IndexedDB cleanup completes.
+      // Join that cleanup while this test's storage and window still exist.
+      finishRemoval: () =>
+        resumeEncryptedWorkspaceCleanup({
+          ...device,
+          accountId: 'local:user',
+          workspaceId: 'local:workspace',
+          windowId: 'test-window',
+        }),
       fullRefreshes: 0,
       refreshes: 0,
       installKey: () => {
@@ -2105,15 +2116,14 @@ describe('RuntimeProvider warm workspace preparation', () => {
         act(async () => {
           onHead?.({
             workspaceId: 'local:workspace',
-            genesisHash: '11'.repeat(32),
+            genesisHash: device.genesisHash,
             checkpoint: { length: ++headLength, headHash: 'aa'.repeat(32) },
           });
           await vi.advanceTimersByTimeAsync(0);
         }),
     };
     const status = () => ({
-      genesisHash: '11'.repeat(32),
-      signingPublicKey: '22'.repeat(32),
+      ...device,
       length: 1,
       headHash: 'bb'.repeat(32),
       epoch: 1,
@@ -2252,6 +2262,7 @@ describe('RuntimeProvider warm workspace preparation', () => {
     expect(vi.getTimerCount()).toBe(0);
     await act(async () => vi.advanceTimersByTimeAsync(60_000));
     expect(counter.refreshes).toBe(2);
+    await counter.finishRemoval();
   });
 
   it('reopens a dropped native reader once per hint and closes the reopened reader', async () => {
@@ -2350,6 +2361,7 @@ describe('RuntimeProvider warm workspace preparation', () => {
     expect(container.querySelector('[role="status"]')).toBeNull();
     await advanceFirstKeyPoll(60_000);
     expect(counter.fullRefreshes).toBe(2);
+    await counter.finishRemoval();
   });
 
   it('opens with a retained key while current-key reception fails', async () => {

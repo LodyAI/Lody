@@ -447,3 +447,143 @@ async fn d17_roost_steer_boundaries_exited_acp_stale_turn_restart_and_loro_uncha
     );
     rt3.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_steer_replay_before_history_cannot_reach_the_agent_twice() {
+    use lody_app::ApplicationService as _;
+
+    for is_roost in [false, true] {
+        let session = active_session(is_roost).await;
+        let ActiveSession {
+            dp,
+            ws,
+            sid,
+            acp,
+            runtime,
+            sink,
+            ..
+        } = &session;
+        let caller = VerifiedPrincipal::LocalHost {
+            caller_pid: None,
+            account_id: Some(UserId("local-host".into())),
+        };
+        let submit = {
+            let (rt, ws, sid) = (runtime.clone(), ws.clone(), sid.clone());
+            move |id: &str, config: serde_json::Value, target: &str| {
+                rt.verified_session_control(
+                    &caller,
+                    &ws,
+                    "session/steer",
+                    json!({
+                        "sessionId":sid.0,"expectedTurnId":target, "userTurnId":id,
+                        "userId":"local-host","timestamp":"2026-12-01T00:00:00Z",
+                        "inputConfig":config
+                    }),
+                )
+                .unwrap()
+            }
+        };
+        let target = "assistant-active";
+        let fields = || {
+            dp.read_session_meta_fields_map(ws, &sid.0)
+                .unwrap()
+                .unwrap()
+        };
+        let (release, gate) = std::sync::mpsc::channel();
+        *acp.steer_gate.lock().unwrap() = Some(gate);
+        let entered = acp.steer_entered.subscribe_next();
+        let offer = |id: &str, text: &str, target: &str| submit(id, json!({"prompt":text}), target);
+        let request = submit.clone();
+        // iOS repeats a plain prompt as a text block. Desktop may omit that block.
+        let first = tokio::task::spawn_blocking(move || {
+            request(
+                "queued",
+                json!({
+                    "prompt":"same","inputBlocks":[{"type":"text","text":"same"}]
+                }),
+                target,
+            )
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered)
+            .await
+            .unwrap();
+        let during = fields();
+        release.send(()).unwrap();
+        let first = first.await.unwrap();
+        assert_eq!(during["steerTurnStatuses"]["queued"], "delivery_unknown");
+        assert_eq!(
+            during["steerOperationLedger"]["steer:queued"]["delivery"],
+            "unknown"
+        );
+        assert_eq!(first["applied"], true);
+        let replay = offer("queued", "same", target);
+        assert_eq!(replay["applied"], true);
+        assert_eq!(
+            offer("queue-resend:paused", "same", target)["applied"],
+            true
+        );
+        assert_eq!(offer("queued", "same", target)["applied"], true);
+        let received = || {
+            acp.actions
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|a| a.strip_prefix("steer:").map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(received(), ["same", "same"]);
+        let applied = fields();
+        assert_eq!(applied["steerTurnStatuses"]["queued"], "processing");
+        assert_eq!(
+            applied["steerOperationLedger"]["steer:queued"]["expectedTurnId"],
+            target
+        );
+        for mismatch in [
+            offer("queued", "edited", target),
+            submit("queued", json!({"prompt":"same","modeId":"other"}), target),
+            submit(
+                "queued",
+                json!({"prompt":"same","inputBlocks":[{"type":"text","text":"extra"}]}),
+                target,
+            ),
+            offer("queued", "same", "assistant-other"),
+        ] {
+            assert_eq!(mismatch["disposition"], "delivery-unknown");
+            assert_eq!(mismatch["applied"], false);
+        }
+        *acp.steer_result.lock().unwrap() = Some(SteerVerdict::Unknown);
+        for _ in 0..2 {
+            assert_eq!(
+                offer("uncertain", "lost", target)["disposition"],
+                "delivery-unknown"
+            );
+        }
+        assert_eq!(offer("next", "independent", target)["applied"], true);
+        assert_eq!(received(), ["same", "same", "lost", "independent"]);
+        if !is_roost {
+            *acp.steer_result.lock().unwrap() = Some(SteerVerdict::NotApplied);
+            let refused = offer("declined", "try as follow-up", target);
+            assert_eq!(refused["disposition"], "no-active-turn");
+            assert_ne!(refused["recoveryOwned"], true);
+            assert_eq!(offer("declined", "try as follow-up", target), refused);
+            assert_eq!(
+                offer("declined", "edited", target)["disposition"],
+                "delivery-unknown"
+            );
+            assert_eq!(
+                received(),
+                ["same", "same", "lost", "independent", "try as follow-up"]
+            );
+            let after = fields();
+            assert!(after["steerTurnStatuses"].get("declined").is_none());
+            let declined = &after["steerOperationLedger"]["steer:declined"];
+            assert_eq!(declined["delivery"], "not_applied");
+            // Read-only recovery cannot show a queued follow-up until the caller activates it.
+            assert_eq!(declined["cancellationPolicy"], "preserve");
+        }
+        sink.on_acp_event(AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".into(),
+        });
+        runtime.shutdown().await;
+    }
+}

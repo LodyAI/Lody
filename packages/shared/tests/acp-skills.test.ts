@@ -109,6 +109,7 @@ describe('project skills helpers', () => {
     expect([...getRegisteredGlobalSkillDirs(agents)].sort()).toEqual([
       DEFAULT_AGENTS_GLOBAL_SKILL_DIR,
       '~/.claude/skills',
+      '~/.codex/skills',
       '~/.config/goose/skills',
       '~/.config/opencode/skills',
     ]);

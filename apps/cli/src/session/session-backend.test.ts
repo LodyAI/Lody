@@ -215,14 +215,15 @@ const createRealLoroBackendFixture = async (
 
   if (options.failOnceAt === 'queue_consumption') {
     const original = sessionDoc.removeMessageQueueItem.bind(sessionDoc);
-    vi.spyOn(sessionDoc, 'removeMessageQueueItem').mockImplementation(async (cid) => {
-      await original(cid);
+    vi.spyOn(sessionDoc, 'removeMessageQueueItem').mockImplementation(async (cid, expected) => {
+      await original(cid, expected);
       failOnce('queue_consumption');
     });
   }
 
   return {
     backend,
+    sessionDoc,
     queueItem,
     entry: userEntry,
     readCopies: async (turnId: string) =>
@@ -531,16 +532,16 @@ describe('Loro queue promotion', () => {
     expect(result).toMatchObject({ status: 'already-applied', operationId: 'queue:turn-1' });
     expect(sessionDoc.sessionData.commands.appendTurn).not.toHaveBeenCalled();
     expect(sessionDoc.sessionData.history.readTurn).not.toHaveBeenCalled();
-    expect(sessionDoc.removeMessageQueueItem).toHaveBeenCalledWith('queue-cid-1');
+    await expect(backend.getMessageQueue()).resolves.toEqual([]);
     expect(receipts).toEqual(['activation_published', 'queue_consumed']);
   });
 
   it('resumes after activation failure without appending the user turn twice', async () => {
-    const { sessionDoc, receipts } = createBackendHarness();
-    const publish = vi
-      .spyOn(sessionDoc, 'publishUserTurnActivation')
-      .mockRejectedValueOnce(new Error('activation unavailable'))
-      .mockResolvedValue(undefined);
+    const { sessionDoc, receipts, getHistoryRows, getActivation, getQueueRows } =
+      createBackendHarness();
+    vi.spyOn(sessionDoc, 'publishUserTurnActivation').mockRejectedValueOnce(
+      new Error('activation unavailable')
+    );
     const backend = await createSessionBackend(sessionDoc);
 
     await expect(
@@ -558,14 +559,85 @@ describe('Loro queue promotion', () => {
       operationId: 'queue:turn-1',
     });
 
-    expect(sessionDoc.sessionData.commands.appendTurn).toHaveBeenCalledTimes(1);
-    expect(publish).toHaveBeenCalledTimes(2);
+    expect(getHistoryRows()).toEqual([userEntry]);
+    expect(getActivation()).toBe(userEntry.id);
+    expect(getQueueRows()).toEqual([]);
     expect(receipts).toEqual([
       'prepared',
       'history_accepted',
       'activation_published',
       'queue_consumed',
     ]);
+  });
+
+  it.each(['turn-1', 'queue-resend:turn-1'])(
+    'keeps a legacy copy out of dispatch for reserved ID %s before history',
+    async (id) => {
+      const fixture = await createRealLoroBackendFixture();
+      const { backend, sessionDoc } = fixture;
+      try {
+        const first = (await backend.peekReadyMessageQueue())!;
+        if (id !== first.userTurnId)
+          await sessionDoc.updateMessageQueueItem(first.$cid, { userTurnId: id });
+        const item = (await backend.peekReadyMessageQueue())!;
+        const doc = sessionDoc.handle!.doc;
+        doc.getMap('inputQueueHeads').set(userEntry.id, 'claim-before-history');
+        doc.commit();
+
+        const operationId = backend.getQueueOperationId(item);
+        await expect(
+          backend.promoteQueuedTurn({ item, entry: { ...userEntry, id }, operationId })
+        ).rejects.toThrow('revision changed');
+        await expect(backend.removeMessageQueueItem(item.$cid, item)).rejects.toThrow(
+          'revision changed'
+        );
+        expect(await backend.readHistory()).toHaveLength(0);
+        expect(await fixture.readActivation()).toBeUndefined();
+        expect((await backend.peekReadyMessageQueue())?.userTurnId).toBe(otherQueueItem.userTurnId);
+        expect((await backend.getMessageQueue()).map((row) => row.userTurnId)).toEqual([
+          id,
+          otherQueueItem.userTurnId,
+        ]);
+      } finally {
+        await fixture.dispose();
+      }
+    }
+  );
+
+  it('leaves an edited mq row intact if its body changes after activation', async () => {
+    const fixture = await createRealLoroBackendFixture();
+    const { backend, sessionDoc } = fixture;
+    try {
+      const item = (await backend.getMessageQueue())[0]!;
+      const operationId = backend.getQueueOperationId(item);
+      const publish = sessionDoc.publishUserTurnActivation.bind(sessionDoc);
+      vi.spyOn(sessionDoc, 'publishUserTurnActivation').mockImplementation(async (id) => {
+        await publish(id);
+        await sessionDoc.updateMessageQueueItem(item.$cid, { task: 'new text' });
+      });
+      await expect(
+        backend.promoteQueuedTurn({ item, entry: userEntry, operationId })
+      ).rejects.toThrow('revision changed');
+      const updated = (await backend.getMessageQueue())[0]!;
+      expect(updated.task).toBe('new text');
+      // The Rust daemon can take over this interrupted promotion.
+      expect(await fixture.readPromotionRecord(operationId)).toMatchObject({
+        state: 'activation_published',
+        sourceFingerprint: '77010f51a7271e9739b1e9249757dfe46cd699b103bf8283233befe80bf682ba',
+      });
+      expect((await fixture.readCopies(userEntry.id)).map((row) => row.items)).toEqual([
+        userEntry.items,
+      ]);
+      await expect(
+        backend.promoteQueuedTurn({ item: updated, entry: userEntry, operationId })
+      ).rejects.toThrow('revision changed');
+      expect((await backend.getMessageQueue()).map((row) => row.task)).toEqual([
+        'new text',
+        'hello',
+      ]);
+    } finally {
+      await fixture.dispose();
+    }
   });
 
   it('keeps unrelated queue rows in place when consuming the promoted row', async () => {

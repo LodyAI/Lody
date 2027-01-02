@@ -1,3 +1,4 @@
+import { isSavedQueueEdit } from '@/lib/session-send-status';
 import { useCallback, useMemo, useState, useSyncExternalStore } from 'react';
 import {
   resolveSessionConversationConfig,
@@ -33,7 +34,8 @@ export function useSessionPendingConfig({
   const getSnapshot = useCallback(() => {
     const sends = pendingSends?.getSnapshot() ?? [];
     for (let index = sends.length - 1; index >= 0; index -= 1) {
-      if (sends[index]!.sessionId === sessionId) return sends[index]!.entry;
+      if (sends[index]!.sessionId === sessionId && !isSavedQueueEdit(sends[index]!))
+        return sends[index]!.entry;
     }
     return null;
   }, [pendingSends, sessionId]);

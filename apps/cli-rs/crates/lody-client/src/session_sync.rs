@@ -2086,6 +2086,9 @@ impl WorkspaceSessionCoordinator {
                     st.synced && !st.is_working && !store.reserved.contains(&cur)
                 });
                 store.current = None;
+                if let Some(st) = store.sessions.get_mut(&cur) {
+                    st.queue_leases.clear();
+                }
                 if should_evict && let Some(mut removed) = store.sessions.remove(&cur) {
                     removed.abort_tasks();
                     evicted.push(cur);
@@ -2585,6 +2588,32 @@ impl WorkspaceSessionCoordinator {
         let mut store = self.store.lock();
         if let Some(st) = store.sessions.get_mut(session_id) {
             st.uncertain_inputs.insert(input_id);
+        }
+    }
+
+    pub(crate) fn queue_lease(
+        &self,
+        session: &SessionId,
+        revision: &str,
+        proposed: Option<String>,
+    ) -> Option<String> {
+        let mut store = self.store.lock();
+        let state = store.sessions.get_mut(session)?;
+        if let Some(id) = proposed {
+            state.queue_leases.entry(revision.to_owned()).or_insert(id);
+        }
+        state.queue_leases.get(revision).cloned()
+    }
+
+    pub(crate) fn release_queue_lease(&self, session: &SessionId, revision: &str, id: &str) {
+        let mut store = self.store.lock();
+        if let Some(st) = store.sessions.get_mut(session)
+            && st
+                .queue_leases
+                .get(revision)
+                .is_some_and(|lease| lease == id)
+        {
+            st.queue_leases.remove(revision);
         }
     }
 

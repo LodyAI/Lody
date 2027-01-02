@@ -34,7 +34,7 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
   on reselection. Browser `/chat` links retain native modified-click, middle-click and
   context-menu actions without switching the source page. Electron Cmd-click
   (Ctrl-click on Windows/Linux) and context menus open native workspace windows.
-- Full-width sidebar stays mounted/inert with scroll. Cmd+B animates content width
+- Full-width sidebar stays mounted/inert with scroll. Cmd+B slides the sidebar
   (zero under reduced motion); hidden eager-sync/keyboard-nav pauses. Compact/settings
   remounts restore scroll. Compact nav is modal: inert content, restore focus,
   nested Escape first. [Spec](../../../../specs/desktop-windows.md). It opens only once
@@ -136,8 +136,8 @@ Parent/child scopes apply. `CLAUDE.md` symlinks here; edit `AGENTS.md` only.
 - Adding folders is workspace-scoped: say "Add folder"; the picker chooses the
   machine. Settings > Projects lists every addable machine, including empty ones,
   and passes `initialMachineId`. `useAddLocalProjectMachines` owns the addable set
-  and `ownership`; do not rederive them per surface. Onboarding alone uses
-  the this-machine desktop picker.
+  and `ownership`; do not rederive them per surface. On desktop, this
+  computer uses `use-system-folder-picker.ts`.
 - Local directory registration and standalone display are independent. Missing
   `standaloneVisible` means visible. Standalone lists filter hidden registrations;
   member resolution, repository-copy selection and session access retain them.

@@ -280,7 +280,7 @@ describe('SessionUsagePopover', () => {
     await act(async () => {
       resolveFirst(false);
     });
-    expect(popover?.querySelector('[role="status"]')).toBeNull();
+    expect(popover?.querySelector('[role="status"]')?.textContent).toBe('');
 
     // Reopening starts a fresh refresh; rejections clear silently too.
     await act(async () => {
@@ -296,7 +296,7 @@ describe('SessionUsagePopover', () => {
     await act(async () => {
       rejectSecond(new Error('network error'));
     });
-    expect(reopened?.querySelector('[role="status"]')).toBeNull();
+    expect(reopened?.querySelector('[role="status"]')?.textContent).toBe('');
   });
 
   it('clears stale refreshing feedback when the refresh target changes or becomes unavailable', async () => {

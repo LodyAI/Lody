@@ -68,7 +68,13 @@ const createHarness = (encrypted = false) => {
     logger: createSilentLogger(),
   } satisfies MachineRuntimeOptions);
   (runtime as unknown as { handler: unknown }).handler = handler;
-  return { runtime, workspaceDocument, handler, state, isRegistrationActive: () => registrationActive };
+  return {
+    runtime,
+    workspaceDocument,
+    handler,
+    state,
+    isRegistrationActive: () => registrationActive,
+  };
 };
 
 describe('MachineRuntime remote bridge transitions', () => {
@@ -231,6 +237,39 @@ it.each(Object.keys(sorbetRemoteRequests) as Array<keyof typeof sorbetRemoteRequ
     expect(receivedSignal?.aborted).toBe(true);
   }
 );
+
+it.each([
+  {
+    method: 'machine/bot-requests',
+    params: { action: { kind: 'approve', toBotId: 'bot:primary:workspace:owner', requestId: 'r' } },
+  },
+  { method: 'machine/bot-triggers', params: { action: 'list' } },
+])('admits encrypted $method from any device of the machine owner only', async (operation) => {
+  const { runtime, handler } = createHarness(true);
+  const dispatched: string[] = [];
+  Object.assign(handler, {
+    handleLocalMachineRpc: async (request: { method: string }) => {
+      dispatched.push(request.method);
+      return { ok: true };
+    },
+  });
+  const request = {
+    ...operation,
+    workspaceId: 'workspace',
+    machineId: 'machine',
+  } as unknown as import('@lody/shared/local-machine-rpc').LocalMachineRpcRequest;
+  // The receiver names no `requester` for machine-scoped methods, so neither does this context.
+  const context = { requestId: 'request', expiresAt: 1, signal: new AbortController().signal };
+  for (const refused of [undefined, context, { ...context, machineOwner: false }])
+    await expect(runtime.handleEncryptedFeatureRpc(request, refused)).rejects.toThrow(
+      'Verified machine owner required'
+    );
+  expect(dispatched).toEqual([]);
+  await expect(
+    runtime.handleEncryptedFeatureRpc(request, { ...context, machineOwner: true })
+  ).resolves.toEqual({ ok: true });
+  expect(dispatched).toEqual([operation.method]);
+});
 
 it('restricts encrypted machine/git-host-control list-github-prs to the verified machine owner while passing fail-closed owner flag for list-gitlab-mrs', async () => {
   const { runtime, handler } = createHarness(true);

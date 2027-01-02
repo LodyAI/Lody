@@ -14,6 +14,7 @@ import {
   MonitorSmartphone,
   Pencil,
   RefreshCw,
+  Star,
   X,
   type LucideIcon,
 } from 'lucide-react';
@@ -25,6 +26,7 @@ import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { Skeleton } from '@lody/ui/skeleton';
+import { explorerIcon } from './explorer.stylex';
 import {
   RemoteDirectoryNewFolderAction,
   RemoteDirectoryNewFolderControl,
@@ -32,6 +34,7 @@ import {
 import {
   canAddProjectsToPickerMachine,
   describeBrowseError,
+  getBrowseFolderName,
   getTailPriorityBreadcrumbs,
   splitBreadcrumbs,
   useRemoteDirectoryPicker,
@@ -46,6 +49,7 @@ const styles = stylex.create({
   crumbSkeleton: { marginInline: 'calc(var(--spacing) * 1.5)', flexShrink: 0 },
   glyphSkeleton: { flexShrink: 0 },
   textSkeleton: { flex: 1 },
+  starred: { fill: 'currentColor', color: explorerIcon.star },
 });
 
 /**
@@ -212,6 +216,7 @@ function MobileBrowse({ controller: c }: { controller: RemoteDirectoryPickerCont
   const errorView = c.browseError
     ? describeBrowseError(c.browseError.code, c.browseError.message, t)
     : null;
+  const drives = c.roots?.drives ?? [];
   const initialLoading = c.status === 'loading' && !c.current;
   const navigating = c.status === 'loading' && !!c.current;
 
@@ -287,6 +292,7 @@ function MobileBrowse({ controller: c }: { controller: RemoteDirectoryPickerCont
               </div>
             ) : (
               <>
+                <MobileFavoriteButton controller={c} />
                 <RemoteDirectoryNewFolderAction controller={c} />
                 <button
                   type="button"
@@ -303,10 +309,21 @@ function MobileBrowse({ controller: c }: { controller: RemoteDirectoryPickerCont
         )}
       </div>
 
-      {/* Drives (Windows) */}
-      {c.roots?.drives && c.roots.drives.length > 1 ? (
+      {/* Favorites, and the drives of a Windows machine */}
+      {c.favorites.length > 0 || drives.length > 1 ? (
         <div {...stylex.props(surface.drives)}>
-          {c.roots.drives.map((drive) => (
+          {c.favorites.map((path) => (
+            <button
+              key={path}
+              type="button"
+              onClick={() => c.navigate(path)}
+              {...stylex.props(surface.drive)}
+            >
+              <Star {...stylex.props(surface.driveGlyph, styles.starred)} />
+              {getBrowseFolderName(path)}
+            </button>
+          ))}
+          {(drives.length > 1 ? drives : []).map((drive) => (
             <button
               key={drive}
               type="button"
@@ -416,6 +433,29 @@ function MobileBrowse({ controller: c }: { controller: RemoteDirectoryPickerCont
         </Button>
       </div>
     </>
+  );
+}
+
+/** Keeps the open folder among the favorites listed above the folders. */
+function MobileFavoriteButton({ controller: c }: { controller: RemoteDirectoryPickerController }) {
+  const { t } = useTranslation();
+  const path = c.current?.path;
+  const favorite = path !== undefined && c.isFavorite(path);
+  return (
+    <button
+      type="button"
+      disabled={path === undefined}
+      aria-pressed={favorite}
+      aria-label={
+        favorite
+          ? t('localProjects.explorer.removeFavorite', 'Remove from favorites')
+          : t('localProjects.explorer.addFavorite', 'Add to favorites')
+      }
+      onClick={() => path !== undefined && c.toggleFavorite(path)}
+      {...stylex.props(surface.pathEditButton)}
+    >
+      <Star {...stylex.props(surface.pathEditGlyph, favorite && styles.starred)} />
+    </button>
   );
 }
 

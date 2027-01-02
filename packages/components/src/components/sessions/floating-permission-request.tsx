@@ -43,8 +43,19 @@ import {
   type PermissionQuestionKind,
   type PermissionRequest,
 } from '@/lib/permission-request-presentation';
+import {
+  clearAskUserQuestionDraft,
+  formatRecoveredQuestionDraftText,
+  getAskUserQuestionDraft,
+  hasRecoverableQuestionDraftText,
+  markAskUserQuestionDraftEngaged,
+  setAskUserQuestionDraft,
+} from '@/lib/ask-user-question-drafts';
+import { restorePendingSendDraftToSessionCaches } from './session-chat-input-area';
 import { AskUserQuestionCard } from './ask-user-question-card';
 import {
+  findPendingAsyncAskUserQuestions,
+  findPendingAskUserQuestions,
   findPendingPermissions,
   hasPendingAskUserQuestion,
   hasPendingPermissionRequest,
@@ -723,6 +734,8 @@ export interface FloatingPermissionRequestProps {
     outcome: Parameters<ReturnType<typeof usePermissionResponse>['respondToPermission']>[2],
     turnId?: string
   ) => void;
+  /** Recover non-secret typed text when a question closes before user submit/cancel. */
+  onRecoveredDraft?: (text: string) => void;
   /** Mobile session drawers render outside the workspace keyboard padding. */
   liftAboveKeyboard?: boolean;
   sessionId: SessionId;
@@ -754,6 +767,7 @@ export function FloatingPermissionRequest({
   interactions,
   onRespond,
   onResolved,
+  onRecoveredDraft,
   liftAboveKeyboard = false,
   sessionId,
   sessionStatus,
@@ -767,12 +781,80 @@ export function FloatingPermissionRequest({
   const askQuestionScrollRef = useRef<HTMLDivElement>(null);
   const [sending, setSending] = useState<Sending>(null);
   const [sendError, setSendError] = useState<SendError>(null);
+  const resolvedByUserRef = useRef<Set<string>>(new Set());
+  const prevPendingQuestionsRef = useRef<{ sessionId: SessionId; requestIds: Set<string> }>({
+    sessionId,
+    requestIds: new Set(),
+  });
 
   const pendingList = useMemo(() => {
     if (interactions) return interactions.pending;
-    if (!isSessionActiveForPendingRequests(sessionStatus)) return [];
+    if (!isSessionActiveForPendingRequests(sessionStatus)) {
+      return sessionStatus?.type === 'idle' ? findPendingAsyncAskUserQuestions(sessionHistory) : [];
+    }
     return findPendingPermissions(sessionHistory);
   }, [interactions, sessionStatus, sessionHistory]);
+
+  const currentQuestionIds = useMemo(
+    () =>
+      new Set(
+        pendingList
+          .filter((entry): entry is PendingAskUserQuestion => entry.askQuestionMeta !== null)
+          .map((entry) => entry.permission.requestId)
+      ),
+    [pendingList]
+  );
+
+  useEffect(() => {
+    const prev = prevPendingQuestionsRef.current;
+    if (prev.sessionId !== sessionId) {
+      prevPendingQuestionsRef.current = { sessionId, requestIds: new Set(currentQuestionIds) };
+      return;
+    }
+    if (interactions && (interactions.loading || interactions.failed)) {
+      return;
+    }
+    const disappeared = [...prev.requestIds].filter((id) => !currentQuestionIds.has(id));
+    const nextRequestIds = new Set(currentQuestionIds);
+    if (disappeared.length > 0) {
+      const stillPendingInHistory = !interactions
+        ? new Set(
+            findPendingAskUserQuestions(sessionHistory).map((entry) => entry.permission.requestId)
+          )
+        : null;
+      for (const reqId of disappeared) {
+        const userKey = `${sessionId}:${reqId}`;
+        if (resolvedByUserRef.current.has(userKey)) {
+          resolvedByUserRef.current.delete(userKey);
+          clearAskUserQuestionDraft(sessionId, reqId);
+          continue;
+        }
+        if (stillPendingInHistory?.has(reqId)) {
+          nextRequestIds.add(reqId);
+          continue;
+        }
+        const stored = getAskUserQuestionDraft(sessionId, reqId);
+        if (!stored) continue;
+        clearAskUserQuestionDraft(sessionId, reqId);
+        if (!hasRecoverableQuestionDraftText(stored.meta, stored.drafts)) continue;
+        const text = formatRecoveredQuestionDraftText(stored.meta, stored.drafts);
+        if (!text) continue;
+        if (onRecoveredDraft) {
+          onRecoveredDraft(text);
+        } else {
+          restorePendingSendDraftToSessionCaches(sessionId, {
+            text,
+            mentions: [],
+            images: [],
+            files: [],
+            commentReferences: [],
+            visualAnnotationReferences: [],
+          });
+        }
+      }
+    }
+    prevPendingQuestionsRef.current = { sessionId, requestIds: nextRequestIds };
+  }, [currentQuestionIds, interactions, onRecoveredDraft, sessionHistory, sessionId]);
 
   useKeyboardAwareScrollIntoView(askQuestionScrollRef);
 
@@ -788,9 +870,11 @@ export function FloatingPermissionRequest({
       outcome: Parameters<typeof respondToPermission>[2]
     ) => {
       if (!isReady || sending) return;
+      const userKey = `${sessionId}:${entry.permission.requestId}`;
       onRespond?.();
       setSending({ requestId: requestKey(entry), optionId });
       setSendError(null);
+      resolvedByUserRef.current.add(userKey);
       try {
         if (interactions) await interactions.respond(entry, outcome);
         else
@@ -798,6 +882,7 @@ export function FloatingPermissionRequest({
             turnId: entry.turnId,
             prompt: extractPermissionResponsePrompt(entry.toolCall) ?? null,
           });
+        clearAskUserQuestionDraft(sessionId, entry.permission.requestId);
         onResolved?.(
           entry.permission.requestId,
           entry.askQuestionMeta !== null ? 'elicitation' : 'permission',
@@ -805,6 +890,7 @@ export function FloatingPermissionRequest({
           entry.turnId
         );
       } catch (error) {
+        resolvedByUserRef.current.delete(userKey);
         console.error('Failed to respond to permission request:', error);
         setSendError({
           requestId: requestKey(entry),
@@ -920,12 +1006,15 @@ export function FloatingPermissionRequest({
                   inert={!isCurrent}
                 >
                   <QuestionRequest
+                    sessionId={sessionId}
                     entry={entry}
                     isReady={isReady && isCurrent}
                     sendingOptionId={
                       sending?.requestId === requestKey(entry) ? sending.optionId : null
                     }
                     error={sendError?.requestId === requestKey(entry) ? sendError.message : null}
+                    isHeld={interactions?.isHeld(entry) ?? false}
+                    onHold={interactions?.hold}
                     onRespond={respond}
                   />
                 </div>
@@ -974,16 +1063,22 @@ const getOptionIdByKind = (
 ): string | null => options.find(predicate)?.optionId ?? null;
 
 function QuestionRequest({
+  sessionId,
   entry,
   isReady,
   sendingOptionId,
   error,
+  isHeld,
+  onHold,
   onRespond,
 }: {
+  sessionId: SessionId;
   entry: PendingAskUserQuestion;
   isReady: boolean;
   sendingOptionId: string | null;
   error: string | null;
+  isHeld: boolean;
+  onHold?: (entry: PendingPermission) => void;
   onRespond: (
     entry: PendingPermission,
     optionId: string,
@@ -991,6 +1086,7 @@ function QuestionRequest({
   ) => Promise<void>;
 }) {
   const { permission, askQuestionMeta: meta } = entry;
+  const stored = getAskUserQuestionDraft(sessionId, permission.requestId);
   const { answerOptionId, cancelOptionId } = useMemo(() => {
     const options = permission.options;
     const answer =
@@ -1018,6 +1114,23 @@ function QuestionRequest({
         isReady,
         disabled: false,
         error,
+        initialDrafts: stored?.drafts,
+        initialPageIndex: stored?.pageIndex,
+        autoResolvePaused: Boolean(stored?.engaged || isHeld),
+        onDraftsChange: (drafts, pageIndex) => {
+          setAskUserQuestionDraft(sessionId, permission.requestId, {
+            sessionId,
+            requestId: permission.requestId,
+            meta,
+            drafts: [...drafts],
+            pageIndex,
+            engaged: true,
+          });
+        },
+        onUserActivity: () => {
+          markAskUserQuestionDraftEngaged(sessionId, permission.requestId, meta);
+          onHold?.(entry);
+        },
         isPendingSubmit: sendingOptionId !== null && sendingOptionId === answerOptionId,
         isPendingCancel: sendingOptionId !== null && sendingOptionId === cancelOptionId,
         onSubmit: (answers: AskUserQuestionAnswers) => {

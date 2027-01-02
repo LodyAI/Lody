@@ -4,10 +4,12 @@ import {
   ACP_FAST_MODE_VALUE_FAST,
   ACP_PLAN_PERMISSION_MODE_ID,
   ACP_REASONING_EFFORT_CONFIG_ID,
+  ACP_THOUGHT_LEVEL_CATEGORY,
   isAcpFastModeConfigId,
   isAcpNormalSpeedAlias,
   isAcpPlanModeConfigOption,
   isAcpThoughtLevelConfigOption,
+  isPerModelControlConfigId,
   isSensitiveAcpConfigOptionId,
   type ACPSessionId,
   type AcpConfigOptionValue,
@@ -50,6 +52,7 @@ function shouldSkipFableFastModeDisable(args: {
 
 type LiveConfigOption = {
   id: string;
+  category?: string | null;
   type?: string;
   currentValue?: unknown;
   options?: ReadonlyArray<{ value?: string; options?: ReadonlyArray<{ value?: string }> }>;
@@ -154,7 +157,9 @@ export type AcpSessionRunConfigApplyResult = {
 };
 
 function isCodexOrClaudeRunConfig(config: AcpSessionRunConfig): boolean {
-  return config.agentType === 'codex' || config.agentType === 'claude';
+  return (
+    config.agentType === 'codex' || config.agentType === 'claude' || config.agentType === 'sorbet'
+  );
 }
 
 function isKnownRunConfigOption(
@@ -163,8 +168,11 @@ function isKnownRunConfigOption(
 ): boolean {
   if (
     configId === ACP_REASONING_EFFORT_CONFIG_ID ||
+    configId === ACP_THOUGHT_LEVEL_CATEGORY ||
+    isPerModelControlConfigId(configId) ||
     isAcpFastModeConfigId(configId) ||
-    isAcpPlanModeConfigOption({ id: configId })
+    isAcpPlanModeConfigOption({ id: configId }) ||
+    isAcpThoughtLevelConfigOption({ id: configId })
   ) {
     return true;
   }
@@ -313,6 +321,39 @@ export async function applyAcpSessionRunConfig(args: {
     }
     const value = resolvedFast.value;
     const liveOption = liveConfigOptions.find((option) => option.id === configId);
+    if (
+      config.agentType === 'sorbet' &&
+      !hasPendingConfigUpdates() &&
+      liveConfigOptions.length > 0
+    ) {
+      if (
+        !liveOption &&
+        (configId === ACP_THOUGHT_LEVEL_CATEGORY ||
+          isPerModelControlConfigId(configId) ||
+          isAcpThoughtLevelConfigOption({ id: configId }))
+      ) {
+        logger.debug(
+          `[${sessionId}] Skipping unadvertised Sorbet thought_level option ${configId}=${formatAcpConfigValueForLog(configId, value)}`
+        );
+        continue;
+      }
+      if (
+        liveOption?.type === 'select' &&
+        typeof value === 'string' &&
+        isAcpThoughtLevelConfigOption({
+          id: liveOption.id,
+          category: liveOption.category ?? undefined,
+        })
+      ) {
+        const allowed = collectLiveSelectOptionValues(liveOption);
+        if (allowed.size > 0 && !allowed.has(value)) {
+          logger.debug(
+            `[${sessionId}] Skipping unsupported Sorbet thought_level rung ${configId}=${formatAcpConfigValueForLog(configId, value)}`
+          );
+          continue;
+        }
+      }
+    }
     if (
       !modeChanged &&
       !modelChanged &&

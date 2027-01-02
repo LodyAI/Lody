@@ -4,13 +4,11 @@ import type { SessionAttachmentDraft } from './session-attachment-draft';
 import type { UserTurnSend } from './session-send-delivery';
 
 /**
- * A send held in renderer memory because its attachments are still being
- * prepared, or because an earlier held send of the same conversation is. Nothing
- * of it exists in the synchronized documents until it is written, and nothing
- * persists it: closing the window loses it (the page asks first).
+ * A local input as displayed by the renderer. Unprepared attachments are
+ * held in memory. The input store can persist prepared messages and edits.
  */
 export type PendingSessionSend = UserTurnSend & {
-  /** The user turn id (`entry.id`). */
+  /** The input ID, or the local operation ID for an edit of an existing input. */
   id: string;
   workspaceId: string;
   /** Machine that runs the conversation; selects local preparation or transfer. */
@@ -19,9 +17,13 @@ export type PendingSessionSend = UserTurnSend & {
   /** Set when preparation or the local write failed; blocks the conversation's FIFO. */
   error?: string;
   sequence: number;
-  /** Frozen backend at admission; ready Roost inputs have a separate durable owner. */
+  /** Captured before attachment preparation. A changed machine cannot renegotiate an admitted input. */
+  owner?: { operationId: string; leaseId?: string };
+  /** Exact actionable body saved in the per-account input store before RPC. */
+  operation?: import('@lody/shared').SessionQueueOperation;
+  /** Frozen backend at admission. */
   historyBackend?: 'loro' | 'roost';
-  inputState?: 'saving' | 'sending' | 'unknown' | 'confirmed';
+  inputState?: 'saving' | 'sending' | 'failed' | 'unknown' | 'confirmed';
   persisted?: boolean;
 };
 

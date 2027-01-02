@@ -16,7 +16,9 @@ each 120 s `initial_sync_timeout` made the aggregate Streams status
 `disconnected`. Recovery then reconnected the whole workspace, rejoined that room,
 rescanned owned Sessions and skipped cloud side effects. The cycle repeated about
 every 121 s until restart. The fix bounds the lifetime of rooms held by those reads
-and stops one failed room from counting as a transport outage.
+and stops one failed room from counting as a transport outage. Large list scans
+also bound how many rooms they can start, so a slow first sync cannot leave one
+subscription per historical Session.
 
 ## Mechanism
 
@@ -61,21 +63,37 @@ protection, so it does not explain the plaintext reports.
    `readSessionDocTransiently` reads a cached or initializing doc in place.
    Otherwise it opens a temporary `SessionDocument` outside `sessions`, under the
    doc's local ownership chain, and destroys it with status preserved. The cloud
-   room is joined outside that wrapper. History waits at most 8 s for the first
-   sync, also on a room an earlier non-waiting read (status) retained; it skips
-   the wait only after one read has already spent its full bound on that room.
-   List and status do not wait. The room is then kept until its first sync
-   completes or `TRANSIENT_DOC_ROOM_RETAIN_MS` (150 s, longer than the 120 s
-   Streams deadline) elapses. Releasing it right after the read would abort every
-   slow first sync, so a large transcript would never reach the replica and a
-   finished turn would keep reporting busy. The retained room shares the renderer
-   bridge registry, so a live `getOrCreateSessionDoc`, a renderer leave and
-   manager cleanup cancel it. A failed wrapper cleanup is logged and never
-   replaces the completed read. The doc stays loaded while a local renderer room
-   or a retained room still uses it. This Machine's own Sessions keep the cached
-   execution doc. A Session whose doc cannot be read degrades only its own item:
-   list falls back to the live presence/RPC state, and status reports that item's
-   original error. Neither fails its siblings or caches the failure.
+   room is reserved before joining and shared with the renderer. The first history
+   read can wait up to 8 s, including time spent joining. A timed-out wait is not
+   repeated on the same bridge. Status and list reads spend no foreground sync
+   wait. The reservation lasts through first sync or 150 s, allowing the 120 s
+   Streams deadline to run. Immediate release repeatedly aborts slow initial
+   syncs and can leave a finished turn looking busy. Live adoption, renderer
+   departure and shutdown cancel the bridge. A late join releases its own lease
+   before checking whether the doc can be evicted. Unloading earlier can cause
+   the SDK to rebind the room. Cleanup errors never replace a completed read.
+4. **A list is an observation, including for this Machine's idle Sessions.**
+   Limiting concurrent reads alone still permits one retained subscription per
+   row. A scan rotates eight remote candidates. Pending bridges count at
+   admission and a full budget starts no queue. An expired join still occupies
+   its slot until the SDK returns. Known-id reads remain independent. While a
+   foreground history read waits, a list can borrow the initialized wrapper.
+   Polling never extends a cached Session's idle lifetime or reopens a retiring one.
+   Its owner stops lending and drains current readers before disposal. Exports
+   share the same lifetime rules but retain normal sync and cleanup errors.
+   Roost receives the read intent on both directory calls so a cached reader
+   cannot silently backfill, renew an idle lease or start unbounded warmups.
+   Live work, a nonempty queue or an unfinished latest assistant suffices. A failed
+   read leaves that item's live evidence intact.
+5. **Cache the busy bit only with a verifiable version.** A live Loro doc must
+   have no pending transaction and the same op count and frontiers before and
+   after reading. An unowned plaintext SQLite snapshot needs the same digest
+   and no incremental rows. Overlapping reads of that exact snapshot share work.
+   On settlement keep only the bit and discard failures. A cache miss reads
+   the base and updates in one transaction.
+   A sibling process can append without changing either Session metadata or
+   the base digest. Reusing an idle in-memory doc can miss that write. Encrypted,
+   native and Roost storage retain their own read boundaries.
 
 ## Alternatives
 
@@ -100,11 +118,11 @@ protection, so it does not explain the plaintext reports.
 
 - After 5 idle minutes, the first catalog read reports `catalog_syncing` again
   until the new reader reaches its baseline.
-- List and status for another Machine's Session answer from the replica as it
-  is; the retained room refreshes it for the next read. Liveness still comes from
-  presence and the owner's RPC snapshot.
-- A room that never syncs is joined again by each later read and released after
-  150 s. Its failures stay `rooms-degraded` and do not affect the machine.
+- A cold replica may be stale until another scan selects it or a direct read
+  refreshes it. Every request re-evaluates live state and authorization. The list
+  budget limits opportunistic joins only, so explicit reads and active Sessions
+  can raise the total room count above eight.
+- A failed individual room remains `rooms-degraded` and can be retried after release.
 - Why some rooms never finish their initial sync from another machine
   (server, proxy or room data) is not addressed here.
 
@@ -127,5 +145,9 @@ protection, so it does not explain the plaintext reports.
   a failed wrapper cleanup keeps the completed read; adopting the doc releases a
   retained room; one unreadable Session leaves list and status siblings intact
   and recovers on the next call.
-- Not verified against live Streams with a stalled room. The renderer-protection
-  branch of the retained room is covered by review, not by a test.
+  It also exercises concurrent scans, a direct read at capacity, late join
+  takeover and writes through a second SQLite connection.
+- `apps/cli/src/session/roost-remote-read-sync.test.ts` exercises warmup admission,
+  idle expiry and nonblocking paging on an already-open partial replica.
+- The tests control the network boundary. Live Streams performance and end-to-end
+  recovery on two physical machines remain unverified.

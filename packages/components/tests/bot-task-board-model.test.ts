@@ -11,6 +11,8 @@ import {
   advanceBotUnreadTracker,
   advanceBotUnreadTrackers,
   buildBotTaskBoard,
+  buildBotTaskBoardSections,
+  buildBotTaskMemberTree,
   countBotNeedsYouTasks,
   EMPTY_BOT_UNREAD_TRACKER,
   extractBotTaskLatestContext,
@@ -22,6 +24,8 @@ import {
   resolveOwnerSessionForPullRequest,
   summarizeBotTaskBoardPullRequests,
 } from '../src/components/bot/bot-task-board-model';
+import { buildSidebarParentLookup } from '../src/lib/session-opened-by-tree';
+import type { BotTaskTreeNode } from '../src/components/bot/bot-task-board-model';
 import type { ConversationView } from '../src/lib/conversation-view';
 import { buildChildSessionsByParent } from '../src/components/sessions/session-list-rows';
 import { extractActiveSessionIdFromPathname } from '../src/inbox/sources/shared';
@@ -896,5 +900,158 @@ describe('project board', () => {
     expect(formatBotTaskPreviewText('# Title\n\nSee [PR #12](https://example.com) `ok`')).toBe(
       'Title See PR #12 ok'
     );
+  });
+});
+
+describe('task tree', () => {
+  const RUNNING = { type: 'running' } as SessionStatus;
+  const worker = (id: string, overrides: Partial<SessionMeta> = {}) =>
+    session(id, { ...openedByCoord(), lastMessageAt: 100, ...overrides });
+  const openedBy = (opener: string, id: string, overrides: Partial<SessionMeta> = {}) =>
+    session(id, { openedBySessionId: opener as SessionId, lastMessageAt: 100, ...overrides });
+
+  /** `worker(child(grandchild) sibling)`, in display order. */
+  const outline = (nodes: readonly BotTaskTreeNode[]): string =>
+    nodes
+      .map((node) => node.id + (node.children.length > 0 ? `(${outline(node.children)})` : ''))
+      .join(' ');
+
+  function sections(
+    sessions: SessionMeta[],
+    { known = sessions, ...options }: BoardOptions & { known?: SessionMeta[] } = {}
+  ) {
+    const all = [coordinator, ...sessions];
+    const result = buildBotTaskBoardSections(
+      board(all, {
+        hostedSessionIds: new Set(all.map((item) => item.id)),
+        parentLookup: buildSidebarParentLookup([coordinator, ...known]),
+        ...options,
+      })
+    );
+    return Object.fromEntries(
+      Object.entries(result).flatMap(([name, nodes]) =>
+        nodes.length > 0 ? [[name, outline(nodes)]] : []
+      )
+    );
+  }
+
+  it('nests what a Worker opened at every level and ranks a tree by its freshest task', () => {
+    expect(
+      sections([
+        worker('old'),
+        worker('recent', { lastMessageAt: 200 }),
+        openedBy('old', 'child', { lastMessageAt: 150 }),
+        openedBy('old', 'sibling', { lastMessageAt: 140 }),
+        openedBy('child', 'grandchild', { lastMessageAt: 300 }),
+      ])
+    ).toEqual({ review: 'old(child(grandchild) sibling) recent' });
+  });
+
+  it('follows the current parent, not the creator', () => {
+    expect(
+      sections([
+        worker('a', { lastMessageAt: 300 }),
+        worker('b', { lastMessageAt: 200 }),
+        openedBy('a', 'detached', { parentConversationId: null }),
+        openedBy('a', 'moved', { parentConversationId: 'b' as SessionId }),
+      ])
+    ).toEqual({ review: 'a b(moved) detached' });
+  });
+
+  it('maps a Tab to its owner, passes over archived ancestors and never drops an orphan', () => {
+    const active = [
+      worker('a', { lastMessageAt: 300 }),
+      openedBy('a-tab', 'from-tab'),
+      openedBy('archived', 'under-archived'),
+      openedBy('deleted', 'orphan', { lastMessageAt: 90 }),
+    ];
+    expect(
+      sections(active, {
+        known: [
+          ...active,
+          session('a-tab', { parentSessionId: 'a' as SessionId }),
+          openedBy('a', 'archived', { isArchived: true }),
+        ],
+        hostedSessionIds: new Set(active.map((item) => item.id)),
+      })
+    ).toEqual({ review: 'a(from-tab under-archived) orphan' });
+  });
+
+  it('degrades a cycle to top-level tasks and keeps what hangs off it', () => {
+    expect(
+      sections([
+        worker('a', { parentConversationId: 'b' as SessionId, lastMessageAt: 300 }),
+        worker('b', { parentConversationId: 'a' as SessionId, lastMessageAt: 200 }),
+        openedBy('b', 'child'),
+      ])
+    ).toEqual({ review: 'a b(child)' });
+  });
+
+  it('stands a tree in the section of its most urgent task without changing any task', () => {
+    const sessions = [
+      worker('calm'),
+      worker('busy', { lastMessageAt: 90 }),
+      openedBy('busy', 'running'),
+      worker('asked', { lastMessageAt: 80 }),
+      openedBy('asked', 'asking'),
+    ];
+    const live = { running: RUNNING, asking: { type: 'requestPermission' } as SessionStatus };
+    expect(sections(sessions, { live })).toEqual({
+      needsYou: 'asked(asking)',
+      working: 'busy(running)',
+      review: 'calm',
+    });
+    const flat = board([coordinator, ...sessions], {
+      live,
+      hostedSessionIds: new Set(sessions.map((item) => item.id)),
+    });
+    expect(ids(flat.review)).toEqual(['calm', 'busy', 'asked']);
+  });
+
+  it('lists accepted tasks apart and lets their open sub-tasks stand on their own', () => {
+    const accepted = { isArchived: true, botTaskAcceptedAt: 500 } as const;
+    expect(
+      sections([
+        worker('open'),
+        openedBy('open', 'accepted-child', accepted),
+        worker('done', { ...accepted, lastMessageAt: 90 }),
+        openedBy('done', 'done-child', { ...accepted, lastMessageAt: 80 }),
+        openedBy('done', 'still-open', { lastMessageAt: 70 }),
+      ])
+    ).toEqual({ review: 'open still-open', accepted: 'accepted-child done(done-child)' });
+  });
+
+  it('marks a failed turn until the user has seen it, as the Sidebar does', () => {
+    const failed = { lastHandledUserMsgId: 'u1', lastFailedUserMsgId: 'u1' } as const;
+    const rows = board([
+      coordinator,
+      worker('unseen', failed),
+      worker('seen', { ...failed, lastSeenFailedUserMsgId: 'u1' }),
+    ]).review;
+    expect(
+      Object.fromEntries(rows.map((row) => [row.workItemId, row.members[0]!.hasUnseenFailedTurn]))
+    ).toEqual({ unseen: true, seen: false });
+    expect(rows.every((row) => row.hasFailedTurn)).toBe(true);
+  });
+
+  it('keeps a task that spans several parents whole, and trees members of one task', () => {
+    const sessions = [
+      worker('a', { lastMessageAt: 300 }),
+      worker('b', { lastMessageAt: 200 }),
+      openedBy('a', 'x1', { workItemId: 'mixed' }),
+      openedBy('b', 'x2', { workItemId: 'mixed' }),
+      openedBy('a', 'y1', { workItemId: 'same' }),
+      openedBy('y1', 'y2', { workItemId: 'same' }),
+    ];
+    expect(sections(sessions)).toEqual({ review: 'a(same) b mixed' });
+    const same = board([coordinator, ...sessions], {
+      hostedSessionIds: new Set(sessions.map((item) => item.id)),
+    }).review.find((row) => row.workItemId === 'same')!;
+    expect(
+      buildBotTaskMemberTree(same.members).map(({ member, depth }) => [member.session.id, depth])
+    ).toEqual([
+      ['y1', 0],
+      ['y2', 1],
+    ]);
   });
 });

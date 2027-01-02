@@ -1,6 +1,7 @@
 import type { SessionFileRoot } from '@lody/shared';
 import { type IssuePRMention, type ProjectRef, type SessionProjectRun } from '@lody/shared';
 import {
+  LODY_GENUI_INSTRUCTIONS,
   LODY_HELP_INSTRUCTIONS,
   LODY_PR_LINK_GUIDANCE,
   LODY_PR_LINK_GUIDANCE_WITHOUT_GH_SHIM,
@@ -78,7 +79,7 @@ export const CLOUD_MACHINE_SYSTEM_INSTRUCTIONS = `
     - Use \`lody_schedule\` for future or recurring tasks instead of background \`sleep\` loops.
     - For a detached short-lived process that must stay awake past the turn (e.g. a brief dev server preview), wrap it with \`lody cloud-keepalive --for <duration> -- <command>\` (max \`2h\`; releases immediately on exit).`;
 
-const LODY_MCP_TOOLS_REMINDER = `\n\nUse the available Lody MCP tools when relevant. ${LODY_HELP_INSTRUCTIONS}`;
+const LODY_MCP_TOOLS_REMINDER = `\n\nUse the available Lody MCP tools when relevant. ${LODY_HELP_INSTRUCTIONS} ${LODY_GENUI_INSTRUCTIONS}`;
 export const buildPrompt = (
   prompt: string,
   project?: ProjectRef,

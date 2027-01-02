@@ -9,6 +9,13 @@ Roles). Before saving a catalog row, follow the durability rule in
 Lody Agent connections, Sorbet endpoints and [the harness surface](../harness/AGENTS.md)
 follow [Lody Agent setup](README.md#lody-agent-setup).
 
+## Workspace identity
+
+- The server's active workspace can lag behind the route. In cloud composition, a page that
+  shows or acts on `useOrganization().activeOrganization` first matches its slug to
+  `useWorkspaceRouteTargetSlug()`, withholds data and actions until then, and renders
+  `WorkspaceSwitchRecovery` ([why](README.md#loading-settings)).
+
 ## Layout and components
 
 - Desktop overlay close is `absolute` on the RIGHT pane only (equal `top`/`right`

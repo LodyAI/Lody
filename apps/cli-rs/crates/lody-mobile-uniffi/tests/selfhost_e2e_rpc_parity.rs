@@ -12,6 +12,10 @@
 //! `LODY_PARITY_RUST_BIN` and `LODY_SCRIPTED_ACP_BIN` select prebuilt binaries.
 #![allow(clippy::disallowed_methods)]
 
+#[path = "support/selfhost.rs"]
+mod selfhost;
+use selfhost::{call, command, must, saved_config, send_turn, session_raw};
+
 use lody_mobile_uniffi::{
     MobileAuthBridge, MobileClientError, MobileClientEvent, MobileEventListener,
     MobileKekCustodyBridge, MobileLodyClient, MobileProductionConfig,
@@ -232,34 +236,6 @@ impl Checks {
             self.0.push(format!("{label}: {detail}"));
         }
     }
-}
-
-fn call(client: &MobileLodyClient, method: &str, params: Value) -> Result<Value, String> {
-    client
-        .runtime_call(method.into(), params.to_string())
-        .map(|raw| serde_json::from_str(&raw).expect("reply json"))
-        .map_err(|e| format!("{e:?}"))
-}
-
-fn must(client: &MobileLodyClient, method: &str, params: Value) -> Value {
-    call(client, method, params).unwrap_or_else(|e| panic!("{method} failed: {e}"))
-}
-
-fn command(client: &MobileLodyClient, cmd: Value) -> Result<Value, String> {
-    let raw = client
-        .execute_json(json!({ "schemaVersion": 1, "command": cmd }).to_string())
-        .map_err(|e| format!("{e:?}"))?;
-    Ok(serde_json::from_str::<Value>(&raw).expect("command reply")["reply"]["data"].clone())
-}
-
-/// The raw session document and Meta fields exactly as persisted in the Repo.
-fn session_raw(client: &MobileLodyClient, ws: &str, sid: &str) -> Value {
-    command(
-        client,
-        json!({ "domain": "session", "action": "get", "workspace_id": ws,
-                "session_id": sid, "payload": {} }),
-    )
-    .unwrap_or_else(|e| panic!("session get {sid}: {e}"))
 }
 
 fn attach(client: &MobileLodyClient, events: &Events, ws: &str, generation: u64) {
@@ -548,22 +524,16 @@ fn rpc_parity_journey() {
 
     // 5b. sendTurn expands /shortcut:<slug> before writing the user turn.
     let turn_id = "0a1b2c3d-4e5f-4a6b-8c7d-8e9f0a1b2c01";
-    let sent = call(
+    let sent = send_turn(
         &client,
-        "sendTurn",
         json!({ "sessionId": sid_proj, "machineId": machine, "id": turn_id,
                 "text": "Please /shortcut:g2b-greet" }),
     );
     let expanded = events.try_wait(|| {
         let raw = session_raw(&client, &ws, sid_proj);
-        let text = raw["doc"]["history"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .chain(raw["doc"]["mq"].as_array().into_iter().flatten())
-            .find(|e| e["id"] == turn_id || e["userTurnId"] == turn_id)
-            .map(Value::to_string)?;
-        Some(text)
+        saved_config(&raw, turn_id)?["prompt"]
+            .as_str()
+            .map(str::to_owned)
     });
     checks.check(
         "sendTurn expands /shortcut:<slug> into the shortcut prompt",

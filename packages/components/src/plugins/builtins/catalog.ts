@@ -1,7 +1,9 @@
+import { FEEDBACK_TRIAGE_MANIFEST } from '@lody/shared/plugins/feedback-triage';
 import worktrees from './worktrees';
 import instabox from './instabox';
 import inlineAttachments from './inline-attachments';
 import pulse from './pulse';
+import feedbackTriage from './feedback-triage';
 import { aquaManifest } from './aqua';
 import type { ClientCatalogInstallation } from '../client-host-provider';
 import { builtinDigest } from './manifest-text';
@@ -20,6 +22,7 @@ const BUILTIN_DEFAULT_ENABLED: Readonly<Record<string, boolean>> = Object.freeze
   'inline-attachments': false,
   pulse: false,
   instabox: false,
+  'feedback-triage': false,
 });
 
 function defaultBuiltinEnabled(pluginId: string): boolean {
@@ -248,5 +251,6 @@ export function builtinClientCatalog(
       },
       { definition: pulse }
     ),
+    builtin(FEEDBACK_TRIAGE_MANIFEST, { definition: feedbackTriage }),
   ];
 }

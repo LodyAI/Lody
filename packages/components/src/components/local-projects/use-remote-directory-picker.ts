@@ -9,6 +9,7 @@ import type {
 } from '@lody/shared';
 import type { AddLocalProjectResult } from '@/lib/local-project-import';
 import { filterFuzzyOptions } from '@/lib/fuzzy-option-filter';
+import { useFolderFavorites } from '@/atoms/folder-favorites';
 import { LOCAL_AGENT_DISABLED_ERROR_CODE } from '@/lib/local-agent-enable';
 
 /**
@@ -74,6 +75,12 @@ export interface RemoteDirectoryPickerArgs {
   /** Folder to open first; the home folder when absent or unreadable. */
   initialPath?: string | null;
   ops: RemoteDirectoryOps;
+  /**
+   * This computer, when the host can open the operating system's own folder
+   * dialog for it. Choosing it closes the picker and calls `open` instead of
+   * browsing.
+   */
+  systemPicker?: { machineId: MachineId; open: () => void } | null;
   onAdded: (info: {
     machineId: MachineId;
     localProjectId: LocalProjectId;
@@ -113,25 +120,6 @@ export function splitBreadcrumbs(
   return crumbs;
 }
 
-/**
- * Split a path into a truncatable `head` and an always-visible `tail` (the last
- * two segments), so the footer can ellipsize the prefix while keeping the folder
- * name and its parent readable. Derived from `splitBreadcrumbs` output so the
- * root/separator handling stays consistent with the breadcrumb bar; `tail` is a
- * literal suffix of the full path, so `head + tail` reconstructs it exactly.
- */
-export function splitPathForTailPriority(
-  crumbs: { label: string; path: string }[],
-  sep: '/' | '\\'
-): { head: string; tail: string } {
-  if (crumbs.length === 0) return { head: '', tail: '…' };
-  const fullPath = crumbs[crumbs.length - 1].path;
-  const segments = crumbs.slice(1).map((crumb) => crumb.label);
-  if (segments.length === 0) return { head: '', tail: crumbs[0].label };
-  const tail = segments.slice(-2).join(sep);
-  return { head: fullPath.slice(0, fullPath.length - tail.length), tail };
-}
-
 function trimTrailingSeparators(fullPath: string): string {
   const trimmed = fullPath.replace(/[\\/]+$/, '');
   if (!trimmed) return fullPath.slice(0, 1);
@@ -143,6 +131,21 @@ export function isSameBrowsePath(left: string, right: string, sep: '/' | '\\'): 
   const a = trimTrailingSeparators(left);
   const b = trimTrailingSeparators(right);
   return sep === '\\' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+/** `~` is the shell's name for the home folder; the host only takes real paths. */
+export function expandHomePath(value: string, homeDir: string, sep: '/' | '\\'): string {
+  if (value === '~') return homeDir;
+  const next = value.charAt(1);
+  if (value.charAt(0) !== '~' || !(next === '/' || next === sep)) return value;
+  return `${homeDir.replace(/[\\/]+$/, '')}${sep}${value.slice(2)}`;
+}
+
+/** What a folder is called on its own: its last segment, or the root itself. */
+export function getBrowseFolderName(fullPath: string): string {
+  const trimmed = trimTrailingSeparators(fullPath);
+  const index = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  return trimmed.slice(index + 1) || trimmed;
 }
 
 export function getBrowseParentPath(fullPath: string): string {
@@ -288,6 +291,29 @@ export function mergeRemoteDirectoryPage(
   return { ...page, entries: [...current.entries, ...page.entries] };
 }
 
+/** The folders a fresh account already has, in the order file managers list them. */
+const COMMON_HOME_FOLDERS = ['Desktop', 'Documents', 'Downloads'] as const;
+
+export type RemoteDirectoryPlace = { path: string; name: string };
+
+/** The common folders that exist in `listing`, a listing of the home folder. */
+function findCommonHomeFolders(listing: LocalProjectBrowseDirectoryResult): RemoteDirectoryPlace[] {
+  return COMMON_HOME_FOLDERS.flatMap((name) => {
+    const entry = listing.entries.find((item) => item.name === name && !item.error);
+    return entry ? [{ path: entry.absolutePath, name }] : [];
+  });
+}
+
+/** Folders visited on one machine, oldest first, and the one on screen. */
+type BrowseHistory = { paths: readonly string[]; index: number };
+const EMPTY_HISTORY: BrowseHistory = { paths: [], index: -1 };
+
+function pushHistory(history: BrowseHistory, path: string): BrowseHistory {
+  if (history.paths[history.index] === path) return history;
+  const paths = [...history.paths.slice(0, history.index + 1), path];
+  return { paths, index: paths.length - 1 };
+}
+
 /**
  * Shared state machine for the add-local-project flow (machine select →
  * directory browse → confirm). The desktop dialog and the mobile sheet render
@@ -299,6 +325,7 @@ export function useRemoteDirectoryPicker({
   initialMachineId,
   initialPath,
   ops,
+  systemPicker,
   onAdded,
   onLocateRegistered,
   onClose,
@@ -314,7 +341,9 @@ export function useRemoteDirectoryPicker({
   const [browseError, setBrowseError] = useState<{ code?: string; message: string } | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const [editingPath, setEditingPath] = useState(false);
-  const [pathDraft, setPathDraft] = useState('');
+  const [pathDraft, setPathDraftText] = useState('');
+  /** The path on screen is the user's own text, not the open folder's. */
+  const [pathTyped, setPathTyped] = useState(false);
   const [adding, setAdding] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
   const [newFolderOpen, setNewFolderOpen] = useState(false);
@@ -325,6 +354,12 @@ export function useRemoteDirectoryPicker({
   // A query belongs to the folder it was typed in: once the listing shows
   // another folder, the stored query no longer applies and reads as empty.
   const [entryFilter, setEntryFilter] = useState<{ path: string; query: string } | null>(null);
+  const [history, setHistory] = useState<BrowseHistory>(EMPTY_HISTORY);
+  const [homePlaces, setHomePlaces] = useState<readonly RemoteDirectoryPlace[]>([]);
+  // A selection belongs to the folder it was made in, as a query does.
+  const [selection, setSelection] = useState<{ path: string; entryPath: string } | null>(null);
+  // The folder the last request asked for: what Retry asks for again.
+  const requestedPath = useRef<string | undefined>(undefined);
   const mutationInFlight = useRef(false);
   const initialPathRef = useRef(initialPath);
   initialPathRef.current = initialPath;
@@ -340,11 +375,16 @@ export function useRemoteDirectoryPicker({
     []
   );
 
+  // Identifies one machine's visit, which outlives the requests made in it.
+  const machineLoad = useRef(0);
+  const homeFolder = useRef<{ path: string; sep: '/' | '\\' } | null>(null);
+
   const sep = roots?.pathSeparator ?? '/';
 
   const browseTo = useCallback(
-    async (machineId: MachineId, absolutePath: string | undefined) => {
+    async (machineId: MachineId, absolutePath: string | undefined, historyIndex?: number) => {
       const seq = ++requestSeq.current;
+      requestedPath.current = absolutePath;
       setStatus('loading');
       setBrowseError(null);
       setEditingPath(false);
@@ -368,6 +408,16 @@ export function useRemoteDirectoryPicker({
       // query; arriving anywhere else starts unfiltered, so returning to a
       // folder later never replays a stale filter.
       setEntryFilter((prev) => (prev?.path === listing.path ? prev : null));
+      setSelection(null);
+      setHistory((prev) =>
+        historyIndex === undefined
+          ? pushHistory(prev, listing.path)
+          : { ...prev, index: historyIndex }
+      );
+      const home = homeFolder.current;
+      if (home && isSameBrowsePath(listing.path, home.path, home.sep)) {
+        setHomePlaces(findCommonHomeFolders(listing));
+      }
       setCurrent(listing);
       setStatus('ready');
     },
@@ -377,10 +427,20 @@ export function useRemoteDirectoryPicker({
   const loadMachine = useCallback(
     async (machineId: MachineId) => {
       const seq = ++requestSeq.current;
+      const load = ++machineLoad.current;
       setStatus('loading');
       setBrowseError(null);
+      requestedPath.current = undefined;
+      homeFolder.current = null;
       setCurrent(null);
+      setRoots(null);
       setEntryFilter(null);
+      setSelection(null);
+      setHistory(EMPTY_HISTORY);
+      setHomePlaces([]);
+      setEditingPath(false);
+      setAddError(null);
+      setHomeFolderConfirmPending(false);
       setNewFolderOpen(false);
       setCreateError(null);
       let rootsRes: RemoteDirectoryOpResult<LocalProjectBrowseRootsResult>;
@@ -396,11 +456,10 @@ export function useRemoteDirectoryPicker({
         return;
       }
       setRoots(rootsRes.value);
+      const { homeDir, pathSeparator } = rootsRes.value;
+      homeFolder.current = { path: homeDir, sep: pathSeparator };
       const startPath = initialPathRef.current?.trim();
-      if (
-        startPath &&
-        !isSameBrowsePath(startPath, rootsRes.value.homeDir, rootsRes.value.pathSeparator)
-      ) {
+      if (startPath && !isSameBrowsePath(startPath, homeDir, pathSeparator)) {
         let startRes: RemoteDirectoryOpResult<LocalProjectBrowseDirectoryResult>;
         try {
           startRes = await ops.browseDir(machineId, { absolutePath: startPath });
@@ -409,12 +468,25 @@ export function useRemoteDirectoryPicker({
         }
         if (seq !== requestSeq.current) return;
         if (startRes.ok) {
-          setCurrent(startRes.value);
+          const started = startRes.value;
+          requestedPath.current = startPath;
+          setHistory((prev) => pushHistory(prev, started.path));
+          setCurrent(started);
           setStatus('ready');
+          // The sidebar lists what the home folder holds even when browsing
+          // starts elsewhere. Losing this answer only leaves those rows out.
+          void ops.browseDir(machineId, { absolutePath: homeDir }).then(
+            (homeRes) => {
+              if (homeRes.ok && machineLoad.current === load) {
+                setHomePlaces(findCommonHomeFolders(homeRes.value));
+              }
+            },
+            () => undefined
+          );
           return;
         }
       }
-      await browseTo(machineId, rootsRes.value.homeDir);
+      await browseTo(machineId, homeDir);
     },
     [ops, browseTo]
   );
@@ -443,6 +515,11 @@ export function useRemoteDirectoryPicker({
   const selectMachine = useCallback(
     (machineId: MachineId) => {
       setAwaitedMachineId(null);
+      if (systemPicker?.machineId === machineId) {
+        onClose();
+        systemPicker.open();
+        return;
+      }
       const machine = machines.find((item) => item.id === machineId);
       if (!machine || !canAddProjectsToPickerMachine(machine)) {
         setBlockedMachineId(machineId);
@@ -456,7 +533,7 @@ export function useRemoteDirectoryPicker({
       setPhase('browse');
       void loadMachine(machineId);
     },
-    [loadMachine, machines]
+    [loadMachine, machines, onClose, systemPicker]
   );
 
   useEffect(() => {
@@ -482,6 +559,24 @@ export function useRemoteDirectoryPicker({
     [selectedMachineId, browseTo]
   );
 
+  const canGoForward = history.index >= 0 && history.index < history.paths.length - 1;
+  // After a folder failed to open, back returns to the one still behind it.
+  const canGoBack = status === 'error' ? current !== null : history.index > 0;
+  const goBack = useCallback(() => {
+    if (!selectedMachineId || !canGoBack) return;
+    const index = status === 'error' ? history.index : history.index - 1;
+    void browseTo(selectedMachineId, history.paths[index], index);
+  }, [selectedMachineId, canGoBack, status, history, browseTo]);
+  const goForward = useCallback(() => {
+    if (!selectedMachineId || !canGoForward) return;
+    const index = history.index + 1;
+    void browseTo(selectedMachineId, history.paths[index], index);
+  }, [selectedMachineId, canGoForward, history, browseTo]);
+  const parentPath = current?.parentPath ?? null;
+  const goUp = useCallback(() => {
+    if (selectedMachineId && parentPath) void browseTo(selectedMachineId, parentPath);
+  }, [selectedMachineId, parentPath, browseTo]);
+
   const loadMore = useCallback(async () => {
     if (!selectedMachineId || !current?.truncated || !current.nextCursor) return;
     setLoadingMore(true);
@@ -494,14 +589,28 @@ export function useRemoteDirectoryPicker({
     setCurrent((prev) => mergeRemoteDirectoryPage(prev, res.value));
   }, [selectedMachineId, current, ops]);
 
-  const startEditPath = useCallback(() => {
+  const setPathDraft = useCallback((value: string) => {
+    setPathDraftText(value);
+    setPathTyped(true);
+  }, []);
+
+  const openPathField = useCallback((text: string, typed: boolean) => {
     if (mutationInFlight.current) return;
     setHomeFolderConfirmPending(false);
     setNewFolderOpen(false);
     setCreateError(null);
-    setPathDraft(current?.path ?? '');
+    setPathDraftText(text);
+    setPathTyped(typed);
     setEditingPath(true);
-  }, [current]);
+  }, []);
+
+  // After a path failed to open, the text to correct is that path.
+  const startEditPath = useCallback(
+    () =>
+      openPathField((status === 'error' && requestedPath.current) || (current?.path ?? ''), false),
+    [openPathField, status, current]
+  );
+  const startTypingPath = useCallback((text: string) => openPathField(text, true), [openPathField]);
 
   const cancelEditPath = useCallback(() => setEditingPath(false), []);
 
@@ -509,12 +618,34 @@ export function useRemoteDirectoryPicker({
     const value = pathDraft.trim();
     if (!value || !selectedMachineId) return;
     setEditingPath(false);
-    void browseTo(selectedMachineId, value);
-  }, [pathDraft, selectedMachineId, browseTo]);
+    void browseTo(selectedMachineId, roots ? expandHomePath(value, roots.homeDir, sep) : value);
+  }, [pathDraft, selectedMachineId, roots, sep, browseTo]);
+
+  /** What a folder holds, read beside the browsing and without moving it. */
+  const listFolder = useCallback(
+    async (absolutePath: string) => {
+      if (!selectedMachineId) return null;
+      try {
+        const res = await ops.browseDir(selectedMachineId, {
+          absolutePath: trimTrailingSeparators(absolutePath),
+        });
+        return res.ok ? res.value.entries : null;
+      } catch {
+        return null;
+      }
+    },
+    [selectedMachineId, ops]
+  );
 
   const selectedMachine = machines.find((m) => m.id === selectedMachineId) ?? null;
+  const selectedEntry =
+    (selection && selection.path === current?.path
+      ? current.entries.find((entry) => entry.absolutePath === selection.entryPath)
+      : null) ?? null;
+  // What Add takes: the selected folder, or the open one when none is selected.
+  const targetPath = selectedEntry?.absolutePath ?? current?.path ?? null;
   const isHomeFolder = Boolean(
-    current && roots && isSameBrowsePath(current.path, roots.homeDir, roots.pathSeparator)
+    targetPath && roots && isSameBrowsePath(targetPath, roots.homeDir, roots.pathSeparator)
   );
   const canCreateFolder = Boolean(
     canAddProjectsToPickerMachine(selectedMachine) &&
@@ -526,6 +657,11 @@ export function useRemoteDirectoryPicker({
     !adding &&
     !creating
   );
+  const samePath = useCallback(
+    (left: string, right: string) => isSameBrowsePath(left, right, sep),
+    [sep]
+  );
+  const { favorites, isFavorite, toggleFavorite } = useFolderFavorites(selectedMachineId, samePath);
   const canAddCurrentFolder = Boolean(
     canAddProjectsToPickerMachine(selectedMachine) &&
     selectedMachine?.online &&
@@ -599,10 +735,21 @@ export function useRemoteDirectoryPicker({
     }
   }, [newFolderOpen, current, selectedMachine, canCreateFolder, folderName, ops, browseTo]);
 
-  // Adds the currently-browsed folder directly — there is no separate naming /
-  // confirmation step. The host derives the project name from the path.
+  const selectEntry = useCallback(
+    (entry: LocalProjectBrowseDirectoryEntry | null) => {
+      if (!current || entry?.error === 'unreadable') return;
+      setHomeFolderConfirmPending(false);
+      setAddError(null);
+      setSelection(entry ? { path: current.path, entryPath: entry.absolutePath } : null);
+    },
+    [current]
+  );
+
+  // Adds `targetPath` directly — there is no separate naming / confirmation
+  // step. The host derives the project name from the path.
   const addCurrentFolder = useCallback(async () => {
-    if (!current || !selectedMachineId || !canAddCurrentFolder || mutationInFlight.current) return;
+    if (!targetPath || !selectedMachineId || !canAddCurrentFolder || mutationInFlight.current)
+      return;
     if (isHomeFolder && !homeFolderConfirmPending) {
       setHomeFolderConfirmPending(true);
       return;
@@ -613,7 +760,7 @@ export function useRemoteDirectoryPicker({
     setAddError(null);
     let res: RemoteDirectoryOpResult<AddLocalProjectResult>;
     try {
-      res = await ops.addProject(selectedMachineId, { rootPath: current.path });
+      res = await ops.addProject(selectedMachineId, { rootPath: targetPath });
     } catch (error) {
       res = { ok: false, message: String(error) };
     } finally {
@@ -637,7 +784,7 @@ export function useRemoteDirectoryPicker({
     });
     onClose();
   }, [
-    current,
+    targetPath,
     selectedMachineId,
     canAddCurrentFolder,
     isHomeFolder,
@@ -651,6 +798,7 @@ export function useRemoteDirectoryPicker({
   const back = useCallback(() => {
     // From the directory browser, step back to machine selection.
     requestSeq.current += 1;
+    machineLoad.current += 1;
     setPhase('machine');
     setSelectedMachineId(null);
     setBlockedMachineId(null);
@@ -665,7 +813,7 @@ export function useRemoteDirectoryPicker({
 
   const retry = useCallback(() => {
     if (!selectedMachineId) return;
-    if (current) void browseTo(selectedMachineId, current.path);
+    if (requestedPath.current) void browseTo(selectedMachineId, requestedPath.current);
     else void loadMachine(selectedMachineId);
   }, [selectedMachineId, current, browseTo, loadMachine]);
 
@@ -678,7 +826,9 @@ export function useRemoteDirectoryPicker({
   const entryQuery = current && entryFilter?.path === current.path ? entryFilter.query : '';
   const setEntryQuery = useCallback(
     (query: string) => {
-      if (current) setEntryFilter({ path: current.path, query });
+      if (!current) return;
+      setEntryFilter({ path: current.path, query });
+      setSelection(null);
     },
     [current]
   );
@@ -698,12 +848,25 @@ export function useRemoteDirectoryPicker({
     entryQuery,
     setEntryQuery,
     visibleEntries,
+    homePlaces,
+    favorites,
+    isFavorite,
+    toggleFavorite,
+    selectedEntry,
+    selectEntry,
+    targetPath,
+    canGoBack,
+    canGoForward,
+    goBack,
+    goForward,
+    goUp,
     sep,
     status,
     browseError,
     loadingMore,
     editingPath,
     pathDraft,
+    pathTyped,
     adding,
     addError,
     newFolderOpen,
@@ -724,6 +887,8 @@ export function useRemoteDirectoryPicker({
     entryClick,
     loadMore,
     startEditPath,
+    startTypingPath,
+    listFolder,
     cancelEditPath,
     setPathDraft,
     submitPath,

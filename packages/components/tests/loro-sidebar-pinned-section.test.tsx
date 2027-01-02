@@ -15,6 +15,8 @@ import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 
 import { LoroSidebar, type LoroSidebarProps } from '../src/components/loro-sidebar';
+import { WorkspaceColumns } from '../src/components/workspace-frame';
+import { registerBuiltInCommands, unregisterBuiltInCommands } from '../src/lib/commands';
 import {
   toStatusViewSession,
   type SidebarUpdatedItem,
@@ -2313,6 +2315,143 @@ describe('LoroSidebar pinned section', () => {
       });
       await flushFrame();
       expect(onCustomizeSidebarNav).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps a direct New chat button in the Sessions list when Bot mode rail is active, hides it on the Bot list, and preserves the + menu', async () => {
+      registerBuiltInCommands();
+      const railHost = document.createElement('div');
+      document.body.appendChild(railHost);
+      const onHomeClicked = vi.fn();
+      const onCreateBot = vi.fn();
+      const onAddProvider = vi.fn();
+      const onConnectFolder = vi.fn();
+      const onConnectGithub = vi.fn();
+      const onInviteClicked = vi.fn();
+
+      const makeRail = (section: 'session' | 'bot'): NonNullable<LoroSidebarProps['rail']> => ({
+        container: railHost,
+        section,
+        sectionIsCurrent: true,
+        onSectionClicked: () => {},
+        botBadge: 0,
+        botList: <div data-testid="bot-list-stub">Bots</div>,
+        onCreateBot,
+        onAddProvider,
+        onConnectFolder,
+        onConnectGithub,
+      });
+
+      try {
+        container = document.createElement('div');
+        document.body.appendChild(container);
+        root = createRoot(container);
+
+        const renderInFrame = (
+          props: Partial<LoroSidebarProps>,
+          { shared = true, todayFirst = false }: { shared?: boolean; todayFirst?: boolean } = {}
+        ) => {
+          flushSync(() => {
+            root?.render(
+              <WorkspaceColumns shared={shared} mode="list" todayFirst={todayFirst}>
+                <LoroSidebar
+                  {...baseProps}
+                  labels={{ home: 'New chat' }}
+                  activeNav="home"
+                  onHomeClicked={onHomeClicked}
+                  onInviteClicked={onInviteClicked}
+                  onTodayClicked={() => {}}
+                  onPullRequestsClicked={() => {}}
+                  onSchedulesClicked={() => {}}
+                  {...props}
+                />
+              </WorkspaceColumns>
+            );
+          });
+        };
+
+        // 1. Desktop rail mode — Sessions section: standalone New chat button + shortcut + intact + menu.
+        renderInFrame({ rail: makeRail('session') });
+        const sessionList = container.querySelector('[data-rail-list="session"]');
+        expect(sessionList).not.toBeNull();
+        const sessionButtons = Array.from(sessionList!.querySelectorAll<HTMLButtonElement>('button'));
+        const newChatButton = sessionButtons.find((btn) =>
+          btn.textContent?.includes('New chat')
+        );
+        expect(newChatButton).toBeTruthy();
+        expect(newChatButton!.querySelector('[data-sidebar-binding-pill]')).not.toBeNull();
+        // Rail-owned entries stay on the rail and do not duplicate inside the Sessions list.
+        for (const label of ['Today', 'Pull Requests', 'Schedules', 'Search']) {
+          expect(sessionButtons.find((btn) => btn.textContent?.includes(label))).toBeUndefined();
+        }
+        flushSync(() => {
+          newChatButton!.click();
+        });
+        expect(onHomeClicked).toHaveBeenCalledTimes(1);
+
+        // + menu remains intact in the shared toolbar.
+        const createTrigger = container.querySelector<HTMLButtonElement>('[data-rail-create]');
+        expect(createTrigger).not.toBeNull();
+        flushSync(() => {
+          createTrigger!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }));
+          createTrigger!.click();
+        });
+        await flushFrame();
+        expect(menuItems().map((item) => item.textContent)).toEqual(
+          expect.arrayContaining([
+            'Invite members',
+            'Connect folder',
+            'Connect a GitHub repository',
+            'Create Bot',
+            'Add AI provider',
+          ])
+        );
+        expect(menuItems().some((item) => item.textContent?.includes('New chat'))).toBe(true);
+        flushSync(() => {
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        });
+        await flushFrame();
+
+        // 2. Desktop rail mode with Pinned Today (header hidden): New chat stays visible and clickable.
+        renderInFrame({ rail: makeRail('session') }, { shared: true, todayFirst: true });
+        const pinnedTodayNewChat = Array.from(
+          container.querySelector('[data-rail-list="session"]')!.querySelectorAll<HTMLButtonElement>(
+            'button'
+          )
+        ).find((btn) => btn.textContent?.includes('New chat'));
+        expect(pinnedTodayNewChat).toBeTruthy();
+        flushSync(() => {
+          pinnedTodayNewChat!.click();
+        });
+        expect(onHomeClicked).toHaveBeenCalledTimes(2);
+
+        // 3. Compact overlay rail mode (no shared RailHeaderContext): New chat stays visible and clickable.
+        renderInFrame({ rail: makeRail('session'), overlay: true }, { shared: false });
+        const overlayNewChat = Array.from(
+          container.querySelector('[data-rail-list="session"]')!.querySelectorAll<HTMLButtonElement>(
+            'button'
+          )
+        ).find((btn) => btn.textContent?.includes('New chat'));
+        expect(overlayNewChat).toBeTruthy();
+        flushSync(() => {
+          overlayNewChat!.click();
+        });
+        expect(onHomeClicked).toHaveBeenCalledTimes(3);
+
+        // 4. Desktop rail mode — Bot section: Bot list renders without the Sessions New chat row.
+        renderInFrame({ rail: makeRail('bot') });
+        const botList = container.querySelector('[data-rail-list="bot"]');
+        expect(botList).not.toBeNull();
+        expect(botList!.querySelector('[data-testid="bot-list-stub"]')).not.toBeNull();
+        expect(
+          Array.from(botList!.querySelectorAll<HTMLButtonElement>('button')).find((btn) =>
+            btn.textContent?.includes('New chat')
+          )
+        ).toBeUndefined();
+        expect(container.querySelector('[data-rail-create]')).not.toBeNull();
+      } finally {
+        unregisterBuiltInCommands();
+        railHost.remove();
+      }
     });
   });
 });

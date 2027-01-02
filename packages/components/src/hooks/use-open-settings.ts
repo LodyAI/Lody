@@ -79,6 +79,8 @@ export function useOpenSettings() {
       }
 
       if (!isMobile) {
+        // Shortcuts and links open without hover intent: fetch the panel alongside the modal.
+        void preloadSettingsCode(resolvedTab).catch(() => {});
         setActiveTab(resolvedTab);
         setOpen(true);
         return;

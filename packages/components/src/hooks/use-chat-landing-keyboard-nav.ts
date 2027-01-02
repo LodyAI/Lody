@@ -1,5 +1,6 @@
 import { useEffect, useRef, type RefObject } from 'react';
 import { isImeComposingNativeKeyboardEvent } from '@/lib/ime';
+import { getComposerController } from '@/ui/mention/composer-input';
 
 /**
  * Keyboard control over the desktop chat landing's config + composer column.
@@ -221,6 +222,8 @@ export function useChatLandingKeyboardNav(
         const options = collectOptions(root);
         // The composer: its plain textarea, or the mention editor.
         if (active.tagName === 'TEXTAREA' || active.hasAttribute('data-lody-composer-input')) {
+          // Let the editor leave a Markdown quote before moving focus to a picker.
+          if (getComposerController(active)?.isInMarkdownQuote?.()) return;
           event.preventDefault();
           event.stopImmediatePropagation();
           if (options.length > 0) {

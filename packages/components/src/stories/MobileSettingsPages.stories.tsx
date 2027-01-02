@@ -362,8 +362,10 @@ const storyInvitations = [
 function WorkspaceSettingsStory({
   showJoinRequests = false,
   surface = 'workspace',
+  loading = false,
 }: {
   showJoinRequests?: boolean;
+  loading?: boolean;
   surface?: 'workspace' | 'members';
 }) {
   return (
@@ -375,10 +377,11 @@ function WorkspaceSettingsStory({
           ? { ...storyOrganization, name: 'Riverstone Research Workspace' }
           : storyOrganization
       }
+      loading={loading}
       role="owner"
-      hasAdminPermission
-      members={storyMembers}
-      pendingInvitations={showJoinRequests ? [] : storyInvitations}
+      hasAdminPermission={!loading}
+      members={loading ? [] : storyMembers}
+      pendingInvitations={showJoinRequests || loading ? [] : storyInvitations}
       onSignOut={fn()}
       onInviteMember={async () => null}
       onRemoveMember={asyncNoop}
@@ -403,6 +406,16 @@ function WorkspaceSettingsStory({
 /** Workspace General: name/logo, sharing and export, danger zone. */
 export const Workspace: Story = {
   args: { tab: 'workspace', children: <WorkspaceSettingsStory /> },
+};
+
+/** General before the workspace has answered: names stand, values hold their place. */
+export const WorkspaceLoading: Story = {
+  args: { tab: 'workspace', children: <WorkspaceSettingsStory loading /> },
+};
+
+/** Members before the workspace has answered. */
+export const MembersLoading: Story = {
+  args: { tab: 'people', children: <WorkspaceSettingsStory surface="members" loading /> },
 };
 
 /** Members: the member list, invitations and the invite action. */

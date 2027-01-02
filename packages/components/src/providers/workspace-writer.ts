@@ -1,5 +1,6 @@
 import type {
   MachineId,
+  MessageQueueItem,
   PreviewVisualCommentMutation,
   SessionId,
   SessionHistory,
@@ -109,7 +110,8 @@ export interface WorkspaceWriter {
     sessionId: SessionId,
     itemId: string
   ): Promise<void>;
-  removeSessionMessage(sessionId: string, itemId: string, reason?: 'after-send'): Promise<void>;
+  /** Explicit withdrawal uses the ID. Send and Steer retire only the input they read. */
+  removeSessionMessage(sessionId: string, target: string | MessageQueueItem): Promise<void>;
   updateSessionMessage(
     sessionId: string,
     itemId: string,

@@ -5,7 +5,12 @@ import {
 } from './daemon-install';
 import { Command } from 'commander';
 import chalk from 'chalk';
-import { fetchCliRuntimeState } from '@lody/cli-supervisor';
+import { Effect } from 'effect';
+import {
+  fetchCliRuntimeState,
+  probeHostRuntime,
+  type HostRuntimeProbe,
+} from '@lody/cli-supervisor';
 import {
   inspectLocalCliHost,
   type LocalCliHostRecord,
@@ -67,11 +72,11 @@ type StartReadinessResult =
   | { status: 'probe_running'; existingPid: number; phase: string };
 
 async function checkDaemonStartReadiness(): Promise<StartReadinessResult> {
-  const existingHost = await inspectLocalCliHost();
-  if (existingHost) return { status: 'host_running', host: existingHost };
-
   const rustDaemon = await detectRunningRustDaemon();
   if (rustDaemon) return { status: 'rust_running', daemon: rustDaemon };
+
+  const existingHost = await inspectLocalCliHost();
+  if (existingHost) return { status: 'host_running', host: existingHost };
 
   const existingState = await fetchCliRuntimeState({ timeoutMs: 1000 });
   if (existingState) {
@@ -338,6 +343,56 @@ async function reportDaemonStartBlocked(
   return false;
 }
 
+function reportDaemonHostStatus(pid: number, probe: HostRuntimeProbe): void {
+  const { runtime } = probe;
+  const phase = runtime?.phase ?? 'unknown';
+  captureDaemonEvent('daemon_status_checked', {
+    daemon_status: 'running',
+    phase,
+    probe_status: probe.status,
+    connectivity: runtime?.connectivity,
+    active_session_count: runtime?.activeSessionCount,
+  });
+  if (!runtime) console.log(chalk.yellow('● Daemon host is running, worker state unknown'));
+  else if (phase === 'starting') console.log(chalk.yellow('● Daemon is starting'));
+  else console.log(chalk.green('● Daemon is running'));
+  console.log(`  PID:          ${pid}`);
+  console.log(`  Phase:        ${phase}`);
+  if (!runtime) {
+    const reason =
+      probe.status === 'timeout'
+        ? `timeout (${probe.timeoutMs} ms)`
+        : probe.status.replaceAll('_', ' ');
+    console.log(`  Probe:        ${reason}`);
+    return;
+  }
+  if (runtime.startupStage || phase === 'starting') {
+    console.log(`  Stage:        ${runtime.startupStage ?? 'unavailable'}`);
+  }
+  if (runtime.connectivity) {
+    console.log(`  Connectivity: ${formatDaemonConnectivityStatus(runtime.connectivity)}`);
+  }
+  if (getCliPlatformKind() === 'cloud') {
+    for (const line of formatDaemonBackendStatus(runtime)) console.log(line);
+  }
+  if (runtime.machineId) console.log(`  Machine ID:   ${runtime.machineId}`);
+  if (runtime.activeSessionCount !== undefined)
+    console.log(`  Sessions:     ${runtime.activeSessionCount}`);
+  if (runtime.connectedRoomCount !== undefined)
+    console.log(`  Rooms:        ${runtime.connectedRoomCount}`);
+  for (const reference of pairedWorkspacesWaitingForKey()) {
+    console.log(
+      `  Encrypted:    ${reference} approved; waiting for the workspace key from the Lody app`
+    );
+  }
+  if (runtime.issues.length > 0) {
+    console.log('  Issues:');
+    for (const issue of runtime.issues) {
+      console.log(`    - [${issue.severity}] ${issue.message}`);
+    }
+  }
+}
+
 export const daemonCommand = new Command('daemon')
   .addCommand(daemonInstallCommand)
   .addCommand(daemonUpdateStatusCommand)
@@ -456,7 +511,22 @@ export const daemonCommand = new Command('daemon')
   .addCommand(
     new Command('status').description('Show daemon status').action(async () => {
       const host = await inspectLocalCliHost();
-      const rustDaemon = host ? null : await detectRunningRustDaemon();
+      const rustDaemon = host && host.runtime !== 'rust' ? null : await detectRunningRustDaemon();
+      if (host && !rustDaemon) {
+        if (host.mode === 'daemon') {
+          reportDaemonHostStatus(host.pid, await Effect.runPromise(probeHostRuntime(host)));
+          // Service managers use the exit code for Host ownership, including while
+          // a worker is starting or unreachable. A failed probe never allows a restart.
+          await exitDaemonCommand(0);
+          return;
+        }
+        captureDaemonEvent('daemon_status_checked', { daemon_status: 'not_running' });
+        console.log(chalk.red('● Daemon is not running'));
+        console.log(`  Local agent Host: ${host.mode} process ${host.pid}`);
+        await exitDaemonCommand(1);
+        return;
+      }
+
       const runtimeState = await fetchCliRuntimeState();
       if (rustDaemon) {
         captureDaemonEvent('daemon_status_checked', {
@@ -478,69 +548,6 @@ export const daemonCommand = new Command('daemon')
           }
         }
         await exitDaemonCommand(0);
-        return;
-      }
-      const runtimeBelongsToDaemon =
-        host?.mode === 'daemon' &&
-        runtimeState?.supervisor?.instanceId === host.instanceId &&
-        runtimeState.supervisor.pid === host.pid &&
-        runtimeState.supervisor.launchMode === 'daemon';
-      if (host?.mode === 'daemon') {
-        captureDaemonEvent('daemon_status_checked', {
-          daemon_status: 'running',
-          phase: runtimeBelongsToDaemon ? runtimeState.phase : 'starting',
-          connectivity: runtimeBelongsToDaemon ? runtimeState.connectivity : undefined,
-          active_session_count: runtimeBelongsToDaemon
-            ? runtimeState.activeSessionCount
-            : undefined,
-        });
-        console.log(chalk.green('● Daemon is running'));
-        console.log(`  PID:          ${host.pid}`);
-        console.log(`  Phase:        ${runtimeBelongsToDaemon ? runtimeState.phase : 'starting'}`);
-        if (runtimeBelongsToDaemon && runtimeState.startupStage) {
-          console.log(`  Stage:        ${runtimeState.startupStage}`);
-        }
-        if (runtimeBelongsToDaemon && runtimeState.connectivity) {
-          console.log(
-            `  Connectivity: ${formatDaemonConnectivityStatus(runtimeState.connectivity)}`
-          );
-        }
-        if (runtimeBelongsToDaemon && getCliPlatformKind() === 'cloud') {
-          for (const line of formatDaemonBackendStatus(runtimeState)) {
-            console.log(line);
-          }
-        }
-        if (runtimeBelongsToDaemon && runtimeState.machineId) {
-          console.log(`  Machine ID:   ${runtimeState.machineId}`);
-        }
-        if (runtimeBelongsToDaemon && runtimeState.activeSessionCount !== undefined) {
-          console.log(`  Sessions:     ${runtimeState.activeSessionCount}`);
-        }
-        if (runtimeBelongsToDaemon && runtimeState.connectedRoomCount !== undefined) {
-          console.log(`  Rooms:        ${runtimeState.connectedRoomCount}`);
-        }
-        if (runtimeBelongsToDaemon) {
-          for (const reference of pairedWorkspacesWaitingForKey()) {
-            console.log(
-              `  Encrypted:    ${reference} approved; waiting for the workspace key from the Lody app`
-            );
-          }
-        }
-        if (runtimeBelongsToDaemon && runtimeState.issues.length > 0) {
-          console.log(`  Issues:`);
-          for (const issue of runtimeState.issues) {
-            console.log(`    - [${issue.severity}] ${issue.message}`);
-          }
-        }
-        await exitDaemonCommand(0);
-        return;
-      }
-
-      if (host) {
-        captureDaemonEvent('daemon_status_checked', { daemon_status: 'not_running' });
-        console.log(chalk.red('● Daemon is not running'));
-        console.log(`  Local agent Host: ${host.mode} process ${host.pid}`);
-        await exitDaemonCommand(1);
         return;
       }
 

@@ -67,6 +67,9 @@ export class PresenceReplica {
     this.machineKey = getLodyMachinePresenceKey(machineId, this.instanceId);
     this.heartbeat(now);
   }
+  get publishedMachineId(): MachineId | undefined {
+    return this.machineId;
+  }
   heartbeat(now: number): boolean {
     if (this.closed || !this.machineId || !this.machineKey) return false;
     const resources = this.options.minimal ? undefined : this.options.machineResources?.();

@@ -15,6 +15,7 @@ pub mod s1;
 pub mod s3_s4;
 pub mod s5;
 pub mod session;
+pub mod session_input;
 pub mod session_items;
 
 pub use s3_s4::*;
@@ -177,6 +178,9 @@ pub struct RuntimePingResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeCapabilitiesResult {
+    /// Local SDK support. The Session host must negotiate ownership separately.
+    #[serde(default)]
+    pub session_input_protocol: u32,
     pub engine: String,
     pub protocol_version: u32,
     pub methods: Vec<String>,
@@ -436,6 +440,7 @@ mod tests {
         );
 
         let caps = RuntimeCapabilitiesResult {
+            session_input_protocol: 1,
             engine: RUNTIME_ENGINE_NAME.to_string(),
             protocol_version: RUNTIME_PROTOCOL_VERSION,
             methods: s0_supported_methods(),
@@ -451,6 +456,7 @@ mod tests {
                 "engine": "rust",
                 "protocolVersion": 1,
                 "methods": ["hello", "ping", "capabilities"],
+                "sessionInputProtocol": 1,
                 "e2ee": true,
                 "todayNative": true,
                 "readOnlyOffline": false,

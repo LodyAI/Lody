@@ -672,7 +672,6 @@ const WorkspaceDetachedPanelItem = memo(function WorkspaceDetachedPanelItem({
           focusRequestSeq={displayedViewerTab.focusRequestSeq}
           htmlPreviewRequestSeq={displayedViewerTab.htmlPreviewRequestSeq}
           sessionLinksEnabled
-          defaultHtmlPreview={false}
           defaultReadOnly={false}
           preferNativeMarkdownSelection={false}
           onAddSelectionToChat={
@@ -801,6 +800,11 @@ const WorkspaceDetachedPanelItem = memo(function WorkspaceDetachedPanelItem({
         }
         onToggleVisualAnnotationInChat={(reference) =>
           callChatBridge((b) => b.toggleVisualAnnotationReference?.(reference), false)
+        }
+        onAddSelectionToChat={
+          activeSession.isArchived
+            ? undefined
+            : (selection) => callChatBridge((b) => b.addDocumentSelection?.(selection), false)
         }
       />
     );

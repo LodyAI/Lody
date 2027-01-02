@@ -99,9 +99,9 @@ Root `AGENTS.md` applies. Build, PR-poller, and adapter background:
 
 ## Cross-entry agent contracts
 
-Before changing MCP tools or their callers, read
-[src/mcp/AGENTS.md](src/mcp/AGENTS.md) for Session acceptance, reply bounds, and
-execution/consent rules; those rules bind all CLI callers.
+MCP tools and callers must follow [MCP acceptance, reply, execution and consent rules](src/mcp/AGENTS.md).
+Before changing Session lists, status batching or refresh, also read
+[document ownership](src/lib/loro/AGENTS.md#opening-a-doc-pulls-its-stream).
 
 - Child Sessions are one level deep. An independent Session created inside another persists exact
   provenance in `openedBySessionId`, plus `openedByRootSessionId` when the opener is a child Tab;

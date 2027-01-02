@@ -1,9 +1,9 @@
-import { existsSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, watch } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished } from 'vitest';
 import { Effect } from 'effect';
-import { processLayer } from '@lody/shared/node/process';
+import { nodeProcessLive, processLayer } from '@lody/shared/node/process';
 import { execAutomationCommand, automationCommandEnvironment } from './exec';
 import { evaluateAutomationProgram } from '../programs/codemode';
 
@@ -82,34 +82,47 @@ describe('automation command execution', () => {
     }
   );
   it.skipIf(process.platform === 'win32')('joins process cleanup on cancellation', async () => {
-    const root = setup();
-    const readyPath = path.join(root, 'ready');
+    // This test owns its directory: afterEach runs before onTestFinished cleanup.
+    const root = mkdtempSync(path.join(os.tmpdir(), 'lody-exec-'));
     const releasedPath = path.join(root, 'released');
     const controller = new AbortController();
     const ready = Promise.withResolvers<void>();
-    const watcher = watch(root, () => {
-      if (existsSync(readyPath)) ready.resolve();
-    });
-    const script = `const fs = require('node:fs'); process.on('SIGTERM', () => { fs.writeFileSync(process.argv[2], 'released'); process.exit(0); }); fs.writeFileSync(process.argv[1], 'ready'); setInterval(() => {}, 1000)`;
+    const script = `const fs = require('node:fs'); process.on('SIGTERM', () => { fs.writeFileSync(process.argv[1], 'released'); process.exit(0); }); process.stdout.write('ready'); setInterval(() => {}, 1000)`;
     const operation = Effect.runPromise(
       Effect.provide(
         execAutomationCommand(
-          { command: process.execPath, args: ['-e', script, readyPath, releasedPath] },
+          { command: process.execPath, args: ['-e', script, releasedPath] },
           root,
           { PATH: process.env.PATH }
         ),
-        processLayer({})
+        processLayer({
+          nodeProcess: {
+            ...nodeProcessLive,
+            spawn: (command, args, options) => {
+              const child = nodeProcessLive.spawn(command, args, options);
+              // The child's only output confirms its SIGTERM handler is installed.
+              child.stdout?.once('data', () => ready.resolve());
+              return child;
+            },
+          },
+        })
       ),
       { signal: controller.signal }
     );
-    try {
-      await ready.promise;
+    onTestFinished(async () => {
       controller.abort();
-      await expect(operation).rejects.toThrow();
-      expect(existsSync(releasedPath)).toBe(true);
-    } finally {
-      watcher.close();
-    }
+      await operation.catch(() => {});
+      rmSync(root, { recursive: true, force: true });
+    });
+    await Promise.race([
+      ready.promise,
+      operation.then(() => {
+        throw new Error('Command exited before cancellation');
+      }),
+    ]);
+    controller.abort();
+    await expect(operation).rejects.toThrow();
+    expect(existsSync(releasedPath)).toBe(true);
   });
   it('fails instead of truncating excessive output', async () => {
     const root = setup();

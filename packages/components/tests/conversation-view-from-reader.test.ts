@@ -2571,3 +2571,117 @@ it('defers the initial structure notification until eager tail hydration finishe
     doc.free();
   }
 });
+
+it('recovers flushDirty when a structure change arrives during flushRetryPending backoff', async () => {
+  vi.useFakeTimers();
+  try {
+    let notifyChange: ((change: { kind: 'structure' }) => void) | null = null;
+    let turns = ['t-1', 't-2', 't-3', 't-4'];
+    let failNextLatest = true;
+
+    const makePage = (ids: readonly string[]) => ({
+      rows: ids.map((id) => ({
+        state: 'ready' as const,
+        scalars: {
+          id,
+          role: 'assistant' as const,
+          timestamp: '2027-01-01T00:00:00.000Z',
+          itemCount: 1,
+          toolCallCount: 0,
+          thoughtCount: 0,
+          planCount: 0,
+          fileDiffCount: 0,
+          fileDiffAdd: 0,
+          fileDiffDel: 0,
+          hasError: false,
+          hasQueuedMeta: false,
+          hasTurnMetadata: false,
+          hasUserInput: false,
+          finished: true,
+        },
+        read: true,
+      })),
+      hasMoreOlder: false,
+      cursor: null,
+    });
+
+    const reader: SessionHistoryReader = {
+      count: async () => turns.length,
+      readAt: async () => ({ state: 'missing' }),
+      readTurn: async (id) => ({
+        state: 'ready',
+        turn: {
+          id,
+          role: 'assistant',
+          timestamp: '2027-01-01T00:00:00.000Z',
+          items: [{ type: 'text', text: id }],
+        } as SessionTurn,
+      }),
+      readRange: async () => {
+        throw new Error('unexpected readRange');
+      },
+      readDirectory: async () => makePage(turns).rows,
+      readAll: async () => [],
+      readTurnOutput: async () => [],
+      readLatestDirectoryPage: async () => {
+        if (failNextLatest) {
+          failNextLatest = false;
+          throw Object.assign(new Error('stale'), { code: 'stale' });
+        }
+        return makePage(turns);
+      },
+      readOlderDirectoryPage: async () => ({ rows: [], hasMoreOlder: false, cursor: null }),
+      observe: (listener) => {
+        notifyChange = listener;
+        const page = makePage(turns);
+        return {
+          initial: Promise.resolve(page.rows),
+          initialPage: Promise.resolve(page),
+          unsubscribe: () => {
+            notifyChange = null;
+          },
+        };
+      },
+    };
+
+    const idle = createManualIdle();
+    const view = createConversationViewFromReader(reader, {
+      sessionId: FIXTURE_SESSION_ID,
+      tailKeep: 0,
+      scheduleIdle: idle.scheduleIdle,
+      yieldToEventLoop: () => Promise.resolve(),
+    });
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    };
+    try {
+      await flushMicrotasks();
+      idle.runAll();
+      await view.ready;
+      expect(view.turnCount).toBe(4);
+
+      turns = ['t-1', 't-2', 't-3', 't-4', 't-5'];
+      notifyChange?.({ kind: 'structure' });
+      await flushMicrotasks();
+
+      turns = ['t-1', 't-2', 't-3', 't-4', 't-5', 't-6'];
+      notifyChange?.({ kind: 'structure' });
+      await flushMicrotasks();
+
+      await vi.advanceTimersByTimeAsync(100);
+      await flushMicrotasks();
+      expect(Array.from({ length: view.turnCount }, (_, i) => view.index(i)?.id)).toEqual([
+        't-1',
+        't-2',
+        't-3',
+        't-4',
+        't-5',
+        't-6',
+      ]);
+    } finally {
+      view.dispose();
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});

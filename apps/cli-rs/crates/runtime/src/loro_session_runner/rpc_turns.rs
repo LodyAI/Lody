@@ -393,6 +393,7 @@ impl LoroSessionRunner {
         }
         if should_pause {
             persist_pause_inbox_and_mq(&self.deps, workspace_id, session_id);
+            self.pause_owned_queue(workspace_id, session_id);
         }
         true
     }
@@ -724,6 +725,7 @@ impl LoroSessionRunner {
             let paused_inbox = pause_inbox;
             if paused_inbox {
                 persist_pause_inbox_and_mq(&self.deps, workspace_id, session_id);
+                self.pause_owned_queue(workspace_id, session_id);
             }
             return CancelOutcome {
                 applied: false,

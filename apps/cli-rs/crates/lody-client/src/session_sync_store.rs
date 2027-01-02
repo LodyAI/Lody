@@ -52,6 +52,8 @@ pub(super) struct TrackedSession {
     pub(super) steer_receipts: HashMap<String, SteerReceipt>,
     pub(super) rpc_delivered_turns: HashSet<String>,
     pub(super) uncertain_inputs: HashSet<String>,
+    // Device-local edit authorization. Never import another editor's lease from the document.
+    pub(super) queue_leases: HashMap<String, String>,
     pub(super) order_seq: u64,
     pub(super) tasks: Vec<JoinHandle<()>>,
     pub(super) flush_task: Option<JoinHandle<()>>,
@@ -145,6 +147,7 @@ impl TrackedSession {
             steer_receipts: HashMap::new(),
             rpc_delivered_turns: HashSet::new(),
             uncertain_inputs: HashSet::new(),
+            queue_leases: HashMap::new(),
             order_seq,
             tasks: Vec::new(),
             flush_task: None,

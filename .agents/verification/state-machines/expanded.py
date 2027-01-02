@@ -4,6 +4,21 @@ from pathlib import Path
 import argparse,hashlib,json,re,subprocess,sys,tempfile
 import check as base
 PROFILES=[('BusyScan','busy-scan'),('Delivery','delivery-safety'),('Delivery','delivery-progress'),('Delivery','delivery-partition'),('OutputGate','gate-current'),('OutputGate','gate-completing')]
+
+def check_delivery_guards(java, jar, source, config, out, results):
+ # A missing guard must violate its own obligation, even if other invariants hold.
+ for name, guard, broken, prop in [
+  ('delivery-id-only', 'i \\in body /\\ i \\in receipt', 'i \\in receipt', 'LocalOfferHasEvidence'),
+  ('delivery-borrowed-activation', 'latest = i \\/ i \\in rpc', 'latest # 0 \\/ i \\in rpc', 'OwnActivation'),
+  ('delivery-reserved', '/\\ ~Excluded(i)\n    /\\ (~Prepared(i)', '/\\ (~Prepared(i)', 'NoReservedAdmission'),
+ ]:
+  base.require(source.count(guard)==1, 'Delivery guard moved: '+name)
+  cfg=re.sub(r'(?m)^INVARIANTS .*$', 'INVARIANTS TypeOK '+prop, config)
+  result=base.run_tlc(java,jar,source.replace(guard,broken),cfg,out/name)
+  base.require(result['exit']==12 and f'Invariant {prop} is violated' in result['output'],
+               'Delivery control did not violate '+prop)
+  results[name]={'result':'CAUGHT','property':prop,'distinctStates':result['distinctStates']}
+
 def main():
  parser=argparse.ArgumentParser(description=__doc__)
  parser.add_argument('--root',type=Path,default=Path(__file__).resolve().parents[3])
@@ -15,7 +30,8 @@ def main():
  skill=root/'.agents/skills/verify-session-execution'
  coverage=json.loads((skill/'expanded-coverage.json').read_text())
  for entry in coverage['sources']:
-  file=root/entry['path'];assert hashlib.sha256(file.read_bytes()).hexdigest()==entry['sha256'],'Stale expanded mapping: '+entry['path']
+  file=root/entry['path']
+  base.require(hashlib.sha256(file.read_bytes()).hexdigest()==entry['sha256'], 'Stale expanded mapping: '+entry['path'])
  out=args.out.resolve() if args.out else Path(tempfile.mkdtemp(prefix='lody-inbox-expanded-'))
  assert not out.is_relative_to(root),'Keep raw verification output outside repository'
  if args.out:out.mkdir(parents=True,exist_ok=False)
@@ -41,11 +57,15 @@ def main():
    results[name]={'result':status,'distinctStates':result['distinctStates'],'exit':code,'violations':violations,'toolFailure':result['output'][-1600:] if status=='BLOCKED' else None,'temporalRequested':not args.safety_only and ('PROPERTY ' in config or 'PROPERTIES ' in config),'temporalChecked':not args.safety_only and code in (0,13) and status!='BLOCKED' and ('PROPERTY ' in config or 'PROPERTIES ' in config)}
    if status=='BLOCKED':blocked.append(name)
    print(name,{k:results[name][k] for k in ('result','distinctStates','exit','temporalChecked')},flush=True)
+   if name=='delivery-safety' and not args.safety_only and status=='PASS':
+    check_delivery_guards(java,jar,source,config,out,results)
  if not args.source_only and not args.safety_only:
   for module,name,exit_code in [('Delivery','delivery-legacy-negative-ack',12),('OutputGate','gate-legacy',11),('OutputGate','gate-late-write-mutant',12),('OutputGate','gate-timeout-abort-mutant',12),('BusyScan','busy-scan-mutant',12)]:
    source=(skill/(module+'.tla')).read_text().replace('---- MODULE '+module+' ----','---- MODULE Model ----',1)
    result=base.run_tlc(java,jar,source,(skill/(name+'.cfg')).read_text(),out/name)
    assert result['exit']==exit_code,'Broken model behavior was not caught: '+name
+   if name=='delivery-legacy-negative-ack':
+    base.require('Invariant NoFailedReplay is violated' in result['output'],'Expected a replayed failed identity')
    results[name]={'result':'CAUGHT','exit':result['exit'],'distinctStates':result['distinctStates']}
  for file,variant in [('sync-replay.mjs','current'),('decision-replay.mjs','current')]:
   run=subprocess.run(['node',str(here/file),str(root),str(args.tools),variant],capture_output=True,text=True,timeout=60)
@@ -79,5 +99,5 @@ def main():
  return 2 if blocked else 1 if any_fail else 0
 if __name__=='__main__':
  try:sys.exit(main())
- except (OSError,ValueError,AssertionError,subprocess.SubprocessError) as error:
+ except (OSError,ValueError,RuntimeError,AssertionError,subprocess.SubprocessError) as error:
   print('Expanded verification could not complete:',str(error),file=sys.stderr);sys.exit(2)

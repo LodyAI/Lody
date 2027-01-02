@@ -1,15 +1,35 @@
 import { z } from 'zod';
 import {
-  BotTriggersOwnerProofSchema,
+  BotOwnerProofSchema,
+  MachineBotRequestsOperationSchema,
   MachineBotTriggersOperationSchema,
-  type BotTriggersOwnerProof,
+  type BotOwnerProof,
+  type MachineBotRequestsOperation,
+  type MachineBotRequestsSealedOperation,
   type MachineBotTriggersOperation,
   type MachineBotTriggersSealedOperation,
 } from '@lody/shared';
 import { canonicalCodeCollabV3Json } from '@lody/shared/code-collab-v3';
 
-const INTENT_DOMAIN = 'lody.bot-triggers.intent.v1\0';
-const OWNER_POP_DOMAIN = 'lody.bot-triggers.owner-pop.v1\0';
+/**
+ * Each owner-only Bot method signs under its own domains, so a proof minted for one
+ * can never authorize the other.
+ */
+const PROOF_PURPOSES = {
+  'machine/bot-triggers': {
+    intentDomain: 'lody.bot-triggers.intent.v1\0',
+    ownerPopDomain: 'lody.bot-triggers.owner-pop.v1\0',
+    parse: (operation: unknown) => MachineBotTriggersOperationSchema.parse(operation),
+    denied: 'Only the Bot owner can manage connectors',
+  },
+  'machine/bot-requests': {
+    intentDomain: 'lody.bot-requests.intent.v1\0',
+    ownerPopDomain: 'lody.bot-requests.owner-pop.v1\0',
+    parse: (operation: unknown) => MachineBotRequestsOperationSchema.parse(operation),
+    denied: 'Only the Bot owner can act on incoming collaboration requests',
+  },
+} as const;
+type BotOwnerProofMethod = keyof typeof PROOF_PURPOSES;
 const MAX_PROOF_TTL_MS = 120_000;
 const MAX_GRANT_TTL_MS = 905_000;
 const GRANT_REFRESH_LEEWAY_MS = 5_000;
@@ -52,8 +72,8 @@ const IdentityClaimsSchema = z.object({
 
 const IdentityIssueResponseSchema = z.object({
   callerDeviceId: z.string().min(1),
-  authGeneration: BotTriggersOwnerProofSchema.shape.authGeneration,
-  grantToken: BotTriggersOwnerProofSchema.shape.grantToken,
+  authGeneration: BotOwnerProofSchema.shape.authGeneration,
+  grantToken: BotOwnerProofSchema.shape.grantToken,
   expiresAt: z.number().int().positive().safe(),
 });
 
@@ -63,18 +83,21 @@ const AuthorizationVerdictSchema = IdentityClaimsSchema.extend({
   replyKey: Base64Url32Schema,
 }).strict();
 
-export async function computeBotTriggersIntentDigest(
-  operation: MachineBotTriggersOperation
+async function computeIntentDigest(
+  method: BotOwnerProofMethod,
+  operation: unknown
 ): Promise<string> {
-  const normalized = MachineBotTriggersOperationSchema.parse(operation);
+  const purpose = PROOF_PURPOSES[method];
+  const normalized = purpose.parse(operation);
   const digest = await crypto.subtle.digest(
     'SHA-256',
-    toArrayBufferBytes(`${INTENT_DOMAIN}${canonicalCodeCollabV3Json(normalized)}`)
+    toArrayBufferBytes(`${purpose.intentDomain}${canonicalCodeCollabV3Json(normalized)}`)
   );
   return `sha256:${Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('')}`;
 }
 
-export function buildBotTriggersOwnerPopSigningInput(args: {
+function buildOwnerPopSigningInput(args: {
+  readonly method: BotOwnerProofMethod;
   readonly workspaceId: string;
   readonly machineId: string;
   readonly sessionId: string;
@@ -86,7 +109,7 @@ export function buildBotTriggersOwnerPopSigningInput(args: {
   readonly intentDigest: string;
 }): Uint8Array<ArrayBuffer> {
   return toArrayBufferBytes(
-    `${OWNER_POP_DOMAIN}${JSON.stringify([
+    `${PROOF_PURPOSES[args.method].ownerPopDomain}${JSON.stringify([
       args.workspaceId,
       args.machineId,
       args.sessionId,
@@ -100,17 +123,20 @@ export function buildBotTriggersOwnerPopSigningInput(args: {
   );
 }
 
-export type BotTriggersOwnerProofSignContext = {
+type BotOwnerProofSignContext = {
   readonly workspaceId: string;
   readonly machineId: string;
   readonly requestId: string;
   readonly runtimeNonce: string;
-  readonly operation: MachineBotTriggersOperation;
-};
+} & (
+  | {
+      readonly method: 'machine/bot-triggers';
+      readonly operation: MachineBotTriggersOperation;
+    }
+  | { readonly method: 'machine/bot-requests'; readonly operation: MachineBotRequestsOperation }
+);
 
-export type BotTriggersOwnerProofSigner = (
-  ctx: BotTriggersOwnerProofSignContext
-) => Promise<BotTriggersOwnerProof | null>;
+export type BotOwnerProofSigner = (ctx: BotOwnerProofSignContext) => Promise<BotOwnerProof | null>;
 
 type IdentityGrantLease = {
   readonly loginToken: string;
@@ -121,44 +147,67 @@ type IdentityGrantLease = {
 
 /**
  * Mints short-lived `/api/rpc/identity` grants bound to a non-extractable in-memory Ed25519
- * device key and signs operation-bound PoP proofs for ordinary Streams `machine/bot-triggers`.
+ * device key and signs operation-bound PoP proofs for ordinary Streams `machine/bot-triggers`
+ * and `machine/bot-requests`.
  */
-export function createBotTriggersOwnerProofSigner(options: {
+export function createBotOwnerProofSigner(options: {
   readonly workspaceId: string;
   readonly signal: AbortSignal;
   readonly getLoginToken: () => string | null;
   readonly issueIdentity: (
-    input: { readonly workspaceId: string; readonly callerDeviceId: string; readonly popPublicKey: string },
+    input: {
+      readonly workspaceId: string;
+      readonly callerDeviceId: string;
+      readonly popPublicKey: string;
+    },
     loginToken: string,
     signal: AbortSignal
   ) => Promise<unknown>;
   readonly now?: () => number;
-}): BotTriggersOwnerProofSigner {
+}): BotOwnerProofSigner {
   const { workspaceId, signal, getLoginToken, issueIdentity, now = Date.now } = options;
   const callerDeviceId = crypto.randomUUID();
   let keyPair: Promise<{ privateKey: CryptoKey; popPublicKey: string }> | undefined;
   let lease: IdentityGrantLease | undefined;
-  let pending: { readonly loginToken: string; readonly promise: Promise<IdentityGrantLease | null> } | undefined;
+  let pending:
+    | { readonly loginToken: string; readonly promise: Promise<IdentityGrantLease | null> }
+    | undefined;
 
-  signal.addEventListener('abort', () => {
-    lease = pending = keyPair = undefined;
-  }, { once: true });
+  signal.addEventListener(
+    'abort',
+    () => {
+      lease = pending = keyPair = undefined;
+    },
+    { once: true }
+  );
 
   const ensureKeyPair = () =>
     (keyPair ??= (async () => {
-      const pair = (await crypto.subtle.generateKey('Ed25519', false, ['sign', 'verify'])) as CryptoKeyPair;
-      const popPublicKey = toBase64Url(new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey)));
+      const pair = (await crypto.subtle.generateKey('Ed25519', false, [
+        'sign',
+        'verify',
+      ])) as CryptoKeyPair;
+      const popPublicKey = toBase64Url(
+        new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey))
+      );
       return { privateKey: pair.privateKey, popPublicKey };
     })().catch((err: unknown) => {
       keyPair = undefined;
       throw err;
     }));
 
-  const issueGrant = async (loginToken: string, popPublicKey: string): Promise<IdentityGrantLease | null> => {
+  const issueGrant = async (
+    loginToken: string,
+    popPublicKey: string
+  ): Promise<IdentityGrantLease | null> => {
     const attempt = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-    const cancelled = new Promise<null>((r) => attempt.addEventListener('abort', () => r(null), { once: true }));
+    const cancelled = new Promise<null>((r) =>
+      attempt.addEventListener('abort', () => r(null), { once: true })
+    );
     const raw = await Promise.race([
-      issueIdentity({ workspaceId, callerDeviceId, popPublicKey }, loginToken, attempt).catch(() => null),
+      issueIdentity({ workspaceId, callerDeviceId, popPublicKey }, loginToken, attempt).catch(
+        () => null
+      ),
       cancelled,
     ]);
     if (attempt.aborted || getLoginToken() !== loginToken || signal.aborted) return null;
@@ -201,7 +250,8 @@ export function createBotTriggersOwnerProofSigner(options: {
     if (!lease || lease.loginToken !== loginToken || signal.aborted) return null;
     const expiresAt = Math.min(lease.expiresAt, now() + MAX_PROOF_TTL_MS);
     if (expiresAt <= now()) return null;
-    const signingInput = buildBotTriggersOwnerPopSigningInput({
+    const signingInput = buildOwnerPopSigningInput({
+      method: ctx.method,
       workspaceId: ctx.workspaceId,
       machineId: ctx.machineId,
       sessionId: ctx.operation.sessionId,
@@ -210,10 +260,10 @@ export function createBotTriggersOwnerProofSigner(options: {
       callerDeviceId,
       authGeneration: lease.authGeneration,
       expiresAt,
-      intentDigest: await computeBotTriggersIntentDigest(ctx.operation),
+      intentDigest: await computeIntentDigest(ctx.method, ctx.operation),
     });
     const sigBytes = new Uint8Array(await crypto.subtle.sign('Ed25519', privateKey, signingInput));
-    return BotTriggersOwnerProofSchema.parse({
+    return BotOwnerProofSchema.parse({
       callerDeviceId,
       authGeneration: lease.authGeneration,
       grantToken: lease.grantToken,
@@ -223,7 +273,7 @@ export function createBotTriggersOwnerProofSigner(options: {
   };
 }
 
-export type BotTriggersOwnerAuthorizer = (
+export type BotOwnerAuthorizer = (
   request: {
     workspaceId: string;
     machineId: string;
@@ -238,29 +288,41 @@ export type BotTriggersOwnerAuthorizer = (
   signal: AbortSignal
 ) => Promise<unknown>;
 
+/** A sealed operation together with the one method its proof may authorize. */
+export type BotOwnerSealedCall =
+  | {
+      readonly method: 'machine/bot-triggers';
+      readonly operation: MachineBotTriggersSealedOperation;
+    }
+  | {
+      readonly method: 'machine/bot-requests';
+      readonly operation: MachineBotRequestsSealedOperation;
+    };
+
 /**
- * Verifies an ordinary Streams `machine/bot-triggers` owner proof fail-closed:
+ * Verifies an ordinary Streams Bot owner proof fail-closed:
  * 1. Preflights `grantToken` claims (`workspaceId`, `subjectUserId === expectedOwnerUserId`, expiry).
  * 2. Verifies the Ed25519 `popSignature` over the operation-bound input (`requestId`, `runtimeNonce`, `intentDigest`).
  * 3. Confirms online backend attestation via `authorize` (`/api/rpc/authorize-session-read`) and re-checks bindings.
  */
-export async function verifyBotTriggersOwnerProof(args: {
-  readonly workspaceId: string;
-  readonly machineId: string;
-  readonly expectedOwnerUserId: string;
-  readonly requestId: string;
-  readonly runtimeNonce: string;
-  readonly ownerSessionId: string;
-  readonly localProjectId?: string;
-  readonly operation: MachineBotTriggersSealedOperation;
-  readonly authorize: BotTriggersOwnerAuthorizer;
-  readonly signal: AbortSignal;
-  readonly now?: () => number;
-}): Promise<
+export async function verifyBotOwnerProof(
+  args: BotOwnerSealedCall & {
+    readonly workspaceId: string;
+    readonly machineId: string;
+    readonly expectedOwnerUserId: string;
+    readonly requestId: string;
+    readonly runtimeNonce: string;
+    readonly ownerSessionId: string;
+    readonly localProjectId?: string;
+    readonly authorize: BotOwnerAuthorizer;
+    readonly signal: AbortSignal;
+    readonly now?: () => number;
+  }
+): Promise<
   | { readonly ok: true; readonly subjectUserId: string }
   | { readonly ok: false; readonly error: string }
 > {
-  const deny = { ok: false as const, error: 'Only the Bot owner can manage connectors' };
+  const deny = { ok: false as const, error: PROOF_PURPOSES[args.method].denied };
   const now = (args.now ?? Date.now)();
   if (args.signal.aborted) return deny;
 
@@ -296,7 +358,8 @@ export async function verifyBotTriggersOwnerProof(args: {
   try {
     const sigBytes = fromBase64Url(proof.popSignature);
     if (sigBytes.length !== 64 || toBase64Url(sigBytes) !== proof.popSignature) return deny;
-    const signingInput = buildBotTriggersOwnerPopSigningInput({
+    const signingInput = buildOwnerPopSigningInput({
+      method: args.method,
       workspaceId: args.workspaceId,
       machineId: args.machineId,
       sessionId,
@@ -305,9 +368,15 @@ export async function verifyBotTriggersOwnerProof(args: {
       callerDeviceId: proof.callerDeviceId,
       authGeneration: proof.authGeneration,
       expiresAt: proof.expiresAt,
-      intentDigest: await computeBotTriggersIntentDigest({ sessionId, action }),
+      intentDigest: await computeIntentDigest(args.method, { sessionId, action }),
     });
-    const verifyKey = await crypto.subtle.importKey('raw', fromBase64Url(token.popPublicKey), 'Ed25519', false, ['verify']);
+    const verifyKey = await crypto.subtle.importKey(
+      'raw',
+      fromBase64Url(token.popPublicKey),
+      'Ed25519',
+      false,
+      ['verify']
+    );
     if (!(await crypto.subtle.verify('Ed25519', verifyKey, sigBytes, signingInput))) return deny;
   } catch {
     return deny;

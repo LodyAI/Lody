@@ -1406,4 +1406,197 @@ describe('MessageHandler permission wait wake-hold lifecycle', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('pauses provider auto-resolve timer and strips deadline metadata on session/hold-interaction', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2027-01-01T00:00:00.000Z'));
+    const sessionId = 's-hold-question' as SessionId;
+    const workspaceId = 'ws-hold' as WorkspaceId;
+    let history: unknown[] = [
+      {
+        id: 'assistant-hold',
+        role: 'assistant',
+        timestamp: '2027-01-01T00:00:00.000Z',
+        items: [],
+      },
+    ];
+    const sessionDoc = withHistoryPort({
+      updateHistory: vi.fn(async (updater: (prev: unknown[]) => unknown[]) => {
+        history = updater(history);
+      }),
+      waitUntilSynced: vi.fn(async () => true),
+      setLastMessageAt: vi.fn(async () => {}),
+      setStatus: vi.fn(async () => {}),
+      clearAwaitingUser: vi.fn(async () => {}),
+      getMetaState: vi.fn(async () => ({
+        title: 'Hold test',
+        userId: 'u-1',
+        cliType: 'codex',
+      })),
+      getHistory: vi.fn(() => history),
+      mirror: {
+        subscribe: vi.fn(() => () => {}),
+        getState: () => ({ history }),
+      },
+    });
+    withSessionData(sessionDoc);
+    (sessionDoc.sessionData.commands as Record<string, unknown>).respondPermission = vi.fn(
+      async () => true
+    );
+
+    const handler = new MessageHandler(
+      {
+        on: vi.fn(),
+        setRequestPermissionHandler: vi.fn(),
+        hasSession: vi.fn(() => false),
+        terminateSession: vi.fn(),
+        archiveSession: vi.fn(),
+        cleanUp: vi.fn(),
+        setSessionError: vi.fn(),
+      } as unknown as SessionManager,
+      {
+        sessions: new Map<SessionId, unknown>(),
+        repo: {
+          watch: vi.fn(() => ({ unsubscribe: vi.fn() })),
+          getDocMeta: vi.fn(async () => ({ meta: { needToArchiveSessions: {} } })),
+        },
+        getOrCreateSessionDoc: vi.fn(async () => sessionDoc),
+        isTransportConnected: vi.fn(() => true),
+        publishSessionPresence: vi.fn(),
+        clearSessionPresence: vi.fn(),
+        getPresenceStates: vi.fn(() => ({})),
+      } as unknown as LoroDocumentManager,
+      createSilentLogger(),
+      {
+        token: 't',
+        workspaceId,
+        userId: 'u-1',
+        machineId: 'm-1',
+        machineName: 'machine',
+        cliVersion: '0.0.0',
+        cloudPort: createTestCloudPort(),
+      }
+    );
+
+    try {
+      const host = handler as unknown as {
+        handleAgentPermissionRequest: (
+          sessionId: SessionId,
+          requestId: string,
+          request: RequestPermissionRequest
+        ) => Promise<unknown>;
+      };
+      const autoResolveAt = Date.now() + 10_000;
+      let resolved = false;
+      injectActivePresence(handler, sessionId);
+      const permissionPromise = host
+        .handleAgentPermissionRequest(sessionId, 'req-hold', {
+          sessionId,
+          options: [
+            { kind: 'allow_once', name: 'Submit answers', optionId: 'answer' },
+            { kind: 'reject_once', name: 'Cancel', optionId: 'cancel' },
+          ],
+          toolCall: { toolCallId: 'tc-hold', title: 'Which path?', status: 'pending' },
+          _meta: {
+            lody: {
+              elicitation: {
+                version: 1,
+                autoResolveAtEpochSeconds: Math.floor(autoResolveAt / 1000),
+                autoResolveAfterSeconds: 10,
+                questions: [
+                  {
+                    id: 'path',
+                    header: 'Path',
+                    question: 'Which path?',
+                    options: [{ label: 'A' }, { label: 'B' }],
+                    multiSelect: false,
+                  },
+                ],
+              },
+            },
+            codex: {
+              requestUserInput: {
+                version: 1,
+                autoResolveAt,
+                questions: [
+                  {
+                    id: 'path',
+                    header: 'Path',
+                    question: 'Which path?',
+                    options: [{ label: 'A' }, { label: 'B' }],
+                  },
+                ],
+              },
+            },
+          },
+        })
+        .then((res) => {
+          resolved = true;
+          return res;
+        });
+
+      await vi.advanceTimersByTimeAsync(0);
+      const before = await handler.sessionInteractions(sessionId, { action: 'list' });
+      expect(before.type).toBe('session/list-interactions_response');
+      const item =
+        before.type === 'session/list-interactions_response' ? before.pending[0] : undefined;
+      expect(item).toBeDefined();
+
+      const held = await handler.sessionInteractions(sessionId, {
+        action: 'hold',
+        hold: {
+          interactionId: item!.interactionId,
+          turnId: item!.turnId,
+          requestId: 'req-hold',
+        },
+      });
+      expect(held).toEqual({
+        type: 'session/hold-interaction_response',
+        sessionId,
+        interactionId: item!.interactionId,
+        disposition: 'held',
+      });
+
+      const after = await handler.sessionInteractions(sessionId, { action: 'list' });
+      expect(after.type).toBe('session/list-interactions_response');
+      const heldMeta =
+        after.type === 'session/list-interactions_response'
+          ? (after.pending[0]?.toolCall.permissionRequest._meta as Record<string, unknown>)
+          : undefined;
+      expect(heldMeta?.lody).toMatchObject({ elicitation: { version: 1 } });
+      expect(
+        (heldMeta?.lody as { elicitation?: Record<string, unknown> })?.elicitation
+          ?.autoResolveAtEpochSeconds
+      ).toBeUndefined();
+      expect(
+        (heldMeta?.lody as { elicitation?: Record<string, unknown> })?.elicitation
+          ?.autoResolveAfterSeconds
+      ).toBeUndefined();
+      expect(
+        (heldMeta?.codex as { requestUserInput?: Record<string, unknown> })?.requestUserInput
+          ?.autoResolveAt
+      ).toBeUndefined();
+
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(resolved).toBe(false);
+
+      const respondResult = await handler.sessionInteractions(sessionId, {
+        action: 'respond',
+        reply: {
+          interactionId: item!.interactionId,
+          turnId: item!.turnId,
+          requestId: 'req-hold',
+          responseId: crypto.randomUUID(),
+          outcome: { outcome: 'selected', optionId: 'answer' },
+        },
+      });
+      expect(respondResult).toMatchObject({ disposition: 'accepted' });
+      await expect(permissionPromise).resolves.toEqual({
+        outcome: { outcome: 'selected', optionId: 'answer' },
+      });
+    } finally {
+      await handler.cleanup();
+      vi.useRealTimers();
+    }
+  });
 });

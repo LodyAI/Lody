@@ -107,6 +107,8 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   sessionHistoryPatches: 'sessionHistoryPatches',
   sessionInputAcceptance: 'sessionInputAcceptance',
   sessionInputDispatch: 'sessionInputDispatch',
+  sessionQueueOperations: 'sessionQueueOperations',
+  sessionInputOwnership: 'sessionInputOwnership',
   sessionCollaborationControl: 'sessionCollaborationControl',
   bugReportClientLog: 'bugReportClientLog',
   sessionLiveActivity: 'sessionLiveActivity',
@@ -116,6 +118,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   sessionInputWithdraw: 'sessionInputWithdraw',
   botSessions: 'botSessions',
   botTriggersControl: 'botTriggersControl',
+  botRequestsControl: 'botRequestsControl',
   localProjectFileSearch: 'localProjectFileSearch',
   localProjectSkillsFingerprint: 'localProjectSkillsFingerprint',
   rpcSecretV2: 'rpcSecretV2',
@@ -275,12 +278,17 @@ export const SESSION_HISTORY_INSPECTION_PROTOCOL_VERSION = 2;
 export const SESSION_HISTORY_PATCHES_PROTOCOL_VERSION = 1;
 export const SESSION_INPUT_ACCEPTANCE_PROTOCOL_VERSION = 1;
 export const SESSION_INPUT_DISPATCH_PROTOCOL_VERSION = 1;
+/** Only a host implementing owner-serialized queue decisions advertises v1. */
+export const SESSION_QUEUE_OPERATIONS_PROTOCOL_VERSION = 1;
+export const SESSION_INPUT_OWNERSHIP_PROTOCOL_VERSION = 1;
 /** `machine/bug-report` accepts an optional `clientLog` and merges it into the upload. */
 export const BUG_REPORT_CLIENT_LOG_PROTOCOL_VERSION = 1;
 /** Daemon honors `SessionMeta.bot`, Bot MCP tools, structured replies, and thread roots. */
 const BOT_SESSIONS_PROTOCOL_VERSION = 1;
 /** Daemon serves `machine/bot-triggers` (local IPC, owner-verified E2EE, and sealed `rpc-secret` v2 remote control). */
 export const BOT_TRIGGERS_CONTROL_PROTOCOL_VERSION = 1;
+/** Daemon serves `machine/bot-requests`, so the owner can decide from any device. */
+export const BOT_REQUESTS_CONTROL_PROTOCOL_VERSION = 1;
 /**
  * `local-project/search-files` exists. An older daemon's strict request schema
  * drops the unknown type without replying, so a caller must check before sending.
@@ -303,6 +311,9 @@ export const GIT_HOST_CONTROL_PROTOCOL_VERSION = 4;
 export const SESSION_AGENT_SWITCH_PROTOCOL_VERSION = 1;
 /** Daemon accepts `session/fork` with `targetContext: { kind: 'new-session' }` for non-worktree sessions. */
 export const SESSION_FORK_NEW_SESSION_PROTOCOL_VERSION = 1;
+/** v1 serves list/respond; v2 adds `session/hold-interaction` to pause provider auto-resolve deadlines. */
+export const PENDING_INTERACTIONS_HOLD_PROTOCOL_VERSION = 2;
+export const PENDING_INTERACTIONS_PROTOCOL_VERSION = PENDING_INTERACTIONS_HOLD_PROTOCOL_VERSION;
 
 export type MachineProtocolCapabilityCarrier = {
   protocolCapabilities?: MachineProtocolCapabilities;
@@ -439,7 +450,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
     CODE_COLLAB_ON_DEMAND_QUERIES_PROTOCOL_VERSION,
   // `session/live-status` accepts `includeActivity` and may answer with `activity`.
   [MACHINE_PROTOCOL_CAPABILITIES.sessionLiveActivity]: 1,
-  [MACHINE_PROTOCOL_CAPABILITIES.pendingInteractions]: 1,
+  [MACHINE_PROTOCOL_CAPABILITIES.pendingInteractions]: PENDING_INTERACTIONS_PROTOCOL_VERSION,
   // `machine/status` accepts `includeDisk` and may answer with `disk`.
   [MACHINE_PROTOCOL_CAPABILITIES.machineDiskStatus]: 1,
   [MACHINE_PROTOCOL_CAPABILITIES.managedDaemonUpdates]: 1,
@@ -525,6 +536,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.bugReportClientLog]: BUG_REPORT_CLIENT_LOG_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.botSessions]: BOT_SESSIONS_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.botTriggersControl]: BOT_TRIGGERS_CONTROL_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.botRequestsControl]: BOT_REQUESTS_CONTROL_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.localProjectFileSearch]:
     LOCAL_PROJECT_FILE_SEARCH_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.localProjectSkillsFingerprint]:
@@ -548,6 +560,17 @@ export function machineSupportsBotSessions(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.botSessions,
     BOT_SESSIONS_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the daemon serves `machine/bot-requests` for owner decisions on collaboration requests. */
+export function machineSupportsBotRequestsControl(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.botRequestsControl,
+    BOT_REQUESTS_CONTROL_PROTOCOL_VERSION
   );
 }
 
@@ -647,6 +670,29 @@ export function machineSupportsBugReportClientLog(
     machine,
     MACHINE_PROTOCOL_CAPABILITIES.bugReportClientLog,
     BUG_REPORT_CLIENT_LOG_PROTOCOL_VERSION
+  );
+}
+
+export function machineSupportsSessionQueueOperations(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.sessionQueueOperations,
+    SESSION_QUEUE_OPERATIONS_PROTOCOL_VERSION
+  );
+}
+
+export function machineSupportsSessionInputOwnership(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return (
+    machineSupportsSessionQueueOperations(machine) &&
+    machineSupportsProtocolCapability(
+      machine,
+      MACHINE_PROTOCOL_CAPABILITIES.sessionInputOwnership,
+      SESSION_INPUT_OWNERSHIP_PROTOCOL_VERSION
+    )
   );
 }
 
@@ -1369,5 +1415,16 @@ export function machineSupportsCodeCollabV3StreamsSave(
       machine,
       MACHINE_PROTOCOL_CAPABILITIES.codeCollabV3StreamsSave
     ) === CODE_COLLAB_V3_STREAMS_SAVE_PROTOCOL_VERSION
+  );
+}
+
+/** Whether the daemon accepts `session/hold-interaction` to pause provider auto-resolve deadlines. */
+export function machineSupportsPendingInteractionHold(
+  machine: MachineProtocolCapabilityCarrier | null | undefined
+): boolean {
+  return machineSupportsProtocolCapability(
+    machine,
+    MACHINE_PROTOCOL_CAPABILITIES.pendingInteractions,
+    PENDING_INTERACTIONS_HOLD_PROTOCOL_VERSION
   );
 }

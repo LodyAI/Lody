@@ -8,6 +8,7 @@ import type { TurnIndexInputConfig, TurnIndexRow } from './types';
 export function pickIndexInputConfig(value: unknown): TurnIndexInputConfig | undefined {
   if (!isPlainRecord(value)) return undefined;
   const out: TurnIndexInputConfig = {};
+  if (value._lodyDeliveryKind === 'steer') out._lodyDeliveryKind = 'steer';
   if (typeof value.agentRoleId === 'string' || value.agentRoleId === null) {
     out.agentRoleId = value.agentRoleId as TurnIndexInputConfig['agentRoleId'];
   }
@@ -57,6 +58,7 @@ export function pickIndexScalars(source: Record<string, unknown>): TurnIndexRow 
     timestamp: typeof source.timestamp === 'string' ? source.timestamp : '',
   };
   if (typeof source.status === 'string') row.status = source.status as TurnIndexRow['status'];
+  if (typeof source.read === 'boolean') row.read = source.read;
   if (typeof source.finished === 'boolean') row.finished = source.finished;
   if (typeof source.endedAt === 'number') row.endedAt = source.endedAt;
   if (typeof source.sendStatus === 'string') {

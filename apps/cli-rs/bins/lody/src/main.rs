@@ -12,6 +12,9 @@ use lody::{e2ee_wiring, env_ca_bundle_path};
 use lody_app::ApplicationService;
 #[cfg(feature = "connected")]
 use lody_client::room_sync::OwnedEngineRooms;
+use lody_entry::host_lease::{
+    HostEndpoint, HostLease, HostMode, HostRecord, inspect_host, occupied_by,
+};
 #[cfg(feature = "connected")]
 use lody_entry::{AuthCredentialSource, resolve_auth_credential_source};
 use lody_entry::{
@@ -22,11 +25,9 @@ use lody_entry::{
     stop_running_daemon, try_execute_via_live_daemon,
 };
 use lody_env::{HostEnv, McpStdioEnv};
-#[cfg(feature = "connected")]
-use lody_ports::PortError;
 use lody_ports::{
-    BackendPort, ClockPort, DataPlaneSyncPort, IdGeneratorPort, MachineIdentityPort, PortErrorKind,
-    PortResult, SessionId, StorageLeaseMode, WorkspaceId,
+    BackendPort, ClockPort, DataPlaneSyncPort, IdGeneratorPort, MachineIdentityPort, PortError,
+    PortErrorKind, PortResult, SessionId, StorageLeaseMode, WorkspaceId,
 };
 use lody_runtime::{DaemonRuntime, SystemClock, SystemIdGenerator};
 use lody_sqlite::{LocalMachineIdentityStore, MachineIdentityConfig};
@@ -821,7 +822,26 @@ fn start_background_daemon(
         skip_auth_check || paired_workspace.is_some(),
         credential_supplied,
     )?;
+    // A TypeScript or desktop Host makes the runner refuse; say so now instead of timing out.
+    if probe_live_daemon(data_dir).is_none()
+        && let Some(holder) = resolve_host_endpoint(host_env, data_dir)
+            .and_then(|endpoint| endpoint.as_ref().map_or(Ok(None), inspect_host))
+            .map_err(|err| err.message)?
+        && !holder.is_rust_daemon()
+    {
+        return Err(occupied_by(&holder).message);
+    }
     start_daemon_detached(data_dir, clock, paired_workspace)
+}
+
+fn resolve_host_endpoint(host_env: &HostEnv, data_dir: &Path) -> PortResult<Option<HostEndpoint>> {
+    HostEndpoint::resolve(host_env, data_dir).map_err(|err| {
+        PortError::from_source(
+            PortErrorKind::Unavailable,
+            format!("resolve Host endpoint: {err}"),
+            err,
+        )
+    })
 }
 
 /// The `lody pair --start` tail: start the daemon for the workspace a pairing just recorded,
@@ -1330,12 +1350,21 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            let host_endpoint = match resolve_host_endpoint(&host_env, &effective_data_dir) {
+                Ok(endpoint) => endpoint,
+                Err(err) => {
+                    record_daemon_exit(1, Some(&err.message));
+                    eprintln!("{}", err.message);
+                    return ExitCode::FAILURE;
+                }
+            };
             match run_daemon_runner_foreground(
                 &effective_data_dir,
                 &current_exe,
                 daemon_version(),
                 clock.as_ref(),
                 paired_workspace.as_deref(),
+                host_endpoint.as_ref(),
             ) {
                 Ok(()) => {
                     record_daemon_exit(0, None);
@@ -1478,6 +1507,30 @@ fn main() -> ExitCode {
                 eprintln!("{msg}");
                 return ExitCode::FAILURE;
             }
+            // Before the workspace opens, so a refused start never touches another host's data.
+            let host_lease =
+                match resolve_host_endpoint(&host_env, &effective_data_dir).and_then(|endpoint| {
+                    endpoint
+                        .map(|endpoint| {
+                            HostLease::acquire(
+                                &endpoint,
+                                HostRecord::current(
+                                    ids.next_uuid(),
+                                    HostMode::Foreground,
+                                    started_at_ms,
+                                ),
+                                host_env.host_lease_lender().as_ref(),
+                            )
+                        })
+                        .transpose()
+                }) {
+                    Ok(lease) => lease,
+                    Err(err) => {
+                        record_daemon_exit(1, Some(&err.message));
+                        eprintln!("Cannot start: {}.", err.message);
+                        return ExitCode::FAILURE;
+                    }
+                };
             let tokio_rt = match tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .thread_stack_size(8 * 1024 * 1024)
@@ -1792,6 +1845,8 @@ fn main() -> ExitCode {
             });
             // Bound runtime teardown so a wedged blocking thread cannot stall process exit.
             tokio_rt.shutdown_timeout(std::time::Duration::from_secs(1));
+            // A remote restart below starts a runner that takes the lease itself.
+            drop(host_lease);
             match exit_res {
                 #[cfg(feature = "connected")]
                 Err(err) if pairing_unavailable => {

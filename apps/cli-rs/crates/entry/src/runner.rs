@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use crate::host_lease::{HostEndpoint, HostLease, HostMode, HostRecord};
 use crate::ipc::{DaemonRunMetadata, probe_live_daemon, send_unix_http};
 use lody_app::{ClockPort, PortError, PortErrorKind, PortResult};
 use lody_ports::MonotonicMs;
@@ -1050,6 +1051,7 @@ pub fn run_daemon_runner_foreground(
     version: &str,
     clock: &dyn ClockPort,
     paired_workspace: Option<&str>,
+    host_endpoint: Option<&HostEndpoint>,
 ) -> PortResult<()> {
     // Hold an exclusive OS file lock for the runner's entire lifetime (never unlinked; Rust opens
     // files with O_CLOEXEC so the daemon child and its agents do not inherit the lock).
@@ -1085,6 +1087,19 @@ pub fn run_daemon_runner_foreground(
             })?;
     }
 
+    let instance_id = format!("runner-{supervisor_pid}-{}", clock.now_epoch_ms().as_u64());
+    // Held across every child restart and upgrade; children verify it through `LODY_SUPERVISOR_*`.
+    let _host_lease = host_endpoint
+        .map(|endpoint| {
+            let record = HostRecord::current(
+                instance_id.clone(),
+                HostMode::Daemon,
+                clock.now_epoch_ms().as_i64(),
+            );
+            HostLease::acquire(endpoint, record, None)
+        })
+        .transpose()?;
+
     let sha256_hex = compute_file_sha256_hex(current_exe)?;
     let initial_release = ReleaseSpec {
         version: version.to_string(),
@@ -1118,7 +1133,6 @@ pub fn run_daemon_runner_foreground(
     state.paired_workspace = paired_workspace.map(str::to_owned);
     state.supervisor_pid = Some(supervisor_pid);
     save_runner_state(data_dir, &state)?;
-    let instance_id = format!("runner-{supervisor_pid}-{}", clock.now_epoch_ms().as_u64());
     let token = hex::encode(Sha256::digest(
         format!("{instance_id}:{}", data_dir.display()).as_bytes(),
     ));

@@ -438,6 +438,158 @@ export const InlineTableVisuals: Story = {
   render: () => <MarkdownRenderer text={inlineTableVisualsDoc} />,
 };
 
+const SAMPLE_PREVIEW_A =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAFCAIAAAD38zoCAAAADklEQVR42mNk+M9AFAAABVABAf7H0W0AAAAASUVORK5CYII=';
+const SAMPLE_PREVIEW_B =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAFCAIAAAD38zoCAAAAEElEQVR42mNgYGD4z0AUAAAFUAEB/sfRbQAAAABJRU5ErkJggg==';
+
+const carouselMediaAndRefsDoc = `横向吸附轮播 \`Carousel\`、受控图片 \`Image\` 与内联对象胶囊 \`FileRef\` / \`SessionRef\` / \`TodayRef\`：
+
+\`\`\`genui
+<Carousel title="方案与现场证据" subtitle="横向吸附浏览，点击图片可放大预览，点击胶囊直达对象" itemWidth={220} gap={12}>
+  <Box variant="outlined">
+    <Image src="${SAMPLE_PREVIEW_A}" alt="Visual Layout" aspectRatio="16/10" fit="cover" />
+    <Text weight="semibold">商品视觉比较</Text>
+    <Row><FileRef path="packages/components/src/components/ai-gui/genui/genui-content.tsx" line={440} /></Row>
+  </Box>
+  <Box variant="outlined">
+    <svg viewBox="0 0 180 96" role="img" aria-label="Conflict diagram">
+      <rect x="0" y="0" width="180" height="96" rx="8" fill="currentColor" fill-opacity="0.05" />
+      <rect x="14" y="20" width="96" height="22" rx="5" fill="currentColor" fill-opacity="0.2" />
+      <rect x="70" y="48" width="96" height="22" rx="5" fill="currentColor" fill-opacity="0.2" />
+      <rect x="70" y="20" width="40" height="50" fill="#ef4444" fill-opacity="0.18" />
+      <line x1="70" y1="12" x2="70" y2="82" stroke="#ef4444" stroke-dasharray="3 2" />
+      <line x1="110" y1="12" x2="110" y2="82" stroke="#ef4444" stroke-dasharray="3 2" />
+    </svg>
+    <Text weight="semibold">时间冲突分析</Text>
+    <Row gap={6}>
+      <SessionRef id="sess_schedule_audit">排期评审</SessionRef>
+      <TodayRef date="2027-01-01" />
+    </Row>
+  </Box>
+  <Box variant="outlined">
+    <Image src="${SAMPLE_PREVIEW_B}" alt="Snapshot B" aspectRatio="16/10" caption="离线栅格快照" />
+    <Text weight="semibold">附件快照</Text>
+    <Row><FileRef path="specs/generative-ui.md" line={30} endLine={42} /></Row>
+  </Box>
+</Carousel>
+\`\`\``;
+
+export const CarouselMediaAndRefs: Story = {
+  args: { code: carouselMediaAndRefsDoc },
+  render: () => (
+    <GenuiCapabilitiesContext.Provider
+      value={{
+        openFile: (path: unknown, opts?: unknown) => {
+          // eslint-disable-next-line no-console -- storybook only
+          console.log('lody.openFile', path, opts);
+        },
+        openSession: (target: unknown) => {
+          // eslint-disable-next-line no-console -- storybook only
+          console.log('lody.openSession', target);
+        },
+        openToday: (target?: unknown) => {
+          // eslint-disable-next-line no-console -- storybook only
+          console.log('lody.openToday', target);
+        },
+      }}
+    >
+      <MarkdownRenderer text={carouselMediaAndRefsDoc} />
+    </GenuiCapabilitiesContext.Provider>
+  ),
+};
+
+const scheduleCitationsAndMicroDoc = `消费级日程网格 \`ScheduleGrid\`（已确认实框 vs 提议草案虚框 + 自动冲突高亮）、日期区间选择 \`DateRangePicker\`、防伪来源引用 \`Citation\` / \`SourceCard\` 以及 \`Kbd\` / \`AvatarGroup\` / \`Tooltip\` / \`Popover\`：
+
+\`\`\`genui
+const [range, setRange] = useState({ start: '2027-01-05', end: '2027-01-07', days: 3 })
+const [focused, setFocused] = useState('sync')
+<Column gap={14}>
+  <Row justify="between" align="center">
+    <DateRangePicker
+      label="出差窗口"
+      start={range.start}
+      end={range.end}
+      defaultMonth="2027-01"
+      presets={[
+        { label: '3 天紧凑版', start: '2027-01-05', end: '2027-01-07' },
+        { label: '整周驻场', start: '2027-01-04', end: '2027-01-08' }
+      ]}
+      onChange={setRange}
+    />
+    <Row gap={10} align="center">
+      <Tooltip content="参与评审的 4 位协作者">
+        <AvatarGroup max={3} items={[
+          { name: 'Ada Lovelace' },
+          { name: '林晓' },
+          { name: 'Grace Hopper' },
+          { name: 'Ken Thompson' }
+        ]} />
+      </Tooltip>
+      <Popover label="排期假设" title="时区与缓冲假设" description="基于 UTC+8 航班时刻计算">
+        <Text size="small">市内通勤默认预留 45 分钟；虚框代表尚未写入日历的提议草案。</Text>
+        <Row gap={6} align="center">
+          <Text size="xs" muted>快速搜索日程：</Text>
+          <Kbd keys="⌘+K" />
+        </Row>
+      </Popover>
+    </Row>
+  </Row>
+
+  <ScheduleGrid
+    title="东京技术峰会行程推演"
+    subtitle={'当前窗口：' + range.start + ' → ' + range.end + '（共 ' + range.days + ' 天）'}
+    timeZone="UTC+9"
+    startHour={9}
+    endHour={16}
+    now={{ day: 'tue', time: '10:45' }}
+    days={[
+      { key: 'tue', label: '周二', sublabel: '1月5日', today: true },
+      { key: 'wed', label: '周三', sublabel: '1月6日' },
+      { key: 'thu', label: '周四', sublabel: '1月7日' }
+    ]}
+    events={[
+      { id: 'pass', day: 'tue', title: '峰会通行证有效', allDay: true, status: 'confirmed', tone: 'teal' },
+      { id: 'flight', day: 'tue', title: 'NH960 抵达成田', start: '09:30', end: '11:30', location: 'NRT T1', status: 'confirmed' },
+      { id: 'sync', day: 'tue', title: '合作伙伴午餐会', start: '11:00', end: '12:30', location: '丸之内', status: 'proposed' },
+      { id: 'keynote', day: 'wed', title: '主会场架构演讲', start: '10:00', end: '11:30', location: 'Hall A', status: 'confirmed', tone: 'teal' },
+      { id: 'free-wed', day: 'wed', title: '可约时段', start: '13:00', end: '15:00', status: 'free' },
+      { id: 'demo', day: 'thu', title: '路线方案 B（待定）', start: '10:30', end: '12:00', location: '涩谷', status: 'proposed' }
+    ]}
+    selectedId={focused}
+    onSelect={(ev) => setFocused(ev.id)}
+    caption={'当前选中事件 ID：' + focused + '（周二 11:00–11:30 存在航班与午餐会重叠冲突）'}
+  />
+
+  <Grid cols={2} gap={10}>
+    <SourceCard
+      index={1}
+      title="RFC 9110: HTTP Semantics"
+      href="https://www.rfc-editor.org/rfc/rfc9110"
+      source="IETF"
+      meta="Std 97"
+      badge="Verified"
+      tone="success"
+      snippet="Defines core HTTP request, response, caching, and content-negotiation semantics."
+      image="${SAMPLE_PREVIEW_A}"
+    />
+    <SourceCard
+      index={2}
+      title="Narita Express Timetable & Transfer Guide"
+      href="https://www.jreast.co.jp/multi/en/nex/"
+      meta="53 min to Tokyo Stn"
+      snippet="Direct express service every 30 minutes from Narita Terminal 1 to Tokyo Station."
+      image="${SAMPLE_PREVIEW_B}"
+    />
+  </Grid>
+</Column>
+\`\`\``;
+
+export const ScheduleCitationsAndMicro: Story = {
+  args: { code: scheduleCitationsAndMicroDoc },
+  render: () => <MarkdownRenderer text={scheduleCitationsAndMicroDoc} />,
+};
+
 /** Widgets that size themselves from the viewport, and ones that are shorter than the default. */
 const htmlSizingDocs = [
   '<title>Short</title><div style="height:150px">Short content</div>',

@@ -179,7 +179,7 @@ describe('image markup editor header and swatch selection', () => {
     expect(onCancel).toHaveBeenCalledTimes(2);
   });
 
-  it('updates aria-pressed and selected swatch ring styling when switching colors', async () => {
+  it('exposes the unified annotation toolset and color picker in markup mode', async () => {
     await act(async () =>
       root.render(
         withTestI18n(
@@ -195,23 +195,22 @@ describe('image markup editor header and swatch selection', () => {
       )
     );
 
-    const coral = button('Coral')!;
-    const red = button('Red')!;
-    const coralSwatch = coral.querySelector<HTMLSpanElement>('span[style]')!;
-    const redSwatch = red.querySelector<HTMLSpanElement>('span[style]')!;
+    const arrowBtn = button('Arrow');
+    const coverBtn = button('Cover up (redact)');
+    const eraserBtn = button('Eraser');
+    const colorBtn = button('Ink color');
+    expect(arrowBtn).toBeTruthy();
+    expect(coverBtn).toBeTruthy();
+    expect(eraserBtn).toBeTruthy();
+    expect(colorBtn).toBeTruthy();
 
-    expect(coral.getAttribute('aria-pressed')).toBe('true');
-    expect(red.getAttribute('aria-pressed')).toBe('false');
-    expect(coralSwatch.className).not.toBe(redSwatch.className);
-    const unselectedClass = redSwatch.className;
-    const selectedClass = coralSwatch.className;
+    await act(async () => arrowBtn!.click());
+    expect(arrowBtn!.getAttribute('aria-pressed')).toBe('true');
+    expect(coverBtn!.getAttribute('aria-pressed')).toBe('false');
 
-    await act(async () => red.click());
-
-    expect(coral.getAttribute('aria-pressed')).toBe('false');
-    expect(red.getAttribute('aria-pressed')).toBe('true');
-    expect(coralSwatch.className).toBe(unselectedClass);
-    expect(redSwatch.className).toBe(selectedClass);
+    await act(async () => coverBtn!.click());
+    expect(coverBtn!.getAttribute('aria-pressed')).toBe('true');
+    expect(arrowBtn!.getAttribute('aria-pressed')).toBe('false');
   });
 
   it('surfaces submission errors in markup mode even when no canvas image is present and allows retry', async () => {

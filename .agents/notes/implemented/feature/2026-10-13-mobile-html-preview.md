@@ -19,8 +19,8 @@ frame, so script-built interfaces render when the attachment has no live path.
 ## Decision and responsibilities
 
 The session file viewer keeps its managed preview when credentialless frames
-are supported. Mobile opens default to preview and desktop file tabs default to
-source. `ReadOnlyHtmlPreview` owns the compatibility iframe, and
+are supported. Both mobile and desktop session file tabs now default to preview
+(desktop originally defaulted to source when this note landed). `ReadOnlyHtmlPreview` owns the compatibility iframe, and
 `buildReadOnlyHtmlPreviewDocument` owns its document policy. The standalone
 mobile project browser starts read-only. On supported engines the user can
 choose **Run scripts** for the current document without session annotation.

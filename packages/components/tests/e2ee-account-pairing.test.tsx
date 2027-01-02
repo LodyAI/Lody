@@ -329,7 +329,7 @@ describe('approving device', () => {
     await click('e2ee.accountPair.approve.check');
     expect(host.inspected).toEqual([CODE]);
     expect(text()).toContain('e2ee.accountPair.approve.warning');
-    expect(text()).toContain('e2ee.accountPair.approve.device');
+    expect(text()).toContain('e2ee.addPhone.confirm.device');
     expect(text()).toContain('e2ee.accountPair.approve.location');
     expect(text()).toContain('e2ee.accountPair.approve.locationUnknown');
     expect(

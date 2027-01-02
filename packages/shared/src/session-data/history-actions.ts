@@ -73,6 +73,7 @@ export type HistoryAction =
       endedAt: number;
       permissionWaitMs?: number;
       force?: boolean;
+      preserveAsyncQuestions?: boolean;
     }
   | {
       kind: 'assistant-token-usage';

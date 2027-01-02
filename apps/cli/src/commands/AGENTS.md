@@ -44,14 +44,14 @@ Parent rules apply; see [Session rules](../session/AGENTS.md).
   `startupStage=ready`. An initial Worker exit returns bounded output and terminates the runner
   instead of claiming success; retryable startup exits keep the handshake pending, and a timeout
   terminates and awaits the exact spawned runner before reporting failure.
-- Cloud-mode `lody daemon status` reads the runtime probe's explicit `backend`
-  authorization/connection state and `connectedWorkspaces`; local mode omits that cloud-only
-  block. Aggregate `connectivity` is local runtime health and must not be presented as proof that
-  the cached CLI token was accepted.
-- Connection-age fields preserve one continuous non-connected interval across
-  connecting/disconnected transitions and clear only on connected. Keep them in the top-level
-  `connectionAges` v1 extension: older consumers reject unknown keys inside the strict
-  backend/workspace objects. Status reports a red connection error at 60 seconds.
+- [`daemon status`](../../README.md#daemon-status) exits by Host ownership. Only matching
+  probes supply Worker details. Report failures as `unknown` with the reason in output and
+  telemetry. Never infer startup or authorize restarts from probe failure.
+- Only cloud mode reports `backend` authorization/connection and `connectedWorkspaces`.
+  Aggregate `connectivity` cannot prove authorization.
+- Keep outage ages in top-level v1 `connectionAges`. Older clients reject nested additions.
+  Connecting/disconnected transitions preserve one interval until connected.
+  Status shows a red connection error at 60 seconds.
 
 `runSessionCommand`: JSON/JSONL diagnostics go to stderr through setup, cleanup and exit.
 
@@ -104,19 +104,17 @@ pause new opens. Catalog and output failures remain fatal.
 - Direct/worktree local create records the Git remote's GitHub repository, matching desktop.
   Remote identity is not authorization: the PR reconciler uses authenticated GitHub reads,
   never a product-cloud registry. Absent/unreadable remotes leave creation local.
-- Dispatch point-of-no-rollback (`createSessionResult` / `sendSessionChatResult`):
-  `writeDispatchPointer` commits `latestUserMsgId` and enables execution. One-shot CLI
-  processes and cross-machine targets must AWAIT `confirmDispatchSyncedBestEffort` before
-  transport teardown so writes do not strand in a closing transport; it must NEVER throw.
-  When `resolveDaemonTarget` confirms the resident daemon's own replica, flush locally
-  (`repo.flush()`) instead because the daemon keeps syncing that replica in the background
-  and executes the turn in-process. Same-replica `acpCapability` hits are immediately
+- `writeDispatchPointer` commits `latestUserMsgId`. Never roll back after publication.
+  Await `confirmDispatchSyncedBestEffort` before closing a one-shot transport. Only
+  confirmed history permits a prompt-bearing remote RPC. A local flush suffices
+  for the resident daemon's own replica. Otherwise follow the
+  [ID-only handoff](../session/README.md#why-the-pointer-write-is-bundled-with-the-history-append).
+  Same-replica `acpCapability` hits are immediately
   confirmed (`confirmed: true`), while misses and multi-writer `agentConfig`/`localProject`
   misses run one `requireRemoteConfirmation` sync before rejecting
   ([authority note](../../../../.agents/notes/implemented/architecture/2026-11-23-per-model-session-config-and-same-replica-flock-authority.md)).
-  The durable pointer and SQLite Operation own delivery.
-  Create/chat may unwind only before dispatch (`if (!dispatched)`). Never roll back
-  a dispatched Session or introduce a hard-fail Streams acknowledgement.
+  The durable pointer and SQLite Operation own delivery. Keep sync best-effort
+  and unwind create/chat only before dispatch (`if (!dispatched)`).
 - MCP create combines semantic controls with `modeId`/`configOptionValues` via shared
   `acp-run-config.ts`. Validate advertised ids/types/values without requiring permission
   categories. Raw selectors override inherited scalars; reject legacy Plan/mode conflicts.

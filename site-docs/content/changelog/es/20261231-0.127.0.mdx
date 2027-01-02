@@ -1,0 +1,40 @@
+---
+title: '20261231-0.127.0'
+version: 0.127.0
+date: 2026-12-31
+description: Añade nombres personalizados y renombrado de proyectos locales en todas las plataformas, el resumen anual `lody wrapped` en CLI, renderizado Markdown en mensajes del usuario, chips de estado de PR en tiempo real, entrega automática en GitLab con reparación de Merge Queue, nuevo flujo inicial en móvil y vista previa de vídeo en Android; elimina parpadeos al cambiar de vista o abrir Ajustes; retira las compilaciones y actualizaciones para macOS Intel.
+---
+
+Versión 0.127.0
+
+### ⚠️ Cambio importante de plataforma
+
+- **Fin de compilaciones y actualizaciones para macOS Intel (x64)**: A partir de `0.127.0`, las versiones de escritorio y del daemon para macOS se compilan y publican únicamente para Apple Silicon (arm64). Las instalaciones existentes en Mac Intel conservarán su versión actual y dejarán de recibir avisos de actualización.
+
+### ✨ Nuevas funciones
+
+- **Nombrar y renombrar proyectos locales en todas las plataformas**: Ahora puedes asignar o cambiar el nombre de proyectos locales desde los ajustes en escritorio, web, iOS y Android, además de usar `lody project add --name` y `lody project rename` en la CLI.
+- **CLI `lody wrapped` y mejoras en el resumen anual**: Se añade el subcomando `lody wrapped` para generar el resumen anual desde la terminal, junto con una animación escalonada de condensación en la tarjeta conmemorativa de «Since you came».
+- **Mejoras en conversaciones y colaboración**:
+  - Los mensajes enviados por el usuario ahora renderizan Markdown.
+  - Los chips de enlaces a PR de GitHub en las conversaciones muestran el estado del PR en tiempo real, y la Info Bar unifica el icono de rama con la cápsula de estado PR/CI.
+  - `lody session create` añade `--new-branch` y verifica de antemano la existencia y posibles conflictos de `--branch` antes de crear una sesión para evitar sesiones huérfanas.
+- **Entrega automática y compactación en reposo**: La entrega automática incorpora soporte completo para GitLab MR, reparación automática de fallos en GitHub Merge Queue y GitLab Merge Train, y fusión en repositorios sin CI. Al pasar el cursor sobre el interruptor de compactación en reposo se muestran la ventana de contexto y el TTL de caché detectados.
+- **Novedades móviles (iOS y Android)**:
+  - iOS y Android estrenan un flujo de bienvenida que guía a los nuevos usuarios desde el inicio de sesión hasta su primera conversación.
+  - iOS permite arrastrar una conversación a la página de chat actual para referenciarla directamente.
+  - Android incorpora tarjetas de vista previa de vídeo con reproductor a pantalla completa, caché local de vídeos y adjuntos cifrados, paridad con escritorio en componentes GenUI y sandbox, y alineación con iOS en tarjetas de operación, ramas en árbol y pantallas plegables.
+
+### 🛠️ Mejoras
+
+- **Navegación más rápida y sin parpadeos en el primer fotograma**: Se unifica el caché y la revalidación en segundo plano en las vistas principales para reducir recargas y esqueletos al volver a Ajustes, PR, árbol de archivos y diffs; abrir Ajustes en escritorio ya no muestra un primer fotograma en blanco y alternar la barra lateral elimina los tirones del hilo principal.
+- **Descarga bajo demanda de runtimes de agentes y menú de habilidades más rápido**: El onboarding, añadir un agente y las actualizaciones automáticas ya no predescargan runtimes gestionados; se descargan al primer uso, al probar, iniciar sesión o pulsar Descargar, y se detectan automáticamente Antigravity, Devin y Pi locales. El compositor precarga el catálogo de habilidades e incluye las habilidades nativas de Codex.
+- **Pulido de interfaz en escritorio**: Las acciones secundarias de las filas en cola se agrupan en el menú «Más» sin saltos de borde; se perfeccionan el desplazamiento en streaming, el espaciado de búsqueda y filtros, la alineación de la lista de máquinas y la estabilidad del popover de uso al refrescar cuotas.
+- **Archivos grandes y rendimiento móvil**: Code Collab admite lecturas por bloques de hasta 100 MiB con detección binaria, y mejora el rendimiento de cifrado y descifrado en móvil.
+
+### 🐛 Correcciones
+
+- **Interacciones pendientes y fiabilidad de sincronización multiequipo**: Las aprobaciones, preguntas y planes pendientes ahora se sirven directamente desde la CLI en ejecución sin depender de la carga del historial. Se aíslan los conflictos de sincronización por Machine ID duplicados al copiar directorios de datos, se limita cada instalación a un único Host con aviso y se mantiene compatibilidad con Machine ID hexadecimales heredados de 32 caracteres.
+- **Estabilidad de agentes y sesiones**: Se corrige la recuperación automática cuando una sesión ACP devuelve `-32002 Session not found`, se actualiza el runtime gestionado de Kimi para reenviar cancelaciones fuera de turno, se corrigen los indicadores de no leído que permanecían en conversaciones abiertas y se garantiza que «Since you came» aparezca en cuanto haya datos disponibles.
+- **Correcciones en espacio de trabajo, editor y CLI**: Se corrige la clasificación errónea de mensajes que empiezan por rutas multisegmento, ediciones de celdas en tablas de Today sin confirmar al cambiar de celda, réplicas obsoletas de tareas programadas que sobrescribían cambios, tokens personales de GitHub que no se invalidaban tras 401, resúmenes de terminal truncados a 80 columnas y vistas previas de invitación sin actualización automática.
+- **Correcciones móviles**: Se corrige el retraso al actualizar sesiones en ejecución o en espera en las vistas por tiempo/proyecto de iOS y Android, los límites del compositor y el retorno desde tarjetas de programación en iOS, y los cierres al rotar la pantalla con el compositor enfocado en Android.

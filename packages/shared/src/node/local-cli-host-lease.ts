@@ -31,6 +31,8 @@ export type LocalCliHostRecord = {
   pid: number;
   mode: LocalCliHostMode;
   startedAtMs: number;
+  /** Set by Rust hosts, which are stopped through their own control socket, not this endpoint. */
+  runtime?: 'rust';
 };
 
 export type LocalCliHostEndpoint =

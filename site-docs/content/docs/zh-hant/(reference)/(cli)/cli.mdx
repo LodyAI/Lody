@@ -200,7 +200,7 @@ lody workspace import ./backup.lody-bundle --workspace my-team --dry-run
 
 | 指令 | 用法與常用參數 |
 | --- | --- |
-| **`lody doctor`** | 診斷執行健康度或分析/匯出同步日誌：`lody doctor --sync-log [--date YYYY-MM-DD \| --file <path>] [--stream <id>] [--top 10] [--export out.jsonl.zst] [--json]` |
+| **`lody doctor`** | 診斷執行健康度或分析/匯出同步日誌：`lody doctor --daemon [--json]` / `lody doctor --sync-log [--date YYYY-MM-DD \| --file <path>] [--stream <id>] [--top 10] [--export out.jsonl.zst] [--json]` |
 | **`lody sync`** | 將工作區資料同步到本機快取：`lody sync [--workspace <id> \| --all-workspace] [--json \| --jsonl]` |
 | **`lody export`** | 匯出人類可讀的工作階段紀錄與 Today 筆記：`lody export [outputDir] [--workspace <id> \| --all-workspace] [--no-images] [--no-today] [--offline]` |
 | **`lody migrate`** | 將本機開源版（OSS）凍結快照匯入既有雲端工作區*（僅雲端版 CLI 可用）*：`lody migrate --from-oss [--source ~/.lody-oss] --workspace <id> [--yes]` |

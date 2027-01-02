@@ -1498,17 +1498,10 @@ describe('SessionFileContentView', () => {
 
     const view = await render(renderView());
     await flushMicrotasks();
-    expect(view.querySelector('[data-testid="monaco-viewer"]')).not.toBeNull();
-    expect(view.querySelector('[data-testid="managed-html-preview"]')).toBeNull();
-
-    await act(async () => {
-      view
-        .querySelector<HTMLButtonElement>('button[aria-label="Preview HTML (runs scripts)"]')
-        ?.click();
-    });
-    await flushMicrotasks();
 
     const managedPreview = view.querySelector('[data-testid="managed-html-preview"]');
+    expect(managedPreview).not.toBeNull();
+    expect(view.querySelector('[data-testid="monaco-viewer"]')).toBeNull();
     expect(managedPreview?.getAttribute('data-viewer-url')).toBe(
       'https://html-file-preview.invalid/file/relative?path=output%2Fresult.HTM'
     );
@@ -1544,6 +1537,15 @@ describe('SessionFileContentView', () => {
 
     expect(view.querySelector('[data-testid="managed-html-preview"]')).toBeNull();
     expect(view.querySelector('[data-testid="monaco-viewer"]')).not.toBeNull();
+
+    await act(async () => {
+      view
+        .querySelector<HTMLButtonElement>('button[aria-label="Preview HTML (runs scripts)"]')
+        ?.click();
+    });
+    await flushMicrotasks();
+    expect(view.querySelector('[data-testid="managed-html-preview"]')).not.toBeNull();
+    expect(view.querySelector('[data-testid="monaco-viewer"]')).toBeNull();
   });
 
   it('enters rendered HTML for an explicit attachment preview request', async () => {
@@ -1578,6 +1580,33 @@ describe('SessionFileContentView', () => {
     expect(
       view.querySelector('[data-testid="managed-html-preview"]')?.getAttribute('data-document-html')
     ).toContain('Updated artifact');
+
+    // Switching back to code mode and receiving a new preview request re-enters rendered HTML.
+    await act(async () => {
+      view.querySelector<HTMLButtonElement>('button[aria-label="Hide preview"]')?.click();
+    });
+    expect(view.querySelector('[data-testid="managed-html-preview"]')).toBeNull();
+    expect(view.querySelector('[data-testid="monaco-viewer"]')).not.toBeNull();
+
+    await act(async () => {
+      root?.render(
+        createElement(
+          Provider,
+          { store: currentStore! },
+          createElement(SessionFileContentView, {
+            sessionId: session.id,
+            session,
+            filePath: 'artifacts/result.html',
+            fileProvider: provider,
+            fileProviderPending: false,
+            htmlPreviewRequestSeq: 2,
+          })
+        )
+      );
+    });
+    await flushMicrotasks();
+    expect(view.querySelector('[data-testid="managed-html-preview"]')).not.toBeNull();
+    expect(view.querySelector('[data-testid="monaco-viewer"]')).toBeNull();
   });
 
   it('previews the latest editor text instead of the opened HTML snapshot', async () => {
@@ -1604,6 +1633,11 @@ describe('SessionFileContentView', () => {
         fileProviderRole: 'write',
       })
     );
+    await flushMicrotasks();
+
+    await act(async () => {
+      view.querySelector<HTMLButtonElement>('button[aria-label="Hide preview"]')?.click();
+    });
     await flushMicrotasks();
 
     await act(async () => {
@@ -1811,12 +1845,7 @@ describe('SessionFileContentView', () => {
       }),
       { localMachine: true, workspacePath: '/work' }
     );
-    expect(view.textContent).toContain('Large file · read-only');
-    const preview = view.querySelector<HTMLButtonElement>(
-      'button[aria-label="Preview HTML (runs scripts)"]'
-    );
-    expect(preview).not.toBeNull();
-    await act(async () => preview!.click());
+    await flushMicrotasks();
     expect(document.querySelector('[role="alertdialog"]')).toBeNull();
     expect(receivedRequest).toEqual({
       machineId: session.machineId,
@@ -1832,6 +1861,13 @@ describe('SessionFileContentView', () => {
     );
     expect(view.textContent).toContain('Large file · read-only');
     expect(view.querySelector('iframe')).toBeNull();
+    const preview = view.querySelector<HTMLButtonElement>(
+      'button[aria-label="Preview HTML (runs scripts)"]'
+    );
+    expect(preview).not.toBeNull();
+    await act(async () => preview!.click());
+    await flushMicrotasks();
+    expect(view.querySelector('iframe')?.getAttribute('src')).toBe(url);
   });
 
   it('does not preview a truncated HTML snapshot even with mobile default preview', async () => {
@@ -2523,5 +2559,38 @@ describe('failed file preview recovery', () => {
       diffTab?.click();
     });
     expect(onOpenDiff).toHaveBeenCalledWith('src/auth.ts');
+  });
+
+  it('mounts binary video previews in the definite-height body instead of ScrollArea so bottom controls stay pinned', async () => {
+    const pauseSpy = vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {});
+    const loadSpy = vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {});
+    try {
+      const provider = createFakeSessionFileProvider({
+        files: [{ path: 'demo.mp4', kind: 'binary', sourceState: 'live-readonly' }],
+        snapshots: {
+          'demo.mp4': { kind: 'binary', url: 'blob:authorized-demo-video' },
+        },
+      });
+      const view = await render(
+        <SessionFileContentView
+          sessionId={session.id}
+          session={session}
+          filePath="demo.mp4"
+          fileProvider={provider}
+          active
+        />
+      );
+      await flushMicrotasks();
+
+      const player = view.querySelector('[data-testid="video-player"]');
+      expect(player).not.toBeNull();
+      expect(view.querySelector('[data-scroll-area-viewport]')).toBeNull();
+      expect(player?.closest('[data-scroll-area-viewport]')).toBeNull();
+      expect(view.querySelector('button[aria-label="Play"]')).not.toBeNull();
+    } finally {
+      await rerender(null);
+      pauseSpy.mockRestore();
+      loadSpy.mockRestore();
+    }
   });
 });

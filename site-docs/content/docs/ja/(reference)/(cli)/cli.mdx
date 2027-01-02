@@ -200,7 +200,7 @@ lody workspace import ./backup.lody-bundle --workspace my-team --dry-run
 
 | コマンド | 使い方と主なフラグ |
 | --- | --- |
-| **`lody doctor`** | ランタイム健全性診断、または同期ログの解析・エクスポート：`lody doctor --sync-log [--date YYYY-MM-DD \| --file <path>] [--stream <id>] [--top 10] [--export out.jsonl.zst] [--json]` |
+| **`lody doctor`** | ランタイム健全性診断、または同期ログの解析・エクスポート：`lody doctor --daemon [--json]` / `lody doctor --sync-log [--date YYYY-MM-DD \| --file <path>] [--stream <id>] [--top 10] [--export out.jsonl.zst] [--json]` |
 | **`lody sync`** | ワークスペースデータをローカルキャッシュへ同期：`lody sync [--workspace <id> \| --all-workspace] [--json \| --jsonl]` |
 | **`lody export`** | ユーザー向けセッション履歴と Today ノートを Markdown / ファイル形式でエクスポート：`lody export [outputDir] [--workspace <id> \| --all-workspace] [--no-images] [--no-today] [--offline]` |
 | **`lody migrate`** | 凍結したローカル OSS スナップショットを既存のクラウドワークスペースへインポート *（クラウド CLI 限定）*：`lody migrate --from-oss [--source ~/.lody-oss] --workspace <id> [--yes]` |

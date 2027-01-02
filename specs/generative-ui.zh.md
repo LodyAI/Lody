@@ -24,10 +24,10 @@ Agent 用声明式的、有状态的 UI 嵌入 Markdown 来回答，超越了 `h
   开标签闭合时出现，子节点流入开元素中，被截断的尾部在屏外等待——只有闭合的构造
   才会落地。
 - **内联标签**：展示型目录标签（`GENUI_INLINE_TAGS`：叶子标签 `Icon`、`Badge`、
-  `Progress`，以及静态视觉子树 `Mock` / `Mock:*` 与 `svg` / SVG 原语）也可以直接
-  出现在普通 Markdown 里——句子中或 GFM 表格单元格里——仅允许字面量 prop（字符
-  串、数字、布尔值）和静态子节点；运行时表达式、事件、状态或不在允许名单里的标签
-  会让这段标记保持原样。一个 remark pass（`remarkGenuiInline`）把符合条件的节点
+  `Progress`、`Kbd`、`Avatar`、`Citation`、`FileRef`、`SessionRef`、`TodayRef`，以及静态视觉子树 `Mock` /
+  `Mock:*` 与 `svg` / SVG 原语）也可以直接出现在普通 Markdown 里——句子中或 GFM
+  表格单元格里——仅允许字面量 prop（字符串、数字、布尔值）和静态子节点；运行时表达
+  式、事件、状态或不在允许名单里的标签会让这段标记保持原样。一个 remark pass（`remarkGenuiInline`）把符合条件的节点
   改写进同一套 `GENUI_CATALOG` 渲染器，且标签或容器只在闭合标签到达后提交，所以
   流式写了一半的标记永远不会挂载。
 - **`@lody/genui`（packages/genui）**：与框架无关的运行时——指令切分、用
@@ -40,15 +40,17 @@ Agent 用声明式的、有状态的 UI 嵌入 Markdown 来回答，超越了 `h
   `GENUI_CATALOG` 把标签映射到 @lody/ui 组件。只有已提交的节点到达 DOM：未提交的
   流式尾部被扣住，不会以原始标记的形式展示。
 - **目录（catalog）**：模型可用的完整标签清单（另支持同一 surface 内定义的局部
-  函数组件）。未知标签渲染为诊断，不进 DOM。布局、表面、反馈、数据、内容、折叠与
-  控件标签包装 `@lody/ui` 基元（`Card`、响应式 `Grid`、支持完整安全尺寸/背景/圆角/
+  函数组件）。未知标签渲染为诊断，不进 DOM。布局、表面、媒体、引用、反馈、数据、内容、折叠与
+  控件标签包装 `@lody/ui` 基元（`Card`、响应式 `Grid`、横向吸附轮播 `Carousel`、支持完整安全尺寸/背景/圆角/
   边框/裁剪/滚动/定位、白名单 `transform`/`transition` 与 `onClick`/`onMouseEnter` 的低粒度 `Box`/`Row`/`Column`、
+  遵循安全协议与只读分享边界并支持缩放预览或自定义 `onClick` 的受控 `Image`、工作区对象引用胶囊 `FileRef`/`SessionRef`/`TodayRef`、
+  自动校验来源域名防止伪造的外部引用胶囊与实体卡 `Citation`/`SourceCard`、`Avatar`/`AvatarGroup`、`Kbd`、局部浮层 `Tooltip`/`Popover`、
   `Text`（支持 `inline`）/`Span`、`List`/`List:Item`、`Code`、`CodeBlock`、`Diff`、`Link`、`Progress`、`Alert`、`Tabs`、`Accordion`、
   `Table`、`SegmentedControl`、`RadioGroup`/`Radio`、`Select`、`Slider`、`NumberField`、`Input`（支持回车 `onSubmit`）、
-  `Textarea`、`Checkbox`、`Switch`、`Button`），共享统一的受控契约（`value`/`checked`、
+  `Textarea`、`DateRangePicker`、`Checkbox`、`Switch`、`Button`），共享统一的受控契约（`value`/`checked`、
   `onChange`、`options`，并静默兼容历史消息中的 `onValueChange`/`onCheckedChange`/`items`）。
   零坐标解释性视觉原语（带 hover 读数与 `onSelect` 的 `Chart`、`Stat`、`BarChart`、
-  `Timeline`，以及 `Flow` / `Flow:Node` / `Flow:Arrow` / `Flow:Split`）让模型只需声明
+  `Timeline`、区分已确认日程与提议草案并自动检测时段重叠冲突的日/周网格 `ScheduleGrid`，以及 `Flow` / `Flow:Node` / `Flow:Arrow` / `Flow:Split`）让模型只需声明
   指标、数据序列、对比、排期与结构化流程，由宿主计算对齐、坐标轴刻度与主题语义色。
   SVG 族（`svg`、`defs`/`linearGradient`/`radialGradient`/`stop`/`clipPath`/`marker`、
   基础图形、`svg:text`）放行固定白名单——几何、绘制、严格本地 `url(#id)` 引用、图形级
@@ -67,11 +69,9 @@ Agent 用声明式的、有状态的 UI 嵌入 Markdown 来回答，超越了 `h
   `postMessage` 桥（自适应高度 `resize` 与受用户激活和限流门控的
   `window.lody.{copy,sendPrompt,fillPrompt,toast}`）严格校验 `event.source` 与每实例
   随机 `nonce`。
-- **目录下发**：模型通过渐进披露学习这套 DSL——一个紧凑索引（每个标签一行：用途
-  和关键 prop）始终在上下文里，完整的 prop 表和示例放在按组件族分开的参考文档里，
-  模型只为它实际使用的组件族去读这些文档。skill 和参考文件位于
+- **目录下发**：模型通过渐进披露学习这套 DSL——入口文档提供精简的表达与数据诚实性边界、最小语法骨架以及核心组件的完整属性/回调签名，详尽的边界规则、SVG 属性白名单与完整 TypeScript 接口放在按组件族分开的参考文档里按需读取。skill 和参考文件位于
   `apps/cli/src/mcp/skills/genui/`，通过 Lody MCP server 的 skills 扩展
-  （`skill://genui/SKILL.md`）送达 agent。下发是静态的、不做运行时协商：目录随
+  （`skill://genui/SKILL.md`）送达 agent，并由 MCP server instructions 与 ACP 会话首轮单句资源指引共同暴露入口（[首轮发现与去业务样板契约](../.agents/notes/implemented/feature/2027-01-01-genui-first-turn-discovery.zh.md)）。下发是静态的、不做运行时协商：目录随
   Lody 自己的 prompt/skill 文档一起发布，所以模型看到的 DSL 与渲染它的发布版本
   绑定——没有按请求的注入、不破坏 prompt 缓存、也不会在"模型可以发射什么"和"宿主
   接受什么"之间产生版本漂移。
@@ -108,8 +108,8 @@ const status = enabled ? `${value}%` : 'Paused'
   这是 surface 唯一的对外桥梁，且被限定只能在用户触发的事件回调中执行（渲染期
   被动调用会报 `eval` 诊断）。能力集合是静态的——固定在 skill 里文档化、由同一
   Lody 发布版本绑定，绝不按 surface 或按请求协商——目前提供 `sendPrompt`、
-  `fillPrompt`、`copy`、`openFile`、`openSession`、`openToday`、`downloadText`
-  和 `toast`。调用一个不在清单里的成员会像其他目录违规一样产生诊断。
+  `fillPrompt`、`copy`、`openFile`、`openSession`、`openToday`、
+  `openConnectorSetup`、`downloadText` 和 `toast`。调用一个不在清单里的成员会像其他目录违规一样产生诊断。
 
 ## 保证
 

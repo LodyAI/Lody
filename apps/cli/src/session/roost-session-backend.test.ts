@@ -163,6 +163,18 @@ describe('RoostSessionBackend', () => {
       operationId: 'queue:user-2',
     };
 
+    // A caller cannot repurpose a different queued input under the same container.
+    await expect(
+      fixture.backend.promoteQueuedTurn({
+        item: queuedItem,
+        entry: { ...entry, id: 'user-2' },
+        operationId: 'queue:user-2',
+      })
+    ).rejects.toThrow('revision changed');
+    expect(await fixture.backend.readHistory()).toMatchObject([entry]);
+    expect(fixture.getActivation()).toBeUndefined();
+    expect(fixture.queue).toHaveLength(1);
+    fixture.queue[0] = queuedItem;
     const result = await fixture.backend.promoteQueuedTurn({
       item: queuedItem,
       entry: { ...entry, id: 'user-2' },
@@ -170,10 +182,16 @@ describe('RoostSessionBackend', () => {
     });
 
     expect(result.status).toBe('applied');
-    expect(fixture.commands.appendTurn).toHaveBeenCalledTimes(2);
+    expect((await fixture.backend.readHistory()).map((turn) => turn.id)).toEqual([
+      entry.id,
+      'user-2',
+    ]);
     expect(fixture.getActivation()).toBe('user-2');
     expect(fixture.queue).toHaveLength(0);
-    expect(fixture.control.setQueuePromotionRecord).toHaveBeenCalled();
+    expect(await fixture.backend.getQueuePromotionRecord('queue:user-2')).toMatchObject({
+      userTurnId: 'user-2',
+      state: 'queue_consumed',
+    });
   });
 
   it('exposes an explicit factory without registering or changing the default selector', async () => {

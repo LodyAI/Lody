@@ -2206,6 +2206,12 @@ async fn classify_roost_recovery_lookup(
     encrypted: bool,
     lookup: RoostUserTurnLookup,
 ) -> PortResult<Option<RetryPendingInputState>> {
+    if let RoostUserTurnLookup::PendingUpload { entry, .. }
+    | RoostUserTurnLookup::Confirmed { entry, .. } = &lookup
+        && entry.get("queueRevisionId").is_some()
+    {
+        return Ok(Some(RetryPendingInputState::Pending));
+    }
     let (entry, primary_turn_id, has_assistant_reply) = match lookup {
         RoostUserTurnLookup::NotFound => return Ok(None),
         RoostUserTurnLookup::UnverifiedPullFailed => {

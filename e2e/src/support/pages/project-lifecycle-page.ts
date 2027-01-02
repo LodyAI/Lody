@@ -1,5 +1,6 @@
 import { expect, type Locator, type Page } from '@playwright/test';
 import type { WorkSessionFixture } from '../fixtures/work-session-fixture.js';
+import { addFolderFromProjectMenu, type SystemFolderDialog } from './add-local-folder.js';
 
 type RegisteredProject = {
   machineId: string;
@@ -26,28 +27,13 @@ export class ProjectLifecyclePage {
 
   constructor(
     private readonly page: Page,
-    private readonly fixture: WorkSessionFixture
+    private readonly fixture: WorkSessionFixture,
+    private readonly systemDialog: SystemFolderDialog
   ) {}
 
   async addProjectThroughProductUi(): Promise<void> {
     await this.page.getByRole('button', { name: /^(Select a project|选择项目)$/u }).click();
-    await this.page.getByRole('menuitem', { name: /^(Add a folder|添加文件夹)$/u }).click();
-
-    const dialog = this.page.getByRole('dialog', { name: /^(Add a folder|添加文件夹)$/u });
-    await expect(dialog).toBeVisible();
-    const editPath = dialog.getByTitle(/^(Edit path|编辑路径)$/u);
-    if (!(await editPath.isVisible())) {
-      await dialog.getByText(/^(Your machine|你的机器)$/u).click();
-    }
-    await expect(editPath).toBeVisible();
-    await editPath.click();
-    const pathInput = dialog.getByPlaceholder(/^(Type an absolute path|输入绝对路径)$/u);
-    await pathInput.fill(this.fixture.projectRoot);
-    await pathInput.press('Enter');
-
-    await expect(dialog.getByText(this.fixture.projectName, { exact: true })).toBeVisible();
-    await dialog.getByRole('button', { name: /^(Add|添加)$/u }).click();
-    await expect(dialog).toBeHidden();
+    await addFolderFromProjectMenu(this.page, this.systemDialog, this.fixture.projectRoot);
 
     await expect
       .poll(() => this.findRegisteredProject(), {

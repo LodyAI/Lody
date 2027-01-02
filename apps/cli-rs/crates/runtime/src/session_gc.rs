@@ -587,6 +587,7 @@ impl LoroSessionRunner {
             || guard.state.is_busy()
             || guard.queued_inputs > 0
             || !guard.pending_perm_meta.is_empty()
+            || guard.has_live_async_elicitations()
             || matches!(
                 &guard.state.phase,
                 SessionPhase::Running(running) if !running.pending_permissions.is_empty()
@@ -641,7 +642,7 @@ impl LoroSessionRunner {
         let retire_lock = Arc::clone(&slot.lock().retire_lock);
         let _retire_guard = retire_lock.lock().await;
         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-        let (idle_pump, warm) = {
+        let (idle_pump, warm, drained_async) = {
             let mut guard = slot.lock();
             if self
                 .is_slot_eligible_for_gc(&workspace_id.0, session_id, &guard, now_ms, cfg, purpose)
@@ -653,10 +654,14 @@ impl LoroSessionRunner {
             // check so a newly arriving turn never shares a retiring agent process.
             let idle_pump = guard.idle_pump.take();
             let warm = guard.warm.take();
+            let drained_async = guard.drain_async_elicitations_for_agent(None);
             guard.resolved_workdir = None;
             drop(guard.worktree_lease.take());
-            (idle_pump, warm)
+            (idle_pump, warm, drained_async)
         };
+        if !drained_async.is_empty() {
+            crate::session_history_sink::spawn_cancel_async_elicitations(drained_async);
+        }
         if let Some(pump) = idle_pump {
             pump.stop_notify.notify_one();
             drop(pump.join.await);
@@ -679,6 +684,7 @@ impl LoroSessionRunner {
                 && !guard.state.is_busy()
                 && guard.queued_inputs == 0
                 && guard.pending_perm_meta.is_empty()
+                && !guard.has_live_async_elicitations()
                 && !self.has_rpc_pending_turn(&workspace_id.0, session_id);
             drop(guard);
             if still_idle {

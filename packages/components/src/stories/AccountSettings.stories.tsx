@@ -264,6 +264,14 @@ export const WithCliAuthKey: Story = {
 
 export const Loading: Story = {
   args: {
+    surface: 'workspace',
+    loading: true,
+  },
+};
+
+export const MembersLoading: Story = {
+  args: {
+    surface: 'members',
     loading: true,
   },
 };

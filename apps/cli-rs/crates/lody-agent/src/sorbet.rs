@@ -412,6 +412,10 @@ pub enum SorbetControlCommand {
         workspace: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         skip_pi_preflight: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_compatibility: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        locale: Option<String>,
     },
 
     /// Reads the machine-wide plugin configuration.
@@ -879,6 +883,8 @@ mod tests {
             SorbetControlCommand::PluginsScan {
                 workspace: Some("/work".to_string()),
                 skip_pi_preflight: Some(true),
+                include_compatibility: Some(true),
+                locale: Some("zh-CN".to_string()),
             },
             SorbetControlCommand::PluginsConfigGet,
             SorbetControlCommand::PluginsConfigUpdate {
@@ -911,6 +917,19 @@ mod tests {
         let cleared: SorbetHostSettingsUpdate =
             serde_json::from_str(r#"{"approvalReviewer":null}"#).expect("deserialize null patch");
         assert_eq!(cleared.approval_reviewer, Some(None));
+
+        let minimal_scan: SorbetControlCommand =
+            serde_json::from_str(r#"{"method":"sorbet/plugins-scan"}"#)
+                .expect("deserialize minimal plugins-scan");
+        assert_eq!(
+            minimal_scan,
+            SorbetControlCommand::PluginsScan {
+                workspace: None,
+                skip_pi_preflight: None,
+                include_compatibility: None,
+                locale: None,
+            }
+        );
     }
 
     #[tokio::test]

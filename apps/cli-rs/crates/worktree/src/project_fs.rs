@@ -34,6 +34,7 @@ const BINARY_IMAGE_EXTENSIONS: &[&str] = &[
     "png", "apng", "jpg", "jpeg", "jfif", "gif", "webp", "bmp", "ico", "cur", "avif",
 ];
 
+const CODEX_USER_SKILL_DIR: &str = "~/.codex/skills";
 const KNOWN_GLOBAL_SKILL_DIRS: &[&str] = &[
     "~/.adal/skills",
     "~/.agents/skills",
@@ -44,6 +45,7 @@ const KNOWN_GLOBAL_SKILL_DIRS: &[&str] = &[
     "~/.bob/skills",
     "~/.claude/skills",
     "~/.cline/skills",
+    CODEX_USER_SKILL_DIR,
     "~/.codeartsdoer/skills",
     "~/.codebuddy/skills",
     "~/.codeium/windsurf/skills",
@@ -1551,6 +1553,7 @@ fn scan_skill_group_at(
     group_dir: String,
     group_real: PathBuf,
     group_symlink: bool,
+    excluded_children: &[&str],
     fp_parts: &mut Vec<SkillFingerprintPart>,
 ) -> PortResult<Option<ScannedSkillGroup>> {
     if let Some(rel) = to_project_relative_string(boundary_root, &group_real)
@@ -1590,6 +1593,9 @@ fn scan_skill_group_at(
         }
         let Ok(ft) = entry.file_type() else { continue };
         if !ft.is_dir() && !ft.is_symlink() {
+            continue;
+        }
+        if excluded_children.contains(&name.as_str()) {
             continue;
         }
         let display_dir = normalize_project_relative_path(&format!("{group_dir}/{name}"));
@@ -1717,6 +1723,7 @@ fn scan_skill_group(
     root_real: &Path,
     scope: &str,
     skill_dir: &str,
+    excluded_children: &[&str],
     fp_parts: &mut Vec<SkillFingerprintPart>,
 ) -> PortResult<Option<ScannedSkillGroup>> {
     let group_dir = normalize_skill_scan_dir(skill_dir)?;
@@ -1752,6 +1759,7 @@ fn scan_skill_group(
         group_dir,
         group_real,
         group_symlink,
+        excluded_children,
         fp_parts,
     )
 }
@@ -1782,6 +1790,7 @@ fn scan_override_skill_group(
         group_dir,
         group_real.clone(),
         is_symlink,
+        &[],
         fp_parts,
     )?
     else {
@@ -2199,7 +2208,7 @@ pub fn list_project_skills(
     let mut fp_parts = Vec::new();
     let mut outcomes = Vec::new();
     for dir in unique_dirs {
-        match scan_skill_group(&canonical_root, "project", &dir, &mut fp_parts) {
+        match scan_skill_group(&canonical_root, "project", &dir, &[], &mut fp_parts) {
             Ok(Some(group)) => outcomes.push(ScannedGroupOutcome::Scanned {
                 root_real: canonical_root.clone(),
                 group,
@@ -2237,6 +2246,12 @@ pub fn list_global_skills(
     let mut fp_parts = Vec::new();
     let mut outcomes = Vec::new();
 
+    // Separately scanned entries must not contribute to the native group's fingerprint.
+    let mut excluded_codex_children = vec![".system"];
+    if magpie_gateway_url.is_some() {
+        excluded_codex_children.extend(crate::magpie_skills::MAGPIE_CODEX_SKILLS);
+    }
+
     for (dirs, scope) in [
         (KNOWN_GLOBAL_SKILL_DIRS, "global"),
         (KNOWN_SYSTEM_SKILL_DIRS, "system"),
@@ -2250,7 +2265,12 @@ pub fn list_global_skills(
             }
         }
         for (display_dir, rel_dir) in unique {
-            match scan_skill_group(&home_real, scope, &rel_dir, &mut fp_parts) {
+            let excluded = if display_dir == CODEX_USER_SKILL_DIR {
+                excluded_codex_children.as_slice()
+            } else {
+                &[]
+            };
+            match scan_skill_group(&home_real, scope, &rel_dir, excluded, &mut fp_parts) {
                 Ok(Some(group)) => outcomes.push(ScannedGroupOutcome::Scanned {
                     root_real: home_real.clone(),
                     group,
@@ -2403,11 +2423,28 @@ mod magpie_skills_tests {
             .unwrap();
         }
 
-        // Without magpieGatewayUrl, none of ~/.codex/skills/* are returned.
-        let normal = list_global_skills(&home_dir, None, None, None, false).expect("normal");
-        assert!(normal.groups.is_empty());
+        let system = home_dir.join(".codex/skills/.system/imagegen");
+        fs::create_dir_all(&system).unwrap();
+        fs::write(system.join("SKILL.md"), "Synthetic.").unwrap();
 
-        // With magpieGatewayUrl, only magpie-setup and magpie-skills are returned (not personal).
+        let normal = list_global_skills(&home_dir, None, None, None, false).expect("normal");
+        let groups = &normal.groups;
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].scope, "global");
+        assert_eq!(groups[0].dir, "~/.codex/skills");
+        assert_eq!(
+            groups[0]
+                .skills
+                .iter()
+                .map(|skill| skill.name.as_str())
+                .collect::<Vec<_>>(),
+            ["magpie-setup", "magpie-skills", "personal"]
+        );
+        assert_eq!(groups[1].scope, "system");
+        assert_eq!(groups[1].dir, "~/.codex/skills/.system");
+        assert_eq!(groups[1].skills.len(), 1);
+        assert_eq!(groups[1].skills[0].name, "imagegen");
+
         let scoped = list_global_skills(
             &home_dir,
             normal.content_fingerprint.as_deref(),
@@ -2419,11 +2456,16 @@ mod magpie_skills_tests {
         let abs_paths: Vec<String> = scoped
             .groups
             .iter()
+            .filter(|g| g.scope == "global")
             .flat_map(|g| g.skills.iter().filter_map(|s| s.absolute_path.clone()))
             .collect();
         assert_eq!(
             abs_paths,
             vec![
+                home_dir
+                    .join(".codex/skills/personal/SKILL.md")
+                    .to_string_lossy()
+                    .into_owned(),
                 home_dir
                     .join(".codex/skills/magpie-setup/SKILL.md")
                     .to_string_lossy()
@@ -2453,9 +2495,29 @@ mod magpie_skills_tests {
         )
         .expect("changed");
         assert_eq!(
-            changed.groups[0].skills[0].absolute_path.as_deref(),
+            changed
+                .groups
+                .iter()
+                .find(|group| group.dir == "~/.codex/skills/magpie-setup")
+                .and_then(|group| group.skills.first())
+                .and_then(|skill| skill.absolute_path.as_deref()),
             Some(local_setup.join("SKILL.md").to_string_lossy().as_ref())
         );
+
+        fs::write(
+            home_dir.join(".codex/skills/magpie-setup/SKILL.md"),
+            "Edited native setup.",
+        )
+        .unwrap();
+        let cached = list_global_skills(
+            &home_dir,
+            changed.content_fingerprint.as_deref(),
+            Some(&data_dir),
+            Some(gateway),
+            false,
+        )
+        .expect("cached");
+        assert_eq!(cached.unchanged, Some(true));
 
         // Non-loopback gateway URL is rejected.
         let err = list_global_skills(

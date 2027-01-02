@@ -1926,8 +1926,12 @@ pub(crate) fn summarize_entry(
         })
         .collect::<Vec<_>>()
         .join(",");
+    let revision = entry
+        .get("queueRevisionId")
+        .and_then(Value::as_str)
+        .filter(|rev| role == "user" && rev.starts_with("qr1:"));
     let entry_fp = format!(
-        "{item_sigs}|{status}|{finished}|{}|{}|{}|{}|{}",
+        "{item_sigs}|{revision:?}|{status}|{finished}|{}|{}|{}|{}|{}",
         Value::Array(file_diffs.clone()),
         model_info.as_ref().unwrap_or(&Value::Null),
         token_usage.as_ref().unwrap_or(&Value::Null),
@@ -1940,6 +1944,9 @@ pub(crate) fn summarize_entry(
     out.insert("id".to_string(), json!(id));
     out.insert("rev".to_string(), json!(rev));
     out.insert("role".to_string(), json!(role));
+    if let Some(revision) = revision {
+        out.insert("inputRevision".into(), json!(revision));
+    }
     out.insert("status".to_string(), json!(status));
     out.insert("finished".to_string(), json!(finished));
     if let Some(tu) = token_usage {
@@ -2440,7 +2447,7 @@ pub(crate) fn summarize_queued_item(item: &Value) -> Value {
     }
 
     let (edit_text, quotes) = split_message_quotes(&raw_text, text_spans);
-    let (presented_text, _, _) = present_message_text(&raw_text, text_spans);
+    let (presented_text, references, _) = present_message_text(&raw_text, text_spans);
     let task =
         trimmed_non_empty(item.get("task")).unwrap_or_else(|| presented_text.trim().to_string());
     let display_text = if presented_text.is_empty() {
@@ -2501,6 +2508,12 @@ pub(crate) fn summarize_queued_item(item: &Value) -> Value {
     let is_editing = item.get("isEditing").and_then(Value::as_bool) == Some(true);
     let mut out = Map::new();
     out.insert("cid".to_string(), json!(cid));
+    if let Some(revision) = item.get("$queueRevision") {
+        out.insert("revision".into(), revision.clone());
+    }
+    if !references.is_empty() {
+        out.insert("references".into(), json!(references));
+    }
     out.insert("id".to_string(), json!(id));
     out.insert("task".to_string(), json!(task));
     out.insert("displayText".to_string(), json!(display_text));
@@ -2535,7 +2548,11 @@ pub(crate) fn summarize_queued_item(item: &Value) -> Value {
     if let Some(rc) = config.and_then(project_queued_run_config) {
         out.insert("runConfig".to_string(), rc);
     }
-    out.insert("canSteer".to_string(), json!(!is_editing));
+    let claimed = cid.starts_with("qr1:") && item.get("claim").is_some();
+    if claimed {
+        out.insert("steering".into(), json!(true));
+    }
+    out.insert("canSteer".to_string(), json!(!is_editing && !claimed));
     Value::Object(out)
 }
 

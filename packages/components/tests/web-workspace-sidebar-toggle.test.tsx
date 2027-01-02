@@ -598,12 +598,89 @@ describe('desktop sidebar toggle', () => {
     }
   });
 
-  it('signals sidebar layout transition until transitionend and pauses WorkingGrid animations', () => {
+  it('keeps sidebar marginRight and transform synchronized across repeated expand and collapse cycles', async () => {
+    const store = createStore();
+    store.set(sidebarLastWidthAtom, 300);
+    store.set(sidebarCollapsedAtom, true);
+    render(
+      <Provider store={store}>
+        <WebWorkspaceLayout>
+          <div data-content="" />
+        </WebWorkspaceLayout>
+      </Provider>
+    );
+
+    const wrapper =
+      container!.querySelector<HTMLElement>('[data-sidebar-identity]')!.parentElement!;
+    const dispatchTransformEvent = (
+      type: 'transitionstart' | 'transitionend' | 'transitioncancel'
+    ) => {
+      const event = new Event(type, { bubbles: true });
+      Object.defineProperty(event, 'propertyName', { value: 'transform' });
+      wrapper.dispatchEvent(event);
+    };
+
+    expect(wrapper.style.marginRight).toBe('-300px');
+    expect(wrapper.style.transform).toBe('translateX(-300px)');
+    expect(wrapper.style.transitionProperty).toBe('transform');
+
+    // Expand → settle → collapse → settle (repeated twice, matching the reported desktop toggle cycle).
+    for (let cycle = 0; cycle < 2; cycle += 1) {
+      flushSync(() => store.set(sidebarCollapsedAtom, false));
+      dispatchTransformEvent('transitionstart');
+      expect(wrapper.style.marginRight).toBe('0px');
+      expect(wrapper.style.transform).toBe('translateX(0px)');
+      expect(isSidebarLayoutTransitioning()).toBe(true);
+      dispatchTransformEvent('transitionend');
+      expect(isSidebarLayoutTransitioning()).toBe(false);
+
+      flushSync(() => store.set(sidebarCollapsedAtom, true));
+      dispatchTransformEvent('transitionstart');
+      expect(wrapper.style.marginRight).toBe('-300px');
+      expect(wrapper.style.transform).toBe('translateX(-300px)');
+      expect(isSidebarLayoutTransitioning()).toBe(true);
+      dispatchTransformEvent('transitionend');
+      expect(wrapper.style.marginRight).toBe('-300px');
+      expect(wrapper.style.transform).toBe('translateX(-300px)');
+      expect(isSidebarLayoutTransitioning()).toBe(false);
+    }
+
+    // Mid-transition cancellation while opening still lands on the collapsed footprint.
+    flushSync(() => store.set(sidebarCollapsedAtom, false));
+    dispatchTransformEvent('transitionstart');
+    expect(isSidebarLayoutTransitioning()).toBe(true);
+    flushSync(() => store.set(sidebarCollapsedAtom, true));
+    dispatchTransformEvent('transitioncancel');
+    expect(wrapper.style.marginRight).toBe('-300px');
+    expect(wrapper.style.transform).toBe('translateX(-300px)');
+    expect(isSidebarLayoutTransitioning()).toBe(false);
+
+    // Same invariant holds with the desktop Bot navigation rail active.
+    await act(async () => {
+      store.set(developerModeEnabledAtom, true);
+      store.set(botModeBetaEnabledAtom, true);
+    });
+    try {
+      await act(async () => store.set(sidebarCollapsedAtom, false));
+      expect(wrapper.style.marginRight).toBe('0px');
+      expect(wrapper.style.transform).toBe('translateX(0px)');
+      await act(async () => store.set(sidebarCollapsedAtom, true));
+      expect(wrapper.style.marginRight).toBe('-300px');
+      expect(wrapper.style.transform).toBe('translateX(-300px)');
+    } finally {
+      await act(async () => {
+        store.set(botModeBetaEnabledAtom, false);
+        store.set(developerModeEnabledAtom, false);
+      });
+    }
+  });
+
+  it('signals sidebar layout transition on transform events, pauses WorkingGrid animations, and clears on unmount', () => {
     const store = createStore();
     store.set(sidebarCollapsedAtom, false);
 
     const gridAnims: Array<{ cancelled: boolean }> = [];
-    const mainPaneAnims: Array<{ cancelled: boolean }> = [];
+    const nonGridAnims: Array<{ cancelled: boolean }> = [];
     const originalAnimate = Element.prototype.animate;
     const originalIO = globalThis.IntersectionObserver;
     let ioCallback: IntersectionObserverCallback | null = null;
@@ -613,7 +690,7 @@ describe('desktop sidebar toggle', () => {
       if (this.closest('[data-working-grid]')) {
         gridAnims.push(record);
       } else {
-        mainPaneAnims.push(record);
+        nonGridAnims.push(record);
       }
       return {
         cancel() {
@@ -662,21 +739,32 @@ describe('desktop sidebar toggle', () => {
       const wrapper = sidebar.parentElement!;
 
       flushSync(() => store.set(sidebarCollapsedAtom, true));
+      const startEvent = new Event('transitionstart', { bubbles: true });
+      Object.defineProperty(startEvent, 'propertyName', { value: 'transform' });
+      wrapper.dispatchEvent(startEvent);
+
       expect(isSidebarLayoutTransitioning()).toBe(true);
       expect(gridAnims.every((anim) => anim.cancelled)).toBe(true);
-      expect(mainPaneAnims.length).toBe(1);
-      expect(mainPaneAnims[0]!.cancelled).toBe(false);
+      expect(nonGridAnims).toHaveLength(0);
 
       const beforeResume = gridAnims.length;
-      const endEvent = new Event('transitionend') as TransitionEvent;
+      const endEvent = new Event('transitionend', { bubbles: true });
       Object.defineProperty(endEvent, 'propertyName', { value: 'transform' });
       wrapper.dispatchEvent(endEvent);
       expect(isSidebarLayoutTransitioning()).toBe(false);
-      expect(mainPaneAnims[0]!.cancelled).toBe(true);
 
       queuedFrame?.(16);
       expect(gridAnims.length).toBeGreaterThan(beforeResume);
       expect(gridAnims.slice(beforeResume).every((anim) => !anim.cancelled)).toBe(true);
+
+      // Unmounting while a transform transition is active releases the signal immediately.
+      const restartEvent = new Event('transitionstart', { bubbles: true });
+      Object.defineProperty(restartEvent, 'propertyName', { value: 'transform' });
+      wrapper.dispatchEvent(restartEvent);
+      expect(isSidebarLayoutTransitioning()).toBe(true);
+      flushSync(() => root?.unmount());
+      root = undefined;
+      expect(isSidebarLayoutTransitioning()).toBe(false);
     } finally {
       Element.prototype.animate = originalAnimate;
       globalThis.IntersectionObserver = originalIO;

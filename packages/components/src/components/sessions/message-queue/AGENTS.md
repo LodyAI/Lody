@@ -69,6 +69,10 @@ offers no drag, steer, move or delete. The composer confirms deletion by row id,
 keeps the lock through removal and restores the previous draft on success.
 [Decision](../../../../../../.agents/notes/implemented/feature/2026-11-27-queued-message-composer-edit.md).
 
+Retire only the legacy input selected for Send or Steer. Pause a different input
+observed at removal. Keep unconfirmed saved edits recoverable in the queue sheet
+without retry or automatic delivery. [Limits](../../../../../../.agents/docs/sessions-live-status.md#concurrent-legacy-edits).
+
 Details show the full message and frozen run config. External-origin rows show their source tag and details origin without a human sender avatar. Avatars appear only when
 another member queued here; the difference tag only outside phones and sheets
 narrower than 520 px.

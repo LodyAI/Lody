@@ -45,6 +45,37 @@ describe('detectRunningRustDaemon', () => {
     }
   });
 
+  it('recognises a Rust daemon that holds the Host lease, but not a TypeScript Host', async () => {
+    const dir = makeTempDir();
+    const runDir = path.join(dir, 'run');
+    fs.mkdirSync(runDir, { recursive: true });
+    const controlSocketPath = path.join(runDir, 'c.sock');
+    const control = net.createServer((socket) => socket.end());
+    await new Promise<void>((resolve) => control.listen(controlSocketPath, resolve));
+    fs.writeFileSync(
+      path.join(runDir, 'daemon.json'),
+      JSON.stringify({ pid: process.pid, controlSocketPath })
+    );
+    let runtime: 'rust' | undefined = 'rust';
+    const host = net.createServer((socket) =>
+      socket.end(
+        `${JSON.stringify({ version: 1, instanceId: 'host-1', pid: process.pid, mode: 'daemon', startedAtMs: 1, runtime })}\n`
+      )
+    );
+    await new Promise<void>((resolve) => host.listen(0, '127.0.0.1', resolve));
+    vi.stubEnv('LODY_E2E', '1');
+    vi.stubEnv('LODY_E2E_LOCAL_CLI_HOST_PORT', String((host.address() as net.AddressInfo).port));
+    try {
+      expect(await detectRunningRustDaemon({ dataDir: dir })).toMatchObject({ kind: 'standalone' });
+      runtime = undefined;
+      expect(await detectRunningRustDaemon({ dataDir: dir })).toBeNull();
+    } finally {
+      vi.unstubAllEnvs();
+      await new Promise<void>((resolve) => host.close(() => resolve()));
+      await new Promise<void>((resolve) => control.close(() => resolve()));
+    }
+  });
+
   it('ignores stale app-server.json and daemon.json left behind after a crash', async () => {
     const dir = makeTempDir();
     const runDir = path.join(dir, 'run');

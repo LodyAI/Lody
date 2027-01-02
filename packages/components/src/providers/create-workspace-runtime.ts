@@ -109,7 +109,7 @@ import { createStreamsCrdt } from '@lody/shared/streams-crdt-factory';
 import { recordStreamsHttpFallback } from '@lody/shared/streams-transport-diagnostics';
 import type { PlatformSyncMode } from '@lody/platform';
 import {
-  createBotTriggersOwnerProofSigner,
+  createBotOwnerProofSigner,
   createLoroStreamsJsonStreamClient,
   LoroStreamsLiveModePolicy,
   LoroStreamsMachineRpcClient,
@@ -163,6 +163,7 @@ import {
   type MachineAcpBinaryStatusResponse,
   type MachineAcpBinaryInstallResponse,
   type MachineAcpBinaryProgressMessage,
+  DuplicateMachineDetector,
   getServerNow,
   collectOnlineMachineIdsFromPresence,
   base64ToBytes,
@@ -447,6 +448,8 @@ type RuntimeDeps = {
   onControlConnectionStateChange?: (state: LodyControlConnectionState) => void;
   onDocMetaPatch?: (roomId: string, patch: unknown) => void;
   onPresenceSnapshot?: (states: LodyPresenceStateMap) => void;
+  /** Machine IDs that two running daemons share in this workspace. */
+  onDuplicateMachineIds?: (machineIds: ReadonlySet<MachineId>) => void;
   /**
    * Health of the presence transport (RoomSyncState). Lets the UI distinguish
    * "machine offline" from "presence not flowing to this client".
@@ -1179,12 +1182,18 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   let latestLocalOriginPresenceStates: LodyPresenceStateMap = {};
   let latestCloudPresenceStates: LodyPresenceStateMap = {};
   let latestPresenceStates: LodyPresenceStateMap = {};
+  const duplicateMachines = new DuplicateMachineDetector();
   const publishMergedPresence = (): void => {
     latestPresenceStates = mergePresenceSnapshots(
       latestLocalOriginPresenceStates,
       latestCloudPresenceStates
     );
     deps.onPresenceSnapshot?.(latestPresenceStates);
+  };
+  const acceptCloudPresence = (states: LodyPresenceStateMap): void => {
+    latestCloudPresenceStates = states;
+    deps.onDuplicateMachineIds?.(duplicateMachines.observe(states, getServerNow()));
+    publishMergedPresence();
   };
   const wsAuthPoolKey = loroStreamsWebSocketAuthPoolKey(workspaceId, deps.accountId);
   const ephemeralMode = streamsPlane.kind === 'app-server' ? 'app-server' : 'streams';
@@ -1230,10 +1239,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           createTransport: appServerPresenceAdapter.createTransport,
         }
       : {}),
-    onSnapshot: (states) => {
-      latestCloudPresenceStates = states;
-      publishMergedPresence();
-    },
+    onSnapshot: acceptCloudPresence,
     onWarning: (message, context) => {
       console.warn(message, context);
     },
@@ -2949,13 +2955,13 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     });
   }
 
-  const signBotTriggersOwnerProof =
+  const signBotOwnerProof =
     cloudPlaneEnabled &&
     deps.content.mode === 'plaintext' &&
     import.meta.env.VITE_CONVEX_SITE_URL?.startsWith('https://') &&
     globalThis.crypto?.subtle &&
     typeof globalThis.crypto.randomUUID === 'function'
-      ? createBotTriggersOwnerProofSigner({
+      ? createBotOwnerProofSigner({
           workspaceId,
           signal: egressAbort.signal,
           getLoginToken: () => authToken,
@@ -2975,6 +2981,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestSessionInteractions,
     requestSessionLiveStatus,
     requestSessionCancel,
+    requestSessionQueueOperation,
     requestSessionSteer,
     requestSessionGoal,
     requestSessionTerminate,
@@ -3034,13 +3041,14 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestMemoryRepo,
     requestMachineGitHostControl,
     requestMachineBotTriggers,
+    requestMachineBotRequests,
     requestMachineAgentConfig,
     requestMachinePiExtensions,
     requestPlugin,
   } = createWorkspaceMachineRpcFacade({
     waitForContentAdmission,
     getSessionToken: () => authToken,
-    ...(signBotTriggersOwnerProof ? { signBotTriggersOwnerProof } : {}),
+    ...(signBotOwnerProof ? { signBotOwnerProof } : {}),
     desktopSessionControl:
       !protectedContent && syncMode !== 'local' && isElectronRenderer()
         ? getIpcServices()?.sessionControl.remote
@@ -5244,8 +5252,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           machineMonitorTransport.stop(),
           promptSuggestions.stop(),
         ]);
-        latestCloudPresenceStates = {};
-        publishMergedPresence();
+        acceptCloudPresence({});
         if (transportAttached) {
           await removeCloudTransport();
         }
@@ -8048,6 +8055,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       writer: workspaceWriter,
       sendResources,
       requestSessionDispatchTurn,
+      requestSessionQueueOperation,
       requestSessionSteer,
       requestSessionCancel,
       contentMode: protectedContent ? 'e2ee' : 'plaintext',
@@ -8315,6 +8323,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestSessionInteractions,
     requestSessionLiveStatus,
     requestSessionCancel,
+    requestSessionQueueOperation,
     requestSessionSteer,
     requestSessionGoal,
     requestSessionTerminate,
@@ -8373,6 +8382,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     requestMemoryProvider,
     requestMemoryRepo,
     requestMachineGitHostControl,
+    requestMachineBotRequests,
     requestMachineBotTriggers,
     requestMachineAgentConfig,
     requestMachinePiExtensions,
