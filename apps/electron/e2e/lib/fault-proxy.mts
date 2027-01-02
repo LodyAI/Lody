@@ -30,7 +30,13 @@ export interface FaultEventRecord {
   seq: number
   tsMs: number
   tsIso: string
-  kind: 'rule_trigger' | 'offline_toggle' | 'visibility_block_toggle' | 'visibility_block_hit'
+  kind:
+    | 'rule_trigger'
+    | 'offline_toggle'
+    | 'visibility_block_toggle'
+    | 'visibility_block_hit'
+    | 'streams_read_only_toggle'
+    | 'streams_read_only_hit'
   ruleId: string
   action: string
   method?: string

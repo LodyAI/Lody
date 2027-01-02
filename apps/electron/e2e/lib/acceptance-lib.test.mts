@@ -1276,3 +1276,182 @@ test('channel assertion immediately rejects real legacy message send without wai
     /untagged-commit-no-submit.*desktopWorkspace\.commit/
   )
 })
+
+test('external streams TLS proxy injects 403 space_read_only, tracks/clears rejections, and rewrites gatewayBaseUrl', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lody-ext-streams-tls-'))
+  try {
+    const keyPath = join(dir, 'key.pem')
+    const certPath = join(dir, 'cert.pem')
+    execFileSync(
+      'openssl',
+      [
+        'req',
+        '-x509',
+        '-newkey',
+        'rsa:2048',
+        '-nodes',
+        '-keyout',
+        keyPath,
+        '-out',
+        certPath,
+        '-days',
+        '1',
+        '-subj',
+        '/CN=127.0.0.1',
+        '-addext',
+        'subjectAltName=IP:127.0.0.1'
+      ],
+      { stdio: 'pipe' }
+    )
+    const cert = readFileSync(certPath)
+    const key = readFileSync(keyPath)
+
+    const streamsUpstream = createHttpsServer({ key, cert }, (req, res) => {
+      res
+        .writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ ok: true, path: req.url }))
+    })
+    await new Promise<void>((r) => streamsUpstream.listen(0, '127.0.0.1', r))
+    const streamsAddr = streamsUpstream.address()
+    assert.ok(streamsAddr && typeof streamsAddr !== 'string')
+    const upstreamStreamsUrl = `https://127.0.0.1:${streamsAddr.port}`
+
+    const convexUpstream = createHttpsServer({ key, cert }, (_req, res) => {
+      res
+        .writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ value: { gatewayBaseUrl: upstreamStreamsUrl, ok: true } }))
+    })
+    await new Promise<void>((r) => convexUpstream.listen(0, '127.0.0.1', r))
+    const convexAddr = convexUpstream.address()
+    assert.ok(convexAddr && typeof convexAddr !== 'string')
+
+    const tunnel = await createExternalTunnelProxyGroup(
+      {
+        convex: `https://127.0.0.1:${convexAddr.port}`,
+        auth: 'https://127.0.0.1:1',
+        streams: upstreamStreamsUrl,
+        worker: 'https://127.0.0.1:1',
+        caFile: certPath,
+        tlsProxyCertFile: certPath,
+        tlsProxyKeyFile: keyPath
+      },
+      { terminateTlsConvex: true, terminateTlsStreams: true }
+    )
+    const httpsReq = (
+      url: string,
+      method: string
+    ): Promise<{
+      status: number
+      headers: Record<string, string | string[] | undefined>
+      body: string
+    }> =>
+      new Promise((resolveReq, reject) => {
+        const parsed = new URL(url)
+        const req = httpsRequest(
+          {
+            hostname: parsed.hostname,
+            port: parsed.port,
+            path: `${parsed.pathname}${parsed.search}`,
+            method,
+            ca: cert
+          },
+          (res) => {
+            const chunks: Buffer[] = []
+            res.on('data', (c: Buffer) => chunks.push(c))
+            res.on('end', () =>
+              resolveReq({
+                status: res.statusCode ?? 0,
+                headers: res.headers,
+                body: Buffer.concat(chunks).toString('utf8')
+              })
+            )
+          }
+        )
+        req.on('error', reject)
+        req.end()
+      })
+
+    try {
+      assert.equal(tunnel.terminatesTlsConvex, true)
+      assert.equal(tunnel.terminatesTlsStreams, true)
+
+      // Convex response gatewayBaseUrl must be rewritten to the local streams TLS proxy.
+      const convexRes = await httpsReq(`${tunnel.urls.convex}/api/action`, 'POST')
+      assert.equal(convexRes.status, 200)
+      const convexJson = JSON.parse(convexRes.body) as { value: { gatewayBaseUrl: string } }
+      assert.equal(convexJson.value.gatewayBaseUrl, tunnel.urls.streams)
+
+      // Normal streams write passes through when read-only injection is off.
+      const okRes = await httpsReq(`${tunnel.urls.streams}/ds/lody/ws-1%3As%3As1`, 'POST')
+      assert.equal(okRes.status, 200)
+      assert.equal(tunnel.getStreamsReadOnlyRejections().length, 0)
+
+      // Armed read-only injection returns 403 + Stream-Error-Code: space_read_only and records hit.
+      tunnel.setStreamsReadOnly(true)
+      const roRes = await httpsReq(`${tunnel.urls.streams}/ds/lody/ws-1%3As%3As1`, 'POST')
+      assert.equal(roRes.status, 403)
+      assert.equal(roRes.headers['stream-error-code'], 'space_read_only')
+      const rejections = tunnel.getStreamsReadOnlyRejections()
+      assert.equal(rejections.length, 1)
+      assert.equal(rejections[0]!.workspaceId, 'ws-1')
+      assert.equal(rejections[0]!.method, 'POST')
+
+      tunnel.clearStreamsReadOnlyRejections()
+      assert.equal(tunnel.getStreamsReadOnlyRejections().length, 0)
+    } finally {
+      await tunnel.close()
+      await new Promise<void>((r) => streamsUpstream.close(() => r()))
+      await new Promise<void>((r) => convexUpstream.close(() => r()))
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('external controlCommands accept read-only inspectRiverrunState and readSessionDocJson', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lody-ext-ro-ctrl-'))
+  try {
+    const caFile = join(dir, 'ca.pem')
+    writeFileSync(caFile, 'DUMMY-CA', 'utf8')
+    const cfgPath = join(dir, 'external.json')
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        web: 'https://127.0.0.1:4100',
+        convex: 'https://127.0.0.1:4101',
+        auth: 'https://127.0.0.1:4102',
+        streams: 'https://127.0.0.1:4103',
+        worker: 'https://127.0.0.1:4104',
+        caFile,
+        controlCommands: {
+          inspectRiverrunState: [
+            process.execPath,
+            '-e',
+            'console.log(JSON.stringify({metaOnline:true,sessions:[]}))'
+          ],
+          readSessionDocJson: [
+            process.execPath,
+            '-e',
+            'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>{const p=JSON.parse(d);console.log(JSON.stringify({sessionId:p.sessionId,history:[]}))})'
+          ]
+        }
+      }),
+      'utf8'
+    )
+    const cfg = loadExternalBackendConfig(cfgPath)
+    const state = (await invokeExternalControlCommand(cfg, 'inspectRiverrunState', {
+      workspaceId: 'ws-1'
+    })) as { metaOnline: boolean; sessions: unknown[] }
+    assert.equal(state.metaOnline, true)
+    assert.deepEqual(state.sessions, [])
+
+    const doc = (await invokeExternalControlCommand(cfg, 'readSessionDocJson', {
+      workspaceId: 'ws-1',
+      sessionId: 'sess-9'
+    })) as { sessionId: string; history: unknown[] }
+    assert.equal(doc.sessionId, 'sess-9')
+    assert.deepEqual(doc.history, [])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
