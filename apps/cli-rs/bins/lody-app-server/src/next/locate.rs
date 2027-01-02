@@ -21,7 +21,7 @@ impl Host {
     ) -> Result<Frame, Error> {
         let anchor_key = self
             .window
-            .next_roost_anchor(workspace_id, session_id, target_id)
+            .next_roost_anchor_for_locate(workspace_id, session_id, target_id)
             .await
             .map_err(|err| {
                 if err.kind == PortErrorKind::NotFound {

@@ -651,7 +651,7 @@ struct WorkspaceIndexState {
     snapshot: Mutex<Option<SyncSnapshot>>,
     wake: Notify,
     #[cfg(test)]
-    pass_done: Notify,
+    pass_done: tokio::sync::watch::Sender<u64>,
     worker: tokio::sync::Mutex<Option<WorkerHandle>>,
 }
 
@@ -671,7 +671,7 @@ impl WorkspaceIndexState {
             snapshot: Mutex::new(None),
             wake: Notify::new(),
             #[cfg(test)]
-            pass_done: Notify::new(),
+            pass_done: tokio::sync::watch::channel(0u64).0,
             worker: tokio::sync::Mutex::new(None),
         }
     }
@@ -1771,7 +1771,7 @@ async fn sync_one_session_strict_with_supp(
     .await
     {
         Ok(Ok(true)) => {
-            if let (Some(slot), Some(cache)) = (supp_out.as_deref_mut(), supp_full_cache) {
+            if let (Some(slot), Some(cache)) = (supp_out, supp_full_cache) {
                 *slot = Some(IncrementalSuppUpdate::Full(cache));
             }
             SessionSyncOutcome::Updated
@@ -1801,7 +1801,7 @@ async fn try_exit_worker(
         state.progress.lock().building = false;
     }
     #[cfg(test)]
-    state.pass_done.notify_waiters();
+    state.pass_done.send_modify(|n| *n = n.wrapping_add(1));
     true
 }
 
@@ -1853,7 +1853,7 @@ async fn run_background_worker(
                 && last_snap.is_some()
             {
                 #[cfg(test)]
-                state.pass_done.notify_waiters();
+                state.pass_done.send_modify(|n| *n = n.wrapping_add(1));
                 tokio::select! {
                     () = cancel.cancelled() => {
                         if try_exit_worker(&state, &data_dir, &workspace_id, worker_id, &cancel).await {
@@ -2025,10 +2025,11 @@ async fn run_background_worker(
             );
         }
 
-        if !has_retry && state.snapshot.lock().is_none() {
-            if try_exit_worker(&state, &data_dir, &workspace_id, worker_id, &cancel).await {
-                return;
-            }
+        if !has_retry
+            && state.snapshot.lock().is_none()
+            && try_exit_worker(&state, &data_dir, &workspace_id, worker_id, &cancel).await
+        {
+            return;
         }
     }
 }

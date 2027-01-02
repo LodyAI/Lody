@@ -171,9 +171,8 @@ pub(super) fn query_session_sync(
         })
         .map_err(internal)?;
     let mut by_msg: HashMap<String, u64> = HashMap::new();
-    let mut count = 0usize;
     let mut truncated = false;
-    for row in rows {
+    for (count, row) in rows.enumerate() {
         let hit = row.map_err(internal)?;
         if count >= max_matches {
             truncated = true;
@@ -183,7 +182,6 @@ pub(super) fn query_session_sync(
             .entry(hit.message_id)
             .and_modify(|t| *t = (*t).min(hit.time_ms))
             .or_insert(hit.time_ms);
-        count += 1;
     }
 
     let index_stale = current_event_cursor.is_some_and(|cur| cur > indexed_cursor);
@@ -407,20 +405,19 @@ pub(in crate::desktop_workspace) fn kick_single_session_sync(
                 && let Some(cache) =
                     build_session_supplemental_strict(&repo, &ns_clone, &ws, &sid, local_owner_hex)
                         .await
-            {
-                if !state.store_supplemental_cache_guarded(
+                && !state.store_supplemental_cache_guarded(
                     &dir,
                     &ws.0,
                     expected_epoch,
                     start_gen,
                     cache,
-                ) {
-                    lody_telemetry::tracing::debug!(
-                        workspace_id = %ws.0,
-                        session_id = %sid,
-                        "discarded stale supplemental search cache write"
-                    );
-                }
+                )
+            {
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %ws.0,
+                    session_id = %sid,
+                    "discarded stale supplemental search cache write"
+                );
             }
         }
     });

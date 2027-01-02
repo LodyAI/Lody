@@ -197,13 +197,34 @@ async fn resolve_anchor_point_lookup(roost: &RoostHandle, id: &str) -> PortResul
 impl DesktopWindow {
     /// Resolves a message `businessId` (or local legacy synthetic `"assistant:<id>"`) to its
     /// verified 32-char lowercase hex physical `TurnId` using a bounded `lody_mc_biz_v1` point
-    /// lookup. Never scans from the tail page; if the derived index is uninitialized or behind,
-    /// advances it via the same bounded `catch_up_local_bounded` step as non-tail paging.
+    /// lookup. Never scans from the tail page or triggers a full-stream catch-up/replay.
     pub async fn next_roost_anchor(
         self: &Arc<Self>,
         ws: &WorkspaceId,
         sid: &SessionId,
         id: &str,
+    ) -> PortResult<String> {
+        self.next_roost_anchor_inner(ws, sid, id, false).await
+    }
+
+    /// Variant for explicit search/locate jumps: if the derived `lody_mc_biz_v1` index is
+    /// uninitialized or behind, advances it via the same bounded `catch_up_local_bounded` step
+    /// as non-tail paging so jumping to an older hit on a cold session succeeds.
+    pub async fn next_roost_anchor_for_locate(
+        self: &Arc<Self>,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        id: &str,
+    ) -> PortResult<String> {
+        self.next_roost_anchor_inner(ws, sid, id, true).await
+    }
+
+    async fn next_roost_anchor_inner(
+        self: &Arc<Self>,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        id: &str,
+        allow_catch_up: bool,
     ) -> PortResult<String> {
         validate_anchor_args(ws, sid, id)?;
         let session = authorize_local_session(self, ws, sid).await?;
@@ -216,7 +237,7 @@ impl DesktopWindow {
                 .map_err(map_read_err)?;
             let ready = match advance_next_index(&open.roost, rev_before).await {
                 Ok(ready) => ready,
-                Err(err) if is_corrupt_index(&err) && !attempted_repair => false,
+                Err(err) if allow_catch_up && is_corrupt_index(&err) && !attempted_repair => false,
                 Err(err) if is_corrupt_index(&err) => {
                     return Err(PortError::new(
                         PortErrorKind::Unavailable,
@@ -226,6 +247,12 @@ impl DesktopWindow {
                 Err(err) => return Err(map_read_err(err)),
             };
             if !ready {
+                if !allow_catch_up {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "next_roost_index_not_ready",
+                    ));
+                }
                 catch_up_local_bounded(self, &open, ws, sid, rev_before, &mut attempted_repair)
                     .await
                     .map_err(map_read_err)?;

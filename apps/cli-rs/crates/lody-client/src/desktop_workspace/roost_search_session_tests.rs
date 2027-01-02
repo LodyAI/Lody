@@ -387,12 +387,12 @@ mod suite {
         let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
         let handle = tokio::spawn(async move {
             let _guard = guard;
-            let _ = started_tx.send(());
+            started_tx.send(()).expect("signal started");
             std::future::pending::<()>().await;
         });
-        let _ = started_rx.await;
+        started_rx.await.expect("task started");
         handle.abort();
-        let _ = handle.await;
+        assert!(handle.await.expect_err("task aborted").is_cancelled());
         assert!(
             !state.single_session_inflight.lock().contains(&sid),
             "aborting task must release single_session_inflight via Drop"

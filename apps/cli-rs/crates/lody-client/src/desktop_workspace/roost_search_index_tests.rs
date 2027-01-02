@@ -1151,10 +1151,8 @@ mod suite {
     }
 
     async fn wait_worker_idle(state: &Arc<WorkspaceIndexState>, max_steps: usize) {
+        let mut rx = state.pass_done.subscribe();
         for _ in 0..max_steps {
-            let notified = state.pass_done.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
             let alive = state
                 .worker
                 .lock()
@@ -1164,10 +1162,13 @@ mod suite {
             if !alive {
                 return;
             }
-            if let Some(delay) = state.retry.lock().next_retry_delay() {
+            let delay = { state.retry.lock().next_retry_delay() };
+            if let Some(delay) = delay {
                 tokio::time::advance(delay + std::time::Duration::from_millis(1)).await;
             }
-            notified.await;
+            if rx.changed().await.is_err() {
+                return;
+            }
         }
     }
 
@@ -1220,10 +1221,11 @@ mod suite {
         let times = HashMap::from([("s-ok".to_owned(), 1000), ("s-missing".to_owned(), 2000)]);
         let state = workspace_state(&dir, ws);
 
-        let _ = kick_background_sync_and_read_status(
+        kick_background_sync_and_read_status(
             &repo, &ns, &dir, ws, &allowed, &times, 5000, false, None,
         )
-        .await;
+        .await
+        .expect("kick initial missing-local sync");
         wait_worker_idle(&state, 16).await;
 
         let alive_after = state
@@ -1279,13 +1281,11 @@ mod suite {
             .unwrap()
             .missing_turn_ids
             .clear();
-        drop(
-            kick_background_sync_and_read_status(
-                &repo, &ns, &dir, ws, &allowed, &times, 6000, false, None,
-            )
-            .await
-            .expect("kick retry"),
-        );
+        kick_background_sync_and_read_status(
+            &repo, &ns, &dir, ws, &allowed, &times, 6000, false, None,
+        )
+        .await
+        .expect("kick retry");
         wait_worker_idle(&state, 8).await;
         assert_eq!(
             sqlite_impl::query_sync(
@@ -1359,10 +1359,11 @@ mod suite {
         let times = HashMap::from([("s-ok".to_owned(), 1000), ("s-err".to_owned(), 2000)]);
         let state = workspace_state(&dir, ws);
 
-        let _ = kick_background_sync_and_read_status(
+        kick_background_sync_and_read_status(
             &repo, &ns, &dir, ws, &allowed, &times, 5000, false, None,
         )
-        .await;
+        .await
+        .expect("kick initial read-error sync");
         wait_worker_idle(&state, 40).await;
 
         let alive_after = state
@@ -1379,7 +1380,7 @@ mod suite {
             "healthy session must not be rescanned during retries"
         );
         assert!(
-            err_reads >= 2 && err_reads <= 4,
+            (2..=4).contains(&err_reads),
             "failing session retries must be bounded (got {err_reads})"
         );
 
@@ -1390,13 +1391,11 @@ mod suite {
 
         // Clear the error and kick again -> recovers cleanly.
         rooms.lock().get_mut("s-err").unwrap().rpc_error = false;
-        drop(
-            kick_background_sync_and_read_status(
-                &repo, &ns, &dir, ws, &allowed, &times, 6000, false, None,
-            )
-            .await
-            .expect("kick retry"),
-        );
+        kick_background_sync_and_read_status(
+            &repo, &ns, &dir, ws, &allowed, &times, 6000, false, None,
+        )
+        .await
+        .expect("kick retry");
         wait_worker_idle(&state, 10).await;
         assert_eq!(
             sqlite_impl::query_sync(
@@ -1453,10 +1452,14 @@ mod suite {
         let times = HashMap::from([("s-one".to_owned(), 1000)]);
         let state = workspace_state(&dir, ws);
 
-        let _ = kick_background_sync_and_read_status(
-            &repo, &ns, &dir, ws, &allowed, &times, 5000, false, None,
-        )
-        .await;
+        assert!(
+            kick_background_sync_and_read_status(
+                &repo, &ns, &dir, ws, &allowed, &times, 5000, false, None,
+            )
+            .await
+            .is_err(),
+            "blocked db path must fail initial status read"
+        );
         wait_worker_idle(&state, 40).await;
 
         assert_eq!(
@@ -2099,7 +2102,7 @@ mod suite {
         assert_eq!(cursors.get(sid).copied(), Some(1));
 
         // Background worker must exit cleanly without retrying forever (unsynced=1, pending=0).
-        let _ = kick_background_sync_and_read_status(
+        kick_background_sync_and_read_status(
             &repo,
             &ns,
             &dir,
@@ -2110,7 +2113,8 @@ mod suite {
             true,
             Some("aa".repeat(16)),
         )
-        .await;
+        .await
+        .expect("kick encrypted worker sync");
         wait_worker_idle(&state, 10).await;
         let status = sqlite_impl::read_status_sync(&state, &dir, &ws.0, &allowed).expect("status");
         assert_eq!(status.unsynced_sessions, 1);
@@ -2194,7 +2198,7 @@ mod suite {
             db_path(&dir, &ws.0).exists(),
             "locking must not delete DB file"
         );
-        let _ = kick_background_sync_and_read_status(
+        kick_background_sync_and_read_status(
             &repo,
             &ns,
             &dir,
@@ -2205,7 +2209,8 @@ mod suite {
             true,
             Some("aa".repeat(16)),
         )
-        .await;
+        .await
+        .expect("kick encrypted unlock sync");
         wait_worker_idle(&state, 10).await;
         assert_eq!(
             sqlite_impl::query_sync(
@@ -2678,6 +2683,10 @@ mod suite {
 
     #[test]
     #[ignore = "run explicitly in release mode for 2k+10k scale benchmark"]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ignored manual release-mode scale benchmark measures wall-clock latency"
+    )]
     fn benchmark_roost_search_scale_2k_plus_10k() {
         let dir = temp_dir("scale-bench");
         let ws = "ws-scale";
@@ -2906,7 +2915,7 @@ mod suite {
         ]);
         let state = workspace_state(&dir, ws);
 
-        let _ = kick_background_sync_and_read_status(
+        kick_background_sync_and_read_status(
             &repo, &ns, &dir, ws, &allowed, &times, 5000, false, None,
         )
         .await
