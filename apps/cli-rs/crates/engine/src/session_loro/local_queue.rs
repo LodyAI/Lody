@@ -499,7 +499,9 @@ fn updated_config_for_save(existing: &Value, content: &LocalDraftSaveContent) ->
                             let kept: Vec<Value> = spans
                                 .iter()
                                 .filter(|s| {
-                                    s.get("end").and_then(Value::as_u64).is_none_or(|e| e <= max_u16)
+                                    s.get("end")
+                                        .and_then(Value::as_u64)
+                                        .is_none_or(|e| e <= max_u16)
                                 })
                                 .cloned()
                                 .collect();
@@ -1300,7 +1302,10 @@ mod tests {
         );
         assert_eq!(span_cfg["modelId"], "m-next");
         assert_eq!(span_cfg["agentRoleRevision"], 3);
-        assert_eq!(span_cfg["quotes"], json!([{ "id": "q-1", "text": "snippet" }]));
+        assert_eq!(
+            span_cfg["quotes"],
+            json!([{ "id": "q-1", "text": "snippet" }])
+        );
         assert_eq!(
             span_cfg["inputBlocks"][0]["spans"],
             json!([{ "kind": "message_quote", "quoteVersion": 1 }])

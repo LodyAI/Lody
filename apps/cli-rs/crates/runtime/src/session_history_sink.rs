@@ -2153,8 +2153,26 @@ pub(crate) fn session_startup_config_from_turn(
         model_id,
         mode_id,
         config_option_values,
+        system_prompt: None,
         resolve_additional_directories: None,
     })
+}
+
+pub(crate) fn session_startup_config_with_system_prompt(
+    turn: &LoroPendingUserTurn,
+    system_prompt: Option<String>,
+) -> Option<lody_ports::AcpSessionStartupConfig> {
+    match (session_startup_config_from_turn(turn), system_prompt) {
+        (Some(mut cfg), sp) => {
+            cfg.system_prompt = sp;
+            Some(cfg)
+        }
+        (None, Some(sp)) => Some(lody_ports::AcpSessionStartupConfig {
+            system_prompt: Some(sp),
+            ..Default::default()
+        }),
+        (None, None) => None,
+    }
 }
 
 pub(crate) fn map_native_activity(activity: AcpNativeActivity) -> NativeSessionActivity {

@@ -223,6 +223,8 @@ pub struct AcpCapabilityRefreshOutcome {
     pub observed_model_config_options: BTreeMap<String, Vec<AcpConfigOptionSummary>>,
     pub available_commands: Vec<AcpCommandSummary>,
     pub session_fork: bool,
+    #[serde(default)]
+    pub system_prompt: bool,
     pub acknowledged_steer: bool,
     pub session_title: bool,
     pub goal_actions: Vec<String>,
@@ -244,6 +246,8 @@ pub struct AcpObservedSessionCapabilities {
     pub observed_model_config_options: BTreeMap<String, Vec<AcpConfigOptionSummary>>,
     pub available_commands: Vec<AcpCommandSummary>,
     pub session_fork: bool,
+    #[serde(default)]
+    pub system_prompt: bool,
     pub acknowledged_steer: bool,
     pub session_title: bool,
     pub goal_actions: Vec<String>,
@@ -274,6 +278,7 @@ impl AcpObservedSessionCapabilities {
             observed_model_config_options: self.observed_model_config_options,
             available_commands: self.available_commands,
             session_fork: self.session_fork,
+            system_prompt: self.system_prompt,
             acknowledged_steer: self.acknowledged_steer,
             session_title: self.session_title,
             goal_actions: self.goal_actions,
@@ -557,6 +562,8 @@ pub struct AcpSessionStartupConfig {
     pub mode_id: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub config_option_values: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
     #[serde(skip)]
     pub resolve_additional_directories: Option<AcpAdditionalDirectoriesResolver>,
 }

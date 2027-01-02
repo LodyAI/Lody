@@ -500,6 +500,7 @@ async fn local_provider_setup_save_fail_retry_ready_post_auth_and_restart_resume
                 observed_model_config_options: BTreeMap::new(),
                 available_commands: Vec::new(),
                 session_fork: false,
+                system_prompt: false,
                 acknowledged_steer: false,
                 session_title: false,
                 rate_limits_query: false,

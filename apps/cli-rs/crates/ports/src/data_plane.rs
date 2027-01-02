@@ -1257,6 +1257,12 @@ pub enum LoroSessionDocMutation {
         assistant_id: String,
         items: Vec<Value>,
     },
+    /// Applies a Bot turn output (`message`, `status`, or `reaction`) onto an open assistant turn.
+    ApplyBotOutput {
+        #[serde(default)]
+        assistant_id: Option<String>,
+        output: Value,
+    },
     /// Flips a local-transport `file` block to `r2`, adopting `relay_file_id`,
     /// removing `machineId`, and attaching optional `encryption` metadata.
     /// Returns `Some("flipped")` when at least one matching block was updated.

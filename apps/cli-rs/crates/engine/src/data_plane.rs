@@ -363,6 +363,7 @@ fn encrypted_machine_protocol_capabilities() -> Value {
         map.remove("magpieImport");
         map.remove("sessionQueueOperations");
         map.remove("sessionInputOwnership");
+        map.remove("botSessions");
     }
     caps["e2eeSessionEditAndResend"] = json!(1);
     caps["e2eeRoostStreams"] = json!(1);
@@ -458,6 +459,7 @@ fn default_machine_protocol_capabilities() -> Value {
     caps["androidEmulator"] = json!(1);
     caps["androidEmulatorQuality"] = json!(1);
     caps["androidEmulatorShutdown"] = json!(1);
+    caps["botSessions"] = json!(1);
     caps["localProjectHistoryProvider"] = json!(1);
     caps["multiRepoProject"] = json!(1);
     caps["providerSetup"] = json!(1);
@@ -2473,6 +2475,11 @@ mod tests {
         assert_eq!(caps["bugReportClientLog"], 1);
         assert_eq!(caps["localProjectHistoryProvider"], 1);
         assert_eq!(caps["multiRepoProject"], 1);
+        assert_eq!(caps["botSessions"], 1);
+        assert_eq!(
+            encrypted_machine_protocol_capabilities().get("botSessions"),
+            None
+        );
 
         let mut supported = json!({});
         crate::hub::apply_builtin_pi_capabilities(

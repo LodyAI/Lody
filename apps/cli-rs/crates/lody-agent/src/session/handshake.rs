@@ -33,6 +33,7 @@ pub struct NegotiatedAcpCapabilities {
     pub session_set_title: bool,
     pub session_resume: bool,
     pub session_load_legacy: bool,
+    pub system_prompt: bool,
     pub mcp_acp_channel: bool,
     pub mcp_http: bool,
     pub mcp_sse: bool,
@@ -197,6 +198,7 @@ pub fn extract_negotiated_capabilities(
             ) || lody_ext.session_title,
             session_resume,
             session_load_legacy: false,
+            system_prompt: bool_or_obj(session.and_then(|s| s.get("systemPrompt"))),
             mcp_acp_channel: bool_or_obj(mcp.and_then(|m| m.get("acp"))),
             mcp_http: bool_or_obj(mcp.and_then(|m| m.get("http"))),
             mcp_sse: bool_or_obj(mcp.and_then(|m| m.get("sse"))),
@@ -246,6 +248,9 @@ pub fn extract_negotiated_capabilities(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let session_resume = session_caps.and_then(|s| s.get("resume")).is_some();
+    let system_prompt = session_caps
+        .and_then(|s| s.get("systemPrompt"))
+        .is_some_and(Value::is_object);
 
     NegotiatedAcpCapabilities {
         protocol_version,
@@ -260,6 +265,7 @@ pub fn extract_negotiated_capabilities(
         session_set_title,
         session_resume,
         session_load_legacy,
+        system_prompt,
         mcp_acp_channel: false,
         mcp_http: mcp_caps
             .and_then(|m| m.get("http"))
@@ -689,6 +695,7 @@ pub(crate) fn open_session_with_policy(
             .session_setup_meta(negotiated.protocol_version, sid_hint)
     };
     let additional_directories = resolve_additional_directories(spec, negotiated)?;
+    let system_prompt_param = resolve_system_prompt_param(spec, negotiated)?;
 
     let try_existing = |method: &str,
                         existing_sid: &str,
@@ -703,6 +710,9 @@ pub(crate) fn open_session_with_policy(
                 "additionalDirectories".to_string(),
                 json!(additional_directories),
             );
+        }
+        if let Some(ref sp) = system_prompt_param {
+            base_params.insert("systemPrompt".to_string(), sp.clone());
         }
         if is_v2_resume {
             base_params.insert("replayFrom".to_string(), json!({ "type": "start" }));
@@ -776,6 +786,9 @@ pub(crate) fn open_session_with_policy(
                     json!(additional_directories),
                 );
             }
+            if let Some(ref sp) = system_prompt_param {
+                base_params.insert("systemPrompt".to_string(), sp.clone());
+            }
             let new_res = SessionEstablishRequest {
                 method: "session/new",
                 base_params,
@@ -824,6 +837,31 @@ pub(crate) fn open_session_with_policy(
     })?;
 
     Ok((sid, session_resp))
+}
+
+/// Encodes the standard ACP `systemPrompt` (`mode: "append"`) parameter for Bot sessions.
+/// Fails closed with `[ACP_SYSTEM_PROMPT_UNSUPPORTED]` when the agent does not advertise
+/// `sessionCapabilities.systemPrompt`; never folds the prompt into a user message.
+fn resolve_system_prompt_param(
+    spec: &AcpSpawnSpec,
+    negotiated: &NegotiatedAcpCapabilities,
+) -> Result<Option<Value>, AcpFailure> {
+    let Some(content) = spec
+        .session_config
+        .as_ref()
+        .and_then(|c| c.system_prompt.as_deref())
+    else {
+        return Ok(None);
+    };
+    if !negotiated.system_prompt {
+        return Err(AcpFailure::ProtocolNegotiation {
+            detail: "[ACP_SYSTEM_PROMPT_UNSUPPORTED] This agent does not advertise ACP sessionCapabilities.systemPrompt; Bot sessions require a system-prompt-capable agent.".to_owned(),
+        });
+    }
+    Ok(Some(json!({
+        "mode": "append",
+        "content": content,
+    })))
 }
 
 /// Folders outside the working directory the Agent must reach, such as the plain-folder members of
@@ -945,6 +983,7 @@ pub(crate) fn fork_session_over_channel(
         with_fork_at_turn_meta(negotiated.protocol_version, fork, quirks_meta)
     };
     let additional_directories = resolve_additional_directories(spec, negotiated)?;
+    let system_prompt_param = resolve_system_prompt_param(spec, negotiated)?;
     let mut base_params = serde_json::Map::new();
     base_params.insert("sessionId".to_string(), json!(fork.source_session_id));
     base_params.insert("cwd".to_string(), json!(spec.cwd));
@@ -954,6 +993,9 @@ pub(crate) fn fork_session_over_channel(
             "additionalDirectories".to_string(),
             json!(additional_directories),
         );
+    }
+    if let Some(ref sp) = system_prompt_param {
+        base_params.insert("systemPrompt".to_string(), sp.clone());
     }
     let res = SessionEstablishRequest {
         method: "session/fork",
@@ -1364,5 +1406,61 @@ mod tests {
             &json!({ "capabilities": { "session": {} } }),
         );
         assert!(!v2_no.session_delete);
+    }
+
+    #[test]
+    fn extract_negotiated_capabilities_and_resolve_system_prompt_enforce_capability() {
+        let v1_yes = extract_negotiated_capabilities(
+            AcpProtocolVersion::V1,
+            &json!({ "agentCapabilities": { "sessionCapabilities": { "systemPrompt": {} } } }),
+        );
+        assert!(v1_yes.system_prompt);
+
+        let v1_no = extract_negotiated_capabilities(
+            AcpProtocolVersion::V1,
+            &json!({ "agentCapabilities": { "sessionCapabilities": {} } }),
+        );
+        assert!(!v1_no.system_prompt);
+
+        let v2_yes = extract_negotiated_capabilities(
+            AcpProtocolVersion::V2,
+            &json!({ "capabilities": { "session": { "systemPrompt": {} } } }),
+        );
+        assert!(v2_yes.system_prompt);
+
+        let v2_null = extract_negotiated_capabilities(
+            AcpProtocolVersion::V2,
+            &json!({ "capabilities": { "session": { "systemPrompt": null } } }),
+        );
+        assert!(!v2_null.system_prompt);
+
+        let spec = AcpSpawnSpec {
+            adapter_id: "sorbet".to_string(),
+            command: std::path::PathBuf::from("node"),
+            args: vec![],
+            cwd: std::path::PathBuf::from("/tmp"),
+            env: std::collections::BTreeMap::new(),
+            mcp_mounts: vec![],
+            resume_session_id: None,
+            session_config: Some(AcpSessionStartupConfig {
+                system_prompt: Some("Identity\n\n- Your name is \"Lody\".".to_string()),
+                ..Default::default()
+            }),
+        };
+
+        let ok = resolve_system_prompt_param(&spec, &v1_yes)
+            .expect("supported agent accepts systemPrompt")
+            .expect("systemPrompt payload present");
+        assert_eq!(
+            ok,
+            json!({ "mode": "append", "content": "Identity\n\n- Your name is \"Lody\"." })
+        );
+
+        let err = resolve_system_prompt_param(&spec, &v1_no)
+            .expect_err("unsupported agent must fail closed");
+        assert!(
+            err.to_string().contains("[ACP_SYSTEM_PROMPT_UNSUPPORTED]"),
+            "expected [ACP_SYSTEM_PROMPT_UNSUPPORTED], got {err}"
+        );
     }
 }

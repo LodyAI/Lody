@@ -1,3 +1,5 @@
+#[path = "session_loro/bot_output.rs"]
+mod bot_output;
 #[path = "session_loro/token_usage.rs"]
 mod token_usage;
 
@@ -1201,6 +1203,17 @@ fn mutate_roost_session_entries_locked(
             )?;
             Ok(updated.then(|| "matched".to_string()))
         }
+        LoroSessionDocMutation::ApplyBotOutput {
+            assistant_id,
+            output,
+        } => bot_output::apply_bot_output_to_roost(
+            hub,
+            workspace_id,
+            session_id,
+            assistant_id.as_deref(),
+            output,
+            doc_guard,
+        ),
         LoroSessionDocMutation::FlipLocalFileToR2 {
             file_id,
             relay_file_id,
@@ -1955,6 +1968,13 @@ pub(crate) fn mutate_loro_session_doc(
                 }
                 returned_id = Some("matched".to_string());
             }
+        }
+        LoroSessionDocMutation::ApplyBotOutput {
+            assistant_id,
+            output,
+        } => {
+            returned_id =
+                bot_output::apply_bot_output_to_loro(&history, assistant_id.as_deref(), output)?;
         }
         LoroSessionDocMutation::FlipLocalFileToR2 {
             file_id,

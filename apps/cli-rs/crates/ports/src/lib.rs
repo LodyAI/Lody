@@ -5,6 +5,7 @@ pub mod acp_failure;
 pub mod agent_history;
 pub mod attachments;
 pub mod backend;
+pub mod bot;
 pub mod code_collab;
 pub mod code_collab_v3;
 pub mod code_collab_v3_diff;
@@ -63,6 +64,28 @@ pub use backend::{
     UsageReportingPort, WellKnownDiscoveryDocument, WorkspaceUserProfile,
     derive_recovery_service_locator, normalize_streams_shard_host_suffix,
     sanitize_streams_route_candidates,
+};
+pub use bot::{
+    BOT_AVATAR_REV_MAX_CHARS, BOT_CONNECTOR_TOOL_NAME, BOT_DESCRIPTION_MAX_CHARS,
+    BOT_LIST_MAX_ITEMS, BOT_MANAGE_TOOL_NAME, BOT_NAME_MAX_CHARS,
+    BOT_PENDING_DECISION_TITLE_MAX_CHARS, BOT_REACT_TOOL_NAME, BOT_REQUEST_TOOL_NAME,
+    BOT_RUN_CONFIG_MAX_OPTIONS, BOT_RUN_CONFIG_MODEL_ID_MAX_CHARS,
+    BOT_RUN_CONFIG_OPTION_VALUE_MAX_CHARS, BOT_SEND_MESSAGE_TOOL_NAME, BOT_SET_STATUS_TOOL_NAME,
+    BOT_TOOL_PREFIX, BOT_TRIGGER_TOOL_NAME, BOT_WORK_ITEM_TOOL_NAME, BotKind, BotRunConfig,
+    BotSessionAccessDenialReason, BotToolsExposure, BotTriggerStorePort, BotTriggerStoreScope,
+    BotVisibility, COLLAB_REQUEST_ALLOWED_MCP_TOOLS, DEFAULT_BOT_NAME,
+    E2E_SCRIPTED_BOT_AGENT_TYPE_PREFIX, LODY_MEMORY_PROVIDER_ID, MEMORY_INDEX_MAX_BYTES,
+    MEMORY_SOUL_MAX_BYTES, MEMORY_TOOL_PREFIX, NoopBotTriggerStore, ParsedWorkspaceBotIdOwnership,
+    SessionBotContextKind, SessionBotKind, StoredBotTriggerContextRow, StoredBotTriggerRow,
+    StoredBotTriggerTurnRow, WORKSPACE_BOT_VERSION, WorkspaceBot, can_access_bot_session_for_user,
+    can_direct_chat_workspace_bot, can_manage_workspace_bot, can_read_workspace_bot,
+    create_session_bot_marker, create_specialist_bot_id, derive_primary_bot_id,
+    is_bot_background_context_session, is_bot_run_config_option_key, is_bot_session_meta,
+    is_shared_team_bot_thread, is_supported_bot_agent_config, is_tool_allowed_for_bot_exposure,
+    is_valid_memory_repo_id, normalize_bot_run_config, normalize_workspace_bot,
+    parse_workspace_bot_owner_from_id, patch_session_bot_marker, read_session_bot_context_kind,
+    read_session_bot_id, read_session_bot_kind, resolve_bot_tools_exposure_for_session,
+    verify_workspace_bot_ownership,
 };
 pub use code_collab::{
     CODE_COLLAB_DIFF_MANIFEST_PATHS, CODE_COLLAB_DIFF_MAX_RAW_BYTES, CODE_COLLAB_DIFF_PAGE_BYTES,

@@ -1382,6 +1382,24 @@ impl LoroSessionRunner {
             prepared.session_defaults,
             prepared.gitlab_config_entries,
         );
+        let bot_bootstrap = match crate::bot_catalog::validate_and_bootstrap_bot_turn(
+            self.data_plane.as_ref(),
+            self.data_dir.as_deref(),
+            workspace_id,
+            &self.deps.machine_id.0,
+            session_id,
+            meta_fields.as_ref(),
+            turn.user_id.as_deref().or(meta.owner_user_id.as_deref()),
+            &cfg,
+        ) {
+            Ok(bootstrap) => bootstrap,
+            Err(err) => {
+                self.finish_simple_failure(&turn_id, &assistant_id, err.message(), slot, &sink)
+                    .await;
+                roost_steer::clear_slot_active_assistant_id(slot);
+                return TurnExecOutcome::Completed;
+            }
+        };
         if slot.lock().ownership_lost
             || slot.lock().state.is_archived()
             || self.shutdown_token.is_cancelled()
@@ -1425,11 +1443,21 @@ impl LoroSessionRunner {
 
         let mcp_turn_context =
             self.build_mcp_turn_context(workspace_encrypted, meta, &turn, turn_verified);
+        let effective_turn_mcp_ids = if bot_bootstrap.expose_bot_tools
+            == lody_ports::BotToolsExposure::CollabRequest
+        {
+            Vec::new()
+        } else if turn.mcp_server_ids.is_empty() && !bot_bootstrap.default_mcp_server_ids.is_empty()
+        {
+            bot_bootstrap.default_mcp_server_ids.clone()
+        } else {
+            turn.mcp_server_ids.clone()
+        };
         let mut external_mcp = resolve_external_mcp_for_turn_with_leases(
             Some(Arc::clone(&self.data_plane)),
             workspace_id,
             &SessionId(session_id.to_owned()),
-            turn.mcp_server_ids.clone(),
+            effective_turn_mcp_ids,
             mcp_turn_context,
         )
         .await;
@@ -1492,6 +1520,10 @@ impl LoroSessionRunner {
             }
         }
         let mut mcp_selection_digest = external_mcp_digest(&external_mcp.mounts);
+        crate::bot_catalog::mix_bot_bootstrap_into_digest(
+            &bot_bootstrap,
+            &mut mcp_selection_digest,
+        );
         if let Err(err) = crate::memory_providers::apply_turn_memory_binding(
             raw_turn_input_cfg.as_ref(),
             &mut cfg.env,
@@ -1705,7 +1737,7 @@ impl LoroSessionRunner {
         // Goal-control turns deliberately carry no run configuration so resuming
         // preserves the session's active model/mode/permission instead of
         // resetting them to Provider defaults.
-        let runtime_turn = if self.goal_prompt_controls.lock().contains_key(&turn_id) {
+        let mut runtime_turn = if self.goal_prompt_controls.lock().contains_key(&turn_id) {
             turn.clone()
         } else {
             crate::session_history_sink::apply_provider_session_defaults_to_turn(
@@ -1713,6 +1745,10 @@ impl LoroSessionRunner {
                 session_defaults.as_ref(),
             )
         };
+        crate::bot_catalog::apply_bot_run_config_defaults_to_turn(
+            &mut runtime_turn,
+            &bot_bootstrap,
+        );
         self.execute_turn_inner(
             workspace_id,
             identity,
@@ -1730,6 +1766,7 @@ impl LoroSessionRunner {
             &external_mcp.relay_leases,
             &mcp_selection_digest,
             &gitlab_config_entries,
+            bot_bootstrap.system_prompt,
             workspace_encrypted,
             slot,
             &sink,
@@ -1769,6 +1806,7 @@ impl LoroSessionRunner {
         mcp_relay_leases: &[Arc<dyn std::any::Any + Send + Sync>],
         mcp_selection_digest: &str,
         gitlab_config_entries: &[(String, String)],
+        bot_system_prompt: Option<String>,
         workspace_encrypted: bool,
         slot: &Arc<Mutex<SessionSlot>>,
         sink: &LoroHistorySink,
@@ -1878,8 +1916,9 @@ impl LoroSessionRunner {
                                 git_identity_patch: git_identity_patch.clone(),
                                 github_cred_launch,
                                 session_config:
-                                    crate::session_history_sink::session_startup_config_from_turn(
+                                    crate::session_history_sink::session_startup_config_with_system_prompt(
                                         turn,
+                                        bot_system_prompt.clone(),
                                     ),
                                 generation,
                                 slot: Arc::clone(slot),

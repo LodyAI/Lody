@@ -24,6 +24,8 @@ pub(crate) mod automation_pr_events;
 #[path = "automation_pr_events_tests.rs"]
 mod automation_pr_events_tests;
 pub mod automation_runner;
+pub(crate) mod bot_catalog;
+pub(crate) mod bot_system_prompt;
 mod cloud_provider;
 mod code_collab_rpc;
 mod codex_image_gen;
@@ -1313,6 +1315,7 @@ impl DaemonRuntime {
                 model_id,
                 mode_id,
                 config_option_values: BTreeMap::new(),
+                system_prompt: None,
                 resolve_additional_directories: None,
             })
         } else {

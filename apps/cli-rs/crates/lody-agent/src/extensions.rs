@@ -686,6 +686,7 @@ mod tests {
             model_id: Some("gpt-5.4[low]".to_string()),
             mode_id: Some("workspace-write".to_string()),
             config_option_values: opts,
+            system_prompt: None,
             resolve_additional_directories: None,
         };
 

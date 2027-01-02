@@ -393,6 +393,7 @@ pub(crate) fn build_acp_capability_cache_entry(
     if outcome.session_title {
         entry.insert("sessionTitle".to_string(), json!(true));
     }
+    entry.insert("systemPrompt".to_string(), json!(outcome.system_prompt));
     // Always publish an explicit boolean so clients can distinguish confirmed
     // unsupported native steer (`false`) from unprobed (`undefined`).
     entry.insert(
@@ -963,6 +964,7 @@ mod tests {
             auth_required: false,
             auth_methods: Vec::new(),
             session_fork: false,
+            system_prompt: false,
             session_title: false,
             acknowledged_steer: false,
             goal_actions: Vec::new(),
@@ -976,6 +978,16 @@ mod tests {
                 .and_then(Value::as_bool),
             Some(false),
             "unsupported steer must publish explicit false so desktop force-interrupt activates"
+        );
+        assert_eq!(
+            unsupported.get("systemPrompt").and_then(Value::as_bool),
+            Some(false)
+        );
+        outcome.system_prompt = true;
+        let with_sp = build_acp_capability_cache_entry(&outcome, 1_000);
+        assert_eq!(
+            with_sp.get("systemPrompt").and_then(Value::as_bool),
+            Some(true)
         );
         outcome.acknowledged_steer = true;
         let supported = build_acp_capability_cache_entry(&outcome, 1_000);

@@ -765,6 +765,7 @@ rl.on("line", (line) => {{
                 model_id: Some("kimi-a".to_string()),
                 mode_id: Some("auto".to_string()),
                 config_option_values: startup_extra,
+                system_prompt: None,
                 resolve_additional_directories: None,
             }),
         },
@@ -1335,6 +1336,107 @@ rl.on('line', (line) => {{
         "retired-model"
     );
     assert!(calls[1].pointer("/_meta/lody/sessionConfig").is_none());
+
+    let err = match StdioAcpSession::spawn_with_cache(
+        &AcpSpawnSpec {
+            adapter_id: "fake".to_string(),
+            command: std::path::PathBuf::from("node"),
+            args: vec![script_path.to_string_lossy().to_string()],
+            cwd: dir.path().to_path_buf(),
+            env: std::collections::BTreeMap::new(),
+            mcp_mounts: Vec::new(),
+            resume_session_id: None,
+            session_config: Some(lody_ports::AcpSessionStartupConfig {
+                system_prompt: Some("Identity\n\n- Your name is \"Lody\".".to_string()),
+                ..Default::default()
+            }),
+        },
+        Arc::new(NoopSink),
+        Duration::from_secs(10),
+        None,
+    ) {
+        Ok(sess) => {
+            drop(sess.terminate());
+            panic!("agent without systemPrompt capability must fail closed");
+        }
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("[ACP_SYSTEM_PROMPT_UNSUPPORTED]"),
+        "expected [ACP_SYSTEM_PROMPT_UNSUPPORTED], got {err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn session_new_forwards_system_prompt_and_preserves_across_initial_config_fallback() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log_file = dir.path().join("system-prompt-calls.json");
+    let script_path = dir.path().join("fake-bot-agent.js");
+    let script = format!(
+        r#"const fs = require('fs');
+const readline = require('readline');
+const logPath = {};
+const calls = [];
+const rl = readline.createInterface({{ input: process.stdin }});
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
+rl.on('line', (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {{
+    send({{ jsonrpc: '2.0', id: msg.id, result: {{ protocolVersion: 1, agentCapabilities: {{ sessionCapabilities: {{ systemPrompt: {{}} }} }} }} }});
+  }} else if (msg.method === 'session/new') {{
+    calls.push(msg.params);
+    fs.writeFileSync(logPath, JSON.stringify(calls));
+    if (calls.length === 1) {{
+      send({{ jsonrpc: '2.0', id: msg.id, error: {{ code: -32602, message: 'Invalid params: unsupported model' }} }});
+    }} else {{
+      send({{ jsonrpc: '2.0', id: msg.id, result: {{ sessionId: 'bot-session-1' }} }});
+    }}
+  }}
+}});
+"#,
+        serde_json::to_string(&log_file.to_string_lossy().to_string()).expect("json")
+    );
+    std::fs::write(&script_path, script).expect("write script");
+
+    struct NoopSink;
+    impl AcpEventSink for NoopSink {
+        fn on_acp_event(&self, _: AcpInboundEvent) {}
+    }
+
+    let session = StdioAcpSession::spawn_with_cache(
+        &AcpSpawnSpec {
+            adapter_id: "sorbet".to_string(),
+            command: std::path::PathBuf::from("node"),
+            args: vec![script_path.to_string_lossy().to_string()],
+            cwd: dir.path().to_path_buf(),
+            env: std::collections::BTreeMap::new(),
+            mcp_mounts: Vec::new(),
+            resume_session_id: None,
+            session_config: Some(lody_ports::AcpSessionStartupConfig {
+                model_id: Some("retired-model".to_string()),
+                system_prompt: Some("Identity\n\n- Your name is \"Lody\".".to_string()),
+                ..Default::default()
+            }),
+        },
+        Arc::new(NoopSink),
+        Duration::from_secs(10),
+        None,
+    )
+    .expect("session/new should forward systemPrompt and recover from invalid model");
+    drop(session.terminate());
+
+    let calls: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(&log_file).expect("read log"))
+            .expect("parse calls");
+    assert_eq!(calls.len(), 2);
+    for call in &calls {
+        assert_eq!(
+            call["systemPrompt"],
+            json!({ "mode": "append", "content": "Identity\n\n- Your name is \"Lody\"." })
+        );
+    }
 }
 
 #[test]
