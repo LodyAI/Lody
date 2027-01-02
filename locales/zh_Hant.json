@@ -11108,5 +11108,12 @@
   "sessions.annotation.tool.cover": "遮蔽（隱藏內容）",
   "sessions.annotation.tool.eraser": "橡皮擦",
   "sessions.videoPreview.frameLocation": "第 {{time}} 影格",
-  "sessions.videoPreview.annotateFrame": "標註暫停畫面"
+  "sessions.videoPreview.annotateFrame": "標註暫停畫面",
+  "settings.plugins.setUpAction": "設定",
+  "settings.plugins.completeSetup": "完成設定",
+  "settings.plugins.workflowActiveGrant": "目前生效：{{operations}} · 專案：{{projects}} · 角色：{{roles}}",
+  "extensions.worktrees.detached": "（分離 HEAD）",
+  "extensions.worktrees.lockState.unknown": "未知",
+  "extensions.worktrees.lockState.locked": "已鎖定",
+  "extensions.worktrees.lockState.unlocked": "未鎖定"
 }

@@ -54,7 +54,7 @@ function WorktreeManagerPage({ project }: ProjectPageProps) {
     {
       key: 'branch',
       header: t('extensions.worktrees.branch', 'Branch'),
-      cell: (row) => row.branch ?? '(detached)',
+      cell: (row) => row.branch ?? t('extensions.worktrees.detached', '(detached)'),
     },
     {
       key: 'path',
@@ -67,7 +67,11 @@ function WorktreeManagerPage({ project }: ProjectPageProps) {
       header: t('extensions.worktrees.lock', 'Lock'),
       cell: (row) => (
         <Badge tone={row.locked ? 'warning' : 'neutral'}>
-          {row.locked === null ? 'unknown' : row.locked ? 'locked' : 'unlocked'}
+          {row.locked === null
+            ? t('extensions.worktrees.lockState.unknown', 'unknown')
+            : row.locked
+              ? t('extensions.worktrees.lockState.locked', 'locked')
+              : t('extensions.worktrees.lockState.unlocked', 'unlocked')}
         </Badge>
       ),
     },
@@ -101,7 +105,7 @@ function WorktreeManagerPage({ project }: ProjectPageProps) {
 export default defineClientPlugin((lody) => {
   lody.project.pages.add({
     id: 'worktrees',
-    title: i18next.t('extensions.worktrees.title', 'Worktrees'),
+    title: () => i18next.t('extensions.worktrees.title', 'Worktrees'),
     Component: WorktreeManagerPage,
   });
 });

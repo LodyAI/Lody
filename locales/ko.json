@@ -11109,5 +11109,12 @@
   "sessions.annotation.tool.cover": "가리기(민감 정보 가림)",
   "sessions.annotation.tool.eraser": "지우개",
   "sessions.videoPreview.frameLocation": "프레임 {{time}}",
-  "sessions.videoPreview.annotateFrame": "일시 정지된 프레임에 주석 달기"
+  "sessions.videoPreview.annotateFrame": "일시 정지된 프레임에 주석 달기",
+  "settings.plugins.setUpAction": "설정",
+  "settings.plugins.completeSetup": "설정 완료",
+  "settings.plugins.workflowActiveGrant": "활성: {{operations}} · 프로젝트: {{projects}} · 역할: {{roles}}",
+  "extensions.worktrees.detached": "(분리됨)",
+  "extensions.worktrees.lockState.unknown": "알 수 없음",
+  "extensions.worktrees.lockState.locked": "잠김",
+  "extensions.worktrees.lockState.unlocked": "잠금 해제"
 }

@@ -648,7 +648,7 @@ function ScreenLinks({
 }) {
   const router = useRouter({ warn: false }) as ReturnType<typeof useRouter> | undefined;
   const isMobile = useIsMobile();
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const [routeState, setRouteState] = useState<{ pathname?: string; workspaceName?: string }>(() => ({
     pathname: router?.state.location.pathname,
     workspaceName: readRouterWorkspaceName(router),
@@ -694,7 +694,7 @@ function ScreenLinks({
         : []
     );
     return () => unregister.forEach((remove) => remove());
-  }, [router, sorted, workspaceName]);
+  }, [i18n.language, router, sorted, workspaceName]);
   return (
     <nav aria-label={t('plugins.apps')} {...stylex.props(screenNavStyles.stack)}>
       {router ? <RouterLocationProbe onChange={handleRouteChange} /> : null}
@@ -835,6 +835,7 @@ function ProjectPageHeader({
   pages: readonly Slot[];
   project: { machineId: string; projectId: string };
 }) {
+  useTranslation();
   const router = useRouter({ warn: false }) as ReturnType<typeof useRouter> | undefined;
   const workspaceName = router?.state.matches.flatMap(({ params }) =>
     'workspaceName' in params && typeof params.workspaceName === 'string'
@@ -987,6 +988,7 @@ export function PluginSessionActions({
 export function PluginComposerActions(
   props: import('@lody/plugin-sdk/client').ComposerActionProps
 ) {
+  useTranslation();
   const route = usePluginNavigation();
   const actions = useShellSlots(props.session.workspaceId, 'action');
   const attachments = useShellSlots(props.session.workspaceId, 'attachment');
@@ -1016,6 +1018,7 @@ export function PluginProjectMenu({
   machineId: string;
   projectId: string;
 }) {
+  useTranslation();
   const route = usePluginNavigation();
   const workspaceId = useContext(SidebarWorkspace);
   return useShellSlots(workspaceId, 'project')
@@ -1236,6 +1239,7 @@ export function usePluginPanelTitle(
   panelId: string | undefined,
   machineId?: string
 ): string | undefined {
+  useTranslation();
   const panels = useShellSlots(workspaceId, 'panel');
   if (!pluginId || !panelId) return panelId;
   const slot = panels.find(

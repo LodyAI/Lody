@@ -463,7 +463,7 @@ export interface ClientPluginRegistry {
     readonly panels: {
       add(spec: {
         readonly id: string;
-        readonly title: string;
+        readonly title: string | (() => string);
         readonly Component: ComponentType<SessionPanelProps>;
       }): void;
     };
@@ -491,7 +491,7 @@ export interface ClientPluginRegistry {
     readonly pages: {
       add(spec: {
         readonly id: string;
-        readonly title: string;
+        readonly title: string | (() => string);
         readonly Component: ComponentType<ProjectPageProps>;
       }): void;
     };
@@ -513,7 +513,7 @@ export interface ClientPluginRegistry {
     readonly views: {
       add(spec: {
         readonly id: string;
-        readonly title: string;
+        readonly title: string | (() => string);
         readonly Component: ComponentType<SidebarViewProps>;
       }): void;
     };
@@ -524,19 +524,19 @@ export interface ClientPluginRegistry {
         spec:
           | {
               readonly id: string;
-              readonly title: string;
+              readonly title: string | (() => string);
               readonly binding: 'workspace';
               readonly Component: ComponentType<Omit<MachineSettingsProps, 'machine'>>;
             }
           | {
               readonly id: string;
-              readonly title: string;
+              readonly title: string | (() => string);
               readonly binding: 'project';
               readonly Component: ComponentType<ProjectPageProps>;
             }
           | {
               readonly id: string;
-              readonly title: string;
+              readonly title: string | (() => string);
               readonly binding: 'machine';
               readonly Component: ComponentType<MachineSettingsProps>;
             }

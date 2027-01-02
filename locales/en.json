@@ -11108,5 +11108,12 @@
   "sessions.annotation.tool.cover": "Cover up (redact)",
   "sessions.annotation.tool.eraser": "Eraser",
   "sessions.videoPreview.frameLocation": "Frame {{time}}",
-  "sessions.videoPreview.annotateFrame": "Annotate paused frame"
+  "sessions.videoPreview.annotateFrame": "Annotate paused frame",
+  "settings.plugins.setUpAction": "Set up",
+  "settings.plugins.completeSetup": "Complete setup",
+  "settings.plugins.workflowActiveGrant": "Active: {{operations}} · Projects: {{projects}} · Roles: {{roles}}",
+  "extensions.worktrees.detached": "(detached)",
+  "extensions.worktrees.lockState.unknown": "unknown",
+  "extensions.worktrees.lockState.locked": "locked",
+  "extensions.worktrees.lockState.unlocked": "unlocked"
 }

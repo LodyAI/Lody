@@ -11111,5 +11111,12 @@
   "sessions.annotation.tool.cover": "Masquer (caviarder)",
   "sessions.annotation.tool.eraser": "Gomme",
   "sessions.videoPreview.frameLocation": "Image {{time}}",
-  "sessions.videoPreview.annotateFrame": "Annoter l’image en pause"
+  "sessions.videoPreview.annotateFrame": "Annoter l’image en pause",
+  "settings.plugins.setUpAction": "Configurer",
+  "settings.plugins.completeSetup": "Terminer la configuration",
+  "settings.plugins.workflowActiveGrant": "Actif : {{operations}} · Projets : {{projects}} · Rôles : {{roles}}",
+  "extensions.worktrees.detached": "(détachée)",
+  "extensions.worktrees.lockState.unknown": "inconnu",
+  "extensions.worktrees.lockState.locked": "verrouillé",
+  "extensions.worktrees.lockState.unlocked": "déverrouillé"
 }
