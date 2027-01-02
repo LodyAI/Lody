@@ -21,7 +21,8 @@ Pure modules:
   repo cooldowns. Lane-blind: answers "can scope X spend now, else when".
 - `pr-poll-select.ts` — dueness (`max(lastSuccess + interval, lastAttempt +
 floor)`, never a stored next-poll time), `(workspace, repo)` batching, lane
-  fairness (≥1 of every N dispatches is low under contention), next wake.
+  fairness (≥1 of every N dispatches is low under contention), next wake,
+  PRs to follow.
 - `graphql-batch-builder.ts` — batched query: status aliases + two bounded
   discovery aliases per branch (newest open + newest merged/closed) +
   `rateLimit`. No review decision/threads/check-run details.
@@ -39,6 +40,7 @@ Effect adapters: `pr-poller-workspace.ts` (Loro repo + presence + credentials
   house store pattern, row-level write-through; DISPOSABLE scheduling memory
   only — never a PR status cache, safe to delete; do not grow it into an
   observation store), `pr-poller-config.ts` (`LODY_PR_POLL_*`),
+  `pr-event-listeners.ts` (`gh event listen` processes),
   `pr-status-poller.ts` (Effect service facade; fleet wires it in
   `lody-fleet.ts`).
 
@@ -69,8 +71,7 @@ Effect adapters: `pr-poller-workspace.ts` (Loro repo + presence + credentials
   provider result was valid (a malformed alias is never a confirmed empty),
   and the owner's association + write-back effects succeeded. Failed rounds
   keep the target due and retry — GitHub query included — at the attempt
-  floor. Committing the fingerprint before effects loses newly discovered
-  PRs forever on terminal owners (review finding; regression-tested).
+  floor. An early fingerprint loses newly discovered PRs forever on terminal owners.
 - **Target keys identify the actual target.** Status keys carry the PR
   number, discovery keys the branch — a new PR / switched branch is
   never-refreshed and immediately due. Truncated (over-alias-budget) targets
@@ -112,13 +113,15 @@ Effect adapters: `pr-poller-workspace.ts` (Loro repo + presence + credentials
   next runtime branch sync / metadata reprojection is the accepted repair path.
 - **Gated scopes short-circuit the wake.** An empty bucket is the STEADY state
   for a few repos sharing one credential. `scheduleWake` is the only wake entry
-  point: it may move a wake earlier but never past a gate, so presence and
-  metadata triggers defer to the scope's `availableAtMs`. `runWake` drops gated
+  point: it may move a wake earlier but never past a gate. `runWake` drops gated
   batches BEFORE resolving credentials, keyed by the last observed
   `repo → scope`, trusted no longer than the resolver's ambient refresh
   cadence so gating never delays a login or account switch;
   scope-wide skips log once per gate window; and a metadata write counts as a
   change only when `computePrPollMetaSignature` moves.
+- **Events are hints; polling is the truth.** A signal only makes a PR due: no state,
+  no gate bypass, no faster than high-lane spacing. Listener failure restores polling. Never imitate `gh`'s User-Agent to subscribe directly.
+  [Decision](../../../../../.agents/notes/implemented/feature/2026-12-23-pr-event-listeners.md).
 - CI demand follows [Automations](../../automations/AGENTS.md).
 - **No turn-end hook.** `lastMessageAt` wakes terminal discovery. Persist the
   dispatched activity snapshot only after success; later activity remains due.
@@ -137,7 +140,6 @@ Effect adapters: `pr-poller-workspace.ts` (Loro repo + presence + credentials
 
 ## Testing
 
-`npx vitest run src/lib/pr-poller` from `apps/cli`. The scheduler tests advance
-fake time in 1s steps on purpose: one big jump lets callbacks see `now` at the
-window end while the fake clock lags, which busy-loops timers and flakes
-boundary assertions.
+`npx vitest run src/lib/pr-poller` from `apps/cli`. Scheduler tests advance fake
+time in 1s steps: one big jump shows callbacks the window end while the clock lags,
+which busy-loops timers.

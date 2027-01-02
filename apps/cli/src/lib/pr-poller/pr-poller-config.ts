@@ -48,6 +48,11 @@ export type PrPollerConfig = {
   repoCooldownMaxMs: number;
   /** Freeze a scope when rateLimit.remaining drops below this ratio of its limit. Default 0.1. */
   rateLimitFreezeRemainingRatio: number;
+  /**
+   * Max `gh event listen` processes, about 20 MB each. Default 5; 0 when
+   * LODY_PR_POLL_EVENTS_DISABLED=1, which leaves polling alone.
+   */
+  maxEventListeners: number;
 };
 
 export const PR_POLLER_DEFAULTS: PrPollerConfig = {
@@ -71,6 +76,7 @@ export const PR_POLLER_DEFAULTS: PrPollerConfig = {
   repoCooldownBaseMs: 15 * 60_000,
   repoCooldownMaxMs: 2 * 60 * 60_000,
   rateLimitFreezeRemainingRatio: 0.1,
+  maxEventListeners: 5,
 };
 
 function readEnvNumber(env: NodeJS.ProcessEnv, key: string, fallback: number): number {
@@ -82,14 +88,14 @@ function readEnvNumber(env: NodeJS.ProcessEnv, key: string, fallback: number): n
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
-function readEnvDisabled(env: NodeJS.ProcessEnv): boolean {
-  const raw = env.LODY_PR_POLL_DISABLED?.trim().toLowerCase();
+function readEnvFlag(env: NodeJS.ProcessEnv, key: string): boolean {
+  const raw = env[key]?.trim().toLowerCase();
   return raw === '1' || raw === 'true';
 }
 
 export function loadPrPollerConfig(env: NodeJS.ProcessEnv = process.env): PrPollerConfig {
   return {
-    enabled: !readEnvDisabled(env),
+    enabled: !readEnvFlag(env, 'LODY_PR_POLL_DISABLED'),
     highIntervalMs: readEnvNumber(
       env,
       'LODY_PR_POLL_HIGH_INTERVAL_MS',
@@ -181,5 +187,8 @@ export function loadPrPollerConfig(env: NodeJS.ProcessEnv = process.env): PrPoll
       PR_POLLER_DEFAULTS.repoCooldownMaxMs
     ),
     rateLimitFreezeRemainingRatio: PR_POLLER_DEFAULTS.rateLimitFreezeRemainingRatio,
+    maxEventListeners: readEnvFlag(env, 'LODY_PR_POLL_EVENTS_DISABLED')
+      ? 0
+      : PR_POLLER_DEFAULTS.maxEventListeners,
   };
 }
