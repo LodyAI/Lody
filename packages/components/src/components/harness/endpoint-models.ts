@@ -101,6 +101,19 @@ export const LOCAL_GATEWAY_UI_PRESETS: readonly LocalGatewayPresetOption[] = [
     defaultAuthMode: 'optional',
   },
   {
+    presetId: 'astrlink',
+    name: 'AstrLink',
+    category: 'gateway',
+    defaultProtocol: 'openai-responses',
+    defaultBaseUrl: 'http://127.0.0.1:18317/v1',
+    protocolOptions: [
+      { protocol: 'openai-responses', baseUrl: 'http://127.0.0.1:18317/v1' },
+      { protocol: 'openai-completions', baseUrl: 'http://127.0.0.1:18317/v1' },
+      { protocol: 'anthropic-messages', baseUrl: 'http://127.0.0.1:18317' },
+    ],
+    defaultAuthMode: 'api_key',
+  },
+  {
     presetId: 'cliproxy',
     name: 'CLIProxyAPI',
     category: 'gateway',

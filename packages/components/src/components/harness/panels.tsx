@@ -720,7 +720,7 @@ function ProvidersContent() {
                           )
                         : t(
                             'harness.providers.emptyLocal',
-                            'No running local runtimes or gateways detected. Start Ollama, LM Studio, Magpie, CLIProxy, or LiteLLM — or add one below.'
+                            'No running local runtimes or gateways detected. Start Ollama, LM Studio, Magpie, AstrLink, CLIProxy, or LiteLLM — or add one below.'
                           )}
                   </div>
                   {!locked || (state.status === 'no-agent' && bootstrap?.supported) ? (
@@ -2064,7 +2064,7 @@ function EndpointForm({
             value={name}
             placeholder={
               kind === 'local'
-                ? t('harness.local.example', 'e.g. Ollama, Magpie, CLIProxy, LiteLLM')
+                ? t('harness.local.example', 'e.g. Ollama, Magpie, AstrLink, CLIProxy, LiteLLM')
                 : t('harness.endpoint.example')
             }
             autoFocus
