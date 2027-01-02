@@ -1060,10 +1060,7 @@ async fn assert_roost_write_allowed_inner(
                 // `machine_rows` caches wholesale, including `None` when `machine-{mid}` was
                 // soft-deleted or omitted from `:meta` (`REQ-WRITE-12`).
                 resolved_machine_fields = machine_fields_from_rows(&live_meta, mid);
-            } else if flock_room_non_empty(runtime.repo_client(), ws, RoomKey::meta())
-                .await
-                .unwrap_or(false)
-            {
+            } else if flock_room_non_empty(runtime.repo_client(), ws, RoomKey::meta()).await? {
                 live_meta_present = true;
                 resolved_machine_fields = None;
             }

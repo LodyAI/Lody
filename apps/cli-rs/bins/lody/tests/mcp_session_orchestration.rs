@@ -5,16 +5,17 @@ use lody_entry::mcp_http::{McpDispatcher, McpRequestContext};
 use lody_ports::{
     AcceptOperationOutcome, AcceptOperationRequest, AcpEventSink, AcpInboundEvent, AcpLauncherPort,
     AcpSessionPort, AcpSpawnSpec, AdmissionVerdict, AdmittedTurnInput, ArtifactRegistryPort,
-    DataPlaneRoom, DataPlaneSyncPort, DelegatedResultRecord, DiffCaptureScope, DiffStorePort,
-    HistoryPort, HistoryTurnRecord, InboxInputPresence, InboxStorePort, InstalledArtifact,
-    LocalProjectId, LocalProjectRecord, LoroSessionDocMutation, MachineId, ManagedArtifactSource,
-    OperationItemError, OperationItemRecord, OperationItemStatus, OperationKind, OperationState,
-    PermissionDecision, PortError, PortErrorKind, PortResult, ProjectStorePort,
-    SequentialIdGenerator, SessionId, SettledOperationNotice, StaticMachineIdentity, SteerVerdict,
-    StorageLeaseMode, StoredOperationRecord, SubmissionStage, TurnDiffSummary, TurnId,
-    UnavailableAutomationSandbox, UnavailableAutomationStore, UnavailableGithubPollerClient,
-    UnavailablePrPollerStore, UnavailablePtyPort, UnavailableScheduleLedger,
-    UnavailableScheduleRepo, UserId, VirtualClock, WorkspaceId, WorktreeLease, WorktreePort,
+    CheckoutBranchOutcome, DataPlaneRoom, DataPlaneSyncPort, DelegatedResultRecord,
+    DiffCaptureScope, DiffStorePort, HistoryPort, HistoryTurnRecord, InboxInputPresence,
+    InboxStorePort, InstalledArtifact, LocalProjectId, LocalProjectRecord, LoroSessionDocMutation,
+    MachineId, ManagedArtifactSource, OperationItemError, OperationItemRecord, OperationItemStatus,
+    OperationKind, OperationState, PermissionDecision, PortError, PortErrorKind, PortResult,
+    ProjectStorePort, SequentialIdGenerator, SessionId, SettledOperationNotice,
+    StaticMachineIdentity, SteerVerdict, StorageLeaseMode, StoredOperationRecord, SubmissionStage,
+    TurnDiffSummary, TurnId, UnavailableAutomationSandbox, UnavailableAutomationStore,
+    UnavailableGithubPollerClient, UnavailablePrPollerStore, UnavailablePtyPort,
+    UnavailableScheduleLedger, UnavailableScheduleRepo, UserId, VirtualClock, WorkspaceId,
+    WorktreeLease, WorktreePort,
 };
 use lody_runtime::{DaemonDependencies, DaemonRuntime};
 use lody_sqlite::{SqliteDataLayout, SqliteStore};
@@ -530,6 +531,13 @@ impl WorktreePort for NoopWorktree {
     }
     fn release_worktree(&self, _: &WorktreeLease) -> PortResult<()> {
         Ok(())
+    }
+    fn checkout_branch(&self, _root: &Path, branch_name: &str) -> CheckoutBranchOutcome {
+        CheckoutBranchOutcome {
+            success: true,
+            current_branch: Some(branch_name.to_string()),
+            error: None,
+        }
     }
 }
 

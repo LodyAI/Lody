@@ -730,7 +730,9 @@ fn confirm_room_upload_and_all_six_sites_surface_upload_failures() {
                 "id": "u-site5-pending",
                 "role": "user",
                 "status": "pending",
+                "userId": "user-1",
                 "timestamp": "2026-12-18T00:00:00Z",
+                "inputConfig": { "prompt": "recover pending" },
                 "items": [{ "type": "text", "text": "recover pending" }]
             }),
             Vec::new(),
