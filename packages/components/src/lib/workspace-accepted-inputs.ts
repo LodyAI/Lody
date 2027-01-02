@@ -25,7 +25,9 @@ import {
 } from './cloud-canonical-input-storage';
 import { acceptOwnerInput, projectedQueue, resolveInputOwner } from './session-queue-owner';
 import { isSavedQueueEdit } from './session-send-status';
-import { createSessionInputStorage } from './session-input-storage';
+import { createSessionInputStorage, isLegacyLoroCreationSend } from './session-input-storage';
+import { commitSessionState } from './session-store-commit';
+import type { SessionDocDraft } from '@/atoms/runtime';
 import { assertProtectedAttachmentReferences } from './encrypted-session-attachment';
 import { requireEncryptedRoostStreamsOwner } from './encrypted-roost-streams';
 import { encryptedLocalInstance, type E2eeLocalDataIdentity } from './e2ee-local-data';
@@ -59,6 +61,16 @@ const CLOUD_INPUT_REFUSAL_I18N_KEYS: Readonly<Record<string, string>> = {
     'sessions.inputRefusedReadOnly',
   'This conversation is archived and cannot receive new messages.': 'sessions.inputRefusedArchived',
   'This conversation was deleted or is no longer available.': 'sessions.inputRefusedDeleted',
+};
+
+const EXPLICIT_LEGACY_REFUSAL_RE =
+  /\b(?:native_doc_read_denied|native_doc_write_denied|e2ee_member_removed|e2ee_device_revoked|e2ee_local_identity_mismatch|signed_out|unauthenticated|account_mismatch)\b/i;
+
+const isExplicitLegacyRefusal = (error: unknown): boolean => {
+  if (error instanceof SessionInputNotSentError) return true;
+  if (isExplicitCanonicalRefusal(error)) return true;
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  return EXPLICIT_LEGACY_REFUSAL_RE.test(message);
 };
 
 export function cloudInputRefusalI18nKey(message: string): string | undefined {
@@ -1071,12 +1083,21 @@ export function createWorkspaceAcceptedInputs(args: {
       throw new SessionInputNotSentError(text('sessions.inputTargetUnavailable'));
     const target = meta?.machineId ?? send.creation?.machineId;
     const backend = meta?.historyBackend ?? send.creation?.historyBackend;
+    const legacyLoroCreation = isLegacyLoroCreationSend(send);
     if (
       !send.targetMachineId ||
       target !== send.targetMachineId ||
-      (send.operation ? (backend ?? 'loro') !== send.historyBackend : backend !== 'roost')
+      (send.operation || legacyLoroCreation
+        ? (backend ?? 'loro') !== send.historyBackend
+        : backend !== 'roost')
     ) {
       throw new SessionInputNotSentError(text('sessions.inputTargetChanged'));
+    }
+    if (legacyLoroCreation) {
+      if (send.workspaceId !== args.workspaceId || send.entry.userId !== args.accountId) {
+        throw new SessionInputNotSentError(text('sessions.sendError'));
+      }
+      return;
     }
     if (send.operation) {
       const owner = await resolveInputOwner(
@@ -1129,8 +1150,10 @@ export function createWorkspaceAcceptedInputs(args: {
     legacyRetryTimers.clear();
     legacyRetryAttempts.clear();
   };
+  const allowsLegacyTransientRetry = (send: PendingSessionSend) =>
+    Boolean(canonicalInput) || isLegacyLoroCreationSend(send);
   const scheduleLegacyTransientRetry = (id: string) => {
-    if (!canonicalInput || legacyDisposed || legacyRetryTimers.has(id)) return;
+    if (legacyDisposed || legacyRetryTimers.has(id)) return;
     const attempt = legacyRetryAttempts.get(id) ?? 0;
     const delayMs = CLOUD_RETRY_BACKOFF_MS[Math.min(attempt, CLOUD_RETRY_BACKOFF_MS.length - 1)]!;
     legacyRetryAttempts.set(id, attempt + 1);
@@ -1142,7 +1165,7 @@ export function createWorkspaceAcceptedInputs(args: {
     legacyRetryTimers.set(id, timer);
   };
   const wakeLegacyTransientRetries = () => {
-    if (!canonicalInput || legacyDisposed) return;
+    if (legacyDisposed) return;
     const due = [...legacyRetryTimers.keys()];
     for (const id of due) {
       clearLegacyRetryTimer(id);
@@ -1150,11 +1173,7 @@ export function createWorkspaceAcceptedInputs(args: {
       legacyInputOwnerRef?.retry(id);
     }
   };
-  if (
-    canonicalInput &&
-    typeof window !== 'undefined' &&
-    typeof window.addEventListener === 'function'
-  ) {
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('online', wakeLegacyTransientRetries);
   }
   const access = async (send: PendingSessionSend, signal: AbortSignal, inspect: boolean) => {
@@ -1165,6 +1184,58 @@ export function createWorkspaceAcceptedInputs(args: {
         clearLegacyRetryTimer(send.id);
         legacyRetryAttempts.delete(send.id);
         return opResult;
+      }
+      if (isLegacyLoroCreationSend(send)) {
+        if (!inspect) {
+          await prepareUserTurnWrite(runtime, send, signal);
+          throwIfSendAborted(signal);
+        }
+        const result = await runtime.sendResources.withSessionStore(
+          send.sessionId,
+          async (store) => {
+            await validateTarget(send);
+            throwIfSendAborted(signal);
+            // Remote Loro appendTurn is not idempotent by turn id; check history
+            // under the session lease before appending so retries deliver once.
+            const existing = await store.sessionData.history.readTurn(send.entry.id);
+            if (existing.state === 'ready') {
+              if (existing.turn.role !== 'user') {
+                throw new SessionInputNotSentError(text('sessions.sendError'));
+              }
+              return {
+                status: 'accepted' as const,
+                turnId: send.entry.id,
+                active: true,
+                localReplica: true,
+              };
+            }
+            if (existing.state !== 'missing') {
+              throw new Error('Accepted conversation history is not readable');
+            }
+            if (inspect) return { status: 'unobserved' as const };
+            const userId = send.entry.userId?.trim();
+            if (!userId) throw new SessionInputNotSentError(text('sessions.sendError'));
+            if (store.getState().humanInputReceipts?.[send.entry.id]?.userId !== userId) {
+              await commitSessionState(store, (draft: SessionDocDraft) => {
+                draft.humanInputReceipts ??= {};
+                draft.humanInputReceipts[send.entry.id] = { userId };
+              });
+            }
+            await validateTarget(send);
+            throwIfSendAborted(signal);
+            await store.sessionData.commands.appendTurn(send.entry);
+            return {
+              status: 'accepted' as const,
+              turnId: send.entry.id,
+              active: true,
+              localReplica: true,
+            };
+          },
+          signal
+        );
+        clearLegacyRetryTimer(send.id);
+        legacyRetryAttempts.delete(send.id);
+        return result;
       }
       if (!inspect) {
         await prepareUserTurnWrite(runtime, send, signal);
@@ -1196,7 +1267,7 @@ export function createWorkspaceAcceptedInputs(args: {
       legacyRetryAttempts.delete(send.id);
       return result;
     } catch (error) {
-      if (canonicalInput && isTransientCanonicalSendError(error)) {
+      if (allowsLegacyTransientRetry(send) && isTransientCanonicalSendError(error)) {
         scheduleLegacyTransientRetry(send.id);
         throw formatReadableCloudError(error);
       }
@@ -1235,96 +1306,109 @@ export function createWorkspaceAcceptedInputs(args: {
     }),
     write: (send, signal) => access(send, signal, false),
     lookup: (send, signal) => access(send, signal, true),
+    isExplicitRefusal: isExplicitLegacyRefusal,
     confirmed: (send) => {
       if (!send.operation && send.delivery.kind !== 'guide')
         args.onDelivered?.(send.sessionId, send.id);
     },
     deliver: async (send, signal, receipt) => {
-      // The host owns activation and Steer. Only a separately requested
-      // interrupt may still need the existing targeted cancel path.
-      if (send.operation && !(send.delivery.kind === 'dispatch' && send.delivery.interruptTurnId))
-        return;
-      if (send.delivery.kind === 'dispatch' && receipt.dispatchHandled) {
-        if (send.delivery.interruptTurnId && receipt.status === 'accepted' && receipt.active) {
-          throwIfSendAborted(signal);
-          await cancelSessionTurn(
-            args.runtimeForDelivery?.(signal) ?? runtime,
-            send.sessionId,
-            send.delivery.interruptTurnId,
-            { mode: 'interrupt', machineId: send.targetMachineId ?? null }
-          );
-        }
-        return undefined;
-      }
-      await validateTarget(send);
-      throwIfSendAborted(signal);
-      const deliverWithAck = (
-        waitForUploadAck?: (timeoutMs?: number, signal?: AbortSignal) => Promise<boolean>
-      ) =>
-        deliverUserTurn(
-          args.runtimeForDelivery?.(signal) ?? runtime,
-          send,
-          args.onGuideOutcome,
-          waitForUploadAck ? { waitForUploadAck, signal } : undefined
-        );
-      if (send.delivery.kind === 'dispatch') {
-        if (receipt.status === 'accepted' && receipt.localReplica) {
-          await deliverWithAck(receipt.waitForUploadAck);
-          return undefined;
-        }
-        const delivered = await runtime.sendResources.withSessionStore(
-          send.sessionId,
-          (store) => {
-            const port = store.sessionData.inputAcceptance;
-            if (!port?.acceptAndDispatch || port.targetMachineId !== send.targetMachineId)
-              throw new SessionInputNotSentError(text('sessions.inputOwnerNeedsUpdate'));
-            return port.acceptAndDispatch(send.entry);
-          },
-          signal
-        );
-        if (delivered.status === 'accepted' && delivered.localReplica && delivered.active) {
-          await deliverWithAck(delivered.waitForUploadAck);
-          return undefined;
-        }
-        if (delivered.status === 'accepted' && delivered.active && send.delivery.interruptTurnId) {
-          throwIfSendAborted(signal);
-          await cancelSessionTurn(
-            args.runtimeForDelivery?.(signal) ?? runtime,
-            send.sessionId,
-            send.delivery.interruptTurnId,
-            { mode: 'interrupt', machineId: send.targetMachineId ?? null }
-          );
-        }
-        return delivered;
-      }
-      const replicaWait =
-        receipt.status === 'accepted' && receipt.localReplica
-          ? receipt.waitForUploadAck
-          : undefined;
-      const current = await runtime.sendResources.withSessionStore(
-        send.sessionId,
-        (store) => store.sessionData.history.readTurn(send.id),
-        signal
-      );
-      if (current.state !== 'ready') {
-        if (current.state === 'missing') {
-          if (send.delivery.kind === 'guide' && receipt.status === 'accepted' && receipt.active) {
+      try {
+        // The host owns activation and Steer. Only a separately requested
+        // interrupt may still need the existing targeted cancel path.
+        if (send.operation && !(send.delivery.kind === 'dispatch' && send.delivery.interruptTurnId))
+          return;
+        if (send.delivery.kind === 'dispatch' && receipt.dispatchHandled) {
+          if (send.delivery.interruptTurnId && receipt.status === 'accepted' && receipt.active) {
             throwIfSendAborted(signal);
-            await deliverWithAck(replicaWait);
+            await cancelSessionTurn(
+              args.runtimeForDelivery?.(signal) ?? runtime,
+              send.sessionId,
+              send.delivery.interruptTurnId,
+              { mode: 'interrupt', machineId: send.targetMachineId ?? null }
+            );
           }
           return undefined;
         }
-        throw new Error('Accepted Roost input history is not readable');
-      }
-      if (
-        !isSessionHistoryStatusAwaitingStart(current.turn.status) &&
-        send.delivery.kind !== 'guide'
-      ) {
+        await validateTarget(send);
+        throwIfSendAborted(signal);
+        const deliverWithAck = (
+          waitForUploadAck?: (timeoutMs?: number, signal?: AbortSignal) => Promise<boolean>
+        ) =>
+          deliverUserTurn(
+            args.runtimeForDelivery?.(signal) ?? runtime,
+            send,
+            args.onGuideOutcome,
+            waitForUploadAck ? { waitForUploadAck, signal } : undefined
+          );
+        if (send.delivery.kind === 'dispatch') {
+          if (receipt.status === 'accepted' && receipt.localReplica) {
+            await deliverWithAck(receipt.waitForUploadAck);
+            return undefined;
+          }
+          const delivered = await runtime.sendResources.withSessionStore(
+            send.sessionId,
+            (store) => {
+              const port = store.sessionData.inputAcceptance;
+              if (!port?.acceptAndDispatch || port.targetMachineId !== send.targetMachineId)
+                throw new SessionInputNotSentError(text('sessions.inputOwnerNeedsUpdate'));
+              return port.acceptAndDispatch(send.entry);
+            },
+            signal
+          );
+          if (delivered.status === 'accepted' && delivered.localReplica && delivered.active) {
+            await deliverWithAck(delivered.waitForUploadAck);
+            return undefined;
+          }
+          if (
+            delivered.status === 'accepted' &&
+            delivered.active &&
+            send.delivery.interruptTurnId
+          ) {
+            throwIfSendAborted(signal);
+            await cancelSessionTurn(
+              args.runtimeForDelivery?.(signal) ?? runtime,
+              send.sessionId,
+              send.delivery.interruptTurnId,
+              { mode: 'interrupt', machineId: send.targetMachineId ?? null }
+            );
+          }
+          return delivered;
+        }
+        const replicaWait =
+          receipt.status === 'accepted' && receipt.localReplica
+            ? receipt.waitForUploadAck
+            : undefined;
+        const current = await runtime.sendResources.withSessionStore(
+          send.sessionId,
+          (store) => store.sessionData.history.readTurn(send.id),
+          signal
+        );
+        if (current.state !== 'ready') {
+          if (current.state === 'missing') {
+            if (send.delivery.kind === 'guide' && receipt.status === 'accepted' && receipt.active) {
+              throwIfSendAborted(signal);
+              await deliverWithAck(replicaWait);
+            }
+            return undefined;
+          }
+          throw new Error('Accepted Roost input history is not readable');
+        }
+        if (
+          !isSessionHistoryStatusAwaitingStart(current.turn.status) &&
+          send.delivery.kind !== 'guide'
+        ) {
+          return undefined;
+        }
+        throwIfSendAborted(signal);
+        await deliverWithAck(replicaWait);
         return undefined;
+      } catch (error) {
+        if (allowsLegacyTransientRetry(send) && isTransientCanonicalSendError(error)) {
+          scheduleLegacyTransientRetry(send.id);
+          throw formatReadableCloudError(error);
+        }
+        throw error;
       }
-      throwIfSendAborted(signal);
-      await deliverWithAck(replicaWait);
-      return undefined;
     },
     visible: args.visible,
     unknownMessage: () => text('sessions.inputOutcomeUnknown'),
@@ -1350,11 +1434,7 @@ export function createWorkspaceAcceptedInputs(args: {
     async dispose() {
       legacyDisposed = true;
       clearAllLegacyRetryTimers();
-      if (
-        canonicalInput &&
-        typeof window !== 'undefined' &&
-        typeof window.removeEventListener === 'function'
-      ) {
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
         window.removeEventListener('online', wakeLegacyTransientRetries);
       }
       channel?.close();

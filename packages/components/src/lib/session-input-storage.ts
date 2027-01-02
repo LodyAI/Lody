@@ -64,6 +64,7 @@ const sendSchema = readableSend.superRefine((send, ctx) => {
   const op = send.operation;
   const command = op?.command;
   const edit = send.queueReplace && !send.owner && !op;
+  const loroCreation = isLegacyLoroCreationSend(send);
   if (edit) {
     if (
       send.delivery.kind !== 'queue' ||
@@ -72,7 +73,7 @@ const sendSchema = readableSend.superRefine((send, ctx) => {
       isSessionQueueRevision(send.queueReplace?.cid)
     )
       ctx.addIssue({ code: 'custom', message: 'Invalid local queue edit' });
-  } else if (op || send.owner || send.historyBackend !== 'roost') {
+  } else if (op || send.owner || (send.historyBackend !== 'roost' && !loroCreation)) {
     if (
       !op ||
       op.operationId !== send.owner?.operationId ||
@@ -139,6 +140,26 @@ const isInvalidStateError = (error: unknown): boolean =>
   'name' in error &&
   (error as { name?: unknown }).name === 'InvalidStateError';
 
+export function isLegacyLoroCreationSend(send: {
+  readonly historyBackend: string;
+  readonly creation?: unknown;
+  readonly owner?: unknown;
+  readonly operation?: unknown;
+  readonly delivery: { readonly kind: string };
+  readonly queue?: unknown;
+  readonly queueReplace?: unknown;
+}): boolean {
+  return (
+    send.historyBackend === 'loro' &&
+    Boolean(send.creation) &&
+    !send.owner &&
+    !send.operation &&
+    send.delivery.kind === 'dispatch' &&
+    !send.queue &&
+    !send.queueReplace
+  );
+}
+
 export function createSessionInputStorage(
   accountId: string,
   workspaceId: string,
@@ -157,14 +178,17 @@ export function createSessionInputStorage(
   // invisible to both older readers' delivery scans.
   const ownedWorkspace = [workspaceId, 2];
   const editWorkspace = [workspaceId, 'edit'];
-  const deliveryScopes = [scope, [accountId, ownedWorkspace]];
+  const loroCreationWorkspace = [workspaceId, 'loro'];
+  const deliveryScopes = [scope, [accountId, ownedWorkspace], [accountId, loroCreationWorkspace]];
   const scopes = [...deliveryScopes, [accountId, editWorkspace]];
   const pack = (row: StoredSessionInput) =>
     row.version === 2
       ? { ...row, workspaceId: ownedWorkspace }
       : row.send.queueReplace
         ? { ...row, workspaceId: editWorkspace }
-        : row;
+        : isLegacyLoroCreationSend(row.send)
+          ? { ...row, workspaceId: loroCreationWorkspace }
+          : row;
   const unpack = (value: unknown): unknown => {
     const row = value as Partial<StoredSessionInput> | null;
     const key = row?.workspaceId;
@@ -175,7 +199,10 @@ export function createSessionInputStorage(
       key[0] !== workspaceId ||
       !(
         (key[1] === 2 && row?.version === 2) ||
-        (key[1] === 'edit' && row?.version === 1 && row.send?.queueReplace)
+        (key[1] === 'edit' && row?.version === 1 && row.send?.queueReplace) ||
+        (key[1] === 'loro' &&
+          row?.version === 1 &&
+          Boolean(row.send && isLegacyLoroCreationSend(row.send)))
       )
     )
       return row;
@@ -494,7 +521,12 @@ export function isDeliverableStoredSessionInput(
   const key = row?.workspaceId;
   let unpacked: unknown = row;
   if (Array.isArray(key)) {
-    if (key.length !== 2 || key[0] !== workspaceId || key[1] !== 2 || row?.version !== 2) {
+    const isOwnedV2 = key[1] === 2 && row?.version === 2;
+    const isLoroCreation =
+      key[1] === 'loro' &&
+      row?.version === 1 &&
+      Boolean(row?.send && isLegacyLoroCreationSend(row.send));
+    if (key.length !== 2 || key[0] !== workspaceId || !(isOwnedV2 || isLoroCreation)) {
       return false;
     }
     unpacked = { ...row, workspaceId };

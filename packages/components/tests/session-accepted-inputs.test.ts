@@ -6398,3 +6398,461 @@ describe('loro queued input deduplication after Stop pauses revisionId', () => {
     expect(missingPause.requestCalls).toHaveLength(1);
   });
 });
+
+describe('legacy loro offline conversation creation recovery', () => {
+  const setupGlobals = () => {
+    const fakeWindow = new EventTarget();
+    const factory = new IDBFactory();
+    vi.stubGlobal('window', fakeWindow);
+    vi.stubGlobal('indexedDB', factory);
+    vi.stubGlobal('IDBKeyRange', IDBKeyRange);
+    vi.stubGlobal('navigator', {
+      locks: {
+        request: async (
+          _name: string,
+          _opts: unknown,
+          fn: () => Promise<unknown>
+        ): Promise<unknown> => fn(),
+      },
+    });
+    cleanup.push(() => {
+      vi.unstubAllGlobals();
+    });
+    return { fakeWindow, factory };
+  };
+
+  const makeLoroCreationHarness = (opts: {
+    factory: IDBFactory;
+    workspaceId: string;
+    accountId?: string;
+    sessionId: PendingSessionSend['sessionId'];
+    id: string;
+    canonicalCloudDirectOnly?: boolean;
+    onObserve?: () => Promise<void>;
+    onAppend?: (entry: Record<string, unknown>) => Promise<void>;
+    onGetDocMeta?: (roomId: string) => Promise<void>;
+  }) => {
+    const accountId = opts.accountId ?? 'source-user';
+    const metaStore = new Map<string, Record<string, unknown>>();
+    const historyTurns = new Map<string, Record<string, unknown>>();
+    const humanInputReceipts: Record<string, { userId: string }> = {};
+    const dispatchRpcCalls: string[] = [];
+    const appendCalls: string[] = [];
+    const readTurnCalls: string[] = [];
+    const visibleIds = new Set<string>();
+    const resources = createSessionSendResources();
+
+    const transport: CanonicalWorkspaceInputTransport | null =
+      opts.canonicalCloudDirectOnly === undefined
+        ? null
+        : {
+            cloudDirectOnly: opts.canonicalCloudDirectOnly,
+            submit: vi.fn(async () => 'accepted' as const),
+            lookupReceipt: vi.fn(async () => 'unknown' as const),
+            stopTurn: vi.fn(async () => 'applied' as const),
+            stageAttachments: vi.fn(async () => undefined),
+            cancelAttachmentStaging: vi.fn(async () => false),
+          };
+    setCanonicalWorkspaceTransportProvider(
+      transport
+        ? {
+            createHistoryTransport: () => null,
+            createInputTransport: (wsId) => (wsId === opts.workspaceId ? transport : null),
+          }
+        : null
+    );
+    cleanup.push(() => setCanonicalWorkspaceTransportProvider(null));
+
+    const creationMeta = {
+      id: opts.sessionId,
+      machineId: 'target-machine',
+      agentConfigId: 'agent-1',
+      historyBackend: 'loro',
+      userId: accountId,
+      title: 'Offline legacy chat',
+      project: { kind: 'local', localProjectId: 'proj-1' },
+    } as unknown as NonNullable<PendingSessionSend['creation']>;
+
+    const baseSend = send(opts.id, {
+      workspaceId: opts.workspaceId,
+      sessionId: opts.sessionId,
+      userId: accountId,
+    });
+    const entry = {
+      ...baseSend.entry,
+      id: opts.id,
+      userId: accountId,
+      timestamp: '2027-01-02T14:19:50.000Z',
+      inputConfig: {
+        prompt: 'hello offline',
+        inputBlocks: [{ type: 'text', text: 'hello offline' }],
+      },
+    };
+
+    const makeRuntime = () =>
+      ({
+        workspaceId: opts.workspaceId,
+        accountId,
+        contentMode: 'plaintext',
+        repo: {
+          getDocMeta: async (roomId: string) => {
+            await opts.onGetDocMeta?.(roomId);
+            const meta = metaStore.get(roomId);
+            return meta ? { meta } : undefined;
+          },
+          upsertDocMeta: async (roomId: string, patch: Record<string, unknown>) => {
+            metaStore.set(roomId, { ...(metaStore.get(roomId) ?? {}), ...patch });
+          },
+        },
+        writer: {
+          upsertDocMeta: async (roomId: string, patch: Record<string, unknown>) => {
+            metaStore.set(roomId, { ...(metaStore.get(roomId) ?? {}), ...patch });
+          },
+          appendSessionTurn: async (_sid: string, turn: Record<string, unknown>) => {
+            await opts.onObserve?.();
+            appendCalls.push(String(turn.id));
+            await opts.onAppend?.(turn);
+            historyTurns.set(String(turn.id), turn);
+          },
+        },
+        sendResources: {
+          ...resources,
+          withSessionStore: async (
+            _sid: PendingSessionSend['sessionId'],
+            work: (store: unknown) => Promise<unknown>
+          ) => {
+            await opts.onObserve?.();
+            return work({
+              getState: () => ({ humanInputReceipts: { ...humanInputReceipts } }),
+              setState: (updater: (draft: Record<string, unknown>) => void) => {
+                const draft: Record<string, unknown> = {
+                  humanInputReceipts: { ...humanInputReceipts },
+                };
+                updater(draft);
+                Object.assign(
+                  humanInputReceipts,
+                  (draft.humanInputReceipts ?? {}) as Record<string, { userId: string }>
+                );
+              },
+              waitUntilSynced: async () => undefined,
+              sessionData: {
+                history: {
+                  readTurn: async (turnId: string) => {
+                    readTurnCalls.push(turnId);
+                    const found = historyTurns.get(turnId);
+                    return found ? { state: 'ready', turn: found } : { state: 'missing' };
+                  },
+                  count: async () => historyTurns.size,
+                  readDirectory: async () => [],
+                },
+                commands: {
+                  appendTurn: async (turn: Record<string, unknown>) => {
+                    appendCalls.push(String(turn.id));
+                    await opts.onAppend?.(turn);
+                    historyTurns.set(String(turn.id), turn);
+                  },
+                },
+              },
+            });
+          },
+        },
+        requestSessionDispatchTurn: async (_machineId: string, args: { userTurnId: string }) => {
+          dispatchRpcCalls.push(args.userTurnId);
+          return { accepted: true };
+        },
+        requestSessionSteer: async () => ({ applied: false }),
+      }) as unknown as WorkspaceRuntime;
+
+    const createOwner = (runtime: WorkspaceRuntime, ownerAccountId = accountId) => {
+      const inner = createWorkspaceAcceptedInputs({
+        runtime,
+        accountId: ownerAccountId,
+        workspaceId: opts.workspaceId,
+        idbFactory: opts.factory,
+        visible: async (row) => visibleIds.has(row.id),
+      });
+      return {
+        ...inner,
+        has: (sendId: string) => inner.getSnapshot().some((item) => item.id === sendId),
+        hasSession: (sid: PendingSessionSend['sessionId']) =>
+          inner.getSnapshot().some((item) => item.sessionId === sid),
+        ownsDelivery: (sendId: string, kind: PendingSessionSend['delivery']['kind']) =>
+          inner.getSnapshot().some((item) => item.id === sendId && item.delivery.kind === kind),
+      };
+    };
+
+    return {
+      accountId,
+      creationMeta,
+      entry,
+      metaStore,
+      historyTurns,
+      humanInputReceipts,
+      dispatchRpcCalls,
+      appendCalls,
+      readTurnCalls,
+      visibleIds,
+      resources,
+      transport,
+      makeRuntime,
+      createOwner,
+    };
+  };
+
+  it('persists legacy loro offline creation on cloud_visibility_unavailable, shows unsent, and delivers once on reconnect', async () => {
+    const { fakeWindow, factory } = setupGlobals();
+    let offline = true;
+    const sessionId = 'session-loro-offline-1' as PendingSessionSend['sessionId'];
+    const id = '77777777-7777-4777-8777-777777777777';
+    const h = makeLoroCreationHarness({
+      factory,
+      workspaceId: 'ws-loro-offline',
+      sessionId,
+      id,
+      canonicalCloudDirectOnly: true,
+      onObserve: async () => {
+        if (offline) {
+          throw Object.assign(new Error('cloud_visibility_unavailable'), { code: -32005 });
+        }
+      },
+    });
+    const runtime = h.makeRuntime();
+    const owner = h.createOwner(runtime);
+    runtime.pendingSends = owner;
+    cleanup.push(async () => {
+      await owner.dispose();
+      await h.resources.dispose();
+    });
+
+    const outcome = await acceptSessionUserTurn(
+      runtime,
+      sessionId,
+      h.entry,
+      { kind: 'dispatch' },
+      h.creationMeta
+    );
+    expect(outcome).toBe('pending');
+    expect(h.metaStore.get(getSessionRoomId(sessionId))?.historyBackend).toBe('loro');
+
+    await vi.waitFor(() => {
+      const row = owner.getSnapshot().find((item) => item.id === id);
+      expect(row?.persisted).toBe(true);
+      expect(row?.inputState).toBe('unknown');
+      expect(row?.error).toBe(
+        'Not sent yet. It will be sent automatically once the connection is back.'
+      );
+    });
+    expect(h.appendCalls).toEqual([]);
+    expect(h.dispatchRpcCalls).toEqual([]);
+
+    // Confirm durable storage uses isolated [workspaceId, 'loro'] compound scope (version 1).
+    const storage = createSessionInputStorage(h.accountId, 'ws-loro-offline', factory);
+    try {
+      const rows = await storage.list();
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.version).toBe(1);
+      expect(rows[0]?.send.historyBackend).toBe('loro');
+    } finally {
+      await storage.close();
+    }
+    const rawKeys = await new Promise<IDBValidKey[]>((resolve, reject) => {
+      const openReq = factory.open('lody-session-inputs-v1', 1);
+      openReq.onerror = () => reject(openReq.error);
+      openReq.onsuccess = () => {
+        const db = openReq.result;
+        const tx = db.transaction('inputs', 'readonly');
+        const keysReq = tx.objectStore('inputs').getAllKeys();
+        keysReq.onerror = () => reject(keysReq.error);
+        keysReq.onsuccess = () => {
+          db.close();
+          resolve(keysReq.result);
+        };
+      };
+    });
+    expect(rawKeys).toEqual([[h.accountId, ['ws-loro-offline', 'loro'], id]]);
+
+    offline = false;
+    fakeWindow.dispatchEvent(new Event('online'));
+    await vi.waitFor(() => {
+      expect(h.appendCalls).toEqual([id]);
+      expect(h.dispatchRpcCalls).toEqual([id]);
+      expect(h.metaStore.get(getSessionRoomId(sessionId))?.latestUserMsgId).toBe(id);
+      expect(h.humanInputReceipts[id]?.userId).toBe(h.accountId);
+    });
+    expect(h.readTurnCalls.length).toBeGreaterThanOrEqual(1);
+    expect(h.transport?.submit).not.toHaveBeenCalled();
+
+    h.visibleIds.add(id);
+    await owner.acknowledgeLanded?.([id]);
+    await vi.waitFor(() => {
+      expect(owner.getSnapshot().find((item) => item.id === id)).toBeUndefined();
+    });
+    // No duplicate append even after visibility acknowledgement.
+    expect(h.appendCalls).toEqual([id]);
+  });
+
+  it('survives restart without duplicating appendTurn when write committed before reply dropped', async () => {
+    const { factory } = setupGlobals();
+    let dropAfterAppend = true;
+    const sessionId = 'session-loro-restart-1' as PendingSessionSend['sessionId'];
+    const id = '88888888-8888-4888-8888-888888888888';
+    const h = makeLoroCreationHarness({
+      factory,
+      workspaceId: 'ws-loro-restart',
+      sessionId,
+      id,
+      canonicalCloudDirectOnly: true,
+      onAppend: async () => {
+        if (dropAfterAppend) {
+          dropAfterAppend = false;
+          // Simulate turn landing on remote engine before connection dropped.
+          h.historyTurns.set(id, h.entry as unknown as Record<string, unknown>);
+          throw Object.assign(new Error('cloud_visibility_unavailable'), { code: -32005 });
+        }
+      },
+    });
+    const firstRuntime = h.makeRuntime();
+    const firstOwner = h.createOwner(firstRuntime);
+    firstRuntime.pendingSends = firstOwner;
+
+    await acceptSessionUserTurn(
+      firstRuntime,
+      sessionId,
+      h.entry,
+      { kind: 'dispatch' },
+      h.creationMeta
+    );
+    await vi.waitFor(() => {
+      expect(firstOwner.getSnapshot().find((item) => item.id === id)?.inputState).toBe('unknown');
+    });
+    expect(h.appendCalls).toEqual([id]);
+    await firstOwner.dispose();
+
+    // Simulate app restart with a fresh owner backed by the same IndexedDB.
+    const secondRuntime = h.makeRuntime();
+    const secondOwner = h.createOwner(secondRuntime);
+    secondRuntime.pendingSends = secondOwner;
+    cleanup.push(async () => {
+      await secondOwner.dispose();
+      await h.resources.dispose();
+    });
+
+    await secondOwner.resume?.();
+    await vi.waitFor(() => {
+      expect(h.dispatchRpcCalls).toEqual([id]);
+      expect(h.metaStore.get(getSessionRoomId(sessionId))?.latestUserMsgId).toBe(id);
+    });
+    // Crucial: readTurn saw the committed turn, so appendTurn was NOT called a second time.
+    expect(h.appendCalls).toEqual([id]);
+    expect(h.historyTurns.size).toBe(1);
+  });
+
+  it.each([
+    [
+      'removed member (forbidden -32002)',
+      () => Object.assign(new Error('native_doc_read_denied'), { code: -32002 }),
+    ],
+    ['plain native_doc_read_denied', () => new Error('native_doc_read_denied')],
+    [
+      'signed out (unauthorized -32006)',
+      () => Object.assign(new Error('unauthorized'), { code: -32006 }),
+    ],
+    ['revoked device', () => new Error('e2ee_device_revoked')],
+    ['member removed string', () => new Error('e2ee_member_removed')],
+  ])('fails immediately without retrying on %s', async (_label, makeError) => {
+    const { fakeWindow, factory } = setupGlobals();
+    let observeCalls = 0;
+    const sessionId =
+      `session-loro-deny-${Math.random().toString(16).slice(2, 8)}` as PendingSessionSend['sessionId'];
+    const id = '99999999-9999-4999-8999-999999999999';
+    const h = makeLoroCreationHarness({
+      factory,
+      workspaceId: 'ws-loro-deny',
+      sessionId,
+      id,
+      canonicalCloudDirectOnly: true,
+      onObserve: async () => {
+        observeCalls += 1;
+        throw makeError();
+      },
+    });
+    const runtime = h.makeRuntime();
+    const owner = h.createOwner(runtime);
+    runtime.pendingSends = owner;
+    cleanup.push(async () => {
+      await owner.dispose();
+      await h.resources.dispose();
+    });
+
+    await acceptSessionUserTurn(runtime, sessionId, h.entry, { kind: 'dispatch' }, h.creationMeta);
+    await vi.waitFor(() => {
+      expect(owner.getSnapshot().find((item) => item.id === id)?.inputState).toBe('failed');
+    });
+    const callsAfterFail = observeCalls;
+    fakeWindow.dispatchEvent(new Event('online'));
+    await Promise.resolve();
+    expect(observeCalls).toBe(callsAfterFail);
+    expect(h.appendCalls).toEqual([]);
+  });
+
+  it('rejects immediately on switched account without retrying', async () => {
+    const { fakeWindow, factory } = setupGlobals();
+    const sessionId = 'session-loro-account-switch' as PendingSessionSend['sessionId'];
+    const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const h = makeLoroCreationHarness({
+      factory,
+      workspaceId: 'ws-loro-account',
+      accountId: 'account-a',
+      sessionId,
+      id,
+      canonicalCloudDirectOnly: true,
+    });
+    const runtime = h.makeRuntime();
+    // Owner is authenticated as a different account after switch.
+    const owner = h.createOwner(runtime, 'account-b');
+    runtime.pendingSends = owner;
+    cleanup.push(async () => {
+      await owner.dispose();
+      await h.resources.dispose();
+    });
+
+    await acceptSessionUserTurn(runtime, sessionId, h.entry, { kind: 'dispatch' }, h.creationMeta);
+    await vi.waitFor(() => {
+      expect(owner.getSnapshot().find((item) => item.id === id)?.inputState).toBe('failed');
+    });
+    fakeWindow.dispatchEvent(new Event('online'));
+    await Promise.resolve();
+    expect(h.appendCalls).toEqual([]);
+    expect(h.dispatchRpcCalls).toEqual([]);
+  });
+
+  it('keeps legacy loro creation inline in local-canonical workspaces', async () => {
+    const { factory } = setupGlobals();
+    const sessionId = 'session-loro-local-canonical' as PendingSessionSend['sessionId'];
+    const id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const h = makeLoroCreationHarness({
+      factory,
+      workspaceId: 'ws-loro-local',
+      sessionId,
+      id,
+      canonicalCloudDirectOnly: false,
+    });
+    const runtime = h.makeRuntime();
+    const owner = h.createOwner(runtime);
+    runtime.pendingSends = owner;
+    cleanup.push(async () => {
+      await owner.dispose();
+      await h.resources.dispose();
+    });
+
+    const outcome = await acceptSessionUserTurn(
+      runtime,
+      sessionId,
+      h.entry,
+      { kind: 'dispatch' },
+      h.creationMeta
+    );
+    expect(outcome).toBe('written');
+    expect(h.appendCalls).toEqual([id]);
+  });
+});

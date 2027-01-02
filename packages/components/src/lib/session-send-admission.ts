@@ -145,13 +145,27 @@ export async function acceptSessionUserTurn(
   // uses only the Roost App Server owner (no legacy IndexedDB owner), so local
   // legacy `loro` sessions must keep using `writeUserTurn` rather than `owner`.
   const localCanonicalOnly = Boolean(canonicalInput && !canonicalInput.cloudDirectOnly);
+  const legacyLoroCreation =
+    runtime.contentMode !== 'e2ee' &&
+    !localCanonicalOnly &&
+    !roostBackend &&
+    !unprepared &&
+    !queue &&
+    !queueReplace &&
+    delivery.kind === 'dispatch' &&
+    Boolean(creation);
   const owner =
     canonicalDirect || localCanonicalOnly
       ? undefined
       : await chooseInputOwner(runtime, meta, draft);
   if (
     pending &&
-    (owner || queueReplace || unprepared || pending.hasSession(sessionId) || roostBackend)
+    (owner ||
+      queueReplace ||
+      unprepared ||
+      pending.hasSession(sessionId) ||
+      roostBackend ||
+      legacyLoroCreation)
   ) {
     const targetMachineId = meta?.machineId;
     if (
@@ -175,7 +189,11 @@ export async function acceptSessionUserTurn(
     // refusal so an older owner cannot consume the draft or create an empty session.
     // On canonical plaintext cloud creation, Rust `input/submit(createSession)`
     // seals the first turn before publishing Meta atomically.
-    if (roostBackend && creation && !(canonicalDirect && canonicalInput?.cloudDirectOnly))
+    if (
+      (roostBackend || legacyLoroCreation) &&
+      creation &&
+      !(canonicalDirect && canonicalInput?.cloudDirectOnly)
+    )
       await prepareUserTurnWrite(runtime, { sessionId, entry, delivery, creation });
     const routed = {
       ...draft,
