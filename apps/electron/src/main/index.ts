@@ -12,6 +12,7 @@ import {
 } from './services/desktop-exclusion'
 import { createDesktopLaunchBuffer } from './services/desktop-launch-buffer'
 import { createDesktopLaunchAdmission } from './services/desktop-launch-admission'
+import { offerMoveToApplications } from './services/mac-install-location'
 import {
   acquireLocalCliHostLease,
   getLocalCliHostEndpoint
@@ -65,6 +66,18 @@ async function start(): Promise<void> {
     return
   }
   beginDesktopRunRecord()
+  if (!isolatedE2E) {
+    // A copy launched from a mounted DMG or Downloads must move before it
+    // starts a local agent or records project and autostart paths there.
+    const relocation = await offerMoveToApplications({
+      productName: desktopInstallationProfile.desktopProductName
+    })
+    if (relocation === 'relaunching') return
+    if (relocation === 'quit') {
+      app.quit()
+      return
+    }
+  }
   if (!isolatedE2E && process.platform === 'win32') {
     const stop = startDeepLinkIpcListener((url) => launches.push({ url }))
     app.once('will-quit', stop)
