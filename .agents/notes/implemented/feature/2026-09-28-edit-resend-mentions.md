@@ -32,45 +32,25 @@ derivation; the composer passes `value.includes('@')` to lazily enable the file
 index, while the editor passes `true` because it opens with the previous text
 already loaded and must resolve its tokens on first paint.
 
-The editor reports `{ text, mentions }` on save; `SessionChatStreamImpl` expands
-through `useMentionPromptExpansion` (mounted once per stream, not per row) and
-re-anchors spans after trim, so `handleEditLastUser` in
-`session-chat-interface.tsx` receives the same expanded text + spans a normal
-send produces and writes them onto the replacement text block. Surfaces without
-a mention source (share page, tour) omit `editMentionContext` and the editor
-degrades to a plain textarea.
-Prompt Shortcuts use the composer's `useWorkspaceFeature('shortcuts')` gate.
+The mounted `UserMessageEditor` expands mentions with `useMentionPromptExpansion`
+and reanchors spans after trimming the text. It passes `{ text, mentions, spans }`
+to `handleEditLastUser` through the message row. Prompt Shortcuts use the same
+`useWorkspaceFeature('shortcuts')` gate as the composer.
 
-The editor's menu uses `anchor="caret"` (new prop on `MentionTwoLevelMenu` /
-`CombinedMentionTextarea`) instead of the composer's frame dock, because an
-in-conversation editor's menu must track the caret like a text-completion
-popup; the composer's `data-mention-frame` dock + `side="top"` stays the
-default for the bottom composer. The same caller opts out of the <640px
-`MentionMobilePanel` dock via `menuMobileDocked={false}` — that strip is
-geometry-pinned "above the composer," which only exists for a bottom composer
-on a keyboard; mid-conversation it renders off-screen, so the editor keeps the
-floating caret popover on mobile too.
+The editor supports quote chips even without a project mention source, so it
+always renders the [Lexical editor](../architecture/2026-11-10-composer-lexical-editor.md).
+CSS lets it grow up to 320px. Temporarily removing that limit to measure the
+full text resets the scroll position on each edit.
+
+The inline menu follows the caret with `menuAnchor="caret"`. It keeps
+`menuMobileDocked={false}` because the dock assumes a composer above the
+keyboard and can place the menu off screen in the middle of a conversation.
 
 One shared-primitive fix surfaced by testing the new caller: `MentionInput`'s
 menu-navigation keydown treated every `Enter` as a select — swallowing
 Cmd/Ctrl+Enter (the owner's send/save) and Shift+Enter (a literal newline).
 Both now bail before `preventDefault`, matching every other Enter modifier the
 input already lets through.
-
-## Verification
-
-`pnpm --filter @lody/components typecheck` and oxlint on the touched files pass.
-Storybook `AI GUI/UserMessageEditor` gained a `WithMentions` story seeded with a
-GitHub mention source, two mentionable sessions, and stub commands; Playwright
-against the running Storybook confirmed `@` opens the two-level menu
-(Files/Issues/PRs/Skills/Sessions/Agent Commands), `/` opens the command menu
-(whole-input only, matching the composer rule), the menu tracks the caret, and
-the plain story shows no menu. Edge probing (caret tracking, Escape layering,
-Cmd/Ctrl/Shift+Enter, trigger deletion, autosize cap, `/`-only-at-start, rapid
-cycles, viewport resize, CSS zoom, `@`-in-mention, readOnly) surfaced and fixed
-the modified-Enter swallow described above; the rest matched composer
-semantics. Not yet validated end-to-end in the Electron app against a live
-session.
 
 ## Edit availability correction (2026-10-06)
 
@@ -84,7 +64,9 @@ replacement uses `session/new`; later messages require an authoritative
 `sessionFork` capability and a completed preceding assistant turn with an ACP ID.
 This corrects callback propagation without changing edit-and-resend intent.
 
-Correction validation: `git diff --check` passes. Typecheck, lint, and formatting
-could not run because this worktree has no installed dependencies (`tsgo`,
-`oxlint`, and `oxfmt` are unavailable). `pnpm run docs check` reports broken
-links into absent ACP submodule files, outside this change. No runtime test was run.
+## Verification
+
+The [editor tests](../../../../packages/components/tests/e2e/composer-submission-focus.spec.ts)
+exercise the initial caret and scrolling during insertion, replacement, and paste.
+The [menu test](../../../../packages/components/tests/e2e/composer-mention-placement.spec.ts)
+checks focus and category selection in the `WithMentions` story.
