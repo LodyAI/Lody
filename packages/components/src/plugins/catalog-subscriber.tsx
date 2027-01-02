@@ -587,6 +587,7 @@ export function PluginCatalogSubscriber() {
                 machineId: String(machineId),
                 projectId: String(project.id),
               } as ProjectRef,
+              repository: project.githubRepoFullName ?? undefined,
             })),
     [workspaceId, projects]
   );
