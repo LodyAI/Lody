@@ -219,12 +219,14 @@ describe('BotBubbleAvatar and vector Lottie player', () => {
 });
 
 describe('buildBotMachineOptions', () => {
-  it('adds extra machines only for builtin:sorbet Bot agent configs without duplicates', () => {
+  it('adds extra machines only for supported Bot ACP agent configs without duplicates', () => {
     const machineKnown = 'machine-known' as MachineId;
     const machinePiOnly = 'machine-pi' as MachineId;
     const machineSorbetOnline = 'machine-sorbet-online' as MachineId;
     const machineSorbetOffline = 'machine-sorbet-offline' as MachineId;
-    const machineUnsupported = 'machine-claude' as MachineId;
+    const machineClaude = 'machine-claude' as MachineId;
+    const machineUnsupported = 'machine-bub' as MachineId;
+    const machineE2e = 'machine-e2e' as MachineId;
     const machineNonBuiltin = 'machine-acp' as MachineId;
 
     const machines = new Map<MachineId, Pick<MachineMeta, 'name' | 'protocolCapabilities'>>([
@@ -234,9 +236,12 @@ describe('buildBotMachineOptions', () => {
       { id: 'c1', machineId: machineKnown, cliType: 'builtin', agentType: 'sorbet' },
       { id: 'c2', machineId: machinePiOnly, cliType: 'builtin', agentType: 'pi' },
       { id: 'c3', machineId: machineSorbetOnline, cliType: 'builtin', agentType: 'sorbet' },
+      { id: 'c3b', machineId: machineSorbetOnline, cliType: 'builtin', agentType: 'codex' },
       { id: 'c4', machineId: machineSorbetOffline, cliType: 'builtin', agentType: 'sorbet' },
-      { id: 'c5', machineId: machineUnsupported, cliType: 'builtin', agentType: 'claude' },
-      { id: 'c6', machineId: machineNonBuiltin, cliType: 'acp', agentType: 'sorbet' },
+      { id: 'c5', machineId: machineClaude, cliType: 'builtin', agentType: 'claude' },
+      { id: 'c6', machineId: machineUnsupported, cliType: 'builtin', agentType: 'bub' },
+      { id: 'c7', machineId: machineE2e, cliType: 'custom', agentType: 'custom-e2e-bot' },
+      { id: 'c8', machineId: machineNonBuiltin, cliType: 'acp', agentType: 'sorbet' },
     ] as AgentConfigMeta[];
 
     expect(
@@ -246,9 +251,17 @@ describe('buildBotMachineOptions', () => {
         extraConfigs
       )
     ).toEqual([
-      { id: machineKnown, name: 'Studio', isOnline: true, protocolCapabilities: undefined },
+      {
+        id: machineKnown,
+        name: 'Studio',
+        isOnline: true,
+        protocolCapabilities: undefined,
+        acpCapabilities: undefined,
+      },
+      { id: machinePiOnly, name: machinePiOnly, isOnline: true },
       { id: machineSorbetOnline, name: machineSorbetOnline, isOnline: true },
       { id: machineSorbetOffline, name: machineSorbetOffline, isOnline: false },
+      { id: machineClaude, name: machineClaude, isOnline: false },
     ]);
   });
 });

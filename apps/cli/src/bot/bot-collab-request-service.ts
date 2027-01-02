@@ -673,7 +673,7 @@ export class BotCollabRequestService {
       return this.refuse(
         request,
         primaryMeta && cliType && agentType
-          ? '[BOT_AGENT_UNSUPPORTED] Bots only run on Lody Agent. Start a new chat or update this Bot to Lody Agent.'
+          ? '[BOT_AGENT_UNSUPPORTED] This agent does not support Bot conversations (ACP systemPrompt is required). Choose an agent that supports system prompts.'
           : 'Bot runtime configuration unavailable on this machine',
         'runtime_unavailable'
       );

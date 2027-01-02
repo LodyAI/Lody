@@ -166,13 +166,13 @@ describe('Specialist Bot lifecycle', () => {
     agentType: 'sorbet',
     env: {},
   };
-  const retiredClaudeConfig: AgentConfigMeta = {
-    id: 'agent-claude' as AgentConfigId,
+  const unsupportedAgentConfig: AgentConfigMeta = {
+    id: 'agent-bub' as AgentConfigId,
     machineId,
-    name: 'Claude Code',
+    name: 'Bub',
     description: '',
     cliType: 'builtin',
-    agentType: 'claude',
+    agentType: 'bub',
     env: {},
   };
 
@@ -205,7 +205,7 @@ describe('Specialist Bot lifecycle', () => {
       getMachineFlockDocId(workspaceId, machineId)
     );
     writeAgentConfigToFlock(machineFlock.flock, sorbetConfig);
-    writeAgentConfigToFlock(machineFlock.flock, retiredClaudeConfig);
+    writeAgentConfigToFlock(machineFlock.flock, unsupportedAgentConfig);
 
     const workspaceFlock = await manager.repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
     writeWorkspaceBotToFlock(workspaceFlock.flock, {
@@ -369,7 +369,7 @@ describe('Specialist Bot lifecycle', () => {
     });
   });
 
-  it('rotates sessions cleanly on reset (dropping retired non-Sorbet agentConfigId) and enforces archive/security boundaries', async () => {
+  it('rotates sessions cleanly on reset (dropping unsupported agentConfigId) and enforces archive/security boundaries', async () => {
     await withLocalEnv(async () => {
       const { bot: created } = await createSpecialistBot({
         daemon,
@@ -381,11 +381,11 @@ describe('Specialist Bot lifecycle', () => {
         agentConfig: sorbetConfig,
       });
 
-      // Simulate a legacy row carrying a retired non-Sorbet agentConfigId: reset must re-resolve to Sorbet.
+      // Simulate a legacy row carrying an unsupported agentConfigId: reset must re-resolve to a supported agent.
       const workspaceFlock = await manager.repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
       writeWorkspaceBotToFlock(workspaceFlock.flock, {
         ...created,
-        agentConfigId: retiredClaudeConfig.id,
+        agentConfigId: unsupportedAgentConfig.id,
         revision: created.revision + 1,
       });
 

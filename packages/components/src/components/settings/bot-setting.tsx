@@ -443,7 +443,7 @@ export function BotSettingView({
             </CompactRow>
           ) : null}
           {agentName ? (
-            <CompactRow label={t('bot.onboarding.agentLabel', 'Lody Agent')}>
+            <CompactRow label={t('bot.onboarding.agentLabel', 'Agent')}>
               <span {...stylex.props(styles.metaValue)}>{agentName}</span>
             </CompactRow>
           ) : null}

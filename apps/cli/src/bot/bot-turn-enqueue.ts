@@ -78,7 +78,7 @@ export async function enqueueBotSessionTurn(
   }
   if (!options.allowChildAgent && !isBotRuntimeAgentAllowed({ cliType, agentType })) {
     throw new Error(
-      '[BOT_AGENT_UNSUPPORTED] Bots only run on Lody Agent. Start a new chat or update this Bot to Lody Agent.'
+      '[BOT_AGENT_UNSUPPORTED] This agent does not support Bot conversations (ACP systemPrompt is required). Choose an agent that supports system prompts.'
     );
   }
 

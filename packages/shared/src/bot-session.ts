@@ -137,29 +137,67 @@ export const E2E_SCRIPTED_BOT_AGENT_TYPE_PREFIX =
   `custom-${E2E_SCRIPTED_BOT_AGENT_ID_PREFIX}` as const;
 
 /**
- * Builtin Agent provider supported as Bot hosts (`builtin:sorbet` / Lody Agent).
+ * Shipped builtin ACP adapters known to advertise standard ACP
+ * `sessionCapabilities.systemPrompt` (`append` mode). Runtime probes are
+ * authoritative whenever present (`capability.systemPrompt === true | false`).
+ */
+export const KNOWN_BOT_SYSTEM_PROMPT_BUILTIN_AGENTS: ReadonlySet<string> = new Set([
+  'sorbet',
+  'claude',
+  'codex',
+  'deepseek',
+  'kimi',
+  'pi',
+  'grok',
+  'devin',
+  'minimax',
+  'antigravity',
+]);
+
+/**
+ * Whether an agent configuration is permitted as a Bot host.
  *
- * Pass `{ allowE2eScripted: true }` ONLY from platform runtime gates backed by
- * `LODY_E2E=1` (CLI) or `window.__LODY_E2E__ === true` (unpackaged Electron
- * renderer) so deterministic desktop E2E harnesses can execute scripted Bot
- * sessions without weakening production onboarding or execution restrictions.
+ * Any ACP agent that supports `sessionCapabilities.systemPrompt` is supported:
+ * - When a runtime capability probe is supplied, `capability.systemPrompt` is
+ *   authoritative (`true` allows any builtin/custom agent; `false` rejects it).
+ * - Before a runtime probe is cached, known `systemPrompt`-capable builtin
+ *   adapters and custom ACP adapters (excluding un-opted-in `custom-e2e-*`
+ *   test harnesses) are allowed; `AgentClient` enforces
+ *   `[ACP_SYSTEM_PROMPT_UNSUPPORTED]` at startup if the upstream agent rejects
+ *   `systemPrompt`.
  */
 export const isSupportedBotAgentConfig = (
   config: Partial<Pick<AgentConfigMeta, 'cliType' | 'agentType'>> | null | undefined,
-  options?: { readonly allowE2eScripted?: boolean }
-): boolean =>
-  (config?.cliType === 'builtin' && config.agentType === 'sorbet') ||
-  (options?.allowE2eScripted === true &&
-    config?.cliType === 'custom' &&
-    typeof config.agentType === 'string' &&
-    config.agentType.startsWith(E2E_SCRIPTED_BOT_AGENT_TYPE_PREFIX));
+  options?: {
+    readonly allowE2eScripted?: boolean;
+    readonly capability?: Pick<AcpCapabilityCacheEntry, 'systemPrompt'> | null;
+  }
+): boolean => {
+  if (!config?.cliType || typeof config.agentType !== 'string' || !config.agentType.trim()) {
+    return false;
+  }
+  if (
+    config.cliType === 'custom' &&
+    config.agentType.startsWith(E2E_SCRIPTED_BOT_AGENT_TYPE_PREFIX)
+  ) {
+    return options?.allowE2eScripted === true;
+  }
+  if (options?.capability?.systemPrompt === true) return true;
+  if (options?.capability?.systemPrompt === false) return false;
+  if (config.cliType === 'builtin') {
+    return KNOWN_BOT_SYSTEM_PROMPT_BUILTIN_AGENTS.has(config.agentType);
+  }
+  return config.cliType === 'custom';
+};
 
 /**
  * Resolves the authoritative Bot agent configuration on `machineId` in a single pass.
  *
- * When a bound `agentConfigId` exists on that machine but is no longer supported
- * (for example a retired non-Sorbet config), it is explicitly dropped instead of
- * carried forward via `fallbackAgentConfigId`.
+ * When a bound `agentConfigId` exists on that machine but is unsupported (for
+ * example its runtime probe reported `systemPrompt: false`), it is explicitly
+ * dropped instead of carried forward via `fallbackAgentConfigId`. Fallback
+ * selection prefers Lody Agent (`builtin:sorbet`) when present, then any other
+ * supported ACP agent on the machine.
  */
 export function selectBotAgentConfig(
   configs: readonly AgentConfigMeta[],
@@ -167,7 +205,12 @@ export function selectBotAgentConfig(
     readonly machineId?: MachineId | null;
     readonly agentConfigId?: AgentConfigId | null;
   },
-  options?: { readonly allowE2eScripted?: boolean }
+  options?: {
+    readonly allowE2eScripted?: boolean;
+    readonly capabilitiesByConfigId?: Readonly<
+      Record<string, Pick<AcpCapabilityCacheEntry, 'systemPrompt'> | undefined>
+    >;
+  }
 ): {
   readonly agentConfig: AgentConfigMeta | undefined;
   readonly fallbackAgentConfigId: AgentConfigId | undefined;
@@ -175,19 +218,30 @@ export function selectBotAgentConfig(
   const onMachine = target.machineId
     ? configs.filter((cfg) => cfg.machineId === target.machineId)
     : configs;
+  const check = (cfg: AgentConfigMeta): boolean =>
+    isSupportedBotAgentConfig(cfg, {
+      allowE2eScripted: options?.allowE2eScripted,
+      capability: options?.capabilitiesByConfigId?.[cfg.id],
+    });
   let rejectedBoundId = false;
   if (target.agentConfigId) {
     const exact = onMachine.find((cfg) => cfg.id === target.agentConfigId);
     if (exact) {
-      if (isSupportedBotAgentConfig(exact, options)) {
+      if (check(exact)) {
         return { agentConfig: exact, fallbackAgentConfigId: exact.id };
       }
       rejectedBoundId = true;
     }
   }
-  const fallbackSorbet = onMachine.find((cfg) => isSupportedBotAgentConfig(cfg));
+  const fallbackSorbet = onMachine.find(
+    (cfg) => cfg.cliType === 'builtin' && cfg.agentType === 'sorbet' && check(cfg)
+  );
   if (fallbackSorbet) {
     return { agentConfig: fallbackSorbet, fallbackAgentConfigId: fallbackSorbet.id };
+  }
+  const fallbackAny = onMachine.find(check);
+  if (fallbackAny) {
+    return { agentConfig: fallbackAny, fallbackAgentConfigId: fallbackAny.id };
   }
   return {
     agentConfig: undefined,

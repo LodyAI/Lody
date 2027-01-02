@@ -2385,11 +2385,7 @@ export class MessageHandler {
     let resolved = config;
     try {
       const sessionMeta = await sessionDoc.getMetaState();
-      if (
-        config.cliType === 'builtin' &&
-        config.agentType === 'sorbet' &&
-        isBotSession(sessionMeta)
-      ) {
+      if (isBotSession(sessionMeta)) {
         const bot = await readWorkspaceBotForSession(
           this.workspaceDocument.repo,
           this.workspaceId,

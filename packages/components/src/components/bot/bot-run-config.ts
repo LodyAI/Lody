@@ -50,36 +50,40 @@ import { toast } from '@/lib/toast';
 
 /**
  * Whether an already-bound `WorkspaceBot.agentConfigId` target is allowed on
- * Bot chat/reset flows. Production strictly requires Lody Agent (`builtin:sorbet`);
+ * Bot chat/reset flows. Any ACP agent supporting `systemPrompt` is allowed;
  * unpackaged desktop E2E (`window.__LODY_E2E__ === true`) preserves scripted
  * `custom-e2e-*` agents seeded by `seedBot`.
  */
 export const isBotBoundAgentConfigAllowed = (
-  config: Partial<Pick<AgentConfigMeta, 'cliType' | 'agentType'>> | null | undefined
+  config: Partial<Pick<AgentConfigMeta, 'cliType' | 'agentType'>> | null | undefined,
+  capability?: { readonly systemPrompt?: boolean } | null
 ): boolean =>
   isSupportedBotAgentConfig(config, {
     allowE2eScripted: typeof window !== 'undefined' && window.__LODY_E2E__ === true,
+    capability,
   });
 
 /**
  * Resolves the authoritative Bot agent configuration on `machineId`.
  *
- * When `agentConfigId` exists in `configs` on that machine but is no longer
- * supported (e.g. a retired Pi config), it is explicitly dropped instead of
- * carried forward via `fallbackAgentConfigId`.
+ * When `agentConfigId` exists in `configs` on that machine but is unsupported
+ * (e.g. its runtime probe reported `systemPrompt: false`), it is explicitly
+ * dropped instead of carried forward via `fallbackAgentConfigId`.
  */
 export function resolveBotAgentConfig(
   configs: readonly AgentConfigMeta[],
   target: {
     readonly machineId?: MachineId | null;
     readonly agentConfigId?: AgentConfigId | null;
-  }
+  },
+  capabilitiesByConfigId?: Readonly<Record<string, { readonly systemPrompt?: boolean } | undefined>>
 ): {
   readonly agentConfig: AgentConfigMeta | undefined;
   readonly fallbackAgentConfigId: AgentConfigId | undefined;
 } {
   return selectBotAgentConfig(configs, target, {
     allowE2eScripted: typeof window !== 'undefined' && window.__LODY_E2E__ === true,
+    capabilitiesByConfigId,
   });
 }
 

@@ -492,7 +492,12 @@ async function resolveBotAgentConfigOnMachine(args: {
   const allConfigs = await listMergedAgentConfigs(daemon.manager.repo, workspaceId, [machineId]);
   const supported = allConfigs
     .filter((config) => isBotRuntimeAgentAllowed(config))
-    .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+    .sort((a, b) => {
+      const aSorbet = a.cliType === 'builtin' && a.agentType === 'sorbet' ? 0 : 1;
+      const bSorbet = b.cliType === 'builtin' && b.agentType === 'sorbet' ? 0 : 1;
+      if (aSorbet !== bSorbet) return aSorbet - bSorbet;
+      return a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
+    });
 
   if (requestedAgentConfigId) {
     const matched = resolveMcpAgentConfigSelection(requestedAgentConfigId, allConfigs);
@@ -506,7 +511,7 @@ async function resolveBotAgentConfigOnMachine(args: {
     }
     if (!isBotRuntimeAgentAllowed(matched)) {
       throw new Error(
-        '[BOT_AGENT_UNSUPPORTED] Bots only run on Lody Agent. Choose a Lody Agent configuration.'
+        '[BOT_AGENT_UNSUPPORTED] This agent does not support Bot conversations (ACP systemPrompt is required). Choose an agent that supports system prompts.'
       );
     }
     return matched;
@@ -514,7 +519,7 @@ async function resolveBotAgentConfigOnMachine(args: {
 
   if (supported.length === 0) {
     throw new Error(
-      `[BOT_AGENT_UNSUPPORTED] No Lody Agent configuration is available on machine ${machineId}. Configure Lody Agent in Settings first.`
+      `[BOT_AGENT_UNSUPPORTED] No Bot-compatible agent configuration (supporting ACP systemPrompt) is available on machine ${machineId}. Configure an agent in Settings first.`
     );
   }
   return supported[0]!;
