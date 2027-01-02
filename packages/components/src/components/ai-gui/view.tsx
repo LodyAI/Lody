@@ -11087,9 +11087,10 @@ export const LocalAttachmentCard = ({
     },
     []
   );
+  const hasPath = attachment.path.trim().length > 0;
   const remote = machineId !== attachment.machineId;
-  const available = !readonly && !!workspaceId && (remote ? !!runtime : !!openLocalFile);
-  if (!readonly && !remote && workspaceId && attachment.kind === 'image') {
+  const available = hasPath && !readonly && !!workspaceId && (remote ? !!runtime : !!openLocalFile);
+  if (hasPath && !readonly && !remote && workspaceId && attachment.kind === 'image') {
     return (
       <LocalAttachmentImage
         key={JSON.stringify([workspaceId, sessionId, attachment])}

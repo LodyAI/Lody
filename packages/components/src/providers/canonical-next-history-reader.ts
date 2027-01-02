@@ -659,6 +659,17 @@ const normalizeCanonicalBlock = (
         nonEmptyString(raw.mimeType) ??
         (mediaKind === 'image' ? 'image/png' : 'application/octet-stream');
       const sizeBytes = nonNegativeInt(raw.sizeBytes);
+      if (raw.sourceKind === 'local_attachment') {
+        return {
+          type: 'local_attachment',
+          kind: mediaKind === 'image' ? 'image' : 'file',
+          path: nonEmptyString(raw.path) ?? '',
+          machineId: nonEmptyString(raw.machineId) ?? '',
+          fileName: name,
+          mimeType,
+          sizeBytes,
+        };
+      }
       if (mediaKind === 'image') {
         return {
           type: 'image',
