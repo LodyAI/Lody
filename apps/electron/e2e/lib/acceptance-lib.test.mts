@@ -521,8 +521,115 @@ test('critical-path manifest reports coverage gaps and spec count mismatches', (
   assert.ok(report.gaps.length > 0)
   // Expected 6 cases in recovery spec, only 2 executed -> must report mismatch.
   assert.deepEqual(report.specCountMismatches, [
-    { file: 'main-desktop-cloud-recovery.spec.ts', expected: 6, actual: 2 }
+    { file: 'main-desktop-cloud-recovery.spec.ts', expected: 6, actual: 2, executed: 2 }
   ])
+})
+
+test('preflight checks stable-interop artifacts and classifies unregistered skips as failures', async () => {
+  const { checkStableInteropPrerequisites, classifySkippedCase } = await import('./preflight.mts')
+  const tmp = mkdtempSync(join(tmpdir(), 'lody-stable-prereq-'))
+  try {
+    const missingBoth = checkStableInteropPrerequisites({ LODY_STABLE_WORKTREE_DIR: tmp })
+    assert.equal(missingBoth.ok, false)
+    assert.equal(missingBoth.missing.length, 2)
+
+    mkdirSync(join(tmp, 'apps/cli/dist-dev'), { recursive: true })
+    writeFileSync(join(tmp, 'apps/cli/dist-dev/index.js'), 'cli')
+    const missingElectron = checkStableInteropPrerequisites({ LODY_STABLE_WORKTREE_DIR: tmp })
+    assert.equal(missingElectron.ok, false)
+    assert.equal(missingElectron.missing.length, 1)
+    assert.equal(missingElectron.missing[0]!.label, 'stable-electron-main')
+
+    mkdirSync(join(tmp, 'apps/electron/out/main'), { recursive: true })
+    writeFileSync(join(tmp, 'apps/electron/out/main/index.js'), 'main')
+    const ok = checkStableInteropPrerequisites({ LODY_STABLE_WORKTREE_DIR: tmp })
+    assert.equal(ok.ok, true)
+    assert.equal(ok.missing.length, 0)
+
+    const spec = 'main-desktop-cloud-stable-interop.spec.ts'
+    assert.equal(
+      classifySkippedCase({
+        specFile: spec,
+        hasNotApplicableMarker: false,
+        allSkipped: true,
+        allowSkipSpecs: new Set()
+      }),
+      'skipped'
+    )
+    assert.equal(
+      classifySkippedCase({
+        specFile: spec,
+        hasNotApplicableMarker: false,
+        allSkipped: true,
+        allowSkipSpecs: new Set([spec])
+      }),
+      'allowed_skip'
+    )
+    assert.equal(
+      classifySkippedCase({
+        specFile: spec,
+        hasNotApplicableMarker: true,
+        allSkipped: true,
+        allowSkipSpecs: new Set()
+      }),
+      'not_applicable'
+    )
+    assert.equal(
+      classifySkippedCase({
+        specFile: spec,
+        hasNotApplicableMarker: false,
+        allSkipped: false,
+        allowSkipSpecs: new Set()
+      }),
+      null
+    )
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('critical-path coverage fails specCountMismatches when skipped cases reduce executed count', () => {
+  const manifest = loadCriticalPathManifest(join(import.meta.dirname, '..', 'critical-paths.json'))
+  const specFile = 'main-desktop-cloud-stable-interop.spec.ts'
+  const results: Array<{
+    title: string
+    status: 'passed' | 'skipped' | 'allowed_skip'
+  }> = [
+    ...Array.from({ length: 4 }, (_, i) => ({
+      title: `case-${i}`,
+      status: 'passed' as const
+    })),
+    ...Array.from({ length: 8 }, (_, i) => ({
+      title: `skip-${i}`,
+      status: 'skipped' as const
+    }))
+  ]
+  const report = evaluateCriticalPathCoverage({
+    manifest,
+    executedSpecs: new Map([[specFile, results]]),
+    activeBackend: 'mock'
+  })
+  const mismatch = report.specCountMismatches.find((m) => m.file === specFile)
+  assert.ok(mismatch)
+  assert.equal(mismatch.expected, 12)
+  assert.equal(mismatch.actual, 12)
+  assert.equal(mismatch.executed, 4)
+
+  const allowedReport = evaluateCriticalPathCoverage({
+    manifest,
+    executedSpecs: new Map([
+      [
+        specFile,
+        results.map((r) => (r.status === 'skipped' ? { ...r, status: 'allowed_skip' as const } : r))
+      ]
+    ]),
+    activeBackend: 'mock',
+    allowSkipSpecs: new Set([specFile])
+  })
+  assert.equal(
+    allowedReport.specCountMismatches.some((m) => m.file === specFile),
+    false
+  )
 })
 
 test('resolveExternalBackendConfigPath honors explicit flag, LODY_ACCEPTANCE_EXTERNAL_CONFIG, and LODY_E2E_CLOUD_BACKEND_FILE', () => {

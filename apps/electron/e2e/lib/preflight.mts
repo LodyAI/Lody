@@ -35,6 +35,43 @@ export interface BackendLivenessResult {
   endpoints: Array<{ name: string; url: string; alive: boolean; error?: string }>
 }
 
+export interface StableInteropPrereqResult {
+  ok: boolean
+  stableRoot: string
+  missing: Array<{ label: string; path: string }>
+}
+
+export function checkStableInteropPrerequisites(
+  env: NodeJS.ProcessEnv = process.env
+): StableInteropPrereqResult {
+  const stableRoot = env.LODY_STABLE_WORKTREE_DIR?.trim() || '/tmp/lody-stable-main-wt'
+  const required = [
+    { label: 'stable-node-cli', path: join(stableRoot, 'apps/cli/dist-dev/index.js') },
+    { label: 'stable-electron-main', path: join(stableRoot, 'apps/electron/out/main/index.js') }
+  ]
+  const missing = required.filter((entry) => {
+    if (!existsSync(entry.path)) return true
+    try {
+      const stat = statSync(entry.path)
+      return !stat.isFile() || stat.size === 0
+    } catch {
+      return true
+    }
+  })
+  return { ok: missing.length === 0, stableRoot, missing }
+}
+
+export function classifySkippedCase(params: {
+  specFile: string
+  hasNotApplicableMarker: boolean
+  allSkipped: boolean
+  allowSkipSpecs: ReadonlySet<string>
+}): 'not_applicable' | 'allowed_skip' | 'skipped' | null {
+  if (params.hasNotApplicableMarker) return 'not_applicable'
+  if (!params.allSkipped) return null
+  return params.allowSkipSpecs.has(params.specFile) ? 'allowed_skip' : 'skipped'
+}
+
 async function sha256File(filePath: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const hash = createHash('sha256')

@@ -85,7 +85,27 @@ if (cloud !== "cloud" || local !== "local") process.exit(1);
 '
 ```
 
-### 6. Artifact layout
+### 6. Stable interop build (optional, required for `main-desktop-cloud-stable-interop.spec.ts`)
+
+`main-desktop-cloud-stable-interop.spec.ts` compares Next against a built checkout of `origin/main` located at `LODY_STABLE_WORKTREE_DIR` (default `/tmp/lody-stable-main-wt`). Without it, preflight fails fast with `env_fault` (`exit 2`) unless `--allow-skip main-desktop-cloud-stable-interop.spec.ts` is explicitly passed:
+
+```bash
+git worktree add /tmp/lody-stable-main-wt origin/main
+(
+  cd /tmp/lody-stable-main-wt
+  pnpm install --frozen-lockfile --prefer-offline
+  pnpm --dir apps/cli run dev:build
+  env -u LODY_NEXT \
+    VITE_LODY_PLATFORM=cloud \
+    LODY_PLATFORM=cloud \
+    LODY_E2E_SELFHOST_URL=http://127.0.0.1:18443 \
+    LODY_DISABLE_SHELL_ENV=1 \
+    pnpm --dir apps/electron run build:e2e --force
+)
+export LODY_STABLE_WORKTREE_DIR=/tmp/lody-stable-main-wt
+```
+
+### 7. Artifact layout
 
 - Cloud Electron: `<repo>/apps/electron` (built output in `apps/electron/out`)
 - Local Electron: `/tmp/lody-electron-local` (built output in `/tmp/lody-electron-local/out`, symlinks to `package.json`, `node_modules`, `e2e`, `src`)
@@ -137,7 +157,8 @@ Key flags:
 - **Preflight & mid-run guards**:
   - Verifies `out/main/index.js`, `out/preload/index.js`, `out/renderer/index.html`, the 3 Rust binaries (`lody-app-server`, `lody`, `lody-scripted-acp`), and Wasm exist and records SHA-256 hashes before and after the run (`artifactsBefore` / `artifactsAfter` / `artifactDiff`). Any missing or mutated artifact reports `env_fault` (exit `2`).
   - For `external`, checks TCP liveness of all 4 endpoints before and after every case/round; for `mock`, checks the mock server's internal origin before teardown. If a backend process dies (for example, local Convex OOM), that case is recorded as `env_fault` (neither `passed` nor `failed`), the round stops immediately, and the runner exits `2`.
-- `--spec <file|all>` / `--grep <pattern>`: Target spec file (or `all` non-scale specs from `critical-paths.json`) and case filter. When not filtered by `--grep`, executed case counts are checked against `critical-paths.json` and any mismatch fails the run.
+- `--spec <file|all>` / `--grep <pattern>`: Target spec file (or `all` non-scale specs from `critical-paths.json`) and case filter. When not filtered by `--grep`, executed case counts are checked against `critical-paths.json` and any mismatch (including skipped cases reducing executed count below `expectedCases`) fails the run.
+- `--allow-skip <spec>`: Explicitly allow skipped cases in `<spec>` (repeatable or comma-separated). Any skip without `--allow-skip` or `not-applicable.json` fails the run and is listed in `summary.json` under `untested` with count and reason. Allowed skips are also recorded verbatim in `summary.json` (`allowedSkips`, `untested`).
 - `--app-server-bin`, `--rust-cli-bin`, `--scripted-acp-bin`, `--electron-dir`: Explicit build artifact paths.
 - `--commit <sha>`: Expected git commit; warns if it differs from `HEAD`.
 - `--replay-faults <path>`: Replay recorded event-driven faults from a previous failure's `fault-sequence.json`.
