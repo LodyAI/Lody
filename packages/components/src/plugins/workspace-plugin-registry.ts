@@ -66,22 +66,10 @@ export function createWorkspacePluginRegistry(
   reads: WorkspacePluginReads,
   owner: WorkspaceClientPlugins
 ): ClientCatalogInstallation['registry'] {
-  return (files, signal, queries, primary = true) => {
-    const resolveMachine = (machineId: string) => {
+  return (files, signal, queries) => {
+    const resolveMachine = (machineId: string, options?: { allowDisabled?: boolean }) => {
       signal.throwIfAborted();
-      if (!primary && machineId !== entry.dev.machineId)
-        throw Object.assign(Error('Target outside machine-bound contribution'), {
-          code: 'forbidden',
-        });
-      return owner.resolveMachine(entry.pluginId, machineId);
-    };
-    const resolveMachineConfig = (machineId: string) => {
-      signal.throwIfAborted();
-      if (!primary && machineId !== entry.dev.machineId)
-        throw Object.assign(Error('Target outside machine-bound contribution'), {
-          code: 'forbidden',
-        });
-      return owner.resolveMachine(entry.pluginId, machineId, { allowDisabled: true });
+      return owner.resolveMachine(entry.pluginId, machineId, options);
     };
     const port = routedPluginPort(entry.workspaceId, resolveMachine);
     const assets = createPluginAssets(entry.dev.manifest.assets ?? [], files, signal);
@@ -122,7 +110,7 @@ export function createWorkspacePluginRegistry(
         ),
         port,
         resolveMachine,
-        resolveMachineConfig,
+        resolveMachineConfig: (id) => resolveMachine(id, { allowDisabled: true }),
         ...hooks,
         ...reads.bindings(
           signal,
@@ -152,49 +140,14 @@ export function createWorkspacePluginRegistry(
       },
       assets
     );
-    const ignore = () => {};
     return {
       ...surfaces,
-      ...(primary
-        ? createPluginAppearance(entry, entry.dev.manifest, files, signal)
-        : {
-            settings: {
-              pages: {
-                add(spec) {
-                  if (spec.binding !== 'workspace') surfaces.settings.pages.add(spec);
-                },
-              },
-            },
-            commands: { register: ignore },
-            composer: {
-              ...surfaces.composer,
-              actions: { add: ignore },
-              slashCommands: { add: ignore },
-              beforeSend: ignore,
-              inlineAttachments: { configure: ignore },
-            },
-            tools: { ...surfaces.tools, matchRender: ignore },
-            messages: { actions: { add: ignore }, renderBlock: ignore },
-            statusBar: { items: { add: ignore } },
-            session: { ...surfaces.session, headerActions: { add: ignore } },
-            sidebar: {
-              headerItems: { add: ignore },
-              footerItems: { add: ignore },
-              views: { add: ignore },
-              sessionRow: { decorate: ignore },
-            },
-            screens: { add: ignore },
-            files: { registerEditor: ignore },
-            themes: { add: ignore },
-            styles: { add: ignore },
-          }),
+      ...createPluginAppearance(entry, entry.dev.manifest, files, signal),
       signal,
       assets,
-      events: !primary
-        ? { on: () => ignore }
-        : clientPluginEvents.subscribe(entry.workspaceId, signal, (e) =>
-            clientDiagnostics.report(entry, 'event_handler_failed', String(e))
-          ),
+      events: clientPluginEvents.subscribe(entry.workspaceId, signal, (e) =>
+        clientDiagnostics.report(entry, 'event_handler_failed', String(e))
+      ),
       config: {
         get: <T extends Readonly<Record<string, ReadonlyJsonPrimitive>>>(project?: ProjectRef) =>
           readConfig(project) as T,

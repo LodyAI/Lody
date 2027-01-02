@@ -5,10 +5,11 @@ export interface PluginSelectOption {
 }
 
 /**
- * Declarative configuration field rendered natively by Lody's Plugin Settings & First-Run
- * Onboarding Sheet without requiring custom React boilerplate.
- * - `client`: synced across the user's clients (e.g. sound pack, UI preferences).
- * - `machine`: stored in daemon custody/keychain and passed only to the machine subprocess.
+ * Declarative configuration field rendered natively by Lody's internal extension settings
+ * and onboarding surfaces without custom React boilerplate.
+ * - `client`: workspace-scoped client preference (e.g. UI or sound preferences).
+ * - `machine`: stored in daemon custody/keychain and passed only to the bundled machine runtime.
+ * - `project`: stored per `(machine, plugin, project)` in workspace Flock.
  * - `both`: non-secret setting readable on both client and machine.
  * Note: `type: "secret"` MUST target `scope: "machine"` (default for secrets).
  */
@@ -57,15 +58,15 @@ export interface PluginOnboardingSpec {
 }
 
 /**
- * Workflow Role packaged inside a plugin (`plugin:<plugin_id>:<role_id>`), combining system prompt,
- * bundled skills, bundled MCP servers, and optional default Agent/ACP provider.
+ * Workflow Role declared by a bundled internal extension (`plugin:<plugin_id>:<role_id>`),
+ * combining prompt content, bundled skills, MCP references, and optional default Agent/ACP provider.
  */
 export interface PluginAgentRoleContribution {
   readonly id: string;
   readonly name: string;
   readonly description?: string;
   readonly emoji?: string;
-  /** Relative path to the Role markdown prompt file inside the plugin package. */
+  /** Logical prompt key or relative prompt path declared by the internal extension. */
   readonly promptPath: string;
   readonly skills?: readonly string[];
   readonly mcpServers?: readonly string[];
@@ -74,15 +75,15 @@ export interface PluginAgentRoleContribution {
 }
 
 /**
- * Out-of-daemon MCP server packaged with a plugin. Spawned through Lody's standard MCP harness
- * (`apps/cli/src/agent/AGENTS.md`: MCP tools never execute inside the daemon process).
+ * Out-of-daemon MCP server descriptor (`apps/cli/src/plugins/AGENTS.md`: MCP subprocesses
+ * remain owned by `plugin-workflow-harness.ts` and never execute inside the daemon process).
  */
 export interface PluginMcpServerContribution {
   readonly id: string;
   readonly title: string;
   readonly description?: string;
   readonly transport: 'stdio' | 'http';
-  /** Relative path to the bundled Node MCP server entrypoint inside the plugin package. */
+  /** Relative path to the Node MCP server entrypoint owned by the workflow harness. */
   readonly entry: string;
   readonly args?: readonly string[];
   /** Declared `config` keys (`string` or `secret`) forwarded as environment variables to this MCP server subprocess. */
@@ -193,8 +194,9 @@ export interface PluginThemeTokens {
 }
 
 /**
- * Theme contribution declared in `lody.plugin.json`: accepts either a full VS Code color theme
- * JSON in `assets/` (`path`) or a compact seed palette (`seed`), plus optional `tokens`.
+ * Theme contribution declared in a bundled internal extension manifest: accepts either a full
+ * VS Code color theme JSON in compiled `assets` (`path`) or a compact seed palette (`seed`),
+ * plus optional `tokens`.
  */
 export type PluginThemeContribution = {
   readonly id: string;
@@ -229,11 +231,11 @@ export interface PluginManifest {
   readonly acpProviders?: readonly PluginAcpProviderContribution[];
   readonly themes?: readonly PluginThemeContribution[];
   /**
-   * Optional host-managed CSS asset paths injected for the opting-in client.
-   * Disposed automatically on disablement/HMR and bypassed in `lody --safe-mode`.
-   * Stability contract covers documented CSS variables (`--*`), not internal host DOM structure.
+   * Optional host-managed CSS asset paths compiled with the client extension.
+   * Disposed automatically on disablement and bypassed in safe mode.
+   * Target documented CSS variables (`--*`), not internal host DOM structure.
    */
   readonly styles?: readonly string[];
-  /** Optional packaged static assets (audio cues, icons, fonts) served across Desktop, Web, and Mobile. */
+  /** Optional statically bundled client assets (icons, stylesheets, audio cues, theme JSON) resolved through the installation's compiled asset reader. */
   readonly assets?: readonly string[];
 }

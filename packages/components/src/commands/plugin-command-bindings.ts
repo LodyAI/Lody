@@ -197,10 +197,6 @@ export function usePluginCommandBindings(
         }
       )) as never;
     }
-    if (command.id.startsWith('pinSection'))
-      throw Object.assign(Error('Workspace pin section commands are unavailable in this host'), {
-        code: 'unsupported',
-      });
     if (
       !('sessionId' in target) ||
       target.workspaceId !== workspaceId ||

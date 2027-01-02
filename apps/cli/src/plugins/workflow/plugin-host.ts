@@ -4,13 +4,17 @@ import { Context, Effect, Layer } from 'effect';
 import type { DispatchMachineHostCall, MachineHostOrigin } from '../machine-host-port';
 import type { InternalMachineInput } from '@lody/shared/plugins/internal-machine-contract';
 import { invocationDeadlineMs, lostInvocationCode } from '../pure/call-policy';
-import type { InvocationFailure } from './plugin-invocations';
 import type { PluginManifest } from '@lody/shared/plugins/manifest-schema';
 import type {
   PluginErrorStage,
   PluginLastError,
   PluginRestartBlocker,
 } from '@lody/shared/plugins/machine-rpc';
+
+export interface InvocationFailure {
+  readonly code: string;
+  readonly message: string;
+}
 
 type Init = Extract<InternalMachineInput, { type: 'init' }>;
 type Invoke = Omit<Extract<InternalMachineInput, { type: 'invoke' }>, 'type' | 'callId'>;

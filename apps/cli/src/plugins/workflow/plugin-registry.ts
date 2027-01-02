@@ -19,7 +19,7 @@ import { basename, join } from 'node:path';
 import { z } from 'zod';
 import { Layer, Effect, Context, Deferred, Semaphore, Cause, Exit } from 'effect';
 import { pluginManifestSchema, pluginIdSchema } from '@lody/shared/plugins/manifest-schema';
-import { makePluginWorkflowHarness, readWorkflowContributions } from './plugin-workflow-harness';
+import { makePluginWorkflowHarness, type WorkflowContributions } from './plugin-workflow-harness';
 import { PluginHost, sanitizePluginDiagnosticText, summarizePendingWork } from './plugin-host';
 
 import {
@@ -271,7 +271,7 @@ export function registryLayer(
           return yield* Effect.fail(err);
         }
         const qualify = (id: string) => `plugin:${pluginId}:${id}`;
-        const rows: Awaited<ReturnType<typeof readWorkflowContributions>> = {
+        const rows: WorkflowContributions = {
           root: b.directory,
           pluginId,
           skills: new Map(

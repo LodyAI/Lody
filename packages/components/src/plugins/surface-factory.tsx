@@ -1,3 +1,4 @@
+import * as stylex from '@stylexjs/stylex';
 import { usePluginNavigation } from './routed-navigation';
 import { settingsFields } from './settings-fields';
 import { pluginUi } from './plugin-ui';
@@ -16,6 +17,12 @@ import { scopedSlots, PluginRowDecorations } from './shell-surfaces';
 import type { SurfaceFactory } from './workspace-plugin-registry';
 import { activatePluginTheme } from './appearance';
 import { createTranscriptSurfaces } from './transcript-surfaces';
+const styles = stylex.create({
+  indentedRow: (paddingInlineStart: string) => ({
+    boxSizing: 'border-box',
+    paddingInlineStart,
+  }),
+});
 const unavailable = (): never => {
   throw Error('Plugin operation unavailable on this host');
 };
@@ -37,34 +44,41 @@ export const createProductionSurfaces: SurfaceFactory = (entry, signal, hooks, a
         action={trailing}
       />
     ),
-    SessionRow: ({ session, selected = false, leading, onClick }) => (
-      <SidebarHoverCard
-        content={
-          <PluginRowDecorations
-            kind="hover"
-            workspace={workspace}
-            session={session}
-            active={selected}
-          />
-        }
-      >
-        <NavButton
-          isMobile={useIsMobile()}
-          active={selected}
-          onClick={onClick}
-          icon={leading}
-          label={session.title}
-          action={
+    SessionRow: ({ session, selected = false, indent, leading, onClick }) => {
+      const row = (
+        <SidebarHoverCard
+          content={
             <PluginRowDecorations
-              kind="trailing"
+              kind="hover"
               workspace={workspace}
               session={session}
               active={selected}
             />
           }
-        />
-      </SidebarHoverCard>
-    ),
+        >
+          <NavButton
+            isMobile={useIsMobile()}
+            active={selected}
+            onClick={onClick}
+            icon={leading}
+            label={session.title}
+            action={
+              <PluginRowDecorations
+                kind="trailing"
+                workspace={workspace}
+                session={session}
+                active={selected}
+              />
+            }
+          />
+        </SidebarHoverCard>
+      );
+      return indent ? (
+        <div {...stylex.props(styles.indentedRow(`${indent * 12}px`))}>{row}</div>
+      ) : (
+        row
+      );
+    },
     useUnstableLodySnapshot: hooks.useUnstableLodySnapshot,
     usePluginConfig: (project) => {
       if (

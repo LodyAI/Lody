@@ -14,7 +14,8 @@ import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { Select } from '@lody/ui/select';
 import { Switch } from '@lody/ui/switch';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { Dialog } from '../ui/dialog';
 import { CompactLinkRow, CompactRow, CompactSection } from '../components/settings/compact-layout';
 import { Field, FormMessage } from '../components/settings/form-primitives';
@@ -39,6 +40,26 @@ const styles = stylex.create({
   dialogForm: { display: 'flex', flexDirection: 'column', gap: space[3] },
   /** A message is a line of the group, so it keeps the rows' own inset. */
   messageLine: { paddingInline: space[4], paddingBlock: space[2] },
+  selectOption: {
+    display: 'flex',
+    flexDirection: 'column',
+    minWidth: 0,
+    paddingBlock: space[1],
+  },
+  selectOptionLabel: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  selectOptionDescription: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontWeight: 400,
+    color: colors.secondaryLabel,
+  },
 });
 
 /**
@@ -72,7 +93,16 @@ function ConfigControl({
         <Select.Content>
           {field.options.map((option) => (
             <Select.Item key={option.value} value={option.value}>
-              {option.label}
+              {option.description ? (
+                <span {...stylex.props(styles.selectOption)}>
+                  <span {...stylex.props(styles.selectOptionLabel)}>{option.label}</span>
+                  <span {...stylex.props(styles.selectOptionDescription)}>
+                    {option.description}
+                  </span>
+                </span>
+              ) : (
+                option.label
+              )}
             </Select.Item>
           ))}
         </Select.Content>
@@ -316,11 +346,13 @@ export function settingsFields(
     const rows = Object.entries(entry.dev.manifest.config ?? {}).filter(
       ([key, f]) =>
         (!fields || fields.includes(key)) &&
-        (f.type === 'secret' || f.scope === 'machine'
-          ? 'machine'
-          : f.scope === 'project'
-            ? 'project'
-            : 'workspace') === scope
+        (f.scope === 'both'
+          ? scope === 'workspace' || scope === 'machine'
+          : (f.type === 'secret' || f.scope === 'machine'
+              ? 'machine'
+              : f.scope === 'project'
+                ? 'project'
+                : 'workspace') === scope)
     );
     if (rows.length === 0) return null;
     const secrets = rows.filter(([, f]) => f.type === 'secret');
