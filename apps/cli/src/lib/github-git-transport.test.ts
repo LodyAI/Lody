@@ -708,17 +708,25 @@ process.stdout.write(${JSON.stringify(nativeExecPath)});
       PATH: '/synthetic/bin',
       ELECTRON_RUN_AS_NODE: '1',
       electron_run_as_node: '1',
+      ELECTRON_NO_ASAR: '1',
+      electron_no_asar: '1',
     });
     expect(managed?.ELECTRON_RUN_AS_NODE).toBeUndefined();
     expect(managed?.electron_run_as_node).toBeUndefined();
+    expect(managed?.ELECTRON_NO_ASAR).toBeUndefined();
+    expect(managed?.electron_no_asar).toBeUndefined();
 
     const native = runWrapper({
       PATH: '/synthetic/bin',
       LODY_GIT_NATIVE: '1',
       ELECTRON_RUN_AS_NODE: '1',
       electron_run_as_node: '1',
+      ELECTRON_NO_ASAR: '1',
+      electron_no_asar: '1',
     });
     expect(native?.ELECTRON_RUN_AS_NODE).toBeUndefined();
     expect(native?.electron_run_as_node).toBeUndefined();
+    expect(native?.ELECTRON_NO_ASAR).toBeUndefined();
+    expect(native?.electron_no_asar).toBeUndefined();
   });
 });

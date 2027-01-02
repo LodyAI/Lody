@@ -1,3 +1,4 @@
+import '@/utils/disable-electron-asar';
 import {
   runDiffWorkerTask,
   type DiffWorkerTaskInput,

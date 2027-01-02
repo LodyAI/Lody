@@ -23,6 +23,7 @@ describe('WorkspaceWatchCoordinator', () => {
         PATH: '/bin',
         LANG: 'en_US.UTF-8',
         ELECTRON_RUN_AS_NODE: '1',
+        ELECTRON_NO_ASAR: '1',
         NODE_OPTIONS: '--inspect',
         GH_TOKEN: 'secret',
         LODY_SUPERVISOR_TOKEN: 'secret',
@@ -32,6 +33,7 @@ describe('WorkspaceWatchCoordinator', () => {
       PATH: '/bin',
       LANG: 'en_US.UTF-8',
       ELECTRON_RUN_AS_NODE: '1',
+      ELECTRON_NO_ASAR: '1',
     });
   });
 

@@ -38,6 +38,7 @@ const BEL = String.fromCharCode(7);
 const OSC_TITLE_REGEX = new RegExp(`${ESC}\\](?:0|2);([^${BEL}${ESC}]*)(?:${BEL}|${ESC}\\\\)`, 'g');
 const TERMINAL_ENV_BLOCKLIST = new Set([
   'ELECTRON_RUN_AS_NODE',
+  'ELECTRON_NO_ASAR',
   'LODY_CLI_TOKEN',
   // Human terminals must not inherit the daemon's Agent-only command restriction.
   'LODY_AGENT_SESSION_ID',

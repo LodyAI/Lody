@@ -361,6 +361,7 @@ export async function spawnDaemonRunnerAndAwaitReady(
   delete env.LODY_DAEMON_SUPERVISED;
   delete env.LODY_ELECTRON_BOOTSTRAP;
   delete env.ELECTRON_RUN_AS_NODE;
+  delete env.ELECTRON_NO_ASAR;
   delete env[LODY_SUPERVISOR_PID_ENV];
   delete env[LODY_SUPERVISOR_INSTANCE_ID_ENV];
   delete env[LODY_SUPERVISOR_TOKEN_ENV];

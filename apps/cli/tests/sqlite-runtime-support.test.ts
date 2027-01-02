@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import Database from 'better-sqlite3';
 import { describe, expect, it, vi } from 'vitest';
 
+import { disableElectronAsar } from '../src/utils/disable-electron-asar';
 import {
   describeUnsupportedRuntime,
   isArchSupported,
@@ -149,6 +150,19 @@ describe('SQLite runtime support guard', () => {
     expect(describeUnsupportedRuntime(runtime)).toBeUndefined();
     expect(describeUnsupportedRuntime({ ...runtime, napi: '9' })).toContain('Node-API 10');
     expect(describeUnsupportedRuntime({ ...runtime, arch: 'arm' })).toContain('architecture');
+  });
+
+  it('disables Electron ASAR fs wrapping only when running under Electron', () => {
+    const plainNode: { versions: { electron?: string }; noAsar?: boolean } = { versions: {} };
+    expect(disableElectronAsar(plainNode)).toBe(false);
+    expect(plainNode.noAsar).toBeUndefined();
+
+    const electronProc: { versions: { electron?: string }; noAsar?: boolean } = {
+      versions: { electron: '44.12.1' },
+      noAsar: false,
+    };
+    expect(disableElectronAsar(electronProc)).toBe(true);
+    expect(electronProc.noAsar).toBe(true);
   });
 
   it('hard-fails workspace installs below Node-API 10', () => {

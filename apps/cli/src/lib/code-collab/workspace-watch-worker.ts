@@ -1,3 +1,4 @@
+import '@/utils/disable-electron-asar';
 import { startWorkspaceWatchWorker } from './workspace-watch-worker-core';
 
 startWorkspaceWatchWorker({

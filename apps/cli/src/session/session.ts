@@ -632,8 +632,9 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
           ),
       });
     }
-    /** Desktop launches the CLI under ELECTRON_RUN_AS_NODE; agents are normal Node processes and must not inherit it. agent-client.ts/pi-extensions.ts read process.env directly, so this stays last. */
+    /** Desktop launches the CLI under ELECTRON_RUN_AS_NODE / ELECTRON_NO_ASAR; agents are normal Node processes and must not inherit them. agent-client.ts/pi-extensions.ts read process.env directly, so this stays last. */
     delete finalEnv.ELECTRON_RUN_AS_NODE;
+    delete finalEnv.ELECTRON_NO_ASAR;
     return finalEnv;
   }
 

@@ -15,7 +15,8 @@ export const cliNodeShellCommand = (): string => {
 // Native Git, gh, hooks and editors must not inherit the interpreter's Electron mode.
 export const githubScriptPrelude = `'use strict';
 for (const key of Object.keys(process.env)) {
-  if (key.toUpperCase() === 'ELECTRON_RUN_AS_NODE') delete process.env[key];
+  const upper = key.toUpperCase();
+  if (upper === 'ELECTRON_RUN_AS_NODE' || upper === 'ELECTRON_NO_ASAR') delete process.env[key];
 }`;
 
 // sh sees a no-op followed by exec. Node (including direct .cmd launches) sees
